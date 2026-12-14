@@ -154,6 +154,7 @@ pub fn resolve(
                 subject,
                 workspaces: Workspaces::List(vec![name.to_string()]),
                 access,
+                model_roles: Vec::new(),
             });
         }
     }

@@ -8,7 +8,7 @@
 use bicraft_report::Visual;
 use serde_json::{Value, json};
 
-use super::{Ctx, Fail, Item, Miss, Plan, Query, finish_data, format, general, grid};
+use super::{Ctx, Fail, Item, Miss, Plan, Query, finish_data, format, general, grid, viscalc};
 
 /// Most levels of one hierarchy evaluated (Desktop has no such limit; deeper levels are rare;
 /// the renderers draw as many, `MAX_MATRIX_LEVELS` in `crates/render/src/tables.rs`).
@@ -365,12 +365,15 @@ fn reason(f: Fail) -> String {
 /// the visual's outer `filters`: `[{rows, columns, data}]` where `rows` / `columns` count the
 /// leading row / column fields kept and `data` has one row per member combination, with a cell
 /// per visual field (null under the dropped grouping fields). The leaf level (every field) is
-/// the visual's own `data.rows` and is not repeated. `Err` carries why a level failed.
+/// the visual's own `data.rows` and is not repeated. With `rest`, a level's rows past the row
+/// limit go under [`viscalc::REST_ROWS`] beside its `data`, for the visual calculations. `Err`
+/// carries why a level failed.
 pub(super) fn levels(
     ctx: &mut Ctx<'_>,
     v: &Visual,
     is_group: &[bool],
     filters: &[Item],
+    rest: bool,
 ) -> Result<Value, String> {
     let rows = group_fields(v, is_group, "Rows");
     let cols = group_fields(v, is_group, "Columns");
@@ -382,14 +385,21 @@ pub(super) fn levels(
                 continue;
             }
             let kept: Vec<usize> = rows.iter().take(r).chain(cols.iter().take(c)).copied().collect();
-            let data: Vec<Value> = if kept.is_empty() {
+            let (data, more) = if kept.is_empty() {
                 // the grand total: Desktop's total row context (as a table's)
                 let t = general::totals(ctx, v, filters).map_err(reason)?;
-                vec![Value::Array(t.iter().map(super::out_json).collect())]
+                (
+                    vec![Value::Array(t.iter().map(super::out_json).collect())],
+                    Vec::new(),
+                )
             } else {
-                level_rows(ctx, v, is_group, &kept, filters)?
+                level_rows(ctx, v, is_group, &kept, filters, rest)?
             };
-            out.push(json!({"rows": r, "columns": c, "data": data}));
+            let mut level = json!({"rows": r, "columns": c, "data": data});
+            if !more.is_empty() {
+                level[viscalc::REST_ROWS] = Value::Array(more);
+            }
+            out.push(level);
         }
     }
     Ok(Value::Array(out))
@@ -397,14 +407,15 @@ pub(super) fn levels(
 
 /// The rows of `v` evaluated with only the grouping fields `kept` (the others dropped, its
 /// values in each kept member's filter context), one cell per visual field (null under the
-/// dropped grouping fields).
+/// dropped grouping fields); beside them, with `rest`, the rows past the row limit.
 fn level_rows(
     ctx: &mut Ctx<'_>,
     v: &Visual,
     is_group: &[bool],
     kept: &[usize],
     filters: &[Item],
-) -> Result<Vec<Value>, String> {
+    rest: bool,
+) -> Result<(Vec<Value>, Vec<Value>), String> {
     let width = v.fields.len();
     let keep: Vec<bool> = (0..width)
         .map(|i| !is_group.get(i).copied().unwrap_or(false) || kept.contains(&i))
@@ -421,25 +432,28 @@ fn level_rows(
         ignored: Vec::new(),
     };
     let rules = format::Rules::of(&pv, None);
-    let d = finish_data(ctx, &pv, grid, &[], &plan, &rules, Vec::new(), &[]);
+    let d = finish_data(ctx, &pv, grid, &[], &plan, &rules, Vec::new(), &[], rest);
     // back to the visual's columns
     let at: Vec<usize> = (0..width)
         .filter(|i| keep.get(*i).copied().unwrap_or(false))
         .collect();
-    Ok(d.get("rows")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|row| {
-            let mut full = vec![Value::Null; width];
-            for (j, x) in row.as_array().into_iter().flatten().enumerate() {
-                if let Some(slot) = at.get(j).and_then(|i| full.get_mut(*i)) {
-                    *slot = x.clone();
+    let widen = |key: &str| -> Vec<Value> {
+        d.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                let mut full = vec![Value::Null; width];
+                for (j, x) in row.as_array().into_iter().flatten().enumerate() {
+                    if let Some(slot) = at.get(j).and_then(|i| full.get_mut(*i)) {
+                        *slot = x.clone();
+                    }
                 }
-            }
-            Value::Array(full)
-        })
-        .collect())
+                Value::Array(full)
+            })
+            .collect()
+    };
+    Ok((widen("rows"), widen(viscalc::REST_ROWS)))
 }
 
 /// The category rows of Gantt `v` (`data.subtotals`, as a matrix's): for each level of its
@@ -456,7 +470,7 @@ pub(super) fn gantt_levels(
     let mut out = Vec::new();
     for k in 1..=cats.len().min(3) {
         let kept: Vec<usize> = cats.iter().take(k).copied().collect();
-        let data = level_rows(ctx, v, is_group, &kept, filters)?;
+        let (data, _) = level_rows(ctx, v, is_group, &kept, filters, false)?;
         out.push(json!({"rows": k, "columns": 0, "data": data}));
     }
     Ok(Value::Array(out))

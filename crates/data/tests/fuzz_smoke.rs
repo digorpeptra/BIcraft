@@ -119,6 +119,129 @@ fn m_evaluate() {
     smoke::run("m_evaluate", &seeds, dict, 3000, exercise);
 }
 
+/// A PDF file of `objs` (object 1 first) with a classic cross-reference; `root` is the catalog.
+fn pdf_file(objs: &[Vec<u8>], root: usize) -> Vec<u8> {
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root {root} 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+fn pdf_stream(extra: &str, data: &[u8]) -> Vec<u8> {
+    let mut v = format!("<< /Length {} {extra} >>\nstream\n", data.len()).into_bytes();
+    v.extend_from_slice(data);
+    v.extend_from_slice(b"\nendstream");
+    v
+}
+
+/// A one-page file: `content` (Flate-compressed when `flate`) with the font `font` as F1.
+fn pdf_page(content: &[u8], font: &str, flate: bool, extra: &[Vec<u8>]) -> Vec<u8> {
+    let stream = if flate {
+        pdf_stream(
+            "/Filter /FlateDecode",
+            &miniz_oxide::deflate::compress_to_vec_zlib(content, 6),
+        )
+    } else {
+        pdf_stream("", content)
+    };
+    let mut objs = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /X1 6 0 R >> >> >>".to_vec(),
+        stream,
+        font.as_bytes().to_vec(),
+    ];
+    objs.extend(extra.iter().cloned());
+    pdf_file(&objs, 1)
+}
+
+/// The PDF reader (`Pdf.Tables`) over mutated files: `Err` or pages and their tables, never a
+/// panic or a hang.
+fn pdf_exercise(data: &[u8]) {
+    let caps = bicraft_data::pdf::Caps {
+        max_ops: 200_000,
+        max_stream_bytes: 1 << 20,
+        max_total_bytes: 4 << 20,
+        max_glyphs: 100_000,
+        max_cmap_entries: 100_000,
+        ..bicraft_data::pdf::Caps::default()
+    };
+    if let Ok(pages) = bicraft_data::pdf::pages(data, &caps, 1, None) {
+        let _ = bicraft_data::pdf::tables(&pages, true);
+    }
+}
+
+#[test]
+fn pdf_read() {
+    let simple = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [65 /eacute /f_i] >> >>";
+    let table = b"BT /F1 10 Tf 72 700 Td (Name) Tj 128 0 Td (Amount) Tj ET\n\
+        BT /F1 10 Tf 72 686 Td [(Ap) -20 (ple)] TJ 14 TL T* (A\\101\\(\\)) ' ET /X1 Do\n\
+        q 1 0 0 1 5 5 cm BI /W 1 /H 1 ID \x00 EI Q\n\
+        70 680 60 30 re 130 680 60 30 re S 70 695 m 190 695 l 190 650 l h f 10 10 m 20 20 30 30 40 40 c S";
+    let cmap = b"begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange\n\
+        1 beginbfchar <0003> <0048> endbfchar 1 beginbfrange <0010> <0012> [<0061> <0062> <0063>] endbfrange endcmap";
+    let type0 = "<< /Type /Font /Subtype /Type0 /BaseFont /S /Encoding /Identity-H /DescendantFonts [<< /Subtype /CIDFontType2 /W [3 [600] 16 18 500] >>] /ToUnicode 7 0 R >>";
+    let form = pdf_stream(
+        "/Type /XObject /Subtype /Form /Matrix [1 0 0 1 0 -20]",
+        b"BT /F1 9 Tf 72 600 Td (Form) Tj ET",
+    );
+    let seeds = vec![
+        pdf_page(table, simple, false, std::slice::from_ref(&form)),
+        pdf_page(table, simple, true, std::slice::from_ref(&form)),
+        pdf_page(
+            b"BT /F1 10 Tf 72 700 Td <000300100011> Tj ET",
+            type0,
+            true,
+            &[form, pdf_stream("", cmap)],
+        ),
+    ];
+    for s in &seeds {
+        assert!(bicraft_data::pdf::pages(s, &bicraft_data::pdf::Caps::default(), 1, None).is_ok());
+    }
+    let dict: &[&[u8]] = &[
+        b" 0 obj",
+        b" 0 R",
+        b"stream\n",
+        b"endstream",
+        b"<<",
+        b">>",
+        b"[[[[",
+        b"/Filter /FlateDecode",
+        b"/Kids [3 0 R 2 0 R]",
+        b"/Length 99999",
+        b" Tj ",
+        b" TJ ",
+        b" Tf ",
+        b" Do ",
+        b" q ",
+        b" cm ",
+        b" re S ",
+        b" l h f ",
+        b"beginbfrange",
+        b"<0000> <FFFF>",
+        b"xref\n0 1\n",
+        b"startxref\n",
+    ];
+    smoke::run("pdf_read", &seeds, dict, 3000, pdf_exercise);
+}
+
 // ------------------------------------------------------------------------------------------------
 // Deterministic mutation engine. The same block is copied into every crate's `tests/fuzz_smoke.rs`
 // (crates cannot share test code without a new crate); keep the copies identical. See

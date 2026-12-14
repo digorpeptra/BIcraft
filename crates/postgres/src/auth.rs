@@ -1,6 +1,7 @@
 //! Password authentication of PostgreSQL (PostgreSQL documentation, "Password Authentication"
 //! and "SASL Authentication"): SCRAM-SHA-256 (RFC 5802 and RFC 7677, without channel binding),
-//! the older md5 exchange, and the password in clear text (sent only inside TLS).
+//! the older md5 exchange, and the password in clear text (sent only inside TLS). Vertica's
+//! servers also ask for a SHA-512 hash ([`sha512_password`]).
 //!
 //! The SCRAM client checks the server's signature, so a server that does not know the password's
 //! verifier is refused. The password is used as its UTF-8 bytes, without SASLprep normalisation:
@@ -27,6 +28,25 @@ pub fn md5_password(user: &str, password: &str, salt: [u8; 4]) -> String {
     let mut outer = inner.into_bytes();
     outer.extend_from_slice(&salt);
     format!("md5{:x}", md5::compute(outer))
+}
+
+fn sha512_hex(data: &[u8]) -> String {
+    digest::digest(&digest::SHA512, data)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Vertica's SHA-512 answer (its authentication codes `65536` and `66048`; vertica-python,
+/// `password.py`): `sha512` and the hex SHA-512 of (the hex SHA-512 of the password and the
+/// user's 16-byte salt) and the 4-byte salt of the request.
+pub fn sha512_password(password: &str, user_salt: &[u8], salt: [u8; 4]) -> String {
+    let mut inner = password.as_bytes().to_vec();
+    inner.extend_from_slice(user_salt);
+    let mut outer = sha512_hex(&inner).into_bytes();
+    outer.extend_from_slice(&salt);
+    format!("sha512{}", sha512_hex(&outer))
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -239,6 +259,16 @@ mod tests {
         assert_eq!(
             md5_password("u", "secret", [1, 2, 3, 4]),
             "md5dffd2564502f75393b3854e1532b9fa6"
+        );
+    }
+
+    #[test]
+    fn sha512_answer() {
+        // "sha512" + sha512(hex sha512("secret" + user salt) + salt), computed with sha512sum
+        let a = sha512_password("secret", b"0123456789abcdef", [1, 2, 3, 4]);
+        assert_eq!(
+            a,
+            "sha5127cbcbab05357262560bce9b2634bf6a666abc2c534bc89a6acdc871eed1573920ab906fbe2361794bf18d8c176d9c4ee97c327072d29866003bd6c9f841f224c"
         );
     }
 }

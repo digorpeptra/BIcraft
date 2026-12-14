@@ -621,8 +621,9 @@ difference is the shell's.
 | Matrix +/− and Expand / Collapse > Selection, Entire level, All | ✅ | ✅ | page.html: the +/- buttons and the menu's Expand / Collapse entries (Selection from a member's +/-) |
 | Drillthrough (right click > Drill through, Drillthrough buttons, Back) | ✅ | ✅ | page.html: the menu's Drill through to each page; cross-report: the other report opens in a tab and is filtered, in `bicraft-cli view` the viewer opens it in its session (a viewer that cannot says which report to open; docs/view-snapshot.md "Cross-report drillthrough") |
 | Show as a table, See records (right click on a point) | ✅ | ✅ | page.html: the menu's entries (`show_table`, `records` in a dialog) |
-| Report-page tooltips (the page drawn small under the pointer) | ✅ | ✅ | page.html: the tooltip page drawn by the server (`GET api/drawn/<page>`) after `view.interact tooltip`, kept per point until the state changes; not in a served workspace's viewer (default tooltip) |
+| Report-page tooltips (the page drawn small under the pointer) | ✅ | ✅ | page.html: the tooltip page drawn by the server (`GET api/drawn/<page>`) after `view.interact tooltip`, kept per point until the state changes; a served workspace's viewer too (`GET …/view/api/drawn/<page>?v=<view>`, the view's own snapshot) |
 | View as (Modeling › Security › View as: None, Other user, roles, OK; "Now viewing as" banner, Stop viewing) | ✅ | ✅ | not in page.html; `view.interact` view_as, view state (docs/view-snapshot.md "View as"); readers too (`crates/ui/src/tests/view_as_ui_tests.rs`) |
+| Banner of the server's model roles (a reader under `model_roles`: "Model roles applied by the server: N", lock icon, no way to lift them, announced once, focusable) | ✅ | ✅ | page.html too (`renderRoles`, its own polite live region); from the snapshot's `view.model_roles` (docs/auth.md "Model roles"); `crates/ui/src/tests/view_as_ui_tests.rs` |
 | Bookmarks, matrix points, scatter/waterfall/ribbon points | ❌ | ❌ | not in page.html either (gaps.md G29) |
 
 ### Model tab
@@ -697,17 +698,25 @@ difference is the shell's.
   recovers.
 - Keyboard reservation: New is Alt+N instead of Ctrl+N, shown in its tooltip and palette row
   ("Keyboard in the browser").
-- Exports (M11.21): Export to PDF, Render to PNG and a visual's Export data write their file in
-  the server workspace under the name typed (`report.export_pdf`, `report.render`,
-  `visual.export_data`, with the server's path rules for `out`), then hand it to the user as a
-  download: the shell's `Shell::download` clicks a link to the workspace's file route
-  (`GET /w/<ws>/files/<path>`, `Content-Disposition: attachment`, streamed with no size cap of
-  its own; the export commands bound what they write: 500 pages, 150,000 rows). The desktop
-  writes where its Save dialog says, with no download. File › Export › Print runs
-  `report.print` with `out` = `<file>-print.pdf` in the workspace (nothing is launched on a
-  server), then `Shell::print` fetches that file, shows it as an `application/pdf` blob in a
-  hidden frame and calls the frame's `print()` once it loads: the browser's print dialog (its
-  own PDF viewer prints); when the fetch or the frame fails, the file is downloaded instead.
+- Exports (M11.21, G53): a visual's Export data and File › Export's Export to PDF, Print, Render
+  to PNG, Document the model, Convert and Redact a copy ask for no file name: on `bicraft-cli serve`
+  (`Shell::view_exports`) the app sends them as `Request::Export` to the tab's view, the server
+  runs `visual.export_data`, `report.export_pdf`, `report.render`, `model.document`, a
+  conversion or a redacted copy of the saved file under that view's own state (its slicers, View as, a reader's
+  model roles) and offers the file to that view only, and the shell fetches it
+  (`GET …/api/download/<id>?v=<view>` with the view's token, 64 MB at most) and saves it as a
+  download through a `blob:` link, all in Rust over `web_sys` (no handwritten script): readers
+  export as editors do, within the report's Export data setting, and nothing is written into
+  the workspace ([server-mode.md](server-mode.md), "Exports from the viewer"). Print's PDF is
+  shown as an `application/pdf` blob in a hidden frame whose `print()` runs once it loads (the
+  browser's print dialog; downloaded when the frame cannot be set up). Convert and Redact a
+  copy download a PBIX, a PBIT or, for a project, a ZIP of its folder. A reader under model
+  roles gets no model documentation, no converted file and no redacted copy (each holds what
+  its roles hide), told why. A refusal is said in the dialog, translated. Save a copy as still
+  writes its file in the server workspace under the name typed, with the server's path rules,
+  and makes it the open file, so it is an editor's and is not a download. The browser without a server
+  view and the desktop keep their former paths: the desktop writes where its Save dialog says,
+  and its Print opens the PDF in the operating system's PDF application.
 - Insert › Image and the page format's images (M11.20): no file dialog, so the image is one of
   the server workspace's image files (uploaded with `PUT /w/<id>/files/<file>`), picked in a list
   and read by the server under the workspace's path rules (`image.add {path}`); on `bicraft-cli view`

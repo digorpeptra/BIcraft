@@ -12,7 +12,8 @@ fn flat(n_groups: usize, n_x: usize) -> Layout {
     }
 }
 
-/// Points are grouped by the group cells, sorted by X (numbers, then text) and cut at 52.
+/// Points are grouped by the group cells, sorted by X (numbers, then text), and past 53 X values
+/// in the whole visual sampled to 53 evenly spaced ones.
 #[test]
 fn points_are_grouped_sorted_and_capped() {
     let mut rows = vec![
@@ -36,8 +37,15 @@ fn points_are_grouped_sorted_and_capped() {
         Some(vec![json!([null, 5]), json!([3, 4])])
     );
     let c = pts.get(&key_of([json!("C")].iter())).cloned().unwrap_or_default();
-    assert_eq!(c.len(), 52);
-    assert_eq!(c.last(), Some(&json!([51, 51])));
+    let all: std::collections::HashSet<String> = pts.values().flatten().map(|p| p[0].to_string()).collect();
+    assert_eq!(all.len(), 53, "the visual keeps 53 X values: {all:?}");
+    // C's kept points still run from its start to its end, with no gap wider than two steps
+    let xs: Vec<i64> = c.iter().filter_map(|p| p[0].as_i64()).collect();
+    assert!(
+        xs.len() < 60 && xs.first() <= Some(&1) && xs.last() >= Some(&58),
+        "{xs:?}"
+    );
+    assert!(xs.windows(2).all(|w| (1..=2).contains(&(w[1] - w[0]))), "{xs:?}");
     // a failed evaluation is the reason
     let e = points_by_group(&json!({"status": "unsupported", "reason": "why"}), &flat(1, 1)).unwrap_err();
     assert_eq!(e, "why");

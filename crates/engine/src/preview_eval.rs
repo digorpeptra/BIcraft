@@ -288,6 +288,24 @@ fn compare_vals(a: &V, b: &V) -> Result<Ordering, Fail> {
     })
 }
 
+/// Whether DAX's `a op b` holds as the evaluator's operators compute it (`op` one of `=`, `==`,
+/// `<>`, `<`, `<=`, `>`, `>=`); `None` for another operator or a comparison that fails.
+pub(super) fn compares(op: &str, a: &V, b: &V) -> Option<bool> {
+    if op == "==" {
+        return strictly_equal(a, b).ok();
+    }
+    let o = compare_vals(a, b).ok()?;
+    Some(match op {
+        "=" => o == Ordering::Equal,
+        "<>" => o != Ordering::Equal,
+        "<" => o == Ordering::Less,
+        "<=" => o != Ordering::Greater,
+        ">" => o == Ordering::Greater,
+        ">=" => o != Ordering::Less,
+        _ => return None,
+    })
+}
+
 /// DAX `==`: blank equals only blank.
 fn strictly_equal(a: &V, b: &V) -> Result<bool, Fail> {
     if a.is_blank() || b.is_blank() {

@@ -1,6 +1,9 @@
 //! MySQL column types → the M types the connector gives a column, and the values of a text row
 //! → [`RemoteValue`]s.
 //!
+//! A text column's collation comes from `information_schema.COLUMNS` ([`collated`]): a result's
+//! column descriptions give the collation the values were sent in, not the column's.
+//!
 //! A column is known by its column definition (MySQL Source Code Documentation,
 //! `enum_field_types` and the *Column Definition Flags*): the type code, the `UNSIGNED` and
 //! `BINARY` flags, the collation id (63 is binary: bytes, not text) and the length (the display
@@ -172,6 +175,30 @@ pub fn column(c: &Column, o: ReadOptions) -> RemoteColumn {
         ty,
         comparable,
         padded_text,
+        binary_collation: None,
+    }
+}
+
+/// The text column `c` as MySQL compares it under its character set `charset` and collation
+/// `collation` (from `information_schema.COLUMNS`), utf8mb4 only (every value BIcraft sends is
+/// a utf8mb4 literal, which converts to the column's character set without loss only there):
+/// `utf8mb4_0900_bin` (MariaDB's `utf8mb4_nopad_bin`), `NO PAD`, compares the bytes, so
+/// exactly; `utf8mb4_bin`, `PAD SPACE`,
+/// the bytes up to trailing spaces ([`RemoteColumn::padded_text`]); any other utf8mb4
+/// collation, whose comparison may ignore case, accents or trailing spaces, exactly up to
+/// trailing spaces under an explicit `COLLATE utf8mb4_bin` ([`RemoteColumn::binary_collation`])
+/// (MySQL Reference Manual, *The binary Collation Compared to _bin Collations*, *Trailing
+/// Space Handling in Comparisons*, *Collation Coercibility in Expressions*). Other character
+/// sets leave the column as it is.
+pub fn collated(c: &mut RemoteColumn, charset: &str, collation: &str) {
+    if c.ty != RemoteType::Text || !charset.eq_ignore_ascii_case("utf8mb4") {
+        return;
+    }
+    let collation = collation.to_ascii_lowercase();
+    match collation.as_str() {
+        "utf8mb4_0900_bin" | "utf8mb4_nopad_bin" => c.comparable = true,
+        "utf8mb4_bin" => c.padded_text = true,
+        _ => c.binary_collation = Some("utf8mb4_bin"),
     }
 }
 
@@ -721,5 +748,43 @@ mod tests {
             d(Kind::Text, "{\"a\": 1}").unwrap(),
             RemoteValue::Text("{\"a\": 1}".into())
         );
+    }
+
+    /// The collations `information_schema.COLUMNS` gives a utf8mb4 text column: `NO PAD`
+    /// binary ones compare exactly, `PAD SPACE` binary ones up to trailing spaces, others under
+    /// an explicit `utf8mb4_bin`; other character sets and other types stay as they are.
+    #[test]
+    fn utf8mb4_collations_say_how_text_compares() {
+        let text = || RemoteColumn {
+            name: "r".into(),
+            ty: RemoteType::Text,
+            comparable: false,
+            padded_text: false,
+            binary_collation: None,
+        };
+        let of = |charset: &str, collation: &str| {
+            let mut c = text();
+            collated(&mut c, charset, collation);
+            (c.comparable, c.padded_text, c.binary_collation)
+        };
+        assert_eq!(of("utf8mb4", "utf8mb4_0900_bin"), (true, false, None));
+        assert_eq!(of("UTF8MB4", "utf8mb4_nopad_bin"), (true, false, None));
+        assert_eq!(of("utf8mb4", "utf8mb4_bin"), (false, true, None));
+        for ci in ["utf8mb4_0900_ai_ci", "utf8mb4_general_ci", "utf8mb4_0900_as_cs"] {
+            assert_eq!(of("utf8mb4", ci), (false, false, Some("utf8mb4_bin")), "{ci}");
+        }
+        for other in [
+            ("utf8mb3", "utf8mb3_bin"),
+            ("latin1", "latin1_bin"),
+            ("latin1", "latin1_swedish_ci"),
+        ] {
+            assert_eq!(of(other.0, other.1), (false, false, None), "{other:?}");
+        }
+        let mut number = RemoteColumn {
+            ty: RemoteType::Int64,
+            ..text()
+        };
+        collated(&mut number, "utf8mb4", "utf8mb4_general_ci");
+        assert_eq!(number.binary_collation, None);
     }
 }

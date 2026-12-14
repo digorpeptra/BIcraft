@@ -96,8 +96,12 @@ ticked); the renderer does the same. An `L` literal (BIcraft's earlier files) re
 The preview evaluates the visual without its sparklines, then, per sparkline, one flat table of
 the visual's grouping columns (a table's columns; a matrix's row and column fields), the X axis
 and the measure, under the visual's filters. Each data row gets the points of its group:
-`{"sparkline": [[x, y], …]}`, sorted by X (numbers by value, text, so ISO dates, as text), at
-most 52 (the first ones). An X column with a model sort-by column (`sortByColumn`: a month name
+`{"sparkline": [[x, y], …]}`, sorted by X (numbers by value, text, so ISO dates, as text). Past
+53 X values in the visual (all its groups together), 53 are kept, spread evenly: the k-th of 0
+to 52 is the value at round(k × (N − 1) / 52) of the N values in order, the first and the last
+included, the same values for every row, total and subtotal, as Desktop draws them ("Seen in
+Desktop (2.160.1233.0, 2026-12-13)" below; until then BIcraft kept each row's first 52). An X
+column with a model sort-by column (`sortByColumn`: a month name
 sorted by the month number) is sorted by that column instead, as the visual's own rows and axes
 are: the flat table also holds the sort-by column (once, when it is already one of its fields),
 which orders the points and is not shown (2026-11-28). The total row gets the points of
@@ -117,8 +121,13 @@ it asks for, the Total row's and a matrix's subtotals' cells too. A sparkline co
 seven text heights wide and is never summed. Each cell has its own Y range. A line whose every X
 in the column (rows, totals and subtotals) is a number or a date (an ISO text, as its OLE serial)
 puts each point at its X on the column's range, from the smallest X to the largest, so cells
-share one X scale as in Desktop ("Seen in Desktop" below; one X in the whole column: the middle);
-a text X axis, and a column sparkline, spread their points evenly over the cell.
+share one X scale as in Desktop ("Seen in Desktop" below; one X in the whole column: the middle).
+A text X axis places each point at its value's place among the column's X values (every cell's
+values in their order, the first at the left, the last at the right), so a row with only some of
+them draws where those values stand. A column sparkline places its columns the same way, the
+first column's left at the box's left and the last one's right at its right, each 0.8 of the
+box's share of one X value and at least 1.6 px wide (2026-12-13, "Seen in Desktop (2.160.1233.0,
+2026-12-13)" below; they were spread evenly over the cell before).
 
 Each point of a cell (rows and Total row) has a tooltip in the page's hit map, so the app shows
 it under the pointer: the X axis's name and the point's X, the values' name and the point's
@@ -126,7 +135,9 @@ value (the data column's `x_name`, the X columns' names, and `y_name`, the measu
 name such as "Sum of Amount"), both written with the default formats. A point's region is a
 strip of the cell's height from halfway to the point before to halfway to the next; a click
 there selects the row, as a click beside the sparkline does (2026-11-28). Desktop's own point
-tooltip has not been looked at.
+tooltip was not reached: on 2026-12-13 the pointer moved onto a point through the DevTools
+protocol (two moves, then 2.5 s) showed no tooltip text in the report page's DOM, only the
+cells' accessibility hints.
 
 **No shared Y scale.** Each cell keeps its own Y range, as Desktop draws it ("Seen in
 Desktop"). The public schemas BIcraft reads have no property for a Y scale shared across rows:
@@ -135,13 +146,46 @@ the `SparklineData` expression of `semanticQuery` 1.0.0–1.4.0 holds `Measure`,
 object `chartType`, `dataColor`, `markerColor`, `markerShape`, `markerSize`, `markers` and
 `strokeWidth` only; BIcraft adds none of its own.
 
-**`ApplyCalculationGroupTo` is written and read, not evaluated.** The preview evaluates the
-measure once per X value under the visual's filters, a calculation group's selection included,
-which applies a calculation item to each point (`Point`). What `Sparkline` (the calculation
-group over the whole sparkline) changes in the values is not stated by the documentation or the
-schema ("the granularity of the sparkline measure in the calculation group evaluation"), and the
-query Desktop sends for it has not been observed, so BIcraft does not guess it: a file with
-`Sparkline` is drawn with the per-point values.
+**`ApplyCalculationGroupTo`.** The preview evaluates the measure once per X value under the
+visual's filters, a calculation group's selection included, which applies a calculation item to
+each point (`Point`), as Desktop draws it. With `Sparkline`, or no `ApplyCalculationGroupTo`
+written (the schema's default, the whole sparkline), Desktop draws no sparkline when a filter of
+the visual selects a calculation item: the whole visual shows an error saying the sparklines
+cannot be shown because of a calculation group, with a button that converts them to individual
+values; with no item selected it draws them as usual ("Seen in Desktop (2.160.1233.0,
+2026-12-13)"). The preview does the same: such a visual's data is the error
+`{"status": "error", "error": {"kind": "sparkline_calculation_group", "name": <sparkline>}}`,
+which the renderer draws as the visual's error state in BIcraft's own words (`ui.strings`
+`visual_error`, `visual_error_sparkline_group`).
+
+### Seen in Desktop (2.160.1233.0, 2026-12-13)
+
+`cargo xtask oracle-gen charts` (pages Spark, CalcGroup and Checks) opened in Power BI Desktop
+2.160.1233.0 (Store, French UI); the drawn shapes (each sparkline an SVG, its line a path, its
+columns rectangles) read from the report page's DOM with `tools/render-oracle/geometry.mjs`.
+
+- **Past 52 points.** A table whose Long row has 60 days and Short row days 21 to 30: Desktop
+  draws 53 points in Long, its first and last day included, leaving out the 5th, 14th, 22nd,
+  30th, 39th, 47th and 56th days, and 8 points in Short (its 22nd and 30th days left out), on
+  the X range of all 60 days; the Total row keeps the same 53 days. A table of 100 days kept 53:
+  the value at round(k × 99 / 52) for k = 0 to 52, as it did round(k × 59 / 52) of 60. So the
+  sample is taken over the visual's X values, not per row.
+- **A text X axis.** Full has the letters a to h and Mid only c, d and e: Mid's line points
+  stand exactly where Full's c, d and e stand (slots 2, 3 and 4 of 8, from 4 px to the
+  sparkline's width less 4 px), not spread over the cell. The Total row has all eight.
+- **Column sparklines.** On the letters, eight columns 10.2 px wide in a 102 px sparkline, the
+  first starting at its left edge and the last ending at its right edge (0.8 of 102 / 8); Mid's
+  three in Full's slots c, d and e. On the 60 days, 1.6 px columns at their days on the X range
+  of all the days (the first at the left edge, the last ending at the right edge), Short's eight
+  in the slots of days 21 to 29; columns rise from zero (Long's negative last day goes down).
+  The 1.6 px width is wider than 0.8 of a day's share (1.2 px): BIcraft reads it as a floor.
+- **A calculation group.** A model with a calculation group whose item multiplies the measure
+  by ten after 10 January, selected by a page filter: with `ApplyCalculationGroupTo: "Point"`
+  the sparkline steps up after that day and the value column is the row's total times ten; with
+  `"Sparkline"` and with none written, the visual draws no data, only an error state saying the
+  sparklines cannot be shown because of a calculation group, with a Convert button to individual
+  values. The same `"Sparkline"` table on a page without the filter draws its sparklines.
+- **Point tooltip.** Not reached by moving the pointer through the DevTools protocol (above).
 
 ### Seen in Desktop (2.159.1231.0, 2026-11-23)
 

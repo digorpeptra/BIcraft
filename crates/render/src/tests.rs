@@ -3819,3 +3819,170 @@ fn two_digit_labels_fit_a_column_seven_pixels_wider() {
         "{t:?}"
     );
 }
+
+/// A five-region column chart, `w` × `h`, with the given format, as a decoded image.
+fn region_columns(
+    w: f64,
+    h: f64,
+    labels: [&str; 5],
+    vals: [f64; 5],
+    format: Value,
+) -> (tiny_skia::Pixmap, f32) {
+    let rows: Vec<Value> = labels.iter().zip(vals).map(|(l, v)| json!([l, v])).collect();
+    let v = json!([{"name": "c", "type": "clusteredColumnChart", "x": 0, "y": 0, "width": w, "height": h,
+        "data": data(json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                            {"name": "Total", "role": "Y", "kind": "measure"}]), json!(rows)),
+        "format": format}]);
+    let img = render(&snap(v));
+    (tiny_skia::Pixmap::decode_png(&img.png).unwrap(), img.scale)
+}
+
+/// A coloured (bar) pixel, not a grey of the axes, gridlines or scroll bar.
+fn is_bar(p: tiny_skia::PremultipliedColorU8) -> bool {
+    let (r, g, b) = (p.red(), p.green(), p.blue());
+    r.max(g).max(b) - r.min(g).min(b) > 60
+}
+
+/// A grey pixel that is not the white page.
+fn is_grey(p: tiny_skia::PremultipliedColorU8) -> bool {
+    let (r, g, b) = (p.red(), p.green(), p.blue());
+    r.max(g).max(b) - r.min(g).min(b) < 8 && r < 250
+}
+
+const REGIONS: [&str; 5] = ["A", "B", "C", "D", "E"];
+
+/// Power BI Desktop 2.160.1151.0 (2026-12-04): a small column chart with both axes hidden draws
+/// a darker scroll bar thumb (about #707070) than the light one beside an axis.
+#[test]
+fn a_column_chart_without_axes_scrolls_with_a_dark_thumb() {
+    let hidden = json!({"x_axis": {"show": false}, "y_axis": {"show": false}, "title": {"show": false}});
+    let (pm, s) = region_columns(92.0, 40.0, REGIONS, [30.0, 50.0, 70.0, 60.0, 40.0], hidden);
+    // the scroll bar is the grey band under the columns: its darkest grey is the thumb, its
+    // lightest the track
+    let greys: Vec<u8> = (0..pm.height())
+        .flat_map(|y| (0..pm.width()).map(move |x| (x, y)))
+        .filter_map(|(x, y)| pm.pixel(x, y).filter(|p| is_grey(*p)).map(|p| p.red()))
+        .collect();
+    let thumb = greys.iter().copied().min();
+    let track = greys.iter().copied().max();
+    assert!(
+        thumb.zip(track).is_some_and(|(a, b)| a + 40 < b),
+        "{thumb:?} {track:?} (scale {s})"
+    );
+    // darker than the thumb drawn beside an axis (#C4C4C4)
+    assert!(thumb.is_some_and(|t| t < 0xa0), "{thumb:?}");
+}
+
+/// Power BI Desktop 2.160.1233.0 (2026-12-13, `oracle-gen charts`, page Bare; docs/render.md
+/// "Categories"): a column chart with both axes and the title hidden puts its plot's top 14 px
+/// below the visual's top at every size, and its bottom 6 px above the visual's bottom, or 6 px
+/// above its 10 px scroll bar, which ends 5 px above the bottom. Each row: the visual's width and
+/// height, then the tallest column's top and the columns' bottom Desktop drew (values 40, 60,
+/// 100, 80, 20, so the tallest reaches the plot's top).
+const BARE_PLOTS: [(f64, f64, f32, f32); 6] = [
+    (92.0, 40.0, 14.0, 19.0),
+    (140.0, 40.0, 14.0, 34.0),
+    (184.0, 80.0, 14.0, 74.0),
+    (200.0, 150.0, 14.0, 144.0),
+    (300.0, 200.0, 14.0, 194.0),
+    (92.0, 60.0, 14.0, 39.0),
+];
+
+#[test]
+fn a_column_chart_without_axes_has_desktops_plot_top_and_bottom() {
+    let hidden = json!({"x_axis": {"show": false}, "y_axis": {"show": false}, "title": {"show": false}});
+    for (w, h, top, bottom) in BARE_PLOTS {
+        let (pm, s) = region_columns(w, h, REGIONS, [40.0, 60.0, 100.0, 80.0, 20.0], hidden.clone());
+        let rows: Vec<u32> = (0..pm.height())
+            .filter(|&y| (0..pm.width()).any(|x| pm.pixel(x, y).is_some_and(is_bar)))
+            .collect();
+        let got = rows
+            .first()
+            .zip(rows.last())
+            .map(|(a, b)| (*a as f32 / s, (*b + 1) as f32 / s));
+        assert!(
+            got.is_some_and(|(a, b)| (a - top).abs() <= 1.0 && (b - bottom).abs() <= 1.0),
+            "{w} × {h}: columns from {got:?}, Desktop {top} to {bottom}"
+        );
+    }
+    // the 92 × 40 visual keeps its four columns
+    let (pm, _) = region_columns(92.0, 40.0, REGIONS, [40.0, 60.0, 100.0, 80.0, 20.0], hidden);
+    let mut runs = 0;
+    let mut inside = false;
+    for x in 0..pm.width() {
+        let bar = (0..pm.height()).any(|y| pm.pixel(x, y).is_some_and(is_bar));
+        if bar && !inside {
+            runs += 1;
+        }
+        inside = bar;
+    }
+    assert_eq!(runs, 4, "four of five columns on 92 × 40");
+}
+
+/// Power BI Desktop 2.160.1151.0 (2026-12-04): with both axes hidden a column chart draws no
+/// gridlines.
+#[test]
+fn a_column_chart_without_axes_has_no_gridlines() {
+    let vals = [30.0, 50.0, 100.0, 60.0, 40.0];
+    let red = |show: bool| {
+        let format = json!({"x_axis": {"show": show}, "title": {"show": false},
+            "y_axis": {"show": show, "gridline_color": "#FF0000"},
+            "series_colors": [{"column": 1, "color": "#1060A0"}]});
+        let (pm, _) = region_columns(200.0, 150.0, REGIONS, vals, format);
+        // a gridline on a half pixel blends to pink
+        pm.pixels()
+            .iter()
+            .filter(|p| p.red() > 200 && p.green() < 200 && p.red() - p.green() > 50)
+            .count()
+    };
+    assert!(red(true) > 100, "gridlines beside the axes: {}", red(true));
+    assert_eq!(red(false), 0, "no gridlines without axes");
+}
+
+/// Power BI Desktop 2.160.1151.0 (2026-12-04): with only the value axis hidden, a 200 px column
+/// chart of five regions whose names are turned puts its first column 23 px from the visual's
+/// edge (BIcraft kept 8 px beyond the first name and put it at 32 px).
+#[test]
+fn a_hidden_value_axis_keeps_no_margin_beyond_the_first_category_name() {
+    let names = ["Europe", "Americas", "Asia", "Africa", "Oceania"];
+    let vals = [30.0, 50.0, 70.0, 60.0, 40.0];
+    let first = |format: Value| {
+        let (pm, s) = region_columns(200.0, 150.0, names, vals, format);
+        (0..pm.width())
+            .find(|&x| (0..pm.height()).any(|y| pm.pixel(x, y).is_some_and(is_bar)))
+            .map(|x| x as f32 / s)
+    };
+    let hidden = first(json!({"y_axis": {"show": false}, "title": {"show": false}}));
+    assert!(hidden.is_some_and(|x| (x - 23.0).abs() <= 1.0), "{hidden:?}");
+}
+
+/// A visual whose query fails as a whole (`data.error`: a visual calculation with an error, a
+/// legend with a second value, a calculation group over whole sparklines) draws its error state,
+/// not its data, as Power BI Desktop 2.160.1233.0 shows the whole visual in error
+/// (docs/formats/visual-calculations.md "What Desktop shows"): BIcraft's own words from the UI
+/// strings, the calculation named; the visual's status is `error`.
+#[test]
+fn a_visual_in_error_draws_its_error_state_not_its_data() {
+    let mut d = cat_val();
+    d["error"] = json!({"kind": "visual_calculation", "name": "Running", "reason": "an error in a cell"});
+    let v = json!([{"name": "c", "type": "clusteredColumnChart", "x": 0, "y": 0, "width": 400, "height": 240,
+        "format": {"title": {"show": false}}, "data": d}]);
+    let mut s = snap(v);
+    s["ui"] = json!({"strings_language": "fr", "strings": {
+        "visual_error": "Ce visuel ne peut pas afficher ses données",
+        "visual_error_calculation": "Le calcul visuel {0} contient une erreur."}});
+    let got: Vec<String> = texts(&s).into_iter().map(|r| r.text).collect();
+    let all = got.join(" ");
+    assert!(all.contains("Ce visuel ne peut pas"), "{got:?}");
+    assert!(all.contains("Running"), "{got:?}");
+    assert!(!got.iter().any(|t| t == "North"), "the data is drawn: {got:?}");
+    let img = render(&s);
+    assert_eq!(img.visuals.first().map(|n| n.status), Some("error"));
+    let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+    assert!(!pm.pixels().iter().any(|p| is_bar(*p)), "bars are drawn");
+    // without the error the same data draws its bars
+    let v = json!([{"name": "c", "type": "clusteredColumnChart", "x": 0, "y": 0, "width": 400, "height": 240,
+        "format": {"title": {"show": false}}, "data": cat_val()}]);
+    let pm = tiny_skia::Pixmap::decode_png(&render(&snap(v)).png).unwrap();
+    assert!(pm.pixels().iter().any(|p| is_bar(*p)));
+}

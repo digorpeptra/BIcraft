@@ -259,6 +259,11 @@ pub(crate) fn relationship_autodetect(s: &mut Session, p: &Value) -> Result<Valu
     if chosen.is_empty() {
         return Err("autodetect found no relationship to add".into());
     }
+    add(s, p, chosen, skipped)
+}
+
+/// Adds `chosen` to the model in one edit; the result lists them with their names.
+fn add(s: &mut Session, p: &Value, chosen: Vec<Candidate>, skipped: Vec<Value>) -> Result<Value, String> {
     apply(s, p, move |m| {
         let mut added = Vec::with_capacity(chosen.len());
         for c in &chosen {
@@ -279,4 +284,20 @@ pub(crate) fn relationship_autodetect(s: &mut Session, p: &Value) -> Result<Valu
             "applied": true,
         })))
     })
+}
+
+/// Autodetect after data is loaded (File › Options › Data load, `editor_settings.rs`): the
+/// candidates with a table of `tables` at one end, added. `{added: []}` when there is none.
+pub(crate) fn apply_for_tables(s: &mut Session, tables: &[String]) -> Result<Value, String> {
+    let (found, _) = detect(s)?;
+    let touches = |t: &str| tables.iter().any(|n| n.eq_ignore_ascii_case(t));
+    let chosen: Vec<Candidate> = found
+        .into_iter()
+        .filter(|c| touches(&c.from_table) || touches(&c.to_table))
+        .collect();
+    if chosen.is_empty() {
+        return Ok(json!({"added": []}));
+    }
+    let v = add(s, &json!({}), chosen, Vec::new())?;
+    Ok(json!({"added": v.get("added").cloned().unwrap_or_else(|| json!([]))}))
 }

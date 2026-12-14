@@ -347,6 +347,12 @@ fn data_load_privacy_and_model_pages_run_their_commands() {
     steps(&mut h, 4);
     assert_eq!(last(&h, "model.set"), json!({"auto_date_time": true}));
     assert_eq!(model(&h, "auto_date_time"), json!(true));
+    // the relationship options: the model's editor settings (not set in a new model)
+    assert_eq!(model(&h, "autodetect_relationships"), Value::Null);
+    click_option(&mut h, "Autodetect new relationships after data is loaded");
+    steps(&mut h, 4);
+    assert_eq!(last(&h, "model.set"), json!({"autodetect_relationships": true}));
+    assert_eq!(model(&h, "autodetect_relationships"), json!(true));
     // discourage implicit measures: model.set
     click_option(&mut h, "Discourage implicit measures");
     steps(&mut h, 4);
@@ -355,13 +361,19 @@ fn data_load_privacy_and_model_pages_run_their_commands() {
         json!({"discourage_implicit_measures": true})
     );
     assert_eq!(model(&h, "discourage_implicit_measures"), json!(true));
+    // parallel loading of tables: model.set {parallel_loading}, 0 for the default
+    assert_eq!(model(&h, "parallel_loading"), json!(0));
+    click_option(&mut h, "One table at a time");
+    steps(&mut h, 4);
+    assert_eq!(last(&h, "model.set"), json!({"parallel_loading": 1}));
+    assert_eq!(model(&h, "parallel_loading"), json!(1));
+    click_option(&mut h, "Custom");
+    steps(&mut h, 4);
+    assert_eq!(last(&h, "model.set"), json!({"parallel_loading": 4}));
+    assert!(h.query_by_label("Most tables loaded at once").is_some());
     // the options BIcraft does not apply are listed as such, never as checkboxes
     h.get_by_label("Global options");
-    assert!(h.get_all_by_label("Not applied by BIcraft:").count() >= 2);
-    assert!(
-        h.query_by_role_and_label(egui::accesskit::Role::CheckBox, "Parallel loading of tables")
-            .is_none()
-    );
+    assert!(h.get_all_by_label("Not applied by BIcraft:").count() >= 1);
     // privacy: the Data source settings dialog
     click_option(&mut h, "Data source settings");
     steps(&mut h, 4);
@@ -386,6 +398,8 @@ fn the_new_pages_speak_french() {
         "Confidentialité",
         "Modèle sémantique",
         "Options globales",
+        "Chargement parallèle des tables",
+        "Une table à la fois",
         "Date/heure automatique pour ce fichier",
         "Déconseiller les mesures implicites",
         "Paramètres de source de données",

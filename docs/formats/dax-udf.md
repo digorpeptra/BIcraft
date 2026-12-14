@@ -51,7 +51,25 @@ mutual; no overloading.
 - Call sites: the DAX binder knows the model's functions. A call with fewer arguments than the
   rightmost parameter without a default, or more than the parameters, is
   `wrong-argument-count`; a table where a scalar parameter is declared, or a scalar where a
-  `Table`/`…Ref` parameter is, is `argument-type`.
+  `Table` parameter is, is `argument-type`.
+- Reference parameters: Learn says the `…Ref` types are references to a column, a measure, a
+  table or a calendar, always passed `expr`, and gives no rule for other arguments. BIcraft takes
+  that literally: the argument must be a reference of the declared kind *written as such*, since
+  it is inlined into the body as written. Any other argument is `argument-type`, whose message
+  names the parameter, what it takes and what it got:
+
+  | Type | Accepts | Refused (examples) |
+  |---|---|---|
+  | `ColumnRef` | a column, `'T'[C]` or `[C]` | a measure, a table, a calendar, `T[C] * 2`, `IF(…, T[C])`, `SELECTEDVALUE(T[C])` |
+  | `MeasureRef` | a measure, `[M]` or `'T'[M]` | a column, a value, `CALCULATE([M])` |
+  | `TableRef` | a table's name, `T` or `'T'` | `FILTER(T, …)`, `CALCULATETABLE(T)`, `{1}`, a column |
+  | `CalendarRef` | the name of a calendar of the model (a table's `calendars`) | a table, a column |
+  | `AnyRef` | any of the four | an expression or a value |
+
+  A variable is not checked (inside a body it is a parameter passed on to another function's
+  reference parameter), nor is a name that does not resolve (the binder reports it). Learn says
+  the type of an `expr` argument is checked where the body uses it; BIcraft checks a reference at
+  the call, even when the body does not use the parameter. Not compared with Desktop.
 - Report-level measures (a PBIR report's `reportExtensions.json`) follow `function.rename` too;
   `function.rename` lists them in `report_calls_rewritten` (`{kind: "report measure", table,
   name}`) and the report is saved with the model.
@@ -72,7 +90,10 @@ mutual; no overloading.
 BIcraft's evaluator expands calls before it compiles a measure or a query (`dax.evaluate`
 accepts `DEFINE FUNCTION` too). A `val` argument becomes a variable bound once, before the
 body (`VAR __udf1_0 = (arg) RETURN (body)`); an `expr` argument replaces the parameter's name in
-the body, so it is evaluated in the body's context, as Learn describes the two modes. A missing
+the body, so it is evaluated in the body's context, as Learn describes the two modes. A
+reference argument is substituted as written, so `CALCULATE`, `ALL`, `VALUES` or
+`SUMMARIZECOLUMNS` in the body act on the real column, measure or table (`'T'[C]` for a
+`TableRef` parameter `t` written `t[C]` in the body). A missing
 optional argument is its default (`BLANK()` without one). Expansion stops after 32 nested rounds
 and at 4 MiB of text.
 

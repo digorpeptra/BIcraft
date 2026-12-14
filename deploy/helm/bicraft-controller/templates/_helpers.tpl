@@ -95,6 +95,9 @@ auth.allowedHosts (the public URL's host is added by the controller itself). */}
 {{- if and (not .Values.controller.admins) (not $a.grants) (not $a.readerGrants) (not $config) -}}
 {{- fail "set controller.admins (who creates workspaces), auth.grants or auth.readerGrants" -}}
 {{- end -}}
+{{- if and $a.requireBoundTokens (not $config) (not (and $a.oidc.issuers $a.trustedProxy.cidrs)) -}}
+{{- fail "auth.requireBoundTokens needs auth.oidc.issuers and auth.trustedProxy.cidrs (the proxy names the client certificate), or auth.config" -}}
+{{- end -}}
 {{- if not (hasKey .Values.workspaces.classes .Values.workspaces.defaultClass) -}}
 {{- fail "workspaces.defaultClass must name one of workspaces.classes" -}}
 {{- end -}}

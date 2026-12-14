@@ -123,10 +123,11 @@ impl Dialect for Statement {
 }
 
 /// `SELECT … FROM catalog.schema.table [WHERE …] [LIMIT n]`; `columns` are those a grouping's
-/// row expressions may read ([`RemoteQuery::row_columns`]).
+/// keys and row expressions may read ([`RemoteQuery::row_columns`]): a key under a
+/// [`RemoteColumn::binary_collation`] is grouped and selected as `key COLLATE UTF8_BINARY`.
 pub fn select(q: &RemoteQuery, columns: &[RemoteColumn]) -> Result<Statement, String> {
     let mut st = Statement::plain("");
-    st.sql = sql_text::select_bound(&mut st, q, |g| group_list(g, columns))?;
+    st.sql = sql_text::select_bound(&mut st, q, columns, |st, g| group_list(st, g, columns))?;
     Ok(st)
 }
 
@@ -135,8 +136,18 @@ pub fn select(q: &RemoteQuery, columns: &[RemoteColumn]) -> Result<Statement, St
 /// past their width without ANSI mode: whole columns and constants are cast to
 /// `DECIMAL(38,0)` (exact, its sums too), or every column to `DOUBLE` when a double is among its
 /// parts; a decimal column stays an exact `DECIMAL`.
-fn group_list(g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> {
-    let mut items: Vec<String> = g.keys.iter().map(|k| ident(k)).collect();
+fn group_list(st: &mut Statement, g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> {
+    // a row expression's texts are bound, the select list being the first text bound
+    let st = std::cell::RefCell::new(st);
+    let text = |t: &str| Ok(literal(&mut st.borrow_mut(), &Literal::Text(t.to_string())));
+    let mut items: Vec<String> = g
+        .keys
+        .iter()
+        .map(|k| match columns.iter().find(|c| c.name == *k) {
+            Some(c) => sql_text::key_item(&**st.borrow(), c),
+            None => ident(k),
+        })
+        .collect();
     for a in &g.aggregates {
         let e = match &a.function {
             AggFn::Sum(c) => format!("SUM({})", ident(c)),
@@ -164,6 +175,10 @@ fn group_list(g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> 
                     double_product: "",
                     units: &units,
                     whole: &whole,
+                    ten_thousandth: "0.0001",
+                    function: &|f| f,
+                    text: &text,
+                    text_column: &|c: &RemoteColumn| sql_text::key(&**st.borrow(), c),
                 };
                 format!("{}({})", f.sql(), e.sql_typed(kind, columns, &w, &int)?)
             }

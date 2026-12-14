@@ -4,14 +4,21 @@
 # A query the engine refuses is recorded as an error without the engine's message text (Microsoft
 # text; it stays out of the repo). Read only: no change to the model.
 # usage: replay.ps1 -Port 51234 -Trace trace.jsonl -Out results.json [-Amo DIR]
+#        replay.ps1 -Port 51234 -Queries queries.json -Out results.json [-Messages]
+# -Queries FILE: a JSON array of query texts to run instead of a trace's (the visual-calculation
+# recordings of docs/dax-oracle.md). -Messages keeps the engine's message of a refused query in
+# the output, for reading locally only: such an output is never committed.
 # -Amo DIR: the folder of the public AMO / ADOMD.NET client libraries; default $env:BICRAFT_AMO_DIR,
 # else 'C:\Program Files\DAX Studio\bin' (DAX Studio ships them).
-param([int]$Port, [string]$Trace, [string]$Out, [string]$Amo = $(if ($env:BICRAFT_AMO_DIR) { $env:BICRAFT_AMO_DIR } else { 'C:\Program Files\DAX Studio\bin' }))
+param([int]$Port, [string]$Trace, [string]$Queries = '', [string]$Out, [switch]$Messages, [string]$Amo = $(if ($env:BICRAFT_AMO_DIR) { $env:BICRAFT_AMO_DIR } else { 'C:\Program Files\DAX Studio\bin' }))
 $ErrorActionPreference = 'Stop'
 try { Add-Type -Path (Join-Path $Amo 'Microsoft.AnalysisServices.AdomdClient.dll') } catch { }
 $texts = New-Object System.Collections.Generic.List[string]
 $seen = New-Object 'System.Collections.Generic.HashSet[string]'
-foreach ($line in [IO.File]::ReadAllLines($Trace)) {
+if ($Queries) {
+    foreach ($q in ([IO.File]::ReadAllText($Queries) | ConvertFrom-Json)) { $texts.Add([string]$q) }
+}
+foreach ($line in $(if ($Trace) { [IO.File]::ReadAllLines($Trace) } else { @() })) {
     if (-not $line.Trim()) { continue }
     $e = $line | ConvertFrom-Json
     if ($e.event -ne 'QueryBegin' -or $e.subclass -ne 'DAXQuery' -or -not $e.text) { continue }
@@ -56,6 +63,7 @@ foreach ($t in $texts) {
         $entry.results = $sets
     } catch {
         $entry.error = $true
+        if ($Messages) { $entry.message = $_.Exception.Message }
     }
     [void]$all.Add($entry)
 }

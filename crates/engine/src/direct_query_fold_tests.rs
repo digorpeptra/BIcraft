@@ -1,5 +1,5 @@
 //! G141: iterators over row expressions the source computes as DAX does are sent to the fake
-//! PostgreSQL, MySQL, Snowflake, SQL Server and Databricks servers in the `GROUP BY` query: sums
+//! PostgreSQL, MySQL, Snowflake, SQL Server, Databricks, SAP HANA, Informix, Spark, Impala and ClickHouse servers in the `GROUP BY` query: sums
 //! and differences with constants (DAX's blanks), `RELATED` columns of a dimension joined
 //! many-to-one, `FILTER` conditions of comparisons, `IN` lists, `&&`, `||` and `NOT`, `IF` and
 //! `SWITCH` bodies, `DIVIDE` and `/` by a constant. Each visual gets the values of the rows
@@ -13,9 +13,17 @@
 //! `/`, `SIGN`, `FLOOR`, `ABS`, `SUM`, `MIN`, `MAX`, `COUNT`, `COUNT_BIG`) over the rows below,
 //! with SQL's own rules: NULL propagates (three-valued `AND`, `OR`, `NOT`), a division by 0
 //! fails, whole numbers are exact 64-bit integers, decimals (a literal such as `0.0001` too)
-//! exact, doubles IEEE; with a narrow dialect (SQL Server, Databricks,
+//! exact, doubles IEEE; ClickHouse's literal `0.0001` is a double instead, its
+//! `toDecimal128('0.0001', 4)` the exact decimal, its arithmetic between a decimal and a
+//! double fails, and its function names are read only as documented (`sum`, `nullIf`, …);
+//! with a narrow dialect (SQL Server, Databricks,
 //! PostgreSQL's `integer`), the whole-number columns and constants are 32-bit `int`s whose sums
 //! and products fail (SQL Server, PostgreSQL) or wrap (Spark without ANSI mode) past 2^31.
+//! The REGION columns (Sales, Product, Category) may carry a collation of their own ([`Coll`]:
+//! one deaf to trailing spaces, or one deaf to case, accents and trailing spaces) that their
+//! comparisons and groupings follow, as the sources' do, unless an explicit `COLLATE` (binary,
+//! padded on MySQL and SQL Server) is on one side; a joined REGION, under its new name, compares
+//! byte for byte, so the tests check that its lists carry the explicit `COLLATE`.
 
 use super::*;
 
@@ -41,31 +49,142 @@ const SALES: &[Sale] = &[
     (8, Some(1), Some(3), Some(0.75), Some(99_999), Some(20)),
     (9, Some(2), Some(2), Some(0.5), Some(32_500), Some(40)),
 ];
-const SALE_COLS: [(&str, Ty); 6] = [
+const SALE_COLS: [(&str, Ty); 7] = [
     ("ID", Ty::I),
     ("GRP", Ty::I),
     ("QTY", Ty::I),
     ("PRICE", Ty::F),
     ("AMOUNT", Ty::D),
     ("PK", Ty::I),
+    ("REGION", Ty::T),
 ];
 
-/// Product: PK, LIST (a decimal in ten-thousandths), WEIGHT (a double), CAT.
-type Product = (i64, Option<i64>, Option<f64>, Option<i64>);
+/// Sales[REGION] by row: values differing by case only (`East`, `east`), by an accent (`é`,
+/// `e`, `É`), by a trailing space (`East `), and a blank.
+const REGIONS: [Option<&str>; 9] = [
+    Some("East"),
+    Some("east"),
+    Some("West"),
+    Some("é"),
+    None,
+    Some("e"),
+    Some("East "),
+    Some("É"),
+    Some("west"),
+];
+
+/// The texts the fakes know first, each a [`V::T`] by its position ([`text_id`]).
+const TEXTS: [&str; 8] = ["East", "east", "West", "é", "e", "East ", "É", "west"];
+
+/// The texts the fakes have met ([`TEXTS`] first, then the generated REGION values and the
+/// statements' literals), each [`V::T`] a position, and for each collation the position of the
+/// first text of each of its keys ([`keyed`]).
+#[derive(Default)]
+struct Interned {
+    texts: Vec<String>,
+    ids: HashMap<String, usize>,
+    keys: HashMap<(u8, String), usize>,
+}
+
+fn interned() -> std::sync::MutexGuard<'static, Interned> {
+    static ALL: std::sync::OnceLock<std::sync::Mutex<Interned>> = std::sync::OnceLock::new();
+    let all = ALL.get_or_init(|| {
+        let mut all = Interned::default();
+        for t in TEXTS {
+            all.id(t);
+        }
+        std::sync::Mutex::new(all)
+    });
+    all.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Interned {
+    fn id(&mut self, t: &str) -> usize {
+        if let Some(i) = self.ids.get(t) {
+            return *i;
+        }
+        let i = self.texts.len();
+        self.texts.push(t.to_string());
+        self.ids.insert(t.to_string(), i);
+        for c in [Coll::Pad, Coll::Ci] {
+            self.keys.entry((c as u8, coll_key(t, c))).or_insert(i);
+        }
+        i
+    }
+}
+
+/// The [`V::T`] of text `t`.
+fn text_id(t: &str) -> usize {
+    interned().id(t)
+}
+
+/// The text of [`V::T`] `i`.
+fn text_at(i: usize) -> Option<String> {
+    interned().texts.get(i).cloned()
+}
+
+/// Sales[REGION]'s generated values ([`Dialect::many`]): every text of four letters among `a`,
+/// `A`, `n`, `N`, `z` and `Z` (1 296, each in its case variants), an empty text and two spaces.
+fn generated() -> Vec<String> {
+    const LETTERS: [char; 6] = ['a', 'A', 'n', 'N', 'z', 'Z'];
+    let mut out = vec![String::new(), "  ".to_string()];
+    for i in 0..LETTERS.len().pow(4) {
+        out.push(
+            (0..4)
+                .map(|p| LETTERS[(i / LETTERS.len().pow(p)) % LETTERS.len()])
+                .collect(),
+        );
+    }
+    out
+}
+
+/// Product: PK, LIST (a decimal in ten-thousandths), WEIGHT (a double), CAT, REGION (a text of
+/// [`TEXTS`]: two values differing by case and a trailing space, an accented capital).
+type Product = (i64, Option<i64>, Option<f64>, Option<i64>, &'static str);
 const PRODUCTS: &[Product] = &[
-    (10, Some(199_900), Some(1.5), Some(1)),
-    (20, Some(50_000), Some(0.25), Some(2)),
-    (40, None, None, Some(2)),
+    (10, Some(199_900), Some(1.5), Some(1), "east"),
+    (20, Some(50_000), Some(0.25), Some(2), "East "),
+    (40, None, None, Some(2), "É"),
 ];
-const PRODUCT_COLS: [(&str, Ty); 4] = [("PK", Ty::I), ("LIST", Ty::D), ("WEIGHT", Ty::F), ("CAT", Ty::I)];
+const PRODUCT_COLS: [(&str, Ty); 5] = [
+    ("PK", Ty::I),
+    ("LIST", Ty::D),
+    ("WEIGHT", Ty::F),
+    ("CAT", Ty::I),
+    ("REGION", Ty::T),
+];
 
-/// A column's type: a whole number, a double, a decimal; a 32-bit `int` of a narrow dialect.
+/// Category: CAT, RATE (a double), FACTOR, SEG (the segment), REGION (`é`, and `e` for the
+/// category no product names), reached from Sales through Product (Product[CAT]); the category 2
+/// of products 20 and 40 is missing, so their `RELATED` values are blank.
+type Category = (i64, Option<f64>, Option<i64>, Option<i64>, &'static str);
+const CATEGORIES: &[Category] = &[
+    (1, Some(0.5), Some(3), Some(7), "é"),
+    (3, Some(2.0), None, Some(8), "e"),
+];
+const CATEGORY_COLS: [(&str, Ty); 5] = [
+    ("CAT", Ty::I),
+    ("RATE", Ty::F),
+    ("FACTOR", Ty::I),
+    ("SEG", Ty::I),
+    ("REGION", Ty::T),
+];
+
+/// Segment: SEG, BONUS (a double), TIER, reached from Sales through Product and Category
+/// (Category[SEG]); a sale whose product or category is missing reads blanks.
+type Segment = (i64, Option<f64>, Option<i64>);
+const SEGMENTS: &[Segment] = &[(7, Some(1.5), Some(2)), (8, Some(-3.0), None)];
+const SEGMENT_COLS: [(&str, Ty); 3] = [("SEG", Ty::I), ("BONUS", Ty::F), ("TIER", Ty::I)];
+
+/// A column's type: a whole number, a double, a decimal; a 32-bit `int` of a narrow dialect;
+/// text.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Ty {
     I,
     F,
     D,
     N,
+    T,
 }
 
 /// A SQL value of the fakes.
@@ -79,6 +198,8 @@ enum V {
     B(bool),
     /// A 32-bit `int` of a narrow dialect.
     N(i64),
+    /// A text, by its position among the texts met ([`text_id`]).
+    T(usize),
 }
 
 impl V {
@@ -94,7 +215,7 @@ impl V {
             V::I(i) | V::N(i) => Some(i as f64),
             V::F(x) => Some(x),
             V::D(d) => Some(d as f64 / 10_000.0),
-            V::Null | V::B(_) => None,
+            V::Null | V::B(_) | V::T(_) => None,
         }
     }
     fn text(self) -> Option<String> {
@@ -109,6 +230,7 @@ impl V {
                 d.abs() % 10_000
             )),
             V::B(b) => Some(b.to_string()),
+            V::T(i) => text_at(i),
         }
     }
     fn ty(self) -> Option<Ty> {
@@ -117,6 +239,7 @@ impl V {
             V::F(_) => Some(Ty::F),
             V::D(_) => Some(Ty::D),
             V::N(_) => Some(Ty::N),
+            V::T(_) => Some(Ty::T),
             V::Null | V::B(_) => None,
         }
     }
@@ -198,11 +321,82 @@ fn arith(op: char, a: V, b: V, wrap: bool) -> Result<V, String> {
     })
 }
 
+/// How the fakes compare texts: byte for byte, up to trailing spaces (a `PAD SPACE` binary
+/// collation), or deaf to case, accents and trailing spaces (a `_ci` collation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Coll {
+    Exact,
+    Pad,
+    Ci,
+}
+
+/// The text `t` as collation `c` compares it.
+fn coll_key(t: &str, c: Coll) -> String {
+    match c {
+        Coll::Exact => t.to_string(),
+        Coll::Pad => t.trim_end_matches(' ').to_string(),
+        Coll::Ci => t.trim_end_matches(' ').to_lowercase().replace('é', "e"),
+    }
+}
+
+/// `v` as collation `c` compares it: a text as the first text met that it compares equal to.
+fn keyed(v: V, c: Coll) -> V {
+    match (v, c) {
+        (V::T(i), Coll::Pad | Coll::Ci) => {
+            let all = interned();
+            let Some(t) = all.texts.get(i) else {
+                return v;
+            };
+            V::T(all.keys.get(&(c as u8, coll_key(t, c))).copied().unwrap_or(i))
+        }
+        _ => v,
+    }
+}
+
+/// Two texts in collation `c`'s order: their bytes, padded with spaces (`Pad`), or their keys.
+fn text_order(a: &str, b: &str, c: Coll) -> std::cmp::Ordering {
+    match c {
+        Coll::Exact => a.as_bytes().cmp(b.as_bytes()),
+        Coll::Pad => {
+            let n = a.len().max(b.len());
+            let pad = |t: &str| {
+                t.bytes()
+                    .chain(std::iter::repeat(b' '))
+                    .take(n)
+                    .collect::<Vec<u8>>()
+            };
+            pad(a).cmp(&pad(b))
+        }
+        Coll::Ci => coll_key(a, c).cmp(&coll_key(b, c)),
+    }
+}
+
+/// The collation of `e` with its precedence (0: an explicit `COLLATE`, 1: the column's own),
+/// `None` for one without (byte for byte).
+fn coll_of(e: &E, d: &Dialect) -> Option<(u8, Coll)> {
+    match e {
+        E::Collate(_) => Some((0, if d.pad { Coll::Pad } else { Coll::Exact })),
+        E::Col(c) if c == "REGION" && d.region != Coll::Exact => Some((1, d.region)),
+        E::Cast(x, _) => coll_of(x, d),
+        _ => None,
+    }
+}
+
+/// The collation a comparison of `es` follows: the explicit one, else a column's, else bytes.
+fn coll_among(es: &[&E], d: &Dialect) -> Coll {
+    es.iter()
+        .filter_map(|e| coll_of(e, d))
+        .min_by_key(|(rank, _)| *rank)
+        .map_or(Coll::Exact, |(_, c)| c)
+}
+
 fn compare(a: V, b: V) -> Option<std::cmp::Ordering> {
     match (a.wide(), b.wide()) {
         (V::Null, _) | (_, V::Null) => None,
         (V::I(x), V::I(y)) => Some(x.cmp(&y)),
         (V::D(x), V::D(y)) => Some(x.cmp(&y)),
+        // texts byte for byte (a binary collation)
+        (V::T(x), V::T(y)) => Some(text_order(&text_at(x)?, &text_at(y)?, Coll::Exact)),
         _ => a.f()?.partial_cmp(&b.f()?),
     }
 }
@@ -224,6 +418,8 @@ enum E {
     Case(Vec<(E, E)>, Option<Box<E>>),
     Coalesce(Vec<E>),
     Cast(Box<E>, Ty),
+    /// `e COLLATE c` or `COLLATE(e, 'c')`: `e` under an explicit binary collation.
+    Collate(Box<E>),
     /// `SIGN`, `FLOOR` or `ABS` of a double.
     Fn(String, Box<E>),
     Agg(String, Option<Box<E>>),
@@ -248,13 +444,32 @@ enum Tok {
     Word(String),
     Num(String),
     Sym(String),
+    /// `'…'`, `''` inside standing for `'`.
+    Str(String),
 }
+
+/// The functions the fakes know, in capitals and as ClickHouse's documentation spells them.
+const CLICKHOUSE_FUNCTIONS: [(&str, &str); 11] = [
+    ("COALESCE", "coalesce"),
+    ("NULLIF", "nullIf"),
+    ("SIGN", "sign"),
+    ("FLOOR", "floor"),
+    ("ABS", "abs"),
+    ("SUM", "sum"),
+    ("MIN", "min"),
+    ("MAX", "max"),
+    ("COUNT", "count"),
+    ("TODECIMAL128", "toDecimal128"),
+    ("TODATE32", "toDate32"),
+];
 
 struct Sql {
     toks: Vec<Tok>,
     at: usize,
     /// Whole-number literals are 32-bit `int`s (when they fit).
     narrow: bool,
+    /// Literals with a fraction are doubles ([`Dialect::clickhouse`]).
+    floats: bool,
 }
 
 impl Sql {
@@ -265,6 +480,23 @@ impl Sql {
         while let Some(&c) = cs.get(i) {
             if c.is_whitespace() {
                 i += 1;
+            } else if c == '\'' {
+                let mut s = String::new();
+                i += 1;
+                loop {
+                    let c = *cs.get(i)?;
+                    i += 1;
+                    if c == '\'' {
+                        if cs.get(i) == Some(&'\'') {
+                            s.push(c);
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    s.push(c);
+                }
+                toks.push(Tok::Str(s));
             } else if c == d.open {
                 let mut s = String::new();
                 i += 1;
@@ -299,7 +531,26 @@ impl Sql {
                 while cs.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_') {
                     i += 1;
                 }
-                toks.push(Tok::Word(cs[start..i].iter().collect::<String>().to_uppercase()));
+                let w: String = cs[start..i].iter().collect();
+                // ClickHouse reads a function only in its documented spelling
+                let called = cs[i..].iter().find(|c| !c.is_whitespace()) == Some(&'(');
+                if d.clickhouse && called {
+                    let upper = w.to_uppercase();
+                    if let Some((_, spelled)) = CLICKHOUSE_FUNCTIONS.iter().find(|(u, _)| *u == upper)
+                        && *spelled != w
+                    {
+                        return None;
+                    }
+                }
+                // Informix's unquoted names are lower case; its keywords are written in capitals
+                if d.bare
+                    && w.chars().any(|c| c.is_ascii_lowercase())
+                    && !w.chars().any(|c| c.is_ascii_uppercase())
+                {
+                    toks.push(Tok::Ident(w));
+                } else {
+                    toks.push(Tok::Word(w.to_uppercase()));
+                }
             } else {
                 let two: String = cs[i..(i + 2).min(cs.len())].iter().collect();
                 if ["<>", "<=", ">="].contains(&two.as_str()) {
@@ -315,6 +566,7 @@ impl Sql {
             toks,
             at: 0,
             narrow: d.narrow.is_some(),
+            floats: d.clickhouse,
         })
     }
 
@@ -350,6 +602,14 @@ impl Sql {
             return None;
         }
         let mut top = None;
+        // Informix's `SELECT FIRST n`
+        if self.word("FIRST") {
+            let Some(Tok::Num(n)) = self.peek().cloned() else {
+                return None;
+            };
+            self.at += 1;
+            top = Some(n.parse().ok()?);
+        }
         if self.word("TOP") {
             let Some(Tok::Num(n)) = (self.sym("(")).then(|| self.peek().cloned()).flatten() else {
                 return None;
@@ -465,7 +725,15 @@ impl Sql {
     }
 
     fn not_and(&mut self) -> Option<E> {
-        let a = self.additive()?;
+        let mut a = self.additive()?;
+        // `COLLATE "C"`, `COLLATE utf8mb4_bin`, …: a binary collation
+        if self.word("COLLATE") {
+            match self.peek()? {
+                Tok::Ident(_) | Tok::Word(_) => self.at += 1,
+                _ => return None,
+            }
+            a = E::Collate(Box::new(a));
+        }
         if self.word("IS") {
             let not = self.word("NOT");
             return self.word("NULL").then(|| E::IsNull(Box::new(a), !not));
@@ -529,10 +797,13 @@ impl Sql {
         Some(match t {
             Tok::Ident(c) => E::Col(c),
             // a decimal literal of up to 4 places is an exact decimal
-            Tok::Num(n) if n.contains('.') && !n.contains(['e', 'E']) && n.split('.').nth(1)?.len() <= 4 => {
-                let (whole, frac) = n.split_once('.')?;
-                let units = format!("{whole}{frac:0<4}").parse::<i128>().ok()?;
-                E::Lit(V::D(units))
+            Tok::Num(n)
+                if !self.floats
+                    && n.contains('.')
+                    && !n.contains(['e', 'E'])
+                    && n.split('.').nth(1)?.len() <= 4 =>
+            {
+                E::Lit(V::D(decimal_units(&n)?))
             }
             Tok::Num(n) if n.contains(['.', 'e', 'E']) => E::Lit(V::F(n.parse().ok()?)),
             Tok::Num(n) => {
@@ -548,6 +819,25 @@ impl Sql {
                 self.sym(")").then_some(e)?
             }
             Tok::Word(w) if w == "NULL" => E::Lit(V::Null),
+            // a text, or SQL Server's `N'…'`
+            Tok::Str(t) => E::Lit(V::T(text_id(&t))),
+            Tok::Word(w) if w == "N" && matches!(self.peek(), Some(Tok::Str(_))) => return self.primary(),
+            // MySQL's `_utf8mb4 X'…'`: the text's UTF-8 bytes in hexadecimal
+            Tok::Word(w) if w == "_UTF8MB4" => {
+                if !self.word("X") {
+                    return None;
+                }
+                let Some(Tok::Str(hex)) = self.peek().cloned() else {
+                    return None;
+                };
+                self.at += 1;
+                let bytes = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+                    .collect::<Option<Vec<u8>>>()?;
+                let t = String::from_utf8(bytes).ok()?;
+                E::Lit(V::T(text_id(&t)))
+            }
             Tok::Word(w) if w == "CASE" => {
                 let mut arms = Vec::new();
                 while self.word("WHEN") {
@@ -572,12 +862,12 @@ impl Sql {
                 if !self.word("AS") {
                     return None;
                 }
-                let ty = if self.word("BIGINT") || self.word("SIGNED") {
+                let ty = if self.word("BIGINT") || self.word("SIGNED") || self.word("INT64") {
                     Ty::I
                 } else if self.word("DOUBLE") {
                     self.word("PRECISION");
                     Ty::F
-                } else if self.word("FLOAT") {
+                } else if self.word("FLOAT") || self.word("FLOAT64") {
                     Ty::F
                 } else if self.word("DECIMAL") {
                     // `DECIMAL(38,0)`: the fake keeps 4 places, enough for whole numbers
@@ -597,6 +887,30 @@ impl Sql {
                     return None;
                 };
                 self.sym(")").then(|| E::Cast(Box::new(e), ty))?
+            }
+            // ClickHouse's `toDecimal128('0.0001', 4)`: the exact decimal of the text
+            Tok::Word(w) if w == "TODECIMAL128" => {
+                let (true, Some(Tok::Str(t))) = (self.sym("("), self.peek().cloned()) else {
+                    return None;
+                };
+                self.at += 1;
+                let (true, Some(Tok::Num(scale))) = (self.sym(","), self.peek().cloned()) else {
+                    return None;
+                };
+                self.at += 1;
+                (scale == "4" && self.sym(")")).then_some(E::Lit(V::D(decimal_units(&t)?)))?
+            }
+            // Snowflake's `COLLATE(e, 'utf8')`
+            Tok::Word(w) if w == "COLLATE" => {
+                if !self.sym("(") {
+                    return None;
+                }
+                let e = self.expr()?;
+                let (true, Some(Tok::Str(_))) = (self.sym(","), self.peek().cloned()) else {
+                    return None;
+                };
+                self.at += 1;
+                self.sym(")").then(|| E::Collate(Box::new(e)))?
             }
             Tok::Word(w) if ["SIGN", "FLOOR", "ABS"].contains(&w.as_str()) => {
                 if !self.sym("(") {
@@ -642,6 +956,15 @@ impl Sql {
     }
 }
 
+/// The ten-thousandths of a decimal text of up to 4 places (`-0.5`, `0.0001`).
+fn decimal_units(t: &str) -> Option<i128> {
+    let (whole, frac) = t.split_once('.')?;
+    if frac.len() > 4 {
+        return None;
+    }
+    format!("{whole}{frac:0<4}").parse::<i128>().ok()
+}
+
 /// A row: its columns' values by name.
 type Env = Vec<(String, V)>;
 /// A table or answer: its columns with their types, and its rows.
@@ -659,23 +982,40 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
     Ok(match e {
         E::Col(c) => get(env, c)?,
         E::Lit(v) => *v,
+        E::Collate(x) => eval(x, env, group, d)?,
         E::Neg(x) => {
             let x = eval(x, env, group, d)?;
             let zero = if matches!(x, V::N(_)) { V::N(0) } else { V::I(0) };
             arith('-', zero, x, wrap)?
         }
-        E::Bin(op, a, b) => arith(*op, eval(a, env, group, d)?, eval(b, env, group, d)?, wrap)?,
-        E::Cmp(op, a, b) => match compare(eval(a, env, group, d)?, eval(b, env, group, d)?) {
-            None => V::Null,
-            Some(o) => V::B(match op.as_str() {
-                "=" => o.is_eq(),
-                "<>" => o.is_ne(),
-                "<" => o.is_lt(),
-                "<=" => o.is_le(),
-                ">" => o.is_gt(),
-                _ => o.is_ge(),
-            }),
-        },
+        E::Bin(op, a, b) => {
+            let (a, b) = (eval(a, env, group, d)?, eval(b, env, group, d)?);
+            floats_apart(d, a, b)?;
+            arith(*op, a, b, wrap)?
+        }
+        E::Cmp(op, a, b) => {
+            let c = coll_among(&[a, b], d);
+            let order = match (eval(a, env, group, d)?, eval(b, env, group, d)?) {
+                // texts in the collation's order
+                (V::T(x), V::T(y)) => Some(text_order(
+                    &text_at(x).ok_or("no such text")?,
+                    &text_at(y).ok_or("no such text")?,
+                    c,
+                )),
+                (x, y) => compare(keyed(x, c), keyed(y, c)),
+            };
+            match order {
+                None => V::Null,
+                Some(o) => V::B(match op.as_str() {
+                    "=" => o.is_eq(),
+                    "<>" => o.is_ne(),
+                    "<" => o.is_lt(),
+                    "<=" => o.is_le(),
+                    ">" => o.is_gt(),
+                    _ => o.is_ge(),
+                }),
+            }
+        }
         E::And(v) => {
             let mut out = V::B(true);
             for x in v {
@@ -703,8 +1043,9 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
             _ => V::Null,
         },
         E::NullIf(a, b) => {
+            let c = coll_among(&[a, b], d);
             let a = eval(a, env, group, d)?;
-            if compare(a, eval(b, env, group, d)?).is_some_and(|o| o.is_eq()) {
+            if compare(keyed(a, c), keyed(eval(b, env, group, d)?, c)).is_some_and(|o| o.is_eq()) {
                 V::Null
             } else {
                 a
@@ -712,13 +1053,15 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
         }
         E::IsNull(x, null) => V::B((eval(x, env, group, d)? == V::Null) == *null),
         E::In(x, list) => {
-            let x = eval(x, env, group, d)?;
+            let all: Vec<&E> = std::iter::once(&**x).chain(list).collect();
+            let c = coll_among(&all, d);
+            let x = keyed(eval(x, env, group, d)?, c);
             if x == V::Null {
                 return Ok(V::Null);
             }
             let mut found = false;
             for l in list {
-                found |= compare(x, eval(l, env, group, d)?).is_some_and(|o| o.is_eq());
+                found |= compare(x, keyed(eval(l, env, group, d)?, c)).is_some_and(|o| o.is_eq());
             }
             V::B(found)
         }
@@ -787,6 +1130,7 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
                         acc = if acc == V::Null {
                             v
                         } else {
+                            floats_apart(d, acc, v)?;
                             arith('+', acc, v, wrap)?
                         };
                     }
@@ -808,6 +1152,15 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
     })
 }
 
+/// An error for a decimal with a double in a dialect whose decimals never meet doubles
+/// ([`Dialect::clickhouse`]).
+fn floats_apart(d: &Dialect, a: V, b: V) -> Result<(), String> {
+    if d.clickhouse && matches!((a, b), (V::D(_), V::F(_)) | (V::F(_), V::D(_))) {
+        return Err("Illegal types of arguments: a decimal and a double".into());
+    }
+    Ok(())
+}
+
 /// The type of an expression's values (for a column of NULLs too); `None` for `NULL`.
 fn ty_of(e: &E, cols: &[(String, Ty)]) -> Option<Ty> {
     let t = |x: &E| ty_of(x, cols);
@@ -823,7 +1176,7 @@ fn ty_of(e: &E, cols: &[(String, Ty)]) -> Option<Ty> {
     match e {
         E::Col(c) => cols.iter().find(|(n, _)| n == c).map(|(_, t)| *t),
         E::Lit(v) => v.ty(),
-        E::Neg(x) | E::NullIf(x, _) => t(x),
+        E::Neg(x) | E::NullIf(x, _) | E::Collate(x) => t(x),
         E::Bin(_, a, b) => widest(&mut [t(a), t(b)].into_iter()),
         E::Case(arms, other) => widest(&mut arms.iter().map(|(_, v)| t(v)).chain(other.iter().map(|o| t(o)))),
         E::Coalesce(v) => widest(&mut v.iter().map(t)),
@@ -835,8 +1188,9 @@ fn ty_of(e: &E, cols: &[(String, Ty)]) -> Option<Ty> {
 }
 
 /// A table's rows and columns; with `narrow`, its whole numbers but `ID` are 32-bit `int`s.
-fn table(name: &str, narrow: bool) -> Option<Rows> {
+fn table(name: &str, narrow: bool, many: bool) -> Option<Rows> {
     let int = |v: Option<i64>| v.map_or(V::Null, if narrow { V::N } else { V::I });
+    let text = |t: &str| V::T(text_id(t));
     let ty = |n: &str, t: Ty| {
         (
             n.to_string(),
@@ -860,9 +1214,28 @@ fn table(name: &str, narrow: bool) -> Option<Rows> {
                         r.3.map_or(V::Null, V::F),
                         r.4.map_or(V::Null, |d| V::D(i128::from(d))),
                         int(r.5),
+                        REGIONS
+                            .get(usize::try_from(r.0 - 1).unwrap_or(usize::MAX))
+                            .copied()
+                            .flatten()
+                            .map_or(V::Null, text),
                     ];
                     SALE_COLS.iter().map(|(n, _)| n.to_string()).zip(vals).collect()
                 })
+                // with `many`, a sale for each generated REGION value: groups 1 to 3, no product
+                .chain(generated().iter().enumerate().filter(|_| many).map(|(k, t)| {
+                    let k = i64::try_from(k).unwrap();
+                    let vals = [
+                        V::I(100 + k),
+                        int(Some(k % 3 + 1)),
+                        int(Some(k % 7 - 2)),
+                        V::Null,
+                        V::Null,
+                        V::Null,
+                        text(t),
+                    ];
+                    SALE_COLS.iter().map(|(n, _)| n.to_string()).zip(vals).collect()
+                }))
                 .collect(),
         )),
         "product" => Some((
@@ -875,8 +1248,43 @@ fn table(name: &str, narrow: bool) -> Option<Rows> {
                         r.1.map_or(V::Null, |d| V::D(i128::from(d))),
                         r.2.map_or(V::Null, V::F),
                         int(r.3),
+                        text(r.4),
                     ];
                     PRODUCT_COLS
+                        .iter()
+                        .map(|(n, _)| n.to_string())
+                        .zip(vals)
+                        .collect()
+                })
+                .collect(),
+        )),
+        "category" => Some((
+            CATEGORY_COLS.iter().map(|(n, t)| ty(n, *t)).collect(),
+            CATEGORIES
+                .iter()
+                .map(|r| {
+                    let vals = [
+                        V::I(r.0),
+                        r.1.map_or(V::Null, V::F),
+                        int(r.2),
+                        int(r.3),
+                        text(r.4),
+                    ];
+                    CATEGORY_COLS
+                        .iter()
+                        .map(|(n, _)| n.to_string())
+                        .zip(vals)
+                        .collect()
+                })
+                .collect(),
+        )),
+        "segment" => Some((
+            SEGMENT_COLS.iter().map(|(n, t)| ty(n, *t)).collect(),
+            SEGMENTS
+                .iter()
+                .map(|r| {
+                    let vals = [V::I(r.0), r.1.map_or(V::Null, V::F), int(r.2)];
+                    SEGMENT_COLS
                         .iter()
                         .map(|(n, _)| n.to_string())
                         .zip(vals)
@@ -890,7 +1298,7 @@ fn table(name: &str, narrow: bool) -> Option<Rows> {
 
 /// The rows and columns of `q` (the joined columns after the table's).
 fn rows_of(q: &Select, d: &Dialect) -> Result<Rows, String> {
-    let (mut cols, mut rows) = table(&q.table, d.narrow.is_some()).ok_or("no such table")?;
+    let (mut cols, mut rows) = table(&q.table, d.narrow.is_some(), d.many).ok_or("no such table")?;
     for (inner, left, right) in &q.joins {
         let (icols, irows) = answer_select(inner, d)?;
         for r in &mut rows {
@@ -947,8 +1355,8 @@ fn answer_select(q: &Select, d: &Dialect) -> Result<Rows, String> {
             let k: Vec<V> = q
                 .group
                 .iter()
-                .map(|g| eval(g, &r, &[], d))
-                .collect::<Result<_, _>>()?;
+                .map(|g| Ok(keyed(eval(g, &r, &[], d)?, coll_among(&[g], d))))
+                .collect::<Result<_, String>>()?;
             match groups.iter_mut().find(|(g, _)| *g == k) {
                 Some((_, m)) => m.push(r),
                 None => groups.push((k, vec![r])),
@@ -977,39 +1385,75 @@ enum Overflow {
     Wrap,
 }
 
-/// How a fake quotes names (`open` … `close`), and whether its whole numbers are 32-bit `int`s.
+/// How a fake quotes names (`open` … `close`), whether its whole numbers are 32-bit `int`s, how
+/// Sales[REGION] compares (its collation), whether an explicit binary `COLLATE` ignores
+/// trailing spaces (MySQL's `utf8mb4_bin`, SQL Server's `BIN2`), whether lower-case words are
+/// names (Informix's unquoted ones), whether Sales holds the generated REGION values too
+/// ([`generated`]) and whether ClickHouse's rules hold (`clickhouse`): a literal with a fraction
+/// is a double that no decimal meets in arithmetic, and a function name is read only as its
+/// documentation spells it ([`CLICKHOUSE_FUNCTIONS`]), as its names are case-sensitive.
 struct Dialect {
     open: char,
     close: char,
     narrow: Option<Overflow>,
+    region: Coll,
+    pad: bool,
+    bare: bool,
+    many: bool,
+    clickhouse: bool,
 }
 
 const PG: Dialect = Dialect {
     open: '"',
     close: '"',
     narrow: None,
+    region: Coll::Exact,
+    pad: false,
+    bare: false,
+    many: false,
+    clickhouse: false,
 };
 /// PostgreSQL over `integer` columns, whose products and sums fail past 2^31.
 const PG_INT: Dialect = Dialect {
     open: '"',
     close: '"',
     narrow: Some(Overflow::Error),
+    region: Coll::Exact,
+    pad: false,
+    bare: false,
+    many: false,
+    clickhouse: false,
 };
 const MY: Dialect = Dialect {
     open: '`',
     close: '`',
     narrow: None,
+    region: Coll::Exact,
+    pad: true,
+    bare: false,
+    many: false,
+    clickhouse: false,
 };
 const SF: Dialect = PG;
 const MS: Dialect = Dialect {
     open: '[',
     close: ']',
     narrow: Some(Overflow::Error),
+    region: Coll::Exact,
+    pad: true,
+    bare: false,
+    many: false,
+    clickhouse: false,
 };
 const DBX: Dialect = Dialect {
     open: '`',
     close: '`',
     narrow: Some(Overflow::Wrap),
+    region: Coll::Exact,
+    pad: false,
+    bare: false,
+    many: false,
+    clickhouse: false,
 };
 
 /// A fake's answer: its columns with their types and whether each is a `SUM`, and its rows as
@@ -1225,11 +1669,87 @@ fn sent_divs(queries: &[String], units: &str) {
     }
 }
 
+/// Measures whose rows mix a Currency with another kind: `IF` and `SWITCH` branches and `DIVIDE`
+/// alternates of a Currency (a column, a Currency by a double rounded, a Currency quotient)
+/// beside a double, a whole number or a constant, nested and under a `FILTER`. The evaluator's
+/// `SUMX` and `AVERAGEX` are a Currency over a group whose values are all Currency (an average
+/// rounded to 4 places: groups 2 and 3 of `CurAvg`, group 1 of `AltCur`, category 2 of `Ones`)
+/// and a double of every value otherwise.
+const MIXES: &[(&str, &str)] = &[
+    (
+        "Either",
+        "SUMX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
+    ),
+    (
+        "Ones",
+        "AVERAGEX(Sales, IF(NOT(Sales[QTY] IN {4, 7}), Sales[AMOUNT], 1))",
+    ),
+    (
+        "AltCur",
+        "AVERAGEX(Sales, DIVIDE(Sales[PRICE], Sales[GRP] - 1, Sales[AMOUNT]))",
+    ),
+    ("QuotAlt", "AVERAGEX(Sales, DIVIDE(Sales[AMOUNT], Sales[QTY], 0))"),
+    (
+        "DiscMix",
+        "SUMX(Sales, IF(Sales[GRP] = 2, Sales[AMOUNT] * Sales[PRICE], Sales[QTY]))",
+    ),
+    (
+        "CurAvg",
+        "AVERAGEX(Sales, IF(Sales[GRP] = 2, Sales[AMOUNT] * Sales[PRICE], IF(Sales[GRP] = 3, Sales[AMOUNT], Sales[PRICE])))",
+    ),
+    (
+        "Tiered",
+        "AVERAGEX(Sales, SWITCH(Sales[GRP], 1, Sales[AMOUNT], 2, Sales[PRICE], 3, Sales[AMOUNT] / 2))",
+    ),
+    (
+        "FiltMix",
+        "AVERAGEX(FILTER(Sales, Sales[QTY] <> 1), IF(Sales[PRICE] < 1, Sales[AMOUNT], Sales[QTY]))",
+    ),
+    (
+        "MixCount",
+        "COUNTX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
+    ),
+];
+
+/// A grouped statement among `queries` with the Currency column's ten-thousandths as a double
+/// (`units`) and a count of rows by condition (the Currency rows'; SQL Server's `COUNT_BIG`,
+/// ClickHouse's `count`).
+fn sent_mixes(queries: &[String], units: &str) {
+    assert!(
+        queries.iter().any(|q| q.contains(" GROUP BY ")
+            && q.contains(units)
+            && ["COUNT(CASE WHEN ", "COUNT_BIG(CASE WHEN ", "count(CASE WHEN "]
+                .iter()
+                .any(|c| q.contains(c))),
+        "{units}\n{queries:#?}"
+    );
+}
+
 /// Measures with a row the source would not compute as DAX does: a value divided by a blank (an
 /// infinity in DAX) over the table, within a `FILTER` and within an `IF` branch, a Currency
 /// whose ten-thousandths pass 2^53 (its double would not be exact), a Currency product whose
 /// ten-thousandths pass 2^52. The grouped query counts those rows, and the visual reads the rows.
 const GUARDED: &[(&str, &str)] = &[
+    // a double divisor (its 0 may be -0), a quotient that is a part of the value, a Currency
+    // dividend (DAX refuses to divide it by 0), a negated divisor (its 0 is -0), a NaN in a
+    // maximum
+    ("ByDouble", "SUMX(Sales, Sales[QTY] / Sales[PRICE])"),
+    ("InPart", "SUMX(Sales, Sales[PRICE] / Sales[QTY] + 1)"),
+    ("CurInf", "SUMX(Sales, Sales[AMOUNT] / Sales[QTY])"),
+    ("NegZero", "SUMX(Sales, Sales[PRICE] / -Sales[QTY])"),
+    ("MaxNan", "MAXX(Sales, (Sales[QTY] - 4) / (Sales[GRP] - 1))"),
+    ("Vast", "SUMX(Sales, Sales[AMOUNT] * 1000000000000 / 3)"),
+    (
+        "Scaled",
+        "SUMX(Sales, Sales[AMOUNT] * (Sales[PRICE] * 100000000000))",
+    ),
+];
+
+/// Measures whose rows' values are a value divided by a blank or 0: DAX's +∞ (3.0 / blank in
+/// group 1), -∞ (-4 / 0), NaN (0 / 0 in group 1; +∞ with -∞ in group 2), over the table, in a
+/// `FILTER`, an `IF` branch, a `SWITCH` arm, negated, counted, a minimum and a maximum. The
+/// grouped query counts those rows by sign, and every visual gets the rows' values from it.
+const INFINITE: &[(&str, &str)] = &[
     ("Inf", "SUMX(Sales, Sales[PRICE] / Sales[QTY])"),
     (
         "InfIn",
@@ -1239,12 +1759,182 @@ const GUARDED: &[(&str, &str)] = &[
         "InfIf",
         "SUMX(Sales, IF(Sales[GRP] = 1, Sales[PRICE] / Sales[QTY], 0))",
     ),
-    ("Vast", "SUMX(Sales, Sales[AMOUNT] * 1000000000000 / 3)"),
+    ("Opposed", "SUMX(Sales, Sales[QTY] / (Sales[GRP] - 2))"),
+    ("Nan", "AVERAGEX(Sales, (Sales[QTY] - 4) / (Sales[GRP] - 1))"),
+    ("Neg", "SUMX(Sales, -(Sales[QTY] / (Sales[GRP] - 3)))"),
+    ("Counted", "COUNTX(Sales, Sales[PRICE] / Sales[QTY])"),
+    ("Lowest", "MINX(Sales, Sales[QTY] / (Sales[GRP] - 1))"),
     (
-        "Scaled",
-        "SUMX(Sales, Sales[AMOUNT] * (Sales[PRICE] * 100000000000))",
+        "Highest",
+        "MAXX(Sales, SWITCH(TRUE(), Sales[GRP] = 2, -Sales[QTY] / (Sales[GRP] - 2), 1))",
     ),
 ];
+
+/// Measures reading Category through Product (two many-to-one relationships): a double and a
+/// whole number of it, in a product, a sum, a condition and a division, beside a column of
+/// Product. Sales whose product or category is missing, or whose product is blank, read blanks.
+const HOPS: &[(&str, &str)] = &[
+    ("Rated", "SUMX(Sales, Sales[QTY] * RELATED(Category[RATE]))"),
+    (
+        "Factored",
+        "AVERAGEX(Sales, Sales[QTY] + RELATED(Category[FACTOR]))",
+    ),
+    (
+        "Cat1",
+        "COUNTX(FILTER(Sales, RELATED(Category[FACTOR]) >= 3), Sales[ID])",
+    ),
+    (
+        "Both",
+        "SUMX(Sales, RELATED(Product[WEIGHT]) * RELATED(Category[RATE]))",
+    ),
+    (
+        "PerRate",
+        "MAXX(Sales, DIVIDE(Sales[PRICE], RELATED(Category[RATE])))",
+    ),
+];
+
+/// Relationships the second join does not follow (Product → Category bidirectional,
+/// many-to-many, inactive), and a path made ambiguous by a direct relationship from Sales to
+/// Category (inactive): the visual of [`HOPS`] by group reads the rows, and no grouped joined
+/// query is sent.
+fn hostile_hops(s: &mut Session, visual: &str, joined: &dyn Fn() -> usize) {
+    for change in [
+        json!({"cross_filter": "both"}),
+        json!({"cross_filter": "single", "to_cardinality": "many"}),
+        json!({"to_cardinality": "one", "active": false}),
+    ] {
+        let mut p = json!({"from": "Product[CAT]", "to": "Category[CAT]"});
+        for (k, v) in change.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        run(s, "relationship.set", p);
+        let before = joined();
+        let d = data(s, visual);
+        assert_ne!(path(&d), "aggregate", "{change}: {d}");
+        assert_eq!(joined(), before, "{change}");
+    }
+    run(
+        s,
+        "relationship.set",
+        json!({"from": "Product[CAT]", "to": "Category[CAT]", "active": true}),
+    );
+    assert_eq!(path(&data(s, visual)), "aggregate");
+    run(
+        s,
+        "relationship.add",
+        json!({"from": "Sales[GRP]", "to": "Category[CAT]", "active": false}),
+    );
+    let before = joined();
+    let d = data(s, visual);
+    assert_ne!(path(&d), "aggregate", "ambiguous: {d}");
+    assert_eq!(joined(), before, "ambiguous");
+}
+
+/// The second join of [`HOPS`] in a source's quoting (`open`, `close`): its left key is the first
+/// join's column of Product[CAT], a `RELATED` value by group and a group key by category.
+fn second_joins(queries: &[String], open: char, close: char) {
+    let q = |n: &str| format!("{open}{n}{close}");
+    for left in ["bicraft_dq_d0_v0", "bicraft_dq_d0_0"] {
+        let want = format!(
+            " AS {} ON {} = {}",
+            q("bicraft_join1"),
+            q(left),
+            q("bicraft_join1_key0")
+        );
+        assert!(queries.iter().any(|x| x.contains(&want)), "{want}\n{queries:#?}");
+    }
+}
+
+/// Measures reading Segment through Product and Category (three many-to-one relationships): a
+/// double and a whole number of it, in a product, a sum, a condition and a division, beside a
+/// column of Category. Sales whose product or category is missing, or whose product is blank,
+/// read blanks.
+const HOPS3: &[(&str, &str)] = &[
+    ("Bonus", "SUMX(Sales, Sales[QTY] * RELATED(Segment[BONUS]))"),
+    ("Tiered", "AVERAGEX(Sales, Sales[QTY] + RELATED(Segment[TIER]))"),
+    (
+        "Tier2",
+        "COUNTX(FILTER(Sales, RELATED(Segment[TIER]) >= 2), Sales[ID])",
+    ),
+    (
+        "Mixed",
+        "SUMX(Sales, RELATED(Category[RATE]) * RELATED(Segment[BONUS]))",
+    ),
+    (
+        "PerBonus",
+        "MAXX(Sales, DIVIDE(Sales[PRICE], RELATED(Segment[BONUS])))",
+    ),
+];
+
+/// A third step the join does not follow (Category → Segment bidirectional, many-to-many,
+/// inactive), and a path made ambiguous by a relationship from Sales to Category (inactive, a path
+/// of two steps beside the chain of three): the visual of [`HOPS3`]'s first measure by group
+/// reads the rows, and no grouped joined query is sent.
+fn hostile_hops3(s: &mut Session, visual: &str, joined: &dyn Fn() -> usize) {
+    for change in [
+        json!({"cross_filter": "both"}),
+        json!({"cross_filter": "single", "to_cardinality": "many"}),
+        json!({"to_cardinality": "one", "active": false}),
+    ] {
+        let mut p = json!({"from": "Category[SEG]", "to": "Segment[SEG]"});
+        for (k, v) in change.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        run(s, "relationship.set", p);
+        let before = joined();
+        let d = data(s, visual);
+        assert_ne!(path(&d), "aggregate", "{change}: {d}");
+        assert_eq!(joined(), before, "{change}");
+    }
+    run(
+        s,
+        "relationship.set",
+        json!({"from": "Category[SEG]", "to": "Segment[SEG]", "active": true}),
+    );
+    assert_eq!(path(&data(s, visual)), "aggregate");
+    run(
+        s,
+        "relationship.add",
+        json!({"from": "Sales[ID]", "to": "Category[CAT]", "active": false}),
+    );
+    let before = joined();
+    let d = data(s, visual);
+    assert_ne!(path(&d), "aggregate", "ambiguous: {d}");
+    assert_eq!(joined(), before, "ambiguous");
+}
+
+/// The third join of [`HOPS3`] in a source's quoting (`open`, `close`): its left key is the second
+/// join's column of Category[SEG], and the second join's left key the first join's column of
+/// Product[CAT] (a `RELATED` value by group, a group key by category).
+fn third_joins(queries: &[String], open: char, close: char) {
+    let q = |n: &str| format!("{open}{n}{close}");
+    for (join, left) in [
+        ("bicraft_join1", "bicraft_dq_d0_v0"),
+        ("bicraft_join1", "bicraft_dq_d0_0"),
+        ("bicraft_join2", "bicraft_dq_d1_v0"),
+    ] {
+        let want = format!(" AS {} ON {} = {}", q(join), q(left), q(&format!("{join}_key0")));
+        assert!(queries.iter().any(|x| x.contains(&want)), "{want}\n{queries:#?}");
+    }
+}
+
+/// The counts by sign of `Inf`'s rows divided by a blank or 0 (`price` the source's PRICE, `zero`
+/// its 0): positive, negative and 0 dividends.
+fn sent_signs(queries: &[String], price: &str, zero: &str) {
+    for op in [">", "<", "="] {
+        let want = format!("COALESCE({price}, {zero}) {op} {zero}) THEN ");
+        assert!(queries.iter().any(|x| x.contains(&want)), "{want}\n{queries:#?}");
+    }
+}
+
+/// Every visual of a session over one of [`INFINITE`] takes the grouped path with the rows'
+/// values: alone in its visuals, a measure blank in a group drops the group's row and an infinite
+/// one keeps it, so the counts keep DAX's infinities apart from blanks.
+fn alone(s: &mut Session, connector: &str, visuals: &[String]) {
+    for d in compare_paths(s, connector, visuals) {
+        assert_eq!(path(&d), "aggregate", "{d}");
+    }
+}
 
 /// Measures whose row expressions the sources would not compute as DAX does: a Currency with a
 /// double (the evaluator's type depends on the double's values), a Currency rounding within
@@ -1252,14 +1942,19 @@ const GUARDED: &[(&str, &str)] = &[
 const KEPT: &[(&str, &str)] = &[
     ("Added", "SUMX(Sales, Sales[AMOUNT] + Sales[PRICE])"),
     ("Nested", "SUMX(Sales, Sales[AMOUNT] / 2 * Sales[PRICE])"),
+    // branches mixing a Currency with another kind within a part of the value, negated, and
+    // in a minimum (the evaluator keeps the winning row's type)
     (
-        "Either",
-        "SUMX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
+        "MixPart",
+        "SUMX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]) + 1)",
     ),
-    // DAX's average of Currency and whole values is a double, of Currency values a Currency
     (
-        "Ones",
-        "AVERAGEX(Sales, IF(NOT(Sales[QTY] IN {4, 7}), Sales[AMOUNT], 1))",
+        "MixNeg",
+        "SUMX(Sales, -IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
+    ),
+    (
+        "MixMin",
+        "MINX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
     ),
     (
         "Halves",
@@ -1272,8 +1967,9 @@ fn all_measures() -> Vec<(&'static str, &'static str)> {
     MEASURES.iter().chain(WIDE).copied().collect()
 }
 
-/// A session over Sales and Product of the fake server (`query(table, database)` gives a
-/// table's M), related many-to-one on Sales[PK] → Product[PK], with `measures`, and its visuals:
+/// A session over Sales, Product, Category and Segment of the fake server (`query(table,
+/// database)` gives a table's M), related many-to-one on Sales[PK] → Product[PK] → Category[CAT]
+/// → Segment[SEG], with `measures`, and its visuals:
 /// the measures by group, as totals, and by the product's category.
 fn session(
     dir: &TempDir,
@@ -1289,6 +1985,8 @@ fn session(
     for (name, remote, db, cols) in [
         ("Sales", "sales", "shop", &SALE_COLS[..]),
         ("Product", "product", product_db, &PRODUCT_COLS[..]),
+        ("Category", "category", product_db, &CATEGORY_COLS[..]),
+        ("Segment", "segment", product_db, &SEGMENT_COLS[..]),
     ] {
         run(
             &mut s,
@@ -1300,6 +1998,7 @@ fn session(
                 Ty::I | Ty::N => "int64",
                 Ty::F => "double",
                 Ty::D => "decimal",
+                Ty::T => "string",
             };
             run(
                 &mut s,
@@ -1324,6 +2023,16 @@ fn session(
         &mut s,
         "relationship.add",
         json!({"from": "Sales[PK]", "to": "Product[PK]"}),
+    );
+    run(
+        &mut s,
+        "relationship.add",
+        json!({"from": "Product[CAT]", "to": "Category[CAT]"}),
+    );
+    run(
+        &mut s,
+        "relationship.add",
+        json!({"from": "Category[SEG]", "to": "Segment[SEG]"}),
     );
     run(&mut s, "report.new", json!({}));
     run(&mut s, "page.add", json!({"display_name": "Main"}));
@@ -1400,6 +2109,431 @@ fn is_joined_group(q: &str) -> bool {
     q.contains(" LEFT JOIN ") && (q.contains(" GROUP BY ") || q.contains(" HAVING "))
 }
 
+/// A bound value as the fakes read it in a statement: a number as it is, a text quoted.
+fn quoted(v: &str) -> String {
+    if v.parse::<f64>().is_ok() {
+        v.to_string()
+    } else {
+        format!("'{}'", v.replace('\'', "''"))
+    }
+}
+
+/// Measures whose conditions compare Sales[REGION] with texts (DAX's comparison ignores case,
+/// keeps accents, and the model drops trailing spaces): `=` matching `East`, `east` and `East `
+/// but not `e` beside `é`; `<>` keeping the blank; a strict `IN`; `==` in an `||`; an order with
+/// the column on the right.
+const TEXT_CONDS: &[(&str, &str)] = &[
+    (
+        "East",
+        "SUMX(FILTER(Sales, Sales[REGION] = \"east\"), Sales[QTY])",
+    ),
+    (
+        "Plain",
+        "SUMX(FILTER(Sales, Sales[REGION] = \"e\"), Sales[AMOUNT])",
+    ),
+    (
+        "NotWest",
+        "SUMX(Sales, IF(Sales[REGION] <> \"West\", Sales[QTY]))",
+    ),
+    (
+        "InList",
+        "COUNTX(FILTER(Sales, Sales[REGION] IN {\"é\", \"EAST\"}), Sales[ID])",
+    ),
+    (
+        "Strict",
+        "SUMX(FILTER(Sales, Sales[REGION] == \"WEST\" || Sales[QTY] > 4), Sales[PRICE])",
+    ),
+    (
+        "After",
+        "SUMX(FILTER(Sales, \"W\" <= Sales[REGION]), Sales[AMOUNT])",
+    ),
+];
+
+/// Every visual of [`TEXT_CONDS`] reads the rows, and no grouped statement reads REGION: the
+/// source does not compare the column's texts exactly.
+fn text_kept(s: &Session, visuals: &[String], statements: &dyn Fn() -> Vec<String>) {
+    for v in visuals {
+        let d = data(s, v);
+        assert_eq!(d["status"], "ok", "{d}");
+        assert_eq!(path(&d), "rows", "{d}");
+    }
+    let grouped: Vec<String> = statements()
+        .into_iter()
+        .filter(|q| q.contains("REGION") && q.contains(" GROUP BY "))
+        .collect();
+    assert!(grouped.is_empty(), "{grouped:#?}");
+}
+
+/// Measures of the visuals filtered on Sales[REGION].
+const FILTERED: &[(&str, &str)] = &[("Units", "SUM(Sales[QTY])"), ("Rows", "COUNTROWS(Sales)")];
+
+/// Two visuals of [`FILTERED`] filtered on Sales[REGION], whose values the model compares
+/// ignoring case and keeping accents (trailing spaces dropped): by group under the list
+/// `{"EAST"}` (the rows `East`, `east`, `East `) and as totals under `= "é"` (`é` and `É`, not
+/// `e`). Their names.
+fn region_filtered(s: &mut Session) -> Vec<String> {
+    let by_group = json!([{"role": "Values", "field": "Sales[GRP]"}, {"role": "Values", "field": "[Units]"},
+                          {"role": "Values", "field": "[Rows]"}]);
+    let totals = json!([{"role": "Values", "field": "[Units]"}, {"role": "Values", "field": "[Rows]"}]);
+    let mut names = Vec::new();
+    for (fields, filter) in [
+        (by_group, json!({"field": "Sales[REGION]", "in": ["EAST"]})),
+        (totals, json!({"field": "Sales[REGION]", "op": "=", "value": "é"})),
+    ] {
+        let v = run(
+            s,
+            "visual.add",
+            json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300,
+                   "height": 300, "fields": fields}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut f = filter;
+        f["page"] = json!("Main");
+        f["visual"] = json!(v);
+        run(s, "visual.filter", f);
+        names.push(v);
+    }
+    names
+}
+
+/// How Sales was read for an answer (the dimensions, read for the relationships, come first).
+fn sales_path(d: &Value) -> &str {
+    d["direct_query"]["tables"]
+        .as_array()
+        .and_then(|t| t.iter().find(|t| t["table"] == "Sales"))
+        .and_then(|t| t["path"].as_str())
+        .unwrap_or_default()
+}
+
+/// The rows of an answer as numbers (a blank as NaN), sorted.
+fn numbers(d: &Value) -> Vec<Vec<f64>> {
+    let mut rows: Vec<Vec<f64>> = d["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            r.as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c.as_f64().unwrap_or(f64::NAN))
+                .collect()
+        })
+        .collect();
+    rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    rows
+}
+
+/// The values the model's comparison gives the visuals of [`region_filtered`]: group 1 (QTY 4
+/// and a blank) and group 3 (QTY 5) under `{"EAST"}`, the rows 4 and 8 under `= "é"`.
+fn region_values(answers: &[Value]) {
+    assert_eq!(
+        numbers(&answers[0]),
+        [[1.0, 4.0, 2.0], [3.0, 5.0, 1.0]],
+        "{}",
+        answers[0]
+    );
+    assert_eq!(numbers(&answers[1]), [[4.0, 2.0]], "{}", answers[1]);
+}
+
+/// The visuals of [`region_filtered`] are answered from the source's groups under `WHERE
+/// <collated REGION> IN (…)`, the list holding every source variant of the model's value
+/// (`lists`: how many each filter sends, the source's distinct values under the binary
+/// collation), with the rows' values.
+fn region_sent(
+    s: &mut Session,
+    connector: &str,
+    statements: &dyn Fn() -> Vec<String>,
+    collated: &str,
+    lists: [usize; 2],
+) {
+    let visuals = region_filtered(s);
+    let grouped = compare_paths(s, connector, &visuals);
+    for d in &grouped {
+        assert_eq!(d["status"], "ok", "{d}");
+        assert_eq!(sales_path(d), "aggregate", "{d}");
+    }
+    region_values(&grouped);
+    let prefix = format!(" WHERE {collated} IN (");
+    let sent: Vec<usize> = statements()
+        .iter()
+        .filter_map(|q| {
+            let list = q.split_once(&prefix)?.1.split_once(')')?.0;
+            Some(list.split(", ").count())
+        })
+        .collect();
+    for n in lists {
+        assert!(sent.contains(&n), "{n} values in {sent:?}\n{:#?}", statements());
+    }
+}
+
+/// The visuals of [`region_filtered`] when the source's variants of the model's value cannot be
+/// listed (more than a list holds, their ranges not exact in every order the source may use, or
+/// the distinct values cannot be read): no list or range is sent on REGION, and the values are
+/// the model's.
+fn region_unlisted(s: &mut Session, statements: &dyn Fn() -> Vec<String>, collated: &str) {
+    let visuals = region_filtered(s);
+    let answers: Vec<Value> = visuals.iter().map(|v| data(s, v)).collect();
+    for d in &answers {
+        assert_eq!(d["status"], "ok", "{d}");
+    }
+    region_values(&answers);
+    let sent: Vec<String> = statements()
+        .into_iter()
+        .filter(|q| q.contains(&format!(" WHERE {collated} IN (")) || q.contains(&format!("{collated} >= ")))
+        .collect();
+    assert!(sent.is_empty(), "{sent:#?}");
+}
+
+/// Measures whose conditions compare Sales[REGION] with texts when it also holds the generated
+/// values ([`generated`]: 1 296 texts and their case variants, an empty text and spaces): `>`
+/// keeping all but the 16 variants of `aaaa` and the blanks, sent as the values it drops; `<`
+/// keeping the texts before `N` in DAX's order, sent as a few ranges of the source's order;
+/// `<>` keeping the blank, sent as the values it drops as before.
+const LONG_TEXTS: &[(&str, &str)] = &[
+    (
+        "Above",
+        "SUMX(FILTER(Sales, Sales[REGION] > \"aaaa\"), Sales[QTY])",
+    ),
+    ("Before", "SUMX(FILTER(Sales, Sales[REGION] < \"N\"), Sales[QTY])"),
+    (
+        "NotEast",
+        "SUMX(FILTER(Sales, Sales[REGION] <> \"East\"), Sales[QTY])",
+    ),
+];
+
+/// A condition keeping the texts before `aaN` in DAX's order: the case variants of the first
+/// three letters scatter them in the source's order, past the ranges a row expression holds.
+const SCATTERED: &[(&str, &str)] = &[(
+    "Scattered",
+    "SUMX(FILTER(Sales, Sales[REGION] < \"aaN\"), Sales[QTY])",
+)];
+
+/// How many values the first list sent on `collated` holds (`collated IN (…)`), in `statements`.
+fn listed_on(statements: &[String], collated: &str) -> Option<usize> {
+    statements.iter().find_map(|q| {
+        let list = q.split_once(&format!("{collated} IN ("))?.1.split_once(')')?.0;
+        Some(list.split(", ").count())
+    })
+}
+
+/// The visuals of [`LONG_TEXTS`] take the grouped path with the rows' values; `Above` sends the
+/// `dropped` values it drops (18, or 17 where padding makes the empty text and two spaces one),
+/// `Before` the two runs of its dropped values in the source's order (`É` and `é` come after `N`
+/// in DAX's order; `on`: the column as the lists compare it and a text literal), and the
+/// visuals of `scattered` (a session of [`SCATTERED`]) read the rows.
+fn long_texts_sent(
+    s: &mut Session,
+    connector: &str,
+    visuals: &[String],
+    statements: &dyn Fn() -> Vec<String>,
+    on: (&str, &dyn Fn(&str) -> String),
+    dropped: usize,
+    scattered: (&Session, &[String]),
+) {
+    let (collated, lit) = on;
+    check(s, connector, visuals);
+    let sent = statements();
+    assert_eq!(listed_on(&sent, collated), Some(dropped), "{sent:#?}");
+    for (lo, hi) in [("NAAA", "Zzzz"), ("nAAA", "é")] {
+        let range = format!("({collated} >= {} AND {collated} <= {})", lit(lo), lit(hi));
+        assert!(sent.iter().any(|q| q.contains(&range)), "{range}\n{sent:#?}");
+    }
+    let (kept, visuals) = scattered;
+    for v in visuals {
+        let d = data(kept, v);
+        assert_eq!(d["status"], "ok", "{d}");
+        assert_eq!(path(&d), "rows", "{d}");
+    }
+}
+
+/// Two visuals of [`FILTERED`] filtered on Sales[REGION] when it also holds the generated values
+/// ([`generated`]): by group under `>= "aN"` (more than 1 000 values kept, 146 dropped, sent as
+/// the 4 runs of the values it keeps) and as totals under `<> "East"` (keeping the blanks, sent as
+/// the 3 values it drops), with the rows' values (`collated` the column as the filters compare
+/// it, `lit` a text literal).
+fn long_filters_sent(
+    s: &mut Session,
+    connector: &str,
+    statements: &dyn Fn() -> Vec<String>,
+    collated: &str,
+    lit: &dyn Fn(&str) -> String,
+) {
+    let by_group = json!([{"role": "Values", "field": "Sales[GRP]"}, {"role": "Values", "field": "[Units]"},
+                          {"role": "Values", "field": "[Rows]"}]);
+    let totals = json!([{"role": "Values", "field": "[Units]"}, {"role": "Values", "field": "[Rows]"}]);
+    let mut visuals = Vec::new();
+    for (fields, filter) in [
+        (
+            by_group,
+            json!({"field": "Sales[REGION]", "op": ">=", "value": "aN"}),
+        ),
+        (
+            totals,
+            json!({"field": "Sales[REGION]", "op": "<>", "value": "East"}),
+        ),
+    ] {
+        let v = run(
+            s,
+            "visual.add",
+            json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300,
+                   "height": 300, "fields": fields}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut f = filter;
+        f["page"] = json!("Main");
+        f["visual"] = json!(v);
+        run(s, "visual.filter", f);
+        visuals.push(v);
+    }
+    for d in compare_paths(s, connector, &visuals) {
+        assert_eq!(d["status"], "ok", "{d}");
+        assert_eq!(sales_path(&d), "aggregate", "{d}");
+    }
+    let sent = statements();
+    for want in [
+        format!(
+            "({collated} >= {} AND {collated} <= {})",
+            lit("ANAA"),
+            lit("AZzz")
+        ),
+        format!("({collated} >= {} AND {collated} <= {})", lit("anAA"), lit("é")),
+        format!("{collated} <> {}", lit("east")),
+    ] {
+        assert!(sent.iter().any(|q| q.contains(&want)), "{want}\n{sent:#?}");
+    }
+}
+
+/// Measures whose conditions compare `RELATED` text columns with texts: Product[REGION] one join
+/// away (`east` and `East ` stored as one, `É`), Category[REGION] through Product (`é`, beside
+/// the `e` of a category no product names), and Sales[REGION] in the same condition. Sales whose
+/// product is missing or blank read a blank, which `<>` keeps.
+const RELATED_TEXTS: &[(&str, &str)] = &[
+    (
+        "RelEast",
+        "SUMX(FILTER(Sales, RELATED(Product[REGION]) = \"EAST\"), Sales[QTY])",
+    ),
+    (
+        "RelAccent",
+        "SUMX(FILTER(Sales, RELATED(Product[REGION]) = \"é\"), Sales[AMOUNT])",
+    ),
+    (
+        "RelNot",
+        "SUMX(Sales, IF(RELATED(Product[REGION]) <> \"east\", Sales[QTY]))",
+    ),
+    (
+        "RelIn",
+        "COUNTX(FILTER(Sales, RELATED(Product[REGION]) IN {\"É\", \"EAST\"}), Sales[ID])",
+    ),
+    (
+        "RelChain",
+        "SUMX(FILTER(Sales, \"É\" = RELATED(Category[REGION])), Sales[PRICE])",
+    ),
+    (
+        "RelBoth",
+        "SUMX(FILTER(Sales, RELATED(Product[REGION]) = \"east\" && Sales[REGION] <> \"West\"), \
+         Sales[AMOUNT])",
+    ),
+];
+
+/// Measures comparing two text columns with each other, which DAX compares ignoring case:
+/// Sales[REGION] with Product[REGION] (`East`, `east` and `East ` equal to `east` and `East `,
+/// `É` and `é` to `É`), Category[REGION] with Product[REGION] (`é` equal to `É`, `e` to
+/// nothing); `=`, `<>`, `==`, each order, the columns on either side, under a `NOT`. A sale
+/// without a product or a category reads a blank there, which equals a blank and is below every
+/// text.
+const TWO_TEXTS: &[(&str, &str)] = &[
+    (
+        "Same",
+        "SUMX(FILTER(Sales, Sales[REGION] = RELATED(Product[REGION])), Sales[QTY])",
+    ),
+    (
+        "Apart",
+        "SUMX(Sales, IF(RELATED(Category[REGION]) <> RELATED(Product[REGION]), Sales[QTY]))",
+    ),
+    (
+        "Below",
+        "COUNTX(FILTER(Sales, RELATED(Category[REGION]) < RELATED(Product[REGION])), Sales[ID])",
+    ),
+    (
+        "AtMost",
+        "SUMX(FILTER(Sales, RELATED(Product[REGION]) <= RELATED(Category[REGION])), Sales[AMOUNT])",
+    ),
+    (
+        "Above",
+        "SUMX(FILTER(Sales, RELATED(Product[REGION]) > RELATED(Category[REGION])), Sales[PRICE])",
+    ),
+    (
+        "AtLeast",
+        "COUNTX(FILTER(Sales, RELATED(Category[REGION]) >= RELATED(Product[REGION])), Sales[ID])",
+    ),
+    (
+        "Strict",
+        "COUNTX(FILTER(Sales, RELATED(Category[REGION]) == RELATED(Product[REGION])), Sales[ID])",
+    ),
+    (
+        "NotApart",
+        "SUMX(FILTER(Sales, NOT(Sales[REGION] <> RELATED(Product[REGION]))), Sales[PRICE])",
+    ),
+];
+
+/// Sales[REGION] compared with itself: the ranks of its eight values on both sides pass the cap
+/// of a row expression's nodes, so the visual reads the rows.
+const TWO_TEXTS_PAST_CAP: &[(&str, &str)] = &[(
+    "Itself",
+    "COUNTX(FILTER(Sales, Sales[REGION] == Sales[REGION]), Sales[ID])",
+)];
+
+/// The visuals of [`TWO_TEXTS`] are answered from the source's groups with the rows' values, each
+/// column's rank a `CASE` of its lists (`listed`, how the source writes a joined Product[REGION]
+/// listed); `past_cap`, a session of [`TWO_TEXTS_PAST_CAP`], reads the rows.
+fn two_texts_sent(
+    s: &mut Session,
+    connector: &str,
+    visuals: &[String],
+    queries: &dyn Fn() -> Vec<String>,
+    listed: &str,
+    past_cap: (&Session, &[String]),
+) {
+    check(s, connector, visuals);
+    let ranked: Vec<String> = queries()
+        .into_iter()
+        .filter(|q| q.contains(" IS NOT NULL THEN CASE WHEN ") && q.contains(listed))
+        .collect();
+    assert!(!ranked.is_empty(), "{listed}\n{:#?}", queries());
+    for v in past_cap.1 {
+        let d = data(past_cap.0, v);
+        assert_eq!(d["status"], "ok", "{d}");
+        assert_eq!(path(&d), "rows", "{d}");
+    }
+}
+
+/// The lists of [`RELATED_TEXTS`] in the statements `queries`, `on(alias)` writing a joined
+/// column as the source compares it and `list(values)` a list: Product[REGION] (the first join's
+/// `RELATED` column, `bicraft_dq_d0_v0`) with `east` and `East ` for `= "EAST"` and through `NOT`
+/// for `<> "east"`, `É` alone for `= "é"`; Category[REGION] (the second join's,
+/// `bicraft_dq_d1_v0`) with `é` alone, not `e`.
+fn related_lists(
+    queries: &[String],
+    on: &dyn Fn(&str) -> String,
+    ident: &dyn Fn(&str) -> String,
+    list: &dyn Fn(&[&str]) -> String,
+) {
+    let product = on("bicraft_dq_d0_v0");
+    let east = format!("{product} IN ({})", list(&["east", "East "]));
+    for want in [
+        east.clone(),
+        format!("{product} IN ({})", list(&["É"])),
+        format!("(NOT ({} IS NOT NULL AND {east}))", ident("bicraft_dq_d0_v0")),
+        format!("{} IN ({})", on("bicraft_dq_d1_v0"), list(&["é"])),
+    ] {
+        assert!(queries.iter().any(|q| q.contains(&want)), "{want}\n{queries:#?}");
+    }
+}
+
 mod postgres {
     use super::*;
     use bicraft_postgres::fake::{self, Reply, Script};
@@ -1423,8 +2557,10 @@ mod postgres {
                     ("relkind", oid::TEXT),
                 ],
                 &[
+                    &[Some("public"), Some("category"), Some("r")],
                     &[Some("public"), Some("product"), Some("r")],
                     &[Some("public"), Some("sales"), Some("r")],
+                    &[Some("public"), Some("segment"), Some("r")],
                 ],
             );
         }
@@ -1440,6 +2576,7 @@ mod postgres {
                     Ty::N => oid::INT4,
                     Ty::F => oid::FLOAT8,
                     Ty::D => oid::NUMERIC,
+                    Ty::T => oid::TEXT,
                 };
                 (n.as_str(), o)
             })
@@ -1550,6 +2687,13 @@ mod postgres {
         sent_divs(&srv.seen().prepared, UNITS_PG);
     }
 
+    #[test]
+    fn postgresql_iterators_mixing_currency_with_other_kinds_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start("shop", &PG, MIXES);
+        check(&mut s, "postgresql", &visuals);
+        sent_mixes(&srv.seen().prepared, UNITS_PG);
+    }
+
     /// Each of [`GUARDED`] sends the grouped query, whose count of the rows the source would not
     /// compute as DAX does takes every visual to the rows.
     #[test]
@@ -1592,12 +2736,396 @@ mod postgres {
     }
 
     #[test]
+    fn postgresql_related_columns_through_two_relationships_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start("shop", &PG, HOPS);
+        check(&mut s, "postgresql", &visuals);
+        second_joins(&srv.seen().prepared, '"', '"');
+        let count = || srv.seen().prepared.iter().filter(|q| is_joined_group(q)).count();
+        hostile_hops(&mut s, &visuals[0], &count);
+    }
+
+    #[test]
+    fn postgresql_related_columns_through_three_relationships_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start("shop", &PG, HOPS3);
+        check(&mut s, "postgresql", &visuals);
+        third_joins(&srv.seen().prepared, '"', '"');
+        let (srv, _dir, mut s, visuals) = start("shop", &PG, &HOPS3[..1]);
+        let count = || srv.seen().prepared.iter().filter(|q| is_joined_group(q)).count();
+        hostile_hops3(&mut s, &visuals[0], &count);
+    }
+
+    #[test]
+    fn postgresql_rows_divided_by_a_blank_or_0_are_counted_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start("shop", &PG, INFINITE);
+        check(&mut s, "postgresql", &visuals);
+        sent_signs(
+            &srv.seen().prepared,
+            "CAST(\"PRICE\" AS double precision)",
+            "CAST(0 AS bigint)",
+        );
+        for m in INFINITE {
+            let (_srv, _dir, mut s, visuals) = start("shop", &PG, &[*m]);
+            alone(&mut s, "postgresql", &visuals);
+        }
+    }
+
+    /// Text conditions are sent as lists of the source's values the evaluator's comparison
+    /// keeps, compared byte for byte: case variants and a trailing space listed, `é` apart
+    /// from `e`, the blank kept by `<>` through a `NOT`.
+    #[test]
+    fn postgresql_iterators_of_text_conditions_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start("shop", &PG, TEXT_CONDS);
+        check(&mut s, "postgresql", &visuals);
+        let queries = srv.seen().prepared;
+        for want in [
+            "\"REGION\" COLLATE \"C\" IN ('East', 'east', 'East ')",
+            "\"REGION\" COLLATE \"C\" IN ('e')",
+            "(NOT (\"REGION\" IS NOT NULL AND \"REGION\" COLLATE \"C\" IN ('West', 'west')))",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+    }
+
+    /// Text conditions on `RELATED` columns, one join away and through a second one, are sent as
+    /// lists of the dimension's values on the joined column under `COLLATE "C"`, with the rows'
+    /// values; a relationship the join does not follow, or an ambiguous path, reads the rows.
+    #[test]
+    fn postgresql_related_text_conditions_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start("shop", &PG, RELATED_TEXTS);
+        check(&mut s, "postgresql", &visuals);
+        related_lists(
+            &srv.seen().prepared,
+            &|c| format!("\"{c}\" COLLATE \"C\""),
+            &|c| format!("\"{c}\""),
+            &|v| v.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(", "),
+        );
+        let count = || srv.seen().prepared.iter().filter(|q| is_joined_group(q)).count();
+        hostile(&mut s, &visuals[0], &count);
+        let (srv, _dir, mut s, visuals) = start("shop", &PG, &RELATED_TEXTS[4..5]);
+        let count = || srv.seen().prepared.iter().filter(|q| is_joined_group(q)).count();
+        hostile_hops(&mut s, &visuals[0], &count);
+    }
+
+    /// Two text columns compared with each other are sent as a comparison of their ranks, each
+    /// a `CASE` of lists under `COLLATE "C"`, with the rows' values (case variants equal, blanks
+    /// equal and below every text); past the cap of nodes they read the rows.
+    #[test]
+    fn postgresql_two_text_columns_compared_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start("shop", &PG, TWO_TEXTS);
+        let (_kept, _kept_dir, kept, past) = start("shop", &PG, TWO_TEXTS_PAST_CAP);
+        two_texts_sent(
+            &mut s,
+            "postgresql",
+            &visuals,
+            &|| srv.seen().prepared,
+            "\"bicraft_dq_d0_v0\" COLLATE \"C\" IN (",
+            (&kept, &past),
+        );
+    }
+
+    /// PostgreSQL with Sales holding the generated REGION values ([`generated`]).
+    const PG_MANY: Dialect = Dialect { many: true, ..PG };
+
+    /// A text literal as the PostgreSQL connector writes one without a backslash.
+    fn pg_text(t: &str) -> String {
+        format!("'{t}'")
+    }
+
+    /// Text conditions over more than 1 000 distinct values are sent as the values they drop
+    /// and as ranges under `COLLATE "C"`; scattered ones read the rows.
+    #[test]
+    fn postgresql_text_conditions_past_a_list_are_sent_as_the_values_dropped_or_as_ranges() {
+        let (srv, _dir, mut s, visuals) = start("shop", &PG_MANY, LONG_TEXTS);
+        let (_kept, _kept_dir, kept, past) = start("shop", &PG_MANY, SCATTERED);
+        long_texts_sent(
+            &mut s,
+            "postgresql",
+            &visuals,
+            &|| srv.seen().prepared,
+            ("\"REGION\" COLLATE \"C\"", &pg_text),
+            18,
+            (&kept, &past),
+        );
+    }
+
+    /// Visual filters keeping more than 1 000 values, or the blanks, are sent as ranges and as
+    /// the values they drop.
+    #[test]
+    fn postgresql_visual_text_filters_past_a_list_are_sent_as_ranges_or_the_values_dropped() {
+        let (srv, _dir, mut s, _) = start("shop", &PG_MANY, FILTERED);
+        long_filters_sent(
+            &mut s,
+            "postgresql",
+            &|| srv.seen().prepared,
+            "\"REGION\" COLLATE \"C\"",
+            &pg_text,
+        );
+    }
+
+    #[test]
     fn postgresql_related_columns_of_another_connection_read_the_rows() {
         let (srv, _dir, s, visuals) = start("other", &PG, MEASURES);
         let d = data(&s, &visuals[0]);
         assert_eq!(d["status"], "ok", "{d}");
         assert_ne!(path(&d), "aggregate", "{d}");
         assert!(srv.seen().prepared.iter().all(|q| !is_joined_group(q)));
+    }
+
+    /// The fake in its Vertica mode: Vertica's catalog listing, then the answers of dialect `d`
+    /// (Vertica's default collation compares texts byte for byte, as `Coll::Exact` does).
+    fn vertica_reply(d: &'static Dialect) -> impl Fn(&str) -> Reply {
+        move |q| {
+            if q == bicraft_postgres::sql::VERTICA_OBJECTS {
+                let rows: Vec<[Option<&str>; 3]> = ["category", "product", "sales", "segment"]
+                    .iter()
+                    .map(|t| [Some("public"), Some(*t), Some("TABLE")])
+                    .collect();
+                let refs: Vec<&[Option<&str>]> = rows.iter().map(|r| &r[..]).collect();
+                return Reply::rows(
+                    &[
+                        ("table_schema", oid::VARCHAR),
+                        ("table_name", oid::VARCHAR),
+                        ("?column?", oid::VARCHAR),
+                    ],
+                    &refs,
+                );
+            }
+            reply_in(d, q)
+        }
+    }
+
+    fn start_vertica(measures: &[(&str, &str)]) -> (fake::FakeServer, TempDir, Session, Vec<String>) {
+        let srv = fake::start(Script {
+            method: fake::Method::Sha512,
+            vertica: true,
+            ..Script::new(USER, PASSWORD, Arc::new(vertica_reply(&PG)))
+        })
+        .unwrap();
+        let server = srv.server();
+        let query = |t: &str, db: &str| {
+            format!(
+                "let\n    Source = Vertica.Database(\"{server}\", \"{db}\"),\n    \
+                 s = Source{{[Name=\"public\",Kind=\"Schema\"]}}[Data],\n    \
+                 t = s{{[Name=\"{t}\",Kind=\"Table\"]}}[Data]\nin\n    t"
+            )
+        };
+        let dir = TempDir::new("engine-dq-fold-vertica");
+        let (s, visuals) = session(&dir, "vertica", &query, "shop", measures, |s| {
+            s.pg_settings = Some(crate::PgSettings {
+                extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+                ..crate::PgSettings::default()
+            });
+            run(
+                s,
+                "source.credentials",
+                json!({"kind": "vertica", "server": server, "user": USER, "password": PASSWORD}),
+            );
+        });
+        (srv, dir, s, visuals)
+    }
+
+    /// Vertica's grouped queries (simple queries, values written in the statement) answer every
+    /// visual with the rows' values: sums, `RELATED` columns through a join, filters, and text
+    /// conditions as lists of the source's values compared without a `COLLATE`.
+    #[test]
+    fn vertica_iterators_related_columns_and_text_conditions_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start_vertica(MEASURES);
+        check(&mut s, "vertica", &visuals);
+        let queries = srv.seen().queries;
+        for want in [
+            "SUM(CAST(\"QTY\" AS bigint) * \"bicraft_dq_d0_v0\") AS ",
+            "FROM \"public\".\"product\" WHERE \"PK\" IS NOT NULL) AS \"bicraft_join0\"",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+        assert!(srv.seen().prepared.is_empty());
+        let count = || srv.seen().queries.iter().filter(|q| is_joined_group(q)).count();
+        hostile(&mut s, &visuals[0], &count);
+
+        let (srv, _dir, mut s, visuals) = start_vertica(TEXT_CONDS);
+        check(&mut s, "vertica", &visuals);
+        let queries = srv.seen().queries;
+        for want in [
+            "\"REGION\" IN ('East', 'east', 'East ')",
+            "(NOT (\"REGION\" IS NOT NULL AND \"REGION\" IN ('West', 'west')))",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+        assert!(queries.iter().all(|q| !q.contains("COLLATE")), "{queries:#?}");
+    }
+}
+
+mod clickhouse {
+    use super::*;
+    use bicraft_clickhouse::fake::{self, Reply, Script};
+
+    const USER: &str = "reader";
+    const PASSWORD: &str = "fold-ch-s3cret";
+
+    /// ClickHouse's names in backticks; its `String` compares byte for byte (`Coll::Exact`); its
+    /// `0.0001` is a double that no decimal meets in arithmetic, and its function names are
+    /// case-sensitive (`clickhouse`).
+    const CH: Dialect = Dialect {
+        open: '`',
+        close: '`',
+        narrow: None,
+        region: Coll::Exact,
+        pad: false,
+        bare: false,
+        many: false,
+        clickhouse: true,
+    };
+
+    /// The fake's answer: the databases, the tables of `shop`, then the answers of [`CH`], every
+    /// value as JSON text (64-bit integers and decimals are quoted by the real server too).
+    fn reply(q: &str) -> Reply {
+        if q == bicraft_clickhouse::sql::DATABASES {
+            return Reply::rows(&[("name", "String")], &[vec![json!("shop")]]);
+        }
+        if q.starts_with("SELECT name, engine FROM system.tables WHERE database = 'shop'") {
+            let rows: Vec<Vec<Value>> = ["category", "product", "sales", "segment"]
+                .iter()
+                .map(|t| vec![json!(t), json!("MergeTree")])
+                .collect();
+            return Reply::rows(&[("name", "String"), ("engine", "String")], &rows);
+        }
+        let (cols, out) = match answer(&CH, q) {
+            Ok(a) => a,
+            Err(e) => return Reply::error(62, "SYNTAX_ERROR", &format!("the fake cannot run `{q}`: {e}")),
+        };
+        let cols: Vec<(&str, &str)> = cols
+            .iter()
+            .map(|(n, t, _)| {
+                let ty = match t {
+                    Ty::I => "Nullable(Int64)",
+                    Ty::N => "Nullable(Int32)",
+                    Ty::F => "Nullable(Float64)",
+                    Ty::D => "Nullable(Decimal(38, 4))",
+                    Ty::T => "Nullable(String)",
+                };
+                (n.as_str(), ty)
+            })
+            .collect();
+        let rows: Vec<Vec<Value>> = out
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| v.as_ref().map_or(Value::Null, |t| json!(t)))
+                    .collect()
+            })
+            .collect();
+        Reply::rows(&cols, &rows)
+    }
+
+    fn start(measures: &[(&str, &str)]) -> (fake::FakeServer, TempDir, Session, Vec<String>) {
+        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(reply))).unwrap();
+        let port = srv.port();
+        let query = |t: &str, db: &str| {
+            format!(
+                "let\n    Source = ClickHouse.Database(\"127.0.0.1\", {port}),\n    \
+                 d = Source{{[Name=\"{db}\",Kind=\"Database\"]}}[Data],\n    \
+                 t = d{{[Name=\"{t}\",Kind=\"Table\"]}}[Data]\nin\n    t"
+            )
+        };
+        let dir = TempDir::new("engine-dq-fold-clickhouse");
+        let (s, visuals) = session(&dir, "clickhouse", &query, "shop", measures, |s| {
+            s.clickhouse_settings = Some(crate::ClickHouseSettings {
+                encrypt: false,
+                ..crate::ClickHouseSettings::default()
+            });
+            run(
+                s,
+                "source.credentials",
+                json!({"kind": "clickhouse", "server": "127.0.0.1", "user": USER, "password": PASSWORD}),
+            );
+        });
+        (srv, dir, s, visuals)
+    }
+
+    /// ClickHouse's grouped queries answer every visual with the rows' values: sums, `RELATED`
+    /// columns through a join, filters, and text conditions as lists of the source's values
+    /// compared without a `COLLATE`.
+    #[test]
+    fn clickhouse_iterators_related_columns_and_text_conditions_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(MEASURES);
+        check(&mut s, "clickhouse", &visuals);
+        let queries = srv.seen().queries;
+        for want in [
+            "sum(CAST(`QTY` AS Int64) * `bicraft_dq_d0_v0`) AS ",
+            "FROM `shop`.`product` WHERE `PK` IS NOT NULL) AS `bicraft_join0`",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+        let count = || srv.seen().queries.iter().filter(|q| is_joined_group(q)).count();
+        hostile(&mut s, &visuals[0], &count);
+
+        let (srv, _dir, mut s, visuals) = start(TEXT_CONDS);
+        check(&mut s, "clickhouse", &visuals);
+        let queries = srv.seen().queries;
+        for want in [
+            "`REGION` IN ('East', 'east', 'East ')",
+            "(NOT (`REGION` IS NOT NULL AND `REGION` IN ('West', 'west')))",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+        assert!(queries.iter().all(|q| !q.contains("COLLATE")), "{queries:#?}");
+    }
+
+    /// Currency roundings added to a Currency, in a part of the value and across `IF` branches
+    /// (summed with the other branch's Currency values): with the double `0.0001`, ClickHouse
+    /// would add a `Float64` to a `Decimal`, which it refuses.
+    const ROUNDED_PLUS: &[(&str, &str)] = &[
+        (
+            "DiscPlus",
+            "SUMX(Sales, Sales[AMOUNT] * Sales[PRICE] + Sales[AMOUNT])",
+        ),
+        (
+            "DiscOr",
+            "SUMX(Sales, IF(Sales[GRP] = 2, Sales[AMOUNT] * Sales[PRICE], Sales[AMOUNT]))",
+        ),
+    ];
+
+    /// A Currency's ten-thousandths as an exact `Float64`.
+    const UNITS_CH: &str = "CAST(CAST((`AMOUNT`) * 10000 AS Int64) AS Float64)";
+
+    /// DAX's Currency rounding (a Currency by a double, in [`DIVS`], [`ROUNDED_PLUS`] and
+    /// [`MIXES`]) is sent in the grouped query and gives the values of the rows: the rounded
+    /// double's whole number of ten-thousandths by the exact `toDecimal128('0.0001', 4)`, never by
+    /// the double `0.0001`.
+    #[test]
+    fn clickhouse_currency_rounding_and_divisions_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(&[DIVS, ROUNDED_PLUS].concat());
+        check(&mut s, "clickhouse", &visuals);
+        let queries = srv.seen().queries;
+        let tail = " AS Int64) * toDecimal128('0.0001', 4))";
+        for want in ["floor(abs(", " THEN 1 ELSE 0 END", tail, UNITS_CH] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+        assert!(queries.iter().all(|q| !q.contains("* 0.0001")), "{queries:#?}");
+
+        let (srv, _dir, mut s, visuals) = start(MIXES);
+        check(&mut s, "clickhouse", &visuals);
+        let queries = srv.seen().queries;
+        sent_mixes(&queries, UNITS_CH);
+        assert!(queries.iter().any(|q| q.contains(tail)), "{queries:#?}");
+    }
+
+    /// A Currency product whose ten-thousandths pass 2^52 is counted by the grouped query, and
+    /// the visual reads the rows.
+    #[test]
+    fn clickhouse_currency_rounding_past_its_guard_reads_the_rows() {
+        let scaled: Vec<(&str, &str)> = GUARDED.iter().copied().filter(|m| m.0 == "Scaled").collect();
+        let (srv, _dir, s, visuals) = start(&scaled);
+        for v in &visuals {
+            assert_eq!(path(&data(&s, v)), "rows", "{v}");
+        }
+        let queries = srv.seen().queries;
+        assert!(
+            queries.iter().any(|q| q.contains(" GROUP BY ")
+                && q.contains("count(CASE WHEN ")
+                && q.contains("toDecimal128(")),
+            "{queries:#?}"
+        );
     }
 }
 
@@ -1610,8 +3138,42 @@ mod mysql {
     const USER: &str = "reader";
     const PASSWORD: &str = "fold-my-s3cret";
 
-    fn reply(q: &str) -> Reply {
-        if q == bicraft_mysql::sql::OBJECTS {
+    /// The REGION columns' character set and collation (Sales, Product, Category) as
+    /// `information_schema.COLUMNS` gives them (`None`: that query fails), the fake comparing the
+    /// columns as that collation does.
+    type Collation = Option<(&'static str, &'static str)>;
+
+    /// With `many`, Sales holds the generated REGION values ([`generated`]).
+    fn reply(collation: Collation, many: bool) -> impl Fn(&str) -> Reply {
+        move |q| reply_in(collation, many, q)
+    }
+
+    fn reply_in(collation: Collation, many: bool, q: &str) -> Reply {
+        if let Some((charset, name)) = collation
+            && ["sales", "product", "category"]
+                .iter()
+                .any(|t| q == bicraft_mysql::sql::collations("shop", t))
+        {
+            return Reply::rows(
+                &[
+                    Col::new("COLUMN_NAME", field::VAR_STRING),
+                    Col::new("CHARACTER_SET_NAME", field::VAR_STRING),
+                    Col::new("COLLATION_NAME", field::VAR_STRING),
+                ],
+                &[&[Some("REGION"), Some(charset), Some(name)]],
+            );
+        }
+        let d = Dialect {
+            region: match collation {
+                Some((_, c)) if c.ends_with("_ci") => Coll::Ci,
+                Some((_, c)) if c.ends_with("_bin") && !c.contains("0900") => Coll::Pad,
+                _ => Coll::Exact,
+            },
+            many,
+            ..MY
+        };
+        // MariaDB.Contents with a database lists that database's (OBJECTS_ONE)
+        if q == bicraft_mysql::sql::OBJECTS || q == bicraft_mysql::sql::OBJECTS_ONE {
             return Reply::rows(
                 &[
                     Col::new("TABLE_SCHEMA", field::VAR_STRING),
@@ -1619,12 +3181,14 @@ mod mysql {
                     Col::new("TABLE_TYPE", field::VAR_STRING),
                 ],
                 &[
+                    &[Some("shop"), Some("category"), Some("BASE TABLE")],
                     &[Some("shop"), Some("product"), Some("BASE TABLE")],
                     &[Some("shop"), Some("sales"), Some("BASE TABLE")],
+                    &[Some("shop"), Some("segment"), Some("BASE TABLE")],
                 ],
             );
         }
-        let (cols, out) = match answer(&MY, q) {
+        let (cols, out) = match answer(&d, q) {
             Ok(a) => a,
             Err(e) => return Reply::error(1064, "42000", &format!("the fake cannot run `{q}`: {e}")),
         };
@@ -1635,6 +3199,7 @@ mod mysql {
                     Ty::I | Ty::N => field::LONGLONG,
                     Ty::F => field::DOUBLE,
                     Ty::D => field::NEWDECIMAL,
+                    Ty::T => field::VAR_STRING,
                 };
                 Col::new(n, f)
             })
@@ -1648,7 +3213,22 @@ mod mysql {
     }
 
     fn start(measures: &[(&str, &str)]) -> (fake::FakeServer, TempDir, Session, Vec<String>) {
-        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(reply))).unwrap();
+        start_with(measures, None)
+    }
+
+    fn start_with(
+        measures: &[(&str, &str)],
+        collation: Collation,
+    ) -> (fake::FakeServer, TempDir, Session, Vec<String>) {
+        start_many(measures, collation, false)
+    }
+
+    fn start_many(
+        measures: &[(&str, &str)],
+        collation: Collation,
+        many: bool,
+    ) -> (fake::FakeServer, TempDir, Session, Vec<String>) {
+        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(reply(collation, many)))).unwrap();
         let server = srv.server();
         let query = |t: &str, _: &str| {
             format!(
@@ -1700,10 +3280,245 @@ mod mysql {
     }
 
     #[test]
+    fn mysql_related_columns_through_two_relationships_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(HOPS);
+        check(&mut s, "mysql", &visuals);
+        second_joins(&srv.seen().queries, '`', '`');
+    }
+
+    #[test]
+    fn mysql_related_columns_through_three_relationships_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(HOPS3);
+        check(&mut s, "mysql", &visuals);
+        third_joins(&srv.seen().queries, '`', '`');
+    }
+
+    #[test]
+    fn mysql_rows_divided_by_a_blank_or_0_are_counted_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(INFINITE);
+        check(&mut s, "mysql", &visuals);
+        sent_signs(&srv.seen().queries, "`PRICE`", "(0)");
+    }
+
+    #[test]
     fn mysql_divisions_by_columns_and_currency_arithmetic_are_sent_in_the_group_by() {
         let (srv, _dir, mut s, visuals) = start(DIVS);
         check(&mut s, "mysql", &visuals);
         sent_divs(&srv.seen().queries, UNITS_MY);
+    }
+
+    /// A text column's collation unknown (its `information_schema.COLUMNS` query fails) or in
+    /// a character set other than utf8mb4: text conditions read the rows.
+    #[test]
+    fn mysql_text_conditions_read_the_rows() {
+        let (srv, _dir, s, visuals) = start(TEXT_CONDS);
+        text_kept(&s, &visuals, &|| srv.seen().queries);
+        let (srv, _dir, s, visuals) = start_with(TEXT_CONDS, Some(("latin1", "latin1_swedish_ci")));
+        text_kept(&s, &visuals, &|| srv.seen().queries);
+    }
+
+    /// A binary collation read from `information_schema.COLUMNS` (`utf8mb4_0900_bin`, exact;
+    /// `utf8mb4_bin`, up to trailing spaces): text conditions are sent, the column as it is.
+    #[test]
+    fn mysql_text_conditions_on_binary_collations_are_sent_in_the_group_by() {
+        for collation in ["utf8mb4_0900_bin", "utf8mb4_bin"] {
+            let (srv, _dir, mut s, visuals) = start_with(TEXT_CONDS, Some(("utf8mb4", collation)));
+            check(&mut s, "mysql", &visuals);
+            let queries = srv.seen().queries;
+            assert!(
+                queries.iter().any(|q| q.contains("`REGION` IN (_utf8mb4 X'")),
+                "{collation}: {queries:#?}"
+            );
+            assert!(
+                queries.iter().all(|q| !q.contains("COLLATE")),
+                "{collation}: {queries:#?}"
+            );
+        }
+    }
+
+    /// A case- and accent-insensitive collation (the fake's REGION merges `East`, `east`,
+    /// `East ` and `é`, `e`, `É`): the values are read and the list compared under an explicit
+    /// `COLLATE utf8mb4_bin`, with the rows' values.
+    #[test]
+    fn mysql_text_conditions_on_case_insensitive_collations_are_sent_under_a_binary_collation() {
+        for collation in ["utf8mb4_0900_ai_ci", "utf8mb4_general_ci"] {
+            let (srv, _dir, mut s, visuals) = start_with(TEXT_CONDS, Some(("utf8mb4", collation)));
+            check(&mut s, "mysql", &visuals);
+            let queries = srv.seen().queries;
+            for want in [
+                "GROUP BY `REGION` COLLATE utf8mb4_bin",
+                "`REGION` COLLATE utf8mb4_bin IN (_utf8mb4 X'",
+            ] {
+                assert!(
+                    queries.iter().any(|q| q.contains(want)),
+                    "{collation}: {want}\n{queries:#?}"
+                );
+            }
+        }
+    }
+
+    /// Text conditions on `RELATED` columns (collations read from `information_schema.COLUMNS`
+    /// for each joined table) are sent on the joined columns: as they are under
+    /// `utf8mb4_0900_bin`, under `COLLATE utf8mb4_bin` for a `_ci` collation, with the rows'
+    /// values.
+    #[test]
+    fn mysql_related_text_conditions_are_sent_in_the_group_by() {
+        let hex = |v: &[&str]| {
+            v.iter()
+                .map(|t| {
+                    let h: String = t.bytes().map(|b| format!("{b:02X}")).collect();
+                    format!("_utf8mb4 X'{h}'")
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        for (collation, collate) in [
+            ("utf8mb4_0900_bin", ""),
+            ("utf8mb4_0900_ai_ci", " COLLATE utf8mb4_bin"),
+        ] {
+            let (srv, _dir, mut s, visuals) = start_with(RELATED_TEXTS, Some(("utf8mb4", collation)));
+            check(&mut s, "mysql", &visuals);
+            related_lists(
+                &srv.seen().queries,
+                &|c| format!("`{c}`{collate}"),
+                &|c| format!("`{c}`"),
+                &hex,
+            );
+        }
+    }
+
+    /// Two text columns compared with each other are sent as a comparison of their ranks, each
+    /// a `CASE` of lists: as they are under `utf8mb4_0900_bin`, under `COLLATE utf8mb4_bin` for
+    /// a `_ci` collation, with the rows' values; past the cap of nodes, and on latin1 columns
+    /// (no binary collation to list them under), they read the rows.
+    #[test]
+    fn mysql_two_text_columns_compared_are_sent_in_the_group_by() {
+        for (collation, collate) in [
+            ("utf8mb4_0900_bin", ""),
+            ("utf8mb4_0900_ai_ci", " COLLATE utf8mb4_bin"),
+        ] {
+            let on = Some(("utf8mb4", collation));
+            let (srv, _dir, mut s, visuals) = start_with(TWO_TEXTS, on);
+            let (_kept, _kept_dir, kept, past) = start_with(TWO_TEXTS_PAST_CAP, on);
+            two_texts_sent(
+                &mut s,
+                "mysql",
+                &visuals,
+                &|| srv.seen().queries,
+                &format!("`bicraft_dq_d0_v0`{collate} IN (_utf8mb4 X'"),
+                (&kept, &past),
+            );
+        }
+        let (srv, _dir, s, visuals) = start_with(TWO_TEXTS, Some(("latin1", "latin1_swedish_ci")));
+        text_kept(&s, &visuals, &|| srv.seen().queries);
+    }
+
+    /// Visual filters on a `_ci` column are sent under `COLLATE utf8mb4_bin`, listing every
+    /// source variant of the model's value (`East` and `east`; `East ` is `East` under the padded
+    /// binary collation), with the rows' values.
+    #[test]
+    fn mysql_visual_text_filters_on_a_case_insensitive_column_are_sent_under_a_binary_collation() {
+        let (srv, _dir, mut s, _) = start_with(FILTERED, Some(("utf8mb4", "utf8mb4_0900_ai_ci")));
+        region_sent(
+            &mut s,
+            "mysql",
+            &|| srv.seen().queries,
+            "`REGION` COLLATE utf8mb4_bin",
+            [2, 2],
+        );
+    }
+
+    /// MySQL's text literal: `_utf8mb4 X'…'` of its UTF-8 bytes.
+    fn my_text(t: &str) -> String {
+        let h: String = t.bytes().map(|b| format!("{b:02X}")).collect();
+        format!("_utf8mb4 X'{h}'")
+    }
+
+    /// Text conditions over more than 1 000 distinct values of a `_ci` column are sent as the
+    /// values they drop and as ranges under `COLLATE utf8mb4_bin` (padded); scattered ones read
+    /// the rows.
+    #[test]
+    fn mysql_text_conditions_past_a_list_are_sent_as_the_values_dropped_or_as_ranges() {
+        let ci = Some(("utf8mb4", "utf8mb4_0900_ai_ci"));
+        let (srv, _dir, mut s, visuals) = start_many(LONG_TEXTS, ci, true);
+        let (_kept, _kept_dir, kept, past) = start_many(SCATTERED, ci, true);
+        long_texts_sent(
+            &mut s,
+            "mysql",
+            &visuals,
+            &|| srv.seen().queries,
+            ("`REGION` COLLATE utf8mb4_bin", &my_text),
+            17,
+            (&kept, &past),
+        );
+    }
+
+    /// Visual filters keeping more than 1 000 values, or the blanks, are sent as ranges and as
+    /// the values they drop, under `COLLATE utf8mb4_bin`.
+    #[test]
+    fn mysql_visual_text_filters_past_a_list_are_sent_as_ranges_or_the_values_dropped() {
+        let (srv, _dir, mut s, _) = start_many(FILTERED, Some(("utf8mb4", "utf8mb4_0900_ai_ci")), true);
+        long_filters_sent(
+            &mut s,
+            "mysql",
+            &|| srv.seen().queries,
+            "`REGION` COLLATE utf8mb4_bin",
+            &my_text,
+        );
+    }
+
+    #[test]
+    fn mysql_iterators_mixing_currency_with_other_kinds_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(MIXES);
+        check(&mut s, "mysql", &visuals);
+        sent_mixes(&srv.seen().queries, UNITS_MY);
+    }
+
+    /// MariaDB (G21): `MariaDB.Contents(server, "shop")` navigated by `Name` and `Kind` sends
+    /// DirectQuery's grouped queries through the MySQL client (the fake's MariaDB mode) in MySQL's
+    /// SQL, each visual getting the values of the rows; a text column under MariaDB 11's default
+    /// collation, `utf8mb4_uca1400_ai_ci`, is grouped and compared under `COLLATE utf8mb4_bin`.
+    #[test]
+    fn mariadb_iterators_and_text_conditions_are_sent_in_the_group_by() {
+        for measures in [MEASURES, TEXT_CONDS] {
+            let collation = Some(("utf8mb4", "utf8mb4_uca1400_ai_ci"));
+            let srv = fake::start(Script {
+                method: fake::Method::Native,
+                mariadb: true,
+                ..Script::new(USER, PASSWORD, Arc::new(reply(collation, false)))
+            })
+            .unwrap();
+            let server = srv.server();
+            let query = |t: &str, _: &str| {
+                format!(
+                    "let\n    Source = MariaDB.Contents(\"{server}\", \"shop\"),\n    \
+                     t = Source{{[Name=\"{t}\",Kind=\"Table\"]}}[Data]\nin\n    t"
+                )
+            };
+            let dir = TempDir::new("engine-dq-fold-mariadb");
+            let (mut s, visuals) = session(&dir, "mariadb", &query, "shop", measures, |s| {
+                s.mysql_settings = Some(crate::MySqlSettings {
+                    extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+                    ..crate::MySqlSettings::default()
+                });
+                run(
+                    s,
+                    "source.credentials",
+                    json!({"kind": "mariadb", "server": server, "user": USER, "password": PASSWORD}),
+                );
+            });
+            check(&mut s, "mariadb", &visuals);
+            let queries = srv.seen().queries;
+            assert!(queries.iter().any(|q| is_joined_group(q)), "{queries:#?}");
+            if measures == TEXT_CONDS {
+                assert!(
+                    queries
+                        .iter()
+                        .any(|q| q.contains("GROUP BY `REGION` COLLATE utf8mb4_bin")),
+                    "{queries:#?}"
+                );
+            }
+        }
     }
 }
 
@@ -1716,7 +3531,7 @@ mod snowflake {
         let mut values = binds.iter();
         sql.chars()
             .map(|c| match c {
-                '?' => values.next().cloned().unwrap_or_else(|| "?".into()),
+                '?' => values.next().map_or_else(|| "?".into(), |v| quoted(v)),
                 c => c.to_string(),
             })
             .collect()
@@ -1724,12 +3539,29 @@ mod snowflake {
 
     /// The fake's answer with Snowflake's types: whole numbers `NUMBER(18, 0)` (their sums
     /// `NUMBER(38, 0)`), decimals `NUMBER(19, 4)`, doubles `FLOAT`.
-    fn reply(sql: &str, binds: &[String]) -> Result<(Vec<Col>, Vec<Vec<Value>>), String> {
-        let (cols, rows) = answer(&SF, &bound(sql, binds))?;
+    /// A statement's columns and rows.
+    type Answered = (Vec<Col>, Vec<Vec<Value>>);
+
+    /// Texts are of type `text` (`text en-ci`: with that collation).
+    fn reply(text: &'static str) -> impl Fn(&str, &[String]) -> Result<Answered, String> {
+        move |sql, binds| reply_in(text, sql, binds)
+    }
+
+    fn reply_in(text: &str, sql: &str, binds: &[String]) -> Result<Answered, String> {
+        let d = Dialect {
+            region: if text.contains("en-ci") {
+                Coll::Ci
+            } else {
+                Coll::Exact
+            },
+            ..SF
+        };
+        let (cols, rows) = answer(&d, &bound(sql, binds))?;
         let cols = cols
             .into_iter()
             .map(|(n, t, sum)| {
                 let (ty, p, scale) = match (t, sum) {
+                    (Ty::T, _) => (text, None, None),
                     (Ty::F, _) => ("real", None, None),
                     (Ty::D, _) => ("fixed", Some(if sum { 38 } else { 19 }), Some(4)),
                     (_, _) => ("fixed", Some(if sum { 38 } else { 18 }), Some(0)),
@@ -1749,8 +3581,15 @@ mod snowflake {
     }
 
     fn start(measures: &[(&str, &str)]) -> (FakeServer, TempDir, Session, Vec<String>) {
+        start_with(measures, "text")
+    }
+
+    fn start_with(
+        measures: &[(&str, &str)],
+        text: &'static str,
+    ) -> (FakeServer, TempDir, Session, Vec<String>) {
         let mut tables = HashMap::new();
-        for t in ["sales", "product"] {
+        for t in ["sales", "product", "category", "segment"] {
             tables.insert(
                 format!("SHOP.PUBLIC.{t}"),
                 FakeTable::new(&[("PK", "fixed", Some(18), Some(0))], Vec::new()),
@@ -1760,7 +3599,7 @@ mod snowflake {
             token: TOKEN.into(),
             warehouse: "COMPUTE_WH".into(),
             tables,
-            answer: Some(SqlAnswer(Arc::new(reply))),
+            answer: Some(SqlAnswer(Arc::new(reply(text)))),
             ..Account::default()
         });
         let query = |t: &str, db: &str| {
@@ -1809,10 +3648,123 @@ mod snowflake {
     }
 
     #[test]
+    fn snowflake_related_columns_through_two_relationships_are_sent_in_the_group_by() {
+        let (server, _dir, mut s, visuals) = start(HOPS);
+        check(&mut s, "snowflake", &visuals);
+        second_joins(&server.statements(), '"', '"');
+    }
+
+    #[test]
+    fn snowflake_related_columns_through_three_relationships_are_sent_in_the_group_by() {
+        let (server, _dir, mut s, visuals) = start(HOPS3);
+        check(&mut s, "snowflake", &visuals);
+        third_joins(&server.statements(), '"', '"');
+    }
+
+    #[test]
+    fn snowflake_rows_divided_by_a_blank_or_0_are_counted_in_the_group_by() {
+        let (server, _dir, mut s, visuals) = start(INFINITE);
+        check(&mut s, "snowflake", &visuals);
+        sent_signs(&server.statements(), "\"PRICE\"", "(0)");
+    }
+
+    #[test]
     fn snowflake_divisions_by_columns_and_currency_arithmetic_are_sent_in_the_group_by() {
         let (server, _dir, mut s, visuals) = start(DIVS);
         check(&mut s, "snowflake", &visuals);
         sent_divs(&server.statements(), UNITS_SF);
+    }
+
+    /// Text conditions on a column without a collation are sent, their texts bound; on a column
+    /// with a case-insensitive collation, under `COLLATE(…, 'utf8')`, with the rows' values.
+    #[test]
+    fn snowflake_iterators_of_text_conditions_are_sent_in_the_group_by() {
+        let (server, _dir, mut s, visuals) = start(TEXT_CONDS);
+        check(&mut s, "snowflake", &visuals);
+        let queries = server.statements();
+        for want in [
+            "\"REGION\" IN (?, ?, ?)",
+            "\"REGION\" IN (?)",
+            "(NOT (\"REGION\" IS NOT NULL AND \"REGION\" IN (?, ?)))",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+        let (server, _dir, mut s, visuals) = start_with(TEXT_CONDS, "text en-ci");
+        check(&mut s, "snowflake", &visuals);
+        let queries = server.statements();
+        for want in [
+            "GROUP BY COLLATE(\"REGION\", 'utf8')",
+            "COLLATE(\"REGION\", 'utf8') IN (?",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+    }
+
+    /// Text conditions on `RELATED` columns are sent on the joined columns, their texts bound: as
+    /// they are on texts without a collation, under `COLLATE(…, 'utf8')` on `en-ci` ones, with
+    /// the rows' values.
+    #[test]
+    fn snowflake_related_text_conditions_are_sent_in_the_group_by() {
+        let marks = |v: &[&str]| vec!["?"; v.len()].join(", ");
+        let (server, _dir, mut s, visuals) = start(RELATED_TEXTS);
+        check(&mut s, "snowflake", &visuals);
+        related_lists(
+            &server.statements(),
+            &|c| format!("\"{c}\""),
+            &|c| format!("\"{c}\""),
+            &marks,
+        );
+        let (server, _dir, mut s, visuals) = start_with(RELATED_TEXTS, "text en-ci");
+        check(&mut s, "snowflake", &visuals);
+        related_lists(
+            &server.statements(),
+            &|c| format!("COLLATE(\"{c}\", 'utf8')"),
+            &|c| format!("\"{c}\""),
+            &marks,
+        );
+    }
+
+    /// Two text columns compared with each other are sent as a comparison of their ranks, each
+    /// a `CASE` of bound lists, as they are and under `COLLATE(…, 'utf8')` on `en-ci` columns,
+    /// with the rows' values; past the cap of nodes they read the rows.
+    #[test]
+    fn snowflake_two_text_columns_compared_are_sent_in_the_group_by() {
+        for (text, listed) in [
+            ("text", "\"bicraft_dq_d0_v0\" IN (?"),
+            ("text en-ci", "COLLATE(\"bicraft_dq_d0_v0\", 'utf8') IN (?"),
+        ] {
+            let (server, _dir, mut s, visuals) = start_with(TWO_TEXTS, text);
+            let (_kept, _kept_dir, kept, past) = start_with(TWO_TEXTS_PAST_CAP, text);
+            two_texts_sent(
+                &mut s,
+                "snowflake",
+                &visuals,
+                &|| server.statements(),
+                listed,
+                (&kept, &past),
+            );
+        }
+    }
+
+    /// Visual filters on an `en-ci` column are sent under `COLLATE(…, 'utf8')`, listing every
+    /// source variant of the model's value (`East`, `east`, `East `), with the rows' values.
+    #[test]
+    fn snowflake_visual_text_filters_on_a_case_insensitive_column_are_sent_under_a_binary_collation() {
+        let (server, _dir, mut s, _) = start_with(FILTERED, "text en-ci");
+        region_sent(
+            &mut s,
+            "snowflake",
+            &|| server.statements(),
+            "COLLATE(\"REGION\", 'utf8')",
+            [3, 2],
+        );
+    }
+
+    #[test]
+    fn snowflake_iterators_mixing_currency_with_other_kinds_are_sent_in_the_group_by() {
+        let (server, _dir, mut s, visuals) = start(MIXES);
+        check(&mut s, "snowflake", &visuals);
+        sent_mixes(&server.statements(), UNITS_SF);
     }
 }
 
@@ -1838,14 +3790,58 @@ mod sqlserver {
 
     /// The fake's answer as TDS tokens: `int`, `bigint`, `float`, `decimal(38, 4)`, and `money`
     /// for the Sales column AMOUNT.
-    fn reply(q: &str) -> Option<Vec<u8>> {
+    /// `nvarchar` of a binary collation (`Latin1_General_BIN2`) and of a case-insensitive,
+    /// accent-sensitive one (`Latin1_General_CI_AS`).
+    const NV_BIN2: &[u8] = &[0xE7, 200, 0, 0x09, 0x04, 0x00, 0x02, 0x00];
+    const NV_CI_AS: &[u8] = &[0xE7, 200, 0, 0x09, 0x04, 0xD0, 0x00, 0x00];
+
+    /// How the fake answers the read of Sales[REGION]'s distinct values: from the rows, with
+    /// more variants of `East` and of `é` than a list holds (trailing blanks the model drops), or
+    /// with an error; or from the rows of a Sales that holds the generated values too
+    /// ([`generated`]).
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Distinct {
+        Read,
+        Many,
+        Fails,
+        Generated,
+    }
+
+    /// Texts are of type `text`.
+    fn reply(text: &'static [u8], distinct: Distinct) -> impl Fn(&str) -> Option<Vec<u8>> {
+        move |q| reply_in(text, distinct, q)
+    }
+
+    fn reply_in(text: &'static [u8], distinct: Distinct, q: &str) -> Option<Vec<u8>> {
+        // the distinct values: REGION grouped alone, no aggregate
+        if matches!(distinct, Distinct::Many | Distinct::Fails)
+            && q.contains(" GROUP BY [REGION]")
+            && !q.contains("COUNT")
+            && !q.contains("SUM(")
+        {
+            if distinct == Distinct::Fails {
+                return Some(tok::error(8115, 16, "the fake cannot read the distinct values"));
+            }
+            let mut t = tok::columns(&[("REGION", text)]);
+            // 1001 suffixes of five blanks the model drops (space, tab, line feed, return)
+            for base in ["East", "é"] {
+                for n in 0..=1000usize {
+                    let blanks: String = (0..5)
+                        .map(|i| [' ', '\t', '\n', '\r'][(n >> (2 * i)) & 3])
+                        .collect();
+                    let v = format!("{base}{blanks}");
+                    t.extend_from_slice(&tok::row(&[&tok::nvarchar(Some(&v))]));
+                }
+            }
+            return Some(t);
+        }
         if q == bicraft_sqlserver::sql::objects(None) {
             let mut t = tok::columns(&[
                 ("name", tok::NVARCHAR),
                 ("name", tok::NVARCHAR),
                 ("type", tok::NVARCHAR),
             ]);
-            for name in ["product", "sales"] {
+            for name in ["category", "product", "sales", "segment"] {
                 t.extend_from_slice(&tok::row(&[
                     &tok::nvarchar(Some("dbo")),
                     &tok::nvarchar(Some(name)),
@@ -1854,7 +3850,12 @@ mod sqlserver {
             }
             return Some(t);
         }
-        let (cols, out) = match answer(&MS, q) {
+        let d = Dialect {
+            region: if text == NV_CI_AS { Coll::Ci } else { Coll::Exact },
+            many: distinct == Distinct::Generated,
+            ..MS
+        };
+        let (cols, out) = match answer(&d, q) {
             Ok(a) => a,
             Err(e) => return Some(tok::error(8115, 16, &format!("the fake cannot run `{q}`: {e}"))),
         };
@@ -1866,6 +3867,7 @@ mod sqlserver {
                 Ty::F => tok::FLOAT,
                 Ty::D if n == "AMOUNT" => MONEY,
                 Ty::D => DECIMAL,
+                Ty::T => text,
             })
             .collect();
         let names: Vec<(&str, &[u8])> = cols
@@ -1879,6 +3881,7 @@ mod sqlserver {
                 .iter()
                 .zip(&types)
                 .map(|(v, ty)| match (v, *ty) {
+                    (v, t) if t == text => tok::nvarchar(v.as_deref()),
                     (None, _) => vec![0],
                     (Some(v), tok::INT) => tok::int(Some(v.parse().unwrap())),
                     (Some(v), tok::BIGINT) => tok::bigint(v.parse().unwrap()),
@@ -1905,7 +3908,22 @@ mod sqlserver {
     }
 
     fn start(measures: &[(&str, &str)]) -> (fake::FakeServer, TempDir, Session, Vec<String>) {
-        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(reply))).unwrap();
+        start_with(measures, NV_BIN2)
+    }
+
+    fn start_with(
+        measures: &[(&str, &str)],
+        text: &'static [u8],
+    ) -> (fake::FakeServer, TempDir, Session, Vec<String>) {
+        start_distinct(measures, text, Distinct::Read)
+    }
+
+    fn start_distinct(
+        measures: &[(&str, &str)],
+        text: &'static [u8],
+        distinct: Distinct,
+    ) -> (fake::FakeServer, TempDir, Session, Vec<String>) {
+        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(reply(text, distinct)))).unwrap();
         let server = srv.server();
         let query = |t: &str, db: &str| {
             format!(
@@ -1960,10 +3978,170 @@ mod sqlserver {
     }
 
     #[test]
+    fn sql_server_related_columns_through_two_relationships_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(HOPS);
+        check(&mut s, "sqlserver", &visuals);
+        second_joins(&srv.seen().batches, '[', ']');
+        let count = || srv.seen().batches.iter().filter(|q| is_joined_group(q)).count();
+        hostile_hops(&mut s, &visuals[0], &count);
+    }
+
+    #[test]
+    fn sql_server_related_columns_through_three_relationships_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(HOPS3);
+        check(&mut s, "sqlserver", &visuals);
+        third_joins(&srv.seen().batches, '[', ']');
+        let (srv, _dir, mut s, visuals) = start(&HOPS3[..1]);
+        let count = || srv.seen().batches.iter().filter(|q| is_joined_group(q)).count();
+        hostile_hops3(&mut s, &visuals[0], &count);
+    }
+
+    /// Text conditions on a `BIN2` column are sent; on a `CI_AS` one (case-insensitive and
+    /// accent-sensitive like DAX, but deaf to trailing spaces and widths, and grouping case
+    /// variants as one) they are sent under its binary twin `Latin1_General_100_BIN2`, in the
+    /// values' grouping and in the list, with the rows' values.
+    #[test]
+    fn sql_server_iterators_of_text_conditions_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(TEXT_CONDS);
+        check(&mut s, "sqlserver", &visuals);
+        let queries = srv.seen().batches;
+        for want in [
+            "[REGION] IN (N'East', N'east', N'East ')",
+            "[REGION] IN (N'e')",
+            "(NOT ([REGION] IS NOT NULL AND [REGION] IN (N'West', N'west')))",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+        let (srv, _dir, mut s, visuals) = start_with(TEXT_CONDS, NV_CI_AS);
+        check(&mut s, "sqlserver", &visuals);
+        let queries = srv.seen().batches;
+        for want in [
+            "GROUP BY [REGION] COLLATE Latin1_General_100_BIN2",
+            "[REGION] COLLATE Latin1_General_100_BIN2 IN (N'East', N'east')",
+            "(NOT ([REGION] IS NOT NULL AND [REGION] COLLATE Latin1_General_100_BIN2 IN (N'West', N'west')))",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+    }
+
+    /// Text conditions on `RELATED` columns are sent on the joined columns: as they are on
+    /// `BIN2` columns, under `COLLATE Latin1_General_100_BIN2` on `CI_AS` ones, with the rows'
+    /// values; a relationship the join does not follow, or an ambiguous path, reads the rows.
+    #[test]
+    fn sql_server_related_text_conditions_are_sent_in_the_group_by() {
+        let list = |v: &[&str]| v.iter().map(|t| format!("N'{t}'")).collect::<Vec<_>>().join(", ");
+        for (text, collate) in [(NV_BIN2, ""), (NV_CI_AS, " COLLATE Latin1_General_100_BIN2")] {
+            let (srv, _dir, mut s, visuals) = start_with(RELATED_TEXTS, text);
+            check(&mut s, "sqlserver", &visuals);
+            related_lists(
+                &srv.seen().batches,
+                &|c| format!("[{c}]{collate}"),
+                &|c| format!("[{c}]"),
+                &list,
+            );
+        }
+        let (srv, _dir, mut s, visuals) = start(RELATED_TEXTS);
+        let count = || srv.seen().batches.iter().filter(|q| is_joined_group(q)).count();
+        hostile(&mut s, &visuals[0], &count);
+        let (srv, _dir, mut s, visuals) = start(&RELATED_TEXTS[4..5]);
+        let count = || srv.seen().batches.iter().filter(|q| is_joined_group(q)).count();
+        hostile_hops(&mut s, &visuals[0], &count);
+    }
+
+    /// Two text columns compared with each other are sent as a comparison of their ranks, each
+    /// a `CASE` of lists, as they are on `BIN2` columns and under `COLLATE
+    /// Latin1_General_100_BIN2` on `CI_AS` ones, with the rows' values; past the cap of nodes they
+    /// read the rows.
+    #[test]
+    fn sql_server_two_text_columns_compared_are_sent_in_the_group_by() {
+        for (text, collate) in [(NV_BIN2, ""), (NV_CI_AS, " COLLATE Latin1_General_100_BIN2")] {
+            let (srv, _dir, mut s, visuals) = start_with(TWO_TEXTS, text);
+            let (_kept, _kept_dir, kept, past) = start_with(TWO_TEXTS_PAST_CAP, text);
+            two_texts_sent(
+                &mut s,
+                "sqlserver",
+                &visuals,
+                &|| srv.seen().batches,
+                &format!("[bicraft_dq_d0_v0]{collate} IN (N'"),
+                (&kept, &past),
+            );
+        }
+    }
+
+    /// Visual filters on a `CI_AS` column are sent under the binary twin, listing every source
+    /// variant of the model's value (`East` and `east`; `East ` is `East` under the padded
+    /// `BIN2`), with the rows' values; a filter whose variants cannot be listed sends none.
+    #[test]
+    fn sql_server_visual_text_filters_on_a_case_insensitive_column_are_sent_under_a_binary_collation() {
+        const COLLATED: &str = "[REGION] COLLATE Latin1_General_100_BIN2";
+        let (srv, _dir, mut s, _) = start_with(FILTERED, NV_CI_AS);
+        region_sent(&mut s, "sqlserver", &|| srv.seen().batches, COLLATED, [2, 2]);
+        for distinct in [Distinct::Many, Distinct::Fails] {
+            let (srv, _dir, mut s, _) = start_distinct(FILTERED, NV_CI_AS, distinct);
+            region_unlisted(&mut s, &|| srv.seen().batches, COLLATED);
+        }
+    }
+
+    /// SQL Server's text literal.
+    fn ms_text(t: &str) -> String {
+        format!("N'{t}'")
+    }
+
+    /// Text conditions over more than 1 000 distinct values of a `CI_AS` column are sent as the
+    /// values they drop and as ranges under `COLLATE Latin1_General_100_BIN2` (padded); scattered
+    /// ones read the rows.
+    #[test]
+    fn sql_server_text_conditions_past_a_list_are_sent_as_the_values_dropped_or_as_ranges() {
+        let (srv, _dir, mut s, visuals) = start_distinct(LONG_TEXTS, NV_CI_AS, Distinct::Generated);
+        let (_kept, _kept_dir, kept, past) = start_distinct(SCATTERED, NV_CI_AS, Distinct::Generated);
+        long_texts_sent(
+            &mut s,
+            "sqlserver",
+            &visuals,
+            &|| srv.seen().batches,
+            ("[REGION] COLLATE Latin1_General_100_BIN2", &ms_text),
+            17,
+            (&kept, &past),
+        );
+    }
+
+    /// Visual filters keeping more than 1 000 values, or the blanks, are sent as ranges and as
+    /// the values they drop, under `COLLATE Latin1_General_100_BIN2`.
+    #[test]
+    fn sql_server_visual_text_filters_past_a_list_are_sent_as_ranges_or_the_values_dropped() {
+        let (srv, _dir, mut s, _) = start_distinct(FILTERED, NV_CI_AS, Distinct::Generated);
+        long_filters_sent(
+            &mut s,
+            "sqlserver",
+            &|| srv.seen().batches,
+            "[REGION] COLLATE Latin1_General_100_BIN2",
+            &ms_text,
+        );
+    }
+
+    #[test]
+    fn sql_server_rows_divided_by_a_blank_or_0_are_counted_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(INFINITE);
+        check(&mut s, "sqlserver", &visuals);
+        sent_signs(&srv.seen().batches, "CAST([PRICE] AS float)", "CAST(0 AS bigint)");
+        for m in INFINITE {
+            let (_srv, _dir, mut s, visuals) = start(&[*m]);
+            alone(&mut s, "sqlserver", &visuals);
+        }
+    }
+
+    #[test]
     fn sql_server_divisions_by_columns_and_currency_arithmetic_are_sent_in_the_group_by() {
         let (srv, _dir, mut s, visuals) = start(DIVS);
         check(&mut s, "sqlserver", &visuals);
         sent_divs(&srv.seen().batches, UNITS_MS);
+    }
+
+    #[test]
+    fn sql_server_iterators_mixing_currency_with_other_kinds_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(MIXES);
+        check(&mut s, "sqlserver", &visuals);
+        sent_mixes(&srv.seen().batches, UNITS_MS);
     }
 }
 
@@ -1978,7 +4156,7 @@ mod databricks {
     fn bound(sql: &str, params: &[String]) -> String {
         let mut out = sql.to_string();
         for (i, v) in params.iter().enumerate().rev() {
-            out = out.replace(&format!(":p{i}"), v);
+            out = out.replace(&format!(":p{i}"), &quoted(v));
         }
         out
     }
@@ -1986,13 +4164,29 @@ mod databricks {
     /// A statement's columns `(name, type_name, type_text)` and rows.
     type Answered = (Vec<(String, String, String)>, Vec<Vec<Value>>);
 
-    /// The fake's answer with Spark's types: `INT`, `BIGINT`, `DOUBLE`, `DECIMAL(38,4)`.
-    fn reply(sql: &str, params: &[String]) -> Result<Answered, String> {
-        let (cols, rows) = answer(&DBX, &bound(sql, params))?;
+    /// The fake's answer with Spark's types: `INT`, `BIGINT`, `DOUBLE`, `DECIMAL(38,4)`, and
+    /// `STRING` whose type text is `string_text` (`string collate UTF8_LCASE`: that collation).
+    fn reply(string_text: &'static str) -> impl Fn(&str, &[String]) -> Result<Answered, String> {
+        move |sql, params| reply_in(string_text, sql, params)
+    }
+
+    fn reply_in(string_text: &str, sql: &str, params: &[String]) -> Result<Answered, String> {
+        let d = Dialect {
+            region: if string_text.to_ascii_lowercase().contains("utf8_lcase") {
+                Coll::Ci
+            } else if string_text.to_ascii_lowercase().contains("rtrim") {
+                Coll::Pad
+            } else {
+                Coll::Exact
+            },
+            ..DBX
+        };
+        let (cols, rows) = answer(&d, &bound(sql, params))?;
         let cols = cols
             .into_iter()
             .map(|(n, t, _)| {
                 let (ty, text) = match t {
+                    Ty::T => ("STRING", string_text),
                     Ty::N => ("INT", "int"),
                     Ty::I => ("LONG", "bigint"),
                     Ty::F => ("DOUBLE", "double"),
@@ -2013,8 +4207,15 @@ mod databricks {
     }
 
     fn start(measures: &[(&str, &str)]) -> (FakeServer, TempDir, Session, Vec<String>) {
+        start_with(measures, "string")
+    }
+
+    fn start_with(
+        measures: &[(&str, &str)],
+        text: &'static str,
+    ) -> (FakeServer, TempDir, Session, Vec<String>) {
         let mut tables = HashMap::new();
-        for t in ["sales", "product"] {
+        for t in ["sales", "product", "category", "segment"] {
             tables.insert(
                 format!("main.shop.{t}"),
                 FakeTable::new(&[("PK", "INT", "int")], Vec::new()),
@@ -2024,7 +4225,7 @@ mod databricks {
             token: DB_TOKEN.into(),
             warehouse_id: "0123abcd".into(),
             tables,
-            answer: Some(SqlAnswer(Arc::new(reply))),
+            answer: Some(SqlAnswer(Arc::new(reply(text)))),
             ..Warehouse::default()
         });
         let query = |t: &str, db: &str| {
@@ -2085,9 +4286,538 @@ mod databricks {
     }
 
     #[test]
+    fn databricks_related_columns_through_two_relationships_are_sent_in_the_group_by() {
+        let (server, _dir, mut s, visuals) = start(HOPS);
+        check(&mut s, "databricks", &visuals);
+        second_joins(&server.statements(), '`', '`');
+    }
+
+    #[test]
+    fn databricks_related_columns_through_three_relationships_are_sent_in_the_group_by() {
+        let (server, _dir, mut s, visuals) = start(HOPS3);
+        check(&mut s, "databricks", &visuals);
+        third_joins(&server.statements(), '`', '`');
+    }
+
+    #[test]
+    fn databricks_rows_divided_by_a_blank_or_0_are_counted_in_the_group_by() {
+        let (server, _dir, mut s, visuals) = start(INFINITE);
+        check(&mut s, "databricks", &visuals);
+        sent_signs(
+            &server.statements(),
+            "CAST(`PRICE` AS DOUBLE)",
+            "CAST(0 AS DECIMAL(38,0))",
+        );
+    }
+
+    #[test]
     fn databricks_divisions_by_columns_and_currency_arithmetic_are_sent_in_the_group_by() {
         let (server, _dir, mut s, visuals) = start(DIVS);
         check(&mut s, "databricks", &visuals);
         sent_divs(&server.statements(), UNITS_DBX);
+    }
+
+    /// Text conditions on a `UTF8_BINARY` column are sent, their texts bound; on a `UTF8_LCASE`
+    /// one, under `COLLATE UTF8_BINARY`, with the rows' values.
+    #[test]
+    fn databricks_iterators_of_text_conditions_are_sent_in_the_group_by() {
+        let (server, _dir, mut s, visuals) = start(TEXT_CONDS);
+        check(&mut s, "databricks", &visuals);
+        let queries = server.statements();
+        for want in [
+            "`REGION` IN (:p",
+            "(NOT (`REGION` IS NOT NULL AND `REGION` IN (:p",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+        let (server, _dir, mut s, visuals) = start_with(TEXT_CONDS, "string collate UTF8_LCASE");
+        check(&mut s, "databricks", &visuals);
+        let queries = server.statements();
+        for want in [
+            "GROUP BY `REGION` COLLATE UTF8_BINARY",
+            "`REGION` COLLATE UTF8_BINARY IN (:p",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+    }
+
+    /// Text conditions on `RELATED` columns are sent on the joined columns, their texts bound: as
+    /// they are on `UTF8_BINARY` columns, under `COLLATE UTF8_BINARY` on `UTF8_LCASE` ones, with
+    /// the rows' values.
+    #[test]
+    fn databricks_related_text_conditions_are_sent_in_the_group_by() {
+        for (text, collate) in [
+            ("string", ""),
+            ("string collate UTF8_LCASE", " COLLATE UTF8_BINARY"),
+        ] {
+            let (server, _dir, mut s, visuals) = start_with(RELATED_TEXTS, text);
+            check(&mut s, "databricks", &visuals);
+            let queries = server.statements();
+            for want in [
+                format!("`bicraft_dq_d0_v0`{collate} IN (:p"),
+                format!("(NOT (`bicraft_dq_d0_v0` IS NOT NULL AND `bicraft_dq_d0_v0`{collate} IN (:p"),
+                format!("`bicraft_dq_d1_v0`{collate} IN (:p"),
+            ] {
+                assert!(queries.iter().any(|q| q.contains(&want)), "{want}\n{queries:#?}");
+            }
+        }
+    }
+
+    /// Two text columns compared with each other are sent as a comparison of their ranks, each
+    /// a `CASE` of bound lists, as they are on `UTF8_BINARY` columns and under `COLLATE
+    /// UTF8_BINARY` on `UTF8_LCASE` ones, with the rows' values; past the cap of nodes they read
+    /// the rows.
+    #[test]
+    fn databricks_two_text_columns_compared_are_sent_in_the_group_by() {
+        for (text, collate) in [
+            ("string", ""),
+            ("string collate UTF8_LCASE", " COLLATE UTF8_BINARY"),
+        ] {
+            let (server, _dir, mut s, visuals) = start_with(TWO_TEXTS, text);
+            let (_kept, _kept_dir, kept, past) = start_with(TWO_TEXTS_PAST_CAP, text);
+            two_texts_sent(
+                &mut s,
+                "databricks",
+                &visuals,
+                &|| server.statements(),
+                &format!("`bicraft_dq_d0_v0`{collate} IN (:p"),
+                (&kept, &past),
+            );
+        }
+    }
+
+    /// Visual filters on a `UTF8_LCASE` column are sent under `COLLATE UTF8_BINARY`, listing
+    /// every source variant of the model's value (`East`, `east`, `East `), with the rows' values.
+    #[test]
+    fn databricks_visual_text_filters_on_a_case_insensitive_column_are_sent_under_a_binary_collation() {
+        let (server, _dir, mut s, _) = start_with(FILTERED, "string collate UTF8_LCASE");
+        region_sent(
+            &mut s,
+            "databricks",
+            &|| server.statements(),
+            "`REGION` COLLATE UTF8_BINARY",
+            [3, 2],
+        );
+    }
+
+    /// `UTF8_BINARY_RTRIM` ignores trailing spaces (`East ` is `East`), which the model drops
+    /// too: text conditions and visual filters are sent on the column as it is, with the rows'
+    /// values.
+    #[test]
+    fn databricks_text_conditions_and_filters_on_a_trimming_binary_collation_are_sent() {
+        let (server, _dir, mut s, visuals) = start_with(TEXT_CONDS, "string collate UTF8_BINARY_RTRIM");
+        check(&mut s, "databricks", &visuals);
+        let (server2, _dir2, mut s2, _) = start_with(FILTERED, "string collate UTF8_BINARY_RTRIM");
+        region_sent(
+            &mut s2,
+            "databricks",
+            &|| server2.statements(),
+            "`REGION`",
+            [2, 2],
+        );
+        let queries: Vec<String> = server
+            .statements()
+            .into_iter()
+            .chain(server2.statements())
+            .collect();
+        assert!(
+            queries.iter().any(|q| q.contains("`REGION` IN (")),
+            "{queries:#?}"
+        );
+        assert!(queries.iter().all(|q| !q.contains("COLLATE")), "{queries:#?}");
+    }
+
+    #[test]
+    fn databricks_iterators_mixing_currency_with_other_kinds_are_sent_in_the_group_by() {
+        let (server, _dir, mut s, visuals) = start(MIXES);
+        check(&mut s, "databricks", &visuals);
+        sent_mixes(&server.statements(), UNITS_DBX);
+    }
+}
+
+mod hana {
+    use super::*;
+    use bicraft_hana::fake::{self, Col, Reply, Script};
+    use bicraft_hana::tls;
+    use bicraft_hana::types::code;
+
+    const USER: &str = "READER";
+    const PASSWORD: &str = "fold-hana-s3cret";
+
+    /// The fake's answer with SAP HANA's types: whole numbers `BIGINT`, decimals
+    /// `DECIMAL(38, 4)`, doubles `DOUBLE`, texts `NVARCHAR`.
+    fn reply(q: &str) -> Reply {
+        if q == bicraft_hana::sql::OBJECTS {
+            return Reply::rows(
+                &[
+                    Col::new("SCHEMA_NAME", code::NVARCHAR),
+                    Col::new("OBJECT_NAME", code::NVARCHAR),
+                    Col::new("KIND", code::VARCHAR),
+                ],
+                &[
+                    &[Some("shop"), Some("category"), Some("TABLE")],
+                    &[Some("shop"), Some("product"), Some("TABLE")],
+                    &[Some("shop"), Some("sales"), Some("TABLE")],
+                    &[Some("shop"), Some("segment"), Some("TABLE")],
+                ],
+            );
+        }
+        let (cols, out) = match answer(&PG, q) {
+            Ok(a) => a,
+            Err(e) => return Reply::error(257, "42000", &format!("the fake cannot run `{q}`: {e}")),
+        };
+        let columns = cols
+            .iter()
+            .map(|(n, t, _)| match t {
+                Ty::I => Col::new(n, code::BIGINT),
+                Ty::N => Col::new(n, code::INT),
+                Ty::F => Col::new(n, code::DOUBLE),
+                Ty::D => Col::decimal(n, 38, 4),
+                Ty::T => Col::new(n, code::NVARCHAR),
+            })
+            .collect();
+        Reply::Rows { columns, rows: out }
+    }
+
+    #[test]
+    fn sap_hana_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
+        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(reply))).unwrap();
+        let server = srv.server();
+        let query = |t: &str, schema: &str| {
+            format!(
+                "let\n    Source = SapHana.Database(\"{server}\", [Implementation=\"2.0\"]),\n    \
+                 t = Source{{[Schema=\"{schema}\",Item=\"{t}\"]}}[Data]\nin\n    t"
+            )
+        };
+        let dir = TempDir::new("engine-dq-fold-hana");
+        let (mut s, visuals) = session(&dir, "saphana", &query, "shop", MEASURES, |s| {
+            s.hana_settings = Some(crate::HanaSettings {
+                extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+                ..crate::HanaSettings::default()
+            });
+            run(
+                s,
+                "source.credentials",
+                json!({"kind": "saphana", "server": server, "user": USER, "password": PASSWORD}),
+            );
+        });
+        check(&mut s, "saphana", &visuals);
+        let queries = srv.seen().queries;
+        for want in [
+            // a Currency by a whole number of the joined dimension, exact
+            "SUM(CAST(\"QTY\" AS BIGINT) * \"bicraft_dq_d0_v0\") AS ",
+            "FROM \"shop\".\"product\" WHERE \"PK\" IS NOT NULL) AS \"bicraft_join0\"",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+        assert!(
+            queries
+                .iter()
+                .any(|q| is_joined_group(q) && q.ends_with(" GROUP BY \"GRP\"")),
+            "{queries:#?}"
+        );
+        let count = || srv.seen().queries.iter().filter(|q| is_joined_group(q)).count();
+        hostile(&mut s, &visuals[0], &count);
+    }
+}
+
+mod exasol {
+    use super::*;
+    use bicraft_exasol::fake::{self, Col, Reply, Script};
+    use bicraft_exasol::{json, tls};
+
+    const USER: &str = "reader";
+    const PASSWORD: &str = "fold-exasol-s3cret";
+
+    /// The fake's answer with Exasol's types: whole numbers `DECIMAL(18, 0)` (narrow ones
+    /// `DECIMAL(9, 0)`), decimals `DECIMAL(36, 4)`, doubles `DOUBLE`, texts `VARCHAR`; every
+    /// value a JSON string, as Exasol may send its numbers.
+    fn reply(q: &str) -> Reply {
+        if q == bicraft_exasol::sql::OBJECTS {
+            return Reply::rows(
+                &[
+                    Col::varchar("TABLE_SCHEMA"),
+                    Col::varchar("TABLE_NAME"),
+                    Col::varchar("KIND"),
+                ],
+                &[
+                    &["\"shop\"", "\"category\"", "\"TABLE\""],
+                    &["\"shop\"", "\"product\"", "\"TABLE\""],
+                    &["\"shop\"", "\"sales\"", "\"TABLE\""],
+                    &["\"shop\"", "\"segment\"", "\"TABLE\""],
+                ],
+            );
+        }
+        let (cols, out) = match answer(&PG, q) {
+            Ok(a) => a,
+            Err(e) => return Reply::error("42000", &format!("the fake cannot run `{q}`: {e}")),
+        };
+        let columns = cols
+            .iter()
+            .map(|(n, t, _)| match t {
+                Ty::I => Col::decimal(n, 18, 0),
+                Ty::N => Col::decimal(n, 9, 0),
+                Ty::F => Col::of(n, "DOUBLE"),
+                Ty::D => Col::decimal(n, 36, 4),
+                Ty::T => Col::varchar(n),
+            })
+            .collect();
+        let rows = out
+            .into_iter()
+            .map(|r| {
+                r.into_iter()
+                    .map(|v| v.map_or_else(|| "null".to_string(), |v| json::string(&v)))
+                    .collect()
+            })
+            .collect();
+        Reply::Rows { columns, rows }
+    }
+
+    #[test]
+    fn exasol_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
+        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(reply))).unwrap();
+        let server = srv.server();
+        let query = |t: &str, schema: &str| {
+            format!(
+                "let\n    Source = Exasol.Database(\"{server}\", \"Yes\"),\n    \
+                 s = Source{{[Name=\"{schema}\",Kind=\"Schema\"]}}[Data],\n    \
+                 t = s{{[Name=\"{t}\",Kind=\"Table\"]}}[Data]\nin\n    t"
+            )
+        };
+        let dir = TempDir::new("engine-dq-fold-exasol");
+        let (mut s, visuals) = session(&dir, "exasol", &query, "shop", MEASURES, |s| {
+            s.exasol_settings = Some(crate::ExasolSettings {
+                extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+                ..crate::ExasolSettings::default()
+            });
+            run(
+                s,
+                "source.credentials",
+                json!({"kind": "exasol", "server": server, "user": USER, "password": PASSWORD}),
+            );
+        });
+        check(&mut s, "exasol", &visuals);
+        let queries = srv.seen().queries;
+        for want in [
+            // a Currency by a whole number of the joined dimension, exact, and no widening cast
+            // around the SUM: Exasol's sums are DECIMAL(36, s) already
+            "SUM(CAST(\"QTY\" AS BIGINT) * \"bicraft_dq_d0_v0\") AS ",
+            "FROM \"shop\".\"product\" WHERE \"PK\" IS NOT NULL) AS \"bicraft_join0\"",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+        assert!(
+            queries
+                .iter()
+                .any(|q| is_joined_group(q) && q.ends_with(" GROUP BY \"GRP\"")),
+            "{queries:#?}"
+        );
+        let count = || srv.seen().queries.iter().filter(|q| is_joined_group(q)).count();
+        hostile(&mut s, &visuals[0], &count);
+    }
+}
+
+mod informix {
+    use super::*;
+    use bicraft_db2::fake::{self, Col, Reply, Script};
+    use bicraft_db2::tls;
+    use bicraft_db2::types::sqltype;
+
+    const USER: &str = "ifxreader";
+    const PASSWORD: &str = "fold-informix-s3cret";
+
+    /// PostgreSQL's evaluator reading Informix's unquoted lower-case names.
+    const IFX: Dialect = Dialect { bare: true, ..PG };
+
+    /// The fake's answer with Informix's types over DRDA: whole numbers `BIGINT`, decimals
+    /// `DECIMAL(31, 4)`, doubles `FLOAT`, texts `VARCHAR`.
+    fn reply(q: &str) -> Reply {
+        if q == bicraft_db2::sql::OBJECTS_INFORMIX {
+            let c = |n: &str| Col::new(n, sqltype::CHAR).length(32);
+            return Reply::rows(
+                &[
+                    c("owner"),
+                    c("tabname"),
+                    Col::new("tabtype", sqltype::CHAR).length(1),
+                ],
+                &[
+                    &[Some("shop"), Some("category"), Some("T")],
+                    &[Some("shop"), Some("product"), Some("T")],
+                    &[Some("shop"), Some("sales"), Some("T")],
+                    &[Some("shop"), Some("segment"), Some("T")],
+                ],
+            );
+        }
+        let (cols, out) = match answer(&IFX, q) {
+            Ok(a) => a,
+            Err(e) => return Reply::error(-201, "42000", &format!("the fake cannot run `{q}`: {e}")),
+        };
+        let columns = cols
+            .iter()
+            .map(|(n, t, _)| match t {
+                Ty::I => Col::new(n, sqltype::BIGINT),
+                Ty::N => Col::new(n, sqltype::INTEGER),
+                Ty::F => Col::new(n, sqltype::FLOAT),
+                Ty::D => Col::decimal(n, 31, 4),
+                Ty::T => Col::new(n, sqltype::VARCHAR),
+            })
+            .collect();
+        Reply::Rows { columns, rows: out }
+    }
+
+    #[test]
+    fn informix_iterators_are_sent_in_its_sql_and_equal_the_rows() {
+        let srv = fake::start(Script::informix(USER, PASSWORD, "stores", Arc::new(reply))).unwrap();
+        let server = srv.server();
+        let query = |t: &str, schema: &str| {
+            format!(
+                "let\n    Source = Informix.Database(\"{server}\", \"stores\"),\n    \
+                 t = Source{{[Schema=\"{schema}\",Item=\"{t}\"]}}[Data]\nin\n    t"
+            )
+        };
+        let dir = TempDir::new("engine-dq-fold-informix");
+        let (mut s, visuals) = session(&dir, "informix", &query, "shop", MEASURES, |s| {
+            s.db2_settings = Some(crate::Db2Settings {
+                extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+                ..crate::Db2Settings::default()
+            });
+            run(
+                s,
+                "source.credentials",
+                json!({"kind": "informix", "server": server, "user": USER, "password": PASSWORD}),
+            );
+        });
+        // the grouped path's values equal the rows' (the fake refuses Db2's constructs)
+        check(&mut s, "informix", &visuals);
+        let queries = srv.seen().queries;
+        for want in [
+            // Informix's double, its unquoted lower-case names
+            "CAST(\"PRICE\" AS FLOAT)",
+            "FROM shop.product WHERE \"PK\" IS NOT NULL) AS bicraft_join0",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+        assert!(
+            queries
+                .iter()
+                .any(|q| is_joined_group(q) && q.ends_with(" GROUP BY \"GRP\"")),
+            "{queries:#?}"
+        );
+        assert!(!queries.iter().any(|q| fake::not_informix(q)), "{queries:#?}");
+    }
+}
+
+mod hive {
+    use super::*;
+    use bicraft_hive::fake::{self, Col, Mode, Reply, Script};
+    use bicraft_hive::types::id;
+
+    const USER: &str = "reader";
+    const PASSWORD: &str = "fold-hive-s3cret";
+
+    /// The fake's answer with HiveServer2's types: whole numbers `BIGINT` (`INT` for the narrow
+    /// ones), decimals `DECIMAL(38, 4)`, doubles `DOUBLE`, texts `STRING`; Spark's and Impala's
+    /// `INT` arithmetic wraps past 2^31.
+    fn reply(q: &str) -> Reply {
+        let (cols, out) = match answer(&DBX, q) {
+            Ok(a) => a,
+            Err(e) => return Reply::error(40000, "42000", &format!("the fake cannot run `{q}`: {e}")),
+        };
+        let columns = cols
+            .iter()
+            .map(|(n, t, _)| match t {
+                Ty::I => Col::new(n, id::BIGINT),
+                Ty::N => Col::new(n, id::INT),
+                Ty::F => Col::new(n, id::DOUBLE),
+                Ty::D => Col::decimal(n, 38, 4),
+                Ty::T => Col::new(n, id::STRING),
+            })
+            .collect();
+        Reply::Rows { columns, rows: out }
+    }
+
+    /// The visuals of `connector` (`spark`, `impala`, `hivellap`, `azurehivellap`) over the fake
+    /// server speaking `mode`, `query(t, server)` the M of table `t`: the grouped, joined query
+    /// is sent, and relationships a join cannot follow read the rows.
+    fn grouped(connector: &str, mode: Mode, query: &dyn Fn(&str, &str) -> String) {
+        let mut script = Script::new(mode, USER, PASSWORD, Arc::new(reply)).tables(&[
+            ("shop", "category", "TABLE"),
+            ("shop", "product", "TABLE"),
+            ("shop", "sales", "TABLE"),
+            ("shop", "segment", "TABLE"),
+        ]);
+        script.polls = 0;
+        let srv = fake::start(script).unwrap();
+        let server = srv.server();
+        let dir = TempDir::new(&format!("engine-dq-fold-{connector}"));
+        let query = |t: &str, _db: &str| query(t, &server);
+        let (mut s, visuals) = session(&dir, connector, &query, "shop", MEASURES, |s| {
+            s.hive_settings = Some(crate::HiveSettings {
+                extra_roots: bicraft_hive::pem_certificates(fake::CA_PEM).unwrap(),
+                ..crate::HiveSettings::default()
+            });
+            run(
+                s,
+                "source.credentials",
+                json!({"kind": connector, "server": server, "user": USER, "password": PASSWORD}),
+            );
+        });
+        check(&mut s, connector, &visuals);
+        let statements = srv.seen().statements;
+        assert!(
+            statements.iter().any(|q| is_joined_group(q)
+                && q.contains("FROM `shop`.`product`")
+                && q.ends_with(" GROUP BY `GRP`")),
+            "{statements:#?}"
+        );
+        let count = || {
+            srv.seen()
+                .statements
+                .iter()
+                .filter(|q| is_joined_group(q))
+                .count()
+        };
+        hostile(&mut s, &visuals[0], &count);
+    }
+
+    #[test]
+    fn spark_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
+        grouped("spark", Mode::Sasl, &|t, server| {
+            format!(
+                "let\n    Source = ApacheSpark.Tables(\"{server}\", SparkProtocol.Standard),\n    \
+                 t = Source{{[Schema=\"shop\",Item=\"{t}\"]}}[Data]\nin\n    t"
+            )
+        });
+    }
+
+    #[test]
+    fn impala_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
+        grouped("impala", Mode::Sasl, &|t, server| {
+            format!(
+                "let\n    Source = Impala.Database(\"{server}\", [Implementation=\"2.0\"]),\n    \
+                 shop = Source{{[Name=\"shop\",Kind=\"Database\"]}}[Data],\n    \
+                 t = shop{{[Name=\"{t}\",Kind=\"Table\"]}}[Data]\nin\n    t"
+            )
+        });
+    }
+
+    #[test]
+    fn hive_llap_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
+        grouped("hivellap", Mode::Sasl, &|t, server| {
+            format!(
+                "let\n    Source = ApacheHiveLLAP.Database(\"{server}\", \"shop\", HiveProtocol.Standard),\n    \
+                 t = Source{{[Name=\"{t}\",Kind=\"Table\"]}}[Data]\nin\n    t"
+            )
+        });
+    }
+
+    #[test]
+    fn azure_hive_llap_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
+        grouped("azurehivellap", Mode::Http, &|t, server| {
+            format!(
+                "let\n    Source = AzureHiveLLAP.Database(\"{server}\", \"shop\"),\n    \
+                 t = Source{{[Name=\"{t}\",Kind=\"Table\"]}}[Data]\nin\n    t"
+            )
+        });
     }
 }

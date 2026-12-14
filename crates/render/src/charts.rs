@@ -1204,7 +1204,19 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
     if !o.horiz {
         let y_tw = if vtitle.is_empty() { 0.0 } else { px * 1.5 };
         let x_th = if ctitle.is_empty() { 0.0 } else { px * 1.5 };
-        let t0 = lt + if f.y.show { line_h(vpx) / 2.0 + 2.5 } else { 4.0 };
+        // both axes hidden: the categories run edge to edge, darker scroll bar thumb, no
+        // gridlines (Desktop 2.160.1151.0); a lower plot, its top 9 px into the visual's box,
+        // its bottom 1 px above the box's bottom or 6 px above the scroll bar (Desktop
+        // 2.160.1233.0)
+        let edge = !f.x.show && !f.y.show;
+        let t0 = lt
+            + if f.y.show {
+                line_h(vpx) / 2.0 + 2.5
+            } else if edge {
+                axes::BARE_TOP
+            } else {
+                4.0
+            };
         // a continuous date axis keeps 13 px on the right (Desktop 2.158)
         let ta = TimeAxis::of(&cd, &ds.cols, f);
         let r = if ta.is_some() { b.w - 13.0 } else { b.w };
@@ -1219,8 +1231,6 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
         let mut cl = None;
         let mut reach = 0.0f32;
         let mut ticks: Vec<(f32, String)> = Vec::new();
-        // both axes hidden: the categories run edge to edge (Desktop 2.160.1151.0)
-        let edge = !f.x.show && !f.y.show;
         for _ in 0..3 {
             let tl_w = tl.iter().map(|t| tw(ctx, t, vpx)).fold(0.0f32, f32::max);
             l = y_tw
@@ -1257,22 +1267,32 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                         .then(|| axes::cat_labels(ctx, &vis, bands.step, cpx, ch, f))
                 }
             };
-            let scroll = if bands.scrolls() { axes::SCROLL } else { 0.0 };
-            bb = b.h - lb - x_th - scroll - c.as_ref().map_or(4.0, |c| c.h);
+            let (scroll, under) = match (edge, bands.scrolls()) {
+                (false, true) => (axes::SCROLL, 4.0),
+                (false, false) => (0.0, 4.0),
+                (true, true) => (axes::SCROLL_BARE + axes::BARE_SCROLL_GAP, 0.0),
+                (true, false) => (0.0, axes::BARE_BOTTOM),
+            };
+            bb = b.h - lb - x_th - scroll - c.as_ref().map_or(under, |c| c.h);
             reach = c.as_ref().map_or(0.0, |c| {
-                axes::first_label_reach(ctx, c, cd.cats.first().map(String::as_str).unwrap_or(""))
+                let margin = if f.y.show { 8.0 } else { 0.0 };
+                let first = cd.cats.first().map(String::as_str).unwrap_or("");
+                axes::first_label_reach(ctx, c, first, margin)
             });
             cl = c;
             tk = ticks_for(bb - t0 - reserve);
             tl = labels_of(&tk);
         }
-        if r - l < 8.0 || bb - t0 - reserve < 8.0 {
+        // Desktop draws a 5 px plot on a 92 × 40 visual without axes
+        let least = if edge { 2.0 } else { 8.0 };
+        if r - l < 8.0 || bb - t0 - reserve < least {
             return;
         }
         let top = t0 + reserve;
         let y = |x: f64| bb - tk.f(x) * (bb - top);
         for (k, t) in tk.ticks.iter().enumerate() {
-            if f.y.gridlines {
+            // no gridlines with both axes hidden (Desktop 2.160.1151.0)
+            if f.y.gridlines && !edge {
                 let (gc, gw, gd) = grid_of(&f.y, ctx);
                 cv.line(l, y(*t), r, y(*t), gc, gw, gd);
             }
@@ -1495,7 +1515,9 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             }
         }
         if bands.scrolls() {
-            axes::scroll_bar(cv, false, l, r, b.h - lb - x_th - axes::SCROLL, &bands);
+            let thick = if edge { axes::SCROLL_BARE } else { axes::SCROLL };
+            let at = b.h - lb - x_th - thick;
+            axes::scroll_bar(cv, ctx, false, edge, (l, r), at, &bands);
         }
         if x_th > 0.0 {
             let t = fit(ctx, &ctitle, r - l, px);
@@ -1819,7 +1841,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             }
         }
         if bands.scrolls() {
-            axes::scroll_bar(cv, true, t0, bb, b.w - axes::SCROLL, &bands);
+            axes::scroll_bar(cv, ctx, true, false, (t0, bb), b.w - axes::SCROLL, &bands);
         }
         if x_th > 0.0 {
             let t = fit(ctx, &vtitle, xr - l, px);
@@ -2681,7 +2703,8 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
         }
     }
     if !cont && bands.scrolls() {
-        axes::scroll_bar(cv, false, l, r, b.h - lb - x_th - axes::SCROLL, &bands);
+        let at = b.h - lb - x_th - axes::SCROLL;
+        axes::scroll_bar(cv, ctx, false, false, (l, r), at, &bands);
     }
     if x_th > 0.0 {
         let t = fit(ctx, &ctitle, r - l, px);

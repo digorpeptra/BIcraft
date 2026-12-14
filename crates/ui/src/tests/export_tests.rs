@@ -425,3 +425,209 @@ fn the_browser_prints_the_pdf_print_wrote_in_the_workspace() {
     assert!(out.ends_with("-print.pdf"), "{out}");
     assert_eq!(printed.borrow().as_slice(), [out]);
 }
+
+/// A server view's source (the browser on `bicraft-cli serve`): records each view export and
+/// answers it as the server does once the browser has the file (`download`, `name`), or with
+/// the refusal set; any engine command is an error (the export must not run one).
+struct ViewExporting {
+    link: Link,
+    asked: Rc<RefCell<Vec<Value>>>,
+    refuse: Rc<RefCell<Option<String>>>,
+}
+
+impl Driver for ViewExporting {
+    fn request(&self, r: Request) {
+        match r {
+            Request::Export { tag, action } => {
+                let name = if action["action"] == "export_pdf" {
+                    "r.pdf"
+                } else {
+                    "Chart.xlsx"
+                };
+                self.asked.borrow_mut().push(action);
+                let result = match self.refuse.borrow().clone() {
+                    Some(e) => Err(e),
+                    None => Ok(
+                        json!({"download": "api/download/0123456789abcdef0123456789abcdef",
+                                      "name": name, "rows": 2}),
+                    ),
+                };
+                self.link.send(Update::Ran { tag, result });
+            }
+            Request::Command { tag, .. } => self.link.send(Update::Ran {
+                tag,
+                result: Err("no command here".into()),
+            }),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_served_reader_downloads_its_views_exports_without_naming_a_file() {
+    let snap = session().snapshot();
+    let asked: Rc<RefCell<Vec<Value>>> = Rc::default();
+    let refuse: Rc<RefCell<Option<String>>> = Rc::default();
+    let (a2, r2, s2) = (Rc::clone(&asked), Rc::clone(&refuse), snap.clone());
+    let mut shell = Shell::new(Caps::BROWSER, move |_o, link| {
+        link.send(Update::Connected {
+            access: "reader".into(),
+        });
+        link.send(Update::Snapshot(Loaded {
+            snap: std::sync::Arc::new(s2.clone()),
+            assets: std::sync::Arc::new(Default::default()),
+            seq: 1,
+        }));
+        Running::Driven(Box::new(ViewExporting {
+            link,
+            asked: Rc::clone(&a2),
+            refuse: Rc::clone(&r2),
+        }))
+    });
+    // as the browser's shell on a server sets them
+    shell.download = Some(Box::new(|_: &str| {}));
+    shell.view_exports = true;
+    let mut h = app_with(shell);
+    assert_eq!(h.state().access.as_deref(), Some("reader"));
+    let page = snap
+        .pointer("/report/pages/0/name")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    let visual = snap
+        .pointer("/report/pages/0/visuals/0/name")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    h.state_mut().cmd.visual = Some(VisualSel {
+        page: page.clone(),
+        visual: visual.clone(),
+    });
+    crate::export_dialog::open(h.state_mut());
+    steps(&mut h, 3);
+    // a download, not a workspace file name
+    assert!(h.query_by_label("File name").is_none());
+    h.get_by_label("Download").click();
+    steps(&mut h, 3);
+    assert_eq!(
+        asked.borrow().last(),
+        Some(&json!({"action": "export_data", "page": page, "visual": visual,
+                     "kind": "summarized", "format": "xlsx"}))
+    );
+    assert!(
+        !sent(&h).contains(&"visual.export_data"),
+        "no command writes a file"
+    );
+    h.get_by_label_contains("Downloaded: Chart.xlsx");
+    // a refusal of the policy shows its reason in the window's words
+    *refuse.borrow_mut() =
+        Some("the report does not allow exporting data (report settings: exportDataMode is None)".into());
+    h.get_by_label("Download").click();
+    steps(&mut h, 3);
+    h.get_by_label_contains("✕ This report does not allow exporting data");
+    *refuse.borrow_mut() = None;
+    h.get_by_label("Cancel").click();
+    steps(&mut h, 2);
+    // File › Export › Export to PDF: the page shown, downloaded
+    let mut bs = crate::backstage::Backstage::new(Page::Export);
+    bs.task = Task::Pdf;
+    h.state_mut().backstage = Some(bs);
+    steps(&mut h, 3);
+    assert!(h.query_by_label("File name").is_none());
+    h.get_by_label_contains("Current page only:").click();
+    steps(&mut h, 2);
+    h.get_by_label("Download").click();
+    steps(&mut h, 3);
+    let pdf = asked.borrow().last().cloned().unwrap();
+    assert_eq!(
+        (&pdf["action"], &pdf["pages"], &pdf["page"]),
+        (&json!("export_pdf"), &json!("current"), &json!(page)),
+        "{pdf}"
+    );
+    assert!(!sent(&h).contains(&"report.export_pdf"));
+    h.get_by_label_contains("Downloaded: r.pdf");
+}
+
+/// G53: on a server, File › Export's Render to PNG, Document the model, Convert, Redact a copy
+/// and Print ask for no file name: each offers Download (Print, its Print… button) and sends the view's
+/// export, never an engine command that writes into the workspace; a refusal of model roles is
+/// said in the window's words.
+#[test]
+fn a_served_reader_downloads_the_backstage_exports_of_its_view() {
+    let mut snap = session().snapshot();
+    snap["source"] = json!({"path": "shop.pbip"});
+    let asked: Rc<RefCell<Vec<Value>>> = Rc::default();
+    let refuse: Rc<RefCell<Option<String>>> = Rc::default();
+    let (a2, r2, s2) = (Rc::clone(&asked), Rc::clone(&refuse), snap.clone());
+    let mut shell = Shell::new(Caps::BROWSER, move |_o, link| {
+        link.send(Update::Connected {
+            access: "reader".into(),
+        });
+        link.send(Update::Snapshot(Loaded {
+            snap: std::sync::Arc::new(s2.clone()),
+            assets: std::sync::Arc::new(Default::default()),
+            seq: 1,
+        }));
+        Running::Driven(Box::new(ViewExporting {
+            link,
+            asked: Rc::clone(&a2),
+            refuse: Rc::clone(&r2),
+        }))
+    });
+    shell.download = Some(Box::new(|_: &str| {}));
+    shell.print = Some(Box::new(|_: &str| {}));
+    shell.view_exports = true;
+    let mut h = app_with(shell);
+    let page = snap
+        .pointer("/report/pages/0/name")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    for (task, button, expect) in [
+        (
+            Task::Render,
+            "Download",
+            json!({"action": "export_png", "page": page}),
+        ),
+        (
+            Task::Document,
+            "Download",
+            json!({"action": "document", "format": "html", "include_usage": true,
+                   "include_hidden": true, "m_source": "full"}),
+        ),
+        (
+            Task::Convert,
+            "Download",
+            json!({"action": "convert", "format": "pbix"}),
+        ),
+        (
+            Task::Redact,
+            "Download",
+            json!({"action": "redact", "data": false}),
+        ),
+        (
+            Task::Print,
+            "Print…",
+            json!({"action": "print", "pages": "all", "hidden": false}),
+        ),
+    ] {
+        let mut bs = crate::backstage::Backstage::new(Page::Export);
+        bs.task = task;
+        h.state_mut().backstage = Some(bs);
+        steps(&mut h, 3);
+        assert!(h.query_by_label("File name").is_none(), "{task:?}");
+        h.get_by_label(button).click();
+        steps(&mut h, 3);
+        assert_eq!(asked.borrow().last(), Some(&expect), "{task:?}");
+    }
+    assert!(sent(&h).is_empty(), "no engine command: {:?}", sent(&h));
+    // a refusal of the reader's model roles, in the window's words
+    *refuse.borrow_mut() = Some(bicraft_engine::ROLES_HIDE_EXPORT.to_string());
+    let mut bs = crate::backstage::Backstage::new(Page::Export);
+    bs.task = Task::Convert;
+    h.state_mut().backstage = Some(bs);
+    steps(&mut h, 3);
+    h.get_by_label("Download").click();
+    steps(&mut h, 3);
+    h.get_by_label_contains("✕ Model roles apply to you");
+}

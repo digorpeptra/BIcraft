@@ -16,6 +16,10 @@
 //! implicitly. Exit code 0 when nothing was lost, 3 when requests were cancelled or sessions held
 //! unsaved changes (docs/web-deployment.md, "Operating `bicraft-cli serve`").
 //!
+//! `--read-only` serves every workspace read-only: every caller is a reader, nothing is written
+//! under the root, so several processes can serve the same folder (read replicas;
+//! docs/server-mode.md, "Read-only servers").
+//!
 //! `bicraft-cli serve token create|hash` prints API tokens and their tokens-file entries.
 
 use std::io::{Read as _, Write as _};
@@ -61,6 +65,10 @@ pub(crate) struct AuthFlags {
     pub proxy_user_header: Option<String>,
     pub proxy_email_header: Option<String>,
     pub proxy_groups_header: Option<String>,
+    /// `--proxy-cert-header`: the header naming the client certificate's thumbprint (empty: off).
+    pub proxy_cert_header: Option<String>,
+    /// `--require-bound-tokens`: OIDC access tokens must be certificate-bound (RFC 8705).
+    pub require_bound_tokens: bool,
     pub grants: Vec<String>,
     /// `--reader-grant`: read-only grants (docs/auth.md "Roles").
     pub reader_grants: Vec<String>,
@@ -94,6 +102,9 @@ pub(crate) struct ServeOptions {
     pub metrics_listen: Option<SocketAddr>,
     /// `--metrics-workspace-label`: per-workspace series.
     pub metrics_workspace_label: bool,
+    /// `--metrics-tls`: the metrics listener speaks the server's TLS (needs `--tls-cert`,
+    /// `--tls-key` and `--metrics-listen`).
+    pub metrics_tls: bool,
     /// `--log-format` (`None`: `BICRAFT_LOG_FORMAT`, else text).
     pub log_format: Option<LogFormat>,
     /// `--no-viewer`: no live viewer at `/w/<id>/view/`.
@@ -137,6 +148,22 @@ pub(crate) struct ServeOptions {
     /// `--memory-limit SIZE`: the process' memory limit (else `BICRAFT_MEMORY_LIMIT`, else a
     /// default from the system's memory).
     pub memory_limit: Option<u64>,
+    /// `--tls-cert FILE` and `--tls-key FILE` (PEM, both or neither): TLS on the server's port.
+    pub tls: Option<(PathBuf, PathBuf)>,
+    /// `--tls-client-ca FILE` (PEM, with `--tls-cert`): client certificates asked for and verified.
+    pub tls_client_ca: Option<PathBuf>,
+    /// `--read-only`: every workspace served read-only, every caller as a reader, nothing written
+    /// under the root (read replicas of one folder).
+    pub read_only: bool,
+    /// `--tls-client-crl FILE`, repeatable (PEM or DER, with `--tls-client-ca`): revocation
+    /// lists a client certificate is checked against.
+    pub tls_client_crls: Vec<PathBuf>,
+    /// `--tls-client-ocsp MODE` (`off`, `prefer`, `require`; with `--tls-client-ca`): client
+    /// certificates checked by OCSP too.
+    pub tls_client_ocsp: bicraft_http::OcspMode,
+    /// `--tls-require-client-cert` (with `--tls-client-ca`): a client presenting no certificate
+    /// fails the handshake; the probes stay reachable on the metrics listener.
+    pub tls_require_client_cert: bool,
     pub auth: AuthFlags,
 }
 
@@ -157,6 +184,11 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
     let mut local_offset = None;
     let (mut rate_limit, mut auth_failure_limit, mut viewer_logins_dir) = (None, None, None);
     let (mut max_dax_timeout_secs, mut max_batch, mut memory_limit) = (None, None, None);
+    let (mut tls_cert, mut tls_key, mut tls_client_ca, mut metrics_tls) = (None, None, None, false);
+    let mut read_only = false;
+    let mut tls_client_crls = Vec::new();
+    let mut tls_require_client_cert = false;
+    let mut tls_client_ocsp = bicraft_http::OcspMode::Off;
     let (mut max_upload_bytes, mut grace_secs, mut idle_timeout_secs, mut ready_memory_percent) =
         (None, None, None, None);
     let mut auth = AuthFlags::default();
@@ -186,6 +218,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
                 })?);
             }
             "--metrics-workspace-label" => metrics_workspace_label = true,
+            "--metrics-tls" => metrics_tls = true,
             "--log-format" => {
                 let v = value(&mut it, flag)?;
                 log_format = Some(LogFormat::parse(v).map_err(|e| usage(format!("--log-format: {e}")))?);
@@ -206,6 +239,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
             "--max-views" => max_views = Some(number(a, value(&mut it, a)?)?),
             "--recovery-dir" => recovery_dir = Some(PathBuf::from(value(&mut it, a)?)),
             "--allow-autosave" => allow_autosave = true,
+            "--read-only" => read_only = true,
             "--rate-limit" => rate_limit = Some(rate(a, value(&mut it, a)?)?),
             "--auth-failure-limit" => auth_failure_limit = Some(rate(a, value(&mut it, a)?)?),
             "--viewer-logins-dir" => viewer_logins_dir = Some(PathBuf::from(value(&mut it, a)?)),
@@ -221,6 +255,15 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
                 );
             }
             "--max-batch" => max_batch = Some(number(a, value(&mut it, a)?)?),
+            "--tls-cert" => tls_cert = Some(PathBuf::from(value(&mut it, a)?)),
+            "--tls-key" => tls_key = Some(PathBuf::from(value(&mut it, a)?)),
+            "--tls-client-ca" => tls_client_ca = Some(PathBuf::from(value(&mut it, a)?)),
+            "--tls-client-crl" => tls_client_crls.push(PathBuf::from(value(&mut it, a)?)),
+            "--tls-require-client-cert" => tls_require_client_cert = true,
+            "--tls-client-ocsp" => {
+                tls_client_ocsp = bicraft_http::OcspMode::parse(value(&mut it, a)?)
+                    .map_err(|e| usage(format!("--tls-client-ocsp {e}")))?;
+            }
             "--memory-limit" => {
                 let v = value(&mut it, a)?;
                 memory_limit = Some(bicraft_mem::parse_bytes(v).ok().flatten().ok_or_else(|| {
@@ -289,6 +332,57 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
     if viewer_control && no_viewer {
         return Err(usage("--viewer-control needs the viewer (drop --no-viewer)"));
     }
+    let tls = match (tls_cert, tls_key) {
+        (Some(c), Some(k)) => Some((c, k)),
+        (None, None) => None,
+        _ => {
+            return Err(usage(
+                "--tls-cert and --tls-key go together (the certificate chain and its key)",
+            ));
+        }
+    };
+    if tls_client_ca.is_some() && tls.is_none() {
+        return Err(usage("--tls-client-ca needs --tls-cert and --tls-key"));
+    }
+    if !tls_client_crls.is_empty() && tls_client_ca.is_none() {
+        return Err(usage(
+            "--tls-client-crl needs --tls-client-ca (the CA whose revoked client certificates it lists)",
+        ));
+    }
+    if tls_require_client_cert && tls_client_ca.is_none() {
+        return Err(usage(
+            "--tls-require-client-cert needs --tls-client-ca (the CA a client's certificate must chain to)",
+        ));
+    }
+    if tls_client_ocsp != bicraft_http::OcspMode::Off && tls_client_ca.is_none() {
+        return Err(usage(
+            "--tls-client-ocsp needs --tls-client-ca (the CA whose client certificates it checks)",
+        ));
+    }
+    if metrics_tls && (tls.is_none() || metrics_listen.is_none()) {
+        return Err(usage(
+            "--metrics-tls needs --tls-cert, --tls-key and --metrics-listen",
+        ));
+    }
+    if read_only {
+        let refused = [
+            (
+                recovery_dir.is_some(),
+                "--recovery-dir (a read-only server has no unsaved edits to journal)",
+            ),
+            (
+                allow_autosave,
+                "--allow-autosave (a read-only server never saves)",
+            ),
+            (
+                viewer_control,
+                "--viewer-control (it needs editor access, which a read-only server gives no one)",
+            ),
+        ];
+        if let Some((_, what)) = refused.iter().find(|(given, _)| *given) {
+            return Err(usage(format!("--read-only cannot go with {what}")));
+        }
+    }
     Ok(ServeOptions {
         listen,
         root,
@@ -305,6 +399,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
         drain_on_stdin_close,
         metrics_listen,
         metrics_workspace_label,
+        metrics_tls,
         log_format,
         no_viewer,
         viewer_copies,
@@ -324,6 +419,12 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
         max_dax_timeout_secs,
         max_batch,
         memory_limit,
+        tls,
+        tls_client_ca,
+        read_only,
+        tls_client_crls,
+        tls_require_client_cert,
+        tls_client_ocsp,
         auth,
     })
 }
@@ -399,6 +500,8 @@ pub(crate) fn auth_flag<'a>(
         "--proxy-user-header" => auth.proxy_user_header = Some(value(it, flag)?.to_string()),
         "--proxy-email-header" => auth.proxy_email_header = Some(value(it, flag)?.to_string()),
         "--proxy-groups-header" => auth.proxy_groups_header = Some(value(it, flag)?.to_string()),
+        "--proxy-cert-header" => auth.proxy_cert_header = Some(value(it, flag)?.to_string()),
+        "--require-bound-tokens" => auth.require_bound_tokens = true,
         "--grant" => auth.grants.push(value(it, flag)?.to_string()),
         "--reader-grant" => auth.reader_grants.push(value(it, flag)?.to_string()),
         "--owner-grant" => auth.owner_grants.push(value(it, flag)?.to_string()),
@@ -479,6 +582,7 @@ pub(crate) fn auth_config(
         &flags.proxy_user_header,
         &flags.proxy_email_header,
         &flags.proxy_groups_header,
+        &flags.proxy_cert_header,
     ];
     if header_flags.iter().any(|h| h.is_some()) {
         let p = c
@@ -494,7 +598,11 @@ pub(crate) fn auth_config(
         if let Some(h) = &flags.proxy_groups_header {
             p.groups_header = Some(h.clone()).filter(|h| !h.is_empty());
         }
+        if let Some(h) = &flags.proxy_cert_header {
+            p.cert_header = Some(h.clone()).filter(|h| !h.is_empty());
+        }
     }
+    c.require_bound_tokens |= flags.require_bound_tokens;
     // editor grants, then reader grants (docs/auth.md "Roles": the highest matching access wins,
     // so the order does not matter)
     for (var, from_flags, access) in [
@@ -569,7 +677,31 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     let o = parse(args)?;
     let from_env = ServerConfig::network_from_env().map_err(|e| (USAGE_ERROR, format!("serve: {e}")))?;
     let allow_network = o.allow_network || from_env;
-    let auth_cfg = auth_config(&o.auth, &env_var).map_err(|e| (USAGE_ERROR, format!("serve: {e}")))?;
+    // the TLS files first: a server never starts on an unreadable or mismatched certificate
+    let tls = match &o.tls {
+        Some((cert, key)) => Some(
+            bicraft_http::TlsAcceptor::from_pem_files(
+                cert,
+                key,
+                o.tls_client_ca.as_deref(),
+                &o.tls_client_crls,
+            )
+            .and_then(|t| {
+                if o.tls_require_client_cert {
+                    t.require_client_certs()
+                } else {
+                    Ok(t)
+                }
+            })
+            .and_then(|t| t.client_ocsp(o.tls_client_ocsp))
+            .map_err(|e| usage(format!("serve: TLS: {e}")))?,
+        ),
+        None => None,
+    };
+    let mut auth_cfg = auth_config(&o.auth, &env_var).map_err(|e| (USAGE_ERROR, format!("serve: {e}")))?;
+    if let Some(c) = &mut auth_cfg {
+        c.tls_client_certs = o.tls_client_ca.is_some();
+    }
     let auth = match auth_cfg {
         Some(c) => Some(Arc::new(
             Authenticator::new(c).map_err(|e| (USAGE_ERROR, format!("serve: {e}")))?,
@@ -612,6 +744,7 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
         rate_limit: o.rate_limit,
         auth_failure_limit: o.auth_failure_limit,
         logins_dir: o.viewer_logins_dir.clone(),
+        tls,
         ..HttpConfig::default()
     };
     config.max_dax_timeout_ms = o
@@ -656,6 +789,7 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     config.ready_memory_percent = o.ready_memory_percent;
     config.metrics_listen = o.metrics_listen;
     config.metrics_workspace_label = o.metrics_workspace_label;
+    config.metrics_tls = o.metrics_tls;
     config.viewer = !o.no_viewer;
     if let Some(n) = o.viewer_copies {
         config.viewer_copies = n;
@@ -680,7 +814,14 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     });
+    if o.read_only && config.recovery_dir.is_some() {
+        return Err(usage(format!(
+            "serve: --read-only keeps no recovery journal: unset {}",
+            bicraft_engine::RECOVERY_DIR_ENV
+        )));
+    }
     config.allow_autosave = o.allow_autosave;
+    config.read_only = o.read_only;
     let clock = server_clock(o.local_offset.as_deref(), &env_var)
         .map_err(|e| usage(format!("serve: --local-offset {e}")))?;
     let clock_line = clock.describe();
@@ -753,10 +894,23 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     }
     let server =
         HttpServer::start(o.listen, &o.root, config).map_err(|e| (USAGE_ERROR, format!("serve: {e}")))?;
-    let posture = match &auth {
+    let mut posture = match &auth {
         Some(a) => format!("authentication: {}", a.summary()),
         None => "loopback only, no authentication".into(),
     };
+    match &o.tls {
+        Some(_) if o.tls_require_client_cert => {
+            posture.push_str("; TLS, a client certificate required and verified")
+        }
+        Some(_) if o.tls_client_ca.is_some() => posture.push_str("; TLS, client certificates verified"),
+        Some(_) => posture.push_str("; TLS"),
+        None => {}
+    }
+    match o.tls_client_ocsp {
+        bicraft_http::OcspMode::Prefer => posture.push_str(", checked by OCSP when they name a responder"),
+        bicraft_http::OcspMode::Require => posture.push_str(", their status required from OCSP"),
+        bicraft_http::OcspMode::Off => {}
+    }
     let line = format!(
         "bicraft {}: MCP Streamable HTTP (2026-07-28) on {} for the workspaces in {} ({posture}; \
          tool paths confined to each workspace; network access {})",
@@ -767,8 +921,15 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     );
     say(format, "info", "start", &line);
     let line = format!(
-        "bicraft serve: files at {}, probes /healthz and /readyz; SIGTERM or Ctrl+C{} drains (grace {} s)",
+        "bicraft serve: files at {}, probes /healthz and /readyz{}; SIGTERM or Ctrl+C{} drains (grace {} s)",
         server.files_url("<workspace>"),
+        match server.metrics_addr() {
+            // the MCP port requires a client certificate, which probes do not present
+            Some(m) if o.tls_require_client_cert =>
+                format!(" (without a client certificate on the metrics listener {m} only)"),
+            _ if o.tls_require_client_cert => " (with a client certificate only: no metrics listener)".into(),
+            _ => String::new(),
+        },
         if o.drain_on_stdin_close {
             " or the end of standard input"
         } else {
@@ -778,6 +939,16 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     );
     say(format, "info", "start", &line);
     say(format, "info", "start", &caps_line);
+    if o.read_only {
+        say(
+            format,
+            "info",
+            "start",
+            "bicraft serve: read-only: every caller, editors and owners too, is served as a reader of the \
+             saved files; nothing is written under the root (no save, upload, deletion, recovery journal \
+             or autosave), so other read-only servers may serve the same folder",
+        );
+    }
     if let Some(d) = &o.viewer_logins_dir {
         say(
             format,
@@ -814,7 +985,10 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
             .public_url
             .clone()
             .map(|u| u.trim_end_matches('/').to_string())
-            .unwrap_or_else(|| format!("http://{}", server.addr()));
+            .unwrap_or_else(|| {
+                let scheme = if o.tls.is_some() { "https" } else { "http" };
+                format!("{scheme}://{}", server.addr())
+            });
         let body = serde_json::json!({"kind": "serve", "url": base, "token": token.reveal(),
                                       "pid": std::process::id()});
         let text = serde_json::to_string_pretty(&body).unwrap_or_default();
@@ -846,7 +1020,9 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
             "info",
             "start",
             &format!(
-                "bicraft serve: metrics at http://{m}/metrics (Prometheus text format; no authentication on that port)"
+                "bicraft serve: metrics at {}://{m}/metrics (Prometheus text format; no authentication on that port; \
+                 also the probes /healthz and /readyz)",
+                if o.metrics_tls { "https" } else { "http" }
             ),
         );
     }
@@ -1110,6 +1286,75 @@ mod tests {
         for (flag, v) in [("--metrics-listen", "9090"), ("--log-format", "xml")] {
             assert!(parse(&args(&["--root", "r", flag, v])).is_err(), "{flag} {v}");
         }
+        // --metrics-tls reuses the server's certificate on the metrics port: both are needed
+        let tls = ["--tls-cert", "c.pem", "--tls-key", "k.pem"];
+        let metrics = ["--metrics-listen", "127.0.0.1:9090"];
+        let with = |extra: &[&[&str]]| {
+            let mut a = vec!["--root", "r", "--metrics-tls"];
+            for e in extra {
+                a.extend_from_slice(e);
+            }
+            parse(&args(&a))
+        };
+        assert!(with(&[&tls, &metrics]).unwrap().metrics_tls);
+        assert!(with(&[&tls]).is_err());
+        assert!(with(&[&metrics]).is_err());
+        assert!(!parse(&args(&["--root", "r"])).unwrap().metrics_tls);
+        // revocation lists belong to a client CA: refused without one
+        let crl = ["--tls-client-crl", "a.crl", "--tls-client-crl", "b.crl"];
+        let ca = ["--tls-client-ca", "ca.pem"];
+        let o = parse(&args(&[&["--root", "r"][..], &tls, &ca, &crl].concat())).unwrap();
+        assert_eq!(
+            o.tls_client_crls,
+            [PathBuf::from("a.crl"), PathBuf::from("b.crl")]
+        );
+        let e = parse(&args(&[&["--root", "r"][..], &tls, &crl].concat())).unwrap_err();
+        assert!(e.1.contains("--tls-client-ca"), "{}", e.1);
+        // a required client certificate needs the CA it must chain to
+        let req = ["--tls-require-client-cert"];
+        let o = parse(&args(&[&["--root", "r"][..], &tls, &ca, &req].concat())).unwrap();
+        assert!(o.tls_require_client_cert);
+        assert!(
+            !parse(&args(&[&["--root", "r"][..], &tls, &ca].concat()))
+                .unwrap()
+                .tls_require_client_cert
+        );
+        for alone in [
+            &[&["--root", "r"][..], &tls, &req].concat(),
+            &[&["--root", "r"][..], &req].concat(),
+        ] {
+            let e = parse(&args(alone)).unwrap_err();
+            assert!(
+                e.1.contains("--tls-require-client-cert needs --tls-client-ca"),
+                "{}",
+                e.1
+            );
+        }
+        // OCSP checks the client CA's certificates: a mode, and a client CA
+        let base = [&["--root", "r"][..], &tls, &ca].concat();
+        assert_eq!(
+            parse(&args(&base)).unwrap().tls_client_ocsp,
+            bicraft_http::OcspMode::Off
+        );
+        for (mode, want) in [
+            ("off", bicraft_http::OcspMode::Off),
+            ("prefer", bicraft_http::OcspMode::Prefer),
+            ("require", bicraft_http::OcspMode::Require),
+        ] {
+            let o = parse(&args(&[&base[..], &["--tls-client-ocsp", mode]].concat())).unwrap();
+            assert_eq!(o.tls_client_ocsp, want);
+        }
+        let e = parse(&args(&[&base[..], &["--tls-client-ocsp", "always"]].concat())).unwrap_err();
+        assert!(
+            e.1.contains("--tls-client-ocsp needs off, prefer or require"),
+            "{}",
+            e.1
+        );
+        let e = parse(&args(
+            &[&["--root", "r"][..], &tls, &["--tls-client-ocsp", "require"]].concat(),
+        ))
+        .unwrap_err();
+        assert!(e.1.contains("--tls-client-ocsp needs --tls-client-ca"), "{}", e.1);
         for (flag, v) in [
             ("--max-upload-bytes", "lots"),
             ("--max-upload-bytes", "0"),
@@ -1132,6 +1377,22 @@ mod tests {
             s.contains("1 tool call(s) cancelled") && s.contains("sales") && s.ends_with("exit 3"),
             "{s}"
         );
+    }
+
+    #[test]
+    fn read_only_refuses_what_writes() {
+        assert!(parse(&args(&["--root", "r", "--read-only"])).unwrap().read_only);
+        assert!(!parse(&args(&["--root", "r"])).unwrap().read_only);
+        for flags in [
+            vec!["--recovery-dir", "rec"],
+            vec!["--allow-autosave"],
+            vec!["--viewer-control"],
+        ] {
+            let mut a = vec!["--root", "r", "--read-only"];
+            a.extend(flags.iter().copied());
+            let e = parse(&args(&a)).unwrap_err();
+            assert!(e.1.contains("--read-only") && e.1.contains(flags[0]), "{}", e.1);
+        }
     }
 
     #[test]
@@ -1206,6 +1467,9 @@ mod tests {
             "10.0.0.0/8",
             "--proxy-user-header",
             "Remote-User",
+            "--proxy-cert-header",
+            "X-Ssl-Client-S256",
+            "--require-bound-tokens",
             "--grant",
             "group:bi=*",
             "--reader-grant",
@@ -1227,6 +1491,8 @@ mod tests {
         let p = c.proxy.as_ref().unwrap();
         assert_eq!(p.trusted.len(), 3);
         assert_eq!(p.user_header, "Remote-User");
+        assert_eq!(p.cert_header.as_deref(), Some("X-Ssl-Client-S256"));
+        assert!(c.require_bound_tokens);
         assert_eq!(c.acl.grants.len(), 5);
         let readers: Vec<String> = c
             .acl

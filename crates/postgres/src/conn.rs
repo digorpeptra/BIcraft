@@ -14,8 +14,8 @@ use bicraft_data::connect::{
 };
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
-use crate::auth::{SCRAM_SHA_256, Scram, md5_password};
-use bicraft_data::wire::{self, network};
+use crate::auth::{SCRAM_SHA_256, Scram, md5_password, sha512_password};
+use bicraft_data::wire::{self, Timed, network};
 
 use crate::proto::{self, Auth, Backend, Field, PRODUCT, Param, ServerError, io_error, protocol};
 use crate::types;
@@ -33,11 +33,33 @@ pub struct Target<'a> {
     pub command_timeout: Duration,
     pub max_message: usize,
     pub max_value: usize,
+    /// Amazon Redshift: no `bytea_output` at startup (it has no `bytea`, and its PostgreSQL
+    /// predates the setting) and every result value asked for in text format (binary results
+    /// are not documented).
+    pub redshift: bool,
+    /// Vertica: its startup message and parameters, its SHA-512 sign-in and row descriptions,
+    /// simple queries only (values in text format).
+    pub vertica: bool,
+}
+
+/// What a Vertica server said about the protocol it runs (its `protocol_version` and
+/// `request_complex_types` parameters).
+#[derive(Debug, Clone, Copy, Default)]
+struct Vertica {
+    version: u32,
+    complex_types: bool,
+}
+
+impl Vertica {
+    /// Whether row descriptions carry each column's parent ([`proto::VERTICA_COMPLEX_TYPES`]).
+    fn complex(self) -> bool {
+        self.complex_types && self.version >= proto::VERTICA_COMPLEX_TYPES
+    }
 }
 
 enum Inner {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    Plain(Timed<TcpStream>),
+    Tls(Box<StreamOwned<ClientConnection, Timed<TcpStream>>>),
 }
 
 impl Read for Inner {
@@ -53,8 +75,16 @@ impl Inner {
     /// The socket under the connection.
     fn tcp(&self) -> &TcpStream {
         match self {
+            Inner::Plain(s) => s.get_ref(),
+            Inner::Tls(s) => s.sock.get_ref(),
+        }
+    }
+
+    /// The socket's statement clock.
+    fn timed(&mut self) -> &mut Timed<TcpStream> {
+        match self {
             Inner::Plain(s) => s,
-            Inner::Tls(s) => &s.sock,
+            Inner::Tls(s) => &mut s.sock,
         }
     }
 }
@@ -89,6 +119,12 @@ pub struct Conn {
     /// The server's last word was `ReadyForQuery` outside a transaction and nothing was sent
     /// since: the connection waits for a statement and may be reused (`bicraft_data::pool`).
     idle: bool,
+    /// Ask for every result value in text format ([`Target::redshift`], [`Target::vertica`]).
+    text_results: bool,
+    /// A Vertica server's protocol ([`Target::vertica`]).
+    vertica: Option<Vertica>,
+    /// The server in its errors: PostgreSQL, or Vertica.
+    product: &'static str,
 }
 
 /// A message read by [`Conn::next_reply`].
@@ -145,15 +181,15 @@ impl ResultSet {
     }
 }
 
-/// A server error as the M error Power Query shows (`DataSource.Error`, "PostgreSQL: …"); a
-/// refused sign-in (SQLSTATE class 28) is a credentials error.
-pub fn server_error(e: &ServerError) -> ConnectError {
+/// A server error as the M error Power Query shows (`DataSource.Error`, "PostgreSQL: …", or
+/// the `product` the server is); a refused sign-in (SQLSTATE class 28) is a credentials error.
+pub fn server_error(product: &str, e: &ServerError) -> ConnectError {
     let kind = if e.code.starts_with("28") {
         ConnectErrorKind::Credentials
     } else {
         ConnectErrorKind::DataSource
     };
-    let mut text = format!("PostgreSQL: {}: {}", e.code, e.message);
+    let mut text = format!("{product}: {}: {}", e.code, e.message);
     if !e.detail.is_empty() {
         text.push_str(&format!(" ({})", e.detail));
     }
@@ -161,7 +197,11 @@ pub fn server_error(e: &ServerError) -> ConnectError {
 }
 
 /// `SSLRequest`, then the TLS handshake on the bare stream.
-fn start_tls(mut tcp: TcpStream, config: Arc<ClientConfig>, host: &str) -> Result<Inner, ConnectError> {
+fn start_tls(
+    mut tcp: Timed<TcpStream>,
+    config: Arc<ClientConfig>,
+    host: &str,
+) -> Result<Inner, ConnectError> {
     tcp.write_all(&proto::ssl_request()).map_err(|e| io_error(&e))?;
     let mut answer = [0u8; 1];
     tcp.read_exact(&mut answer).map_err(|e| io_error(&e))?;
@@ -193,6 +233,8 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         .and_then(|()| tcp.set_write_timeout(Some(t.connect_timeout)))
         .map_err(|e| io_error(&e))?;
     let timeouts = tcp.try_clone().map_err(|e| io_error(&e))?;
+    let mut tcp = Timed::new(tcp);
+    tcp.start(t.connect_timeout.saturating_add(t.command_timeout));
     let encrypted = t.tls.is_some();
     let inner = match &t.tls {
         Some(c) => start_tls(tcp, Arc::clone(c), t.host)?,
@@ -206,16 +248,42 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         buf: Vec::new(),
         scratch: String::new(),
         idle: false,
+        text_results: t.redshift || t.vertica,
+        vertica: t.vertica.then(Vertica::default),
+        product: if t.vertica { "Vertica" } else { PRODUCT },
     };
-    c.send(&proto::startup(&[
-        ("user", t.user),
-        ("database", t.database),
-        ("client_encoding", "UTF8"),
-        ("DateStyle", "ISO, MDY"),
-        ("bytea_output", "hex"),
-        ("extra_float_digits", "3"),
-        ("application_name", "bicraft"),
-    ])?)?;
+    if t.vertica {
+        // the parameters vertica-python sends, without the machine's name, user or process:
+        // each statement commits (a statement waiting is then outside a transaction, so the
+        // connection may be reused), text results, no complex types (arrays and rows as text)
+        let startup = [
+            ("user", t.user),
+            ("database", t.database),
+            ("client_label", "bicraft"),
+            ("client_type", "bicraft"),
+            ("client_version", env!("CARGO_PKG_VERSION")),
+            ("autocommit", "on"),
+            ("binary_data_protocol", "0"),
+            ("protocol_features", "{\"request_complex_types\":false}"),
+            ("protocol_compat", "VER"),
+            ("auth_category", "User"),
+        ];
+        c.send(&proto::vertica_startup(&startup)?)?;
+    } else {
+        let mut startup = vec![
+            ("user", t.user),
+            ("database", t.database),
+            ("client_encoding", "UTF8"),
+            ("DateStyle", "ISO, MDY"),
+            ("bytea_output", "hex"),
+            ("extra_float_digits", "3"),
+            ("application_name", "bicraft"),
+        ];
+        if t.redshift {
+            startup.retain(|(name, _)| *name != "bytea_output");
+        }
+        c.send(&proto::startup(&startup)?)?;
+    }
     c.authenticate(t.user, t.password, encrypted)?;
     timeouts
         .set_read_timeout(Some(t.command_timeout))
@@ -226,12 +294,19 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
 
 impl Drop for Conn {
     fn drop(&mut self) {
+        // a fresh clock: a connection idle in the pool still says goodbye
+        self.begin();
         let _ = self.io.get_mut().write_all(&proto::terminate());
         let _ = self.io.get_mut().flush();
     }
 }
 
 impl Conn {
+    /// Starts a statement's clock: its answer must be read within the command timeout.
+    fn begin(&mut self) {
+        self.io.get_mut().timed().start(self.command_timeout);
+    }
+
     fn send(&mut self, bytes: &[u8]) -> Result<(), ConnectError> {
         self.idle = false;
         let w = self.io.get_mut();
@@ -260,7 +335,10 @@ impl Conn {
             Ok(b'D') if rows => Ok(Reply::Row),
             Ok(tag) => {
                 let m = proto::Message { tag, body };
-                let parsed = Backend::parse(&m);
+                let parsed = match self.vertica {
+                    Some(v) => Backend::parse_vertica(&m, v.complex()),
+                    None => Backend::parse(&m),
+                };
                 body = m.body;
                 // `I`: not inside a transaction block
                 self.idle = matches!(parsed, Ok(Backend::ReadyForQuery(b'I')));
@@ -288,14 +366,31 @@ impl Conn {
                     if !encrypted {
                         return Err(ConnectError::new(
                             ConnectErrorKind::Credentials,
-                            "PostgreSQL: the server asks for the password in clear text over an \
-                             unencrypted connection; bicraft does not send it",
+                            format!(
+                                "{}: the server asks for the password in clear text over an \
+                                 unencrypted connection; bicraft does not send it",
+                                self.product
+                            ),
                         ));
                     }
                     self.send(&proto::password(password)?)?;
                 }
                 Backend::Auth(Auth::Md5(salt)) => {
                     self.send(&proto::password(&md5_password(user, password, salt))?)?;
+                }
+                Backend::Auth(Auth::Sha512 { salt, user_salt }) => {
+                    self.send(&proto::password(&sha512_password(password, &user_salt, salt))?)?;
+                }
+                // Vertica: an expired password (9), or one in its grace period (11, a warning)
+                Backend::Auth(Auth::Other(9)) if self.vertica.is_some() => {
+                    return Err(ConnectError::new(
+                        ConnectErrorKind::Credentials,
+                        "Vertica: the password has expired; change it on the server",
+                    ));
+                }
+                Backend::Auth(Auth::Other(11)) if self.vertica.is_some() => {}
+                Backend::ParameterStatus { name, value } if self.vertica.is_some() => {
+                    self.note_parameter(&name, &value);
                 }
                 Backend::Auth(Auth::Sasl(mechanisms)) => {
                     if !mechanisms.iter().any(|m| m == SCRAM_SHA_256) {
@@ -329,17 +424,30 @@ impl Conn {
                     return Err(ConnectError::new(
                         ConnectErrorKind::Unsupported,
                         format!(
-                            "PostgreSQL: the server asks for an authentication bicraft does not support \
-                             (code {code}: Kerberos, GSSAPI or SSPI); use a password"
+                            "{}: the server asks for an authentication bicraft does not support \
+                             (code {code}: Kerberos, GSSAPI or SSPI); use a password",
+                            self.product
                         ),
                     ));
                 }
-                Backend::Error(e) => return Err(server_error(&e)),
+                Backend::Error(e) => return Err(server_error(self.product, &e)),
                 Backend::Notice(_) | Backend::NegotiateProtocol { .. } => {}
                 other => return Err(protocol(format!("unexpected message during sign-in: {other:?}"))),
             }
         }
         Err(protocol("the sign-in did not finish"))
+    }
+
+    /// Keeps what a Vertica server says of its protocol: the version it runs (decimal) and
+    /// whether complex types are on.
+    fn note_parameter(&mut self, name: &str, value: &str) {
+        if let Some(v) = &mut self.vertica {
+            match name {
+                "protocol_version" => v.version = value.trim().parse().unwrap_or(0),
+                "request_complex_types" => v.complex_types = value.eq_ignore_ascii_case("on"),
+                _ => {}
+            }
+        }
     }
 
     /// After `AuthenticationOk`: parameters, key data, then `ReadyForQuery`.
@@ -348,13 +456,14 @@ impl Conn {
             match self.next()? {
                 Backend::ReadyForQuery(_) => return Ok(()),
                 Backend::ParameterStatus { name, value } => {
+                    self.note_parameter(&name, &value);
                     if name == "client_encoding" && !value.eq_ignore_ascii_case("UTF8") {
                         return Err(protocol(format!(
                             "the server kept the client encoding {value}, not UTF8"
                         )));
                     }
                 }
-                Backend::Error(e) => return Err(server_error(&e)),
+                Backend::Error(e) => return Err(server_error(self.product, &e)),
                 Backend::BackendKeyData | Backend::Notice(_) | Backend::NegotiateProtocol { .. } => {}
                 other => return Err(protocol(format!("unexpected message after sign-in: {other:?}"))),
             }
@@ -435,6 +544,7 @@ impl Conn {
     /// `EmptyQueryResponse` then `ReadyForQuery` outside a transaction. Anything else (a closed
     /// connection, the rest of an earlier answer) is an error, and the connection is not used.
     pub fn ping(&mut self) -> Result<(), ConnectError> {
+        self.begin();
         self.send(&proto::query("")?)?;
         let mut empty = false;
         for _ in 0..64 {
@@ -488,6 +598,7 @@ impl Conn {
         max_rows: usize,
         mut rows: Rows<'_, '_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
+        self.begin();
         self.send(&proto::query(sql)?)?;
         let mut fields: Option<Vec<Field>> = None;
         let mut formats: Vec<i16> = Vec::new();
@@ -506,7 +617,7 @@ impl Conn {
                     if count >= max_rows {
                         return Err(ConnectError::new(
                             ConnectErrorKind::Limit,
-                            format!("PostgreSQL: the query returned more than {max_rows} rows"),
+                            format!("{}: the query returned more than {max_rows} rows", self.product),
                         ));
                     }
                     match row {
@@ -538,7 +649,7 @@ impl Conn {
                 Backend::DataRow(_) => {}
                 Backend::CommandComplete(_) => collecting = false,
                 Backend::Error(e) => {
-                    error.get_or_insert(server_error(&e));
+                    error.get_or_insert(server_error(self.product, &e));
                 }
                 Backend::ReadyForQuery(_) => break,
                 Backend::Copy => return Err(protocol("COPY statements are not supported")),
@@ -569,6 +680,12 @@ impl Conn {
     /// The row description of `sql`, prepared as the unnamed statement with the types of
     /// `params` but not run; a statement taking more parameters is refused.
     pub fn describe(&mut self, sql: &str, params: &[Param]) -> Result<Vec<Field>, ConnectError> {
+        self.begin();
+        self.described(sql, params)
+    }
+
+    /// [`Conn::describe`] on the statement's running clock.
+    fn described(&mut self, sql: &str, params: &[Param]) -> Result<Vec<Field>, ConnectError> {
         let mut msg = proto::parse(sql, params)?;
         msg.extend_from_slice(&proto::describe(b'S')?);
         msg.extend_from_slice(&proto::sync());
@@ -592,7 +709,7 @@ impl Conn {
                 Backend::RowDescription(f) => fields = Some(f),
                 Backend::NoData => fields = Some(Vec::new()),
                 Backend::Error(e) => {
-                    error.get_or_insert(server_error(&e));
+                    error.get_or_insert(server_error(self.product, &e));
                 }
                 Backend::ReadyForQuery(_) => break,
                 other => {
@@ -659,10 +776,11 @@ impl Conn {
         max_rows: usize,
         mut rows: Rows<'_, '_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
-        let fields = self.describe(sql, params)?;
+        self.begin();
+        let fields = self.described(sql, params)?;
         let formats: Vec<i16> = fields
             .iter()
-            .map(|f| i16::from(types::binary(f.type_oid)))
+            .map(|f| i16::from(!self.text_results && types::binary(f.type_oid)))
             .collect();
         let mut msg = proto::bind(params, &formats)?;
         msg.extend_from_slice(&proto::execute(0)?);
@@ -685,7 +803,7 @@ impl Conn {
                     if count >= max_rows {
                         return Err(ConnectError::new(
                             ConnectErrorKind::Limit,
-                            format!("PostgreSQL: the query returned more than {max_rows} rows"),
+                            format!("{}: the query returned more than {max_rows} rows", self.product),
                         ));
                     }
                     match row {
@@ -710,12 +828,12 @@ impl Conn {
                 Backend::PortalSuspended => {
                     let e = ConnectError::new(
                         ConnectErrorKind::Limit,
-                        format!("PostgreSQL: the query returned more than {max_rows} rows"),
+                        format!("{}: the query returned more than {max_rows} rows", self.product),
                     );
                     return self.drain(e);
                 }
                 Backend::Error(e) => {
-                    error.get_or_insert(server_error(&e));
+                    error.get_or_insert(server_error(self.product, &e));
                 }
                 Backend::ReadyForQuery(_) => break,
                 Backend::Copy => return Err(protocol("COPY statements are not supported")),

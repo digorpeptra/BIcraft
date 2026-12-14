@@ -93,6 +93,74 @@ pub fn load_m_with(expression: &str, opts: &SourceOptions) -> Result<TableData, 
     on_eval_thread(move || evaluate(&expr, &opts))
 }
 
+/// A foreign key among the queries given to [`source_keys`], by their index: the query whose
+/// table holds it, its source columns in key order, the query whose table it references and the
+/// referenced source columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceKey {
+    pub from: usize,
+    pub columns: Vec<String>,
+    pub to: usize,
+    pub to_columns: Vec<String>,
+}
+
+/// The queries [`source_keys`] passed over: each one's index and why.
+pub type Passed = Vec<(usize, String)>;
+
+/// The foreign keys among the tables `expressions` evaluate to (partition queries), read from
+/// their sources' catalogs as `Tables.GetRelationships` reads them, the queries evaluated
+/// together so that equal connector calls are one connection; no row is fetched. A query that
+/// fails, is not a connector's table as navigated, or whose connector reads no foreign keys gives
+/// none and is listed with why, by index (never an error: the keys are a load's extra).
+pub fn source_keys(expressions: &[String], opts: &SourceOptions) -> Result<(Vec<SourceKey>, Passed), Error> {
+    for e in expressions {
+        opts.limits.check_bytes(e.len(), "M expression")?;
+    }
+    let exprs = expressions.to_vec();
+    let opts = opts.clone();
+    on_eval_thread(move || {
+        let mut shared = Vec::with_capacity(opts.shared.len());
+        for (name, text) in &opts.shared {
+            let e = parser::parse(text, &opts.limits)?;
+            shared.push((Rc::<str>::from(name.as_str()), Rc::new(e)));
+        }
+        let mut interp = eval::Interp::new(&opts, shared);
+        let mut tables = Vec::with_capacity(exprs.len());
+        let mut passed = Vec::new();
+        for (i, text) in exprs.iter().enumerate() {
+            let v = parser::parse(text, &opts.limits)
+                .map_err(|e| e.to_string())
+                .and_then(|main| {
+                    interp
+                        .eval(&main, &None)
+                        .and_then(Value::check)
+                        .map_err(|f| flow_error(f).to_string())
+                });
+            match v {
+                Ok(Value::Remote(r)) => tables.push(Some(r)),
+                Ok(_) => tables.push(None),
+                Err(e) => {
+                    passed.push((i, e));
+                    tables.push(None);
+                }
+            }
+        }
+        let (keys, more) = remote::keys_among(&mut interp, &tables).map_err(flow_error)?;
+        passed.extend(more);
+        passed.sort_by_key(|(i, _)| *i);
+        let keys = keys
+            .into_iter()
+            .map(|(from, columns, to, to_columns)| SourceKey {
+                from,
+                columns,
+                to,
+                to_columns,
+            })
+            .collect();
+        Ok((keys, passed))
+    })
+}
+
 /// What [`load_m_chunked`] did with a query's rows.
 #[derive(Debug)]
 pub enum Chunked {
@@ -588,6 +656,8 @@ fn to_table_data(t: &Table, errors_as_null: bool) -> Result<TableData, Error> {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_access;
+#[cfg(test)]
 mod tests_check;
 #[cfg(test)]
 mod tests_connect;
@@ -620,6 +690,8 @@ mod tests_library_lot7;
 #[cfg(test)]
 mod tests_library_lot8;
 #[cfg(test)]
+mod tests_library_lot9;
+#[cfg(test)]
 mod tests_library_more;
 #[cfg(test)]
 mod tests_library_types;
@@ -632,9 +704,13 @@ mod tests_parquet;
 #[cfg(test)]
 mod tests_prefix;
 #[cfg(test)]
+mod tests_rdata;
+#[cfg(test)]
 mod tests_safety;
 #[cfg(test)]
 mod tests_scan;
+#[cfg(test)]
+mod tests_script;
 #[cfg(test)]
 mod tests_sources;
 #[cfg(test)]

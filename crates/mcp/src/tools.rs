@@ -728,7 +728,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "description": "Refresh the open PBIP project's import tables with bicraft itself, into its own data snapshot <Name>.SemanticModel/.pbi/bicraft-data.bin (never .pbi/cache.abf): M queries in bicraft's Power Query evaluator, external connectors only when allowed (Databricks through the SQL Statement Execution API of the warehouse in the query's HTTP path; column selections, simple filters and row limits fold into the SQL), then calculated tables and columns in its DAX evaluator. The Databricks token is read by the server from its environment variable BICRAFT_DATABRICKS_TOKEN, set by the user; never pass a token in a parameter. Nothing is written unless every import table loads. evaluate_dax_query and render_page then read the refreshed data. A query whose M, the queries and parameters it references and the local files it read did not change since the last refresh keeps its rows (listed in reused); one reading a connector or the clock always runs; full: true runs every query. Returns {path, refreshed_at, tables: [{table, origin, rows, statements: [{sql, rows, ms}], reused}], kept, reused, skipped, not_computed, warnings}.",
             "inputSchema": schema(json!({
                 "tables": {"type": "array", "items": {"type": "string"}, "description": "Tables to refresh (default every table); the other tables of the previous snapshot are kept"},
-                "allow_connectors": {"type": "array", "items": {"type": "string", "enum": ["databricks", "snowflake", "sqlserver", "postgresql", "mysql", "db2", "web", "odata"]}, "description": "External connectors bicraft may run (default none: a query that reads one fails)"},
+                "allow_connectors": {"type": "array", "items": {"type": "string", "enum": ["databricks", "snowflake", "sqlserver", "postgresql", "mysql", "mariadb", "vertica", "db2", "informix", "saphana", "clickhouse", "exasol", "spark", "impala", "hivellap", "azurehivellap", "web", "odata"]}, "description": "External connectors bicraft may run (default none: a query that reads one fails)"},
                 "external_links": boolean("Databricks: fetch large results through presigned cloud-storage links (default false: inline results, network only to the workspace host)"),
                 "data_root": string("The only folder File.Contents / Folder.* may read"),
                 "full": boolean("Run every query again (default false: a query whose M, parameters and local files did not change keeps its rows)"),
@@ -1156,6 +1156,36 @@ fn single_command(name: &str, args: &Value) -> Option<(String, Value)> {
             .iter()
             .find(|(t, _)| *t == name)
             .map(|(_, c)| ((*c).to_string(), Value::Object(map.clone()))),
+    }
+}
+
+/// The commands a reader under model roles may run (docs/auth.md, "Model roles"): those that
+/// read the data only through the roles (and the private `file.open`). Every other command could
+/// read rows, counts or the model's metadata outside them, so it is refused.
+const MODEL_ROLES_COMMANDS: &[&str] = &[
+    "file.open",
+    "dax.evaluate",
+    "table.rows",
+    "visual.records",
+    "visual.export_data",
+];
+
+/// `Err` (why) when a reader under model roles may not make tool call `name` with `args`.
+pub(crate) fn model_roles_check(name: &str, args: &Value) -> Result<(), String> {
+    if name == "list_commands" {
+        return Ok(());
+    }
+    let why = |what: &str| {
+        format!(
+            "model roles apply to this identity: `{what}` is not served to it, as it could read \
+             data or metadata outside the roles (allowed: {})",
+            MODEL_ROLES_COMMANDS.join(", ")
+        )
+    };
+    match single_command(name, args) {
+        Some((id, _)) if MODEL_ROLES_COMMANDS.contains(&id.as_str()) => Ok(()),
+        Some((id, _)) => Err(why(&id)),
+        None => Err(why(name)),
     }
 }
 

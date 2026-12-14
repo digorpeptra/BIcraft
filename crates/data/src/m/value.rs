@@ -553,6 +553,47 @@ impl Bin {
     }
 }
 
+/// How a [`LazyTable`] is read: run once, with the evaluator.
+pub(crate) type MakeTable = Box<dyn FnOnce(&mut super::eval::Interp) -> Res<Rc<Table>>>;
+
+/// A table read the first time it is used (the tables of an `Access.Database` navigation
+/// table): its maker runs once and its outcome, rows or error, is kept, so a table that fails to
+/// read fails only where it is used.
+pub(crate) struct LazyTable {
+    make: std::cell::RefCell<Option<MakeTable>>,
+    done: std::cell::OnceCell<Res<Rc<Table>>>,
+}
+
+impl std::fmt::Debug for LazyTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LazyTable")
+            .field("read", &self.done.get().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LazyTable {
+    pub fn new(make: MakeTable) -> Self {
+        Self {
+            make: std::cell::RefCell::new(Some(make)),
+            done: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The table, read on the first call.
+    pub fn force(&self, interp: &mut super::eval::Interp) -> Res<Rc<Table>> {
+        if let Some(r) = self.done.get() {
+            return r.clone();
+        }
+        let make = self.make.try_borrow_mut().ok().and_then(|mut m| m.take());
+        let Some(make) = make else {
+            return expr_err("A table was used while it was being read.");
+        };
+        let r = make(interp);
+        self.done.get_or_init(|| r).clone()
+    }
+}
+
 /// An M value.
 #[derive(Debug, Clone)]
 pub(crate) enum Value {
@@ -580,6 +621,8 @@ pub(crate) enum Value {
     Error(Rc<MError>),
     /// A table or navigation table of an allowed connector, fetched on first use (`remote.rs`).
     Remote(Rc<super::remote::Remote>),
+    /// A table read on first use ([`LazyTable`]).
+    Lazy(Rc<LazyTable>),
 }
 
 impl Value {
@@ -657,7 +700,7 @@ impl Value {
             Value::Binary(_) => Kind::Binary,
             Value::List(_) => Kind::List,
             Value::Record(_) => Kind::Record,
-            Value::Table(_) | Value::Remote(_) => Kind::Table,
+            Value::Table(_) | Value::Remote(_) | Value::Lazy(_) => Kind::Table,
             Value::Function(_) => Kind::Function,
             Value::Type(_) => Kind::Type,
             Value::Error(_) => Kind::None,

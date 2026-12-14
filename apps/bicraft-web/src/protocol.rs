@@ -91,6 +91,27 @@ pub enum Route<'a> {
     /// The control channel's request stream and replies (`bicraft-cli view --control`).
     ControlEvents,
     ControlReply,
+    /// The file an export of the view made (`api/download/<id>`, [`offered`]).
+    Download(&'a str),
+}
+
+/// Most bytes of an export's file (the server offers at most 64 MB).
+pub const MAX_EXPORT_BYTES: u64 = 64 << 20;
+
+/// The file a view's export answer offers (docs/server-mode.md, "Exports from the viewer"): the
+/// download id of its `download` (`api/download/<32 hex digits>`) and the name to save it under
+/// (the base name of its `name`, `export` when it has none). `None`: the answer offers no file.
+pub fn offered(result: &Value) -> Option<(String, String)> {
+    let url = result.get("download").and_then(Value::as_str)?;
+    let id = hex32(url.strip_prefix("api/download/")?)?;
+    let name = result
+        .get("name")
+        .and_then(Value::as_str)
+        .and_then(|n| n.rsplit(['/', '\\']).next())
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or("export");
+    Some((id, name.chars().take(120).collect()))
 }
 
 /// The URL of `route`, with `?v=<view>` on a server.
@@ -102,6 +123,7 @@ pub fn url(root: &str, route: &Route<'_>, cfg: &Config) -> String {
         Route::Asset(id) => format!("api/asset/{id}"),
         Route::ControlEvents => "api/control/events".to_string(),
         Route::ControlReply => "api/control/reply".to_string(),
+        Route::Download(id) => format!("api/download/{id}"),
     };
     match &cfg.view {
         Some(v) => format!("{root}{path}?v={v}"),
@@ -114,6 +136,7 @@ pub fn limit(route: &Route<'_>) -> u64 {
     match route {
         Route::State => MAX_SNAPSHOT_BYTES,
         Route::Asset(_) => MAX_ASSET_BYTES,
+        Route::Download(_) => MAX_EXPORT_BYTES,
         Route::Events | Route::Interact | Route::ControlEvents | Route::ControlReply => 1 << 20,
     }
 }
@@ -402,6 +425,31 @@ mod tests {
         for bad in ["", "/", "../x.pdf", "a/../../x", "/etc/passwd", "C:/x.pdf", "c:x"] {
             assert_eq!(file_url("s", bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn an_export_offers_only_its_own_download_route() {
+        let ok = json!({"download": format!("api/download/{V}"), "name": "dir/Sales.csv"});
+        assert_eq!(offered(&ok), Some((V.to_string(), "Sales.csv".to_string())));
+        let unnamed = json!({"download": format!("api/download/{V}")});
+        assert_eq!(offered(&unnamed).map(|o| o.1).as_deref(), Some("export"));
+        for bad in [
+            json!({"download": "/w/s/files/x.csv"}),
+            json!({"download": format!("https://elsewhere/api/download/{V}")}),
+            json!({"download": "api/download/0123"}),
+            json!({"download": format!("api/download/{V}/../../files")}),
+            json!({"rows": 3}),
+        ] {
+            assert_eq!(offered(&bad), None, "{bad}");
+        }
+        let server = Config {
+            view: Some(V.into()),
+            ..Config::default()
+        };
+        assert_eq!(
+            url("/w/s/view/", &Route::Download(V), &server),
+            format!("/w/s/view/api/download/{V}?v={V}")
+        );
     }
 
     #[test]

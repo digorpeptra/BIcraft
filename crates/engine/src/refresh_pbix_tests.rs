@@ -594,3 +594,143 @@ fn a_pbix_query_without_a_data_root_keeps_its_text_and_hint() {
     );
     assert!(!e.contains("— at step"), "no context for it: {e}");
 }
+
+/// The fixture file's import and calculated tables gathered with `parallel` loads at once
+/// (`admit` called with each table's rows), as a refresh gathers them.
+fn gather_fixture(
+    path: &Path,
+    data: &Path,
+    parallel: usize,
+    admit: Option<crate::pbix_struct::Admit<'_>>,
+) -> Result<(DataModelEditor, Vec<String>, crate::pbix_struct::Gathered), String> {
+    let pkg = bicraft_opc::Package::open(path).unwrap();
+    let part = pkg.get(bicraft_pbix::DATA_MODEL).unwrap();
+    let editor = DataModelEditor::open(&part.data, &bicraft_pbix::DataModelLimits::default()).unwrap();
+    let base = editor.base().clone();
+    let all: Vec<String> = ["Product", "Sales", "Notes", "Big Sales"]
+        .map(String::from)
+        .to_vec();
+    let changes = editor.changes_refreshing(&base, &all);
+    let ld = Load {
+        root: Some(data),
+        clock: Some(46_000 * 86_400_000),
+        admit,
+        parallel,
+        ..Load::default()
+    };
+    let g = crate::pbix_struct::gather(&changes, &base, &editor, &part.data, &ld)?;
+    Ok((editor, all, g))
+}
+
+/// Import tables loaded in parallel give the DataModel a serial load gives, byte for byte, their
+/// tables in the same order (G106).
+#[test]
+fn a_parallel_pbix_load_writes_the_serial_bytes() {
+    let dir = TempDir::new("pbix-refresh-parallel-bytes");
+    let (_s, path, data) = fixture(&dir);
+    let written = |parallel: usize| {
+        let (editor, all, g) = gather_fixture(&path, &data, parallel, None).unwrap();
+        let names: Vec<String> = g.stats.iter().map(|t| t.name.clone()).collect();
+        let bytes = editor
+            .write_refreshed(
+                &g.model,
+                &g.data,
+                &g.partitions,
+                &all,
+                Some(filetime(46_000 * 86_400_000)),
+            )
+            .unwrap();
+        (names, bytes)
+    };
+    let (serial_names, serial) = written(1);
+    let (parallel_names, parallel) = written(4);
+    assert_eq!(parallel_names, serial_names);
+    assert!(parallel == serial, "the parallel load wrote other bytes");
+}
+
+/// A panic while a table loads on a worker is that table's error only: the others load, the
+/// gather fails naming it (G106).
+#[test]
+fn a_panic_while_a_pbix_table_loads_is_that_tables_error() {
+    let dir = TempDir::new("pbix-refresh-parallel-panic");
+    let (_s, path, data) = fixture(&dir);
+    let admit = |table: &str, _rows: usize, _cols: &Cols| -> Result<(), String> {
+        if table == "Sales" {
+            panic!("the Sales load breaks");
+        }
+        Ok(())
+    };
+    let e = match gather_fixture(&path, &data, 4, Some(&admit)) {
+        Ok(_) => panic!("the gather succeeded"),
+        Err(e) => e,
+    };
+    assert!(e.contains("table 'Sales'") && e.contains("internal error"), "{e}");
+    assert!(!e.contains("'Product'") && !e.contains("'Notes'"), "{e}");
+}
+
+/// Tables loaded in parallel share the refresh's memory budget: one that would exceed it fails
+/// alone, with its reason, while the others still load and are counted; the total stays within
+/// the limit and every reservation is given back (G106).
+#[test]
+fn a_pbix_table_over_the_shared_memory_budget_fails_alone() {
+    let dir = TempDir::new("pbix-refresh-parallel-budget");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let csv = data.join("big.csv");
+    let mut text = String::from("Id,Code\n");
+    for i in 0..30_000 {
+        text.push_str(&format!("{i},C{}\n", i % 101));
+    }
+    std::fs::write(&csv, text).unwrap();
+    let big = format!(
+        "let Source = Csv.Document(File.Contents(\"{}\"), [Delimiter=\",\", Encoding=65001]), \
+         Promoted = Table.PromoteHeaders(Source, [PromoteAllScalars=true]), \
+         Typed = Table.TransformColumnTypes(Promoted, {{{{\"Id\", Int64.Type}}, {{\"Code\", type text}}}}) in Typed",
+        escape(&csv)
+    );
+    let path = dir.join("budget.pbix");
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Budget"}));
+    // the big table first: loaded one at a time, its refusal would stop the others
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Big", "m": big, "data_root": data}),
+    );
+    for name in ["A", "C"] {
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": name, "m": "#table(type table [K = Int64.Type, V = text], {{1, \"x\"}, {2, \"y\"}})"}),
+        );
+    }
+    run(&mut s, "model.set", json!({"parallel_loading": 4}));
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let bytes = std::fs::read(&path).unwrap();
+
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path, "data_root": data}));
+    let part = bicraft_opc::Package::open(&path)
+        .unwrap()
+        .get(bicraft_pbix::DATA_MODEL)
+        .unwrap()
+        .data
+        .len();
+    let held = editor(&path).backup_len() + part;
+    let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+    // room for the part, its backup and the small tables, not for Big's 30,000 rows
+    let limit = held + (16 << 10);
+    pool.set_limit(Some(limit));
+    s.preview.set_memory_pool(pool);
+    let e = s.execute("model.refresh", &json!({})).unwrap_err();
+    assert!(
+        e.contains("table 'Big'") && e.contains("memory") && e.contains("nothing was refreshed"),
+        "{e}"
+    );
+    assert!(!e.contains("'A'") && !e.contains("'C'"), "{e}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file is untouched");
+    let st = pool.stats();
+    assert!(st.peak > held, "the small tables loaded and were counted: {st:?}");
+    assert!(st.peak <= limit, "{st:?}");
+    assert_eq!(st.used, 0, "every reservation is given back: {st:?}");
+}

@@ -18,6 +18,10 @@
 //! - MySQL types mapped to M types ([`types`]); server errors become catchable
 //!   `DataSource.Error`s ("MySQL: 1146 (42S02): …"), a refused sign-in a credentials error.
 //!
+//! [`MySqlConnector::mariadb`] runs `MariaDB.Contents` over the same client (`allow_connectors:
+//! ["mariadb"]`), navigated by `Name` and `Kind`: a database's tables and views, or without a
+//! database the databases first (docs/formats/mysql.md, *MariaDB*).
+//!
 //! Network access goes only to the server the query names. The credentials come from a
 //! [`CredentialProvider`] the caller supplies, asked when the first connection opens; they are
 //! never logged, displayed or written. See `docs/formats/data-sources.md`, *MySQL*.
@@ -101,6 +105,16 @@ pub const ENCRYPT_ENV: &str = "BICRAFT_MYSQL_ENCRYPT";
 
 /// The M function this connector runs.
 pub const FUNCTION: &str = "MySQL.Database";
+/// The M function of Power Query's Azure Database for MySQL connector (Microsoft Learn, "Azure
+/// Database for MySQL"), run the same way over an encrypted connection only.
+pub const AZURE_FUNCTION: &str = "AzureDatabaseForMySQL.Database";
+/// The M function of Power Query's MariaDB connector (Microsoft Learn, "MariaDB"), run by
+/// [`MySqlConnector::mariadb`] over the same protocol: `MariaDB.Contents(server[;database],
+/// database?, CreateNavigationProperties?)`.
+pub const MARIADB_FUNCTION: &str = "MariaDB.Contents";
+/// The environment variables of a MariaDB server's user and password.
+pub const MARIADB_USER_ENV: &str = "BICRAFT_MARIADB_USER";
+pub const MARIADB_PASSWORD_ENV: &str = "BICRAFT_MARIADB_PASSWORD";
 
 /// A password. Its `Debug` output hides it; it has no `Display`.
 #[derive(Clone)]
@@ -186,12 +200,14 @@ impl Settings {
     }
 }
 
-/// The MySQL connector ([`Connector`] named `mysql`).
+/// The MySQL connector ([`Connector`] named `mysql`), or MariaDB's (`mariadb`).
 pub struct MySqlConnector {
     credentials: CredentialProvider,
     settings: Settings,
     tls: Mutex<Option<Arc<ClientConfig>>>,
     pool: Pool,
+    /// Runs `MariaDB.Contents` only (the connector named `mariadb`).
+    mariadb: bool,
 }
 
 impl MySqlConnector {
@@ -201,6 +217,16 @@ impl MySqlConnector {
             settings,
             tls: Mutex::new(None),
             pool: Pool::default(),
+            mariadb: false,
+        }
+    }
+
+    /// The MariaDB connector: `MariaDB.Contents` over the same client, with its own credentials
+    /// (asked with the server text before any `;database`).
+    pub fn mariadb(credentials: CredentialProvider, settings: Settings) -> Self {
+        Self {
+            mariadb: true,
+            ..Self::new(credentials, settings)
         }
     }
 
@@ -247,20 +273,40 @@ fn logical(name: &str, v: &Arg) -> Result<Option<bool>, ConnectError> {
 
 impl Connector for MySqlConnector {
     fn name(&self) -> &'static str {
-        "mysql"
+        if self.mariadb { "mariadb" } else { "mysql" }
     }
 
     fn handles(&self, function: &str) -> bool {
-        function == FUNCTION
+        if self.mariadb {
+            function == MARIADB_FUNCTION
+        } else {
+            function == FUNCTION || function == AZURE_FUNCTION
+        }
     }
 
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        if self.mariadb {
+            return self.open_mariadb(args);
+        }
         let text = |i: usize, what: &str| match args.get(i) {
             Some(Arg::Text(t)) => Ok(t.clone()),
             _ => Err(unsupported(format!("{function}: the {what} must be text"))),
         };
         let server_text = text(0, "server")?;
         let server = server::parse(&server_text).map_err(unsupported)?;
+        // Azure Database for MySQL takes encrypted connections only: nothing, not even a
+        // scrambled password, goes to it over plain TCP
+        if !self.settings.encrypt && (function == AZURE_FUNCTION || server::is_azure(&server.host)) {
+            return Err(ConnectError::new(
+                ConnectErrorKind::Network,
+                format!(
+                    "MySQL: `{}` is an Azure Database for MySQL server, which takes encrypted \
+                     connections only; bicraft does not connect to it without TLS (unset \
+                     {ENCRYPT_ENV}=0)",
+                    server.host
+                ),
+            ));
+        }
         let database = text(1, "database")?;
         if database.trim().is_empty() || database.chars().count() > 64 || database.contains('\0') {
             return Err(unsupported(format!(
@@ -336,6 +382,70 @@ impl Connector for MySqlConnector {
             key: None,
             listing: None,
             tables: HashMap::new(),
+            mariadb: false,
+        }))
+    }
+}
+
+impl MySqlConnector {
+    /// `MariaDB.Contents(server[;database], database?, CreateNavigationProperties?)` (Microsoft
+    /// Learn's MariaDB connector page): with a database (the argument, else the server text's), its
+    /// tables and views; without one, the databases, each holding its tables and views.
+    fn open_mariadb(&self, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        let f = MARIADB_FUNCTION;
+        if args.is_empty() || args.len() > 3 {
+            return Err(unsupported(format!("{f} takes 1 to 3 arguments")));
+        }
+        let Some(Arg::Text(text)) = args.first() else {
+            return Err(unsupported(format!("{f}: the server must be text")));
+        };
+        let (server_text, named) = server::split_mariadb(text);
+        let server = server::parse(server_text).map_err(unsupported)?;
+        let given = match args.get(1) {
+            None | Some(Arg::Null) => None,
+            Some(Arg::Text(d)) => Some(d.trim()).filter(|d| !d.is_empty()),
+            Some(_) => return Err(unsupported(format!("{f}: the database must be text or null"))),
+        };
+        let database = match (named, given) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(unsupported(format!(
+                    "{f}: the server text names the database `{a}` and the database argument `{b}`"
+                )));
+            }
+            (a, b) => b.or(a).unwrap_or_default().to_string(),
+        };
+        if database.chars().count() > 64 || database.contains('\0') {
+            return Err(unsupported(format!(
+                "{f}: the database name must be at most 64 characters"
+            )));
+        }
+        // CreateNavigationProperties: no relationship columns are made either way
+        match args.get(2) {
+            None | Some(Arg::Null | Arg::Logical(_)) => {}
+            Some(_) => {
+                return Err(unsupported(format!(
+                    "{f}: CreateNavigationProperties must be a logical value"
+                )));
+            }
+        }
+        Ok(Box::new(MySqlSource {
+            server,
+            server_text: server_text.trim().to_string(),
+            single: !database.is_empty(),
+            database,
+            query: None,
+            params: Vec::new(),
+            fold: false,
+            read: ReadOptions::default(),
+            settings: self.settings.clone(),
+            credentials: Arc::clone(&self.credentials),
+            tls: self.tls()?,
+            conn: None,
+            pool: self.pool.clone(),
+            key: None,
+            listing: None,
+            tables: HashMap::new(),
+            mariadb: true,
         }))
     }
 }
@@ -373,10 +483,16 @@ struct MySqlSource {
     listing: Option<Vec<Object>>,
     /// Columns of a table by its quoted name.
     tables: HashMap<String, Vec<RemoteColumn>>,
+    /// `MariaDB.Contents`: navigated by `Name` and `Kind`, the databases first when the call
+    /// names none (`database` empty).
+    mariadb: bool,
 }
 
 /// Most navigation entries listed.
 const MAX_LISTING: usize = 100_000;
+
+/// Most columns of a table read from `information_schema.COLUMNS` (MySQL's limit is 4 096).
+const MAX_COLUMNS: usize = 10_000;
 
 fn text_at(row: &[RemoteValue], i: usize) -> Option<String> {
     match row.get(i) {
@@ -386,6 +502,16 @@ fn text_at(row: &[RemoteValue], i: usize) -> Option<String> {
 }
 
 impl MySqlSource {
+    /// The product messages name.
+    fn product(&self) -> &'static str {
+        if self.mariadb { "MariaDB" } else { "MySQL" }
+    }
+
+    /// A `MariaDB.Contents` call without a database: its navigation lists the databases first.
+    fn by_database(&self) -> bool {
+        self.mariadb && self.database.is_empty()
+    }
+
     fn connect(&mut self) -> Result<&mut Conn, ConnectError> {
         if self.conn.is_none() {
             let credential = (self.credentials)(&self.server_text)
@@ -474,19 +600,25 @@ impl MySqlSource {
         if let (true, [], Some(q)) = (self.fold, path, &self.query) {
             return Ok(sql::derived(q));
         }
-        let [name] = path else {
-            return Err(unsupported("this MySQL navigation path is not a table"));
-        };
+        let product = self.product();
+        let (by_database, mariadb) = (self.by_database(), self.mariadb);
         let list = self.objects()?;
-        let o = list
-            .iter()
-            .find(|o| format!("{}.{}", o.schema, o.item) == *name)
-            .ok_or_else(|| {
-                ConnectError::new(
-                    ConnectErrorKind::DataSource,
-                    format!("MySQL: no table or view `{name}`"),
-                )
-            })?;
+        let o = match (mariadb, by_database, path) {
+            (false, _, [name]) => list.iter().find(|o| format!("{}.{}", o.schema, o.item) == *name),
+            (true, true, [db, name]) => list.iter().find(|o| o.schema == *db && o.item == *name),
+            (true, false, [name]) => list.iter().find(|o| o.item == *name),
+            _ => {
+                return Err(unsupported(format!(
+                    "this {product} navigation path is not a table"
+                )));
+            }
+        }
+        .ok_or_else(|| {
+            ConnectError::new(
+                ConnectErrorKind::DataSource,
+                format!("{product}: no table or view `{}`", path.join(".")),
+            )
+        })?;
         Ok(sql::path(&[&o.schema, &o.item]))
     }
 
@@ -495,9 +627,44 @@ impl MySqlSource {
             return Ok(c.clone());
         }
         let bound = self.query.as_ref().is_some_and(|q| sql::derived(q) == name);
-        let cols = self.run(&sql::columns(name), bound, 0)?.columns;
+        let mut cols = self.run(&sql::columns(name), bound, 0)?.columns;
+        if !bound {
+            self.collations(name, &mut cols);
+        }
         self.tables.insert(name.to_string(), cols.clone());
         Ok(cols)
+    }
+
+    /// The text columns of the table or view named `name` (quoted) that MySQL compares exactly,
+    /// from their collations in `information_schema.COLUMNS` (a result's column descriptions give
+    /// the connection's, not the column's): [`types::collated`]. A failure, or a table that is
+    /// not listed, leaves `cols` as they are (their text not compared exactly).
+    fn collations(&mut self, name: &str, cols: &mut [RemoteColumn]) {
+        if !cols
+            .iter()
+            .any(|c| c.ty == bicraft_data::connect::RemoteType::Text)
+        {
+            return;
+        }
+        let Ok(list) = self.objects() else {
+            return;
+        };
+        let Some(o) = list.iter().find(|o| sql::path(&[&o.schema, &o.item]) == name) else {
+            return;
+        };
+        let Ok(r) = self.run(&sql::collations(&o.schema, &o.item), false, MAX_COLUMNS) else {
+            return;
+        };
+        for row in &r.rows {
+            let (Some(column), Some(charset), Some(collation)) =
+                (text_at(row, 0), text_at(row, 1), text_at(row, 2))
+            else {
+                continue;
+            };
+            if let Some(c) = cols.iter_mut().find(|c| c.name == column) {
+                types::collated(c, &charset, &collation);
+            }
+        }
     }
 
     /// The statement that reads `q`'s rows: the native query, or the folded one.
@@ -522,6 +689,34 @@ impl MySqlSource {
             joined.push((n, c));
         }
         sql::select(q, &name, &cols, &joined).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
+    }
+
+    /// `MariaDB.Contents`' navigation, by `Name` and `Kind`: without a database, the databases
+    /// that hold a table or view the user may see (`Kind` `Database`), then each one's tables and
+    /// views; with one, its tables and views (`Kind` `Table` or `View`).
+    fn list_mariadb(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        let entry = |name: &str, kind: &str, leaf: bool| NavEntry {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            leaf,
+            fields: Vec::new(),
+        };
+        let table = |o: &Object| entry(&o.item, if o.view { "View" } else { "Table" }, true);
+        let by_database = self.by_database();
+        let list = self.objects()?;
+        Ok(match (by_database, path) {
+            (true, []) => {
+                // in the listing's order; names differing only in case may interleave in it
+                let mut seen = std::collections::HashSet::new();
+                list.iter()
+                    .filter(|o| seen.insert(o.schema.as_str()))
+                    .map(|o| entry(&o.schema, "Database", false))
+                    .collect()
+            }
+            (true, [db]) => list.iter().filter(|o| o.schema == *db).map(table).collect(),
+            (false, []) => list.iter().map(table).collect(),
+            _ => return Err(unsupported("this MariaDB navigation path has no children")),
+        })
     }
 }
 
@@ -550,6 +745,9 @@ impl Source for MySqlSource {
     }
 
     fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        if self.mariadb {
+            return self.list_mariadb(path);
+        }
         if !path.is_empty() {
             return Err(unsupported("this MySQL navigation path has no children"));
         }
@@ -645,6 +843,11 @@ impl Source for MySqlSource {
         true
     }
 
+    /// The `_bin` collations order by code point (`utf8mb4_bin` padding with spaces).
+    fn folds_text_order(&self) -> bool {
+        true
+    }
+
     fn folds_join(&self) -> bool {
         self.query.is_none()
     }
@@ -667,8 +870,14 @@ impl Source for MySqlSource {
             sql::FOREIGN_KEYS
         };
         let r = self.run(text, false, MAX_LISTING)?;
+        let (mariadb, by_database, database) = (self.mariadb, self.by_database(), &self.database);
         Ok(Some(ForeignKey::from_rows(&r.rows, |schema, item| {
-            vec![format!("{schema}.{item}")]
+            match (mariadb, by_database) {
+                (true, true) => vec![schema.to_string(), item.to_string()],
+                // a table of another database is not among the navigated ones
+                (true, false) if schema == database => vec![item.to_string()],
+                _ => vec![format!("{schema}.{item}")],
+            }
         })))
     }
 
@@ -681,10 +890,12 @@ impl Source for MySqlSource {
         path: &[String],
         native: &NativeQuery,
     ) -> Result<Option<Box<dyn Source>>, ConnectError> {
-        if !path.is_empty() || self.query.is_some() {
-            return Err(unsupported(
-                "Value.NativeQuery: give the MySQL database (MySQL.Database)",
-            ));
+        if !path.is_empty() || self.query.is_some() || self.by_database() {
+            return Err(unsupported(if self.mariadb {
+                "Value.NativeQuery: give the MariaDB database (MariaDB.Contents with a database)"
+            } else {
+                "Value.NativeQuery: give the MySQL database (MySQL.Database)"
+            }));
         }
         if native.query.trim().is_empty() {
             return Err(unsupported("Value.NativeQuery: the query is empty"));
@@ -708,6 +919,7 @@ impl Source for MySqlSource {
             key: None,
             listing: None,
             tables: HashMap::new(),
+            mariadb: self.mariadb,
         })))
     }
 }
@@ -792,7 +1004,9 @@ mod tests {
         assert!(open(vec![t("srv"), t("")]).is_err());
         assert!(open(vec![t("a b"), t("db")]).is_err());
         assert!(open(vec![t("srv")]).is_err());
-        assert!(c.handles("MySQL.Database") && !c.handles("PostgreSQL.Database"));
+        assert!(
+            c.handles("MySQL.Database") && c.handles(AZURE_FUNCTION) && !c.handles("PostgreSQL.Database")
+        );
         assert_eq!(format!("{:?}", Password::new("secret")), "Password(***)");
     }
 }

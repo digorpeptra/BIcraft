@@ -22,7 +22,7 @@ const MAX_LOAD: usize = 100;
 const MAX_QUERY: usize = 1 << 20;
 
 /// The model's query culture (`sourceQueryCulture`, else `culture`), `en-US` without one.
-fn culture_name(s: &Session) -> String {
+pub(crate) fn culture_name(s: &Session) -> String {
     s.model
         .as_ref()
         .and_then(crate::datasrc::query_culture)
@@ -90,9 +90,21 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
             "warehouse",
             "role",
             "http_path",
+            "protocol",
+            "port",
+            "encrypted",
         ],
     )?;
     let kind = opt_str(p, "kind")?.map(str::to_ascii_lowercase);
+    if p.get("protocol").is_some() && !matches!(kind.as_deref(), Some("spark" | "hivellap")) {
+        return Err("`protocol` is taken by kind spark or hivellap".into());
+    }
+    if p.get("encrypted").is_some() && kind.as_deref() != Some("exasol") {
+        return Err("`encrypted` is taken by kind exasol".into());
+    }
+    if p.get("port").is_some() && kind.as_deref() != Some("clickhouse") {
+        return Err("`port` is taken by kind clickhouse".into());
+    }
     let pbids_path = p
         .get("path")
         .and_then(Value::as_str)
@@ -125,17 +137,47 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
         }
     }
     if kind.as_deref() == Some("postgresql") {
-        return navigate_sql(s, p, "postgresql");
+        return navigate_sql(s, p, "postgresql", Variant::Plain);
     }
     if kind.as_deref() == Some("mysql") {
-        return navigate_sql(s, p, "mysql");
+        return navigate_sql(s, p, "mysql", Variant::Plain);
+    }
+    if kind.as_deref() == Some("mariadb") {
+        return navigate_mariadb(s, p);
+    }
+    if kind.as_deref() == Some("vertica") {
+        return navigate_vertica(s, p);
+    }
+    if kind.as_deref() == Some("azure_postgresql") {
+        return navigate_sql(s, p, "postgresql", Variant::Azure);
+    }
+    if kind.as_deref() == Some("azure_mysql") {
+        return navigate_sql(s, p, "mysql", Variant::Azure);
+    }
+    if kind.as_deref() == Some("amazon_redshift") {
+        return navigate_sql(s, p, "postgresql", Variant::Redshift);
     }
     if kind.as_deref() == Some("db2") {
-        return navigate_sql(s, p, "db2");
+        return navigate_sql(s, p, "db2", Variant::Plain);
+    }
+    if kind.as_deref() == Some("informix") {
+        return navigate_sql(s, p, "informix", Variant::Plain);
+    }
+    if kind.as_deref() == Some("clickhouse") {
+        return navigate_clickhouse(s, p);
+    }
+    if kind.as_deref() == Some("saphana") {
+        return navigate_sql(s, p, "saphana", Variant::Plain);
+    }
+    if kind.as_deref() == Some("exasol") {
+        return crate::exasol::navigate(s, p);
+    }
+    if let Some(flavor) = kind.as_deref().and_then(crate::hive::flavor) {
+        return crate::hive::source_navigate(s, p, flavor);
     }
     let sql = kind.as_deref() == Some("sqlserver");
     if sql || p.get("server").is_some() {
-        return navigate_sql(s, p, "sqlserver");
+        return navigate_sql(s, p, "sqlserver", Variant::Plain);
     }
     match kind.as_deref() {
         Some(k @ ("web" | "odata" | "sharepoint_folder" | "sharepoint_list")) => {
@@ -154,12 +196,12 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
     let meta = std::fs::metadata(&path).map_err(|e| format!("path `{text}`: {e}"))?;
     let kind = match opt_str(p, "kind")? {
         Some(k) => NavKind::from_name(k).ok_or_else(|| {
-            format!("unknown `kind` `{k}` (expected excel, csv, json, xml, parquet or folder)")
+            format!("unknown `kind` `{k}` (expected excel, csv, json, xml, parquet, access or folder)")
         })?,
         None if meta.is_dir() => NavKind::Folder,
         None => NavKind::from_extension(text).ok_or_else(|| {
             format!(
-                "`{text}`: pass `kind` (excel, csv, json, xml, parquet or folder); the extension does not say"
+                "`{text}`: pass `kind` (excel, csv, json, xml, parquet, access or folder); the extension does not say"
             )
         })?,
     };
@@ -302,14 +344,36 @@ fn navigate_pbids(s: &Session, p: &Value, path: &Path) -> Result<Value, String> 
 /// Longest native query `source.navigate` takes, in bytes.
 const MAX_NATIVE_QUERY: usize = 256 << 10;
 
-/// `source.navigate {kind: sqlserver | postgresql | mysql | db2}`: the tables and views of a SQL
-/// Server, PostgreSQL, MySQL or IBM Db2 database through its connector (network access to the server named; the
-/// credentials of the session's `source.credentials`, else of the environment).
-fn navigate_sql(s: &Session, p: &Value, kind: &'static str) -> Result<Value, String> {
-    let what = match kind {
-        "postgresql" => "PostgreSQL",
-        "mysql" => "MySQL",
-        "db2" => "Db2",
+/// The connector function a PostgreSQL or MySQL server's Navigator writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Variant {
+    /// `PostgreSQL.Database`, `MySQL.Database`, …
+    Plain,
+    /// `AzurePostgreSQL.Database`, `AzureDatabaseForMySQL.Database`.
+    Azure,
+    /// `AmazonRedshift.Database` (the PostgreSQL connector).
+    Redshift,
+}
+
+/// `source.navigate {kind: sqlserver | postgresql | mysql | db2 | informix | saphana | azure_postgresql |
+/// azure_mysql | amazon_redshift}`: the tables and views of a SQL Server, PostgreSQL, MySQL, IBM
+/// Db2, IBM Informix or Amazon Redshift database or an SAP HANA server (no `database`: the user's own) through
+/// its connector (network access to the server named;
+/// the credentials of the session's `source.credentials`, else of the environment). With
+/// [`Variant::Azure`], a PostgreSQL or MySQL server's items are written over the Azure
+/// connector's function (`AzurePostgreSQL.Database`, `AzureDatabaseForMySQL.Database`), with
+/// [`Variant::Redshift`] over `AmazonRedshift.Database`, run by the PostgreSQL or MySQL connector
+/// over TLS only.
+fn navigate_sql(s: &Session, p: &Value, kind: &'static str, variant: Variant) -> Result<Value, String> {
+    let what = match (kind, variant) {
+        (_, Variant::Redshift) => "Amazon Redshift",
+        ("postgresql", Variant::Azure) => "Azure Database for PostgreSQL",
+        ("mysql", Variant::Azure) => "Azure Database for MySQL",
+        ("postgresql", _) => "PostgreSQL",
+        ("mysql", _) => "MySQL",
+        ("db2", _) => "Db2",
+        ("informix", _) => "Informix",
+        ("saphana", _) => "SAP HANA",
         _ => "SQL Server",
     };
     if p.get("path").is_some() || p.get("delimiter").is_some() {
@@ -318,7 +382,16 @@ fn navigate_sql(s: &Session, p: &Value, kind: &'static str) -> Result<Value, Str
         ));
     }
     let server = str_param(p, "server")?.trim();
-    let database = str_param(p, "database")?.trim();
+    let database = if kind == "saphana" {
+        if p.get("database").is_some() {
+            return Err(format!(
+                "a {what} source takes `server` only: it reads the user's own database"
+            ));
+        }
+        "-"
+    } else {
+        str_param(p, "database")?.trim()
+    };
     if server.is_empty() || database.is_empty() {
         return Err(format!(
             "`server` and `database` must name a {what} server and one of its databases"
@@ -328,6 +401,16 @@ fn navigate_sql(s: &Session, p: &Value, kind: &'static str) -> Result<Value, Str
     if query.is_some_and(|q| q.len() > MAX_NATIVE_QUERY) {
         return Err(format!("the query is longer than {MAX_NATIVE_QUERY} bytes"));
     }
+    if variant == Variant::Redshift && query.is_some() {
+        return Err(format!(
+            "{what} takes no SQL statement here; run one with Value.NativeQuery on AmazonRedshift.Database"
+        ));
+    }
+    if variant == Variant::Azure && query.is_some() {
+        return Err(format!(
+            "{what} takes no SQL statement here; use kind {kind} for a native query"
+        ));
+    }
     let (connectors, _) = crate::refresh::connectors(s, &[kind.to_string()], false)?;
     let opts = SourceOptions {
         limits: Limits::default(),
@@ -335,25 +418,174 @@ fn navigate_sql(s: &Session, p: &Value, kind: &'static str) -> Result<Value, Str
         connectors,
         ..SourceOptions::default()
     };
-    let items = match kind {
-        "postgresql" => bicraft_data::m::navigate::postgresql(server, database, query, &opts),
-        "mysql" => bicraft_data::m::navigate::mysql(server, database, query, &opts),
-        "db2" => bicraft_data::m::navigate::db2(server, database, query, &opts),
-        _ => bicraft_data::m::navigate::sql_server(server, database, query, &opts),
+    let items = match (kind, variant) {
+        (_, Variant::Redshift) => bicraft_data::m::navigate::amazon_redshift(server, database, &opts),
+        ("postgresql", Variant::Azure) => {
+            bicraft_data::m::navigate::azure_postgresql(server, database, &opts).map(|i| (i, false))
+        }
+        ("mysql", Variant::Azure) => {
+            bicraft_data::m::navigate::azure_mysql(server, database, &opts).map(|i| (i, false))
+        }
+        ("postgresql", _) => {
+            bicraft_data::m::navigate::postgresql(server, database, query, &opts).map(|i| (i, false))
+        }
+        ("mysql", _) => bicraft_data::m::navigate::mysql(server, database, query, &opts).map(|i| (i, false)),
+        ("db2", _) => bicraft_data::m::navigate::db2(server, database, query, &opts).map(|i| (i, false)),
+        ("informix", _) => {
+            bicraft_data::m::navigate::informix(server, database, query, &opts).map(|i| (i, false))
+        }
+        ("saphana", _) => bicraft_data::m::navigate::hana(server, query, &opts).map(|i| (i, false)),
+        _ => bicraft_data::m::navigate::sql_server(server, database, query, &opts).map(|i| (i, false)),
     }
     .map_err(|e| crate::datasrc::describe(&e, None))?;
-    let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let (items, stopped) = items;
+    let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
     let items: Vec<Value> = items
         .into_iter()
         .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
         .collect();
-    Ok(json!({
-        "kind": kind,
+    let mut out = json!({
+        "kind": match variant {
+            Variant::Azure => format!("azure_{kind}"),
+            Variant::Redshift => "amazon_redshift".to_string(),
+            Variant::Plain => kind.to_string(),
+        },
         "server": server,
         "database": database,
         "items": items,
         "truncated": truncated,
         "allow_connectors": [kind],
+    });
+    if kind == "saphana"
+        && let Some(o) = out.as_object_mut()
+    {
+        o.remove("database");
+    }
+    Ok(out)
+}
+
+/// `source.navigate {kind: mariadb, server, database?}`: the tables and views of a MariaDB server
+/// through the MariaDB connector, every database's or only `database`'s (else the one the server
+/// text names after a `;`), each item's `m` the navigation query of `MariaDB.Contents`.
+fn navigate_mariadb(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["kind", "server", "database"])?;
+    let server = str_param(p, "server")?.trim();
+    let (host, named) = bicraft_mysql::server::split_mariadb(server);
+    bicraft_mysql::server::parse(host)?;
+    let database = opt_str(p, "database")?.map(str::trim).filter(|d| !d.is_empty());
+    if let (Some(a), Some(b)) = (named, database)
+        && a != b
+    {
+        return Err(format!(
+            "the server text names the database `{a}` and `database` names `{b}`"
+        ));
+    }
+    let (connectors, _) = crate::refresh::connectors(s, &["mariadb".to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    // the database written as given: an argument, or inside the server text
+    let (items, stopped) = bicraft_data::m::navigate::mariadb(server, database, &opts)
+        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    let mut out = json!({
+        "kind": "mariadb",
+        "server": server,
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["mariadb"],
+    });
+    if let (Some(d), Some(o)) = (database.or(named), out.as_object_mut()) {
+        o.insert("database".into(), json!(d));
+    }
+    Ok(out)
+}
+
+/// `source.navigate {kind: clickhouse, server, port?, database?}`: the tables and views of each
+/// database of a ClickHouse server (of `database` alone when given) through the ClickHouse
+/// connector, each item's `m` the navigation query of `ClickHouse.Database`.
+fn navigate_clickhouse(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["kind", "server", "port", "database"])?;
+    let text = str_param(p, "server")?.trim();
+    // `host:port` in the server text (the gallery's field) when `port` is not given
+    let (server, in_text) = bicraft_clickhouse::host_port(text, bicraft_clickhouse::DEFAULT_PORT)?;
+    let server = server.as_str();
+    let port = match p.get("port") {
+        None | Some(Value::Null) => in_text,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or("`port` must be a whole number from 1 to 65535")?,
+    };
+    let database = opt_str(p, "database")?.map(str::trim).filter(|d| !d.is_empty());
+    let (connectors, _) = crate::refresh::connectors(s, &["clickhouse".to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let (items, stopped) = bicraft_data::m::navigate::clickhouse(server, port, database, &opts)
+        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    let mut out = json!({
+        "kind": "clickhouse",
+        "server": server,
+        "port": port,
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["clickhouse"],
+    });
+    if let (Some(d), Some(o)) = (database, out.as_object_mut()) {
+        o.insert("database".into(), json!(d));
+    }
+    Ok(out)
+}
+
+/// `source.navigate {kind: vertica, server, database}`: the tables and views of a Vertica
+/// database through the Vertica connector, each schema's, each item's `m` the navigation query of
+/// `Vertica.Database`.
+fn navigate_vertica(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["kind", "server", "database"])?;
+    let server = str_param(p, "server")?.trim();
+    bicraft_postgres::server::parse_vertica(server)?;
+    let database = str_param(p, "database")?.trim();
+    if database.is_empty() {
+        return Err("`database` must name a Vertica database".into());
+    }
+    let (connectors, _) = crate::refresh::connectors(s, &["vertica".to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let (items, stopped) = bicraft_data::m::navigate::vertica(server, database, &opts)
+        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    Ok(json!({
+        "kind": "vertica",
+        "server": server,
+        "database": database,
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["vertica"],
     }))
 }
 

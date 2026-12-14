@@ -57,6 +57,33 @@ steps). They only write `bicraft-cli run` command and layout JSON:
 - `states DIR`, then `states DIR check [CAPTURE_DIR]`: whether Desktop applies the formatting of
   stateful objects (docs/formats/visual-options.md, "State selectors").
 
+- `viscalc OUT.pbix CMDS.json LAYOUT.json`: visual-calculation resets and axes (G71): three
+  matrices (two row levels, one column level) holding `RANK` and `ROWNUMBER` under a reset,
+  `RUNNINGSUM` and `MOVINGAVERAGE` with relative resets over `ROWS COLUMNS`, `COLLAPSE` and
+  `EXPAND` over `ROWS COLUMNS` (page Resets), and two matrices with a hidden row and a hidden
+  column grouping field (page Hidden). The engine's verdict for each calculation came from
+  `xtask/interaction-oracle/replay.ps1 -Queries FILE` (a JSON array of query texts) against the
+  opened report's engine ([dax-oracle.md](../../docs/dax-oracle.md), "Visual calculations").
+- `charts OUT.pbix CMDS.json LAYOUT.json`: column charts without axes at six sizes (page Bare),
+  sparklines on a date and a text axis, as lines and columns (Spark), a calculation group over
+  sparklines (CalcGroup), 60 and 100 sparkline points (Checks), and visual calculations in error,
+  with a legend and a second value (Calcs); in one `bicraft-cli run` like `synth`.
+  `node geometry.mjs PORT OUT.json PAGE...` (Desktop started as `capture.ps1` starts it) clicks each
+  page tab and writes, per visual, its box, its text and its SVG shapes with their boxes, fills
+  and path data: the plot edges, column widths and sparkline points of docs/render.md and
+  docs/formats/sparklines.md were read from it.
+
+- `settle OUT.pbip CMDS.json LAYOUT.json`: visual calculations under a visual sorted by a measure
+  or by its grouping column (page Sorted), `ORDERBY` of a column with a sort-by column and two
+  grouping columns sorted by the second (SortBy), 1,200 rows sorted by a measure (RowLimit),
+  `LOOKUP`/`LOOKUPWITHTOTALS` on an expanded matrix (Lookup), and two queries over Power Query's
+  shared environment (Consts, Params: the connector constants and parameter types). A project:
+  open it in Desktop, refresh (the ribbon's Refresh button through UI Automation), then
+  `node cells.mjs PORT OUT.json PAGE...` (Desktop started as `capture.ps1` starts it) clicks each
+  page tab and writes, per visual, the cells of its grid row by row (`[role=row]`), else its
+  text, and the computed style of its first text nodes (titles). Read in
+  docs/formats/visual-calculations.md, docs/formats/hiveserver2.md and docs/formats/pbip.md.
+
 They write the same JSON as the Python scripts they replace (LF line ends), so the local sets
 below still match. All image and text comparison is Rust too.
 

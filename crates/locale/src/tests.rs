@@ -239,3 +239,18 @@ fn hostile_input_is_bounded() {
     let long = "dddd".repeat(250);
     assert!(vb::format(vb::Value::Date(45_356.0), &long, Locale::en_us()).is_some_and(|s| s.len() < 20_000));
 }
+
+#[test]
+fn ungrouped_formats_keep_everything_but_the_group_separator() {
+    // Desktop 2.160's CSV export of a visual's data, display in fr-FR (docs/formats/export-data.md)
+    let fr = Locale::get("fr-FR");
+    let n = |x: f64, f: &str| vb::format_ungrouped(vb::Value::Number(x), f, fr);
+    assert_eq!(n(1234.567, "\\$#,0.00;(\\$#,0.00)").as_deref(), Some("$1234,57"));
+    assert_eq!(n(-0.5, "\\$#,0.00;(\\$#,0.00)").as_deref(), Some("($0,50)"));
+    assert_eq!(n(1_234_567.0, "#,0.0").as_deref(), Some("1234567,0"));
+    assert_eq!(n(1234.567, "0.00E+00").as_deref(), Some("1,23E+03"));
+    assert_eq!(n(0.0012345, "0.0%").as_deref(), Some("0,1%"));
+    // the grouped form differs: the separator is what is left out
+    let grouped = vb::format(vb::Value::Number(1_234_567.0), "#,0.0", fr).unwrap_or_default();
+    assert!(grouped.chars().count() > "1234567,0".chars().count());
+}

@@ -426,6 +426,11 @@ impl Source for DbxSource {
         true
     }
 
+    /// `UTF8_BINARY` orders by UTF-8 bytes (`UTF8_BINARY_RTRIM` after trimming trailing spaces).
+    fn folds_text_order(&self) -> bool {
+        true
+    }
+
     fn folds_join(&self) -> bool {
         true
     }

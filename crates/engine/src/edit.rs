@@ -904,6 +904,7 @@ pub(crate) fn model_new(s: &mut Session, p: &Value) -> Result<Value, String> {
     s.report_error = None;
     s.report_dirty = false;
     s.diagram_layout = None;
+    s.editor_settings = None;
     crate::dax_queries::reset(s);
     Ok(json!({
         "name": name,

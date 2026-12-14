@@ -1,0 +1,37 @@
+[package]
+name = "bicraft-exasol"
+description = "Exasol connector of BIcraft's Power Query evaluator (Exasol's JSON WebSocket API over TLS; the password encrypted with the server's RSA key), run only when explicitly allowed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+
+[features]
+# A scripted Exasol server on 127.0.0.1 for the tests of this crate and of the engine (src/fake.rs).
+fake-server = ["bicraft-data/fake-server"]
+
+[dependencies]
+bicraft-data = { workspace = true, features = ["tls"] }
+bicraft-env.workspace = true
+bicraft-locale.workspace = true
+# TLS without an async runtime and without OpenSSL, configured as crates/hana does: rustls with
+# ring and the bundled Mozilla roots. ring also gives the WebSocket key's SHA-1, the certificate
+# fingerprint's SHA-256 and the random padding and masks. Licences: Apache-2.0/ISC/MIT (rustls),
+# Apache-2.0 AND ISC (ring); THIRD_PARTY_NOTICES.md.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+# The WebSocket key and the encrypted password, already in the build (bicraft-postgres).
+# Licence: MIT/Apache-2.0.
+base64 = "0.22"
+# The RSA encryption of the password (one modular exponentiation), already in Cargo.lock.
+# Licence: MIT/Apache-2.0.
+num-bigint = "0.4"
+
+[dev-dependencies]
+bicraft-exasol = { path = ".", features = ["fake-server"] }
+
+[lints]
+workspace = true

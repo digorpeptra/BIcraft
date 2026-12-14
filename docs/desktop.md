@@ -957,8 +957,11 @@ Data load, Privacy, Semantic model, Report settings, Query reduction and saving,
 pages. A control that changes the file runs its command (`model.set`, `model.set_annotation`,
 `report.settings`) and reads its value back from the snapshot. Detect column types and headers
 is a window preference that Get data sends as `source.navigate {detect_types}`. Privacy opens
-the Data source settings dialog, where each source gets its privacy level (enforced by the privacy firewall, G46) and its sign-in. Options BIcraft does
-not apply (relationships on load, parallel loading, and Desktop's global pages: Power Query
+the Data source settings dialog, where each source gets its privacy level (enforced by the privacy firewall, G46) and its sign-in. Data load's three
+relationship options are checkboxes (`model.set`), each with what BIcraft does with it (a
+project's refresh applies all three); Parallel loading of tables is Default, One table at a time
+or Custom with the most tables loaded at once (`model.set {parallel_loading}`). Options BIcraft does
+not apply (Desktop's global pages: Power Query
 editor, DirectQuery, R and Python, security, updates, usage data, diagnostics, preview features,
 DAX query view) are listed with the reason, never as controls. The Report settings say which
 settings BIcraft's viewer applies; the others are kept for the Power BI service and Desktop

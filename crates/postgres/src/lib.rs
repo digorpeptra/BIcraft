@@ -18,6 +18,18 @@
 //! - PostgreSQL types mapped to M types ([`types`]); server errors become catchable
 //!   `DataSource.Error`s ("PostgreSQL: SQLSTATE: …"), a refused sign-in a credentials error.
 //!
+//! It also runs Amazon Redshift's `AmazonRedshift.Database(server, database, options)` over the
+//! same protocol, TLS required: navigation by schema then table (`Name`, as Power Query's
+//! connector), Redshift's catalog view, SQL dialect ([`sql::select_redshift`]) and text-format
+//! results, port 5439 by default, no foreign keys.
+//!
+//! [`PostgresConnector::vertica`] runs Vertica's `Vertica.Database(server, database, options)`
+//! (`allow_connectors: ["vertica"]`) over Vertica's derivative of the protocol: its own startup
+//! message, a SHA-512 or MD5 hashed password, its own row descriptions and type ids, simple
+//! queries only (values in text format), port 5433 by default. Navigation by schema then table
+//! or view (`Name`, `Kind`), Vertica's catalogue ([`sql::VERTICA_OBJECTS`]) and dialect
+//! ([`sql::select_vertica`]); no native query, no foreign keys, sorts not folded.
+//!
 //! Network access goes only to the server the query names. The credentials come from a
 //! [`CredentialProvider`] the caller supplies, asked when the first connection opens; they are
 //! never logged, displayed or written. See `docs/formats/data-sources.md`, *PostgreSQL*.
@@ -100,6 +112,18 @@ pub const ENCRYPT_ENV: &str = "BICRAFT_POSTGRESQL_ENCRYPT";
 
 /// The M function this connector runs.
 pub const FUNCTION: &str = "PostgreSQL.Database";
+/// The M function of Power Query's Azure Database for PostgreSQL connector (Microsoft Learn,
+/// "Azure Database for PostgreSQL"), run the same way over an encrypted connection only.
+pub const AZURE_FUNCTION: &str = "AzurePostgreSQL.Database";
+/// The M function of Power Query's Amazon Redshift connector (Microsoft Learn, "Amazon
+/// Redshift"), run over the same protocol, encrypted only.
+pub const REDSHIFT_FUNCTION: &str = "AmazonRedshift.Database";
+/// The M function of Power Query's Vertica connector (Microsoft Learn, "Vertica database"),
+/// run by [`PostgresConnector::vertica`].
+pub const VERTICA_FUNCTION: &str = "Vertica.Database";
+/// The variables of a Vertica user and password ([`PostgresConnector::vertica`]'s credentials).
+pub const VERTICA_USER_ENV: &str = "BICRAFT_VERTICA_USER";
+pub const VERTICA_PASSWORD_ENV: &str = "BICRAFT_VERTICA_PASSWORD";
 
 /// A password. Its `Debug` output hides it; it has no `Display`.
 #[derive(Clone)]
@@ -185,12 +209,14 @@ impl Settings {
     }
 }
 
-/// The PostgreSQL connector ([`Connector`] named `postgresql`).
+/// The PostgreSQL connector ([`Connector`] named `postgresql`), or Vertica's (`vertica`).
 pub struct PostgresConnector {
     credentials: CredentialProvider,
     settings: Settings,
     tls: Mutex<Option<Arc<ClientConfig>>>,
     pool: Pool,
+    /// Runs `Vertica.Database` only (the connector named `vertica`).
+    vertica: bool,
 }
 
 impl PostgresConnector {
@@ -200,6 +226,17 @@ impl PostgresConnector {
             settings,
             tls: Mutex::new(None),
             pool: Pool::default(),
+            vertica: false,
+        }
+    }
+
+    /// The Vertica connector: `Vertica.Database` over Vertica's protocol, with these
+    /// credentials (`BICRAFT_VERTICA_USER` / `_PASSWORD` in the engine) and the PostgreSQL
+    /// connector's encryption settings.
+    pub fn vertica(credentials: CredentialProvider, settings: Settings) -> Self {
+        Self {
+            vertica: true,
+            ..Self::new(credentials, settings)
         }
     }
 
@@ -223,6 +260,68 @@ impl PostgresConnector {
             )
             .map(Some)
     }
+
+    /// `Vertica.Database(server, database, optional options)`: the options Microsoft Learn
+    /// documents, `ConnectionTimeout` and `CommandTimeout`, and nothing else.
+    fn open_vertica(&self, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        let f = VERTICA_FUNCTION;
+        let text = |i: usize, what: &str| match args.get(i) {
+            Some(Arg::Text(t)) => Ok(t.clone()),
+            _ => Err(unsupported(format!("{f}: the {what} must be text"))),
+        };
+        let server_text = text(0, "server")?;
+        let server = server::parse_vertica(&server_text).map_err(unsupported)?;
+        let database = text(1, "database")?;
+        if database.trim().is_empty() || database.len() > 128 || database.contains('\0') {
+            return Err(unsupported(format!(
+                "{f}: the database name must be 1 to 128 bytes"
+            )));
+        }
+        if args.len() > 3 {
+            return Err(unsupported(format!("{f} takes at most 3 arguments")));
+        }
+        let mut settings = self.settings.clone();
+        match args.get(2) {
+            None | Some(Arg::Null) => {}
+            Some(Arg::Record(fields)) => {
+                for (name, v) in fields {
+                    match (name.as_str(), v) {
+                        ("ConnectionTimeout" | "CommandTimeout", Arg::Null) => {}
+                        ("ConnectionTimeout", v) => {
+                            settings.connect_timeout = bicraft_data::wire::duration(f, name, v)?
+                        }
+                        ("CommandTimeout", v) => {
+                            settings.command_timeout = bicraft_data::wire::duration(f, name, v)?
+                        }
+                        (n, _) => {
+                            return Err(unsupported(format!(
+                                "{f}: option `{n}` is not supported by bicraft"
+                            )));
+                        }
+                    }
+                }
+            }
+            Some(_) => return Err(unsupported(format!("{f}: the options must be a record"))),
+        }
+        Ok(Box::new(PgSource {
+            server,
+            server_text,
+            database,
+            query: None,
+            params: Vec::new(),
+            fold: false,
+            settings,
+            credentials: Arc::clone(&self.credentials),
+            tls: self.tls()?,
+            conn: None,
+            pool: self.pool.clone(),
+            key: None,
+            listing: None,
+            tables: HashMap::new(),
+            redshift: false,
+            vertica: true,
+        }))
+    }
 }
 
 fn unsupported(message: impl Into<String>) -> ConnectError {
@@ -235,20 +334,55 @@ const IGNORED_OPTIONS: &[&str] = &["CreateNavigationProperties", "NavigationProp
 
 impl Connector for PostgresConnector {
     fn name(&self) -> &'static str {
-        "postgresql"
+        if self.vertica { "vertica" } else { "postgresql" }
     }
 
     fn handles(&self, function: &str) -> bool {
-        function == FUNCTION
+        if self.vertica {
+            return function == VERTICA_FUNCTION;
+        }
+        function == FUNCTION || function == AZURE_FUNCTION || function == REDSHIFT_FUNCTION
     }
 
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        if self.vertica {
+            return self.open_vertica(args);
+        }
         let text = |i: usize, what: &str| match args.get(i) {
             Some(Arg::Text(t)) => Ok(t.clone()),
             _ => Err(unsupported(format!("{function}: the {what} must be text"))),
         };
         let server_text = text(0, "server")?;
-        let server = server::parse(&server_text).map_err(unsupported)?;
+        let redshift = function == REDSHIFT_FUNCTION;
+        let server = if redshift {
+            server::parse_redshift(&server_text)
+        } else {
+            server::parse(&server_text)
+        }
+        .map_err(unsupported)?;
+        if !self.settings.encrypt && (redshift || server::is_redshift(&server.host)) {
+            return Err(ConnectError::new(
+                ConnectErrorKind::Network,
+                format!(
+                    "PostgreSQL: `{}` is an Amazon Redshift server, which bicraft reaches over encrypted \
+                     connections only; it does not connect to it without TLS (unset {ENCRYPT_ENV}=0)",
+                    server.host
+                ),
+            ));
+        }
+        // Azure Database for PostgreSQL takes encrypted connections only: nothing, not even a
+        // password hash, goes to it over plain TCP
+        if !self.settings.encrypt && (function == AZURE_FUNCTION || server::is_azure(&server.host)) {
+            return Err(ConnectError::new(
+                ConnectErrorKind::Network,
+                format!(
+                    "PostgreSQL: `{}` is an Azure Database for PostgreSQL server, which takes encrypted \
+                     connections only; bicraft does not connect to it without TLS (unset \
+                     {ENCRYPT_ENV}=0)",
+                    server.host
+                ),
+            ));
+        }
         let database = text(1, "database")?;
         if database.trim().is_empty() || database.len() > 63 || database.contains('\0') {
             return Err(unsupported(format!(
@@ -265,6 +399,17 @@ impl Connector for PostgresConnector {
             Some(Arg::Record(fields)) => {
                 for (name, v) in fields {
                     match (name.as_str(), v) {
+                        // Redshift's options (Learn): the driver version and the rows fetched per
+                        // round trip change nothing in the rows read; a Microsoft Entra sign-in
+                        // (ProviderName) is not supported
+                        ("Implementation", Arg::Null) if redshift => {}
+                        ("Implementation", Arg::Text(t)) if redshift && t == "2.0" => {}
+                        ("BatchSize", Arg::Null | Arg::Number(_)) if redshift => {}
+                        (n, _) if redshift => {
+                            return Err(unsupported(format!(
+                                "{function}: option `{n}` is not supported by bicraft"
+                            )));
+                        }
                         ("Query", Arg::Text(q)) => query = Some(q.clone()),
                         ("Query", Arg::Null) => {}
                         ("CommandTimeout", v) => {
@@ -299,6 +444,8 @@ impl Connector for PostgresConnector {
             key: None,
             listing: None,
             tables: HashMap::new(),
+            redshift,
+            vertica: false,
         }))
     }
 }
@@ -333,6 +480,11 @@ struct PgSource {
     listing: Option<Vec<Object>>,
     /// Columns of a table by its quoted name.
     tables: HashMap<String, Vec<RemoteColumn>>,
+    /// `AmazonRedshift.Database`: schema then table navigation, Redshift's catalog and dialect.
+    redshift: bool,
+    /// `Vertica.Database`: schema then table navigation, Vertica's protocol, catalog and
+    /// dialect, simple queries only.
+    vertica: bool,
 }
 
 /// Most navigation entries listed.
@@ -361,6 +513,8 @@ impl PgSource {
                 command_timeout: self.settings.command_timeout,
                 max_message: self.settings.max_message_bytes,
                 max_value: self.settings.max_value_bytes,
+                redshift: self.redshift,
+                vertica: self.vertica,
             };
             // a native query may change the session: its connection is its own
             let key = self.query.is_none().then(|| {
@@ -375,6 +529,7 @@ impl PgSource {
                     ),
                     (target.tls.is_some(), s.trust_server_certificate, &s.extra_roots),
                     (target.command_timeout, target.max_message, target.max_value),
+                    (target.redshift, target.vertica),
                 ))
             });
             let reused = key.and_then(|k| self.pool.0.take(k));
@@ -400,11 +555,23 @@ impl PgSource {
         r
     }
 
+    /// The server in errors: Vertica, else PostgreSQL (Amazon Redshift's too).
+    fn product(&self) -> &'static str {
+        if self.vertica { "Vertica" } else { "PostgreSQL" }
+    }
+
     fn objects(&mut self) -> Result<Vec<Object>, ConnectError> {
         if let Some(l) = &self.listing {
             return Ok(l.clone());
         }
-        let r = self.with(|c| c.simple_query(sql::OBJECTS, MAX_LISTING))?;
+        let listing = if self.redshift {
+            sql::REDSHIFT_OBJECTS
+        } else if self.vertica {
+            sql::VERTICA_OBJECTS
+        } else {
+            sql::OBJECTS
+        };
+        let r = self.with(|c| c.simple_query(listing, MAX_LISTING))?;
         let list: Vec<Object> = r
             .rows
             .iter()
@@ -412,7 +579,7 @@ impl PgSource {
                 Some(Object {
                     schema: text_at(row, 0)?,
                     item: text_at(row, 1)?,
-                    view: matches!(text_at(row, 2)?.as_str(), "v" | "m"),
+                    view: matches!(text_at(row, 2)?.as_str(), "v" | "m" | "VIEW"),
                 })
             })
             .collect();
@@ -426,17 +593,24 @@ impl PgSource {
         if let (true, [], Some(q)) = (self.fold, path, &self.query) {
             return Ok(sql::derived(q));
         }
-        let [name] = path else {
-            return Err(unsupported("this PostgreSQL navigation path is not a table"));
+        // PostgreSQL navigates `schema.item` in one step, Redshift and Vertica the schema then
+        // the item
+        let (schema, item) = match (self.redshift || self.vertica, path) {
+            (false, [name]) => (None, name.as_str()),
+            (true, [schema, item]) => (Some(schema.as_str()), item.as_str()),
+            _ => return Err(unsupported("this PostgreSQL navigation path is not a table")),
         };
         let list = self.objects()?;
         let o = list
             .iter()
-            .find(|o| format!("{}.{}", o.schema, o.item) == *name)
+            .find(|o| match schema {
+                Some(schema) => o.schema == schema && o.item == item,
+                None => format!("{}.{}", o.schema, o.item) == item,
+            })
             .ok_or_else(|| {
                 ConnectError::new(
                     ConnectErrorKind::DataSource,
-                    format!("PostgreSQL: no table or view `{name}`"),
+                    format!("{}: no table or view `{}`", self.product(), path.join(".")),
                 )
             })?;
         Ok(sql::path(&[&o.schema, &o.item]))
@@ -448,17 +622,21 @@ impl PgSource {
         }
         let text = sql::columns(name);
         let params = self.params.clone();
-        let fields = self.with(|c| c.describe(&text, &params))?;
-        let cols: Vec<RemoteColumn> = fields
-            .iter()
-            .map(|f| types::column(&f.name, f.type_oid))
-            .collect();
+        // Vertica: the statement run as a simple query, any row of it refused
+        let cols: Vec<RemoteColumn> = if self.vertica {
+            self.with(|c| c.simple_query(&text, 0))?.columns
+        } else {
+            self.with(|c| c.describe(&text, &params))?
+                .iter()
+                .map(|f| types::column(&f.name, f.type_oid))
+                .collect()
+        };
         self.tables.insert(name.to_string(), cols.clone());
         Ok(cols)
     }
 
     /// The statement that reads `q`'s rows and whether it is sent as a simple query, values in
-    /// text format (the native query without parameters).
+    /// text format (the native query without parameters, and every statement to Vertica).
     fn statement(&mut self, q: &RemoteQuery) -> Result<(String, bool), ConnectError> {
         if q.table.is_empty() && !(self.fold && !NativeQuery::plain(q)) {
             let Some(native) = self.query.clone() else {
@@ -466,7 +644,7 @@ impl PgSource {
             };
             return Ok((native, self.params.is_empty()));
         }
-        Ok((self.select(q)?, false))
+        Ok((self.select(q)?, self.vertica))
     }
 
     /// The statement of a folded query, with the tables it joins.
@@ -479,7 +657,56 @@ impl PgSource {
             let c = self.table_columns(&n)?;
             joined.push((n, c));
         }
-        sql::select(q, &name, &cols, &joined).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
+        let select = if self.redshift {
+            sql::select_redshift
+        } else if self.vertica {
+            sql::select_vertica
+        } else {
+            sql::select
+        };
+        select(q, &name, &cols, &joined).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
+    }
+}
+
+impl PgSource {
+    /// Amazon Redshift's and Vertica's navigation (Power Query's connectors): the root lists the
+    /// schemas (`Kind` `Schema`), a schema its tables and views, each named by itself.
+    fn schema_list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        let list = self.objects()?;
+        match path {
+            [] => {
+                let mut schemas: Vec<&str> = list.iter().map(|o| o.schema.as_str()).collect();
+                schemas.sort_unstable();
+                schemas.dedup();
+                Ok(schemas
+                    .into_iter()
+                    .map(|s| NavEntry {
+                        name: s.to_string(),
+                        kind: "Schema".into(),
+                        leaf: false,
+                        fields: Vec::new(),
+                    })
+                    .collect())
+            }
+            [schema] => Ok(list
+                .iter()
+                .filter(|o| o.schema == *schema)
+                .map(|o| NavEntry {
+                    name: o.item.clone(),
+                    kind: if o.view { "View" } else { "Table" }.to_string(),
+                    leaf: true,
+                    fields: Vec::new(),
+                })
+                .collect()),
+            _ => Err(unsupported(format!(
+                "this {} navigation path has no children",
+                if self.vertica {
+                    "Vertica"
+                } else {
+                    "Amazon Redshift"
+                }
+            ))),
+        }
     }
 }
 
@@ -508,6 +735,9 @@ impl Source for PgSource {
     }
 
     fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        if self.redshift || self.vertica {
+            return self.schema_list(path);
+        }
         if !path.is_empty() {
             return Err(unsupported("this PostgreSQL navigation path has no children"));
         }
@@ -598,8 +828,10 @@ impl Source for PgSource {
         self.select(q).map(Some)
     }
 
+    /// Not on Vertica: where its `ORDER BY` puts nulls is not settled here (M puts them first
+    /// ascending), so the evaluator sorts.
     fn folds_sort(&self) -> bool {
-        true
+        !self.vertica
     }
 
     fn folds_group(&self) -> bool {
@@ -608,6 +840,12 @@ impl Source for PgSource {
 
     fn folds_products(&self) -> bool {
         true
+    }
+
+    /// PostgreSQL's `COLLATE "C"` (the bytes of the database's encoding) and Vertica's binary
+    /// collation; not Redshift, whose `COLLATE(c, 'case_sensitive')` order is not documented.
+    fn folds_text_order(&self) -> bool {
+        !self.redshift
     }
 
     fn folds_join(&self) -> bool {
@@ -625,6 +863,11 @@ impl Source for PgSource {
     /// Every foreign key of the database, from `pg_constraint` (the evaluator keeps those among
     /// `tables`); the tables are named `schema.item`, as navigated.
     fn foreign_keys(&mut self, _tables: &[Vec<String>]) -> Result<Option<Vec<ForeignKey>>, ConnectError> {
+        // the listing unnests key arrays, which Redshift's SQL lacks (its keys are informational);
+        // Vertica's catalogue is not PostgreSQL's
+        if self.redshift || self.vertica {
+            return Ok(None);
+        }
         let r = self.with(|c| c.simple_query(sql::FOREIGN_KEYS, MAX_LISTING))?;
         Ok(Some(ForeignKey::from_rows(&r.rows, |schema, item| {
             vec![format!("{schema}.{item}")]
@@ -639,9 +882,15 @@ impl Source for PgSource {
         path: &[String],
         native: &NativeQuery,
     ) -> Result<Option<Box<dyn Source>>, ConnectError> {
+        if self.vertica {
+            // Microsoft Learn documents no native query for Vertica.Database
+            return Err(unsupported(
+                "Value.NativeQuery: bicraft runs no native query on Vertica.Database",
+            ));
+        }
         if !path.is_empty() || self.query.is_some() {
             return Err(unsupported(
-                "Value.NativeQuery: give the PostgreSQL database (PostgreSQL.Database)",
+                "Value.NativeQuery: give the database (PostgreSQL.Database or AmazonRedshift.Database)",
             ));
         }
         if native.query.trim().is_empty() {
@@ -669,6 +918,8 @@ impl Source for PgSource {
             key: None,
             listing: None,
             tables: HashMap::new(),
+            redshift: self.redshift,
+            vertica: self.vertica,
         })))
     }
 }
@@ -750,7 +1001,28 @@ mod tests {
         assert!(open(vec![t("srv"), t("")]).is_err());
         assert!(open(vec![t("a b"), t("db")]).is_err());
         assert!(open(vec![t("srv")]).is_err());
-        assert!(c.handles("PostgreSQL.Database") && !c.handles("Sql.Database"));
+        assert!(c.handles("PostgreSQL.Database") && c.handles(AZURE_FUNCTION) && !c.handles("Sql.Database"));
+        // Amazon Redshift's options: the driver version and batch size pass, anything else (an
+        // Entra provider, PostgreSQL's Query) is refused
+        let rs = |o: Vec<(&str, Arg)>| {
+            c.open(REDSHIFT_FUNCTION, &[t("srv"), t("dev"), rec(o)])
+                .map(|_| ())
+        };
+        assert!(
+            rs(vec![
+                ("Implementation", t("2.0")),
+                ("BatchSize", Arg::Number(100.0))
+            ])
+            .is_ok()
+        );
+        for bad in [
+            ("Implementation", t("1.0")),
+            ("ProviderName", t("arn")),
+            ("Query", t("select 1")),
+        ] {
+            assert!(rs(vec![bad]).is_err());
+        }
+        assert!(c.handles(REDSHIFT_FUNCTION));
         assert_eq!(format!("{:?}", Password::new("secret")), "Password(***)");
     }
 }

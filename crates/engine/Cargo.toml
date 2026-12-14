@@ -29,8 +29,14 @@ bicraft-snowflake.workspace = true
 bicraft-postgres.workspace = true
 bicraft-mysql.workspace = true
 bicraft-db2.workspace = true
+bicraft-clickhouse.workspace = true
+bicraft-hana.workspace = true
+bicraft-exasol.workspace = true
+bicraft-hive.workspace = true
 bicraft-sqlserver.workspace = true
 bicraft-webdata.workspace = true
+# Python.Execute and R.Execute with the user's own interpreter (refresh.rs, allow_connectors)
+bicraft-scripts.workspace = true
 # the OAuth 2.0 sign-in of the connectors and where sign-ins are remembered (signin.rs)
 bicraft-auth.workspace = true
 bicraft-dax.workspace = true
@@ -83,6 +89,14 @@ bicraft-postgres = { workspace = true, features = ["fake-server"] }
 bicraft-mysql = { workspace = true, features = ["fake-server"] }
 # the scripted DRDA server of the IBM Db2 connector tests
 bicraft-db2 = { workspace = true, features = ["fake-server"] }
+# the scripted ClickHouse HTTP server of the ClickHouse connector tests
+bicraft-clickhouse = { workspace = true, features = ["fake-server"] }
+# the scripted SAP HANA server of the SAP HANA connector tests
+bicraft-hana = { workspace = true, features = ["fake-server"] }
+# the scripted Exasol server of the Exasol connector tests
+bicraft-exasol = { workspace = true, features = ["fake-server"] }
+# the scripted HiveServer2 server of the Spark and Impala connector tests
+bicraft-hive = { workspace = true, features = ["fake-server"] }
 # the test HTTP server of the Web and OData connector tests
 bicraft-webdata = { workspace = true, features = ["fake-server"] }
 # the local OAuth 2.0 provider of the sign-in tests

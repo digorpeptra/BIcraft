@@ -681,3 +681,131 @@ fn a_sparkline_is_renamed_by_its_field_text() {
     assert_eq!(out["renamed"], "Trend", "{out}");
     assert_eq!(visual(&s, &t)["fields"][2]["display_name"], "Trend");
 }
+
+/// Past 52 points, Power BI Desktop 2.160.1233.0 keeps 53 X values of the whole visual, evenly:
+/// the k-th of 0 to 52 is the value at round(k × (N − 1) / 52) of its N values in order, the same
+/// for every row (docs/formats/sparklines.md "Seen in Desktop", 2026-12-13: of 60 days it left
+/// out the 5th, 14th, 22nd, 30th, 39th, 47th and 56th in every row, so a row of days 21 to 30
+/// drew 8 points; of 100 days it kept every other day but 10 more). BIcraft kept each row's first
+/// 52.
+#[test]
+fn past_52_points_the_visuals_x_values_are_sampled_evenly() {
+    let mut s = Session::new();
+    let mut rows: Vec<String> = (1..=60)
+        .map(|d| format!("{{\"Long\", {d}, {}}}", d % 7))
+        .collect();
+    rows.extend((21..=30).map(|d| format!("{{\"Short\", {d}, {}}}", d % 5)));
+    let m = format!(
+        "#table({{\"Name\", \"Day\", \"Amount\"}}, {{{}}})",
+        rows.join(", ")
+    );
+    for (id, p) in [
+        ("model.new", json!({"name": "Days"})),
+        (
+            "table.add",
+            json!({"name": "Sales", "partition": {"source_type": "m", "expression": m}}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Sales", "name": "Name", "data_type": "string"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Sales", "name": "Day", "data_type": "int64"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Sales", "name": "Amount", "data_type": "double"}),
+        ),
+        ("report.new", json!({})),
+        ("page.add", json!({"display_name": "Main"})),
+    ] {
+        run(&mut s, id, p);
+    }
+    let t = add_visual(
+        &mut s,
+        "tableEx",
+        json!([{"role": "Values", "field": "Sales[Name]"},
+               {"role": "Values", "field": "Sum(Sales[Amount])"}]),
+    );
+    run(
+        &mut s,
+        "visual.add_sparkline",
+        json!({"page": "Main", "visual": t, "y": "Sales[Amount]", "x": "Sales[Day]"}),
+    );
+    let d = data(&s, &t);
+    let days = |name: &str| -> Vec<i64> {
+        row(&d, name)[2]["sparkline"]
+            .as_array()
+            .map(|p| p.iter().filter_map(|x| x[0].as_i64()).collect())
+            .unwrap_or_default()
+    };
+    let dropped = [5, 14, 22, 30, 39, 47, 56];
+    let long: Vec<i64> = (1..=60).filter(|d| !dropped.contains(d)).collect();
+    assert_eq!(days("Long"), long, "{d}");
+    let short: Vec<i64> = (21..=30).filter(|d| !dropped.contains(d)).collect();
+    assert_eq!(days("Short"), short, "{d}");
+    // the total row keeps the same days
+    assert_eq!(
+        d["totals"][2]["sparkline"].as_array().map(Vec::len),
+        Some(long.len()),
+        "{d}"
+    );
+}
+
+/// Power BI Desktop 2.160.1233.0 (2026-12-13, `oracle-gen charts`, pages CalcGroup and Checks;
+/// docs/formats/sparklines.md "Seen in Desktop (2.160.1233.0, 2026-12-13)"): with a calculation
+/// item selected by a filter, a sparkline that applies the calculation group to the whole
+/// sparkline (`Sparkline`, or nothing written) is not drawn, the visual shows an error instead;
+/// applied to each point (`Point`) it is drawn; with no item selected it is drawn too.
+#[test]
+fn a_calculation_group_over_whole_sparklines_puts_the_visual_in_error() {
+    let mut s = shop();
+    run(&mut s, "calculation_group.add", json!({"name": "CG"}));
+    run(
+        &mut s,
+        "calculation_item.add",
+        json!({"group": "CG", "name": "Ten", "expression": "SELECTEDMEASURE() * 10"}),
+    );
+    let tables: Vec<(String, Value)> = [json!("point"), json!("sparkline"), Value::Null]
+        .into_iter()
+        .map(|mode| {
+            let t = add_visual(
+                &mut s,
+                "tableEx",
+                json!([{"role": "Values", "field": "Sales[Product]"},
+                       {"role": "Values", "field": "Sales[Total]"}]),
+            );
+            run(
+                &mut s,
+                "visual.add_sparkline",
+                json!({"page": "Main", "visual": t, "y": "Sales[Total]", "x": "Sales[Month]",
+                       "apply_calculation_group_to": mode}),
+            );
+            (t, mode)
+        })
+        .collect();
+    let error = |s: &Session, t: &str| visual(s, t)["data"]["error"]["kind"].clone();
+    // no item selected: every sparkline is drawn
+    for (t, mode) in &tables {
+        assert!(error(&s, t).is_null(), "{mode}: {}", visual(&s, t)["data"]);
+    }
+    run(
+        &mut s,
+        "page.filter",
+        json!({"page": "Main", "field": "CG[Name]", "in": ["Ten"]}),
+    );
+    for (t, mode) in &tables {
+        let got = error(&s, t);
+        if mode == "point" {
+            assert!(got.is_null(), "{mode}: {}", visual(&s, t)["data"]);
+        } else {
+            assert_eq!(
+                got,
+                "sparkline_calculation_group",
+                "{mode}: {}",
+                visual(&s, t)["data"]
+            );
+        }
+    }
+}

@@ -5,7 +5,10 @@
 //! - the call's **cancel flag**, seen by [`Session::is_cancelled`] next to the session's own;
 //! - the **view overrides** of `report.render {ui_language, culture, as_of}`: the render draws
 //!   under them without writing them into the session (it used to swap the session's fields and
-//!   put them back, which needs `&mut Session`).
+//!   put them back, which needs `&mut Session`);
+//! - the **served roles**: the model roles a server gives the caller ([`ServedRoles`],
+//!   `docs/auth.md` "Model roles"), which every evaluation of the call applies and View as can
+//!   only narrow ([`Session::security_now`]).
 //!
 //! Both are read only on the thread that runs the command (the DAX evaluator checks the cancel
 //! flag where it checks its time budget, on that thread; the clock and the UI language are read
@@ -33,6 +36,25 @@ struct Scope {
     /// The session's `dax.cancel` epoch when this call's `dax.evaluate` started
     /// (`dax_queries.rs`).
     dax_epoch: Option<u64>,
+    /// The model roles a server gives this call's caller ([`served_roles`]).
+    served: Option<ServedRoles>,
+}
+
+/// The model roles a server gives a signed-in reader (`docs/auth.md`, "Model roles"), and the
+/// user `USERPRINCIPALNAME()` and `USERNAME()` return for it. Every evaluation of a call made
+/// under them ([`served_roles`]) reads the data through those roles' row filters and object
+/// security, as View as does; View as can only narrow them, and cannot change the user.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ServedRoles {
+    /// The roles' names (at least one), as the server's configuration spells them.
+    pub roles: Vec<String>,
+    /// The signed-in identity's name.
+    pub user: String,
+}
+
+/// Restores the served roles it replaced when dropped ([`served_roles`]).
+pub struct ServedScope {
+    _guard: Guard,
 }
 
 thread_local! {
@@ -130,6 +152,80 @@ impl Session {
             .with(|s| s.borrow().view_as.clone())
             .unwrap_or_else(|| self.interactions.view_as().cloned())
     }
+
+    /// The roles and the user every evaluation of the current call applies (`None`: the data as
+    /// stored): View as alone; the served roles alone ([`served_roles`]); or both, View as then
+    /// keeping only roles the server gives (never more), with the server's user. `Err` (nothing
+    /// is shown) when a served role is not in the model, or View as names a role the server does
+    /// not give.
+    pub(crate) fn security_now(&self) -> Option<Result<crate::interact::ViewAs, String>> {
+        let view = self.view_as_now();
+        let Some(served) = served_now() else {
+            return view.map(Ok);
+        };
+        Some(effective_roles(self, &served, view.as_ref()))
+    }
+}
+
+/// [`Session::security_now`] under served roles.
+fn effective_roles(
+    s: &Session,
+    served: &ServedRoles,
+    view: Option<&crate::interact::ViewAs>,
+) -> Result<crate::interact::ViewAs, String> {
+    let model = s
+        .model
+        .as_ref()
+        .ok_or("model roles: no model is open, so nothing is shown")?;
+    let mut roles = Vec::with_capacity(served.roles.len());
+    for name in &served.roles {
+        let role = model
+            .roles
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                format!(
+                    "model roles: the server gives you role `{name}`, which this model does not \
+                     have, so nothing is shown"
+                )
+            })?;
+        if !roles.contains(&role.name) {
+            roles.push(role.name.clone());
+        }
+    }
+    if let Some(v) = view.filter(|v| !v.roles.is_empty()) {
+        let mut narrowed = Vec::with_capacity(v.roles.len());
+        for name in &v.roles {
+            let Some(r) = roles.iter().find(|r| r.eq_ignore_ascii_case(name)) else {
+                return Err(format!(
+                    "View as: role `{name}` is not one of the model roles the server gives you"
+                ));
+            };
+            if !narrowed.contains(r) {
+                narrowed.push(r.clone());
+            }
+        }
+        roles = narrowed;
+    }
+    Ok(crate::interact::ViewAs {
+        roles,
+        user: Some(served.user.clone()),
+    })
+}
+
+/// The model roles a server gives the caller of the commands, snapshots and exports run on this
+/// thread for the guard's lifetime (`None`: none, the data as stored unless View as is on). A
+/// role list that is empty counts as none.
+pub fn served_roles(roles: Option<ServedRoles>) -> ServedScope {
+    let roles = roles.filter(|r| !r.roles.is_empty());
+    ServedScope {
+        _guard: change(|s| s.served = roles),
+    }
+}
+
+/// The served roles of the current call ([`served_roles`]).
+pub fn served_now() -> Option<ServedRoles> {
+    SCOPE.with(|s| s.borrow().served.clone())
 }
 
 /// The View as state of one view for the guard's lifetime (`None`: no View as, whatever the

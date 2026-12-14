@@ -15,6 +15,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use bicraft_dax::ast::Expr;
 use bicraft_dax::visual_calc;
@@ -30,8 +31,20 @@ const MAX_LEVELS: usize = 36;
 const MAX_DEPTH: usize = 96;
 /// Most cells of a densified level of the visual matrix.
 const MAX_DENSE: usize = 1_000_000;
-/// Most cells one function call visits (a running sum over a long axis is quadratic).
-const MAX_VISITS: usize = 20_000_000;
+/// Most cells one calculation visits. Each walk's partitions are ordered once per level and
+/// running sums kept along them, so the window functions take a few visits per cell: a few
+/// dozen passes over a visual of [`MAX_MATRIX_ROWS`] rows fit; what is still per cell and
+/// window (`LOOKUP`, wide `MIN`/`MAX` windows, nested walks under variables) stops here.
+const MAX_VISITS: usize = 64 * MAX_DENSE;
+/// Widest window summed cell by cell; a wider one (`MOVINGAVERAGE`, an X function or `CALCULATE`
+/// over `WINDOW` or `RANGE`) is the difference of two running sums along its partition.
+const DIRECT_WINDOW: usize = 1024;
+/// Most rows of the visual the visual matrix holds: the rows shown and those past the visual's
+/// row limit, which calculations see too.
+pub(super) const MAX_MATRIX_ROWS: usize = MAX_DENSE;
+/// The key of the data under which the evaluator hands over the visual's rows past its row
+/// limit (removed once the visual matrix holds them).
+pub(super) const REST_ROWS: &str = "visual_calculation_rest_rows";
 
 /// One visual calculation of a visual.
 #[derive(Debug, Clone)]
@@ -57,13 +70,30 @@ pub(super) struct Split {
     roles: Vec<String>,
 }
 
+impl Split {
+    /// Whether the visual has visual calculations (not only hidden fields).
+    pub(super) fn has_calculations(&self) -> bool {
+        !self.calcs.is_empty()
+    }
+}
+
 /// The split of `v`, `None` when it has neither visual calculations nor hidden fields.
 pub(super) fn split(v: &Visual) -> Option<Split> {
     let q = query::effective(v);
     let meta = projection_meta(q.as_ref());
     let aligned = meta.len() == v.fields.len();
+    // a matrix draws its row and column grouping fields even when they are hidden (Power BI
+    // Desktop 2.160.1233.0, docs/formats/visual-calculations.md "Resets and hidden fields"): the
+    // flag is kept in the file and on the field, not applied to the data
+    let matrix = v.visual_type.as_deref() == Some("pivotTable");
     let hidden: Vec<bool> = (0..v.fields.len())
-        .map(|i| aligned && meta.get(i).is_some_and(|m| m.1))
+        .map(|i| {
+            let grouping = v
+                .fields
+                .get(i)
+                .is_some_and(|b| matches!(b.role.as_str(), "Rows" | "Columns"));
+            aligned && meta.get(i).is_some_and(|m| m.1) && !(matrix && grouping)
+        })
         .collect();
     let calcs: Vec<Calc> = v
         .fields
@@ -290,12 +320,44 @@ struct Matrix {
     /// Per grouping field whose model column has a sort-by column: the sort-by value of each of
     /// its values (by [`V::key`]); the axes are ordered by it.
     sort_keys: HashMap<usize, HashMap<String, V>>,
+    /// The visual's own sort by its grouping fields (field, descending), in sort order: a walk
+    /// without `ORDERBY` follows it (Power BI Desktop 2.160.1233.0; a sort by a measure is not
+    /// here and leaves the walks in the axis order).
+    visual_sort: Vec<(usize, bool)>,
 }
 
 impl Matrix {
     /// How many fields of axis `ax` level `lv` keeps.
     fn kept_on(&self, lv: Lv, ax: Ax) -> usize {
         level_of(lv, ax)
+    }
+
+    /// The fields a walk along `axis` (its fields, outermost first) orders by, each with whether
+    /// it is descending: the visual's sort by one of them comes first on a table (its rows are
+    /// one level, ordered as the visual shows them) and sets its direction on a matrix, whose
+    /// levels keep their nesting (Power BI Desktop 2.160.1233.0, a table of Group and Region
+    /// sorted by Region, descending, walked F to A across the groups).
+    fn walk_order(&self, mut axis: Vec<usize>) -> (Vec<usize>, Vec<bool>) {
+        let mut desc = vec![false; axis.len()];
+        if self.one_row_level {
+            for (f, d) in self.visual_sort.iter().rev() {
+                if let Some(i) = axis.iter().position(|x| x == f) {
+                    axis.remove(i);
+                    desc.remove(i);
+                    axis.insert(0, *f);
+                    desc.insert(0, *d);
+                }
+            }
+        } else {
+            for (f, d) in &self.visual_sort {
+                if let Some(i) = axis.iter().position(|x| x == f)
+                    && let Some(slot) = desc.get_mut(i)
+                {
+                    *slot = *d;
+                }
+            }
+        }
+        (axis, desc)
     }
 
     /// Field `f` of cell (`lv`, `row`) as the axis orders it: its sort-by value when it has one.
@@ -407,17 +469,6 @@ impl Matrix {
     fn ancestor(&self, lv: Lv, row: usize, to: Lv) -> Option<usize> {
         let k = self.key(to, self.row(lv, row));
         self.levels.get(&to)?.index.get(&k).copied()
-    }
-
-    /// The cells of level `to` under cell (`lv`, `row`) (`to` keeps more fields).
-    fn descendants(&self, lv: Lv, row: usize, to: Lv) -> Vec<usize> {
-        let k = self.key(lv, self.row(lv, row));
-        let Some(level) = self.levels.get(&to) else {
-            return Vec::new();
-        };
-        (0..level.rows.len())
-            .filter(|r| level.rows.get(*r).is_some_and(|x| self.key(lv, x) == k))
-            .collect()
     }
 }
 
@@ -553,63 +604,100 @@ enum Val {
 
 /// How a window-like function walks an axis.
 #[derive(Debug, Clone)]
-struct Walk {
+struct Walk<'e> {
     axes: Vec<Ax>,
     blanks: Blanks,
     reset: Reset,
     /// `ORDERBY` keys and whether descending.
-    order: Vec<(OrderKey, bool)>,
+    order: Vec<(OrderKey<'e>, bool)>,
     /// `PARTITIONBY` fields.
     partition: Vec<usize>,
+    /// The call it comes from (its arguments' address and first walk argument): the same call
+    /// walks the same partitions, so they are computed once per level.
+    site: (usize, usize),
 }
 
 /// One key of an `ORDERBY`: a field of the visual, or an expression evaluated at each cell.
 #[derive(Debug, Clone)]
-enum OrderKey {
+enum OrderKey<'e> {
     Field(usize),
-    Expr(Box<Expr>),
+    Expr(&'e Expr),
 }
 
-/// A partition walked in order: its cells, the current cell's position, and each cell's
-/// ordering keys (the `ORDERBY` keys, else the walked axes' fields).
+/// A partition of a walk in order: its cells, and per position the first position tied with it
+/// on the ordering keys and how many positions up to it start a new key (computed once).
+#[derive(Debug)]
+struct Part {
+    cells: Vec<usize>,
+    tie_first: Vec<usize>,
+    breaks: Vec<usize>,
+}
+
+/// A walk's partitions over one level: per cell its partition and its position there, per
+/// partition its cells (in level order) and, once ordered, the [`Part`].
+#[derive(Debug, Default)]
+struct Parts {
+    of: Vec<usize>,
+    pos: Vec<usize>,
+    members: Vec<Vec<usize>>,
+    sorted: Vec<Option<Rc<Part>>>,
+}
+
+/// The partition of the current cell along a walk and the cell's position in it; `at` names the
+/// cached partition (walk, partition) the running sums are kept for.
 #[derive(Debug, Clone)]
 struct Walked {
-    cells: Vec<usize>,
+    part: Rc<Part>,
     pos: usize,
-    keys: Vec<Vec<V>>,
-    desc: Vec<bool>,
-    blanks: Blanks,
+    at: Option<(usize, usize)>,
 }
 
 impl Walked {
-    /// Whether cells `i` and `j` of the walk tie on their ordering keys.
-    fn ties(&self, i: usize, j: usize) -> bool {
-        match (self.keys.get(i), self.keys.get(j)) {
-            (Some(a), Some(b)) => a
-                .iter()
-                .zip(b)
-                .all(|(x, y)| cmp_v(x, y, self.blanks) == Ordering::Equal),
-            _ => false,
-        }
+    fn cells(&self) -> &[usize] {
+        &self.part.cells
+    }
+
+    fn cell(&self, i: usize) -> Option<usize> {
+        self.part.cells.get(i).copied()
     }
 }
+
+/// The numbers of an expression along a cached partition, as far as they were needed: each
+/// position's number, and the running sum and count of numbers through it.
+#[derive(Debug, Default)]
+struct Running {
+    vals: Vec<Option<f64>>,
+    run: Vec<f64>,
+    cnt: Vec<usize>,
+}
+
+/// The positions `lo..hi` a window covers along its walk (of a level), `None` when empty.
+type Span = (Lv, Option<(Walked, usize, usize)>);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Reset {
     None,
-    /// Partition by the first `k` fields of the axis (and every field when the cell is at or
-    /// above that level).
+    /// Partition by the first `k` levels of the walked axes' hierarchy (and every level when the cell
+    /// is at or above that one).
     Absolute(usize),
-    /// Partition by the fields `k` or more levels above the cell's; on the axis's deepest level,
+    /// Partition by the levels `k` or more above the cell's; on the hierarchy's deepest level,
     /// by its first level at least (the engine's results, Desktop 2.160.1233.0).
     Relative(usize),
-    /// By a field of the axis.
+    /// By a field of a walked axis and every level above it.
     Field(usize),
 }
 
 struct Eval<'m> {
     m: &'m Matrix,
     visits: usize,
+    /// The walks' partitions, by (level, call site).
+    walk_ids: HashMap<(Lv, (usize, usize)), usize>,
+    parts: Vec<Parts>,
+    /// Running sums along cached partitions, by (walk, partition, expression's address); kept
+    /// only for expressions evaluated without variables.
+    sums: HashMap<(usize, usize, usize), Running>,
+    /// Per (level, deeper level): the cells of the deeper level under each cell's key.
+    children: HashMap<(Lv, Lv), HashMap<String, Vec<usize>>>,
 }
 
 fn number(e: &Expr) -> Option<f64> {
@@ -651,7 +739,18 @@ fn arg(args: &[Option<Expr>], i: usize) -> Option<&Expr> {
     args.get(i).and_then(Option::as_ref)
 }
 
-impl Eval<'_> {
+impl<'m> Eval<'m> {
+    fn new(m: &'m Matrix) -> Self {
+        Eval {
+            m,
+            visits: 0,
+            walk_ids: HashMap::new(),
+            parts: Vec::new(),
+            sums: HashMap::new(),
+            children: HashMap::new(),
+        }
+    }
+
     fn tick(&mut self, n: usize) -> Result<(), Fail> {
         self.visits = self.visits.saturating_add(n);
         if self.visits > MAX_VISITS {
@@ -671,13 +770,14 @@ impl Eval<'_> {
 
     /// The axis, blanks, `ORDERBY` and reset arguments of a window-like function (`args[from..]`),
     /// told apart by their shape; a number is the reset.
-    fn walk_args(&self, args: &[Option<Expr>], from: usize) -> Result<Walk, Fail> {
+    fn walk_args<'e>(&self, args: &'e [Option<Expr>], from: usize) -> Result<Walk<'e>, Fail> {
         let mut w = Walk {
             axes: self.default_axes(),
             blanks: Blanks::Default,
             reset: Reset::None,
             order: Vec::new(),
             partition: Vec::new(),
+            site: (args.as_ptr() as usize, from),
         };
         for a in args.iter().skip(from).flatten() {
             if let Some(ax) = axes_of(a) {
@@ -721,7 +821,7 @@ impl Eval<'_> {
                                     .field(name)
                                     .ok_or_else(|| Fail::Unsupported(format!("ORDERBY [{name}]")))?,
                             ),
-                            other => OrderKey::Expr(Box::new(other.clone())),
+                            other => OrderKey::Expr(other),
                         };
                         let desc = arg(args, i.saturating_add(1))
                             .and_then(name_of)
@@ -783,42 +883,139 @@ impl Eval<'_> {
         Ok(w)
     }
 
-    /// The cells of the partition of cell (`lv`, `row`) along `w`, in order, with the cell's
-    /// position in it and every cell's ordering keys.
+    /// The partition of cell (`lv`, `row`) along `w`, in order, and the cell's position in it.
+    /// A call's partitions are computed once per level, each ordered when first walked (for
+    /// every cell again only when an `ORDERBY` expression is evaluated under variables).
     fn walk(
         &mut self,
         lv: Lv,
         row: usize,
-        w: &Walk,
+        w: &Walk<'_>,
         env: &[(String, Val)],
         depth: usize,
     ) -> Result<Walked, Fail> {
-        let mut out = Walked {
-            cells: vec![row],
+        let alone = Walked {
+            part: Rc::new(Part {
+                cells: vec![row],
+                tie_first: vec![0],
+                breaks: vec![0],
+            }),
             pos: 0,
-            keys: vec![Vec::new()],
-            desc: Vec::new(),
-            blanks: w.blanks,
+            at: None,
         };
-        let Some(first) = w.axes.first().copied() else {
-            return Ok(out);
+        if w.axes.is_empty() {
+            return Ok(alone);
+        }
+        if !self.m.levels.contains_key(&lv) {
+            return Ok(alone);
+        }
+        self.tick(1)?;
+        let cached = env.is_empty() || w.order.iter().all(|(k, _)| matches!(k, OrderKey::Field(_)));
+        if !cached {
+            let parts = self.partitions(lv, w)?;
+            let p = parts.of.get(row).copied().unwrap_or(0);
+            let cells = parts.members.get(p).cloned().unwrap_or_default();
+            let part = self.order(lv, cells, w, env, depth)?;
+            let pos = part.cells.iter().position(|c| *c == row).unwrap_or(0);
+            return Ok(Walked {
+                part: Rc::new(part),
+                pos,
+                at: None,
+            });
+        }
+        let id = match self.walk_ids.get(&(lv, w.site)) {
+            Some(id) => *id,
+            None => {
+                let parts = self.partitions(lv, w)?;
+                let id = self.parts.len();
+                self.parts.push(parts);
+                self.walk_ids.insert((lv, w.site), id);
+                id
+            }
         };
+        let Some(p) = self.parts.get(id).and_then(|ps| ps.of.get(row)).copied() else {
+            return Ok(alone);
+        };
+        let done = self
+            .parts
+            .get(id)
+            .and_then(|ps| ps.sorted.get(p))
+            .and_then(Option::clone);
+        let part = match done {
+            Some(part) => part,
+            None => {
+                let cells = self
+                    .parts
+                    .get_mut(id)
+                    .and_then(|ps| ps.members.get_mut(p))
+                    .map(std::mem::take)
+                    .unwrap_or_default();
+                let part = Rc::new(self.order(lv, cells, w, env, depth)?);
+                if let Some(ps) = self.parts.get_mut(id) {
+                    for (i, c) in part.cells.iter().enumerate() {
+                        if let Some(slot) = ps.pos.get_mut(*c) {
+                            *slot = i;
+                        }
+                    }
+                    if let Some(slot) = ps.sorted.get_mut(p) {
+                        *slot = Some(Rc::clone(&part));
+                    }
+                }
+                part
+            }
+        };
+        let pos = self
+            .parts
+            .get(id)
+            .and_then(|ps| ps.pos.get(row))
+            .copied()
+            .unwrap_or(0);
+        Ok(Walked {
+            part,
+            pos,
+            at: Some((id, p)),
+        })
+    }
+
+    /// The partitions of level `lv` along `w`: by the axes not walked (the small multiples unless
+    /// named), the reset's fields and the `PARTITIONBY` fields.
+    fn partitions(&mut self, lv: Lv, w: &Walk<'_>) -> Result<Parts, Fail> {
         let m = self.m;
         let Some(level) = m.levels.get(&lv) else {
-            return Ok(out);
+            return Ok(Parts::default());
         };
-        // the partition: the axes not walked (the small multiples unless named), the reset's
-        // fields, the PARTITIONBY fields
-        let d = m.kept_on(lv, first);
+        // the reset counts levels in the walked axes' one hierarchy, the last axis outermost
+        // (ROWS COLUMNS: the column fields, then the row fields; the engine's results, Desktop
+        // 2.160.1233.0): each level's fields, and whether the cell's level keeps it
+        let mut levels: Vec<(&[usize], bool)> = Vec::new();
+        for ax in w.axes.iter().rev() {
+            let kept = m.kept_on(lv, *ax);
+            for i in 0..m.depth(*ax) {
+                let above = m.fields_at(*ax, i).len();
+                let fields = m.fields_at(*ax, i.saturating_add(1)).get(above..).unwrap_or(&[]);
+                levels.push((fields, i < kept));
+            }
+        }
+        // the cell's depth: its deepest kept level; a relative reset counts the kept levels only
+        // (a total level in between is skipped)
+        let d = levels
+            .iter()
+            .rposition(|l| l.1)
+            .map_or(0, |i| i.saturating_add(1));
+        let kept: Vec<usize> = (0..levels.len())
+            .filter(|i| levels.get(*i).is_some_and(|l| l.1))
+            .collect();
+        let n = kept.len();
+        let upto = |k: usize| levels.iter().take(k).filter(|l| l.1).count();
         let reset = match w.reset {
             Reset::None => 0,
-            Reset::Absolute(k) => k.min(d),
-            Reset::Relative(k) if d > 0 && d == m.depth(first) => d.saturating_sub(k).max(1),
-            Reset::Relative(k) => d.saturating_sub(k),
-            Reset::Field(f) => match m.axis_of(f) {
-                Some((ax, k)) if ax == first => k.saturating_add(1).min(d),
-                _ => 0,
-            },
+            Reset::Absolute(k) => upto(k.min(d)),
+            Reset::Relative(k) if n > 0 && n == levels.len() => n.saturating_sub(k).max(1),
+            Reset::Relative(k) => n.saturating_sub(k),
+            Reset::Field(f) => levels
+                .iter()
+                .position(|l| l.0.contains(&f))
+                .map_or(0, |i| upto(i.saturating_add(1).min(d))),
         };
         let mut part: Vec<usize> = Vec::new();
         for ax in [Ax::Pages, Ax::Rows, Ax::Cols] {
@@ -826,25 +1023,57 @@ impl Eval<'_> {
                 part.extend(m.fields_at(ax, m.kept_on(lv, ax)));
             }
         }
-        part.extend(m.fields_at(first, reset));
+        // the first `reset` kept levels
+        for i in kept.iter().take(reset) {
+            part.extend(levels.get(*i).map_or(&[][..], |l| l.0).iter().copied());
+        }
         part.extend(w.partition.iter().copied());
-        let pkey = |r: &[V]| -> String {
-            part.iter()
-                .map(|i| r.get(*i).map_or_else(|| "b".to_string(), V::key))
-                .collect::<Vec<_>>()
-                .join("\u{1}")
-        };
-        let me = level.rows.get(row).map(|r| pkey(r)).unwrap_or_default();
         self.tick(level.rows.len())?;
-        let cells: Vec<usize> = (0..level.rows.len())
-            .filter(|r| level.rows.get(*r).is_some_and(|x| pkey(x) == me))
-            .collect();
-        // the walked axes' fields, the last axis outermost, in their sort-by order
+        let n = level.rows.len();
+        let mut out = Parts {
+            of: Vec::with_capacity(n),
+            pos: vec![0; n],
+            ..Parts::default()
+        };
+        let mut ids: HashMap<String, usize> = HashMap::new();
+        for (i, r) in level.rows.iter().enumerate() {
+            let k = part
+                .iter()
+                .map(|f| r.get(*f).map_or_else(|| "b".to_string(), V::key))
+                .collect::<Vec<_>>()
+                .join("\u{1}");
+            let next = out.members.len();
+            let p = *ids.entry(k).or_insert(next);
+            if p == next {
+                out.members.push(Vec::new());
+                out.sorted.push(None);
+            }
+            if let Some(cells) = out.members.get_mut(p) {
+                cells.push(i);
+            }
+            out.of.push(p);
+        }
+        Ok(out)
+    }
+
+    /// The cells of one partition (of level `lv`) in the walk's order: `ORDERBY` with ties by the
+    /// axes, else the walked axes' fields (the last axis outermost) in their sort-by order, in
+    /// the visual's sort when it sorts by one of them ([`Matrix::walk_order`]).
+    fn order(
+        &mut self,
+        lv: Lv,
+        cells: Vec<usize>,
+        w: &Walk<'_>,
+        env: &[(String, Val)],
+        depth: usize,
+    ) -> Result<Part, Fail> {
+        let m = self.m;
+        self.tick(cells.len())?;
         let mut axis: Vec<usize> = Vec::new();
         for ax in w.axes.iter().rev() {
             axis.extend(m.fields_at(*ax, m.kept_on(lv, *ax)));
         }
-        // the order: ORDERBY (ties by the axes), else the axes
+        let (axis, axis_desc) = m.walk_order(axis);
         let mut keyed: Vec<(usize, Vec<V>, Vec<V>)> = Vec::with_capacity(cells.len());
         for r in cells {
             let tie: Vec<V> = axis.iter().map(|f| m.sorted(lv, r, *f)).collect();
@@ -854,6 +1083,8 @@ impl Eval<'_> {
                 let mut ks = Vec::with_capacity(w.order.len());
                 for (k, _) in &w.order {
                     ks.push(match k {
+                        // a field by its own values, not its model sort-by column: Desktop
+                        // 2.160.1233.0 walks ORDERBY([Month]) Apr, Feb, Jan…, alphabetically
                         OrderKey::Field(f) => m.cell(lv, r, *f),
                         OrderKey::Expr(e) => {
                             self.tick(1)?;
@@ -865,12 +1096,11 @@ impl Eval<'_> {
             };
             keyed.push((r, primary, tie));
         }
-        out.desc = if w.order.is_empty() {
-            vec![false; axis.len()]
+        let desc: Vec<bool> = if w.order.is_empty() {
+            axis_desc.clone()
         } else {
             w.order.iter().map(|(_, d)| *d).collect()
         };
-        let desc = &out.desc;
         keyed.sort_by(|a, b| {
             for (i, (x, y)) in a.1.iter().zip(&b.1).enumerate() {
                 let o = cmp_v(x, y, w.blanks);
@@ -883,18 +1113,137 @@ impl Eval<'_> {
                     return o;
                 }
             }
-            for (x, y) in a.2.iter().zip(&b.2) {
+            for (i, (x, y)) in a.2.iter().zip(&b.2).enumerate() {
                 let o = cmp_v(x, y, w.blanks);
+                let o = if axis_desc.get(i).copied().unwrap_or(false) {
+                    o.reverse()
+                } else {
+                    o
+                };
                 if o != Ordering::Equal {
                     return o;
                 }
             }
             a.0.cmp(&b.0)
         });
-        out.pos = keyed.iter().position(|k| k.0 == row).unwrap_or(0);
-        out.cells = keyed.iter().map(|k| k.0).collect();
-        out.keys = keyed.into_iter().map(|k| k.1).collect();
-        Ok(out)
+        // ties on the ordering keys: each position's first tied position, and the new keys
+        // up to it (RANK's SKIP and DENSE)
+        let n = keyed.len();
+        let mut tie_first: Vec<usize> = Vec::with_capacity(n);
+        let mut breaks: Vec<usize> = Vec::with_capacity(n);
+        for i in 0..n {
+            let tied = i > 0
+                && match (keyed.get(i - 1), keyed.get(i)) {
+                    (Some(a), Some(b)) => {
+                        a.1.iter()
+                            .zip(&b.1)
+                            .all(|(x, y)| cmp_v(x, y, w.blanks) == Ordering::Equal)
+                    }
+                    _ => false,
+                };
+            let (prev_first, prev_breaks) = (
+                tie_first.last().copied().unwrap_or(0),
+                breaks.last().copied().unwrap_or(0),
+            );
+            if tied {
+                tie_first.push(prev_first);
+                breaks.push(prev_breaks);
+            } else {
+                tie_first.push(i);
+                breaks.push(if i > 0 { prev_breaks.saturating_add(1) } else { 0 });
+            }
+        }
+        Ok(Part {
+            cells: keyed.into_iter().map(|k| k.0).collect(),
+            tie_first,
+            breaks,
+        })
+    }
+
+    /// The numbers of `e` along walk `wk` (of level `lv`) through position `upto` (exclusive),
+    /// kept along the cached partition; `None` when `wk` is not cached or `e` is evaluated under
+    /// variables (then the caller adds the cells up itself).
+    fn running(
+        &mut self,
+        wk: &Walked,
+        lv: Lv,
+        e: &Expr,
+        upto: usize,
+        env: &[(String, Val)],
+        d: usize,
+    ) -> Result<Option<(usize, usize, usize)>, Fail> {
+        let Some((id, p)) = wk.at else { return Ok(None) };
+        if !env.is_empty() {
+            return Ok(None);
+        }
+        let key = (id, p, std::ptr::from_ref(e) as usize);
+        loop {
+            let have = self.sums.get(&key).map_or(0, |s| s.vals.len());
+            if have >= upto {
+                break;
+            }
+            let Some(r) = wk.cell(have) else { break };
+            self.tick(1)?;
+            let x = self.eval(e, &Cx::Cell(lv, r), env, d)?.num();
+            let s = self.sums.entry(key).or_default();
+            let (run, cnt) = (
+                s.run.last().copied().unwrap_or(0.0),
+                s.cnt.last().copied().unwrap_or(0),
+            );
+            s.vals.push(x);
+            s.run.push(x.map_or(run, |x| run + x));
+            s.cnt.push(cnt.saturating_add(usize::from(x.is_some())));
+        }
+        Ok(Some(key))
+    }
+
+    /// The sum and count of the numbers of `e` at positions `lo..hi` of walk `wk`: cell by cell
+    /// up to [`DIRECT_WINDOW`] cells, else as the difference of the running sums (a window from
+    /// the first position is its running sum: the same additions in the same order).
+    fn window_sum(
+        &mut self,
+        wk: &Walked,
+        lv: Lv,
+        e: &Expr,
+        (lo, hi): (usize, usize),
+        env: &[(String, Val)],
+        d: usize,
+    ) -> Result<(f64, usize), Fail> {
+        let hi = hi.min(wk.cells().len());
+        if lo >= hi {
+            return Ok((0.0, 0));
+        }
+        let key = self.running(wk, lv, e, hi, env, d)?;
+        let (mut sum, mut n) = (0.0, 0usize);
+        match key.and_then(|k| self.sums.get(&k)) {
+            Some(s) if hi - lo > DIRECT_WINDOW || lo == 0 => {
+                let at = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(0.0);
+                let c = |i: usize| s.cnt.get(i).copied().unwrap_or(0);
+                sum = at(&s.run, hi - 1);
+                n = c(hi - 1);
+                if lo > 0 {
+                    sum -= at(&s.run, lo - 1);
+                    n = n.saturating_sub(c(lo - 1));
+                }
+            }
+            Some(s) => {
+                for x in s.vals.get(lo..hi).into_iter().flatten().flatten() {
+                    sum += x;
+                    n = n.saturating_add(1);
+                }
+            }
+            None => {
+                for i in lo..hi {
+                    let Some(r) = wk.cell(i) else { continue };
+                    self.tick(1)?;
+                    if let Some(x) = self.eval(e, &Cx::Cell(lv, r), env, d)?.num() {
+                        sum += x;
+                        n = n.saturating_add(1);
+                    }
+                }
+            }
+        }
+        Ok((sum, n))
     }
 
     fn cell_of(cx: &Cx) -> Result<(Lv, usize), Fail> {
@@ -1005,37 +1354,8 @@ impl Eval<'_> {
                 let up = name.to_ascii_uppercase();
                 match up.as_str() {
                     "RANGE" => {
-                        let (lv, row) = Self::cell_of(cx)?;
-                        let step = arg(args, 0)
-                            .and_then(number)
-                            .ok_or_else(|| Fail::Unsupported("RANGE's step must be a number".into()))?;
-                        let (include, from) = match arg(args, 1) {
-                            Some(Expr::Bool { value, .. }) => (*value, 2),
-                            Some(Expr::Call { name, args: a, .. })
-                                if a.is_empty()
-                                    && (name.eq_ignore_ascii_case("TRUE")
-                                        || name.eq_ignore_ascii_case("FALSE")) =>
-                            {
-                                (name.eq_ignore_ascii_case("TRUE"), 2)
-                            }
-                            _ => (true, 1),
-                        };
-                        let w = self.walk_args(args, from)?;
-                        let Walked { cells, pos, .. } = self.walk(lv, row, &w, env, depth)?;
-                        let s = step.abs().min(1e9) as usize;
-                        let (lo, hi) = if step < 0.0 {
-                            (pos.saturating_sub(s), pos)
-                        } else {
-                            (pos.saturating_add(1), pos.saturating_add(1).saturating_add(s))
-                        };
-                        let mut picked: Vec<usize> = cells
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, _)| (*i >= lo && *i < hi) || (include && *i == pos))
-                            .map(|(_, r)| *r)
-                            .collect();
-                        picked.sort_unstable();
-                        Ok(Cx::Set(lv, picked))
+                        let (lv, wk, lo, hi) = self.range_span(args, cx, env, depth)?;
+                        Ok(span_cx(lv, &wk, lo, hi))
                     }
                     "COLLAPSE" | "COLLAPSEALL" | "EXPAND" | "EXPANDALL" => {
                         // navigation only: every argument is an axis, a number or a field
@@ -1047,6 +1367,116 @@ impl Eval<'_> {
             }
             _ => unsupported("a table expression"),
         }
+    }
+
+    /// The positions `RANGE` (`args`) covers along its walk from cell `cx`: `lo..hi`, within the
+    /// partition.
+    fn range_span(
+        &mut self,
+        args: &[Option<Expr>],
+        cx: &Cx,
+        env: &[(String, Val)],
+        depth: usize,
+    ) -> Result<(Lv, Walked, usize, usize), Fail> {
+        let (lv, row) = Self::cell_of(cx)?;
+        let step = arg(args, 0)
+            .and_then(number)
+            .ok_or_else(|| Fail::Unsupported("RANGE's step must be a number".into()))?;
+        let (include, from) = match arg(args, 1) {
+            Some(Expr::Bool { value, .. }) => (*value, 2),
+            Some(Expr::Call { name, args: a, .. })
+                if a.is_empty()
+                    && (name.eq_ignore_ascii_case("TRUE") || name.eq_ignore_ascii_case("FALSE")) =>
+            {
+                (name.eq_ignore_ascii_case("TRUE"), 2)
+            }
+            _ => (true, 1),
+        };
+        let w = self.walk_args(args, from)?;
+        let wk = self.walk(lv, row, &w, env, depth)?;
+        let pos = wk.pos;
+        let s = step.abs().min(1e9) as usize;
+        let (mut lo, mut hi) = if step < 0.0 {
+            (pos.saturating_sub(s), pos)
+        } else {
+            (pos.saturating_add(1), pos.saturating_add(1).saturating_add(s))
+        };
+        // the current cell, when included, joins the range on its side
+        if include {
+            lo = lo.min(pos);
+            hi = hi.max(pos.saturating_add(1));
+        }
+        let hi = hi.min(wk.cells().len()).max(lo);
+        Ok((lv, wk, lo, hi))
+    }
+
+    /// The positions a `WINDOW` or `RANGE` table `t` covers from cell `cx` (`lo..hi` of its walk),
+    /// `None` for another table; the inner `None` when the window is empty.
+    fn span_of(&mut self, t: &Expr, cx: &Cx, env: &[(String, Val)], d: usize) -> Result<Option<Span>, Fail> {
+        let Expr::Call { name, args, .. } = t else {
+            return Ok(None);
+        };
+        if name.eq_ignore_ascii_case("WINDOW") {
+            return self.window_span("WINDOW", args, cx, env, d).map(Some);
+        }
+        if name.eq_ignore_ascii_case("RANGE") {
+            let (lv, wk, lo, hi) = self.range_span(args, cx, env, d)?;
+            return Ok(Some((lv, Some((wk, lo, hi)))));
+        }
+        Ok(None)
+    }
+
+    /// `agg` (`SUM`, `AVERAGE` or `COUNT`) of the numbers of `e` over a `WINDOW` or `RANGE` table
+    /// `t` wider than [`DIRECT_WINDOW`] cells, from the running sums along its partition; `None`
+    /// when the cells are to be visited one by one (another table, a narrow window, variables).
+    fn span_aggregate(
+        &mut self,
+        agg: &str,
+        t: &Expr,
+        e: &Expr,
+        cx: &Cx,
+        env: &[(String, Val)],
+        d: usize,
+    ) -> Result<Option<V>, Fail> {
+        if !env.is_empty() {
+            return Ok(None);
+        }
+        let Some((lv, Some((wk, lo, hi)))) = self.span_of(t, cx, env, d)? else {
+            return Ok(None);
+        };
+        if wk.at.is_none() || hi.saturating_sub(lo) <= DIRECT_WINDOW {
+            return Ok(None);
+        }
+        let (sum, n) = self.window_sum(&wk, lv, e, (lo, hi), env, d)?;
+        Ok(Some(match agg {
+            "SUM" if n > 0 => V::Num(sum),
+            "AVERAGE" if n > 0 => V::Num(sum / n as f64),
+            "COUNT" => count(n),
+            _ => V::Blank,
+        }))
+    }
+
+    /// The cells of level `to` under cell (`lv`, `row`) (`to` keeps more fields), from an index
+    /// of `to` built once per pair of levels.
+    fn descendants(&mut self, lv: Lv, row: usize, to: Lv) -> Result<Vec<usize>, Fail> {
+        let m = self.m;
+        if !self.children.contains_key(&(lv, to)) {
+            let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+            if let Some(level) = m.levels.get(&to) {
+                self.tick(level.rows.len())?;
+                for (i, r) in level.rows.iter().enumerate() {
+                    index.entry(m.key(lv, r)).or_default().push(i);
+                }
+            }
+            self.children.insert((lv, to), index);
+        }
+        let k = m.key(lv, m.row(lv, row));
+        Ok(self
+            .children
+            .get(&(lv, to))
+            .and_then(|index| index.get(&k))
+            .cloned()
+            .unwrap_or_default())
     }
 
     /// The cells `COLLAPSE` / `COLLAPSEALL` / `EXPAND` / `EXPANDALL` navigate to from `cx`; their
@@ -1072,22 +1502,18 @@ impl Eval<'_> {
                     let to = if collapse { 0 } else { self.m.depth(*ax) };
                     target = with_level(target, *ax, to);
                 }
-            } else if collapse {
-                // up the hierarchy of the axes (the last axis is the deepest)
-                let mut left = n;
-                for ax in axes.iter().rev() {
-                    let cur = level_of(target, *ax);
-                    let take = left.min(cur);
-                    target = with_level(target, *ax, cur.saturating_sub(take));
-                    left = left.saturating_sub(take);
-                }
             } else {
-                let mut left = n;
+                // each axis named moves `n` levels, up or down, within its own hierarchy (the
+                // engine's results, Desktop 2.160.1233.0: COLLAPSE over ROWS COLUMNS goes up a
+                // level on both axes)
                 for ax in &axes {
                     let cur = level_of(target, *ax);
-                    let add = left.min(self.m.depth(*ax).saturating_sub(cur));
-                    target = with_level(target, *ax, cur.saturating_add(add));
-                    left = left.saturating_sub(add);
+                    let to = if collapse {
+                        cur.saturating_sub(n)
+                    } else {
+                        cur.saturating_add(n).min(self.m.depth(*ax))
+                    };
+                    target = with_level(target, *ax, to);
                 }
             }
         } else if !all && !rest.is_empty() {
@@ -1127,7 +1553,7 @@ impl Eval<'_> {
                     rows.push(a);
                 }
             } else if target.0 >= lv.0 && target.1 >= lv.1 && target.2 >= lv.2 {
-                let ds = self.m.descendants(lv, r, target);
+                let ds = self.descendants(lv, r, target)?;
                 self.tick(ds.len())?;
                 rows.extend(ds);
             } else {
@@ -1162,6 +1588,25 @@ impl Eval<'_> {
         env: &[(String, Val)],
         d: usize,
     ) -> Result<Cx, Fail> {
+        match self.window_span(up, args, cx, env, d)? {
+            (lv, Some((wk, lo, hi))) => {
+                self.tick(hi.saturating_sub(lo))?;
+                Ok(span_cx(lv, &wk, lo, hi))
+            }
+            (lv, None) => Ok(Cx::Set(lv, Vec::new())),
+        }
+    }
+
+    /// The positions `OFFSET`, `INDEX` or `WINDOW` cover along their walk from cell `cx`
+    /// (`lo..hi`), `None` when outside the partition.
+    fn window_span(
+        &mut self,
+        up: &str,
+        args: &[Option<Expr>],
+        cx: &Cx,
+        env: &[(String, Val)],
+        d: usize,
+    ) -> Result<Span, Fail> {
         let (lv, row) = Self::cell_of(cx)?;
         let need =
             |i: usize| arg(args, i).ok_or_else(|| Fail::Unsupported(format!("{up} without its position")));
@@ -1205,7 +1650,7 @@ impl Eval<'_> {
         };
         let w = self.walk_args(args, rest)?;
         let wk = self.walk(lv, row, &w, env, d)?;
-        let len = wk.cells.len() as i128;
+        let len = wk.cells().len() as i128;
         let pos = wk.pos as i128;
         let at = |n: i128, abs: bool| -> i128 {
             if !abs {
@@ -1219,27 +1664,19 @@ impl Eval<'_> {
             }
         };
         let (Some(f), Some(t)) = (from, to) else {
-            return Ok(Cx::Set(lv, Vec::new()));
+            return Ok((lv, None));
         };
-        let (mut lo, mut hi) = (at(f, from_abs), at(t, to_abs));
+        let (lo, hi) = (at(f, from_abs), at(t, to_abs));
         if up != "WINDOW" && (lo < 0 || lo >= len) {
-            return Ok(Cx::Set(lv, Vec::new()));
+            return Ok((lv, None));
         }
         if lo > hi || hi < 0 || lo >= len {
-            return Ok(Cx::Set(lv, Vec::new()));
+            return Ok((lv, None));
         }
-        lo = lo.max(0);
-        hi = hi.min(len.saturating_sub(1));
-        let mut picked: Vec<usize> = wk
-            .cells
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| (*i as i128) >= lo && (*i as i128) <= hi)
-            .map(|(_, r)| *r)
-            .collect();
-        self.tick(picked.len())?;
-        picked.sort_unstable();
-        Ok(Cx::Set(lv, picked))
+        // within 0..len, so the conversions hold
+        let lo = usize::try_from(lo.max(0)).unwrap_or(0);
+        let hi = usize::try_from(hi.min(len.saturating_sub(1))).unwrap_or(0);
+        Ok((lv, Some((wk, lo, hi.saturating_add(1)))))
     }
 
     /// `LOOKUP` / `LOOKUPWITHTOTALS`: `expression` at the one cell of the visual matrix whose
@@ -1401,47 +1838,31 @@ impl Eval<'_> {
                     (true, from)
                 };
                 let w = self.walk_args(args, from)?;
-                let Walked { cells, pos, .. } = self.walk(lv, row, &w, env, d)?;
-                let at = |i: usize| cells.get(i).copied();
+                let wk = self.walk(lv, row, &w, env, d)?;
+                let pos = wk.pos;
                 match up {
                     "RUNNINGSUM" => {
-                        let mut sum: Option<f64> = None;
-                        for i in 0..=pos {
-                            let Some(r) = at(i) else { continue };
-                            self.tick(1)?;
-                            let v = self.eval(e, &Cx::Cell(lv, r), env, d)?;
-                            if let Some(x) = v.num() {
-                                sum = Some(sum.unwrap_or(0.0) + x);
-                            }
-                        }
-                        Ok(sum.map_or(V::Blank, V::Num))
+                        let (sum, n) = self.window_sum(&wk, lv, e, (0, pos.saturating_add(1)), env, d)?;
+                        Ok(if n == 0 { V::Blank } else { V::Num(sum) })
                     }
                     "MOVINGAVERAGE" => {
                         let size = steps.clamp(0.0, 1e9) as usize;
-                        let (lo, hi) = if include {
+                        let span = if include {
                             (pos.saturating_add(1).saturating_sub(size), pos.saturating_add(1))
                         } else {
                             (pos.saturating_sub(size), pos)
                         };
-                        let (mut sum, mut n) = (0.0, 0usize);
-                        for i in lo..hi {
-                            let Some(r) = at(i) else { continue };
-                            self.tick(1)?;
-                            if let Some(x) = self.eval(e, &Cx::Cell(lv, r), env, d)?.num() {
-                                sum += x;
-                                n = n.saturating_add(1);
-                            }
-                        }
+                        let (sum, n) = self.window_sum(&wk, lv, e, span, env, d)?;
                         Ok(if n == 0 { V::Blank } else { V::Num(sum / n as f64) })
                     }
                     _ => {
                         let target = match up {
                             "FIRST" => Some(0),
-                            "LAST" => cells.len().checked_sub(1),
+                            "LAST" => wk.cells().len().checked_sub(1),
                             "PREVIOUS" => usize::try_from(i128::from(pos as u64) - steps as i128).ok(),
                             _ => usize::try_from(i128::from(pos as u64) + steps as i128).ok(),
                         };
-                        match target.and_then(at) {
+                        match target.and_then(|t| wk.cell(t)) {
                             Some(r) => self.eval(e, &Cx::Cell(lv, r), env, d),
                             None => Ok(V::Blank),
                         }
@@ -1473,6 +1894,24 @@ impl Eval<'_> {
             }
             "CALCULATE" => {
                 let e = need0()?;
+                // SUM, AVERAGE or COUNT of a field over a wide window: from the running sums
+                if let (
+                    Some(Expr::Call {
+                        name, args: inner, ..
+                    }),
+                    Some(t),
+                    None,
+                ) = (a0, arg(args, 1), args.get(2))
+                    && inner.len() == 1
+                    && let Some(f @ Expr::Column { table: None, .. }) = arg(inner, 0)
+                {
+                    let agg = name.to_ascii_uppercase();
+                    if matches!(agg.as_str(), "SUM" | "AVERAGE" | "COUNT")
+                        && let Some(v) = self.span_aggregate(&agg, t, f, cx, env, d)?
+                    {
+                        return Ok(v);
+                    }
+                }
                 let mut to = cx.clone();
                 for a in args.iter().skip(1).flatten() {
                     to = self.table(a, &to, env, d)?;
@@ -1497,6 +1936,12 @@ impl Eval<'_> {
                 Ok(aggregate(up, &vals))
             }
             "SUMX" | "AVERAGEX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX" => {
+                if matches!(up, "SUMX" | "AVERAGEX" | "COUNTX")
+                    && let Some(e) = arg(args, 1)
+                    && let Some(v) = self.span_aggregate(up.trim_end_matches('X'), need0()?, e, cx, env, d)?
+                {
+                    return Ok(v);
+                }
                 let t = self.table(need0()?, cx, env, d)?;
                 let e =
                     arg(args, 1).ok_or_else(|| Fail::Unsupported(format!("{up} without an expression")))?;
@@ -1510,6 +1955,10 @@ impl Eval<'_> {
                 Ok(aggregate(if base == "COUNTA" { "COUNTA" } else { base }, &vals))
             }
             "COUNTROWS" => {
+                if let Some((_, span)) = self.span_of(need0()?, cx, env, d)? {
+                    let n = span.map_or(0, |(_, lo, hi)| hi.saturating_sub(lo));
+                    return Ok(count(n));
+                }
                 let t = self.table(need0()?, cx, env, d)?;
                 let n = t.cells().len();
                 Ok(if n == 0 { V::Blank } else { V::Num(n as f64) })
@@ -1567,6 +2016,11 @@ impl Eval<'_> {
                     None => return unsupported(format!("{up} with one argument")),
                 };
                 Ok(V::Bool(if up == "AND" { a && b } else { a || b }))
+            }
+            // the error's text; the engine fails the visual's query (Desktop 2.160.1233.0)
+            "ERROR" => {
+                let v = self.eval(need0()?, cx, env, d)?;
+                Err(Fail::Error(format!("ERROR(\"{}\")", v.text())))
             }
             "COALESCE" => {
                 for e in args.iter().flatten() {
@@ -1640,12 +2094,9 @@ impl Eval<'_> {
                     return Ok(V::Num(wk.pos as f64 + 1.0));
                 }
                 // the first cell tied with this one; DENSE counts the distinct keys before it
-                let mut first = wk.pos;
-                while first > 0 && wk.ties(first - 1, wk.pos) {
-                    first -= 1;
-                }
+                let first = wk.part.tie_first.get(wk.pos).copied().unwrap_or(wk.pos);
                 let rank = if dense {
-                    1 + (1..=first).filter(|i| !wk.ties(i - 1, *i)).count()
+                    1 + wk.part.breaks.get(first).copied().unwrap_or(0)
                 } else {
                     first + 1
                 };
@@ -1659,6 +2110,13 @@ impl Eval<'_> {
             )),
         }
     }
+}
+
+/// The cells at positions `lo..hi` of walk `wk` (of level `lv`), in level order.
+fn span_cx(lv: Lv, wk: &Walked, lo: usize, hi: usize) -> Cx {
+    let mut picked: Vec<usize> = wk.cells().get(lo..hi).map(<[usize]>::to_vec).unwrap_or_default();
+    picked.sort_unstable();
+    Cx::Set(lv, picked)
 }
 
 /// Whether a cell's value matches a `LOOKUP` filter value: blank only matches blank, text is
@@ -1807,9 +2265,13 @@ type Results = Vec<Result<HashMap<Lv, Vec<V>>, String>>;
 
 /// The calculations of `sp` evaluated over matrix `m` (whose rows already hold a slot per
 /// field), in reference order; each calculation's values are written into `m` for the next.
-fn evaluate(m: &mut Matrix, sp: &Split) -> Results {
+/// Beside them, per calculation, whether it failed on an error in a cell (the engine then fails
+/// the visual's query, so Desktop shows the whole visual in error), not on something BIcraft
+/// does not evaluate.
+fn evaluate(m: &mut Matrix, sp: &Split) -> (Results, Vec<bool>) {
     let all_names: Vec<&str> = m.names.iter().flatten().map(String::as_str).collect();
     let mut out: Results = sp.calcs.iter().map(|_| Err(String::new())).collect();
+    let mut cell_errors = vec![false; sp.calcs.len()];
     let mut parsed: Vec<Option<Expr>> = Vec::new();
     let mut refs: Vec<(String, Vec<String>)> = Vec::new();
     for (k, c) in sp.calcs.iter().enumerate() {
@@ -1842,7 +2304,7 @@ fn evaluate(m: &mut Matrix, sp: &Split) -> Results {
     let order = match visual_calc::order(&refs) {
         Ok(o) => o,
         Err(why) => {
-            return sp.calcs.iter().map(|_| Err(why.clone())).collect();
+            return (sp.calcs.iter().map(|_| Err(why.clone())).collect(), cell_errors);
         }
     };
     let mut levels: Vec<Lv> = m.levels.keys().copied().collect();
@@ -1869,7 +2331,7 @@ fn evaluate(m: &mut Matrix, sp: &Split) -> Results {
         let mut values: HashMap<Lv, Vec<V>> = HashMap::new();
         let mut why: Option<String> = None;
         {
-            let mut ev = Eval { m, visits: 0 };
+            let mut ev = Eval::new(m);
             'levels: for lv in &levels {
                 let n = ev.m.levels.get(lv).map_or(0, |l| l.rows.len());
                 let mut col = Vec::with_capacity(n);
@@ -1880,6 +2342,9 @@ fn evaluate(m: &mut Matrix, sp: &Split) -> Results {
                         Ok(v) => col.push(v),
                         Err(Fail::Error(e)) => {
                             why = Some(format!("an error in a cell of the visual matrix: {e}"));
+                            if let Some(flag) = cell_errors.get_mut(k) {
+                                *flag = true;
+                            }
                             break 'levels;
                         }
                         Err(Fail::Unsupported(w)) => {
@@ -1910,7 +2375,38 @@ fn evaluate(m: &mut Matrix, sp: &Split) -> Results {
             *slot = Ok(values);
         }
     }
-    out
+    (out, cell_errors)
+}
+
+/// Roles of a cartesian chart's legend and values (`clusteredColumnChart`, `lineChart`…).
+const LEGEND_ROLE: &str = "Series";
+const VALUE_ROLE: &str = "Y";
+
+/// The whole-visual error of a visual with calculations (`data.error`), as Power BI Desktop
+/// 2.160.1233.0 shows it (docs/formats/visual-calculations.md "What Desktop shows"): the first
+/// calculation with an error in a cell, else a chart with a legend and two values or more shown
+/// (fields or calculations; hidden ones left out).
+fn visual_error(sp: &Split, results: &Results, cell_errors: &[bool]) -> Option<Value> {
+    if let Some(k) = cell_errors.iter().position(|e| *e) {
+        let name = sp.calcs.get(k).map(|c| c.name.clone()).unwrap_or_default();
+        let why = match results.get(k) {
+            Some(Err(w)) => w.clone(),
+            _ => String::new(),
+        };
+        return Some(json!({"kind": "visual_calculation", "name": name,
+            "reason": format!("the visual calculation {name} fails: {why}")}));
+    }
+    let shown = |i: usize, role: &str| {
+        sp.roles.get(i).is_some_and(|r| r.eq_ignore_ascii_case(role))
+            && !sp.hidden.get(i).copied().unwrap_or(false)
+    };
+    let fields = sp.roles.len();
+    let legend = (0..fields).any(|i| shown(i, LEGEND_ROLE));
+    let values = (0..fields).filter(|i| shown(*i, VALUE_ROLE)).count();
+    (legend && values > 1).then(|| {
+        json!({"kind": "legend_values",
+            "reason": format!("the chart has a legend and {values} values: with a legend a chart takes one value")})
+    })
 }
 
 /// A base row (the visual without its calculations) as a row of every field.
@@ -1954,6 +2450,18 @@ pub(super) fn apply(
     filters: &[Item],
     d: &mut Value,
 ) {
+    // the visual's rows past its row limit: in the visual matrix, not shown
+    let rest = d.as_object_mut().and_then(|o| o.remove(REST_ROWS));
+    // and each subtotal level's
+    let level_rest: Vec<Option<Value>> = d
+        .get_mut("subtotals")
+        .and_then(Value::as_array_mut)
+        .map(|ls| {
+            ls.iter_mut()
+                .map(|l| l.as_object_mut().and_then(|o| o.remove(REST_ROWS)))
+                .collect()
+        })
+        .unwrap_or_default();
     let base_width = sp.base.fields.len();
     let aligned = v.fields.len() == base_width && is_group.len() >= base_width;
     // the axes, by role
@@ -1999,6 +2507,12 @@ pub(super) fn apply(
     }
     // a table's columns are one level of its rows (Desktop sends them as one group)
     m.one_row_level = v.visual_type.as_deref() == Some("tableEx");
+    // the visual's own sort by its grouping fields orders the walks without ORDERBY
+    let on_axis: Vec<usize> = m.rows.iter().chain(&m.cols).chain(&m.pages).copied().collect();
+    m.visual_sort = super::sort_spec(v, &super::projections(v))
+        .into_iter()
+        .filter(|(f, _)| on_axis.contains(f))
+        .collect();
     let (n, c, p) = (m.depth(Ax::Rows), m.depth(Ax::Cols), m.depth(Ax::Pages));
     let rows_of = |x: Option<&Value>| -> Vec<Vec<V>> {
         x.and_then(Value::as_array)
@@ -2008,8 +2522,13 @@ pub(super) fn apply(
             .map(|r| full_row(sp, r))
             .collect()
     };
-    // the levels the data holds
-    m.add((n, c, p), rows_of(d.get("rows")));
+    // the levels the data holds; the leaves are every row of the visual, the rows shown and
+    // those past its row limit (Learn lists data limits among the features visual calculations
+    // do not support, so calculations walk the whole axis)
+    let mut leaves = rows_of(d.get("rows"));
+    leaves.extend(rows_of(rest.as_ref()));
+    let held = leaves.len();
+    m.add((n, c, p), leaves);
     if let Some(t) = d.get("totals").and_then(Value::as_array) {
         m.add((0, 0, p), vec![full_row(sp, t)]);
     }
@@ -2018,10 +2537,13 @@ pub(super) fn apply(
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|l| {
+        .enumerate()
+        .filter_map(|(i, l)| {
             let r = usize::try_from(l.get("rows")?.as_u64()?).ok()?;
             let k = usize::try_from(l.get("columns")?.as_u64()?).ok()?;
-            Some(((r.min(n), k.min(c), p), rows_of(l.get("data"))))
+            let mut rows = rows_of(l.get("data"));
+            rows.extend(rows_of(level_rest.get(i).and_then(Option::as_ref)));
+            Some(((r.min(n), k.min(c), p), rows))
         })
         .collect();
     for (lv, rows) in subtotal_levels {
@@ -2029,6 +2551,13 @@ pub(super) fn apply(
     }
     // the levels a calculation navigates to
     let mut notes: Vec<String> = Vec::new();
+    let all_rows = d.get("total_rows").and_then(Value::as_u64);
+    let held_all = all_rows.is_some_and(|t| usize::try_from(t).is_ok_and(|t| t <= held));
+    if !sp.calcs.is_empty() && d.get("truncated").and_then(Value::as_bool) == Some(true) && !held_all {
+        notes.push(format!(
+            "the visual matrix holds the visual's first {held} rows: calculations do not see the others"
+        ));
+    }
     let nav = sp.calcs.iter().any(|x| {
         let (e, _) = visual_calc::parse(&x.expression);
         e.as_ref().is_some_and(navigates)
@@ -2073,14 +2602,18 @@ pub(super) fn apply(
              member combinations without data)"
         ));
     }
-    let results: Results = if aligned {
+    let (results, cell_errors) = if aligned {
         evaluate(&mut m, sp)
     } else {
-        sp.calcs
-            .iter()
-            .map(|_| Err("the visual's fields could not be matched to its query".to_string()))
-            .collect()
+        (
+            sp.calcs
+                .iter()
+                .map(|_| Err("the visual's fields could not be matched to its query".to_string()))
+                .collect(),
+            Vec::new(),
+        )
     };
+    let error = visual_error(sp, &results, &cell_errors);
 
     // the data: columns, rows, total row, subtotals; then the indices that follow columns
     let Some(o) = d.as_object_mut() else { return };
@@ -2179,6 +2712,9 @@ pub(super) fn apply(
     }
     if !notes.is_empty() {
         o.insert("visual_calculations_notes".into(), json!(notes));
+    }
+    if let Some(e) = error {
+        o.insert("error".into(), e);
     }
 }
 

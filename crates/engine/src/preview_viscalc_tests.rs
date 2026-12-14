@@ -354,6 +354,35 @@ fn hidden_fields_stay_in_the_matrix() {
     assert!(data(&s, &t)["columns"][1].get("hidden").is_none());
 }
 
+/// Power BI Desktop 2.160.1233.0 (2026-12-13, `oracle-gen viscalc`, page Hidden;
+/// docs/formats/visual-calculations.md "Resets and hidden fields"): a matrix whose row grouping
+/// field or column grouping field is hidden draws it as if it were not; a hidden value is still
+/// left out.
+#[test]
+fn a_matrix_draws_its_hidden_grouping_fields() {
+    let mut s = shop();
+    let m = matrix(&mut s);
+    calc(&mut s, &m, "Running", "RUNNINGSUM([Sum of Amount])");
+    for name in ["Category", "Region", "Sum of Amount"] {
+        run(
+            &mut s,
+            "visual.calculation.set",
+            json!({"page": "Main", "visual": m, "name": name, "hidden": true}),
+        );
+    }
+    let v = visual(&s, &m);
+    assert_eq!(v["fields"][0]["hidden"], true, "the flag stays on the field");
+    let d = data(&s, &m);
+    for name in ["Category", "Region"] {
+        assert!(
+            d["columns"][col(&d, name)].get("hidden").is_none(),
+            "{name}: {}",
+            d["columns"]
+        );
+    }
+    assert_eq!(d["columns"][col(&d, "Sum of Amount")]["hidden"], true);
+}
+
 #[test]
 fn the_commands_edit_and_refuse() {
     let mut s = shop();
@@ -953,6 +982,125 @@ fn the_axis_follows_the_sort_by_column() {
     );
 }
 
+/// `ORDERBY` of a field whose model column has a sort-by column orders it by its own values, not
+/// by that column (Power BI Desktop 2.160.1233.0 walked `ORDERBY([Month])` alphabetically, Apr to
+/// May, while the axis without `ORDERBY` follows the month number; desktop_shown.json).
+#[test]
+fn orderby_of_a_field_orders_by_its_values_not_its_sort_by_column() {
+    let mut s = shop();
+    let months = r#"#table({"Month", "No", "Amount"}, {{"Feb", 2, 20}, {"Jan", 1, 10}, {"Mar", 3, 30}})"#;
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "Month", "partition": {"source_type": "m", "expression": months}}),
+    );
+    for (name, ty) in [("Month", "string"), ("No", "int64"), ("Amount", "double")] {
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Month", "name": name, "data_type": ty}),
+        );
+    }
+    run(
+        &mut s,
+        "column.set",
+        json!({"table": "Month", "name": "Month", "sort_by_column": "No"}),
+    );
+    let t = add_visual(
+        &mut s,
+        "tableEx",
+        json!([{"role": "Values", "field": "Month[Month]"},
+               {"role": "Values", "field": "Sum(Month[Amount])"}]),
+    );
+    calc(&mut s, &t, "Previous", "PREVIOUS([Month], ORDERBY([Month]))");
+    calc(&mut s, &t, "Row", "ROWNUMBER(ORDERBY([Month], DESC))");
+    let d = data(&s, &t);
+    let (prev, _) = table_values(&d, "Previous");
+    assert_eq!(
+        prev,
+        vec![
+            ("Feb".to_string(), Value::Null),
+            ("Jan".to_string(), json!("Feb")),
+            ("Mar".to_string(), json!("Jan")),
+        ]
+    );
+    let (rows, _) = table_values(&d, "Row");
+    assert_cells(
+        &rows,
+        &[("Feb", Some(3.0)), ("Jan", Some(2.0)), ("Mar", Some(1.0))],
+        "Row",
+    );
+}
+
+/// Without `ORDERBY` a calculation walks the axis by its fields' values (Learn's pages of
+/// `RUNNINGSUM` and `PREVIOUS`), not in the visual's own sort: a table sorted by its value,
+/// descending, shows its rows so and keeps the running sum in product order.
+#[test]
+fn the_visual_sort_leaves_the_axis_order() {
+    let mut s = shop();
+    let t = table(&mut s);
+    run(
+        &mut s,
+        "visual.set_sort",
+        json!({"page": "Main", "visual": t, "field": "Sum(Sales[Amount])", "direction": "desc"}),
+    );
+    calc(&mut s, &t, "Running", "RUNNINGSUM([Sum of Amount])");
+    let d = data(&s, &t);
+    assert_eq!(d["rows"][0][0], "Car", "the rows follow the visual's sort: {d}");
+    let (running, _) = table_values(&d, "Running");
+    assert_cells(
+        &running,
+        &[("Ball", Some(50.0)), ("Bike", Some(200.0)), ("Car", Some(500.0))],
+        "Running",
+    );
+}
+
+/// The rows past the visual's row limit are in the visual matrix: the calculations of the rows
+/// shown see them (Learn lists data limits among what visual calculations do not support).
+#[test]
+fn calculations_see_the_rows_past_the_row_limit() {
+    let mut s = shop();
+    let t = table(&mut s);
+    run(
+        &mut s,
+        "visual.set_sort",
+        json!({"page": "Main", "visual": t, "field": "Sum(Sales[Amount])", "direction": "desc"}),
+    );
+    calc(&mut s, &t, "Running", "RUNNINGSUM([Sum of Amount])");
+    calc(&mut s, &t, "First", "FIRST([Product])");
+    let limits = crate::SnapshotLimits {
+        data_rows_per_visual: 2,
+        ..crate::SnapshotLimits::default()
+    };
+    let snap = s.snapshot_with(&limits);
+    let d = snap["report"]["pages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|p| p["visuals"].as_array().cloned().unwrap_or_default())
+        .find(|v| v["name"] == t.as_str())
+        .map(|v| v["data"].clone())
+        .unwrap_or_default();
+    assert_eq!(d["status"], "ok", "{d}");
+    assert_eq!(d["truncated"], true, "{d}");
+    assert!(d.get(super::REST_ROWS).is_none(), "{d}");
+    // Car 300 and Bike 150 shown; Ball 50, past the limit, comes first along the axis
+    let (running, _) = table_values(&d, "Running");
+    assert_cells(
+        &running,
+        &[("Bike", Some(200.0)), ("Car", Some(500.0))],
+        "Running",
+    );
+    let (first, _) = table_values(&d, "First");
+    assert_eq!(
+        first,
+        vec![
+            ("Bike".to_string(), json!("Ball")),
+            ("Car".to_string(), json!("Ball")),
+        ]
+    );
+}
+
 #[test]
 fn window_arguments_out_of_reach_give_reasons() {
     let mut s = shop();
@@ -1188,6 +1336,7 @@ fn calculations_match_the_engine() {
     let models = [
         ("shop", include_str!("../tests/visual_calculations/shop.bim")),
         ("trend", include_str!("../tests/visual_calculations/trend.bim")),
+        ("resets", include_str!("../tests/visual_calculations/resets.bim")),
     ];
     for (name, text) in models {
         std::fs::write(dir.path().join(format!("{name}.bim")), text).unwrap();
@@ -1317,6 +1466,365 @@ fn calculations_match_the_engine() {
     assert!(
         wrong.is_empty(),
         "{} cells differ from the engine:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Power BI Desktop 2.160.1233.0 (2026-12-13, `oracle-gen charts`, page Calcs;
+/// docs/formats/visual-calculations.md "What Desktop shows"): an error in one cell of a visual
+/// calculation (`ERROR` on one row through `IF`), in every cell, or in one cell of a chart puts
+/// the whole visual in Desktop's data-retrieval error, its details naming the calculation; a
+/// division by zero is a blank cell; a column chart with a legend and a second value (the
+/// calculation) shows Desktop's error that its Legend well has too many fields, and draws once
+/// the legend is gone. The preview keeps the data and adds the visual's `error`.
+#[test]
+fn a_calculation_error_or_a_legend_with_two_values_puts_the_visual_in_error() {
+    let mut s = shop();
+    let kind = |s: &Session, v: &str| visual(s, v)["data"]["error"]["kind"].clone();
+    for expr in [
+        r#"IF([Product] = "Bike", ERROR("x"), [Sum of Amount])"#,
+        r#"ERROR("x")"#,
+    ] {
+        let t = table(&mut s);
+        calc(&mut s, &t, "Broken", expr);
+        assert_eq!(
+            kind(&s, &t),
+            "visual_calculation",
+            "{expr}: {}",
+            visual(&s, &t)["data"]
+        );
+        assert_eq!(visual(&s, &t)["data"]["error"]["name"], "Broken");
+    }
+    let chart = add_visual(
+        &mut s,
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "Sales[Product]"},
+               {"role": "Y", "field": "Sum(Sales[Amount])"}]),
+    );
+    calc(
+        &mut s,
+        &chart,
+        "Broken",
+        r#"IF([Product] = "Bike", ERROR("x"), [Sum of Amount])"#,
+    );
+    assert_eq!(kind(&s, &chart), "visual_calculation");
+    // a division by zero is blank, not an error
+    let t = table(&mut s);
+    calc(
+        &mut s,
+        &t,
+        "Ratio",
+        r#"DIVIDE([Sum of Amount], IF([Product] = "Bike", 0, 1))"#,
+    );
+    assert!(kind(&s, &t).is_null(), "{}", visual(&s, &t)["data"]);
+    // a legend and a second value
+    let legend = add_visual(
+        &mut s,
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "Sales[Product]"},
+               {"role": "Series", "field": "Sales[Region]"},
+               {"role": "Y", "field": "Sum(Sales[Amount])"}]),
+    );
+    calc(&mut s, &legend, "Running", "RUNNINGSUM([Sum of Amount])");
+    assert_eq!(
+        kind(&s, &legend),
+        "legend_values",
+        "{}",
+        visual(&s, &legend)["data"]
+    );
+    let plain = add_visual(
+        &mut s,
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "Sales[Product]"},
+               {"role": "Y", "field": "Sum(Sales[Amount])"}]),
+    );
+    calc(&mut s, &plain, "Running", "RUNNINGSUM([Sum of Amount])");
+    assert!(kind(&s, &plain).is_null(), "{}", visual(&s, &plain)["data"]);
+}
+
+/// The data of visual `name` in a snapshot showing at most `rows` rows per visual.
+fn limited(s: &Session, name: &str, rows: usize) -> Value {
+    let limits = crate::SnapshotLimits {
+        data_rows_per_visual: rows,
+        ..crate::SnapshotLimits::default()
+    };
+    let snap = s.snapshot_with(&limits);
+    let d = snap["report"]["pages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|p| p["visuals"].as_array().cloned().unwrap_or_default())
+        .find(|v| v["name"] == name)
+        .map(|v| v["data"].clone())
+        .unwrap_or_default();
+    assert_eq!(d["status"], "ok", "{d}");
+    d
+}
+
+#[test]
+fn window_functions_walk_a_hundred_thousand_rows() {
+    use super::{Calc, Matrix, Split, V};
+    // a table's visual matrix (the test build's grouping stops at 50,000 groups): N from 1 to
+    // 100,000 in a scrambled row order, V = N × 7919 mod 1000 (every value 0 to 999, repeated)
+    const N: usize = 100_000;
+    let v_of = |n: usize| ((n * 7919) % 1000) as f64;
+    let calcs = [
+        ("Running", "RUNNINGSUM([Sum of V])"),
+        ("Moving", "MOVINGAVERAGE([Sum of V], 3)"),
+        ("Rank", "RANK(DENSE, ORDERBY([Sum of V], DESC))"),
+        ("Window", "SUMX(WINDOW(1, ABS, 0, REL), [Sum of V])"),
+        ("Wide", "AVERAGEX(WINDOW(-2000, REL, 0, REL), [Sum of V])"),
+        ("Count", "COUNTROWS(WINDOW(1, ABS, 0, REL))"),
+    ];
+    let width = 2 + calcs.len();
+    let mut names = vec![vec!["N".to_string()], vec!["Sum of V".to_string()]];
+    names.extend(calcs.iter().map(|(n, _)| vec![(*n).to_string()]));
+    let sp = Split {
+        base: bicraft_report::Visual::default(),
+        map: (0..width).map(|i| (i < 2).then_some(i)).collect(),
+        calcs: calcs
+            .iter()
+            .enumerate()
+            .map(|(k, (name, e))| Calc {
+                at: 2 + k,
+                name: (*name).to_string(),
+                expression: (*e).to_string(),
+            })
+            .collect(),
+        names: names.clone(),
+        hidden: vec![false; width],
+        roles: vec!["Values".to_string(); width],
+    };
+    let mut m = Matrix {
+        rows: vec![0],
+        one_row_level: true,
+        names,
+        ..Matrix::default()
+    };
+    let n_at = |i: usize| (i * 7) % N + 1;
+    let leaves: Vec<Vec<V>> = (0..N)
+        .map(|i| {
+            let mut r = vec![V::Blank; width];
+            r[0] = V::Num(n_at(i) as f64);
+            r[1] = V::Num(v_of(n_at(i)));
+            r
+        })
+        .collect();
+    m.add((1, 0, 0), leaves);
+    let (results, _) = super::evaluate(&mut m, &sp);
+    // the reference, computed straightforwardly along N
+    let v: Vec<f64> = (1..=N).map(v_of).collect();
+    let mut running = Vec::with_capacity(N);
+    let mut acc = 0.0;
+    for x in &v {
+        acc += x;
+        running.push(acc);
+    }
+    let mut distinct: Vec<u64> = v.iter().map(|x| *x as u64).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let mean = |lo: usize, hi: usize| v[lo..=hi].iter().sum::<f64>() / (hi - lo + 1) as f64;
+    let mut got: Vec<Vec<V>> = Vec::new();
+    for (k, (name, _)) in calcs.iter().enumerate() {
+        match &results[k] {
+            Ok(levels) => got.push(levels[&(1, 0, 0)].clone()),
+            Err(why) => panic!("{name}: {why}"),
+        }
+    }
+    let num = |x: &V| match x {
+        V::Num(y) => *y,
+        other => panic!("{other:?}"),
+    };
+    // a sample of the rows, the last ones along the axis included
+    for row in (0..N).step_by(97).chain(N - 50..N) {
+        let i = n_at(row) - 1;
+        let want = [
+            running[i],
+            mean(i.saturating_sub(2), i),
+            (1 + distinct.iter().filter(|x| **x as f64 > v[i]).count()) as f64,
+            running[i],
+            mean(i.saturating_sub(2000), i),
+            (i + 1) as f64,
+        ];
+        for (k, w) in want.iter().enumerate() {
+            let x = num(&got[k][row]);
+            assert!(
+                (x - w).abs() < 1e-6,
+                "{} at N = {}: {x} instead of {w}",
+                calcs[k].0,
+                i + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn subtotal_levels_hold_the_rows_past_the_row_limit() {
+    let mut s = shop();
+    let m = matrix(&mut s);
+    calc(
+        &mut s,
+        &m,
+        "Cells",
+        "COUNTROWS(WINDOW(1, ABS, -1, ABS, ROWS COLUMNS))",
+    );
+    let d = limited(&s, &m, 1);
+    assert_eq!(d["truncated"], true, "{d}");
+    // each level's cells, densified: Category × Region 2 × 2, Category 2, Region 2
+    let want = |r: u64, c: u64| -> Option<f64> {
+        match (r, c) {
+            (1, 1) => Some(4.0),
+            (1, 0) | (0, 1) => Some(2.0),
+            _ => None,
+        }
+    };
+    let at = col(&d, "Cells");
+    let mut seen = 0usize;
+    for level in d["subtotals"].as_array().into_iter().flatten() {
+        assert!(level.get(super::REST_ROWS).is_none(), "{level}");
+        let (r, c) = (
+            level["rows"].as_u64().unwrap_or(9),
+            level["columns"].as_u64().unwrap_or(9),
+        );
+        let Some(x) = want(r, c) else { continue };
+        for row in level["data"].as_array().into_iter().flatten() {
+            assert!(
+                approx(&row[at], x),
+                "level {r}×{c}, {row}: {} cells instead of {x}",
+                row[at]
+            );
+            seen += 1;
+        }
+    }
+    assert!(seen >= 3, "{d}");
+}
+
+/// What Power BI Desktop 2.160.1233.0 showed (`tests/visual_calculations/desktop_shown.json`,
+/// `cargo xtask oracle-gen settle`, docs/formats/visual-calculations.md "Sort and row limit"):
+/// tables and matrices sorted by their measure or by their grouping column, descending, `ORDERBY`
+/// of a column with a sort-by column, more rows than the visual's row limit, and `LOOKUP` /
+/// `LOOKUPWITHTOTALS` on an expanded matrix with subtotals. Every cell Desktop showed agrees.
+#[test]
+fn calculations_match_what_desktop_shows() {
+    let doc: Value = serde_json::from_str(include_str!("../tests/visual_calculations/desktop_shown.json"))
+        .unwrap_or_else(|e| panic!("desktop_shown.json: {e}"));
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Settle"}));
+    let mut keys = vec!["Key,Value".to_string()];
+    keys.extend((1..=1200).map(|i| format!("K{i:04},{i}")));
+    for (name, csv) in [
+        ("Reg", doc["tables"]["Reg"].as_str().unwrap().to_string()),
+        ("Mon", doc["tables"]["Mon"].as_str().unwrap().to_string()),
+        ("Keys", keys.join("\n") + "\n"),
+    ] {
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": name, "csv": csv, "types": {"Value": "double", "MonthNo": "int64"}}),
+        );
+    }
+    run(
+        &mut s,
+        "column.set",
+        json!({"table": "Mon", "name": "Month", "sort_by_column": "MonthNo"}),
+    );
+    for (t, n, e) in [
+        ("Reg", "Total", "SUM(Reg[Value])"),
+        ("Mon", "MTotal", "SUM(Mon[Value])"),
+        ("Keys", "KTotal", "SUM(Keys[Value])"),
+    ] {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": t, "name": n, "expression": e}),
+        );
+    }
+    run(&mut s, "report.new", json!({}));
+    run(&mut s, "page.add", json!({"display_name": "Main"}));
+    let mut wrong = Vec::new();
+    let mut agree = 0usize;
+    for q in doc["visuals"].as_array().into_iter().flatten() {
+        let id = q["id"].as_str().unwrap_or_default();
+        let v = add_visual(
+            &mut s,
+            q["visual_type"].as_str().unwrap_or_default(),
+            q["fields"].clone(),
+        );
+        if let Some(sort) = q["sort"].as_object() {
+            run(
+                &mut s,
+                "visual.set_sort",
+                json!({"page": "Main", "visual": v, "field": sort["field"], "direction": sort["direction"]}),
+            );
+        }
+        let calcs: Vec<String> = q["calculations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                calc(&mut s, &v, c[0].as_str().unwrap(), c[1].as_str().unwrap());
+                c[0].as_str().unwrap().to_string()
+            })
+            .collect();
+        if q["expand"] == true {
+            run(
+                &mut s,
+                "visual.expand",
+                json!({"page": "Main", "visual": v, "role": "Rows", "all": true}),
+            );
+        }
+        let d = data(&s, &v);
+        // our cells by their members: the rows, every subtotal level, the total row
+        let mut ours: Vec<Vec<Value>> = d["rows"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| r.as_array().cloned())
+            .collect();
+        for sub in d["subtotals"].as_array().into_iter().flatten() {
+            ours.extend(
+                sub["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| r.as_array().cloned()),
+            );
+        }
+        if let Some(t) = d["totals"].as_array() {
+            ours.push(t.clone());
+        }
+        for cell in q["cells"].as_array().into_iter().flatten() {
+            let at = cell["at"].as_object().cloned().unwrap_or_default();
+            let found = ours.iter().find(|r| {
+                at.iter()
+                    .all(|(k, want)| r.get(col(&d, k)).cloned().unwrap_or(Value::Null) == *want)
+            });
+            let Some(row) = found else {
+                wrong.push(format!("{id} {at:?}: no such cell"));
+                continue;
+            };
+            for n in &calcs {
+                let want = &cell["values"][n.as_str()];
+                let got = row.get(col(&d, n)).cloned().unwrap_or(Value::Null);
+                let same = match (got.as_f64(), want.as_f64()) {
+                    (Some(a), Some(b)) => (a - b).abs() < 1e-9,
+                    _ => got == *want,
+                };
+                if same {
+                    agree += 1;
+                } else {
+                    wrong.push(format!("{id} {at:?} {n}: {got}, Desktop {want}"));
+                }
+            }
+        }
+        run(&mut s, "visual.remove", json!({"page": "Main", "visual": v}));
+    }
+    assert!(agree > 100, "only {agree} cells compared");
+    assert!(
+        wrong.is_empty(),
+        "{} cells differ from Desktop:\n{}",
         wrong.len(),
         wrong.join("\n")
     );

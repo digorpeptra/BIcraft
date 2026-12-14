@@ -54,6 +54,19 @@ pub struct Analysis {
     /// The columns the query declares a date/time type for (typed `#table`,
     /// `Table.TransformColumnTypes`, typed `Table.AddColumn`), last declaration winning.
     pub date_kinds: Vec<(String, crate::DateKind)>,
+    /// The text literals (`"Email"`), every occurrence, in no set order.
+    pub texts: Vec<String>,
+    /// The field names written: field accesses (`[Email]`, `x[Email]`), projections
+    /// (`x[[Email]]`), record fields (`[Email = 1]`) and record type fields
+    /// (`type [Email = text]`), every occurrence, in no set order. A `let` variable (a step) or
+    /// a function parameter is not one.
+    pub fields: Vec<String>,
+    /// The variable names a `let` defines (steps, at any depth) and the parameter names of
+    /// functions (`each` included, as `_`) and of `catch`, every occurrence, in no set order.
+    pub names: Vec<String>,
+    /// The comments (`// …`, `/* … */`) in source order, with their delimiters (the comments
+    /// between two tokens as one entry).
+    pub comments: Vec<String>,
 }
 
 /// Analyzes several expressions on one thread with a large stack.
@@ -131,7 +144,12 @@ fn analyze_here(expression: &str, limits: &Limits) -> Analysis {
         }
     };
     let at: HashMap<usize, &IdentAt> = idents.iter().map(|i| (key(&i.name), i)).collect();
-    let mut references = free_names(&tree, &at);
+    let Walked {
+        mut references,
+        texts,
+        fields,
+        names,
+    } = free_names(&tree, &at);
     references.sort_by_key(|r| r.span.map_or(usize::MAX, |s| s.0));
     let steps = match &tree {
         Expr::Let(bindings, _) => bindings.iter().map(|(n, _)| n.to_string()).collect(),
@@ -143,6 +161,10 @@ fn analyze_here(expression: &str, limits: &Limits) -> Analysis {
         steps,
         result_type: result_type(&tree),
         date_kinds: super::coltypes::date_kinds(&tree),
+        texts,
+        fields,
+        names,
+        comments: comments(expression, limits),
     }
 }
 
@@ -159,9 +181,40 @@ enum Work<'a> {
     Pop(usize),
 }
 
-/// The free names of `tree`, walked with an explicit stack (no recursion).
-fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Vec<Reference> {
+/// What [`free_names`] collects in one walk.
+#[derive(Default)]
+struct Walked {
+    references: Vec<Reference>,
+    texts: Vec<String>,
+    fields: Vec<String>,
+    names: Vec<String>,
+}
+
+/// The comments of `src` (which parsed): what lies between its tokens besides white space.
+fn comments(src: &str, limits: &Limits) -> Vec<String> {
+    let Ok(tokens) = super::lexer::tokenize(src, limits) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
+    let mut at = 0usize;
+    for t in &tokens {
+        let gap = src.get(at..t.start).unwrap_or_default().trim();
+        if !gap.is_empty() {
+            out.push(gap.to_string());
+        }
+        at = t.end.max(at);
+    }
+    let tail = src.get(at..).unwrap_or_default().trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+/// The free names of `tree`, its text literals, the field names it writes and the names it
+/// defines, walked with an explicit stack (no recursion).
+fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Walked {
+    let mut found = Walked::default();
     let mut scope: Vec<Rc<str>> = Vec::new();
     let mut stack = vec![Work::Expr(tree)];
     // Children are pushed in reverse so they are visited in source order.
@@ -173,6 +226,7 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Vec<Reference> {
             }
             Work::Enter(params) => {
                 scope.extend(params.iter().map(|p| p.name.clone()));
+                found.names.extend(params.iter().map(|p| p.name.to_string()));
                 continue;
             }
             Work::Type(t) => {
@@ -182,7 +236,8 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Vec<Reference> {
                         stack.push(Work::Type(x));
                     }
                     TypeExpr::Record(fields, _) => {
-                        for (_, x, _) in fields.iter().rev() {
+                        for (n, x, _) in fields.iter().rev() {
+                            found.fields.push(n.to_string());
                             stack.push(Work::Type(x));
                         }
                     }
@@ -193,11 +248,12 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Vec<Reference> {
             Work::Expr(e) => e,
         };
         match e {
+            Expr::Const(Value::Text(t)) => found.texts.push(t.to_string()),
             Expr::Const(_) | Expr::NotImplemented => {}
             Expr::Ident(name) => {
                 if !scope.iter().any(|s| **s == **name) {
                     let pos = at.get(&key(name));
-                    out.push(Reference {
+                    found.references.push(Reference {
                         name: name.to_string(),
                         line: pos.map(|p| p.line),
                         column: pos.map(|p| p.column),
@@ -208,6 +264,7 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Vec<Reference> {
             Expr::Let(bindings, body) => {
                 stack.push(Work::Pop(scope.len()));
                 scope.extend(bindings.iter().map(|(n, _)| n.clone()));
+                found.names.extend(bindings.iter().map(|(n, _)| n.to_string()));
                 stack.push(Work::Expr(body));
                 for (_, x) in bindings.iter().rev() {
                     stack.push(Work::Expr(x));
@@ -216,6 +273,7 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Vec<Reference> {
             Expr::Record(bindings) => {
                 stack.push(Work::Pop(scope.len()));
                 scope.extend(bindings.iter().map(|(n, _)| n.clone()));
+                found.fields.extend(bindings.iter().map(|(n, _)| n.to_string()));
                 for (_, x) in bindings.iter().rev() {
                     stack.push(Work::Expr(x));
                 }
@@ -223,6 +281,7 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Vec<Reference> {
             Expr::Func(params, body) => {
                 stack.push(Work::Pop(scope.len()));
                 scope.extend(params.iter().map(|p| p.name.clone()));
+                found.names.extend(params.iter().map(|p| p.name.to_string()));
                 stack.push(Work::Expr(body));
             }
             Expr::If(c, t, f) => {
@@ -236,7 +295,14 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Vec<Reference> {
                 }
                 stack.push(Work::Expr(f));
             }
-            Expr::Field(x, _, _) | Expr::Project(x, _, _) => stack.push(Work::Expr(x)),
+            Expr::Field(x, name, _) => {
+                found.fields.push(name.to_string());
+                stack.push(Work::Expr(x));
+            }
+            Expr::Project(x, names, _) => {
+                found.fields.extend(names.iter().map(|n| n.to_string()));
+                stack.push(Work::Expr(x));
+            }
             Expr::Item(x, i, _) => {
                 stack.push(Work::Expr(i));
                 stack.push(Work::Expr(x));
@@ -278,7 +344,7 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Vec<Reference> {
             }
         }
     }
-    out
+    found
 }
 
 /// The value kind of `e` when its text tells it.
@@ -343,7 +409,8 @@ fn call_result(name: &str) -> Option<&'static str> {
             _ => "Table",
         },
         _ if super::lib::files::external(name).is_some() => "Table",
-        "Csv.Document"
+        "Access.Database"
+        | "Csv.Document"
         | "Excel.CurrentWorkbook"
         | "Excel.Workbook"
         | "Json.Document"

@@ -1,0 +1,46 @@
+Synthetic R data files for bicraft-rdata (G108), written on 2026-12-13 by the writer of the
+MIT-licensed Python package `rdata` 1.1.0 (github.com/vnmabus/rdata; installed with its numpy and
+pandas dependencies into a throwaway virtual environment) from the data frames below. R itself
+was not used. Every value is typed into the script; nothing comes from real data.
+
+- frames.rda: a workspace, serialization version 3 (native encoding UTF-8), gzip-compressed,
+  holding `people` (5 columns, 4 rows), `scores` (2 columns, 2 rows) and `notes` (a double
+  vector, not a data frame).
+- frames-v2.rda: the same, serialization version 2, not compressed.
+- frames-bzip2.rda, frames-xz.rda: `scores` alone, compressed with bzip2 and xz (refused by
+  name).
+- people.rds: `people` alone as a single-object file, version 3, gzip-compressed.
+
+`people`: id (integer: 1, 2, NA, 4), score (double: 1.5, NaN, -2.25, 1e10; the writer writes
+pandas' NaN as a plain NaN, not R's NA), member (logical: TRUE, FALSE, NA, TRUE), city
+(character, UTF-8: "Lyon", "Zürich", NA, "Kraków"), size (factor, levels small and large:
+small, large, large, small). Its row names are written as the integers 0 to 3. `scores`: n
+(integer: 10, 20), label (character: "a", "b").
+
+The writer writes a missing factor value as code 0, which R never writes (its NA code is the
+integer NA), so the factor here has no missing value; the reader's unit tests cover factor NA
+with BIcraft's own test writer (src/tests.rs).
+
+Regenerate with this script, run as `python -I make_fixtures.py OUT_DIR` with rdata 1.1.0
+(the gzip, bzip2 and xz bytes can change with the Python release):
+
+    import sys, pathlib
+    import numpy as np
+    import pandas as pd
+    import rdata
+
+    out = pathlib.Path(sys.argv[1])
+    people = pd.DataFrame({
+        "id": pd.array([1, 2, None, 4], dtype="Int32"),
+        "score": [1.5, float("nan"), -2.25, 1e10],
+        "member": pd.array([True, False, None, True], dtype="boolean"),
+        "city": ["Lyon", "Zürich", None, "Kraków"],
+        "size": pd.Categorical(["small", "large", "large", "small"], categories=["small", "large"]),
+    })
+    scores = pd.DataFrame({"n": pd.array([10, 20], dtype="Int32"), "label": ["a", "b"]})
+    data = {"people": people, "scores": scores, "notes": np.array([1.0, 2.0])}
+    rdata.write_rda(out / "frames.rda", data, compression="gzip")
+    rdata.write_rda(out / "frames-v2.rda", data, compression=None, format_version=2)
+    rdata.write_rda(out / "frames-bzip2.rda", {"scores": scores}, compression="bzip2")
+    rdata.write_rda(out / "frames-xz.rda", {"scores": scores}, compression="xz")
+    rdata.write_rds(out / "people.rds", people, compression="gzip")

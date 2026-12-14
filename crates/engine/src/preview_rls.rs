@@ -16,10 +16,20 @@
 //! (results, relationship maps, the storage engine's, `table.rows` orders) are its own and never
 //! merge into the main state; report-derived aggregations are off there. A role filter that
 //! cannot be evaluated fails every read under View as (never the data unfiltered).
+//!
+//! The same state serves a server's model roles (`docs/auth.md`, "Model roles"): the roles and
+//! user a call runs under ([`Session::security_now`]: the served roles, narrowed by View as) key
+//! it, so callers with other roles or another user never read each other's rows.
+//!
+//! A session keeps one secured state per set of roles and user ([`SecuredStates`]), so readers
+//! with different roles evaluate side by side instead of rebuilding each other's state: at most
+//! [`MAX_SECURED`] of them, together at most a [`SECURED_SHARE`]th of the memory budget (when
+//! there is one), the least recently used going first. A state built on other data (a refresh,
+//! an edit, an undo) is dropped when the next secured evaluation ends.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
 
 use super::fork::{Inherited, StateRef};
 use super::store::{Codes, ColData, Derived, Miss};
@@ -46,6 +56,9 @@ pub(super) struct Security {
     /// selected role (`metadataPermission: none`).
     hidden_tables: HashSet<String>,
     hidden_columns: HashSet<(String, String)>,
+    /// Built for a server's model roles: an object-level security error names no object, so
+    /// that a measure's error does not tell the reader what it reads (`docs/auth.md`).
+    served: bool,
 }
 
 impl Security {
@@ -55,9 +68,7 @@ impl Security {
             return Err(Miss::Error(e.clone()));
         }
         if self.hidden_tables.contains(&table.to_lowercase()) {
-            return Err(Miss::Error(format!(
-                "View as: cannot find table '{table}' (object-level security)"
-            )));
+            return Err(self.hidden(format!("table '{table}'")));
         }
         Ok(self.keep.get(&table.to_lowercase()).cloned())
     }
@@ -79,27 +90,34 @@ impl Security {
     pub(super) fn check_column(&self, table: &str, column: &str) -> Result<(), Miss> {
         let t = table.to_lowercase();
         if self.hidden_tables.contains(&t) {
-            return Err(Miss::Error(format!(
-                "View as: cannot find table '{table}' (object-level security)"
-            )));
+            return Err(self.hidden(format!("table '{table}'")));
         }
         if self.hidden_columns.contains(&(t, column.to_lowercase())) {
-            return Err(Miss::Error(format!(
-                "View as: cannot find column '{table}'[{column}] (object-level security)"
-            )));
+            return Err(self.hidden(format!("column '{table}'[{column}]")));
         }
         Ok(())
+    }
+
+    /// The error of reading the hidden `object`, which it names unless built for a server's
+    /// model roles.
+    fn hidden(&self, object: String) -> Miss {
+        let object = if self.served {
+            "a table or column this needs".to_string()
+        } else {
+            object
+        };
+        Miss::Error(format!("View as: cannot find {object} (object-level security)"))
     }
 }
 
 /// The hidden tables, and the hidden columns as (table, column).
-type Hidden = (HashSet<String>, HashSet<(String, String)>);
+pub(crate) type Hidden = (HashSet<String>, HashSet<(String, String)>);
 
 /// What object-level security hides from the members of `roles`: an object is hidden when every
 /// role hides it (a role that does not secure it grants read). `Err` when row-level and
 /// object-level security come from different roles, which the engine refuses at query time
 /// (Microsoft Learn, "Object-level security", Restrictions).
-fn object_security(roles: &[&bicraft_model::Role]) -> Result<Hidden, String> {
+pub(crate) fn object_security(roles: &[&bicraft_model::Role]) -> Result<Hidden, String> {
     let none = |v: Option<&serde_json::Value>| v.and_then(serde_json::Value::as_str) == Some("none");
     let mut per_role = Vec::with_capacity(roles.len());
     for r in roles {
@@ -155,12 +173,300 @@ fn object_security(roles: &[&bicraft_model::Role]) -> Result<Hidden, String> {
     Ok((tables, columns))
 }
 
-/// The secured state and what it was built for: (revision, data fingerprint, data generation,
-/// View as state).
+/// Most secured states a session keeps at once.
+const MAX_SECURED: usize = 8;
+
+/// The secured states together keep at most this share of the session's memory budget: the
+/// least recently used beyond it are dropped (the one in use always stays).
+const SECURED_SHARE: usize = 4;
+
+/// What a secured state is built for besides the data: the roles and user (or why they fail),
+/// and whether a server's model roles gave them. Compared whole, never through a hash.
+type Ident = (Result<ViewAs, String>, bool);
+
+/// The data a secured state was built on: (revision, data fingerprint, data generation).
+type DataKey = (u64, u64, u64);
+
+/// A secured state and what it was built for.
 #[derive(Default)]
 pub(super) struct SecuredSlot {
-    key: Option<(u64, u64, u64, u64)>,
+    key: Option<(DataKey, Ident)>,
     pub(super) state: State,
+}
+
+/// The session's secured states, one per [`Ident`] (`preview.rs`, `PreviewCache::secured`).
+#[derive(Default)]
+pub(super) struct SecuredStates {
+    slots: [Mutex<SecuredSlot>; MAX_SECURED],
+    /// Which slot holds which ident. Locked briefly, never while waiting for a slot: a slot is
+    /// only tried (`try_lock`) under it, and an evaluation ending takes it with its slot held.
+    index: Mutex<Index>,
+    /// Secured states built, and dropped to make room (`dax.memory`'s `secured`).
+    builds: AtomicU64,
+    evictions: AtomicU64,
+}
+
+#[derive(Default)]
+struct Index {
+    tick: u64,
+    entries: [Option<Entry>; MAX_SECURED],
+    /// (states kept, their bytes) as last added to the process-wide gauges (`obs.rs`) and to
+    /// [`Index::gauge`].
+    reported: (usize, usize),
+    /// The gauge of the session's group (a server's workspace), kept up to date beside the
+    /// process-wide one.
+    gauge: Option<Arc<crate::obs::SecuredGauge>>,
+}
+
+impl Index {
+    /// (states kept, the bytes they hold alone).
+    fn kept(&self) -> (usize, usize) {
+        let kept = self.entries.iter().flatten().filter(|e| e.data.is_some());
+        kept.fold((0usize, 0usize), |(n, b), e| {
+            (n.saturating_add(1), b.saturating_add(e.bytes))
+        })
+    }
+
+    /// Brings the process-wide gauges (`/metrics`) and the group's to what this index keeps now.
+    fn publish(&mut self) {
+        let now = self.kept();
+        self.report(now);
+    }
+
+    /// Moves the gauges from what was last reported to `now`.
+    fn report(&mut self, now: (usize, usize)) {
+        crate::obs::secured_changed(self.reported, now);
+        if let Some(g) = &self.gauge {
+            g.changed(self.reported, now);
+        }
+        self.reported = now;
+    }
+}
+
+struct Entry {
+    ident: Ident,
+    /// [`Index::tick`] when it was last used.
+    used: u64,
+    /// What its state holds alone, counted when its last evaluation ended.
+    bytes: usize,
+    /// The data its state was built on (`None`: not built yet).
+    data: Option<DataKey>,
+}
+
+impl SecuredStates {
+    fn index(&self) -> std::sync::MutexGuard<'_, Index> {
+        self.index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The slot that holds (or will hold) the state of `ident`: its own, else a free one, else
+    /// the least recently used one not in use (its state dropped), else the least recently used.
+    fn place(&self, ident: &Ident) -> (usize, &Mutex<SecuredSlot>) {
+        let mut ix = self.index();
+        ix.tick = ix.tick.wrapping_add(1);
+        let tick = ix.tick;
+        let found = ix
+            .entries
+            .iter()
+            .position(|e| e.as_ref().is_some_and(|e| &e.ident == ident));
+        let i = match found {
+            Some(i) => i,
+            None => {
+                let free = ix.entries.iter().position(Option::is_none);
+                let i = free.unwrap_or_else(|| {
+                    let order = lru_order(&ix, None);
+                    let idle = order.iter().copied().find(|&j| self.try_clear(j));
+                    if idle.is_some() {
+                        self.evictions.fetch_add(1, Ordering::Relaxed);
+                        crate::obs::secured_evicted();
+                    }
+                    idle.or_else(|| order.first().copied()).unwrap_or(0)
+                });
+                if let Some(e) = ix.entries.get_mut(i) {
+                    *e = Some(Entry {
+                        ident: ident.clone(),
+                        used: tick,
+                        bytes: 0,
+                        data: None,
+                    });
+                }
+                i
+            }
+        };
+        if let Some(Some(e)) = ix.entries.get_mut(i) {
+            e.used = tick;
+        }
+        ix.publish();
+        let [first, ..] = &self.slots;
+        self.slots.get(i).map_or((0, first), |m| (i, m))
+    }
+
+    /// Drops the state of slot `j` when no evaluation uses it; `false` when one does.
+    fn try_clear(&self, j: usize) -> bool {
+        let Some(m) = self.slots.get(j) else {
+            return false;
+        };
+        match m.try_lock() {
+            Ok(mut g) => {
+                *g = SecuredSlot::default();
+                true
+            }
+            Err(TryLockError::Poisoned(p)) => {
+                *p.into_inner() = SecuredSlot::default();
+                m.clear_poison();
+                true
+            }
+            Err(TryLockError::WouldBlock) => false,
+        }
+    }
+
+    /// An evaluation on slot `i` ended: its size is counted, states built on other data are
+    /// dropped, then the least recently used ones while all of them pass their share of the
+    /// budget.
+    pub(super) fn settle(&self, i: usize, slot: &SecuredSlot) {
+        let Some((data, ident)) = &slot.key else {
+            return;
+        };
+        let bytes = held_bytes(&slot.state);
+        let cap = slot.state.memory.budget().map(|b| (b / SECURED_SHARE).max(1));
+        let mut ix = self.index();
+        match ix.entries.get_mut(i) {
+            Some(Some(e)) if &e.ident == ident => {
+                e.bytes = bytes;
+                e.data = Some(*data);
+            }
+            // the slot was given to other roles meanwhile: they build their own state
+            _ => return,
+        }
+        for j in 0..MAX_SECURED {
+            let stale = j != i
+                && ix
+                    .entries
+                    .get(j)
+                    .and_then(Option::as_ref)
+                    .and_then(|e| e.data)
+                    .is_some_and(|d| d != *data);
+            if stale
+                && self.try_clear(j)
+                && let Some(e) = ix.entries.get_mut(j)
+            {
+                *e = None;
+            }
+        }
+        let Some(cap) = cap else {
+            ix.publish();
+            return;
+        };
+        for j in lru_order(&ix, Some(i)) {
+            let total = ix
+                .entries
+                .iter()
+                .flatten()
+                .fold(0usize, |t, e| t.saturating_add(e.bytes));
+            if total <= cap {
+                break;
+            }
+            if self.try_clear(j)
+                && let Some(e) = ix.entries.get_mut(j)
+            {
+                *e = None;
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+                crate::obs::secured_evicted();
+            }
+        }
+        ix.publish();
+    }
+
+    /// Drops every secured state (View as stopped).
+    fn clear(&self) {
+        // the index first, released before waiting for the slots (an evaluation ending holds its
+        // slot and then takes the index)
+        {
+            let mut ix = self.index();
+            ix.report((0, 0));
+            let gauge = ix.gauge.take();
+            *ix = Index {
+                gauge,
+                ..Index::default()
+            };
+        }
+        for m in &self.slots {
+            let mut g = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *g = SecuredSlot::default();
+            drop(g);
+            m.clear_poison();
+        }
+    }
+
+    /// Counts the states in `gauge` too from now on (in place of the gauge given before, which
+    /// they leave).
+    fn set_gauge(&self, gauge: Option<Arc<crate::obs::SecuredGauge>>) {
+        let mut ix = self.index();
+        if let Some(g) = &ix.gauge {
+            g.changed(ix.reported, (0, 0));
+        }
+        if let Some(g) = &gauge {
+            g.changed((0, 0), ix.reported);
+        }
+        ix.gauge = gauge;
+    }
+
+    /// (states kept, the bytes they hold alone, states built, states dropped to make room).
+    pub(super) fn stats(&self) -> (usize, usize, u64, u64) {
+        let (n, bytes) = self.index().kept();
+        (
+            n,
+            bytes,
+            self.builds.load(Ordering::Relaxed),
+            self.evictions.load(Ordering::Relaxed),
+        )
+    }
+}
+
+impl Drop for SecuredStates {
+    /// The session's states leave the process-wide gauges and its group's with it.
+    fn drop(&mut self) {
+        let ix = self
+            .index
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ix.report((0, 0));
+    }
+}
+
+/// The slots in use, least recently used first, `except` left out.
+fn lru_order(ix: &Index, except: Option<usize>) -> Vec<usize> {
+    let mut order: Vec<(u64, usize)> = ix
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| Some(*j) != except)
+        .filter_map(|(j, e)| e.as_ref().map(|e| (e.used, j)))
+        .collect();
+    order.sort_unstable();
+    order.into_iter().map(|(_, j)| j).collect()
+}
+
+/// What a secured state holds alone: its filtered copies of the secured columns, the columns no
+/// other state shares, and its storage engine's caches.
+fn held_bytes(st: &State) -> usize {
+    let copies = st
+        .secured_columns
+        .values()
+        .filter_map(|c| c.as_ref().ok())
+        .fold(0usize, |t, c| t.saturating_add(memory::base_bytes(c)));
+    let own = st
+        .columns
+        .values()
+        .filter_map(|c| c.as_ref().ok())
+        .filter(|c| Arc::strong_count(c) == 1)
+        .fold(0usize, |t, c| t.saturating_add(memory::base_bytes(c)));
+    copies.saturating_add(own).saturating_add(
+        st.storage
+            .as_ref()
+            .map_or(0, general::storage::Store::approx_bytes),
+    )
 }
 
 /// The rows `keep` of column `c` (its distinct values renumbered: only those the rows use).
@@ -200,52 +506,45 @@ pub(super) fn keep_rows(c: &ColData, keep: &[u32]) -> Result<ColData, Miss> {
     })
 }
 
-fn fingerprint(v: &ViewAs) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    v.hash(&mut h);
-    h.finish()
-}
-
 impl PreviewCache {
-    /// The state an evaluation of `s` runs on: under View as ([`Session::view_as_now`]) the
-    /// secured state, else [`PreviewCache::acquire_raw`].
+    /// The state an evaluation of `s` runs on: under View as or a server's model roles
+    /// ([`Session::security_now`]) the secured state, else [`PreviewCache::acquire_raw`].
     pub(in crate::preview) fn acquire<'a>(&'a self, s: &'a Session) -> StateRef<'a> {
-        match s.view_as_now() {
+        match s.security_now() {
             None => self.acquire_raw(s),
             Some(v) => self.secured(s, &v),
         }
     }
 
-    /// Drops the secured state (View as stopped; the next View as builds it again).
+    /// Drops the secured states (View as stopped; the next View as builds its state again).
     pub(crate) fn drop_secured(&self) {
-        let mut g = self
-            .secured
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *g = SecuredSlot::default();
+        self.secured.clear();
     }
 
-    fn secured<'a>(&'a self, s: &'a Session, v: &ViewAs) -> StateRef<'a> {
+    /// The secured state for `v` (`Err`: every read fails with it), built again when the
+    /// revision or the data changed: callers with different roles or users each have their own.
+    fn secured<'a>(&'a self, s: &'a Session, v: &Result<ViewAs, String>) -> StateRef<'a> {
+        let served = crate::call_scope::served_now().is_some();
+        let ident: Ident = (v.clone(), served);
+        let (i, m) = self.secured.place(&ident);
         // the secured state first, then the main one (never the other way round)
-        let mut slot = match self.secured.lock() {
+        let mut slot = match m.lock() {
             Ok(g) => g,
             // a panic while evaluating under View as: built again
             Err(p) => {
                 let mut g = p.into_inner();
                 *g = SecuredSlot::default();
-                self.secured.clear_poison();
+                m.clear_poison();
                 g
             }
         };
         let mut main = self.acquire_raw(s);
-        let key = (
-            s.revision,
-            main.source_fp.unwrap_or(0),
-            main.generation,
-            fingerprint(v),
-        );
-        if slot.key != Some(key) {
-            let security = compute(s, &mut main, v);
+        let data = (s.revision, main.source_fp.unwrap_or(0), main.generation);
+        if slot.key.as_ref().is_none_or(|(d, id)| *d != data || *id != ident) {
+            let security = Security {
+                served,
+                ..compute(s, &mut main, v)
+            };
             let mut mem = memory::Memory::background(main.memory.setting, main.memory.pool());
             mem.background = false;
             mem.query_setting = main.memory.query_setting;
@@ -268,23 +567,60 @@ impl PreviewCache {
                 },
                 activity: Arc::clone(&main.activity),
                 security: Some(Arc::new(security)),
-                user: Some(v.user.clone().unwrap_or_default()),
+                user: Some(user_of(v)),
                 memory: mem,
                 ..State::default()
             };
             // the old secured state goes before the new one counts its memory
             slot.state = State::default();
             slot.state = state;
-            slot.key = Some(key);
+            slot.key = Some((data, ident));
+            self.secured.builds.fetch_add(1, Ordering::Relaxed);
+            crate::obs::secured_built();
         }
         drop(main);
         slot.state.sync(s);
-        StateRef::Secured(slot)
+        StateRef::Secured(&self.secured, i, slot)
+    }
+
+    /// The secured states: (kept, the bytes they hold alone, built, dropped to make room).
+    pub(crate) fn secured_stats(&self) -> (usize, usize, u64, u64) {
+        self.secured.stats()
     }
 }
 
-/// The rows the roles of `v` keep, computed on the data as stored (`main`).
-fn compute(s: &Session, main: &mut State, v: &ViewAs) -> Security {
+impl Session {
+    /// Counts this session's secured states (model roles, View as) in `gauge` as well as in the
+    /// process-wide totals (`engine_gauges`), in place of the gauge given before; `None` stops.
+    /// `bicraft-cli serve` gives every session of a workspace the same gauge, for the
+    /// `workspace` series of its metrics.
+    pub fn set_secured_gauge(&self, gauge: Option<Arc<crate::obs::SecuredGauge>>) {
+        self.preview.secured.set_gauge(gauge);
+    }
+
+    /// The gauge [`Session::set_secured_gauge`] gave, for a session taking this one's place.
+    pub fn secured_gauge(&self) -> Option<Arc<crate::obs::SecuredGauge>> {
+        self.preview.secured.index().gauge.clone()
+    }
+}
+
+/// What `USERPRINCIPALNAME()` returns under `v` (empty text when it failed).
+fn user_of(v: &Result<ViewAs, String>) -> String {
+    v.as_ref().ok().and_then(|v| v.user.clone()).unwrap_or_default()
+}
+
+/// The rows the roles of `v` keep, computed on the data as stored (`main`); `Err` fails every
+/// read with it.
+fn compute(s: &Session, main: &mut State, v: &Result<ViewAs, String>) -> Security {
+    let v = match v {
+        Ok(v) => v,
+        Err(e) => {
+            return Security {
+                error: Some(e.clone()),
+                ..Security::default()
+            };
+        }
+    };
     let Some(model) = s.model.as_ref() else {
         return Security {
             error: Some("View as: no model is open".into()),
@@ -358,6 +694,8 @@ fn compute(s: &Session, main: &mut State, v: &ViewAs) -> Security {
             };
         }
     };
+    // a calculated table computed from a hidden object keeps its rows as stored: hidden too
+    let hidden_tables = crate::role_metadata::derived_tables(model, hidden_tables, &hidden_columns);
     match out {
         Ok((keep, blank_rows, hidden_blank)) => Security {
             keep: keep.into_iter().map(|(t, rows)| (t, Arc::new(rows))).collect(),
@@ -366,6 +704,7 @@ fn compute(s: &Session, main: &mut State, v: &ViewAs) -> Security {
             error: None,
             hidden_tables,
             hidden_columns,
+            served: false,
         },
         Err(e) => Security {
             error: Some(format!("View as: {e}")),

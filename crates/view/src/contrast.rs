@@ -120,6 +120,11 @@ fn key(page: usize, high_contrast: bool) -> usize {
     if high_contrast { page } else { page | OWN_COLOURS }
 }
 
+/// The page index of a route's tail: a 0-based decimal up to [`MAX_PAGE`].
+pub(crate) fn page_index(rest: &str) -> Option<usize> {
+    rest.parse::<usize>().ok().filter(|p| *p <= MAX_PAGE)
+}
+
 /// Answers `GET /api/contrast/<page>` (`high_contrast`) or `GET /api/drawn/<page>` for the
 /// latest snapshot.
 pub(crate) fn serve(stream: &mut TcpStream, shared: &Shared, rest: &str, high_contrast: bool) {
@@ -132,7 +137,7 @@ pub(crate) fn serve(stream: &mut TcpStream, shared: &Shared, rest: &str, high_co
             body.as_bytes(),
         );
     };
-    let Some(page) = rest.parse::<usize>().ok().filter(|p| *p <= MAX_PAGE) else {
+    let Some(page) = page_index(rest) else {
         respond_status(stream, Status::BadRequest, &[]);
         return;
     };

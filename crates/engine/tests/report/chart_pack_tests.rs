@@ -3484,6 +3484,8 @@ fn install_refuses_unknown_names_and_reports_without_a_report() {
 #[test]
 fn colours_desktop_saves_from_the_theme_reach_the_layout() {
     let mut s = session();
+    // the report without a base theme Desktop drew (report.new names one since 2026-12-14)
+    s.report.as_mut().unwrap().theme_collection = Some(json!({}));
     let sankey = add(
         &mut s,
         "sankey",
@@ -3507,7 +3509,7 @@ fn colours_desktop_saves_from_the_theme_reach_the_layout() {
     let v = r.pages[0].visuals.iter_mut().find(|v| v.name == sankey).unwrap();
     v.visual_extra.insert("objects".into(), objects);
     let cp = snap_visual(&s, &sankey)["chart_pack"].clone();
-    // Desktop's theme for a report BIcraft writes: foreground #000000, third data colour #FD625E,
+    // Desktop's theme for a report without a base theme: foreground #000000, third data colour #FD625E,
     // fourth #F2C80F (its swatches' names)
     assert_eq!(
         cp["options"]["nodeColors"],

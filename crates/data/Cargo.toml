@@ -22,6 +22,10 @@ bicraft-locale.workspace = true
 bicraft-mem.workspace = true
 bicraft-model.workspace = true
 bicraft-opc.workspace = true
+# `Access.Database` (`m::lib::access`)
+bicraft-access.workspace = true
+# `RData.FromBinary` (`m::lib::rdata`)
+bicraft-rdata.workspace = true
 # `Parquet.Document` (`m::lib::parquet`)
 bicraft-parquet.workspace = true
 bicraft-vertipaq.workspace = true

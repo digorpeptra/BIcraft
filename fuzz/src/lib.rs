@@ -110,6 +110,17 @@ pub fn parquet_read(data: &[u8]) {
     bicraft_parquet::fuzz(data);
 }
 
+/// An Access database: `bicraft_access::fuzz` (every table read with small caps).
+pub fn access_read(data: &[u8]) {
+    bicraft_access::fuzz(data);
+}
+
+/// An R workspace or `.rds` file: `bicraft_rdata::fuzz` (4 MiB decompressed, 10,000 rows, 64
+/// levels deep).
+pub fn rdata_read(data: &[u8]) {
+    bicraft_rdata::fuzz(data);
+}
+
 /// A Power Pivot workbook or bare backup: `bicraft_powerpivot::fuzz` (small caps).
 pub fn powerpivot_workbook(data: &[u8]) {
     bicraft_powerpivot::fuzz(data);
@@ -509,7 +520,8 @@ pub fn tds_tokens(data: &[u8]) {
 
 /// PostgreSQL backend messages: each framed and parsed until the end or an error, every `DataRow`
 /// decoded against the last row description in both formats, SASL messages through a SCRAM
-/// exchange (as `crates/postgres/tests/fuzz_smoke.rs`).
+/// exchange, every message also parsed as a Vertica server's (as
+/// `crates/postgres/tests/fuzz_smoke.rs`).
 pub fn pg_messages(data: &[u8]) {
     use bicraft_postgres::proto::{Auth, Backend, read_message};
     let mut rd = data;
@@ -518,6 +530,8 @@ pub fn pg_messages(data: &[u8]) {
         let Ok(m) = read_message(&mut rd, 1 << 20) else {
             break;
         };
+        let _ = Backend::parse_vertica(&m, false);
+        let _ = Backend::parse_vertica(&m, true);
         match Backend::parse(&m) {
             Ok(Backend::RowDescription(f)) => fields = f,
             Ok(Backend::DataRow(values)) => {
@@ -677,6 +691,129 @@ pub fn db2_replies(data: &[u8]) {
     }
 }
 
+/// SAP HANA reply streams (same logic as `crates/hana/tests/fuzz_smoke.rs`): each message read
+/// with a size cap, each part through its parser: result-set metadata, rows of the columns
+/// described so far (every value decoder), errors, field lists, the server's sign-in data and
+/// its proof, option lists.
+pub fn hana_replies(data: &[u8]) {
+    use bicraft_hana::auth::{self, SCRAMPBKDF2SHA256, SCRAMSHA256};
+    use bicraft_hana::proto::{self, Rd, part};
+    use bicraft_hana::types::{self, Meta};
+    let mut rd = data;
+    let mut meta: Vec<Meta> = Vec::new();
+    for _ in 0..10_000 {
+        let Ok(m) = proto::read(&mut rd, 1 << 20) else {
+            break;
+        };
+        for p in &m.parts {
+            match p.kind {
+                part::RESULT_SET_METADATA => {
+                    if let Ok(cols) = types::metadata(&p.data, p.args) {
+                        meta = cols;
+                    }
+                }
+                part::RESULT_SET if !meta.is_empty() => {
+                    let mut r = Rd::new(&p.data);
+                    for _ in 0..p.args {
+                        if types::row(&mut r, &meta, 1 << 16).is_err() {
+                            break;
+                        }
+                    }
+                }
+                part::ERROR => {
+                    let _ = proto::parse_errors(&p.data, p.args);
+                }
+                part::AUTHENTICATION => {
+                    for method in [SCRAMSHA256, SCRAMPBKDF2SHA256] {
+                        let _ = auth::reply_proof(method, &p.data);
+                    }
+                    if let Ok(f) = proto::parse_fields(&p.data) {
+                        for x in f {
+                            for method in [SCRAMSHA256, SCRAMPBKDF2SHA256] {
+                                let _ = auth::server_data(method, x);
+                            }
+                        }
+                    }
+                }
+                part::CONNECT_OPTIONS => {
+                    let _ = proto::parse_options(&p.data, p.args);
+                }
+                _ => {
+                    let _ = bicraft_hana::cesu::decode(&p.data);
+                    if let Ok(b) = <[u8; 16]>::try_from(p.data.get(..16).unwrap_or_default()) {
+                        let _ = types::decimal(&b);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exasol server streams (same logic as `crates/exasol/tests/fuzz_smoke.rs`): the WebSocket
+/// messages (1 MiB cap each, pings answered into a sink), each text message through the reply
+/// parsers: the error, the public key and the RSA key built from it, an execute answer's result
+/// set (every value decoded by its column's type), a fetch answer against the columns read so far.
+pub fn exasol_replies(data: &[u8]) {
+    use bicraft_exasol::json::Json;
+    use bicraft_exasol::proto::{self, Reply};
+    use bicraft_exasol::rsa::PublicKey;
+    use bicraft_exasol::types::{self, DataType};
+    use bicraft_exasol::ws::{self, Message};
+    use std::io::{Read, Write};
+    struct Stream<'a>(&'a [u8]);
+    impl Read for Stream<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl Write for Stream<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut s = Stream(data);
+    let mut columns: Vec<DataType> = Vec::new();
+    for _ in 0..10_000 {
+        let Ok(m) = ws::read_message(&mut s, 1 << 20) else {
+            break;
+        };
+        let Message::Text(text) = m else {
+            continue;
+        };
+        let Ok(Reply::Ok(data)) = proto::reply(&text) else {
+            let _ = bicraft_exasol::json::parse(&text);
+            continue;
+        };
+        if let Ok((n, e)) = proto::public_key(&data) {
+            let _ = PublicKey::from_hex(&n, &e).map(|k| k.encrypt_password("pw"));
+        }
+        if let Ok(rs) = proto::result_set(&data) {
+            columns = rs.columns.iter().map(|c| c.ty.clone()).collect();
+            for (ty, col) in columns.iter().zip(&rs.data) {
+                for v in col {
+                    let _ = types::value(ty, v, 1 << 16);
+                }
+            }
+        } else if !columns.is_empty()
+            && let Ok((_, cols)) = proto::fetched(&data, columns.len())
+        {
+            for (ty, col) in columns.iter().zip(&cols) {
+                for v in col {
+                    let _ = types::value(ty, v, 1 << 16);
+                }
+            }
+        }
+        if let Json::Obj(members) = &data {
+            for (_, v) in members {
+                let _ = DataType::parse(v);
+            }
+        }
+    }
+}
+
 /// The OData readers over one input: `$metadata` (CSDL), the URL checks, the value readers, an
 /// entity-set page against a column of every type.
 pub fn odata_payloads(data: &[u8]) {
@@ -773,6 +910,12 @@ pub fn databricks_answers(data: &[u8]) {
     let _ = bicraft_databricks::read_answer(&frames(data, 4), 10_000);
 }
 
+/// A ClickHouse HTTP answer in `JSONCompactEachRowWithNamesAndTypes` (names, types, then one JSON
+/// array per row, an exception text possibly in place of a row), at most 10 000 rows.
+pub fn clickhouse_answers(data: &[u8]) {
+    let _ = bicraft_clickhouse::read_answer(data, 10_000);
+}
+
 // ------------------------------------------------------------------------------------------------
 // bicraft-cli serve
 
@@ -835,4 +978,17 @@ pub fn zip_extract(data: &[u8]) {
         std::io::copy(r, &mut std::io::sink()).map_err(|e| e.to_string())?;
         Ok(())
     });
+}
+
+/// The nonce of the request and the time (2026-12-13) an `ocsp_answer` input is checked against:
+/// the same as in `crates/http/tests/fuzz_smoke.rs`.
+const OCSP_NONCE: &[u8] = b"bicraft fuzz ocsp";
+const OCSP_NOW: i64 = 1_797_120_000;
+
+/// An OCSP answer about a client certificate, checked as the server checks a responder's answer
+/// (`bicraft_http::check_answer`): three frames, the DER answer, the client certificate and its
+/// issuer's certificate.
+pub fn ocsp_answer(data: &[u8]) {
+    let f = frames(data, 3);
+    let _ = bicraft_http::check_answer(f[0], f[1], f[2], OCSP_NONCE, OCSP_NOW);
 }

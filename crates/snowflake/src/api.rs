@@ -492,6 +492,14 @@ impl Client {
             }
         }
         let answer = collect_rows(&self.host, &reply.body, max_rows, |handle, n| {
+            // the statement's deadline bounds the reading of its partitions too
+            if Instant::now() >= deadline {
+                return Err(net(format!(
+                    "Snowflake {}: the result was not read within {} s",
+                    self.host,
+                    self.settings.max_wait.as_secs()
+                )));
+            }
             let r = self.call(
                 Method::Get,
                 &format!("/api/v2/statements/{handle}?partition={n}"),

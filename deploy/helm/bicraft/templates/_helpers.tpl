@@ -51,6 +51,11 @@ bicraft.dev/workspace: {{ .Values.workspace.id | quote }}
 {{- default (printf "%s-workspace" (include "bicraft.fullname" .)) .Values.persistence.existingClaim -}}
 {{- end -}}
 
+{{/* The recovery journal: on, unless the server is read-only (it has no unsaved edits to journal). */}}
+{{- define "bicraft.recovery" -}}
+{{- if and .Values.recovery.enabled (not .Values.server.readOnly) -}}true{{- end -}}
+{{- end -}}
+
 {{- define "bicraft.recoveryClaimName" -}}
 {{- default (printf "%s-recovery" (include "bicraft.fullname" .)) .Values.recovery.persistence.existingClaim -}}
 {{- end -}}
@@ -141,7 +146,55 @@ public URL's host (added by the server itself) and auth.allowedHosts. */}}
 {{- if and .Values.recovery.enabled (hasPrefix (printf "%s/" (trimSuffix "/" .Values.workspace.root)) (printf "%s/" (trimSuffix "/" .Values.recovery.mountPath))) -}}
 {{- fail "recovery.mountPath must be outside workspace.root (journals hold users' edits; workspace files are listed and downloaded)" -}}
 {{- end -}}
+{{- if lt (int .Values.replicaCount) 1 -}}
+{{- fail "replicaCount must be at least 1" -}}
+{{- end -}}
+{{- if and (gt (int .Values.replicaCount) 1) (not .Values.server.readOnly) -}}
+{{- fail "replicaCount above 1 needs server.readOnly: a writable workspace is one pod with the Recreate strategy (never two sessions saving the same files)" -}}
+{{- end -}}
+{{- if and .Values.podDisruptionBudget.enabled (or (not .Values.server.readOnly) (lt (int .Values.replicaCount) 2)) -}}
+{{- fail "podDisruptionBudget.enabled needs server.readOnly and replicaCount above 1 (one writable pod cannot keep a pod available while it is drained)" -}}
+{{- end -}}
+{{- if and .Values.server.readOnly .Values.recovery.allowAutosave -}}
+{{- fail "recovery.allowAutosave cannot go with server.readOnly (a read-only server never saves)" -}}
+{{- end -}}
+{{- if and .Values.server.readOnly .Values.viewer.control.enabled -}}
+{{- fail "viewer.control.enabled cannot go with server.readOnly (the control channel needs editor access, which a read-only server gives no one)" -}}
+{{- end -}}
 {{- if lt (int .Values.model.cpu) 1 -}}
 {{- fail "model.cpu must be a whole number of cores, at least 1" -}}
+{{- end -}}
+{{- $ca := .Values.tls.clientCa -}}
+{{- if and $ca.secretName $ca.configMapName -}}
+{{- fail "tls.clientCa: set secretName or configMapName, not both" -}}
+{{- end -}}
+{{- if and (or $ca.secretName $ca.configMapName) (not .Values.tls.secretName) -}}
+{{- fail "tls.clientCa needs tls.secretName (client certificates are asked for on the server's own TLS)" -}}
+{{- end -}}
+{{- $crl := .Values.tls.clientCrl -}}
+{{- if and $crl.secretName $crl.configMapName -}}
+{{- fail "tls.clientCrl: set secretName or configMapName, not both" -}}
+{{- end -}}
+{{- if and (or $crl.secretName $crl.configMapName) (not (or $ca.secretName $ca.configMapName)) -}}
+{{- fail "tls.clientCrl needs tls.clientCa (the CA whose revoked client certificates it lists)" -}}
+{{- end -}}
+{{- $ocsp := toString (.Values.tls.clientOcsp | default "") -}}
+{{- if and $ocsp (not (has $ocsp (list "off" "false" "prefer" "require"))) -}}
+{{- fail "tls.clientOcsp must be prefer, require, off or empty" -}}
+{{- end -}}
+{{- if and (has $ocsp (list "prefer" "require")) (not (or $ca.secretName $ca.configMapName)) -}}
+{{- fail "tls.clientOcsp needs tls.clientCa (the CA whose client certificates it checks)" -}}
+{{- end -}}
+{{- if and .Values.tls.requireClientCert (not (or $ca.secretName $ca.configMapName)) -}}
+{{- fail "tls.requireClientCert needs tls.clientCa (the CA a client's certificate must chain to)" -}}
+{{- end -}}
+{{- if and .Values.tls.requireClientCert (not .Values.metrics.enabled) -}}
+{{- fail "tls.requireClientCert needs metrics.enabled: the probes present no client certificate, so they use the metrics port" -}}
+{{- end -}}
+{{- if and $a.requireBoundTokens (not $config) (not $a.oidc.issuers) -}}
+{{- fail "auth.requireBoundTokens applies to OIDC access tokens: set auth.oidc.issuers (or auth.config)" -}}
+{{- end -}}
+{{- if and $a.requireBoundTokens (not $config) (not (or $ca.secretName $ca.configMapName $a.trustedProxy.cidrs)) -}}
+{{- fail "auth.requireBoundTokens needs a source of client certificates: tls.clientCa or auth.trustedProxy.cidrs (or auth.config)" -}}
 {{- end -}}
 {{- end -}}

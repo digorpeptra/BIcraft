@@ -36,14 +36,13 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bicraft_auth::Access;
 use bicraft_engine::{PendingEdits, Refusal, ServerConfig, Session};
-use bicraft_http::{CopyError, Head, Status};
+use bicraft_http::{Conn, CopyError, Head, Status};
 use serde_json::{Value, json};
 
 use super::ops::{Reopen, TEMP_DIR, open_paths, touches_open};
@@ -75,6 +74,16 @@ pub(super) fn route(path: &str) -> Option<(&str, &str)> {
 
 fn err(status: Status, message: impl AsRef<str>) -> Reject {
     Reject::plain(status, FILE_ERROR, message.as_ref())
+}
+
+/// A reader under model roles (docs/auth.md, "Model roles"): the files hold every row, so no
+/// file route is served to it.
+pub(super) fn refused_under_model_roles() -> Reject {
+    err(
+        Status::Forbidden,
+        "model roles apply to this identity: the workspace's files hold every row, so they are not \
+         served to it",
+    )
 }
 
 /// Decodes `%XX` escapes; `None` for a broken escape, bytes that are not UTF-8, or control
@@ -143,7 +152,7 @@ fn refusal(r: &Refusal) -> Reject {
 
 /// Serves a file route (after authentication).
 pub(super) fn serve(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     state: &State,
     head: &Head,
     rest: Vec<u8>,
@@ -169,6 +178,10 @@ pub(super) fn serve(
     let writer = access.is_none_or(|a| a >= Access::Editor);
     match head.method.as_str() {
         "GET" | "HEAD" => read(stream, state, head, &cfg, &rel),
+        "PUT" | "POST" | "DELETE" if state.config.read_only => Err(err(
+            Status::Forbidden,
+            "this server is read-only (bicraft-cli serve --read-only): the workspace's files never change here",
+        )),
         "PUT" | "POST" | "DELETE" if !writer => Err(err(
             Status::Forbidden,
             "this identity may not change the workspace's files",
@@ -196,7 +209,7 @@ pub(super) fn serve(
 // Reading
 
 fn read(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     state: &State,
     head: &Head,
     cfg: &ServerConfig,
@@ -474,13 +487,7 @@ fn sink_error(e: &io::Error) -> Reject {
 }
 
 /// Streams the body into a new temp file, synced.
-fn receive(
-    stream: &mut TcpStream,
-    state: &State,
-    rest: &[u8],
-    length: u64,
-    ws: &Path,
-) -> Result<Temp, Reject> {
+fn receive(stream: &mut Conn, state: &State, rest: &[u8], length: u64, ws: &Path) -> Result<Temp, Reject> {
     let (temp, mut file) = Temp::file(ws, "upload")?;
     bicraft_http::copy_body(
         stream,
@@ -558,11 +565,13 @@ fn before_act(
     // the old session goes now (its file handles close before the rename)
     let revision = session.revision;
     let journal = session.recovery_config().cloned();
+    let gauge = session.secured_gauge();
     *session = state
         .config
         .session(ws)
         .map_err(|e| err(Status::InternalError, e))?;
     session.set_recovery(journal);
+    session.set_secured_gauge(gauge);
     // revisions keep going up: an `expected_revision` of the old session never matches
     session.revision = revision.saturating_add(1);
     *w.reopen.lock().unwrap_or_else(|e| e.into_inner()) = reopen;
@@ -603,6 +612,7 @@ fn merge_into(
         Err(e) => return fail(e),
     };
     fresh.set_recovery(session.recovery_config().cloned());
+    fresh.set_secured_gauge(session.secured_gauge());
     fresh.revision = session.revision.saturating_add(1);
     if let Err(e) = reopen.apply_result(&mut fresh) {
         return fail(e);
@@ -787,7 +797,7 @@ fn place(src: &Path, dst: &Path) -> io::Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 fn put(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     state: &State,
     head: &Head,
     rest: &[u8],
@@ -841,7 +851,7 @@ fn join(dest: &str, name: &str) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn extract(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     state: &State,
     head: &Head,
     rest: &[u8],
@@ -971,7 +981,7 @@ fn extract(
 }
 
 fn delete(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     state: &State,
     head: &Head,
     id: &str,

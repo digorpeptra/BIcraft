@@ -79,21 +79,35 @@ fn url_icon(icon: &Option<(String, String, String)>) -> bool {
 /// The cell of value `x` in sparkline column `st`: the small chart, no text; each point's X and
 /// value written out for its tooltip.
 fn spark_cell(x: &Value, st: &SparkStyle, ctx: &Ctx<'_>) -> Cell {
-    let at = st.domain.and_then(|(lo, hi)| {
-        x.get("sparkline")
-            .and_then(Value::as_array)?
-            .iter()
-            .take(100)
-            .map(|p| {
-                let v = spark_x(p)?;
-                Some(if hi > lo {
-                    ((v - lo) / (hi - lo)) as f32
-                } else {
-                    0.5
+    let pts = x.get("sparkline").and_then(Value::as_array);
+    let at = match st.domain {
+        Some((lo, hi)) => pts.and_then(|pts| {
+            pts.iter()
+                .take(100)
+                .map(|p| {
+                    let v = spark_x(p)?;
+                    Some(if hi > lo {
+                        ((v - lo) / (hi - lo)) as f32
+                    } else {
+                        0.5
+                    })
                 })
-            })
-            .collect::<Option<Vec<f32>>>()
-    });
+                .collect::<Option<Vec<f32>>>()
+        }),
+        // a text X axis: each point at its value's place among the column's X values (Desktop
+        // 2.160.1233.0)
+        None => pts.and_then(|pts| {
+            let last = st.xs.len().checked_sub(1)?;
+            pts.iter()
+                .take(100)
+                .map(|p| {
+                    let key = p.get(0).unwrap_or(&Value::Null).to_string();
+                    let j = st.xs.iter().position(|k| *k == key)?;
+                    Some(if last == 0 { 0.5 } else { j as f32 / last as f32 })
+                })
+                .collect::<Option<Vec<f32>>>()
+        }),
+    };
     let spark_tips = x
         .get("sparkline")
         .and_then(Value::as_array)
@@ -114,16 +128,38 @@ fn spark_cell(x: &Value, st: &SparkStyle, ctx: &Ctx<'_>) -> Cell {
 
 /// The X of point `i` of `n` in a sparkline box at `x`, `w` wide: the middle of its column, its
 /// place `xs` on the column's X range (a line over dates or numbers), else evenly spread.
-fn spark_px(x: f32, w: f32, n: usize, i: usize, xs: Option<&[f32]>, column: bool) -> f32 {
+fn spark_px(x: f32, w: f32, n: usize, i: usize, xs: Option<&[f32]>, st: &SparkStyle) -> f32 {
     let n = n.max(1);
-    if column {
-        x + (i as f32 + 0.5) * w / n as f32
+    if st.column {
+        // columns at their X's place, the first one's left at the box's left and the last one's
+        // right at its right (Desktop 2.160.1233.0)
+        match xs.and_then(|a| a.get(i)) {
+            Some(t) => {
+                let bw = spark_bar_w(w, n, xs, st);
+                x + t.clamp(0.0, 1.0) * (w - bw).max(0.0) + bw / 2.0
+            }
+            None => x + (i as f32 + 0.5) * w / n as f32,
+        }
     } else if let Some(t) = xs.and_then(|a| a.get(i)) {
         x + t.clamp(0.0, 1.0) * w
     } else if n == 1 {
         x + w / 2.0
     } else {
         x + i as f32 * w / (n - 1) as f32
+    }
+}
+
+/// The width of a column sparkline's columns in a box `w` wide with `n` points: placed on the
+/// column's X values, 0.8 of the box's share of each value, at least 1.6 px (Power BI Desktop
+/// 2.160.1233.0: 10.2 px for 8 letters on 102 px, 1.6 px for 60 days on 92 px; the 1.6 px floor
+/// is BIcraft's reading of that second case); else 0.7 of each point's share.
+fn spark_bar_w(w: f32, n: usize, xs: Option<&[f32]>, st: &SparkStyle) -> f32 {
+    let w = w.max(0.0);
+    if xs.is_some() {
+        let slots = st.xs.len().max(n).max(1) as f32;
+        (w / slots * 0.8).max(1.6).min(w)
+    } else {
+        (w / n.max(1) as f32 * 0.7).max(1.0)
     }
 }
 
@@ -156,7 +192,7 @@ fn spark_hits(
     }
     let (bx, _, bw, _) = spark_box(x, y, w, h, pad);
     let n = ys.len();
-    let at = |i: usize| spark_px(bx, bw, n, i, xs.as_deref(), st.column);
+    let at = |i: usize| spark_px(bx, bw, n, i, xs.as_deref(), st);
     for (i, (xt, yt)) in c.spark_tips.iter().enumerate().take(n) {
         if !ys.get(i).is_some_and(|v| v.is_some_and(f64::is_finite)) {
             continue;
@@ -215,9 +251,9 @@ pub fn draw_spark(
         let t = if hi > lo { ((v - lo) / span) as f32 } else { 0.5 };
         y + h - t.clamp(0.0, 1.0) * h
     };
-    let px = |i: usize| spark_px(x, w, n, i, xs, st.column);
+    let px = |i: usize| spark_px(x, w, n, i, xs, st);
     if st.column {
-        let bw = (w / n as f32 * 0.7).max(1.0);
+        let bw = spark_bar_w(w, n, xs, st);
         let zero = py(0.0);
         for (i, v) in ys.iter().enumerate() {
             let Some(v) = v.filter(|v| v.is_finite()) else {

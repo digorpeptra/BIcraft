@@ -253,6 +253,10 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
                 }
                 link.send(Update::Ran { tag, result });
             }
+            Ok(Request::Export { tag, .. }) => link.send(Update::Ran {
+                tag,
+                result: Err(bicraft_ui::source::NO_VIEW_EXPORT.into()),
+            }),
             Ok(Request::ListFiles) => link.send(Update::Files(Err(
                 "a local file has no server workspace: use Open".into(),
             ))),

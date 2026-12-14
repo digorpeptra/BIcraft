@@ -116,6 +116,11 @@ pub fn host_of(url: &str) -> String {
 /// The command that stops the running DAX queries (raises [`Link::cancel`] as it is sent).
 pub const CANCEL: &str = "dax.cancel";
 
+/// The answer of a source that takes no [`Request::Export`] (the desktop writes its exports
+/// where its Save dialog says).
+pub const NO_VIEW_EXPORT: &str =
+    "this window exports to a file, not to a download: use Export data or Export to PDF and pick where";
+
 /// From the window to the worker.
 #[derive(Debug)]
 pub enum Request {
@@ -127,6 +132,15 @@ pub enum Request {
         tag: u64,
         id: String,
         params: Value,
+    },
+    /// A viewer export of the source's view (`{action: "export_data" | "export_pdf", …}`,
+    /// docs/server-mode.md, "Exports from the viewer"): the server runs it under the view's own
+    /// state and offers the file, which the browser downloads; nothing is written in the
+    /// workspace. The answer is [`Update::Ran`] with the same `tag` (the export's result, with
+    /// the file's `name`). Only the browser on a server takes it ([`crate::shell::Shell::view_exports`]).
+    Export {
+        tag: u64,
+        action: Value,
     },
     /// List the files of the source's server workspace (`GET /w/<id>/files/`): [`Update::Files`].
     /// Local files have no workspace (the shell's Open dialog browses the disk).

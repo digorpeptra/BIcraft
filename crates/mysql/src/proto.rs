@@ -348,7 +348,7 @@ pub fn put_lenenc(out: &mut Vec<u8>, n: u64) {
     }
 }
 
-/// `Protocol::HandshakeResponse41`.
+/// `Protocol::HandshakeResponse41`; the database only with `CLIENT_CONNECT_WITH_DB`.
 pub fn handshake_response(
     capabilities: u32,
     user: &str,
@@ -360,7 +360,9 @@ pub fn handshake_response(
     nul(&mut out, user.as_bytes(), "user name")?;
     put_lenenc(&mut out, auth.len() as u64);
     out.extend_from_slice(auth);
-    nul(&mut out, database.as_bytes(), "database name")?;
+    if capabilities & cap::CONNECT_WITH_DB != 0 {
+        nul(&mut out, database.as_bytes(), "database name")?;
+    }
     nul(&mut out, plugin.as_bytes(), "authentication method")?;
     Ok(out)
 }

@@ -474,3 +474,126 @@ fn hostile_authorization_headers_never_crash() {
     }
     assert!(idp.jwks_fetches.load(Ordering::SeqCst) <= 2);
 }
+
+/// The SHA-256 thumbprint of a PEM certificate's DER bytes (RFC 8705 §3.1), as a TLS-terminating
+/// proxy computes it. The certificates are the sqlserver crate's test CA and server certificate
+/// (crates/sqlserver/testdata/SOURCE.txt).
+fn cert_thumbprint(file: &str) -> Vec<u8> {
+    let path = format!("{}/../sqlserver/testdata/{file}", env!("CARGO_MANIFEST_DIR"));
+    let pem = std::fs::read_to_string(path).unwrap();
+    let body: String = pem
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect::<String>()
+        .replace('+', "-")
+        .replace('/', "_");
+    let der = bicraft_auth::b64::decode(&body).unwrap();
+    ring::digest::digest(&ring::digest::SHA256, &der)
+        .as_ref()
+        .to_vec()
+}
+
+#[test]
+fn certificate_bound_tokens() {
+    let ec = Key::ec("k");
+    let idp = Idp::start(&[&ec]);
+    let (cert, other) = (cert_thumbprint("server.pem"), cert_thumbprint("ca.pem"));
+    assert_ne!(cert, other);
+    let x5t = bicraft_auth::b64::encode(&cert);
+    let make = |required: bool| {
+        let mut config = AuthConfig {
+            issuers: vec![issuer(&idp)],
+            proxy: Some(bicraft_auth::ProxyConfig::new(vec![
+                bicraft_auth::Cidr::parse("203.0.113.0/24").unwrap(),
+            ])),
+            require_bound_tokens: required,
+            ..AuthConfig::default()
+        };
+        config.acl.grants.push(Grant::parse_text("*=*").unwrap());
+        Authenticator::new(config)
+    };
+    let send = |a: &Authenticator, peer: &str, token: &str, cert: Option<&str>| {
+        let value = format!("Bearer {token}");
+        let peer: IpAddr = peer.parse().unwrap();
+        a.authenticate(
+            peer,
+            |n| {
+                if n.eq_ignore_ascii_case("authorization") {
+                    Some(value.as_str())
+                } else if n.eq_ignore_ascii_case("x-client-cert-s256") {
+                    cert
+                } else {
+                    None
+                }
+            },
+            &[],
+        )
+    };
+    let refused = |r: Result<bicraft_auth::Identity, Denial>, why: &str| match r {
+        Err(Denial::InvalidToken(d)) => assert_eq!(d, why),
+        other => panic!("expected invalid_token `{why}`, got {other:?}"),
+    };
+    let bound = ec.token(&with(idp.claims(AUD), "cnf", json!({"x5t#S256": x5t})));
+    let unbound = ec.token(&idp.claims(AUD));
+    let a = make(false).unwrap();
+    // the matching certificate, in base64url or in hex with separators
+    send(&a, PEER, &bound, Some(&x5t)).unwrap();
+    let hex: Vec<String> = cert.iter().map(|b| format!("{b:02X}")).collect();
+    send(&a, PEER, &bound, Some(&hex.join(":"))).unwrap();
+    // another certificate, or none
+    let other_x5t = bicraft_auth::b64::encode(&other);
+    refused(
+        send(&a, PEER, &bound, Some(&other_x5t)),
+        "token bound to another client certificate",
+    );
+    refused(send(&a, PEER, &bound, None), "token needs a client certificate");
+    refused(
+        send(&a, PEER, &bound, Some("")),
+        "token needs a client certificate",
+    );
+    // the header from an address that is not a trusted proxy is ignored
+    refused(
+        send(&a, "198.51.100.7", &bound, Some(&x5t)),
+        "token needs a client certificate",
+    );
+    // unbound tokens behave as before, with or without a certificate
+    send(&a, PEER, &unbound, None).unwrap();
+    send(&a, PEER, &unbound, Some(&other_x5t)).unwrap();
+    // a binding BIcraft cannot check (DPoP's jkt, a malformed thumbprint) is refused
+    for cnf in [json!({"jkt": x5t}), json!({"x5t#S256": "abc"}), json!("x")] {
+        let t = ec.token(&with(idp.claims(AUD), "cnf", cnf.clone()));
+        refused(
+            send(&a, PEER, &t, Some(&x5t)),
+            "unsupported token confirmation method",
+        );
+    }
+    // a malformed header from a trusted proxy is a bad request
+    assert!(matches!(
+        send(&a, PEER, &unbound, Some("not-a-thumbprint")),
+        Err(Denial::InvalidRequest(_))
+    ));
+    // --require-bound-tokens refuses unbound tokens and keeps bound ones
+    let strict = make(true).unwrap();
+    refused(
+        send(&strict, PEER, &unbound, Some(&x5t)),
+        "token not bound to a client certificate",
+    );
+    send(&strict, PEER, &bound, Some(&x5t)).unwrap();
+    // ... and needs a certificate source and an issuer
+    let mut no_source = AuthConfig {
+        issuers: vec![issuer(&idp)],
+        require_bound_tokens: true,
+        ..AuthConfig::default()
+    };
+    no_source.acl.grants.push(Grant::parse_text("*=*").unwrap());
+    assert!(
+        Authenticator::new(no_source.clone())
+            .unwrap_err()
+            .contains("proxy")
+    );
+    no_source.issuers.clear();
+    no_source.proxy = Some(bicraft_auth::ProxyConfig::new(vec![
+        bicraft_auth::Cidr::parse("10.0.0.0/8").unwrap(),
+    ]));
+    assert!(Authenticator::new(no_source).unwrap_err().contains("OIDC"));
+}

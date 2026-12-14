@@ -8,7 +8,9 @@
 //!   every `.Values.x.y` a template uses exists in `values.yaml`;
 //! - the security invariants: non-root fixed UID, read-only root file system, no privilege
 //!   escalation, all capabilities dropped, seccomp RuntimeDefault, no memory-backed volume, one
-//!   replica with the Recreate strategy, probes on /healthz and /readyz;
+//!   replica with the Recreate strategy unless `--read-only` (read replicas: several replicas, a
+//!   RollingUpdate, the workspace mounted read-only), probes on /healthz and /readyz (over HTTPS with
+//!   `--tls-cert`), TLS and certificate-bound tokens off by default in the charts' values;
 //! - the sizing rules: pod memory limit = BICRAFT_MEMORY_LIMIT + 64 MiB, BICRAFT_SCAN_THREADS =
 //!   CPU limit, terminationGracePeriodSeconds above --shutdown-grace, TMPDIR and
 //!   BICRAFT_SPILL_DIR on a disk-backed emptyDir with a size limit;
@@ -618,6 +620,43 @@ fn check_values(v: &Yaml, errors: &mut Vec<String>) {
         str_of(lookup(v, "spill.sizeLimit")).is_some_and(|s| quantity_mib(&s).is_some()),
         "spill.sizeLimit must be a size (e.g. 20Gi)",
     );
+    for k in [
+        "tls.secretName",
+        "tls.clientCa.secretName",
+        "tls.clientCa.configMapName",
+        "tls.clientCrl.secretName",
+        "tls.clientCrl.configMapName",
+        "tls.clientOcsp",
+    ] {
+        need(
+            str_of(lookup(v, k)).is_some_and(|s| s.is_empty()),
+            &format!("{k} must default to empty (TLS ends at the ingress by default)"),
+        );
+    }
+    need(
+        matches!(lookup(v, "auth.requireBoundTokens"), Some(Yaml::Boolean(false))),
+        "auth.requireBoundTokens must default to false",
+    );
+    need(
+        matches!(lookup(v, "tls.requireClientCert"), Some(Yaml::Boolean(false))),
+        "tls.requireClientCert must default to false",
+    );
+    // a release is one writable pod unless it is asked for read replicas
+    need(
+        matches!(lookup(v, "server.readOnly"), Some(Yaml::Boolean(false))),
+        "server.readOnly must default to false",
+    );
+    need(
+        int_of(lookup(v, "replicaCount")) == Some(1),
+        "replicaCount must default to 1",
+    );
+    need(
+        matches!(
+            lookup(v, "podDisruptionBudget.enabled"),
+            Some(Yaml::Boolean(false))
+        ),
+        "podDisruptionBudget.enabled must default to false",
+    );
 }
 
 /// Invariants the chart hard-codes (values cannot turn them off).
@@ -659,10 +698,87 @@ fn check_chart_templates(deployment: &str, helpers: &str, errors: &mut Vec<Strin
     {
         errors.push("deploy/helm/bicraft/templates/deployment.yaml: runAsNonRoot and seccomp must be set on the pod and the container".into());
     }
+    if deployment.contains("- --tls-cert") && deployment.matches(HTTP_PROBE).count() < 2 {
+        errors.push(
+            "deploy/helm/bicraft/templates/deployment.yaml: with --tls-cert, both probes must switch to scheme: HTTPS (plain HTTP is refused on a TLS port)".into(),
+        );
+    }
+    check_required_client_cert(deployment, helpers, errors);
+    check_read_replicas(deployment, helpers, errors);
     if !helpers.contains(&format!("add $limit {POD_MARGIN_MIB}")) {
         errors.push(format!(
             "deploy/helm/bicraft/templates/_helpers.tpl: the pod memory limit must be BICRAFT_MEMORY_LIMIT + {POD_MARGIN_MIB} MiB"
         ));
+    }
+}
+
+/// A probe on the server's port, switched to HTTPS with the server's TLS.
+const HTTP_PROBE: &str =
+    "port: http\n              {{- if .Values.tls.secretName }}\n              scheme: HTTPS";
+
+/// A required client certificate in the chart: kubelets present none, so with
+/// `tls.requireClientCert` both probes use the metrics port (HTTPS with `metrics.tls`), and the
+/// helpers refuse the value without `tls.clientCa` or without `metrics.enabled`.
+fn check_required_client_cert(deployment: &str, helpers: &str, errors: &mut Vec<String>) {
+    const METRICS_PROBE: &str = "{{- if .Values.tls.requireClientCert }}\n              port: metrics\n              {{- if .Values.metrics.tls }}\n              scheme: HTTPS";
+    if !deployment.contains("- --tls-require-client-cert") {
+        return;
+    }
+    if deployment.matches(METRICS_PROBE).count() < 2 {
+        errors.push(
+            "deploy/helm/bicraft/templates/deployment.yaml: with --tls-require-client-cert, both probes must use port: metrics (scheme: HTTPS with metrics.tls): kubelets present no client certificate".into(),
+        );
+    }
+    for rule in [
+        "and .Values.tls.requireClientCert (not (or $ca.secretName $ca.configMapName))",
+        "and .Values.tls.requireClientCert (not .Values.metrics.enabled)",
+    ] {
+        if !helpers.contains(rule) {
+            errors.push(format!(
+                "deploy/helm/bicraft/templates/_helpers.tpl: the refusal `{rule}` is missing (a required client certificate needs a client CA, and the probes the metrics port)"
+            ));
+        }
+    }
+}
+
+/// Read replicas in the chart: more than one replica, a RollingUpdate and the `--read-only` flag
+/// only inside `if .Values.server.readOnly` (with the workspace volume mounted read-only there), and
+/// the helpers refuse `replicaCount` above 1 without `server.readOnly`.
+fn check_read_replicas(deployment: &str, helpers: &str, errors: &mut Vec<String>) {
+    const D: &str = "deploy/helm/bicraft/templates/deployment.yaml";
+    const GUARD: &str = "if .Values.server.readOnly }}";
+    // each of these lines must sit in a `server.readOnly` block: the nearest `{{- if …` / `{{- else`
+    // / `{{- end` above it is the guard
+    for needed in [
+        "replicas: {{ int .Values.replicaCount }}",
+        "type: RollingUpdate",
+        "- --read-only",
+        "readOnly: true\n              {{- end }}\n            - name: tmp",
+    ] {
+        let first_line = needed.split("\n").next().unwrap_or(needed);
+        let Some(at) = deployment.find(needed) else {
+            errors.push(format!("{D}: `{first_line}` missing (read replicas)"));
+            continue;
+        };
+        let opened = deployment.get(..at).unwrap_or_default().lines().rev().find(|l| {
+            let t = l.trim_start();
+            t.starts_with("{{- if") || t.starts_with("{{- else") || t.starts_with("{{- end")
+        });
+        if !opened.is_some_and(|l| l.contains(GUARD)) {
+            errors.push(format!(
+                "{D}: `{first_line}` must be inside `{{{{- {GUARD}` (only read-only pods may share a volume)"
+            ));
+        }
+    }
+    for rule in [
+        "(gt (int .Values.replicaCount) 1) (not .Values.server.readOnly)",
+        "podDisruptionBudget.enabled (or (not .Values.server.readOnly)",
+    ] {
+        if !helpers.contains(rule) {
+            errors.push(format!(
+                "deploy/helm/bicraft/templates/_helpers.tpl: the refusal `{rule}` is missing (a writable workspace is one pod)"
+            ));
+        }
     }
 }
 
@@ -703,6 +819,10 @@ fn check_controller_values(v: &Yaml, errors: &mut Vec<String>) {
     need(
         lookup(v, "workspaces.egressProfiles").is_some_and(|y| y.as_hash().is_some_and(|h| h.is_empty())),
         "workspaces.egressProfiles must default to none (no egress by default)",
+    );
+    need(
+        matches!(lookup(v, "auth.requireBoundTokens"), Some(Yaml::Boolean(false))),
+        "auth.requireBoundTokens must default to false",
     );
     let default_class = str_of(lookup(v, "workspaces.defaultClass")).unwrap_or_default();
     match lookup(v, "workspaces.classes").and_then(Yaml::as_hash) {
@@ -861,11 +981,22 @@ pub fn check_manifest(
     }
     let mut err = |m: String| errors.push(format!("{rel}: {m}"));
     let spec = get(doc, "spec");
-    if int_of(spec.and_then(|s| get(s, "replicas"))) != Some(1) {
-        err("replicas must be 1 (one session per workspace volume)".into());
+    // read replicas (`--read-only`, nothing written) may share the volume and roll; a writable
+    // workspace is one pod, recreated
+    let read_only = container(doc).is_some_and(|c| c.args.iter().any(|a| a == "--read-only"));
+    let replicas = int_of(spec.and_then(|s| get(s, "replicas")));
+    if read_only {
+        if !replicas.is_some_and(|n| n >= 1) {
+            err("replicas must be at least 1".into());
+        }
+    } else if replicas != Some(1) {
+        err("replicas must be 1 (one session per workspace volume; read replicas need --read-only)".into());
     }
-    if str_of(lookup(doc, "spec.strategy.type")).as_deref() != Some("Recreate") {
-        err("strategy must be Recreate (never two pods on one volume)".into());
+    let strategy = str_of(lookup(doc, "spec.strategy.type"));
+    if !read_only && strategy.as_deref() != Some("Recreate") {
+        err(
+            "strategy must be Recreate (never two pods on one volume; read replicas need --read-only)".into(),
+        );
     }
     let pod = lookup(doc, "spec.template.spec").unwrap_or(&Yaml::Null);
     if !matches!(
@@ -934,6 +1065,30 @@ pub fn check_manifest(
             err(format!("`bicraft-cli serve` has no flag {a}"));
         }
         flags.insert(a.clone());
+    }
+    let has = |flag: &str| c.args.iter().any(|a| a == flag);
+    let first = containers.first().unwrap_or(&Yaml::Null);
+    if has("--tls-require-client-cert") {
+        // kubelets present no client certificate: the probes use the metrics listener, which
+        // speaks HTTPS only with --metrics-tls
+        let scheme = if has("--metrics-tls") { "HTTPS" } else { "HTTP" };
+        for probe in ["livenessProbe", "readinessProbe"] {
+            if str_of(lookup(first, &format!("{probe}.httpGet.port"))).as_deref() != Some("metrics")
+                || str_of(lookup(first, &format!("{probe}.httpGet.scheme"))).unwrap_or_else(|| "HTTP".into())
+                    != scheme
+            {
+                err(format!(
+                    "{probe}: --tls-require-client-cert needs port: metrics (scheme: {scheme})"
+                ));
+            }
+        }
+    } else if has("--tls-cert") {
+        // Plain HTTP is refused on a TLS port: the probes must speak HTTPS.
+        for probe in ["livenessProbe", "readinessProbe"] {
+            if str_of(lookup(first, &format!("{probe}.httpGet.scheme"))).as_deref() != Some("HTTPS") {
+                err(format!("{probe}: --tls-cert needs scheme: HTTPS"));
+            }
+        }
     }
     // Metrics on a port of their own, declared, and the pod IP they bind defined.
     if let Some(m) = arg_value(&c.args, "--metrics-listen") {
@@ -1328,6 +1483,230 @@ mod tests {
         ] {
             let e = manifest_errors(from, to);
             assert!(e.iter().any(|m| m.contains(why)), "{from} -> {to}: {e:?}");
+        }
+    }
+
+    /// Read replicas: several replicas and a RollingUpdate only with `--read-only`, in a plain
+    /// manifest and in the chart, whose values default to one writable pod.
+    #[test]
+    fn read_replicas_need_read_only() {
+        let text = std::fs::read_to_string(root().join("deploy/manifests/deployment.yaml")).unwrap();
+        let check = |t: &str| {
+            let docs = YamlLoader::load_from_str(t).unwrap();
+            let mut e = Vec::new();
+            check_manifest(
+                "d.yaml",
+                &docs[0],
+                &known_serve_flags(&root()),
+                &mut BTreeSet::new(),
+                &mut e,
+            );
+            e
+        };
+        let replicas = text.replacen("replicas: 1", "replicas: 3", 1).replacen(
+            "type: Recreate",
+            "type: RollingUpdate",
+            1,
+        );
+        let e = check(&replicas);
+        assert!(e.iter().any(|m| m.contains("replicas must be 1")), "{e:?}");
+        assert!(e.iter().any(|m| m.contains("Recreate")), "{e:?}");
+        let read_only = replicas.replacen(
+            "- --root\n            - /srv/bicraft",
+            "- --read-only\n            - --root\n            - /srv/bicraft",
+            1,
+        );
+        assert!(read_only.contains("- --read-only"));
+        assert!(check(&read_only).is_empty(), "{:?}", check(&read_only));
+        // the chart: the replica count and the rolling update stay behind server.readOnly
+        let read = |p: &str| std::fs::read_to_string(root().join(p)).unwrap();
+        let (d, h) = (
+            read("deploy/helm/bicraft/templates/deployment.yaml"),
+            read("deploy/helm/bicraft/templates/_helpers.tpl"),
+        );
+        let mut e = Vec::new();
+        check_read_replicas(&d, &h, &mut e);
+        assert!(e.is_empty(), "{e:?}");
+        let unguarded = d.replacen(
+            "  {{- if .Values.server.readOnly }}\n  # Read replicas",
+            "  {{- if true }}\n  # Read replicas",
+            1,
+        );
+        assert_ne!(unguarded, d);
+        let mut e = Vec::new();
+        check_read_replicas(&unguarded, &h, &mut e);
+        assert!(
+            e.iter()
+                .any(|m| m.contains("replicaCount") && m.contains("inside")),
+            "{e:?}"
+        );
+        let mut e = Vec::new();
+        check_read_replicas(
+            &d,
+            &h.replace("(not .Values.server.readOnly) -}}", "true -}}"),
+            &mut e,
+        );
+        assert!(e.iter().any(|m| m.contains("refusal")), "{e:?}");
+        let v = read("deploy/helm/bicraft/values.yaml");
+        for (from, to, why) in [
+            ("readOnly: false", "readOnly: true", "server.readOnly"),
+            ("replicaCount: 1", "replicaCount: 2", "replicaCount"),
+        ] {
+            assert!(v.contains(from), "{from}");
+            let mut e = Vec::new();
+            check_values(
+                &YamlLoader::load_from_str(&v.replacen(from, to, 1))
+                    .unwrap()
+                    .remove(0),
+                &mut e,
+            );
+            assert!(e.iter().any(|m| m.contains(why)), "{from} -> {to}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn tls_is_off_by_default_and_switches_the_probes() {
+        let read = |p: &str| std::fs::read_to_string(root().join(p)).unwrap();
+        let values = |text: &str| YamlLoader::load_from_str(text).unwrap().remove(0);
+        // values: TLS and bound tokens off by default, in both charts
+        let v = read("deploy/helm/bicraft/values.yaml");
+        let mut e = Vec::new();
+        check_values(&values(&v), &mut e);
+        assert!(e.is_empty(), "{e:?}");
+        for (from, to, why) in [
+            ("\n  secretName: \"\"", "\n  secretName: certs", "tls.secretName"),
+            (
+                "    configMapName: \"\"",
+                "    configMapName: ca",
+                "tls.clientCa.configMapName",
+            ),
+            (
+                "  clientCrl:\n    secretName: \"\"",
+                "  clientCrl:\n    secretName: crl",
+                "tls.clientCrl.secretName",
+            ),
+            ("  clientOcsp: \"\"", "  clientOcsp: require", "tls.clientOcsp"),
+            (
+                "requireBoundTokens: false",
+                "requireBoundTokens: true",
+                "requireBoundTokens",
+            ),
+            (
+                "requireClientCert: false",
+                "requireClientCert: true",
+                "tls.requireClientCert",
+            ),
+        ] {
+            assert!(v.contains(from), "{from}");
+            let mut e = Vec::new();
+            check_values(&values(&v.replacen(from, to, 1)), &mut e);
+            assert!(e.iter().any(|m| m.contains(why)), "{from} -> {to}: {e:?}");
+        }
+        let cv = read(&format!("{CTL}/values.yaml"));
+        let mut e = Vec::new();
+        check_controller_values(&values(&cv), &mut e);
+        assert!(e.is_empty(), "{e:?}");
+        let mut e = Vec::new();
+        check_controller_values(
+            &values(&cv.replacen("requireBoundTokens: false", "requireBoundTokens: true", 1)),
+            &mut e,
+        );
+        assert!(e.iter().any(|m| m.contains("requireBoundTokens")), "{e:?}");
+        // the chart: --tls-cert switches both probes to HTTPS
+        let (d, h) = (
+            read("deploy/helm/bicraft/templates/deployment.yaml"),
+            read("deploy/helm/bicraft/templates/_helpers.tpl"),
+        );
+        let mut e = Vec::new();
+        check_chart_templates(&d, &h, &mut e);
+        assert!(e.is_empty(), "{e:?}");
+        let mut e = Vec::new();
+        check_chart_templates(&d.replacen(HTTP_PROBE, "port: http", 1), &h, &mut e);
+        assert!(e.iter().any(|m| m.contains("scheme: HTTPS")), "{e:?}");
+        // a plain manifest with --tls-cert: HTTPS probes
+        let tls_args = "- --root\n            - /srv/bicraft";
+        let with_tls = "- --tls-cert\n            - /etc/bicraft/tls/tls.crt\n            - --tls-key\n            - /etc/bicraft/tls/tls.key\n            - --root\n            - /srv/bicraft";
+        let e = manifest_errors(tls_args, with_tls);
+        assert!(
+            e.iter()
+                .any(|m| m.contains("livenessProbe: --tls-cert needs scheme: HTTPS"))
+                && e.iter()
+                    .any(|m| m.contains("readinessProbe: --tls-cert needs scheme: HTTPS")),
+            "{e:?}"
+        );
+        let text = read("deploy/manifests/deployment.yaml")
+            .replacen(tls_args, with_tls, 1)
+            .replace(
+                "              port: http\n",
+                "              port: http\n              scheme: HTTPS\n",
+            );
+        let docs = YamlLoader::load_from_str(&text).unwrap();
+        let mut e = Vec::new();
+        check_manifest(
+            "d.yaml",
+            &docs[0],
+            &known_serve_flags(&root()),
+            &mut BTreeSet::new(),
+            &mut e,
+        );
+        assert!(e.is_empty(), "{e:?}");
+        // a required client certificate: the probes move to the metrics port
+        let with_req = "- --tls-cert\n            - /etc/bicraft/tls/tls.crt\n            - --tls-key\n            - /etc/bicraft/tls/tls.key\n            - --tls-client-ca\n            - /etc/bicraft/tls-client-ca/ca.crt\n            - --tls-require-client-cert\n            - --root\n            - /srv/bicraft";
+        let e = manifest_errors(tls_args, with_req);
+        assert!(
+            e.iter()
+                .any(|m| m.contains("livenessProbe: --tls-require-client-cert needs port: metrics")),
+            "{e:?}"
+        );
+        let text = read("deploy/manifests/deployment.yaml")
+            .replacen(tls_args, with_req, 1)
+            .replace("              port: http\n", "              port: metrics\n");
+        let docs = YamlLoader::load_from_str(&text).unwrap();
+        let mut e = Vec::new();
+        check_manifest(
+            "d.yaml",
+            &docs[0],
+            &known_serve_flags(&root()),
+            &mut BTreeSet::new(),
+            &mut e,
+        );
+        assert!(e.is_empty(), "{e:?}");
+    }
+
+    /// `tls.requireClientCert`: both probes on the metrics port, and the helpers' refusals.
+    #[test]
+    fn a_required_client_certificate_moves_the_probes_to_the_metrics_port() {
+        let read = |p: &str| std::fs::read_to_string(root().join(p)).unwrap();
+        let (d, h) = (
+            read("deploy/helm/bicraft/templates/deployment.yaml"),
+            read("deploy/helm/bicraft/templates/_helpers.tpl"),
+        );
+        let mut e = Vec::new();
+        check_chart_templates(&d, &h, &mut e);
+        assert!(e.is_empty(), "{e:?}");
+        let probe = "{{- if .Values.tls.requireClientCert }}\n              port: metrics";
+        assert_eq!(d.matches(probe).count(), 2);
+        let mut e = Vec::new();
+        check_chart_templates(
+            &d.replacen(
+                probe,
+                "{{- if .Values.tls.requireClientCert }}\n              port: http",
+                1,
+            ),
+            &h,
+            &mut e,
+        );
+        assert!(
+            e.iter().any(|m| m.contains("both probes must use port: metrics")),
+            "{e:?}"
+        );
+        for rule in [
+            "and .Values.tls.requireClientCert (not .Values.metrics.enabled)",
+            "and .Values.tls.requireClientCert (not (or $ca.secretName $ca.configMapName))",
+        ] {
+            let mut e = Vec::new();
+            check_chart_templates(&d, &h.replacen(rule, "and false", 1), &mut e);
+            assert!(e.iter().any(|m| m.contains(rule)), "{rule}: {e:?}");
         }
     }
 

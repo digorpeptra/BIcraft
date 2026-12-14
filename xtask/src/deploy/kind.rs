@@ -234,6 +234,9 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
          networkPolicy:\n  egressCidrs: [203.0.113.0/24]\n  cilium:\n    enabled: true\n    fqdns: [login.example.com, \"*.cloud.databricks.com\"]\n\
          databricks:\n  enabled: true\n  existingSecret: dbx\n\
          auth:\n  config:\n    json: '{\"acl\": []}'\n  oidc:\n    issuers: [https://login.example.com]\n\
+         \x20 requireBoundTokens: true\n  trustedProxy:\n    certHeader: X-Ssl-Client-S256\n\
+         tls:\n  secretName: bicraft-tls\n  clientCa:\n    configMapName: client-ca\n\
+         \x20 clientCrl:\n    secretName: client-crl\n\
          serviceAccount:\n  create: true\n",
     )?;
     tool("helm", &["lint", chart_s.as_str(), "--strict", "-f", &auth])?;
@@ -269,6 +272,21 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
         if !full.contains(kind) {
             return Err(format!("helm template with every option: {kind} missing"));
         }
+    }
+    for needed in [
+        "- --tls-cert",
+        "- --tls-client-ca",
+        "- --tls-client-crl",
+        "- --require-bound-tokens",
+        "- --proxy-cert-header",
+        "configMap:\n            name: client-ca",
+    ] {
+        if !full.contains(needed) {
+            return Err(format!("helm template with every option: `{needed}` missing"));
+        }
+    }
+    if full.matches("scheme: HTTPS").count() != 2 || rendered.contains("scheme: HTTPS") {
+        return Err("helm template: the probes must use HTTPS with tls.secretName only".into());
     }
     eprintln!("deploy kind-smoke: ok  helm lint --strict, helm template (defaults and every option)");
 

@@ -186,19 +186,21 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
                          [--auth-config FILE] [--public-url URL] [--allow-host HOST]...
                          [--oidc-issuer URL]... [--oidc-audience AUD]... [--oidc-scope SCOPE]...
                          [--api-tokens FILE] [--trusted-proxy CIDR]... [--proxy-user-header H]
-                         [--proxy-email-header H] [--proxy-groups-header H] [--grant SUBJECT=WORKSPACES]...
-                         [--reader-grant SUBJECT=WORKSPACES]...
+                         [--proxy-email-header H] [--proxy-groups-header H] [--proxy-cert-header H]
+                         [--require-bound-tokens] [--grant SUBJECT=WORKSPACES]... [--reader-grant SUBJECT=WORKSPACES]...
+                         [--tls-cert FILE --tls-key FILE [--tls-client-ca FILE [--tls-client-crl FILE]... [--tls-client-ocsp off|prefer|require] [--tls-require-client-cert]] [--metrics-tls]]
                          [--max-upload-bytes N] [--shutdown-grace SECS] [--idle-timeout SECS]
                          [--ready-memory-percent P] [--drain-on-stdin-close]
                          [--no-viewer] [--viewer-copies N] [--max-viewers N]
                          [--max-concurrent-reads N] [--max-views-per-user N] [--max-views N] [--view-idle SECS]
-                         [--recovery-dir DIR] [--allow-autosave]
+                         [--recovery-dir DIR] [--allow-autosave] [--read-only]
                          [--viewer-control [--viewer-control-file F]] [--local-offset ±HH:MM|MIN|UTC|machine]
                          (MCP over Streamable HTTP, revision 2026-07-28, at /w/<WORKSPACE>/mcp, one workspace
                          per subfolder of DIR, tool paths confined to it; loopback only unless an
                          authentication mode is configured: docs/auth.md; files at /w/<WORKSPACE>/files/,
                          the live viewer at /w/<WORKSPACE>/view/ (private views; readers see saved files),
                          --viewer-control: the UI control channel relayed to editors' app pages,
+                         --read-only: every caller a reader, nothing written (read replicas of one folder),
                          probes /healthz and /readyz, graceful drain on SIGTERM or Ctrl+C:
                          docs/web-deployment.md)
        bicraft-cli serve token create --name NAME [--role ROLE]... [--group GROUP]...

@@ -65,6 +65,10 @@ pub struct ProxyConfig {
     pub groups_header: Option<String>,
     /// Separator of the groups header (default `,`).
     pub groups_separator: String,
+    /// The header naming the client certificate's SHA-256 thumbprint when the proxy terminates
+    /// TLS with client certificates (default `X-Client-Cert-S256`; RFC 8705 bound tokens,
+    /// [`crate::binding`]).
+    pub cert_header: Option<String>,
 }
 
 impl ProxyConfig {
@@ -75,6 +79,7 @@ impl ProxyConfig {
             email_header: Some("X-Forwarded-Email".into()),
             groups_header: Some("X-Forwarded-Groups".into()),
             groups_separator: ",".into(),
+            cert_header: Some("X-Client-Cert-S256".into()),
         }
     }
 
@@ -100,11 +105,12 @@ impl ProxyConfig {
         Ok(())
     }
 
-    /// Every identity header name.
+    /// Every header name the proxy sets (identity and client certificate).
     pub fn header_names(&self) -> Vec<&str> {
         let mut v = vec![self.user_header.as_str()];
         v.extend(self.email_header.as_deref());
         v.extend(self.groups_header.as_deref());
+        v.extend(self.cert_header.as_deref());
         v
     }
 

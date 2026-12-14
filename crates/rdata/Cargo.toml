@@ -1,0 +1,21 @@
+[package]
+name = "bicraft-rdata"
+description = "Reader of R's .RData and .rds files, the data frames they hold (RData.FromBinary); part of BIcraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["r", "rdata", "rds", "power-query"]
+categories = ["parser-implementations"]
+
+[dependencies]
+# gzip-compressed files (R's default for `save` and `saveRDS`); already in the dependency tree
+# through `zip` and `bicraft-parquet`
+flate2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -332,18 +332,33 @@ impl Client {
         }
         let columns = result_columns(&self.host, &resp)?;
         let first = resp.get("result").cloned().unwrap_or(Value::Null);
+        // the statement's deadline bounds the reading of its chunks too
+        let in_time = || {
+            if Instant::now() >= deadline {
+                return Err(net(format!(
+                    "Databricks {}: the result was not read within {} s",
+                    self.host,
+                    self.settings.max_wait.as_secs()
+                )));
+            }
+            Ok(())
+        };
         let rows = collect_chunks(
             &self.host,
             first,
             max_rows,
             |next| {
+                in_time()?;
                 self.call(
                     Method::Get,
                     &format!("/api/2.0/sql/statements/{id}/result/chunks/{next}"),
                     None,
                 )
             },
-            |link| self.external(link),
+            |link| {
+                in_time()?;
+                self.external(link)
+            },
         )?;
         if let Ok(mut log) = self.log.lock() {
             let params: Vec<String> = st

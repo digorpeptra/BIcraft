@@ -8,8 +8,11 @@
 //! statements are answered too: `COM_STMT_PREPARE` counts every `?` of the text as a placeholder
 //! (a real server skips those inside quotes and comments), `COM_STMT_EXECUTE` notes the values
 //! bound and answers the script's result set with binary rows, each text cell written in its
-//! column type's binary form, and `COM_STMT_CLOSE` forgets the statement. No real MySQL is
-//! involved.
+//! column type's binary form, and `COM_STMT_CLOSE` forgets the statement. With
+//! [`Script::mariadb`] it greets as a MariaDB 10 server does (MariaDB's protocol documentation,
+//! *Connection*): a `5.5.5-` version, `CLIENT_MYSQL` cleared and MariaDB's own capabilities in the
+//! handshake's last four reserved bytes; a client asking for any of them, which the fake does not
+//! speak, is refused. No real MySQL or MariaDB is involved.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -148,6 +151,9 @@ pub struct Script {
     /// Never answer a liveness check: the connection stays open and silent, as a server that
     /// stopped answering without closing it.
     pub silent_checks: bool,
+    /// Greet as MariaDB 10.11 (version `5.5.5-10.11.6-MariaDB-…`, `CLIENT_MYSQL` cleared, MariaDB's
+    /// capabilities offered) and refuse a client that asks for a MariaDB capability.
+    pub mariadb: bool,
     pub answer: Answer,
 }
 
@@ -161,6 +167,7 @@ impl Script {
             switch: false,
             close_after: None,
             silent_checks: false,
+            mariadb: false,
             answer,
         }
     }
@@ -558,7 +565,39 @@ fn handshake(script: &Script) -> Vec<u8> {
         (false, m) => plugin_of(m),
         (true, _) => auth::CACHING_SHA2,
     };
-    greeting(script.tls, plugin)
+    if script.mariadb {
+        mariadb_greeting(script.tls, plugin)
+    } else {
+        greeting(script.tls, plugin)
+    }
+}
+
+/// MariaDB's own capabilities a MariaDB 10.11 server offers, in the handshake's extended part
+/// (bits 32 and up of MariaDB's flags: `MARIADB_CLIENT_PROGRESS`, `_STMT_BULK_OPERATIONS`,
+/// `_EXTENDED_METADATA`, `_CACHE_METADATA`).
+pub const MARIADB_EXTENDED: u32 = 1 | 1 << 2 | 1 << 3 | 1 << 4;
+
+/// A MariaDB 10.11 server's `Protocol::HandshakeV10`: as [`greeting`]'s, with the `5.5.5-` version
+/// prefix, `CLIENT_MYSQL` (MySQL's `CLIENT_LONG_PASSWORD`) cleared and [`MARIADB_EXTENDED`] in the
+/// last four of the ten reserved bytes.
+pub fn mariadb_greeting(tls: bool, plugin: &str) -> Vec<u8> {
+    let mut v = greeting(tls, plugin);
+    let version = b"8.4.0-bicraft-fake";
+    let mariadb = b"5.5.5-10.11.6-MariaDB-bicraft-fake";
+    v.splice(1..1 + version.len(), mariadb.iter().copied());
+    // the lower capability bytes follow the version, its NUL, the thread id, 8 nonce bytes and a
+    // filler
+    let at = 1 + mariadb.len() + 1 + 4 + 8 + 1;
+    if let Some(b) = v.get_mut(at) {
+        *b &= !(cap::LONG_PASSWORD as u8);
+    }
+    // then the collation, the status, the upper capabilities, the nonce length and 6 + 4 reserved
+    // bytes
+    let ext = at + 2 + 1 + 2 + 2 + 1 + 6;
+    if let Some(r) = v.get_mut(ext..ext + 4) {
+        r.copy_from_slice(&MARIADB_EXTENDED.to_le_bytes());
+    }
+    v
 }
 
 /// A `Protocol::HandshakeV10` offering `plugin`, with `CLIENT_SSL` when `tls`.
@@ -661,6 +700,11 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
         return Err(other("a short handshake response"));
     }
     let caps = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
+    // MariaDB: the client's own capabilities are the last four of the 23 reserved bytes
+    let extended = u32::from_le_bytes([resp[28], resp[29], resp[30], resp[31]]);
+    if script.mariadb && (caps & cap::LONG_PASSWORD != 0 || extended != 0) {
+        return Err(other("a MariaDB capability the fake does not speak"));
+    }
     let (user, rest) = cstr(&resp[32..]);
     // the answer's length: one byte (a length-encoded integer below 251 is the same byte)
     let n = usize::from(*rest.first().unwrap_or(&0));
@@ -668,7 +712,11 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
         rest.get(1..1 + n).unwrap_or_default().to_vec(),
         rest.get(1 + n..).unwrap_or_default(),
     );
-    let (database, rest) = cstr(rest);
+    let (database, rest) = if caps & cap::CONNECT_WITH_DB != 0 {
+        cstr(rest)
+    } else {
+        (String::new(), rest)
+    };
     let (client_plugin, _) = cstr(rest);
     note(seen, |s| {
         s.logins.push((user.clone(), database.clone(), encrypted, caps))

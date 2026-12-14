@@ -781,6 +781,63 @@ fn sparkline_points_share_the_visuals_x_range() {
     );
 }
 
+/// Power BI Desktop 2.160.1233.0 (2026-12-13, `oracle-gen charts`, page Spark;
+/// docs/formats/sparklines.md "Seen in Desktop"): a text X axis and a column sparkline place
+/// each point at its X on the X values of the whole visual, not spread over each cell. Full has
+/// the letters a to h, Mid only c, d and e: Mid's points stand where Full's c and e stand (slots 2
+/// and 4 of 8). Short's columns (days 20 to 28 of 0 to 59) stand in the second third of the cell.
+#[test]
+fn text_and_column_sparklines_share_the_visuals_x_values() {
+    let spans = |chart: &str, rows: Value| {
+        let mut v = sparkline_table_with(chart, json!(0.0));
+        v["data"]["rows"] = rows;
+        let (pm, t) = render(v, theme());
+        let run = |s: &str| t.iter().find(|r| r.text == s).unwrap().clone();
+        let (a, b, total) = (run("A"), run("B"), run("Total"));
+        let value_x = run("1").x as u32 + 20;
+        let span = |y0: f32, y1: f32| {
+            pixels_in(&pm, red, value_x, (y0 - 4.0) as u32, (y1 - 4.0) as u32)
+                .iter()
+                .fold((u32::MAX, 0), |(lo, hi), (x, _)| (lo.min(*x), hi.max(*x)))
+        };
+        (span(a.y, b.y), span(b.y, total.y))
+    };
+    let ys = [10.0, 50.0, 20.0, 60.0, 30.0, 70.0, 40.0, 80.0];
+    let letters = |l: &str| -> Vec<Value> {
+        l.chars()
+            .zip(ys)
+            .map(|(c, y)| json!([c.to_string(), y]))
+            .collect()
+    };
+    let (full, mid) = (letters("abcdefgh"), letters("cde"));
+    let rows = json!([["A", 1.0, {"sparkline": full}], ["B", 2.0, {"sparkline": mid}]]);
+    for chart in ["line", "column"] {
+        let ((f0, f1), (m0, m1)) = spans(chart, rows.clone());
+        assert!(f1 > f0 && m1 > m0, "{chart}: nothing drawn {f0}..{f1} {m0}..{m1}");
+        let at = |k: f32| f0 as f32 + (f1 - f0) as f32 * k / 7.0;
+        // Mid's c and e at Full's c and e (2/7 and 4/7 of the way), within a slot's fifth
+        let slot = (f1 - f0) as f32 / 7.0;
+        assert!(
+            (m0 as f32 - at(2.0)).abs() < slot * 0.6 && (m1 as f32 - at(4.0)).abs() < slot * 0.6,
+            "{chart}: Mid {m0}..{m1}, Full {f0}..{f1}"
+        );
+    }
+    let day = |i: i64| format!("2025-{:02}-{:02}T00:00:00", 1 + i / 31, 1 + i % 31);
+    let long: Vec<Value> = (0..59)
+        .map(|i| json!([day(i), 10.0 + (i % 2) as f64 * 40.0]))
+        .collect();
+    let short: Vec<Value> = (20..29)
+        .map(|i| json!([day(i), 10.0 + (i % 2) as f64 * 40.0]))
+        .collect();
+    let rows = json!([["A", 1.0, {"sparkline": long}], ["B", 2.0, {"sparkline": short}]]);
+    let ((l0, l1), (s0, s1)) = spans("column", rows);
+    let third = (l1 - l0) / 3;
+    assert!(
+        s0 > l0 + third && s1 < l1 - third,
+        "Short's columns {s0}..{s1} not in the second third of {l0}..{l1}"
+    );
+}
+
 /// The `markers` bits as Power BI Desktop 2.159.1231.0 writes and draws them
 /// (docs/formats/sparklines.md): 1 every point, 2 highest, 4 lowest, 8 first, 16 last,
 /// 32 negative, 128 isolated; without `markers` only isolated points are marked.

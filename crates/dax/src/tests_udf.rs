@@ -34,8 +34,14 @@ fn model() -> SemanticModel {
             {"name": "SumOf", "expression": "(c : COLUMNREF) => SUM(c)"},
             {"name": "Twice", "expression": "(m : MEASUREREF) => m * 2"},
             {"name": "Local.Nested", "expression": "(x) => AddTax(x) + 1"},
+            {"name": "CountAll", "expression": "(t : TABLEREF) => COUNTROWS(ALL(t))"},
+            {"name": "OnCal", "expression": "(k : CALENDARREF) => 1"},
+            {"name": "Named", "expression": "(r : ANYREF) => NAMEOF(r)"},
         ]),
     );
+    if let Some(t) = m.tables.first_mut() {
+        t.extra.insert("calendars".into(), json!([{"name": "Fiscal"}]));
+    }
     m
 }
 
@@ -150,6 +156,105 @@ fn checks_call_sites_arity_and_argument_kinds() {
     assert_eq!(codes("Twice(Sales[Amount])"), ["argument-type"]);
     // a variable may hold anything: not checked
     assert!(codes("VAR t = Sales RETURN RowsOf(t)").is_empty());
+}
+
+/// G97: a reference parameter takes a reference of its kind written as such, never an
+/// expression, whatever the expression returns.
+#[test]
+fn reference_parameters_take_only_references_of_their_kind() {
+    for (call, ok) in [
+        // ColumnRef: a column, not a measure, a table, a calendar or an expression
+        ("SumOf(Sales[Amount])", true),
+        ("SumOf([Qty])", true),
+        ("SumOf(Sales[Amount] * 2)", false),
+        ("SumOf(IF(TRUE(), Sales[Amount]))", false),
+        ("SumOf(SELECTEDVALUE(Sales[Amount]))", false),
+        ("SumOf(AddTax(1))", false),
+        ("SumOf(Sales)", false),
+        ("SumOf(Fiscal)", false),
+        // MeasureRef: a measure only
+        ("Twice([Total])", true),
+        ("Twice(Sales[Total])", true),
+        ("Twice(CALCULATE([Total]))", false),
+        ("Twice(1)", false),
+        ("Twice(Sales)", false),
+        // TableRef: a table name, not a table expression
+        ("CountAll(Sales)", true),
+        ("CountAll('Sales')", true),
+        ("CountAll(FILTER(Sales, Sales[Qty] > 1))", false),
+        ("CountAll(CALCULATETABLE(Sales))", false),
+        ("CountAll({1})", false),
+        ("CountAll(Sales[Amount])", false),
+        // CalendarRef: a calendar of the model
+        ("OnCal(Fiscal)", true),
+        ("OnCal(Sales)", false),
+        ("OnCal(Sales[Amount])", false),
+        // AnyRef: any of the four, never an expression
+        ("Named(Sales[Amount])", true),
+        ("Named([Total])", true),
+        ("Named(Sales)", true),
+        ("Named(Fiscal)", true),
+        ("Named(IF(TRUE(), Sales[Amount]))", false),
+        ("Named(FILTER(Sales, TRUE()))", false),
+        ("Named(\"x\")", false),
+        // a variable (or a parameter passed on, inside a body) is not checked
+        ("VAR c = 1 RETURN SumOf(c)", true),
+    ] {
+        let got = codes(call);
+        if ok {
+            assert!(got.is_empty(), "{call}: {got:?}");
+        } else {
+            assert_eq!(got, ["argument-type"], "{call}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_reference_says_what_the_parameter_takes_and_what_it_got() {
+    let m = model();
+    let v = validate(
+        "SumOf(IF(TRUE(), Sales[Amount]))",
+        &Context {
+            model: Some(&m),
+            table: Some("Sales"),
+        },
+    );
+    let d = v.diagnostics.first().unwrap();
+    assert!(d.message.contains("`c`"), "{}", d.message);
+    assert!(d.message.contains("column reference"), "{}", d.message);
+    assert!(d.message.contains("expression"), "{}", d.message);
+}
+
+#[test]
+fn reference_parameters_are_parsed_as_expr_and_refuse_val() {
+    let s = parse_function(
+        "(a : AnyRef, k : CalendarRef, c : columnref, m : MEASUREREF EXPR, t : TableRef) => 1",
+    )
+    .unwrap();
+    let kinds: Vec<(&str, &str)> = s
+        .params
+        .iter()
+        .map(|p| (p.kind.as_str(), p.mode.as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("ANYREF", "EXPR"),
+            ("CALENDARREF", "EXPR"),
+            ("COLUMNREF", "EXPR"),
+            ("MEASUREREF", "EXPR"),
+            ("TABLEREF", "EXPR"),
+        ]
+    );
+    let m = model();
+    assert!(validate_function("F", "(c : COLUMNREF) => CALCULATE(SUM(c), ALL(c))", Some(&m)).valid);
+    for bad in [
+        "(c : COLUMNREF VAL) => 1",
+        "(c : COLUMNREF INT64) => 1",
+        "(c : COLUMNREFS) => 1",
+    ] {
+        assert!(!validate_function("F", bad, Some(&m)).valid, "{bad}");
+    }
 }
 
 #[test]

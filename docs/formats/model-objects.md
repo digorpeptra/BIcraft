@@ -118,7 +118,7 @@ nothing (no filter, no permission) goes. TMDL writes them as `tablePermission T`
 | Rule (Learn) | BIcraft |
 |---|---|
 | "Table-level security cannot be set for a model if it breaks a relationship chain" | `metadata_permission: none` on a table related to two or more other tables is refused |
-| Measures that reference a secured table or column are restricted | Under View as, reading the object fails, so a measure that reads it fails too |
+| Measures that reference a secured table or column are restricted | Under View as, reading the object fails, so a measure that reads it fails too; under View as and the server's model roles the `INFO` functions (and, for model roles, the snapshot's model part) leave out the secured objects and the measures that read them, directly or not (`role_metadata.rs`) |
 | A visual using a secured object shows the message of a missing object | Under View as the visual's error reads "cannot find column 'T'[C] (object-level security)" |
 | RLS and OLS cannot be combined from different roles (an error at query time) | View as with a role that filters rows and another that secures objects fails every read |
 | Relationships that reference a secured column work when its table is not secured | **Not followed**: under View as a relationship whose key column is secured fails (it fails closed) |
@@ -269,7 +269,7 @@ each visual's query into the source's language; BIcraft does not generate SQL fr
 |---|---|
 | Which tables | A table whose every partition is DirectQuery, with one Power Query partition whose query (or the queries it reads) calls only allowed connectors; else the reason names the connector to allow |
 | The query | The table's M query, wrapped: `Table.SelectColumns` of the model's data columns, then, for a visual, `Table.SelectRows` with the conditions it may send; query folding ([data-sources.md](data-sources.md) "Query folding") turns them into the source query where it can, and the rest runs locally. A model column the query does not name exactly drops the selection (one more request) |
-| Filters sent | Only when they cannot change the answer: conjuncts of the visual's report, page, visual and slicer filters on one column of the table: a whole-number column (`=`, `<`, `<=`, `>`, `>=`, lists as `List.Contains`), a date column with whole days (the same, as `#date`), a logical column (`= TRUE`), whose source column has that type (a `Table.FirstN(query, 0)` request reads the types), that drop blank rows as DAX does (DAX compares blank as 0 or FALSE, M as null: `= 0`, `>= 0`, `< 1`… are not sent); in a visual whose measures (read from its JSON and followed through `[Name]` references) call nothing that removes or replaces filters (`CALCULATE`, `ALL*`, `REMOVEFILTERS`, `KEEPFILTERS`, `USERELATIONSHIP`, `CROSSFILTER`, `TREATAS`, `LOOKUPVALUE`, `RELATEDTABLE`, window functions, `RANKX`, time intelligence); without calculation groups, View as, calculated columns on the table or calculated columns and tables whose text names it. A condition on a text column (any operator DAX applies to text: `=`, `<>`, `contains`, `starts_with`, lists, `OR`s of them) is sent as a list of the source's own values: BIcraft reads the column's distinct values with a folded grouping (at most 100 000), keeps each value whose text as the model stores it (trailing spaces and control characters removed), or any value the model stores as the same text (the culture's text identity, case-insensitive in English), satisfies the condition, and sends `List.Contains` of those exact values (at most 1 000; not sent when the condition keeps blanks). The source then compares exactly, so its collation never decides: on Snowflake and Databricks a text column folds only with a binary collation, on SQL Server only with a `BIN`/`BIN2` one (exact but for trailing spaces, which the model drops too); a case- or accent-insensitive SQL Server column is not sent and the condition is applied locally. Texts are always bound parameters (SQL Server: escaped `N'…'` literals), never written into a statement |
+| Filters sent | Only when they cannot change the answer: conjuncts of the visual's report, page, visual and slicer filters on one column of the table: a whole-number column (`=`, `<`, `<=`, `>`, `>=`, lists as `List.Contains`), a date column with whole days (the same, as `#date`), a logical column (`= TRUE`), whose source column has that type (a `Table.FirstN(query, 0)` request reads the types), that drop blank rows as DAX does (DAX compares blank as 0 or FALSE, M as null: `= 0`, `>= 0`, `< 1`… are not sent); in a visual whose measures (read from its JSON and followed through `[Name]` references) call nothing that removes or replaces filters (`CALCULATE`, `ALL*`, `REMOVEFILTERS`, `KEEPFILTERS`, `USERELATIONSHIP`, `CROSSFILTER`, `TREATAS`, `LOOKUPVALUE`, `RELATEDTABLE`, window functions, `RANKX`, time intelligence); without calculation groups, View as, calculated columns on the table or calculated columns and tables whose text names it. A condition on a text column (any operator DAX applies to text: `=`, `<>`, `contains`, `starts_with`, lists, `OR`s of them) is sent as a list of the source's own values: BIcraft reads the column's distinct values with a folded grouping (at most 100 000), keeps each value whose text as the model stores it (trailing spaces and control characters removed), or any value the model stores as the same text (the culture's text identity, case-insensitive in English), satisfies the condition, and sends `List.Contains` of those exact values (at most 1 000; since 2026-12-13, when there are more or the condition keeps blanks, the values it drops instead, `c <> 'v' AND …` with `c IS NOT NULL` unless blanks are kept, at most 100, else the runs of the values it keeps in the source's binary order, `(c >= 'first' AND c <= 'last') OR …` with `OR c IS NULL` when blanks are kept, at most 64, *Text conditions* below). The source then compares exactly, so its collation never decides: a column of a binary collation as it is (SQL Server `BIN`/`BIN2`, MySQL `utf8mb4_bin`, Databricks `UTF8_BINARY_RTRIM`: exact but for trailing spaces, which the model drops too), and since 2026-12-13 a case- or accent-insensitive SQL Server, MySQL utf8mb4, Snowflake or Databricks column under the explicit binary collation of *Text conditions* below, written on the column in the distinct values' `GROUP BY` and in the `WHERE` list (`WHERE c COLLATE Latin1_General_100_BIN2 IN (N'East', N'east')`): the list holds every source variant of each value the model keeps (`East`, `east`, `EAST` for the model's `East`), so the source keeps exactly the rows the model's comparison keeps. A condition whose variants cannot be listed, dropped or written as runs (or whose distinct values are not read) is not sent and is applied locally. Texts are always bound parameters (SQL Server: escaped `N'…'` literals), never written into a statement |
 | Aggregations sent (2026-12-01) | A visual whose values are only implicit `Sum`, `Min`, `Max`, `Avg`, `CountNonNull` (not text) and distinct `Count` of the table's columns and measures that are exactly `SUM`, `MIN`, `MAX`, `COUNT`, `COUNTA` (not text), `AVERAGE` of a column or `COUNTROWS` / `DISTINCTCOUNT` of the table, or an iterator `SUMX`, `AVERAGEX`, `MINX`, `MAXX` or `COUNTX` of the table over one of its columns (read as `SUM`, `AVERAGE`, …) or, of the table or of a `FILTER` of it, over a row expression the source computes as DAX does (2026-12-03 for products of the table's columns, 2026-12-08 for sums, differences, constants, `RELATED` and `FILTER`, 2026-12-09 for `\|\|`, `NOT`, `IF`, `SWITCH`, `DIVIDE` and `/` by a constant, G141: see "Iterators sent to the source" below), whose fields and filters (conditions only, no measure filter or top N) read that one table, gets groups from the source instead of rows: the M query is wrapped in a `Table.Group` keyed by the visual's columns, their sort-by columns, the filtered columns and the distinct-counted columns, with `List.Sum`, `List.Min`, `List.Max`, `List.NonNullCount` and `Table.RowCount` aggregates (an iterator's row expression as the same list functions of `Table.TransformRows(_, each …)`, its hidden column a whole number, a Currency or a double as DAX types the values, a count of 0 blank, `AVERAGEX` as the summed sum over the summed count), which folds into a `GROUP BY` (data-sources.md "Query folding"). The visual runs on a state of its own over a copy of the model whose table holds the groups: an implicit aggregate's column holds the groups' sums, minimums or maximums; a measure reads a hidden column (`COUNTROWS` and counts summed, a count of 0 blank, `AVERAGE` as the summed sum over the summed count), so totals and subtotals stay exact; an implicit `Avg` or `CountNonNull` field is answered by a hidden measure of the same form, the field keeping its name, kind and type. **Joined dimensions:** the fact is the table the visual's aggregations and measures read; a column of another table (in a field, a sort-by column or a filter) is allowed when that table is a DirectQuery or Dual table of the same connection (same connector function and arguments) on the one side of the only active relationship between the two, many-to-one, single direction, on whole-number columns, the fact's column not itself grouped. The dimension's M query, with `[key] <> null` and the filters on it that can be sent, is joined with `Table.NestedJoin` (`JoinKind.LeftOuter`) and `Table.ExpandTableColumn`, which fold into a `LEFT JOIN` in the same statement (data-sources.md), and its key and columns become group keys. In the model copy, the dimension holds one row per key the groups name and the fact's relationship column holds the joined key, so an order of no known customer goes to the blank row as with the rows; the dimension's key must hold each non-null value once at the source (checked before the first join with two folded queries, the count of its non-null rows and its distinct non-null keys, kept for the session): a key held twice would repeat the fact's rows in the join while DAX relates a fact row to every dimension row of its key, so such a dimension leaves the visual on the rows; a Dual dimension is read from the source with its fact (its imported rows are used when it is read alone). Only when the whole query folds (checked with `folding::probe`, kept for the session); otherwise, and for any other visual (a median, a column both grouped and summed, a dimension not joined as above, `CALCULATE`, sparklines, visual calculations, conditional formatting, show-value-as, field parameters, error bars, calculation groups, View as, calculated columns on or over the table, a measure with a dynamic format string), the rows are read as below. Filters that can be sent go in the same query's `WHERE` |
 | Evaluation | DAX runs over the rows returned as over imported rows. A visual with filters sent runs on an evaluation state of its own, whose table holds just those rows, so no cache of the session keeps partial rows; every other visual and every `dax.evaluate` reads the whole table |
 | Columns read (2026-12-03) | A visual answered from the rows reads only the columns it can reach: those its fields, filters, sort and hierarchies name, those named in the DAX of the measures it reaches (followed through `[Name]`), of every calculated column, calculation group and role filter, the relationships' keys and the sort-by columns (at least one column per table). They go in the query's `Table.SelectColumns`, so the source's `SELECT` names just them. The visual runs on a state of its own whose tables hold those columns; if its evaluation still reaches a column not read, it runs again over the whole table. Every other `dax.evaluate` reads every column |
@@ -317,17 +317,18 @@ rows. The DAX rule is the engine's (`crates/engine/src/preview_eval.rs`, the Cur
 | Part | DAX rule | Sent as | Kept on the rows |
 |---|---|---|---|
 | `t[c]`, `[c]` | a whole number, double or Currency column of `t` (`[c]` only when no measure has that name) | the column; whole numbers cast to `bigint` / `SIGNED` (Snowflake: as they are; SQL Server `bigint`; Databricks `DECIMAL(38,0)`), every column to `double precision` (Snowflake and Databricks `DOUBLE`, SQL Server `float`; MySQL: a product from `1e0`) when the value has a double | text, dates, logical columns |
-| `RELATED(d[c])` | the column of `d`'s row the fact row relates to, blank when none | the column joined from `d` (`LEFT JOIN`, `d` joined once even when the visual also reads it; not a group key when only `RELATED` reads it) | `d` not a DirectQuery or Dual table of the same connection, not on the one side of the only active, single-direction, many-to-one relationship on whole numbers, or a key held twice |
+| `RELATED(d[c])` | the column of `d`'s row the fact row relates to, blank when none (also when a row is missing at any step of a chain of relationships) | the column joined from `d` (`LEFT JOIN`, `d` joined once even when the visual also reads it; not a group key when only `RELATED` reads it); since 2026-12-12 also a `d` reached through middle tables (fact → `m1` → … → `d`, each step such a relationship, at most 5 steps): each table joined after the one before it, on that table's joined column (`LEFT JOIN … ON m_column = d_key`), so a fact row whose row at any step is missing reads NULL | `d` not a DirectQuery or Dual table of the same connection, not on the one side of the only active, single-direction, many-to-one relationship on whole numbers, or a key held twice; through middle tables, also another path between the fact and `d` through relationships active or not, in either direction (a relationship between the fact and `d`, two middle tables that both link them, a shorter or longer second chain: an ambiguous path), a step inactive, both-direction or many-to-many, or more than 5 steps |
 | a constant | a whole number (below 2^53), or a double | `(2)` (SQL Server `CAST(2 AS bigint)`, Databricks `CAST(2 AS DECIMAL(38,0))`); a double `CAST(2.5 AS double precision)` / `2.5e0` (Snowflake and Databricks `CAST(2.5e0 AS DOUBLE)`, SQL Server `float`) | a double in a condition |
 | `-a` | blank for blank | `(-a)` | |
 | `a * b` | blank when either side is; whole × whole whole, × double double, Currency × whole Currency (exact); Currency × double a Currency: the double of its ten-thousandths times the double, rounded half away from zero (2026-12-10); Currency × Currency a double | `a * b` (NULL when either is); Currency × double as *Currency arithmetic* below; Currency × Currency as the product of their doubles (*Currency arithmetic*) | a rounding within another (`a / 2 * p`); a product whose Currency is past 900 719 925 474 or whose ten-thousandths pass 2^52 on some row (*Guards* below) |
 | `a + b`, `a - b` (chains flattened: `a - (b + c)` is `a - b - c`) | blank only when every term is; a blank term counts as 0; whole + whole whole, + double double, Currency + whole or Currency Currency (exact) | `CASE WHEN a IS NULL AND b IS NULL THEN NULL ELSE COALESCE(a, 0) + COALESCE(-b, 0) END` | Currency + double: the evaluator types it by the double's values (one holding a whole number adds to the Currency exactly, another gives a double), which no static type at the source follows |
-| `a / b` (2026-12-09 by a constant, 2026-12-10 by a column or an expression) | a double; blank for a blank `a`; a value divided by a blank or 0 is an infinity (NaN for 0 / 0); a Currency divided by a whole number or a double a Currency, rounded (*Currency arithmetic*); a number divided by a Currency, or Currency by Currency, a double | `(1.0 * (a) / n)` by a constant other than 0, else `(1.0 * (a) / NULLIF(b, 0))`, the double 1.0 first so no source divides whole numbers (PostgreSQL and SQL Server truncate, MySQL and Snowflake give a decimal); a value divided by a blank or 0 is counted by the guard (*Guards* below) | `a / 0`; a visual with a row that divides a value by a blank or 0 (SQL has no infinity on every source: PostgreSQL and SQL Server fail on 0, MySQL and Spark give NULL), with a Currency past 900 719 925 474, or a rounded quotient past 2^52 ten-thousandths (*Guards*) |
-| `DIVIDE(x, y)`, `DIVIDE(x, y, a)` (2026-12-09; Currency 2026-12-10) | blank (or `a`) when `y` is blank or 0; else blank for a blank `x`; else `x / y`, typed as `/` | `(1.0 * (x) / NULLIF(y, 0))` (NULL for a NULL or 0 `y`, and for a NULL `x`), a Currency `x` as for `/`; with `a`, `CASE WHEN COALESCE(y, 0) = 0 THEN a ELSE … END` | an `a` of another kind than the quotient beside a Currency, as for `IF` |
-| `IF(c, v)`, `IF(c, v, w)` (2026-12-09) | `c` true: `v`; else `w`, blank without it; a blank condition is false | `CASE WHEN c THEN v END`, `CASE WHEN c THEN v ELSE w END` (the conditions below are never NULL) | `c` not one of the conditions below (a number, text); a Currency `v` or `w` beside a value of another kind: each row keeps its branch's type in the evaluator, whose iterator over rows that take the Currency branch only is a Currency (`AVERAGEX` rounded to 4 places) and over rows that mix the branches a double, so a group's type depends on its rows, which a column of the source cannot follow (whole numbers with doubles are sent) |
-| `SWITCH(TRUE(), c1, v1, …, e)`, `SWITCH(x, n1, v1, …, e)` (2026-12-09) | the first arm whose condition is true, or whose `n` equals `x` (a blank `x` matches no number), else `e`, blank without it | a chain of `CASE WHEN`, each arm of `SWITCH(x, …)` as `x IN (n)` | arms that are not whole numbers (`BLANK()`, text, doubles); a Currency value beside a value of another kind, as for `IF` |
-| `x = n`, `<>`, `<`, `<=`, `>`, `>=` in `FILTER` | a blank compares as 0 | `COALESCE(x, 0) op n` (SQL Server and Databricks with `x`'s columns and the constants cast as in a value) | a constant that is not a whole number; text (see *Text conditions* below); `==` |
-| `x IN {n1, n2}` | strict: a blank matches no number | `x IN (n1, n2)` (NULL matches nothing); under a `NOT`, `(x IS NOT NULL AND x IN (n1, n2))`, so `NOT` of a blank's list is true as in DAX (SQL's `NOT (NULL IN (…))` is NULL, which `CASE WHEN` takes as false) | a list with `BLANK()`, text or tuples |
+| `a / b` (2026-12-09 by a constant, 2026-12-10 by a column or an expression) | a double; blank for a blank `a`; a value divided by a blank or 0 is an infinity (NaN for 0 / 0); a Currency divided by a whole number or a double a Currency, rounded (*Currency arithmetic*); a number divided by a Currency, or Currency by Currency, a double | `(1.0 * (a) / n)` by a constant other than 0, else `(1.0 * (a) / NULLIF(b, 0))`, the double 1.0 first so no source divides whole numbers (PostgreSQL and SQL Server truncate, MySQL and Snowflake give a decimal); a value divided by a blank or 0 is counted by sign (*Infinities* below, 2026-12-12) or by the guard (*Guards* below) | `a / 0`; a visual with a row that divides a value by a blank or 0 where the quotient is a part of the row's value, its dividend a Currency (DAX fails) or its divisor a double or negated (its 0 may be -0, which gives the opposite infinity; no source's SQL shows a zero's sign), or a `MINX` / `MAXX` with a 0 / 0 (SQL has no infinity on every source: PostgreSQL and SQL Server fail on 0, MySQL and Spark give NULL); a Currency past 900 719 925 474, or a rounded quotient past 2^52 ten-thousandths (*Guards*) |
+| `DIVIDE(x, y)`, `DIVIDE(x, y, a)` (2026-12-09; Currency 2026-12-10) | blank (or `a`) when `y` is blank or 0; else blank for a blank `x`; else `x / y`, typed as `/` | `(1.0 * (x) / NULLIF(y, 0))` (NULL for a NULL or 0 `y`, and for a NULL `x`), a Currency `x` as for `/`; with `a`, `CASE WHEN COALESCE(y, 0) = 0 THEN a ELSE … END`; an `a` of another kind than the quotient beside a Currency as *Mixed kinds* below (2026-12-12) | such an `a` within a part of the value, as for `IF` |
+| `IF(c, v)`, `IF(c, v, w)` (2026-12-09) | `c` true: `v`; else `w`, blank without it; a blank condition is false; each row keeps its branch's type | `CASE WHEN c THEN v END`, `CASE WHEN c THEN v ELSE w END` (the conditions below are never NULL); a Currency `v` or `w` beside a value of another kind as *Mixed kinds* below (2026-12-12) | `c` not one of the conditions below (a number, text); a Currency beside another kind within a part of the value (`IF(…) + 1`), negated, or in `MINX` / `MAXX` (*Mixed kinds*) |
+| `SWITCH(TRUE(), c1, v1, …, e)`, `SWITCH(x, n1, v1, …, e)` (2026-12-09) | the first arm whose condition is true, or whose `n` equals `x` (a blank `x` matches no number), else `e`, blank without it | a chain of `CASE WHEN`, each arm of `SWITCH(x, …)` as `x IN (n)` | arms that are not whole numbers (`BLANK()`, text, doubles); a Currency value beside a value of another kind where `IF` keeps it |
+| `x = n`, `<>`, `<`, `<=`, `>`, `>=` in `FILTER` | a blank compares as 0 | `COALESCE(x, 0) op n` (SQL Server and Databricks with `x`'s columns and the constants cast as in a value) | a constant that is not a whole number; `==` of numbers |
+| `t[c] = "x"`, `==`, `<>`, `<`, `<=`, `>`, `>=`, `t[c] IN {"x", "y"}` (2026-12-12; `RELATED(d[c])` too, 2026-12-13) | DAX's text comparison (*Text conditions* below) | `c IN (…)` of the source's values of `c` the evaluator keeps, or `NOT (c IS NOT NULL AND c IN (…))` of those it drops when a blank is kept; since 2026-12-13 the other side when it is shorter, or the runs of either side in the source's binary order as ranges (*Text conditions*) | a column the source does not compare exactly even under an explicit binary collation (a MySQL column outside utf8mb4 or whose collation is unknown, a SQL Server `char` / `varchar` in a code page other than 1252 or UTF-8); lists of both sides and their runs past the 32 parts of a row expression, runs some order of the source would cut (Amazon Redshift: no ranges); since 2026-12-13 two text columns compared with each other are sent as their ranks (*Text conditions*) |
+| `x IN {n1, n2}` | strict: a blank matches no number | `x IN (n1, n2)` (NULL matches nothing); under a `NOT`, `(x IS NOT NULL AND x IN (n1, n2))`, so `NOT` of a blank's list is true as in DAX (SQL's `NOT (NULL IN (…))` is NULL, which `CASE WHEN` takes as false) | a list with `BLANK()` or tuples |
 | `&&`, `AND(a, b)`; `\|\|`, `OR(a, b)`, `NOT(a)`, `NOT a` (2026-12-09 for the last three) | both; either; the opposite (each side a comparison or a list, never blank) | `AND`; `OR`; `NOT` (every condition is two-valued: comparisons of `COALESCE`d sides, lists as above) | a side that is not a comparison, a list or one of these |
 | `SUMX` … `COUNTX` | blanks skipped; `COUNTX` counts the values that are not blank, a count of 0 blank; `AVERAGEX` their sum over their count | `SUM`, `MIN`, `MAX`, `COUNT` of the value (PostgreSQL and MySQL: `CAST(SUM(…) AS bigint)` for whole numbers; SQL Server `COUNT_BIG`) | `PRODUCTX`, `MEDIANX`, … |
 
@@ -349,6 +350,27 @@ Currency values. The M carrying it is `Currency.From(Number.RoundAwayFromZero(Do
 10000) * d) / 10000)` (`RowExpr::Round` of `RowExpr::Units`). A rounding within another one
 keeps the rows (its SQL writes its operand four times).
 
+*Mixed kinds* (2026-12-12). `IF` / `SWITCH` branches and `DIVIDE`'s alternate and quotient
+that mix a Currency with a whole number or a double give each row its branch's type in the
+evaluator, and `iterate_agg` (`crates/engine/src/preview_eval.rs`) sums or averages the values
+as a Currency (an exact sum; an average rounded half away from zero to 4 places) only when every
+value of the group is a Currency, and as doubles of every value otherwise (a Currency taken as
+its ten-thousandths over 10 000.0). Where those branches are the row's value (the iterator's, or
+a branch of a branch of it), the row expression is bound twice: every row's value as a double,
+the Currency branches as the double of their ten-thousandths over 10 000 (as `/` by a Currency
+does, their range guarded, a rounding's own guards bounding it already), and the Currency rows'
+value alone, the other branches blank (`if not c then v else null` for a blank first branch).
+The grouped query sums and counts both, and the measure on the groups is `IF(SUM(count of
+all) > SUM(count of the Currency rows), SUM(doubles), SUM(Currency))` for `SUMX`, the same
+with each divided by the count of all for `AVERAGEX` (`COUNTX` counts every value as before),
+so a group, a subtotal or a total of Currency values only gets the exact Currency sum or the
+rounded average and any other one the double's. Kept on the rows: a mix within a part of the
+value (`IF(…) + 1`, `x * IF(…)`, `DIVIDE(IF(…), 2)`), whose operation would then depend on each
+row's type; a negated mix (the evaluator's `-` of a Currency 0 is +0, the source's double -0);
+`MINX` / `MAXX` of a mix, whose result keeps the winning row's type in the evaluator, which no
+column of the groups follows. Double sums keep the source's order of additions, as every double
+sum sent does.
+
 *Guards* (2026-12-10). A row expression may carry a guard: the M of a row expression that is 1
 for a row the source would not compute as DAX does, sent as a hidden `COUNT(CASE WHEN … THEN 1
 END)` in the same grouped query; when any group counts one, the visual reads the rows. A guard
@@ -362,18 +384,175 @@ earlier `SWITCH` arms not matching and the arm's matching, a `DIVIDE`'s blank or
 its alternate; so `IF(b <> 0, a / b)` and `SUMX(FILTER(t, b <> 0), a / b)` count no row. A
 visual whose guarded rows exist sends the grouped query and then reads the rows.
 
-*Text conditions* (checked 2026-12-09) keep the rows on every source. DAX's `=` on text
-(BIcraft's evaluator, `cmp_text` in `crates/engine/src/preview_eval.rs`) compares the strings
-lowered character by character with Unicode's full lower-case mapping, so it ignores case,
-keeps accents (`é` is not `e`), counts a blank as `""` and keeps trailing spaces; the Kelvin
-sign `K` (U+212A) lowers to `k`, so it equals `k`. No source compares that way in SQL it can be
-sent without knowing the column's collation: PostgreSQL's `LOWER` follows the database's
-locale (ASCII only under `C`), and `char(n)` drops trailing spaces when converted to text;
-MySQL's default collation (`utf8mb4_0900_ai_ci`) ignores accents, its `PAD SPACE` collations
-trailing spaces, and its `LOWER` lowers `İ` to `i`; SQL Server's `=` ignores trailing spaces
-under every collation; Snowflake and Databricks columns may carry a case-insensitive collation
-(`COLLATE 'en-ci'`, `UTF8_LCASE`). A sound fold would need the collation of each column read
-from the source and an ASCII-only lowering per dialect; it is left.
+*Infinities* (2026-12-12). DAX divides a value that is not blank by a blank or 0 into +∞ or -∞
+by its sign, and 0 by 0 into NaN (`/` in `crates/engine/src/preview_eval.rs`: the IEEE quotient,
+a blank divisor +0); SQL Server and MySQL have no infinity, and the others' NaN orders unlike the
+evaluator's, so the source never computes one. Where the quotient is the row's value (the
+iterator's value, an `IF` / `SWITCH` branch of it or a `DIVIDE` alternate, negated or not), the
+dividend a whole number or a double and the divisor a whole number whose 0 is +0 (columns,
+`RELATED` columns and constants added and subtracted, never negated), the grouped query counts
+those rows instead of guarding them, three hidden `COUNT(CASE WHEN … THEN 1 END)` under the
+same conditions as a guard plus `COALESCE(a, 0) > 0`, `< 0` or `= 0` (the sign flipped under a
+`-`); the quotient itself is `NULLIF`'s, so the aggregate of the other rows is unchanged. The
+measure on the groups is then the evaluator's over the rows: `SUMX` and `AVERAGEX` NaN with a
+NaN row or rows of both infinities, else the infinity there is, else the other rows' value;
+`COUNTX` counts those rows too; `MINX` -∞ with a -∞ row, else the other rows' minimum, else +∞
+(`MAXX` the other way round); a `MINX` or `MAXX` with a NaN row reads the rows, as the
+evaluator's order of NaN is its own (`infinite` in `crates/engine/src/preview_dq_agg.rs`).
+`DIVIDE` never gives an infinity (blank or its alternate for a blank or 0 divisor), so it needs
+neither.
+
+*Text conditions* (checked 2026-12-09; sent since 2026-12-12). DAX's `=` on text (BIcraft's
+evaluator, `cmp_text` in `crates/engine/src/preview_eval.rs`) compares the strings lowered
+character by character with Unicode's full lower-case mapping, so it ignores case, keeps
+accents (`é` is not `e`) and counts a blank as `""`; the Kelvin sign `K` (U+212A) lowers to
+`k`, so it equals `k`; `==` and `IN` match a blank with a blank only. No source's own text
+comparison is that one: PostgreSQL's `LOWER` follows the database's locale (ASCII only under
+`C`); MySQL's default collation (`utf8mb4_0900_ai_ci`) ignores accents, its `PAD SPACE`
+collations trailing spaces, and its `LOWER` lowers `İ` to `i`; SQL Server's `=` ignores
+trailing spaces under every collation, and its `_CI_AS` collations, case-insensitive and
+accent-sensitive, also ignore widths (`Ａ` = `A`) and group case variants as one value;
+Snowflake and Databricks columns may carry a case-insensitive collation (`COLLATE 'en-ci'`,
+`UTF8_LCASE`). So the condition is not translated: the rule of the filters' text conditions
+(*Filters sent* above, `text_condition` in `preview_dq.rs`) is reused, exact. BIcraft reads the
+column's distinct values with a folded grouping (`SELECT c … GROUP BY c`, at most 100 000,
+cached for the session), which folds only on a column the source compares exactly (the
+column's collation comes with each answer's column descriptions: PostgreSQL under
+`COLLATE "C"`, a SQL Server `BIN` / `BIN2` collation from its collation flags, a Snowflake text
+without a collation, a Databricks `UTF8_BINARY` string; MySQL's from `information_schema.COLUMNS`,
+since a result's descriptions give the connection's: `utf8mb4_0900_bin`, or `utf8mb4_bin` up to
+trailing spaces). Since 2026-12-13 a column of a case- or accent-insensitive collation is grouped
+and listed under an explicit binary collation the source documents as exact (up to trailing
+spaces, which the model drops): SQL Server `COLLATE Latin1_General_100_BIN2` (code-point
+comparison of Unicode data and byte comparison of Windows-1252 data, Microsoft Learn "Collation
+and Unicode support"; `…_BIN2_UTF8` for UTF-8 `varchar`; other code pages keep the rows, since
+`COLLATE` could convert their characters), MySQL `COLLATE utf8mb4_bin` (utf8mb4 columns only),
+Snowflake `COLLATE(c, 'utf8')` (its UTF-8 byte comparison, the function outranking the column's
+collation; Snowflake "Collation support") and Databricks `COLLATE UTF8_BINARY` (an explicit
+collation outranks the column's; Databricks "Collation"). The collation stands on the key in the
+distinct values' `SELECT` and `GROUP BY` and on the column of the grouped query's list, so the
+values are the stored ones, each case variant apart, and the evaluator's comparison decides as for
+a binary column (`RemoteColumn::binary_collation`, `sql_text::key`). A visual's or slicer's text
+filter on such a column goes in `WHERE` the same way (*Filters sent* above, `Pred::Collated`).
+Joins and sorts do not use the collation: DirectQuery joins only on whole numbers, and text sorts
+are not sent. It takes each value
+as the model stores it (trailing spaces and control characters removed, then the first of the
+values the model's culture stores as one, case-insensitive in English) and asks the evaluator's
+own comparison (`compares`, the operators' `compare_vals` and `strictly_equal`) whether the
+condition holds for it and for a blank. The grouped query then holds `c IN (…)` of the source's
+values where it holds, or, when it holds for a blank, `NOT (c IS NOT NULL AND c IN (…))` of the
+values where it does not (SQL's `IN` never matches a NULL); the texts are literals (PostgreSQL
+`'…'` with the column under `COLLATE "C"`, SQL Server `N'…'`) or bound parameters (Snowflake,
+Databricks), as a filter's. The source compares them exactly (SQL Server up to trailing spaces,
+which the model drops too), so each row gets the evaluator's answer. Kept on the rows: values the
+model stores as one that the condition does not treat alike, a value stored empty whose answer
+differs from a blank's (`==`, `IN`), a condition whose lists and runs (below) all pass the 32
+parts of a row expression, and every
+column the source does not compare exactly even under an explicit collation (a MySQL column whose
+`information_schema.COLUMNS` query fails or outside utf8mb4, a SQL Server code-page column outside
+1252 and UTF-8). Like a filter's list, the values are those the source
+held when they were read: a value added to the source later within the session is missed until
+the session's DirectQuery cache is cleared.
+
+Since 2026-12-13 a condition that keeps or drops many values is still sent when it can be written
+in few parts (`texts_kept`, `text_set` in `preview_dq_row.rs`). Each side is a candidate: the
+values where it holds (`c IN (…)`, `OR c IS NULL` when it holds for a blank: `List.Contains … or
+not ([c] <> null)`) or those where it does not (`NOT (c IS NOT NULL AND c IN (…))`, `c IS NOT
+NULL AND NOT (…)` when it is false for a blank; `c IS NOT NULL` alone when every value is kept),
+and the one with the fewest parts that fits the row expression is sent (the list of the values
+where it holds first, as before). When no list fits, either side is sent as its runs in the
+source's order (`preview_dq_runs.rs`): the distinct values are sorted by code point, the
+consecutive ones of the side make runs, and each run of two values or more becomes a range
+`(c >= 'first' AND c <= 'last')` under the column's binary collation, a single value `c = 'v'`
+(several single values one `IN` list), joined by `OR` behind `c IS NOT NULL` (a range is a
+`RowCond::TextCmp` pair the fold accepts only behind that test, so it never meets a NULL, which M
+and SQL treat differently). A source's binary order is not always code points: SQL Server's
+`BIN2` orders Unicode data by code point per Microsoft Learn ("Collation and Unicode support")
+but stores characters past U+FFFF as surrogate pairs, which a collation without supplementary
+character support may order as two UTF-16 code units; a `varchar` in Windows-1252 orders by byte
+(`€` is 0x80, before `é`); SQL Server and MySQL's `PAD SPACE` collations pad the shorter text with
+spaces (a tab then sorts before the end of a text); Databricks' `UTF8_BINARY_RTRIM` trims trailing
+spaces. BIcraft does not decide which one a column uses: a run is sent only when, in every one of
+these orders (code points, UTF-16 code units, Windows-1252 bytes, each plain and padded, code
+points trimmed; the orders checked only when some value holds what makes them differ), its first
+and last values bound exactly the values of the run. The ranges then pick the same values
+whichever order the source uses, so each row gets the evaluator's answer, and the staleness rule
+of the lists applies. Sources that order texts so (`Source::folds_text_order`): PostgreSQL
+(`COLLATE "C"`, the bytes of the database's encoding: UTF-8, Latin-1 and Windows-1252 databases
+order as above), Vertica (binary collation), MySQL (`_bin` collations), SQL Server (`BIN` /
+`BIN2`), Snowflake (`utf8`) and Databricks (`UTF8_BINARY`); not Amazon Redshift, whose
+`COLLATE(c, 'case_sensitive')` order is not documented. Visuals' and slicers' text filters use
+the same runs (`text_condition` in `preview_dq.rs`: past 1 000 values kept and 100 dropped, at most
+64 runs, `Pred::Or` of `Pred::Compare` with an order on a text column, folded only for a caller
+that stores text as a model does). Tests
+`<source>_text_conditions_past_a_list_are_sent_as_the_values_dropped_or_as_ranges` and
+`<source>_visual_text_filters_past_a_list_are_sent_as_ranges_or_the_values_dropped` for
+PostgreSQL, MySQL and SQL Server (fake servers only, Sales[REGION] also holding 1 296 generated
+texts of four letters among `a`, `A`, `n`, `N`, `z`, `Z`, an empty text and two spaces: `> "aaaa"`
+sent as the 18 values it drops (17 under a padded collation, where the empty text and the
+spaces are one), `< "N"` as the two runs of the values it drops (`É` and `é` come after `N` in
+DAX's order), `<>` keeping the blank as before,
+`< "aaN"`, whose case variants scatter it in nine runs, reading the rows; a filter `>= "aN"`
+keeping about 1 160 values sent as four ranges, `<> "East"` as the three values it drops; values equal
+to the rows'), `runs_cut_by_another_order_are_refused` and the row SQL unit test (a range only
+behind `IS NOT NULL`).
+
+Tests
+`<source>_iterators_of_text_conditions_are_sent_in_the_group_by` (fake servers only:
+`East`, `east` and `East ` against `= "east"`, `e` apart from `é` and `É`, `<>` keeping the blank,
+`IN`, `==`, an order with the column on the right; each also on a case-insensitive column, whose
+fake groups and compares case and accent variants as one unless an explicit `COLLATE` is there),
+`mysql_text_conditions_on_binary_collations_are_sent_in_the_group_by`,
+`mysql_text_conditions_on_case_insensitive_collations_are_sent_under_a_binary_collation` and
+`mysql_text_conditions_read_the_rows` (the collation query failing, a latin1 column).
+
+A `RELATED` text column (since 2026-12-13), of a dimension joined one relationship away or
+through a chain of them (*Iterators sent to the source* above: same connection, each step a
+relationship the join follows, the only path), is listed the same way: its distinct values are
+read from the dimension's own source (under its explicit binary collation when it has one), and
+the list stands on the dimension's joined column in the grouped query (`"bicraft_dq_d0_v0"
+COLLATE "C" IN ('east', 'East ')`), so a fact row whose dimension row is missing reads a NULL,
+which the list treats as the blank DAX's `RELATED` gives (`<>` keeps it through the `NOT` form).
+Tests `<source>_related_text_conditions_are_sent_in_the_group_by` for the five sources (fake
+servers only: `RELATED(Product[REGION])` holding `east`, `East ` and `É` against `= "EAST"`,
+`= "é"`, `<>` keeping the blank of a missing product, a strict `IN`, beside a condition on
+Sales[REGION]; `RELATED(Category[REGION])` through Product, `é` listed apart from `e`; each also
+on a case-insensitive collation; on PostgreSQL and SQL Server a relationship the join does not
+follow and an ambiguous path read the rows).
+
+Two text columns compared with each other (since 2026-12-13: `t[a] = t[b]`, a column with a
+`RELATED` one, two `RELATED` ones; `=`, `==`, `<>`, `<`, `<=`, `>`, `>=`, each column one the lists
+above take) are sent as a comparison of two whole numbers, each column's rank. DAX compares the two
+stored values lowered (`"East" = "east"` is true), and no source compares two columns that way:
+under a binary collation `East` and `east` differ, under the column's own case-insensitive
+collation other things merge (accents on MySQL's default, trailing spaces and widths on SQL
+Server), and no source documents its `LOWER` as Unicode's full mapping; SQL Server and MySQL also
+refuse to compare two columns of different implicit collations. So the columns are never compared
+with each other at the source: each is compared with constants, as above. BIcraft reads both
+columns' distinct values, takes each as the model stores it, and puts them in classes by the
+evaluator's own equality (`East`, `east`, `East ` in one), the blank in a class of its own or with
+the values it equals. A class's rank is, for an order, the number of classes below it by the
+evaluator's `<`, consecutive classes held by one column only sharing the lowest of their ranks; for
+`=`, `==` and `<>`, the class's number, all the classes one column holds and the other lacks
+sharing one rank per column. Each column's rank is a `CASE` of lists of its own values, under the
+column's binary collation as a list of *Text conditions* is (`CASE WHEN "a" IS NOT NULL THEN CASE
+WHEN "a" COLLATE "C" IN ('East', 'east', 'East ') THEN 1 ELSE … END ELSE 0 END`, the blank's rank
+for a NULL; the class of most values is the `ELSE` of the values that are not NULL, or, when it is
+shorter, every rank but the blank's is listed and the blank's is the `ELSE`), and the grouped query
+compares the two ranks. The ranks are kept only when comparing them gives the evaluator's answer
+for every pair of the two columns' values, the blank on each side included, so each row gets
+DAX's answer whatever the case of its values (`Binder::texts_compared`, `ranked`). Kept on the
+rows, as for one column: a column the source does not compare exactly even under an explicit
+collation, values the model stores as one that fall in different classes, a value stored empty
+that is not the blank's equal, and ranks past the 32 parts of a row expression (each listed value
+is a part, each rank four more: about 15 distinct values in all, so a column compared with itself
+over the test's eight values keeps the rows). Tests
+`<source>_two_text_columns_compared_are_sent_in_the_group_by` for the five sources (fake servers
+only: Sales[REGION] against `RELATED(Product[REGION])`, `East` equal to `east`, `é` and `É` to `É`, a
+blank equal to a blank; `RELATED(Category[REGION])` against `RELATED(Product[REGION])` with every
+operator, `é` equal to `É`, a blank below every text; under a `NOT`; values equal to the rows',
+each also on a case-insensitive collation under its explicit binary one; Sales[REGION] compared
+with itself, past the cap, reads the rows; on MySQL a latin1 column reads the rows).
 
 Not sure, so kept as the source computes them: whole numbers are exact 64-bit integers at the
 source where the engine computes them in doubles (they differ past 2^53; past 2^63 the query

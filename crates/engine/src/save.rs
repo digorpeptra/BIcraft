@@ -289,6 +289,7 @@ fn save_package(s: &mut Session, backup: bool) -> Result<Value, String> {
     let (m, r) = pending(s);
     let mut built = build_package_with(package, m, r, s.data_root.as_deref())?;
     crate::diagram_layout::put_in_package(s, &mut built.package);
+    crate::editor_settings::put_in_package(s, &mut built.package)?;
     let bak = if backup {
         Some(sibling(path, BACKUP_SUFFIX)?)
     } else {
@@ -341,6 +342,7 @@ fn save_package_as(s: &mut Session, path: PathBuf, ext: &str, overwrite: bool) -
     let (m, r) = pending(s);
     let mut built = build_package_with(package, m, r, s.data_root.as_deref())?;
     crate::diagram_layout::put_in_package(s, &mut built.package);
+    crate::editor_settings::put_in_package(s, &mut built.package)?;
     create_dir(path.parent().unwrap_or(Path::new("")))?;
     replace_file(&path, &mut built.package, None)?;
     let mut out = Map::new();
@@ -553,6 +555,10 @@ fn file_save_inner(s: &mut Session, p: &Value) -> Result<Value, String> {
                 bicraft_pbip::write_diagram_layout(project, text)
                     .map_err(|e| format!("the model was saved, but its diagram could not be: {e}"))?;
             }
+            if let Some(text) = &crate::editor_settings::to_write(s) {
+                bicraft_pbip::write_editor_settings(project, text)
+                    .map_err(|e| format!("the model was saved, but its editor settings could not be: {e}"))?;
+            }
             if let Some(r) = report {
                 let (r, dropped) = crate::convert::pbir_form(r);
                 warnings.extend(crate::convert::dropped_warning(&dropped));
@@ -714,6 +720,19 @@ fn file_save_as_inner(s: &mut Session, p: &Value) -> Result<Value, String> {
                 bicraft_pbip::write_diagram_layout(project, text).map_err(|e| {
                     format!("the project was created, but its model diagram could not be written: {e}")
                 })?;
+            }
+            // a PBIX's Settings part is written in the project's form, which the session keeps
+            let editor = s
+                .editor_settings
+                .as_deref()
+                .map(crate::editor_settings::for_project)
+                .transpose()
+                .map_err(|e| format!("the project was created, but {e}"))?;
+            if let (Some(text), Source::Project { project, .. }) = (&editor, &source) {
+                bicraft_pbip::write_editor_settings(project, text).map_err(|e| {
+                    format!("the project was created, but its editor settings could not be written: {e}")
+                })?;
+                s.editor_settings = editor.clone();
             }
             source
         }

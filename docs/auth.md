@@ -123,6 +123,174 @@ they never leave the server):
 - An issuer with introspection still validates JWTs with its keys when it has them; its keys are
   not fetched at start.
 
+### Certificate-bound tokens (RFC 8705)
+
+Status: implemented 2026-12-12 behind a TLS-terminating proxy (code `crates/auth/src/binding.rs`),
+and on the server's own TLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`; branch
+`feat/serve-tls`, code `crates/http/src/tls.rs`), with revocation lists for client certificates
+(`--tls-client-crl`, branch `feat/serve-client-crl`) and client certificates required at the
+handshake (`--tls-require-client-cert`, branch `feat/serve-require-client-cert`). Sources: RFC 8705 §3 (the `cnf` claim's
+`x5t#S256` member, §3.1 its value), RFC 7800 (`cnf`), RFC 8446 and RFC 5246 (TLS 1.3 and 1.2,
+through rustls), RFC 5280 §5 (certificate revocation lists).
+
+An access token bound to a client certificate carries `"cnf": {"x5t#S256": "<thumbprint>"}`: the
+SHA-256 of the certificate's DER bytes, base64url without padding. Such a token, a JWT or an
+introspection answer alike, is accepted only on a request whose client certificate has that
+thumbprint; anything else answers 401 `invalid_token`:
+
+| Request | Answer |
+|---|---|
+| bound token, the matching certificate | accepted |
+| bound token, another certificate | 401 `token bound to another client certificate` |
+| bound token, no certificate (or the header from an untrusted address) | 401 `token needs a client certificate` |
+| `cnf` without a usable `x5t#S256` (DPoP's `jkt`, a `jwk`, a malformed value) | 401 `unsupported token confirmation method`: a binding BIcraft cannot check is never ignored |
+| token without `cnf` | as before; 401 `token not bound to a client certificate` with `--require-bound-tokens` |
+
+The binding is checked after the signature, times, audience and required claims, before the
+scopes, on every use (a cached introspection answer included).
+
+**Where the certificate comes from, behind a proxy.** When TLS ends at the ingress, the proxy
+that verified the client's certificate names it in a header: **`X-Client-Cert-S256`** by default
+(`--proxy-cert-header H`, or `cert_header` in the file's `proxy` section; an empty value or `null`
+turns it off). The value is the thumbprint as base64url (43 characters, the form of `x5t#S256`) or
+as hex (64 digits, either case, `:` separators allowed: the SHA-256 fingerprint form proxies
+commonly give). An empty value means no certificate. The header follows the trusted-header rules
+below: it is read only when the TCP peer is a `--trusted-proxy` address; from any other address it
+is **ignored**, so a bound token finds no certificate and is refused. A malformed value from a
+trusted proxy answers 400 `invalid_request`. The proxy must remove the header from client requests
+and set it only for a verified client certificate.
+
+**Where the certificate comes from, on the server's own TLS.** With `--tls-cert FILE` and
+`--tls-key FILE` (PEM: the certificate chain, leaf first, and its PKCS#8, PKCS#1 or SEC1 key),
+`bicraft-cli serve` speaks TLS 1.2 and 1.3 on its port (rustls with the ring provider) and plain
+HTTP there is refused. `--tls-client-ca FILE` (a PEM bundle of CA certificates) makes the server
+ask each client for a certificate during the handshake; one the client presents must chain to
+those CAs (rustls' WebPKI client verifier: signature, validity dates, the `clientAuth` key usage),
+else the handshake fails. **A client certificate stays optional** unless
+`--tls-require-client-cert` asks for one ("Required client certificates"), even with
+`--require-bound-tokens`: API tokens, the trusted identity header and unbound OIDC tokens need
+none, and a browser opening the viewer would be asked for one it does not have. A bound token
+from a client that presented none is refused like any bound token without its certificate. The
+thumbprint is the SHA-256 of the leaf certificate the handshake verified; on a TLS connection the
+certificate header is **ignored**, from any address (no proxy terminates TLS in front of a server
+that does it itself). The server refuses to start on an unreadable file, a file holding no
+certificate or no key, or a key that does not match the certificate, and names the file. Each
+handshake runs on its connection's own thread with a 10-second deadline, so a client that stalls
+it holds only its own connection slot.
+
+**Revoked client certificates.** `--tls-client-crl FILE` (repeatable; needs `--tls-client-ca`, the
+server refuses to start otherwise) gives the certificate revocation lists (RFC 5280) the client
+certificates are checked against: a file holds one DER list, or PEM `X509 CRL` sections (one or
+more). A client certificate a list revokes fails the handshake, as one that does not chain to the
+CAs does; a client presenting no certificate is still let in, as without lists. BIcraft keeps
+rustls' default revocation policy (its WebPKI client verifier) and does not change it:
+
+- every certificate of the chain built to the CA is checked, the CA itself excepted (with an
+  intermediate CA, the list of the CA above it must cover it too);
+- a certificate whose status no list can tell (no list from its issuer) **fails the handshake**:
+  with several CAs in `--tls-client-ca`, give a list for each, else their clients are refused; so
+  does one whose issuer's list has a bad signature, or whose issuer has a key usage without
+  `cRLSign`;
+- a list past its `nextUpdate` date **is still used**: an expired list is not an error, so a CA
+  that stops publishing leaves the last list in force. Publishing new lists on time is the CA's
+  job; the server only reads the file.
+
+The server refuses to start on an unreadable list, a PEM file without a `X509 CRL` section or a
+list rustls cannot read, and names the file; a list is at most 16 MiB.
+
+**Client certificates checked by OCSP.** `--tls-client-ocsp MODE` (needs `--tls-client-ca`; the
+server refuses to start otherwise, and on a mode other than `off`, `prefer` or `require`) also asks
+the CA's OCSP responder (RFC 6960) about each client certificate, during the handshake:
+
+- the responder asked is the first `http://` URI of the certificate's Authority Information Access
+  extension (`id-ad-ocsp`): one request, a POST with a SHA-1 CertID and a random nonce; an
+  `https://` responder, or a certificate naming none, gives no answer. The URI is read only after
+  the chain is verified, so it comes from a certificate the CA signed;
+- the answer counts only when it is a successful basic response; signed by the issuer, or by a
+  responder certificate the issuer signed with the `id-kp-OCSPSigning` usage and valid now (its own
+  revocation is not checked, as RFC 6960 allows); about this certificate (its CertID: SHA-1, -256,
+  -384 or -512); with a `thisUpdate` not in the future and a `nextUpdate` not past (five minutes of
+  clock skew allowed); and with the request's nonce when it carries one (a responder that sends no
+  nonce, as pre-signed answers do, is accepted). Signatures: ECDSA P-256 or P-384, RSA PKCS#1
+  v1.5 (2048 to 8192 bits) or Ed25519, verified with ring;
+- `good` lets the client in; `revoked` and `unknown` fail the handshake, in both modes;
+- with no answer that counts (no responder, a network error, a timeout, an HTTP error, a bad
+  signature, an expired or garbled answer), `prefer` lets the revocation lists decide as without
+  OCSP (with no list, the client is let in) and `require` fails the handshake.
+
+The check runs **inside the handshake** (the client certificate verifier), on the connection's own
+thread, rather than after it before the first request: a refused certificate fails the handshake as
+one a list revokes does, on the MCP port, the viewer and the metrics port alike, and a slow
+responder holds only the connection it checks. The chain is verified first, with the revocation
+lists: a certificate a list revokes is refused whatever OCSP says; with an answer that counts, a
+certificate of the chain no list covers is not refused (OCSP gave the end-entity's status). Only
+the end-entity certificate is asked about; intermediate CAs are checked by the lists alone.
+
+Bounds: the whole ask (connection, request, answer) has 5 seconds, the name lookup aside (the
+system resolver's own timeout; a responder named by IP address needs none); the answer is at most 64 KiB
+(`Content-Length`, chunked, or read to the end); at most 4 certificates and 64 single responses of
+an answer are looked at. Answers are cached per certificate until their `nextUpdate`, **at most an
+hour** (five minutes without one), so a revocation published by the responder reaches the server
+within the hour; a failed ask is remembered 10 seconds, so a responder that is down costs one
+timeout per certificate in that time, not one per handshake. The cache holds 4096 certificates and
+survives the certificate reloads. Not supported: stapled answers from the client (TLS has no such
+message for client certificates), OCSP over HTTPS, GET requests, and checking the intermediate CAs
+by OCSP. The reason a certificate was refused is not logged yet.
+
+**Required client certificates.** `--tls-require-client-cert` (needs `--tls-client-ca`; the server
+refuses to start otherwise) makes a client certificate mandatory on the server's port: a client
+that presents none fails the handshake, as one whose certificate does not chain to the CAs or a
+revocation list revokes already does. Every request then comes from a client holding a certificate
+the CA issued, before any authentication runs; API tokens, OIDC tokens and the ACL still apply on
+top. A browser opening the viewer needs a client certificate installed too. The certificate renewal
+below keeps it required: new files change the certificate, CAs and lists, not whether a certificate
+is needed.
+
+The probes `/healthz` and `/readyz` are answered on the server's port, where a client certificate
+is then required, and **also on the metrics listener** (`--metrics-listen`), which never requires
+one: Kubernetes probes present no client certificate, so with this flag they go to the metrics port
+(plain HTTP, or HTTPS with `--metrics-tls`, where a client certificate stays optional and one
+presented is still verified). The probes carry no model data and need no authentication on either
+port. The server starts without `--metrics-listen` too (outside Kubernetes, a probe may present a
+certificate); its start line says where the probes answer without a certificate.
+
+**Certificate renewal without a restart.** The server checks the `--tls-cert`, `--tls-key`,
+`--tls-client-ca` and `--tls-client-crl` files on the same cadence as the API tokens files (every 5 s, by the SHA-256 of
+their contents) and, when they changed, builds a new TLS configuration: new connections get the new
+certificate, connections already open keep the one of their handshake. The log says
+`TLS certificate files changed`. A new set that is unreadable, holds no certificate or no key, or
+whose key does not match the certificate, or a revocation list that cannot be read, changes nothing: the previous certificate stays and the
+log says why once, until the files change again (a renewal that replaces the certificate before
+the key may log a mismatch, then apply at the next check). A CA's new revocation list thus applies
+to new connections within 5 s, without a restart; open connections are not checked again. In
+Kubernetes, a `Secret` mounted as a
+volume (not with `subPath`) is updated in place by the kubelet, so a cert-manager renewal or an
+edit of the `Secret` applies without restarting the pod.
+
+**TLS on the metrics port.** `--metrics-tls` (with `--tls-cert`, `--tls-key` and
+`--metrics-listen`; the server refuses to start otherwise) makes the metrics listener speak the
+same TLS as the server's own port: the same acceptor, so the same certificate, the same client
+certificates asked for (always optional there, even with `--tls-require-client-cert`), and the
+same renewal without a restart. Plain HTTP is then refused on the
+metrics port. Without it (the default) the metrics port stays plain HTTP, being cluster-internal
+and restricted by the NetworkPolicy ([kubernetes.md](kubernetes.md), "Observability"); it never has
+authentication either way.
+
+**`--require-bound-tokens`** (`"require_bound_tokens": true`) refuses OIDC access tokens without
+`cnf`. It applies to OIDC tokens only: API tokens are the server's own secrets and cannot carry a
+binding, and the trusted identity header carries no token. It needs an OIDC issuer and a source
+of certificates: `--tls-client-ca`, or a certificate header (`--trusted-proxy`, header not turned
+off); the server refuses to start otherwise.
+
+The viewer's browser login ("The viewer in a browser") checks the binding when the login is made;
+the cookie it then sets is not itself bound to the certificate.
+
+In Kubernetes these flags are values of the `bicraft` chart, off by default: `tls.secretName` (a
+`kubernetes.io/tls` Secret), `tls.clientCa`, `tls.clientCrl`, `tls.requireClientCert` (which moves
+both probes to the metrics port), `auth.trustedProxy.certHeader` and
+`auth.requireBoundTokens`; the controller chart has the last two ([kubernetes.md](kubernetes.md),
+"Values reference").
+
 ## Trusted identity header
 
 `proxy.trusted` lists the proxy addresses or CIDR ranges (`10.0.0.0/8`, `fd00::/8`, one address).
@@ -194,7 +362,9 @@ separated by `;` or spaces. In the file: `{"subject": "group:bi-team", "workspac
 
 Reader grants have the same form: `--reader-grant 'group:bi-viewers=*'`,
 `BICRAFT_AUTH_READER_GRANTS`, or `"access": "reader"` in the file (`"editor"` is the default).
-Owner grants too: `--owner-grant`, `BICRAFT_AUTH_OWNER_GRANTS`, `"access": "owner"`.
+Owner grants too: `--owner-grant`, `BICRAFT_AUTH_OWNER_GRANTS`, `"access": "owner"`. A reader
+grant in the file may also name the model's roles its readers see the data through
+(`"model_roles": ["West"]`, "Model roles" below).
 
 ## Roles
 
@@ -275,6 +445,141 @@ Over MCP HTTP:
 - A `batch` with one refused step runs nothing: the answer is the failed-batch shape with
   `failed_index`, `failed_command`, `rolled_back: false` and empty `results`.
 - A server without authentication (loopback only) serves every caller as an editor.
+
+## Model roles
+
+Status: implemented 2026-12-12 (G65; code `crates/auth/src/acl.rs`, `crates/engine/src/call_scope.rs`,
+`crates/engine/src/preview_rls.rs`, `crates/mcp/src/http.rs`, `crates/mcp/src/http/viewer.rs`). A
+reader grant in the configuration file can name roles of the semantic model, as a published
+model applies row-level security to its viewers:
+
+```json
+{"acl": [
+  {"subject": "group:sales-west", "workspaces": ["sales"], "access": "reader", "model_roles": ["West"]},
+  {"subject": "email:ana@example.com", "workspaces": ["sales"], "access": "reader", "model_roles": ["West", "North"]},
+  {"subject": "group:bi-team", "workspaces": "*", "access": "editor"}
+]}
+```
+
+- **Who.** `model_roles` (1 to 64 names, matched to the model's roles ignoring case) is accepted on
+  reader grants only: a grant with `"access": "editor"` or `"owner"` and `model_roles` stops the
+  start, because an editor can change the model's roles, so they would not hold. An identity whose
+  highest access is editor or owner is never held by roles, whatever reader grants also match it
+  (as workspace members are not, in a published model). The flags and variables
+  (`--reader-grant`…) name no roles.
+- **Which roles.** A reader's roles are those of every matching grant, united (a viewer in several
+  roles sees what any of them keeps). A matching grant without `model_roles` adds none and never
+  lifts the roles another grant names: a reader matched by `*` without roles and by a group with
+  roles is held by the group's roles.
+- **What they hold for.** Every evaluation the reader causes reads the data through the roles'
+  row filters and object security, as View as does (`view-snapshot.md`, "View as"): the viewer's
+  visuals, slicers and cards, its exports (Export data, Export to PDF), and over MCP
+  `dax.evaluate`, `table.rows`, `visual.records` and `visual.export_data`. They fail closed: a role
+  the model does not have, an error in a role's filter, or roles the engine refuses show nothing,
+  and each visual or call says why.
+- **What is refused.** Over MCP such a reader may run only those commands, `file.open` (its
+  answer then has no `summary`, whose counts are the stored rows') and `list_commands`; every other
+  tool or command could read rows, counts or the model's metadata outside the roles, so it is a
+  tool error naming the allowed commands. The file routes answer 403 (the files hold every row),
+  and the viewer's snapshot offers no download (`source.download.path` is null, with the reason).
+- **The user.** `USERPRINCIPALNAME()` and `USERNAME()` return the signed-in identity's e-mail when
+  it has one (the OIDC `email` claim, the proxy's e-mail header), else its subject (the OIDC `sub`,
+  the proxy's user header, the API token's name), so a role filter such as
+  `[Email] = USERPRINCIPALNAME()` keeps each reader's own rows. `CUSTOMDATA()` is not evaluated
+  (an unsupported function, as before: the server passes no custom data). For a caller without
+  model roles or View as, `USERPRINCIPALNAME()` still has no signed-in user (unsupported).
+- **View as only narrows.** A reader with roles may choose View as with some of its own roles,
+  never another role and never another user (refused, the view unchanged); stopping View as goes
+  back to the reader's roles, never to the data as stored.
+- **Per caller.** Each request applies its caller's roles on the thread that runs it
+  (`bicraft_engine::served_roles`); the evaluations run on a secured state of the caller's roles
+  and user, never shared with other roles or another user. A session keeps up to 8 of them, one
+  per set of roles and user (2026-12-13), so readers with different roles taking turns build
+  none again; together they hold at most a quarter of the session's memory budget when there is
+  one (their filtered copies of the secured columns and their own caches), the least recently
+  used going first, and any model or data change (an edit, an undo, a refresh) builds them
+  again. `dax.memory` reports them under `secured` (`states`, `bytes`, `builds`, `evictions`), and
+  the server's `/metrics` sums them over its sessions (`bicraft_secured_states`,
+  `bicraft_secured_state_bytes`, `bicraft_secured_state_builds_total`,
+  `bicraft_secured_state_evictions_total`) and, with `--metrics-workspace-label`, per workspace
+  (`bicraft_workspace_secured_states`, `bicraft_workspace_secured_state_bytes`; docs/kubernetes.md
+  "Observability").
+  The viewer's kept snapshots are keyed by the roles too, and the
+  paused-report memory of what visuals last showed (shared by a session's callers) is neither read
+  nor written under roles. The viewer's snapshot names the reader's roles in `view.model_roles`.
+- **The banner (2026-12-13).** The browser app (`…/view/app/`, desktop app too) and the HTML
+  viewer page show such a reader a banner over the report, with a lock icon and the words "Model
+  roles applied by the server: N. The report shows only what they allow; they cannot be turned
+  off." (French in the app's catalogue). It gives the count, not the names: the reader's model
+  part lists no role (below), so the banner names none either; the names stay in
+  `view.model_roles`, the reader's own grant. Nothing on it lifts the roles (View as there only
+  narrows). It is announced once through a polite live region (the app's status bar, the page's
+  own `role="status"` banner, filled only when the count changes) and takes the keyboard focus.
+  An editor's or owner's view has none; the editor's own View as banner is unchanged.
+- **What they see of the model.** The snapshot's model part and the DAX `INFO` functions list
+  only what the roles may see (`crates/engine/src/role_metadata.rs`): no table or column hidden by
+  their object-level security (hidden when every role of the reader hides it), and nothing
+  computed from one, directly or through another such object. Microsoft Learn ("Object-level
+  security", Restrictions) restricts the measures, KPIs and detail rows expressions that
+  reference a secured object; it is silent on calculated columns, calculated tables, calculation
+  items, format string expressions and user-defined functions, so BIcraft applies the same rule
+  to the objects whose values or text come from the hidden one:
+  - **removed:** the measures, calculated columns, calculated tables, calculation items and
+    user-defined functions whose expression reads a hidden object (a measure calling such a
+    function included); a query reading a derived calculated column fails as for the secured
+    column, since under the roles it is computed from it;
+  - **expression removed, object kept:** a kept measure's KPI, detail rows and format string
+    expression, a kept table's default detail rows expression, a kept calculation group's
+    selection expressions and an item's format string expression, when they read a hidden object;
+  - **also gone:** the relationships, hierarchies, sort-by columns and perspective members naming
+    a hidden object, the translations (captions, descriptions, display folders) of every object
+    no longer listed, the linguistic metadata (Learn: Q&A is not supported on a model with
+    object-level security), and every role (names, row filters, object security);
+  - **M text and annotations:** the shared expressions (queries, parameters) and the M text of a
+    kept table's partitions (the partition stays, `INFO.PARTITIONS` shows no query text) that
+    refer to a hidden object, read through BIcraft's M parser (2026-12-13): a comment naming a
+    hidden table or column as a whole word, in any query (comments are the author's free text,
+    usually about that object); a hidden table read as a query (`Secret`, `#"Secret"`) or named
+    as a whole word in a text literal (`"select … from dbo.Secret"`); and a hidden column of
+    table `T`, in the M of the queries linked to `T` (its own partitions, the queries it reads,
+    the queries reading it), as a field (`[Email]`, `x[[Email]]`, `[Email = …]`,
+    `type [Email = text]`), a step or a function parameter of its name (there it almost always
+    carries the column) or a whole word in a text literal (`{"Email"}`, native SQL text). A step
+    named like a hidden table stays, and so does a hidden column's name in queries not linked to
+    its table (another table's field or step), and a comment naming nothing hidden. M the parser
+    cannot settle keeps the whole-word rule (the name as a whole word, ignoring case, even for a
+    kept object): text that does not parse, text reading queries dynamically (`#shared`,
+    `#sections`, `Expression.Evaluate`), and partitions that are not M. The annotations whose
+    name or value names a hidden table or column go by the whole-word rule too (they are neither
+    DAX nor M);
+  - **calculated tables:** one computed from a hidden object keeps its rows as stored, so the
+    roles hide it from the data as well: a query reading it fails as for the hidden table.
+
+  An expression that does not parse counts as reading a hidden object when its text names one.
+  The snapshot also leaves out the model validation and the saved DAX query and TMDL script tabs,
+  which name every object. When the roles cannot be applied (a role the model lacks, row-level
+  and object-level security from different roles), the model part lists no table, function or
+  culture.
+- **What they see of the report.** A visual whose field, query or formatting names a hidden or
+  removed object keeps its place and type and shows the error of a field that cannot be found
+  ("View as: cannot find a field this visual uses (object-level security)", as Learn describes
+  for Power BI), with no field, title, filter or formatting sent. Report, page and visual filters
+  naming one are left out of the Filters pane's cards; the server still evaluates them (they stay
+  in the report), so a visual one applies to reads the hidden column and shows the error, never
+  the rows unfiltered. When the roles cannot be applied, every visual with fields shows the
+  roles' reason and no filter card is sent. Under the server's roles an object-level security
+  error names no object ("cannot find a table or column this needs"), so a measure's error does
+  not tell what it reads; under View as alone it still names it.
+- **Bookmarks and the viewer's state.** A bookmark applies whole for such a reader: its filter on
+  a hidden column stays in force, so the visuals it reaches show the error, as with a report
+  filter, and its other state (page, visibility, other filters) still applies. What the viewer
+  sends back leaves out what names a hidden object: the answer of `api/interact` drops the
+  bookmark's restored filters naming one, and the slicer, selection, drill, drillthrough,
+  tooltip, sort and tree entries that name one or belong to a visual shown as the error; such a
+  visual's snapshot entry has no drill or interaction details.
+
+Left: the secured states' filtered copies are not measured on large volumes; the browser app
+shows no banner for the server's roles.
 
 ## The viewer in a browser
 
@@ -363,6 +668,14 @@ Relative file names in it are relative to its folder.
 | `--api-tokens FILE` | `BICRAFT_API_TOKENS_FILE` | the tokens file |
 | `--trusted-proxy CIDR` | `BICRAFT_TRUSTED_PROXIES` | enables the trusted-header mode |
 | `--proxy-user-header H`, `--proxy-email-header H`, `--proxy-groups-header H` | | header names (an empty value turns e-mail or groups off) |
+| `--proxy-cert-header H` | | the client certificate's thumbprint header (default `X-Client-Cert-S256`; empty: off; "Certificate-bound tokens") |
+| `--require-bound-tokens` | | refuse OIDC access tokens without a `cnf` certificate binding |
+| `--tls-cert FILE`, `--tls-key FILE` | | TLS on the server's own port (PEM; both or neither; "Certificate-bound tokens") |
+| `--tls-client-ca FILE` | | ask for client certificates and verify them against these CAs (PEM; needs `--tls-cert`) |
+| `--tls-client-crl FILE` | | repeatable: revocation lists of those CAs (PEM or DER; needs `--tls-client-ca`; "Revoked client certificates") |
+| `--tls-client-ocsp MODE` | | `off` (default), `prefer` or `require`: client certificates checked by their CA's OCSP responder too (needs `--tls-client-ca`; "Client certificates checked by OCSP") |
+| `--tls-require-client-cert` | | a client without a certificate fails the handshake (needs `--tls-client-ca`; probes on the metrics listener; "Required client certificates") |
+| `--metrics-tls` | | the metrics listener speaks the same TLS (needs `--tls-cert` and `--metrics-listen`; "Certificate-bound tokens") |
 | `--grant SUBJECT=WORKSPACES` | `BICRAFT_AUTH_GRANTS` | editor grants |
 | `--reader-grant SUBJECT=WORKSPACES` | `BICRAFT_AUTH_READER_GRANTS` | reader grants (same form) |
 | `--owner-grant SUBJECT=WORKSPACES` | `BICRAFT_AUTH_OWNER_GRANTS` | owner grants (same form) |
@@ -399,8 +712,10 @@ Full file:
     "user_header": "X-Forwarded-User",
     "email_header": "X-Forwarded-Email",
     "groups_header": "X-Forwarded-Groups",
-    "groups_separator": ","
+    "groups_separator": ",",
+    "cert_header": "X-Client-Cert-S256"
   },
+  "require_bound_tokens": false,
   "tokens_file": "/etc/bicraft/tokens.json",
   "acl": [
     {"subject": "role:editor", "workspaces": "*"},
@@ -551,7 +866,11 @@ Mixed modes are common: OIDC for people, tokens for agents, in one file or with 
   untrusted peers, API tokens, constant-time comparison, ACL subjects, configuration errors and
   file, challenge shapes, owner grants, the tokens file read again when it changes and kept when
   it breaks, introspection against a loopback endpoint: active, inactive, another issuer, endpoint
-  errors, the cache and its bound), `crates/mcp/tests/http_auth.rs` (the same over real sockets:
+  errors, the cache and its bound; certificate-bound introspection answers, cached ones checked
+  again), certificate-bound JWTs in `crates/auth/tests/oidc.rs` (the matching certificate in
+  base64url and hex, another one, none, the header from an untrusted address, unbound tokens with
+  and without `--require-bound-tokens`, confirmation methods BIcraft cannot check, a malformed
+  header, the configuration refusals), `crates/mcp/tests/http_auth.rs` (the same over real sockets:
   401/403/400 with `WWW-Authenticate`, both metadata documents, ACL 404 identical to a missing
   workspace, duplicate credentials, non-loopback binding refused without authentication, hostile
   headers, 429 with `Retry-After` per identity and per address, a changed tokens file applied
@@ -564,13 +883,20 @@ Mixed modes are common: OIDC for people, tokens for agents, in one file or with 
   after a save, an upload and an external change, the copy cap, the one-time login and its cookie,
   logout and an owner's logout of everyone, logins kept across a restart only when asked, CSRF and
   `Host` checks, the trusted header, logs and metrics without model data),
+  `crates/http/src/ocsp_tests.rs` (OCSP: good, revoked and unknown answers from a fake responder
+  on loopback, a bad or foreign signature, an expired or future answer, a wrong nonce, another
+  certificate's answer, garbage, oversized and chunked bodies, HTTP and OCSP errors, a delegated
+  responder with and without the OCSP-signing usage, the cache, a responder that never answers,
+  the handshake under `prefer`, `require` and `off`, a reload), `crates/http/tests/fuzz_smoke.rs`
+  (mutated answers and certificates), `crates/mcp/tests/http_tls.rs` (OCSP on the MCP port),
   `crates/engine/tests/commands/roles_tests.rs` (every command classified),
   `apps/bicraft-cli/tests/serve.rs` (token helpers, flags and variables, refusals).
 
 ## Left for later
 
-- mTLS-bound tokens (RFC 8705): TLS ends at the ingress, so the server never sees the client's
-  certificate.
+- The server's own TLS: the reason OCSP refused a client certificate is not logged; OCSP over
+  HTTPS and for intermediate CAs (`--tls-client-ocsp` asks about the end-entity certificate over
+  plain HTTP; "Client certificates checked by OCSP").
 - Rate limits and logins shared between replicas: each process keeps its own (one replica per
   workspace today).
 - An owner editing the grants of a workspace (grants come from the configuration only).

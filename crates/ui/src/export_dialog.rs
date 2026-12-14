@@ -1,9 +1,10 @@
 //! The Export data dialog of a visual (its "More options" menu and right-click, as Power BI's
 //! visual header): which data (summarized, or underlying when the report's export setting
 //! allows it), which format (.xlsx up to 150,000 rows, .csv up to 30,000), where; it runs
-//! `visual.export_data`. On the desktop the Save dialog picks the file; in the browser the file
-//! is written in the server workspace under the name typed, then downloaded
-//! ([`crate::shell::Shell::download`]).
+//! `visual.export_data`. On the desktop the Save dialog picks the file; in the browser on a
+//! server the server exports the data as this view shows it (its slicers, View as, a reader's
+//! model roles) and the browser downloads the file, for readers and editors alike, with nothing
+//! written in the workspace ([`crate::shell::Shell::view_exports`]).
 
 use egui::{RichText, Ui};
 use serde_json::Value;
@@ -61,6 +62,41 @@ pub fn mode(app: &App) -> String {
         .and_then(Value::as_str)
         .unwrap_or("AllowSummarized")
         .to_string()
+}
+
+/// Why an export was refused, in the window's language for the refusals of a role or a policy
+/// (the report's export setting, a reader's access, model roles, a viewer without
+/// interactions); other errors as the source gave them.
+pub(crate) fn reason(l: Lang, e: &str) -> String {
+    let known = if e.contains("does not allow exporting") {
+        Some(l.t(
+            "This report does not allow exporting data (File > Export > Export data setting).",
+            "Ce rapport n'autorise pas l'export des données (Fichier > Exporter > Paramètre d'export des données).",
+        ))
+    } else if e.contains("allows summarized data only") {
+        Some(l.t(
+            "The report's export setting allows summarized data only.",
+            "Le paramètre d'export du rapport n'autorise que les données résumées.",
+        ))
+    } else if e.contains("not available to a reader") {
+        Some(l.t(
+            "Your access to this workspace (reader) does not allow this export.",
+            "Votre accès à cet espace de travail (lecteur) n'autorise pas cet export.",
+        ))
+    } else if e.contains("model roles apply to you") {
+        Some(l.t(
+            "Model roles apply to you: the model documentation, a converted file and a redacted copy hold the objects and rows they hide, so they are not offered to you.",
+            "Des rôles du modèle s'appliquent à vous : la documentation du modèle, un fichier converti et une copie anonymisée contiennent les objets et les lignes qu'ils masquent, ils ne vous sont donc pas proposés.",
+        ))
+    } else if e.contains("viewer is read-only") {
+        Some(l.t(
+            "This view is read-only on its server (no interactions), so it cannot export.",
+            "Cette vue est en lecture seule sur son serveur (sans interactions) : elle ne peut pas exporter.",
+        ))
+    } else {
+        None
+    };
+    known.map_or_else(|| clip(e, 400), str::to_string)
 }
 
 /// A file-name-safe stem from a visual's title or name.
@@ -211,7 +247,30 @@ fn body(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang, close: &mut bo
     let can = mode != "None";
     let default = format!("{}.{}", stem(&name), st.format);
     let mut go: Option<String> = None;
-    if let Some(pick) = &app.shell.pick_save {
+    if app.shell.view_exports {
+        // the browser on a server: the server exports this view's data, the browser downloads it
+        let mut download = false;
+        ui.horizontal(|ui| {
+            download = widgets::primary(
+                ui,
+                l.t("Download", "Télécharger"),
+                can,
+                l.t(
+                    "Exports the data as the visual shows it to you and downloads the file",
+                    "Exporte les données telles que le visuel vous les montre et télécharge le fichier",
+                ),
+            )
+            .clicked();
+            if ui.button(l.t("Cancel", "Annuler")).clicked() {
+                *close = true;
+            }
+        });
+        if download {
+            let action = actions::view_export_data(&st.page, &st.visual, st.kind, st.format);
+            app.export_view("visual.export_data", action, OUTPUT);
+            st.ran = true;
+        }
+    } else if let Some(pick) = &app.shell.pick_save {
         ui.horizontal(|ui| {
             if widgets::primary(ui, l.t("Export…", "Exporter…"), can, "").clicked() {
                 go = pick(
@@ -282,16 +341,22 @@ fn body(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang, close: &mut bo
                 });
             }
             Some(Err(e)) => {
-                ui.label(RichText::new(format!("✕ {}", clip(e, 400))).color(t.err));
+                ui.label(RichText::new(format!("✕ {}", reason(l, e))).color(t.err));
             }
             Some(Ok(v)) => {
                 let rows = v.get("rows").and_then(Value::as_u64).unwrap_or(0);
-                let path = v.get("path").and_then(Value::as_str).unwrap_or("");
+                // a view's export names the file downloaded; a written one, its path
+                let (done, file) = match v.get("download").and(v.get("name")).and_then(Value::as_str) {
+                    Some(name) => (l.t("Downloaded:", "Téléchargé :"), name),
+                    None => (
+                        l.t("Written:", "Écrit :"),
+                        v.get("path").and_then(Value::as_str).unwrap_or(""),
+                    ),
+                };
                 ui.label(
                     RichText::new(format!(
-                        "✓ {} {} ({rows} {})",
-                        l.t("Written:", "Écrit :"),
-                        clip(path, 200),
+                        "✓ {done} {} ({rows} {})",
+                        clip(file, 200),
                         l.t("rows", "lignes")
                     ))
                     .color(t.ok),

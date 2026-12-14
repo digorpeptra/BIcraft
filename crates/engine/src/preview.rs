@@ -72,6 +72,7 @@ mod fork;
 
 #[path = "preview_rls.rs"]
 mod rls;
+pub(crate) use rls::object_security;
 
 #[path = "preview_key_influencers.rs"]
 pub(crate) mod key_influencers;
@@ -198,9 +199,9 @@ pub struct PreviewCache {
     stale: std::sync::atomic::AtomicU64,
     /// Column reads taken from a concurrent evaluation instead of read again.
     dedups: std::sync::atomic::AtomicU64,
-    /// The state of View as evaluations (`preview_rls.rs`): its own caches, over the rows the
-    /// roles keep.
-    secured: Mutex<rls::SecuredSlot>,
+    /// The states of View as evaluations (`preview_rls.rs`), one per set of roles and user: their
+    /// own caches, over the rows the roles keep.
+    secured: rls::SecuredStates,
     /// Refresh visuals (`report.refresh_visuals`, `optimize.rs`): the next snapshot evaluates the
     /// visuals of a paused report once.
     refresh: AtomicBool,
@@ -1343,6 +1344,8 @@ pub(crate) fn dax_memory(s: &Session, p: &Value) -> Result<Value, String> {
     let setting = bytes_param("budget")?;
     let query = bytes_param("query_budget")?;
     let s: &Session = s;
+    // read before the main state is locked (the secured states never wait for it under their index)
+    let (states, bytes, builds, evictions) = s.preview.secured_stats();
     let mut st = s.preview.lock();
     st.sync(s);
     if let Some(q) = query {
@@ -1392,6 +1395,11 @@ pub(crate) fn dax_memory(s: &Session, p: &Value) -> Result<Value, String> {
     });
     if let Some(o) = out.as_object_mut() {
         o.insert("limit".into(), limit);
+        // View as and a server's model roles: one state per set of roles and user (`preview_rls.rs`)
+        o.insert(
+            "secured".into(),
+            json!({"states": states, "bytes": bytes, "builds": builds, "evictions": evictions}),
+        );
     }
     Ok(out)
 }
@@ -1594,8 +1602,10 @@ pub(crate) fn report_data(
     let (generation, model_hash) = (st.generation, st.model_hash(s));
     let now = limits.now;
     let clock = clock_key(s, limits);
-    // what each visual showed last time, and what it shows now (the main call only)
-    let mut last = if pause.main {
+    // what each visual showed last time, and what it shows now (the main call only; never
+    // under a server's model roles: that memory is shared by every caller of the session)
+    let remember = pause.main && crate::call_scope::served_now().is_none();
+    let mut last = if remember {
         std::mem::take(&mut *s.preview.shown())
     } else {
         HashMap::new()
@@ -1703,7 +1713,7 @@ pub(crate) fn report_data(
             out.insert((page.name.clone(), v.name.clone()), data);
         }
     }
-    if pause.main {
+    if remember {
         *s.preview.shown() = kept;
     }
     st.page_hashes = pages
@@ -1732,6 +1742,29 @@ pub(crate) fn export_rows(
 ) -> Value {
     let mut flat = v.clone();
     flat.visual_type = Some("tableEx".into());
+    flat.fields = export_fields(s, v, underlying);
+    let now = filters::clock(s);
+    let limits = PreviewLimits {
+        rows_per_visual: rows,
+        top_rows: true,
+        table_rows: STORAGE_TABLE_ROWS,
+        fallback_rows: crate::SnapshotLimits::default().data_table_rows,
+        budget: Duration::from_secs(120),
+        now,
+        utc_offset: filters::utc_offset(s),
+    };
+    let applied = filters::collect(report, page, v, now);
+    let mut st = s.preview.acquire(s);
+    match catch_unwind(AssertUnwindSafe(|| compute(s, &mut st, &flat, &applied, &limits))) {
+        Ok(d) => d,
+        Err(_) => status("error", "internal error while computing the export"),
+    }
+}
+
+/// The fields [`export_rows`] exports, in the order of its columns: the visual's own (no
+/// sparklines, each once; an aggregated column grouped instead when `underlying`), then, when
+/// `underlying`, the flattened ones ([`flatten`]).
+pub(crate) fn export_fields(s: &Session, v: &Visual, underlying: bool) -> Vec<bicraft_report::FieldBinding> {
     let mut fields: Vec<bicraft_report::FieldBinding> = Vec::new();
     for f in &v.fields {
         // a sparkline is a small chart, not a value to export
@@ -1753,23 +1786,7 @@ pub(crate) fn export_rows(
     if underlying && let Some(m) = s.model.as_ref() {
         flatten(m, v, &mut fields);
     }
-    flat.fields = fields;
-    let now = filters::clock(s);
-    let limits = PreviewLimits {
-        rows_per_visual: rows,
-        top_rows: true,
-        table_rows: STORAGE_TABLE_ROWS,
-        fallback_rows: crate::SnapshotLimits::default().data_table_rows,
-        budget: Duration::from_secs(120),
-        now,
-        utc_offset: filters::utc_offset(s),
-    };
-    let applied = filters::collect(report, page, v, now);
-    let mut st = s.preview.acquire(s);
-    match catch_unwind(AssertUnwindSafe(|| compute(s, &mut st, &flat, &applied, &limits))) {
-        Ok(d) => d,
-        Err(_) => status("error", "internal error while computing the export"),
-    }
+    fields
 }
 
 /// Most fields an underlying export reads.
@@ -1944,7 +1961,14 @@ pub(crate) fn report_bound(
     let start = Instant::now();
     let mut out = HashMap::new();
     let mut st = s.preview.acquire(s);
-    let mut last = std::mem::take(&mut *s.preview.shown_bound());
+    // the values last shown are shared by every caller of the session: never under a server's
+    // model roles
+    let remember = crate::call_scope::served_now().is_none();
+    let mut last = if remember {
+        std::mem::take(&mut *s.preview.shown_bound())
+    } else {
+        HashMap::new()
+    };
     let (generation, model_hash) = (st.generation, st.model_hash(s));
     let now = limits.now;
     let clock = clock_key(s, limits);
@@ -2008,7 +2032,9 @@ pub(crate) fn report_bound(
             out.insert(id, data);
         }
     }
-    *s.preview.shown_bound() = out.clone();
+    if remember {
+        *s.preview.shown_bound() = out.clone();
+    }
     out
 }
 
@@ -2289,6 +2315,26 @@ fn compute(s: &Session, st: &mut State, v: &Visual, applied: &Applied, limits: &
     dq::compute(s, st, v, applied, limits)
 }
 
+/// Whether `applied` filters a column of a calculation group (a table with a
+/// `calculationGroup` object).
+fn filters_calc_group(s: &Session, applied: &Applied) -> bool {
+    let Some(m) = s.model.as_ref() else {
+        return false;
+    };
+    let group = |name: &str| {
+        m.tables
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(name) && t.extra.get("calculationGroup").is_some())
+    };
+    applied.items.iter().any(|it| match it {
+        Item::Cond(c) => c
+            .operands()
+            .into_iter()
+            .any(|o| matches!(o, Operand::Col { table, .. } if group(table))),
+        Item::TopN(t) => group(&t.table),
+    })
+}
+
 /// [`compute_inner`], failed when a column segment could not be read meanwhile (lot 3: an answer
 /// is never computed from a failed read).
 fn compute_visual(
@@ -2309,6 +2355,18 @@ fn compute_visual(
             &sort_by,
         );
         sparks::apply_formats(v, &mut d);
+        // Desktop 2.160.1233.0 shows the whole visual in error when a selected calculation
+        // item applies to sparklines as a whole (docs/formats/sparklines.md)
+        if let Some(name) = sparks::whole_sparkline(&sp)
+            && filters_calc_group(s, applied)
+            && let Some(o) = d.as_object_mut()
+        {
+            o.insert(
+                "error".into(),
+                json!({"kind": "sparkline_calculation_group", "name": name,
+                    "reason": format!("a calculation group is filtered and applies to the sparkline {name} as a whole; set it to apply to each point")}),
+            );
+        }
         return d;
     }
     let mut d = compute_checked(s, st, v, applied, limits);
@@ -2470,7 +2528,11 @@ fn compute_inner(
             if let Err(r) = show::add_items_with_no_data(&mut ctx, v, &mut grid, used_filters) {
                 notes.push(format!("the items with no data could not be listed: {r}"));
             }
-            let mut d = finish_data(&mut ctx, v, grid, used_extra, &plan, &rules, notes, &bars);
+            // visual calculations see the rows past the row limit too ("Show value as" changes
+            // only the rows shown: then the calculations see those)
+            let rest = calcs.is_some_and(viscalc::Split::has_calculations)
+                && !v.fields.iter().any(|b| b.show_as.is_some());
+            let mut d = finish_data(&mut ctx, v, grid, used_extra, &plan, &rules, notes, &bars, rest);
             if let Some(o) = d.as_object_mut() {
                 if let Some(r) = unformatted {
                     o.insert("formatting_ignored_reason".into(), json!(r));
@@ -2512,7 +2574,7 @@ fn compute_inner(
                 // a matrix's subtotals and grand totals, evaluated per level like Desktop's
                 if grouped && plan.values.is_empty() && v.visual_type.as_deref() == Some("pivotTable") {
                     o.extend(matrix::hierarchy_keys(v, &is_group));
-                    match matrix::levels(&mut ctx, v, &is_group, used_filters) {
+                    match matrix::levels(&mut ctx, v, &is_group, used_filters, rest) {
                         Ok(l) => {
                             o.insert("subtotals".into(), l);
                         }
@@ -6652,7 +6714,8 @@ fn sort_by_cells(ctx: &mut Ctx<'_>, table: &str, column: &str) -> Option<Vec<(Va
 
 /// Orders the rows, applies the measure filters and conditional formatting, and builds
 /// `visual.data`. `extra`: the hidden fields the grid holds after the visual's own; `bars`: the
-/// error bars whose bounds are among them (`data.error_bars`).
+/// error bars whose bounds are among them (`data.error_bars`); `rest`: the rows past the row
+/// limit go to the data too, under [`viscalc::REST_ROWS`], for the visual calculations.
 #[allow(clippy::too_many_arguments)]
 fn finish_data(
     ctx: &mut Ctx<'_>,
@@ -6663,6 +6726,7 @@ fn finish_data(
     rules: &format::Rules,
     mut notes: Vec<String>,
     bars: &[crate::visual_extras::ErrorBars],
+    rest: bool,
 ) -> Value {
     let shown = v.fields.len();
     let all: Vec<&FieldRef> = v.fields.iter().map(|b| &b.field).chain(extra).collect();
@@ -6736,6 +6800,16 @@ fn finish_data(
     o.insert("status".into(), json!("ok"));
     o.insert("columns".into(), Value::Array(grid.columns));
     o.insert("rows".into(), Value::Array(rows_json));
+    if rest && grid.rows.len() > cap {
+        let more: Vec<Value> = grid
+            .rows
+            .iter()
+            .skip(cap)
+            .take(viscalc::MAX_MATRIX_ROWS.saturating_sub(cap))
+            .map(|r| Value::Array(r.iter().take(shown).map(out_json).collect()))
+            .collect();
+        o.insert(viscalc::REST_ROWS.into(), Value::Array(more));
+    }
     o.insert("truncated".into(), json!(truncated));
     o.insert("total_rows".into(), json!(total));
     if let Total::Over(n) = grid.total {
@@ -6942,6 +7016,9 @@ mod memory_limit_tests;
 #[cfg(test)]
 #[path = "open_seed_tests.rs"]
 mod open_seed_tests;
+#[cfg(test)]
+#[path = "secured_states_tests.rs"]
+mod secured_states_tests;
 
 /// Tests: gates a DAX query stops at once it holds its preview state (the main one or a fork),
 /// selected by a token in its text (a `// gate:<name>` comment). A gate opens when `need` queries

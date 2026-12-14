@@ -554,3 +554,110 @@ fn readers_and_editors_share_a_workspace() {
     assert!(!measure_names(a, rd).contains("Unsaved"));
     assert!(measure_names(a, ed).contains("Unsaved"));
 }
+
+/// Every file and folder under `dir` with its size and modification time: what a write would
+/// change.
+fn listing(dir: &std::path::Path) -> Vec<(String, u64, std::time::SystemTime)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
+            // the entry's own metadata: on Windows a directory entry's copy of a folder's time
+            // can lag behind the folder's
+            let meta = std::fs::metadata(e.path()).unwrap();
+            if meta.is_dir() {
+                stack.push(e.path());
+            }
+            let name = e.path().strip_prefix(dir).unwrap().to_string_lossy().into_owned();
+            out.push((name, meta.len(), meta.modified().unwrap()));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Read replicas (`bicraft-cli serve --read-only`, docs/server-mode.md "Read-only servers"): two
+/// read-only servers on one folder, one with authentication and one without, answer the same
+/// summary of the saved file; editors are served as readers (the refusal says why, the viewer
+/// says so); saves and uploads are refused; and neither server writes a byte under the root,
+/// an earlier run's upload temp folder included.
+#[test]
+fn read_only_servers_share_a_folder_and_write_nothing() {
+    let t = tokens();
+    let dir = workspace("roles-read-only");
+    // an earlier writable run's upload leftovers: a writable server would remove them at start
+    let leftover = dir.path().join("a").join(".bicraft-tmp");
+    std::fs::create_dir_all(&leftover).unwrap();
+    std::fs::write(leftover.join("part"), b"x").unwrap();
+    let before = listing(dir.path());
+    let read_only = |c: HttpConfig| HttpConfig { read_only: true, ..c };
+    let one = start(&dir, read_only(config(&t, None)));
+    let two = start(&dir, read_only(HttpConfig::default()));
+    let (a, b) = (one.addr(), two.addr());
+    let ed = t.editor.as_str();
+
+    // editors see the reader's tools and read the saved file, on both servers alike
+    assert!(!tool_names(a, ed).iter().any(|n| n == "add_measure"));
+    assert!(!tool_names(b, "none").iter().any(|n| n == "save"));
+    ok(a, ed, "open_file", json!({"path": "model.bim"}));
+    ok(b, "none", "open_file", json!({"path": "model.bim"}));
+    let summary = measure_names(a, ed);
+    assert!(summary.contains("Avg Price"), "{summary}");
+    assert_eq!(summary, measure_names(b, "none"));
+
+    // model edits and saves are refused, saying the server is read-only
+    for (addr, token) in [(a, ed), (b, "none")] {
+        for (tool, args) in [
+            (
+                "run_command",
+                json!({"command": "measure.add", "params": {"table": "Product", "name": "X", "expression": "1"}}),
+            ),
+            ("run_command", json!({"command": "file.save", "params": {}})),
+            ("save", json!({})),
+        ] {
+            let e = refused(addr, token, tool, args);
+            assert!(e["error"].as_str().unwrap().contains("read-only"), "{tool}: {e}");
+        }
+        // the file routes read, never write
+        assert_eq!(
+            file_request(addr, token, "GET", "/w/a/files/model.bim", b"").status,
+            200
+        );
+        for (method, path) in [
+            ("PUT", "/w/a/files/new.txt"),
+            ("PUT", "/w/a/files/model.bim"),
+            ("POST", "/w/a/files/"),
+            ("DELETE", "/w/a/files/model.bim"),
+        ] {
+            let r = file_request(addr, token, method, path, b"x");
+            assert_eq!(r.status, 403, "{method} {path}: {}", r.text());
+            assert!(r.text().contains("read-only"), "{}", r.text());
+        }
+    }
+
+    // the viewer serves the editor as a reader and says why
+    let r = file_request(a, ed, "POST", "/w/a/view/api/session", b"");
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["access"], "reader");
+    let vid = r.json()["view"].as_str().unwrap().to_string();
+    let snap = file_request(a, ed, "GET", &format!("/w/a/view/api/state?v={vid}"), b"");
+    assert_eq!(snap.status, 200, "{}", snap.text());
+    let view = &snap.json()["view"];
+    assert_eq!(view["role"], "reader", "{view}");
+    assert!(
+        view["read_only"]
+            .as_str()
+            .is_some_and(|s| s.contains("read-only")),
+        "{view}"
+    );
+    assert_eq!(view["limits"]["read_only"], true, "{view}");
+
+    // both drain without touching the folder either
+    let (r1, r2) = (
+        one.drain(Duration::from_secs(1)),
+        two.drain(Duration::from_secs(1)),
+    );
+    assert_eq!((r1.temp_removed, r2.temp_removed), (0, 0));
+    assert_eq!(listing(dir.path()), before);
+}

@@ -7,6 +7,13 @@
 //! its rows in query blocks (`QRYDTA`) of the script's size, so a row may span two blocks, all
 //! written by hand from the formats of DRDA Volume 1. No real Db2 server is involved.
 //!
+//! [`Script::informix`] plays an IBM Informix server's DRDA listener: the database keeps the
+//! case it is given, the product id is the fake's own `IFX…`, and a statement holding a
+//! construct of Db2's SQL that Informix's documentation does not describe (`FETCH FIRST`,
+//! `NULLS FIRST`/`LAST`, `DATE('…')`, `DOUBLE`, Db2's catalog views) fails as a syntax error
+//! (SQLCODE -201), so a test sees the client write Informix's SQL. No real Informix server is
+//! involved either.
+//!
 //! Role: serve connector (test)
 
 use std::io::{self, Write};
@@ -182,6 +189,11 @@ pub struct Script {
     pub block: usize,
     /// Close a query at its end (`ENDQRYRM`), else wait for `CLSQRY`.
     pub implicit_close: bool,
+    /// Play an Informix server ([`Script::informix`]).
+    pub informix: bool,
+    /// Never end a query (a hostile server): its rows without the end, then an empty query block
+    /// for each `CNTQRY`.
+    pub endless: bool,
     pub answer: Answer,
 }
 
@@ -198,9 +210,39 @@ impl Script {
             sqlam: 7,
             block: 32_000,
             implicit_close: true,
+            informix: false,
+            endless: false,
             answer,
         }
     }
+
+    /// An Informix server's DRDA listener serving `database` (its case kept).
+    pub fn informix(user: &str, password: &str, database: &str, answer: Answer) -> Self {
+        Self {
+            database: database.into(),
+            product: "IFX14100".into(),
+            informix: true,
+            ..Self::new(user, password, database, answer)
+        }
+    }
+}
+
+/// Constructs of Db2's SQL that Informix's SQL documentation does not describe.
+const NOT_INFORMIX: &[&str] = &[
+    "FETCH FIRST",
+    "NULLS FIRST",
+    "NULLS LAST",
+    "DATE('",
+    "AS DOUBLE)",
+    "SYSCAT.",
+    "SYSIBM.",
+    "QSYS2.",
+];
+
+/// Whether an Informix server refuses `sql` for a construct it does not have.
+pub fn not_informix(sql: &str) -> bool {
+    let upper = sql.to_ascii_uppercase();
+    NOT_INFORMIX.iter().any(|c| upper.contains(c))
 }
 
 /// What the fake server saw.
@@ -626,7 +668,12 @@ fn serve(tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<S
                 });
                 statement = None;
                 open = None;
-                match (script.answer)(&sql) {
+                let reply = if script.informix && not_informix(&sql) {
+                    Reply::error(-201, "42000", "")
+                } else {
+                    (script.answer)(&sql)
+                };
+                match reply {
                     Reply::Rows { columns, rows } => {
                         let d = Ddm {
                             cp: cp::SQLDARD,
@@ -666,7 +713,11 @@ fn serve(tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<S
                         send(io, corr, &[(false, rm(cp::OPNQFLRM, 8).encode())])?;
                         continue;
                     };
-                    let data = rows_data(little, columns, rows).map_err(other)?;
+                    let mut data = rows_data(little, columns, rows).map_err(other)?;
+                    if script.endless {
+                        let end = rows_data(little, columns, &[]).map_err(other)?.len();
+                        data.truncate(data.len().saturating_sub(end));
+                    }
                     open = Some(Open { rest: data });
                     let opened = rm(cp::OPNQRYRM, 0)
                         .u16(cp::QRYPRCTYP, cp::LMTBLKPRC)
@@ -701,7 +752,7 @@ fn serve(tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<S
                     }
                     .encode(),
                 ));
-                if o.rest.is_empty() && script.implicit_close {
+                if o.rest.is_empty() && script.implicit_close && !script.endless {
                     open = None;
                     parts.push((false, rm(cp::ENDQRYRM, 4).encode()));
                     parts.push((

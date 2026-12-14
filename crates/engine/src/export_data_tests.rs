@@ -732,10 +732,15 @@ fn cells_are_quoted_dated_and_lettered() {
         name: "a".into(),
         text: true,
         date: false,
+        format: None,
     };
+    let en = bicraft_locale::Locale::en_us();
     assert_eq!(csv_text(&json!("+1"), &text), "'+1");
     assert_eq!(csv_text(&json!("@x"), &text), "'@x");
     assert_eq!(csv_text(&json!(true), &text), "True");
+    // a visual's export: as Desktop 2.160 writes it (docs/formats/export-data.md)
+    assert_eq!(visual_csv_text(&json!("@x"), &text, en), "'@x");
+    assert_eq!(visual_csv_text(&json!(true), &text, en), "true");
     assert_eq!(xml_escape("a<b>&\"\u{1}"), "a&lt;b&gt;&amp;&quot;");
     let mut o = String::new();
     csv_field(&mut o, "a\"b");
@@ -1071,10 +1076,13 @@ fn shown_rows(d: &Value) -> Vec<Vec<String>> {
         .unwrap_or_default()
 }
 
-/// A cell as the CSV file writes it (a text value starting with `=` or `+` gets a `'`).
+/// A cell as the CSV file writes it (a text value starting with `=` or `+` gets a `'`; a date
+/// is `yyyy-mm-dd hh:mm:ss`, a boolean `true` or `false`).
 fn cell_csv(v: &Value) -> String {
-    match v.as_str() {
-        Some(t) if t.starts_with(['=', '+', '-', '@']) => format!("'{t}"),
+    match v {
+        Value::String(t) if t.starts_with(['=', '+', '-', '@']) => format!("'{t}"),
+        Value::String(t) if serial(t).is_some() => desktop_date_time(t),
+        Value::Bool(b) => b.to_string(),
         _ => cell_text(v),
     }
 }
@@ -3084,4 +3092,139 @@ fn a_visual_filtered_beside_time_intelligence_counts_the_rows_dax_gives() {
         rows.sort();
         assert!(rows == dax, "case {i}: the export's rows, {q}");
     }
+}
+
+/// A table visual on `Sales` (from `csv`, with `types`) with `fields` and the measures
+/// `(name, expression, format string)`, exported to CSV in `culture`: the file's text.
+fn csv_of(
+    csv: &str,
+    types: Value,
+    columns: &[(&str, Value)],
+    measures: &[(&str, &str, Option<&str>)],
+    fields: &[&str],
+    culture: &str,
+) -> String {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Export"}));
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Sales", "csv": csv, "types": types}),
+    );
+    for (name, set) in columns {
+        let mut p = json!({"table": "Sales", "name": name});
+        if let (Some(p), Some(set)) = (p.as_object_mut(), set.as_object()) {
+            p.extend(set.clone());
+        }
+        run(&mut s, "column.set", p);
+    }
+    for (name, expression, format) in measures {
+        let mut p = json!({"table": "Sales", "name": name, "expression": expression});
+        if let Some(f) = format {
+            p["format_string"] = json!(f);
+        }
+        run(&mut s, "measure.add", p);
+    }
+    run(&mut s, "report.new", json!({}));
+    let fields: Vec<Value> = fields
+        .iter()
+        .map(|f| json!({"role": "Values", "field": f}))
+        .collect();
+    let v = run(
+        &mut s,
+        "visual.add",
+        json!({"page": "Page 1", "visual_type": "tableEx", "x": 0, "y": 0, "width": 1200, "height": 300, "fields": fields}),
+    );
+    let v = v["visual"].as_str().unwrap().to_string();
+    let out = tmp(&format!("desktop-{}.csv", fields.len()));
+    run(
+        &mut s,
+        "visual.export_data",
+        json!({"visual": v, "out": out.display().to_string(), "format_culture": culture}),
+    );
+    std::fs::read_to_string(&out).unwrap()
+}
+
+/// The CSV files Power BI Desktop 2.160.1233.0 wrote for these two synthetic tables
+/// (docs/formats/export-data.md, display culture fr-FR, model culture en-US): booleans in
+/// lower case, dates and date-times as `yyyy-mm-dd hh:mm:ss` whatever their format string,
+/// numbers with a format string formatted by it without group separators, numbers without
+/// one as their exact text with a `.`.
+#[test]
+fn a_csv_export_writes_values_as_desktop_does() {
+    let two = csv_of(
+        "Region,Stamp,Amount,Qty,Flag,Note\n\
+         North,2025-01-15T13:45:30,1234.5,3000,true,plain\n\
+         North,2025-02-01T00:00:00,-56.25,1,false,\"a \"\"q\"\" b\"\n\
+         South,2025-03-10T08:05:00,0.1,7,true,\n\
+         South,2025-03-11T23:59:59,1000000,2,false,x\n",
+        json!({"Stamp": "dateTime", "Amount": "double", "Qty": "int64", "Flag": "boolean"}),
+        &[],
+        &[
+            ("Big", "SUM(Sales[Amount])*1000", Some("#,0")),
+            ("Pct", "DIVIDE(SUM(Sales[Amount]),1000000)", Some("0.0%")),
+            ("Last", "MAX(Sales[Stamp])", Some("dd/mm/yyyy")),
+            ("Label", "\"n=\" & COUNTROWS(Sales)", None),
+            ("Raw", "SUM(Sales[Amount])/3", None),
+        ],
+        &[
+            "Sales[Region]",
+            "Sales[Stamp]",
+            "Sales[Qty]",
+            "Sales[Flag]",
+            "Sales[Note]",
+            "[Big]",
+            "[Pct]",
+            "[Last]",
+            "[Label]",
+            "[Raw]",
+        ],
+        "fr-FR",
+    );
+    assert_eq!(
+        two,
+        "\u{feff}Region,Stamp,Qty,Flag,Note,Big,Pct,Last,Label,Raw\r\n\
+         North,2025-01-15 13:45:30,3000,true,plain,1234500,\"0,1%\",2025-01-15 13:45:30,n=1,411.5\r\n\
+         North,2025-02-01 00:00:00,1,false,\"a \"\"q\"\" b\",-56250,\"0,0%\",2025-02-01 00:00:00,n=1,-18.75\r\n\
+         South,2025-03-10 08:05:00,7,true,,100,\"0,0%\",2025-03-10 08:05:00,n=1,0.03333333333333333\r\n\
+         South,2025-03-11 23:59:59,2,false,x,1000000000,\"100,0%\",2025-03-11 23:59:59,n=1,333333.3333333333\r\n"
+    );
+    let three = csv_of(
+        "Region,Day,Price,Amount\nNorth,2025-01-15,1234.5,1234.567\nSouth,2025-03-10,0.125,-0.5\n",
+        json!({"Day": "dateTime", "Price": "double", "Amount": "double"}),
+        &[
+            (
+                "Price",
+                json!({"format_string": "#,0.00", "summarize_by": "none"}),
+            ),
+            ("Day", json!({"format_string": "dd/mm/yyyy"})),
+        ],
+        &[
+            ("Cur", "SUM(Sales[Amount])", Some("\\$#,0.00;(\\$#,0.00)")),
+            ("Sci", "SUM(Sales[Amount])", Some("0.00E+00")),
+            ("Gen", "SUM(Sales[Amount])", Some("General Number")),
+            ("Int", "SUM(Sales[Amount])", Some("0")),
+            ("Thou", "SUM(Sales[Amount])*1000", Some("#,0.0")),
+            ("Whole", "INT(SUM(Sales[Amount]))", None),
+        ],
+        &[
+            "Sales[Region]",
+            "Sales[Day]",
+            "Sales[Price]",
+            "Sales[Amount]",
+            "[Cur]",
+            "[Sci]",
+            "[Gen]",
+            "[Int]",
+            "[Thou]",
+            "[Whole]",
+        ],
+        "fr-FR",
+    );
+    assert_eq!(
+        three,
+        "\u{feff}Region,Day,Price,Amount,Cur,Sci,Gen,Int,Thou,Whole\r\n\
+         North,2025-01-15 00:00:00,\"1234,50\",1234.567,\"$1234,57\",\"1,23E+03\",\"1234,567\",1235,\"1234567,0\",1234\r\n\
+         South,2025-03-10 00:00:00,\"0,13\",-0.5,\"($0,50)\",\"-5,00E-01\",\"-0,5\",-1,\"-500,0\",-1\r\n"
+    );
 }

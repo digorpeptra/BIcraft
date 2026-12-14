@@ -328,6 +328,15 @@ pub fn find_page(snapshot: &Value, sel: &str) -> Option<usize> {
     sel.trim().parse::<usize>().ok().filter(|i| *i < pages.len())
 }
 
+/// The high-contrast report palette ([`RenderOptions::high_contrast`]) as `#rrggbb`, for pages
+/// that style themselves with it (the HTML viewer's high-contrast tokens, crates/view).
+pub fn high_contrast_palette() -> Vec<String> {
+    canvas::HIGH_CONTRAST_COLORS
+        .iter()
+        .map(|c| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2))
+        .collect()
+}
+
 /// Number of pages in the snapshot.
 pub fn page_count(snapshot: &Value) -> usize {
     arr(get(get(snapshot, "report"), "pages")).len()
@@ -1233,6 +1242,16 @@ fn draw_visual(
         && let Some(mut body) = cv.layer(pl, ly, b.w, lh)
     {
         match kind {
+            // a visual whose query fails as a whole (a visual calculation with an error in a
+            // cell, a legend with a second value, a calculation group over whole sparklines): its
+            // error state, as Power BI Desktop 2.160.1233.0 shows the whole visual in error
+            // (docs/formats/visual-calculations.md, docs/formats/sparklines.md)
+            _ if visual_error(v).is_some() => {
+                let (error, name) = visual_error(v).unwrap_or_default();
+                visual_error_state(&mut body, ctx, b, &error, &name);
+                note.status = "error";
+                note.note = Some(data::clip(sk(get(get(v, "data"), "error"), "reason"), 600));
+            }
             // the BIcraft Spec visual: its declarative spec drawn as its TypeScript draws it in
             // Power BI (docs/formats/spec-visual.md)
             None if get(v, "spec").is_object() => {
@@ -1856,6 +1875,71 @@ mod pdf_tests;
 mod tests;
 #[cfg(test)]
 mod timeaxis_tests;
+
+/// The kind and name of a visual whose query fails as a whole (`data.error`: `kind`, `name`; the
+/// data the preview kept beside it is not drawn).
+fn visual_error(v: &Value) -> Option<(String, String)> {
+    let e = get(get(v, "data"), "error");
+    let kind = sk(e, "kind");
+    if kind.is_empty() {
+        return None;
+    }
+    Some((kind.to_string(), data::clip(sk(e, "name"), 200)))
+}
+
+/// A visual's error state: a crossed circle and the headline over the detail, centred, in the
+/// theme's foreground and muted inks; nothing of the visual's data. `kind` and `name` come from
+/// [`visual_error`].
+fn visual_error_state(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, kind: &str, name: &str) {
+    let headline = ctx.t("visual_error", "This visual can't show its data");
+    let detail = match kind {
+        "visual_calculation" => ctx
+            .t(
+                "visual_error_calculation",
+                "The visual calculation {0} has an error.",
+            )
+            .replace("{0}", name),
+        "legend_values" => ctx.t(
+            "visual_error_legend",
+            "With a legend, this chart takes a single value: remove the other values or the legend.",
+        ),
+        "sparkline_calculation_group" => ctx.t(
+            "visual_error_sparkline_group",
+            "A calculation group applies to these sparklines as a whole: apply it to each point instead.",
+        ),
+        _ => String::new(),
+    };
+    if b.w < 24.0 || b.h < 24.0 {
+        return;
+    }
+    let (cx, r) = (b.w / 2.0, 9.0f32);
+    let f = Font::new(&ctx.font, 12.0);
+    let width = (b.w - 16.0).max(10.0);
+    let mut lines = keyinf::wrap(ctx, &f, &headline, width);
+    let detail_lines = keyinf::wrap(ctx, &f, &detail, width);
+    let room = ((b.h - r * 2.0 - 12.0) / 16.0).floor().max(0.0) as usize;
+    let heads = lines.len();
+    lines.extend(detail_lines);
+    lines.truncate(room);
+    let total = r * 2.0 + 8.0 + lines.len() as f32 * 16.0;
+    let top = ((b.h - total) / 2.0).max(2.0);
+    let cy = top + r;
+    cv.circle(cx, cy, r, None, Some((ctx.fg, 1.5)));
+    let k = r * 0.45;
+    cv.line(cx - k, cy - k, cx + k, cy + k, ctx.fg, 1.5, None);
+    cv.line(cx - k, cy + k, cx + k, cy - k, ctx.fg, 1.5, None);
+    for (i, line) in lines.iter().enumerate() {
+        let ink = if i < heads { ctx.fg } else { ctx.muted };
+        cv.text(
+            ctx.fonts,
+            &Text::new(line, f.clone(), ink)
+                .anchor(Anchor::Middle)
+                .base(Base::Alphabetic),
+            cx,
+            top + r * 2.0 + 8.0 + 12.0 + i as f32 * 16.0,
+        );
+    }
+}
 
 /// The prompt on a visual that binds no field: an info icon and the `empty_visual` text (UI
 /// language) at the top left, 12 px #252423, where Desktop 2.158 draws its own prompt.

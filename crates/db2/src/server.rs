@@ -21,6 +21,20 @@ pub fn parse(text: &str) -> Result<Server, String> {
     Ok(Server { host, port })
 }
 
+/// Parses the server text of `Informix.Database`, which must name the port: Informix answers
+/// DRDA clients on a listener of its own (an `sqlhosts` entry of protocol `drsoctcp` or, with
+/// TLS, `drsocssl`), with no usual port number.
+pub fn parse_informix(text: &str) -> Result<Server, String> {
+    let (host, port) = bicraft_data::wire::host_port(text, "Informix", 0)?;
+    if port == 0 {
+        return Err(format!(
+            "`{}` names no port: give the Informix server's DRDA port (host:port)",
+            text.trim().chars().take(80).collect::<String>()
+        ));
+    }
+    Ok(Server { host, port })
+}
+
 /// The name credentials and privacy levels key a server by: `host:port`, lower case.
 pub fn key(text: &str) -> String {
     bicraft_data::wire::host_key(text, DEFAULT_PORT)

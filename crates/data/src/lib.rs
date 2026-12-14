@@ -38,6 +38,7 @@ mod csvscan;
 pub mod dax;
 pub mod html;
 pub mod m;
+pub mod pdf;
 pub mod pool;
 pub mod privacy;
 pub mod remote_sql;

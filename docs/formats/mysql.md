@@ -105,7 +105,9 @@ last value are errors, and the connection is dropped.
 256 MiB; every length and every sequence id is checked before it is used, and buffers grow only
 with bytes that arrived; a result over the evaluator's `max_rows` is an error; an answer out of
 order, cut short, a row with more values than columns, a column count outside 1–4096 or an
-invalid length-encoded integer is an error and the connection is dropped, never reused. The
+invalid length-encoded integer is an error and the connection is dropped, never reused. A
+statement must be answered within `CommandTimeout` however slowly the server sends, the sign-in
+within the connect and command timeouts ([fuzzing.md](../fuzzing.md#servers-that-never-stop-database-clients)). The
 fuzz smoke test `mysql_packets` ([fuzzing.md](../fuzzing.md)) runs mutated handshakes, sign-ins,
 `COM_STMT_PREPARE_OK`s and result sets (text and binary rows) through the parsers and every
 decoder.
@@ -138,9 +140,24 @@ flags, the collation id (63 is binary) and the length. Values come as text, `BIT
 | `BINARY`, `VARBINARY`, `BLOB` types, `GEOMETRY`, `VECTOR` | `binary` | none |
 | the `NULL` type | `any` | none |
 
-Text is never compared or grouped at the source: MySQL's usual collations ignore case (and
-accents), and its `_bin` collations ignore trailing spaces, so a filter, sort, group or join on
-a text column runs in BIcraft, with M's ordinal comparison. The mapping follows the protocol and
+Text is never compared or grouped at the source by default: MySQL's usual collations ignore
+case (and accents), and its `_bin` collations ignore trailing spaces, so a filter, sort, group or
+join on a text column runs in BIcraft, with M's ordinal comparison. A result's column
+descriptions give the collation the values were sent in (the connection's), not the column's,
+so since 2026-12-13 the connector reads each text column's character set and collation from
+`information_schema.COLUMNS` (`TABLE_SCHEMA` and `TABLE_NAME` as hexadecimal literals, once per
+table and connector call; a failure, or a table the listing does not hold, leaves the text
+uncompared). Only utf8mb4 columns change, since every text BIcraft sends is a utf8mb4 literal
+(MySQL Reference Manual, *Collation Coercibility in Expressions*: the column's collation wins, and
+the literal converts to its character set without loss only there): `utf8mb4_0900_bin` and
+MariaDB's `utf8mb4_nopad_bin` (`NO PAD`, byte comparison) compare exactly, so filters and groups
+fold on them; `utf8mb4_bin` (`PAD SPACE`) compares up to trailing spaces, folded as SQL Server's
+`BIN2` text for DirectQuery's stored texts; any other utf8mb4 collation groups and compares
+exactly up to trailing spaces under an explicit `COLLATE utf8mb4_bin` (*The binary Collation
+Compared to _bin Collations*, *Trailing Space Handling in Comparisons*), which DirectQuery's
+grouped query writes on the group key, on a text list and, since the same day, on the column of
+a filter's `=`, `<>` or `IN` in `WHERE` (`` `c` COLLATE utf8mb4_bin IN (_utf8mb4 X'…') ``).
+Tried against the fake server only. The mapping follows the protocol and
 the values; it was **not compared with Desktop's MySQL connector**, whose own mapping Learn does
 not document.
 
@@ -172,6 +189,94 @@ put in an error. `source.settings` lists the server with the credential kind `da
 `mysql` named by its server text as written. Home › Get data › MySQL database takes the server,
 the database, an optional SQL statement, a user and a password; Data source settings edits or
 clears the user and password.
+
+## Azure Database for MySQL (2026-12-12, G21)
+
+Source: Microsoft Learn, Power Query connector page "Azure Database for MySQL"
+(`power-query/connectors/azure-database-mysql`): the connector's function is
+`AzureDatabaseForMySQL.Database`, the server `<name>.mysql.database.azure.com[:3306]`, and the
+page says the Flexible Server enforces encrypted connections by default. BIcraft runs
+`AzureDatabaseForMySQL.Database(server, database)` through the MySQL connector exactly as
+`MySQL.Database` (credentials and privacy kind `mysql`, `allow_connectors: ["mysql"]`), except that
+an Azure server, named by that function or by a host under `.mysql.database.azure.com` (or
+`.mysql.database.usgovcloudapi.net`, `.mysql.database.chinacloudapi.cn`), is refused before any
+connection when `BICRAFT_MYSQL_ENCRYPT=0` turned TLS off, so no password or scramble goes out in
+clear. A `user@server` user name goes as typed. A Microsoft Entra sign-in is the Entra user or
+group and an access token as the password, which the server asks for through
+`mysql_clear_password` and BIcraft sends inside TLS only; passwords up to 16,384 characters are
+taken for it. Get data's *Azure Database for MySQL* entry writes the function's navigation query
+(`source.navigate {kind: azure_mysql}`, no SQL statement). Learn lists the connector for Power BI
+semantic models and Power Query Online; whether Desktop's Get data offers it was not checked in
+this change. **No real Azure server was tried**: tested against the fake server
+(`azure_servers_run_over_tls_only` in `tests/fake_mysql.rs`,
+`the_azure_mysql_entry_writes_its_function_and_loads_rows` in `crates/ui`).
+
+## MariaDB (2026-12-13, G21)
+
+Sources: Microsoft Learn, Power Query connector page "MariaDB" (`power-query/connectors/mariadb`:
+the function `MariaDB.Contents`, the data source `servername:portnumber;databasename` with the
+port and the database optional, an optional database argument, an optional logical
+`CreateNavigationProperties`, Basic authentication, and a Navigator that lists the databases when
+none is given and the tables and views of the database otherwise); the M signature corpus
+(`MariaDB.Contents`, 1 to 3 arguments); MariaDB's public protocol documentation, *Connection*
+(`mariadb.com/kb/en/connection/`), *OK_Packet* and *EOF_Packet*. No MariaDB source code was read.
+
+**The function.** `MariaDB.Contents(server [, database [, CreateNavigationProperties]])` runs
+through the MySQL connector's client as its own connector, `mariadb` (`allow_connectors:
+["mariadb"]`, CLI `--allow-connector mariadb`; `MySqlConnector::mariadb`). The server is the MySQL
+server text, optionally followed by `;database`; a database argument that is text and not empty
+wins, and naming two different databases is an error. `CreateNavigationProperties` may be a
+logical or null (no relationship columns are made either way); any other third argument, or a
+database that is not text or null, is an error. The connection settings are the MySQL connector's
+(`BICRAFT_MYSQL_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`, `_ENCRYPT`: TLS by default) and its pool.
+
+**Navigation.** By `Name` and `Kind`, as the Navigator Learn describes:
+
+| Call | Root | Then |
+|---|---|---|
+| with a database | its tables and views (`Kind` `Table` or `View`, `Name` the table): `Source{[Name="orders",Kind="Table"]}[Data]` | |
+| without one | the databases that hold a table or view the user may see (`Kind` `Database`) | `Source{[Name="shop",Kind="Database"]}[Data]{[Name="orders",Kind="Table"]}[Data]` |
+
+Both are read from `information_schema.TABLES` with MySQL's statements (`TABLE_SCHEMA =
+DATABASE()` with a database, every database but the system ones without one), so a database with
+no table is not listed. Get data's *MariaDB* entry writes `MariaDB.Contents(server[, database])`
+then a `<database>_Database` step (without a database) and a `<table>_Table` or `_View` step
+(`source.navigate {kind: "mariadb", server, database?}`). This shape was **not compared with what
+Desktop writes**: Learn shows no M, and Desktop's MariaDB connector needs MariaDB's ODBC driver,
+which is not installed on the test machine.
+
+**On the wire.** MariaDB speaks MySQL's protocol; what differs, per MariaDB's *Connection* page:
+
+| | MariaDB | BIcraft |
+|---|---|---|
+| Server version | MariaDB 10 prefixes it with `5.5.5-` (`5.5.5-10.11.6-MariaDB-…`); 11.0 and later by default not | only shown in messages; never parsed |
+| `CLIENT_MYSQL` (bit 0, MySQL's `CLIENT_LONG_PASSWORD`) | cleared by servers that announce MariaDB's own capabilities | asked for only when offered, so not with such a server |
+| MariaDB's capabilities (`MARIADB_CLIENT_PROGRESS` 1 << 32, `_COM_MULTI` 1 << 33, `_STMT_BULK_OPERATIONS` 1 << 34, `_EXTENDED_METADATA` 1 << 35, `_CACHE_METADATA` 1 << 36, `_BULK_UNIT_RESULTS` 1 << 37) | in the handshake's last 4 reserved bytes when `CLIENT_MYSQL` is cleared; the client's in the last 4 of its 23 reserved bytes | never asked for: those bytes stay zero, so result sets keep MySQL's layout (column definitions without extended metadata, `EOF_Packet`s, as `DEPRECATE_EOF` is not asked for either) |
+| No database | a handshake response without `CLIENT_CONNECT_WITH_DB` carries no database field | sent so when the call names no database (MySQL's connector always names one); every statement then names `database`.`table` |
+| Sign-in | `mysql_native_password`, `mysql_clear_password` (TLS only), `client_ed25519`, `parsec`, PAM (`dialog`), GSSAPI | the first two; the others are refused with their name |
+
+**SQL.** MariaDB takes the statements BIcraft writes for MySQL (backticks, `_utf8mb4 X'…'`
+literals, `DATE '…'`, `CAST(… AS SIGNED)`, `LIMIT`, `COLLATE utf8mb4_bin`), so folding and
+DirectQuery's grouped query are MySQL's. Text columns' collations come from
+`information_schema.COLUMNS` as for MySQL (see *Types*): MariaDB's `utf8mb4_nopad_bin` compares
+exactly; its other utf8mb4 collations, such as MariaDB 11's default `utf8mb4_uca1400_ai_ci`, group
+and compare under an explicit `COLLATE utf8mb4_bin`, which MariaDB has.
+
+**Credentials and messages.** `source.credentials {kind: "mariadb", server, user, password}` keeps
+a user name and password per server (`host:port`, the `;database` left out: one credential serves
+every database of the server) in memory only; without one, `BICRAFT_MARIADB_USER` and
+`BICRAFT_MARIADB_PASSWORD`. `source.settings` lists the server with kind `mariadb`;
+`source.privacy {kind: "mariadb"}` sets its level, the firewall naming it by the server text as
+written. Protocol and server errors read `MySQL: …` (the client's), MariaDB using MySQL's error
+codes; a missing credential names MariaDB.
+
+**Tested** against the fake server's MariaDB mode only (`Script::mariadb`: the `5.5.5-` greeting,
+`CLIENT_MYSQL` cleared and MariaDB's capabilities offered, a client asking for any of them
+refused): `mariadb_contents_runs_over_the_mysql_client` (`tests/fake_mysql.rs`: both navigation
+shapes, `server;database`, folding, the sign-in without a database), the engine test
+`mariadb_from_get_data_to_refresh`, the DirectQuery fold test
+`mariadb_iterators_and_text_conditions_are_sent_in_the_group_by` and the Get data UI test
+`the_mariadb_entry_lists_every_database_and_loads_rows`. **No real MariaDB server was tried.**
 
 ## Tested
 
@@ -208,9 +313,10 @@ designed.
 
 The RSA public-key exchange of `caching_sha2_password` and `sha256_password` on unencrypted
 connections; `OldGuids` and `HierarchicalNavigation`; stored functions in the navigation table;
-text folding (it would need a collation the column's comparisons match); prepared statements
+text folding outside utf8mb4 columns and filters under an explicit collation; prepared statements
 against a real server (the bound values, the binary rows and how a server reads a `BLOB`-typed
 value as bytes are tested against the fake server only); cursors and `COM_STMT_SEND_LONG_DATA`
 (a value goes in the execution's packets);
-MariaDB-specific sign-in methods (`ed25519`, `parsec`) and a test against MariaDB; compression;
+MariaDB-specific sign-in methods (`ed25519`, `parsec`), a test against a real MariaDB server and
+the MariaDB Navigator's M against Desktop's; compression;
 the error texts, the navigation shape and the type mapping against Desktop's connector.

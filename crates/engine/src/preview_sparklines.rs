@@ -5,8 +5,9 @@
 //!   [`apply`] then evaluates, as one flat table, the visual's grouping columns, the sparkline's
 //!   X axis and its measure under the same filters, and gives each row of the visual its points:
 //!   the measure per X value of that row's group, in X order (an X column with a model sort-by
-//!   column, such as a month name, in the order of that column), at most 52 (Microsoft Learn: "up
-//!   to 52 points per sparkline"). The column is inserted where the projection stands, with the
+//!   column, such as a month name, in the order of that column). Past 53 X values in the whole
+//!   visual, 53 are kept, evenly spaced and the same in every row ([`sampled`], as Desktop
+//!   2.160.1233.0 keeps them). The column is inserted where the projection stands, with the
 //!   sparkline's look (`objects.sparklines`); its cells are `{"sparkline": [[x, y], …]}`. The
 //!   total row gets the points without grouping, and a matrix's subtotals the points per member
 //!   of the levels they total over, as Desktop 2.159.1231.0 draws them.
@@ -84,6 +85,20 @@ pub(super) fn split(v: &Visual) -> Option<Split> {
         })
         .collect();
     Some(Split { base, sparks })
+}
+
+/// The name of the first sparkline a calculation group applies to as a whole: its
+/// `ApplyCalculationGroupTo` is not `Point` (unset counts as whole, as in Desktop 2.160.1233.0).
+pub(super) fn whole_sparkline(sp: &Split) -> Option<&str> {
+    sp.sparks
+        .iter()
+        .find(|s| {
+            !s.spark
+                .apply_calc_group_to
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case("Point"))
+        })
+        .map(|s| s.name.as_str())
 }
 
 /// Whether a binding groups the visual's rows (a column or a hierarchy level).
@@ -301,26 +316,58 @@ fn points_by_group(d: &Value, layout: &Layout) -> Result<(HashMap<String, Vec<Va
         series.entry(key).or_default().push((sort, x, y));
     }
     let mut cut = d.get("truncated") == Some(&Value::Bool(true));
-    let cap = usize::try_from(query::SPARKLINE_POINTS).unwrap_or(52);
+    let order = |a: &Vec<Value>, b: &Vec<Value>| {
+        a.iter()
+            .zip(b)
+            .map(|(p, q)| cmp_x(p, q))
+            .find(|o| o.is_ne())
+            .unwrap_or(Ordering::Equal)
+    };
+    // the X values of every group, in order; past 52 points, the ones Desktop keeps
+    let mut all: Vec<&Vec<Value>> = series.values().flatten().map(|p| &p.0).collect();
+    all.sort_by(|a, b| order(a, b));
+    all.dedup_by(|a, b| order(a, b).is_eq());
+    let kept: Option<std::collections::HashSet<String>> = sampled(all.len()).map(|ix| {
+        cut = true;
+        ix.into_iter()
+            .filter_map(|i| all.get(i))
+            .map(|k| key_of(k.iter()))
+            .collect()
+    });
     let out = series
         .into_iter()
         .map(|(k, mut pts)| {
-            pts.sort_by(|a, b| {
-                a.0.iter()
-                    .zip(&b.0)
-                    .map(|(p, q)| cmp_x(p, q))
-                    .find(|o| o.is_ne())
-                    .unwrap_or(Ordering::Equal)
-            });
-            if pts.len() > cap {
-                cut = true;
-                pts.truncate(cap);
+            pts.sort_by(|a, b| order(&a.0, &b.0));
+            if let Some(kept) = &kept {
+                pts.retain(|p| kept.contains(&key_of(p.0.iter())));
             }
             let pts = pts.into_iter().map(|(_, x, y)| json!([x, y])).collect();
             (k, pts)
         })
         .collect();
     Ok((out, cut))
+}
+
+/// Which of `n` X values (in order) a sparkline keeps: `None` (all of them) up to 53; past that,
+/// 53 spread evenly, the k-th of 0 to 52 being the value at round(k × (n − 1) / 52), the first
+/// and the last included. Power BI Desktop 2.160.1233.0 drew exactly these of 60 and of 100 days
+/// (docs/formats/sparklines.md "Seen in Desktop", 2026-12-13); Microsoft Learn's "up to 52
+/// points" counts the 52 steps between them.
+fn sampled(n: usize) -> Option<Vec<usize>> {
+    let steps = usize::try_from(query::SPARKLINE_POINTS).unwrap_or(52).max(1);
+    if n <= steps.saturating_add(1) {
+        return None;
+    }
+    let last = n - 1;
+    Some(
+        (0..=steps)
+            .filter_map(|k| {
+                // round half up of k × last / steps, in integers
+                let twice = k.checked_mul(last)?.checked_mul(2)?.checked_add(steps)?;
+                Some(twice / steps.checked_mul(2)?)
+            })
+            .collect(),
+    )
 }
 
 /// Inserts the sparklines' columns into the base visual's data `d`. `eval` evaluates a flat

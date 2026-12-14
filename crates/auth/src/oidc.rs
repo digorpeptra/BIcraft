@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
+use crate::binding::Binding;
 use crate::introspect::{Answer, IntrospectionConfig, Introspector};
 use crate::jwk::{self, Alg, Jwk};
 use crate::jwt::{self, JwtError, Parsed};
@@ -345,8 +346,14 @@ impl Issuer {
     }
 
     /// Validates a token whose unverified `iss` named this issuer: algorithm, signature, times,
-    /// audience (one of `audiences`, or of the issuer's own list) and required claims.
-    pub fn validate(&self, parsed: &Parsed<'_>, audiences: &[String]) -> Result<Identity, JwtError> {
+    /// audience (one of `audiences`, or of the issuer's own list), required claims and the
+    /// certificate binding.
+    pub fn validate(
+        &self,
+        parsed: &Parsed<'_>,
+        audiences: &[String],
+        binding: &Binding,
+    ) -> Result<Identity, JwtError> {
         let c = &self.config;
         let alg = jwt::algorithm(parsed, &c.algorithms)?;
         self.verify_signature(parsed, alg)?;
@@ -356,13 +363,19 @@ impl Issuer {
         }
         let leeway = i64::try_from(c.leeway_secs).unwrap_or(300);
         jwt::check_times(claims, now_secs(), leeway)?;
-        self.check_claims(claims, audiences)
+        self.check_claims(claims, audiences, binding)
     }
 
     /// An opaque token's identity through the issuer's introspection endpoint (RFC 7662): `None`
     /// when the issuer has none. An active token's answer is checked like a JWT's claims: `iss`
-    /// when present, the times when `exp` is present, the audience and the required claims.
-    pub fn introspect(&self, token: &str, audiences: &[String]) -> Option<Result<Identity, JwtError>> {
+    /// when present, the times when `exp` is present, the audience, the required claims and the
+    /// certificate binding (checked on every use, cached answers included).
+    pub fn introspect(
+        &self,
+        token: &str,
+        audiences: &[String],
+        binding: &Binding,
+    ) -> Option<Result<Identity, JwtError>> {
         let i = self.introspector.as_ref()?;
         Some(match i.introspect(token) {
             None => Err(JwtError::IntrospectionFailed),
@@ -381,14 +394,19 @@ impl Issuer {
                 {
                     return Some(Err(e));
                 }
-                self.check_claims(&claims, audiences)
+                self.check_claims(&claims, audiences, binding)
             }
         })
     }
 
-    /// The audience (one of `audiences`, or of the issuer's own list) and the required claims of
-    /// validated claims, then the identity they name.
-    fn check_claims(&self, claims: &Map<String, Value>, audiences: &[String]) -> Result<Identity, JwtError> {
+    /// The audience (one of `audiences`, or of the issuer's own list), the required claims and the
+    /// certificate binding of validated claims, then the identity they name.
+    fn check_claims(
+        &self,
+        claims: &Map<String, Value>,
+        audiences: &[String],
+        binding: &Binding,
+    ) -> Result<Identity, JwtError> {
         let c = &self.config;
         let aud = jwt::audiences(claims);
         let accepted =
@@ -401,6 +419,7 @@ impl Issuer {
                 return Err(JwtError::ClaimMismatch);
             }
         }
+        binding.check(claims)?;
         Ok(self.identity(claims))
     }
 

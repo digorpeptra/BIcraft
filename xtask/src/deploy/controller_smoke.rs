@@ -145,7 +145,9 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
          httpRoute:\n  enabled: true\n  parentRefs: [{name: gw}]\n  hostnames: [bi.example.com]\n\
          crd:\n  group: bicraft.example.com\n\
          networkPolicy:\n  apiServer:\n    cidrs: [172.18.0.0/16]\n  egressCidrs: [203.0.113.0/24]\n\
-         workspaces:\n  egressProfiles:\n    databricks: {cidrs: [203.0.113.0/24], allowNetwork: true}\n",
+         workspaces:\n  egressProfiles:\n    databricks: {cidrs: [203.0.113.0/24], allowNetwork: true}\n\
+         auth:\n  requireBoundTokens: true\n  oidc:\n    issuers: [https://login.example.com]\n\
+         \x20 trustedProxy:\n    cidrs: [10.0.0.0/8]\n    certHeader: X-Ssl-Client-S256\n",
     )?;
     tool("helm", &["lint", chart_s.as_str(), "--strict", "-f", &auth])?;
     if tool("helm", &["template", "r", chart_s.as_str()]).is_ok() {
@@ -162,6 +164,8 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
         "name: bicraftworkspaces.bicraft.example.com",
         "kind: Role",
         "kind: NetworkPolicy",
+        "- --require-bound-tokens",
+        "- --proxy-cert-header",
     ] {
         if !full.contains(needed) {
             return Err(format!("helm template with every option: `{needed}` missing"));

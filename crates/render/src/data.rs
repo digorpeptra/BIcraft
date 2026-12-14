@@ -206,6 +206,11 @@ pub struct Ctx<'a> {
     pub grid: Rgb,
     pub track: Rgb,
     pub band: Rgb,
+    /// A chart's category scroll bar: its track and its thumb (Desktop 2.158), and the darker
+    /// thumb of a column chart whose axes are both hidden (Desktop 2.160.1151.0, about #707070).
+    pub scroll_track: Rgb,
+    pub scroll_thumb: Rgb,
+    pub scroll_thumb_bare: Rgb,
     pub accent: Rgb,
     pub font: String,
     /// Label font size (px).
@@ -419,6 +424,9 @@ impl<'a> Ctx<'a> {
             },
             track: fg.mix(bg, 0.88),
             band: fg.mix(bg, 0.93),
+            scroll_track: Rgb(0xf4, 0xf4, 0xf4),
+            scroll_thumb: Rgb(0xc4, 0xc4, 0xc4),
+            scroll_thumb_bare: Rgb(0x70, 0x70, 0x70),
             accent,
             colors,
             font: safe_font(sk(t, "font_family")),
@@ -823,6 +831,11 @@ pub struct SparkStyle {
     /// The X range of every cell of the column (the rows', totals' and subtotals'), when every
     /// point's X is a number or a date: a line places its points on it, as Desktop does.
     pub domain: Option<(f64, f64)>,
+    /// The X values of every cell of the column in their order (each X written as JSON): a text
+    /// X axis places each point at its value's place among them, and a column sparkline sizes
+    /// its columns by their count, as Power BI Desktop 2.160.1233.0 draws them
+    /// (docs/formats/sparklines.md "Seen in Desktop", 2026-12-13).
+    pub xs: Vec<String>,
     /// The names of its X axis and its values (`data.columns[].x_name`, `y_name`), the labels of
     /// a point's tooltip.
     pub x_name: String,
@@ -848,6 +861,7 @@ impl SparkStyle {
             },
             marker_size: clampf(nk(v, "marker_size", 4.0) as f32, 1.0, 50.0),
             domain: None,
+            xs: Vec::new(),
             x_name: String::new(),
             y_name: String::new(),
         }
@@ -880,6 +894,37 @@ fn spark_domain(ds: &Dataset, i: usize) -> Option<(f64, f64)> {
         }
     }
     range
+}
+
+/// Most X values a sparkline column keeps in its list ([`spark_xs`]).
+const SPARK_XS: usize = 1000;
+
+/// The X values of every cell of sparkline column `i` (rows, totals, subtotal levels), each
+/// written as JSON, in the order the cells give them: each cell's points come in X order, so a
+/// value not seen yet goes right after the cell's previous one.
+fn spark_xs(ds: &Dataset, i: usize) -> Vec<String> {
+    let cells = ds
+        .rows
+        .iter()
+        .chain(ds.totals.iter())
+        .chain(ds.subtotals.iter().flat_map(|l| l.data.iter()))
+        .filter_map(|r| r.get(i));
+    let mut out: Vec<String> = Vec::new();
+    for c in cells {
+        let mut at = 0usize;
+        for p in get(c, "sparkline").as_array().into_iter().flatten().take(100) {
+            let key = p.get(0).unwrap_or(&Value::Null).to_string();
+            match out.iter().position(|k| *k == key) {
+                Some(j) => at = j.saturating_add(1),
+                None if out.len() < SPARK_XS => {
+                    out.insert(at.min(out.len()), key);
+                    at = at.saturating_add(1);
+                }
+                None => {}
+            }
+        }
+    }
+    out
 }
 
 /// The points of a sparkline cell (`{"sparkline": [[x, y], …]}`): the y of each, in order
@@ -1191,8 +1236,10 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
             for i in 0..ds.cols.len() {
                 if ds.cols.get(i).is_some_and(|c| c.spark.is_some()) {
                     let d = spark_domain(&ds, i);
+                    let xs = spark_xs(&ds, i);
                     if let Some(st) = ds.cols.get_mut(i).and_then(|c| c.spark.as_mut()) {
                         st.domain = d;
+                        st.xs = xs;
                     }
                 }
             }

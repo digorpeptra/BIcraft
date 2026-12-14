@@ -270,6 +270,7 @@ impl Interp {
                 let first = self.library("Table.FirstN")?;
                 Ok((self.call(&first, vec![v, Value::num(n as f64)])?, false))
             }
+            (_, Value::Lazy(l)) => Ok(cut(Value::Table(l.force(self)?), n, shape)),
             (_, v) => Ok(cut(v, n, shape)),
         }
     }

@@ -82,7 +82,10 @@ query (`ENDQRYRM`); `RDBCMM`. A failure in the middle of an answer drops the con
 query opens a new one.
 
 Limits: 256 MiB per value, 512 MiB per reply, 4096 columns, the row cap of the evaluator; every
-length and count read from the server is checked against the bytes received before use.
+length and count read from the server is checked against the bytes received before use. A
+statement must finish within `CommandTimeout` however slowly the server sends, the sign-in within
+the connect and command timeouts, and a `CNTQRY` answered by an empty query block without the end
+is refused ([fuzzing.md](../fuzzing.md#servers-that-never-stop-database-clients)).
 
 ## Types
 
@@ -136,6 +139,67 @@ certificates and connections; SQL errors as catchable M errors; hostile answers,
 its own check), the fuzz smoke test `db2_replies` (and the cargo-fuzz target of the same name),
 3 engine tests (credentials, Navigator, preview, load, refresh, folding indicators, native query,
 privacy, refusals) and one Get data UI test.
+
+## IBM Informix (the same DRDA client)
+
+Status: implemented 2026-12-13 (G21), **not tried against a real Informix server** (none was
+available): `Informix.Database(server, database [, options])` runs over the DRDA client above,
+tested against the fake server's Informix mode (`Script::informix`) only. Opt-in as
+`allow_connectors: ["informix"]` (CLI `--allow-connector informix`).
+
+**Sources.** Microsoft Learn's Power Query M reference page `Informix.Database` (the signature
+and the options `CreateNavigationProperties`, `NavigationPropertyNameGenerator`, `Query`,
+`CommandTimeout`, `ConnectionTimeout`, `HierarchicalNavigation`; the page does not give the
+navigation table's shape or the step Desktop writes). IBM's Informix 14.10 documentation:
+*Overview of DRDA* (DRDA clients such as the IBM Data Server drivers, DRDA connections secured
+with SSL, encrypted passwords or PAM), *DRDA Support Functions* (Informix implements DRDA Level 5,
+SQL application manager level 7), *sqlhosts for HA clusters that use DRDA* (DRDA listeners are
+`sqlhosts` entries of protocol `drsoctcp`), the `SYSTABLES` catalog table (`tabtype` `T` table,
+`V` view; the first 99 `tabid`s are the system catalog's, the first user object's is 100), *the
+SKIP, LIMIT and FIRST options*, *Ascending and Descending Orders* (nulls come first ascending and
+last descending unless `NULLS FIRST`/`LAST` says otherwise), the `MDY` function, the `BOOLEAN`
+type (`'t'`, `'f'`), *Enabling Delimited Identifiers* and the `DELIMIDENT` variable. No GPL source
+was read.
+
+**What differs from Db2.** Only the SQL and the function's surface; the connection flows, type
+mapping and limits are the client's above.
+
+| | Db2 | Informix |
+|---|---|---|
+| Server | port 50000 by default | `host:port` required: Informix's DRDA listener has no usual port (an error asks for it) |
+| Database | 1 to 18 of letters, digits, `_@#$`, sent in upper case | a letter or `_`, then letters, digits, `_` or `$`, up to 18 bytes, sent as written |
+| Options | the table above | Learn's six: `Query`, `CommandTimeout`, `ConnectionTimeout`, `HierarchicalNavigation` (false or null), the two navigation-property options ignored; Db2's `PackageCollection`, `Implementation`, `BinaryCodePage` are errors |
+| Listing | the platform's catalog view | `SELECT owner, tabname, tabtype FROM systables WHERE tabid >= 100 AND tabtype IN ('T', 'V') ORDER BY 1, 2`; `Schema` is the owner |
+| Identifiers | always `"…"` | a lower-case name (`[a-z_][a-z0-9_$]*`) unquoted; any other name `"…"`, which Informix reads as a name only while `DELIMIDENT` is set |
+| Row limit | `FETCH FIRST n ROWS ONLY` | `SELECT FIRST n …` |
+| Sorts | `ASC NULLS FIRST`, `DESC NULLS LAST` | `ASC`, `DESC` (Informix's default null order is M's) |
+| Dates, logicals, doubles | `DATE('yyyy-mm-dd')`, `TRUE`, `DOUBLE` | `MDY(m, d, y)` (independent of `DBDATE`), `'t'`, `FLOAT` |
+| Messages | `Db2: SQLCODE …` | `Informix: SQLCODE …` |
+
+Credentials are their own: `source.credentials {kind: "informix", server, user, password}`, else
+`BICRAFT_INFORMIX_USER` and `BICRAFT_INFORMIX_PASSWORD`; TLS trust is the client's
+(`BICRAFT_DB2_CA_FILE`, `BICRAFT_DB2_TRUST_SERVER_CERTIFICATE`, the session's `db2_settings`).
+`source.navigate {kind: "informix"}` writes `Informix.Database(server, database)` then
+`Source{[Schema="owner",Item="table"]}[Data]`, the shape BIcraft gives Db2 (Desktop's own step for
+Informix is not documented and was not observed). Home › Get data › IBM Informix database takes
+the server, the database, an optional SQL statement, a user and a password.
+
+**The fake's Informix mode** keeps the database's case, reports a product id of its own
+(`IFX14100`; the client does not read it for Informix) and answers a statement holding a
+construct of Db2's SQL that the Informix pages above do not describe (`FETCH FIRST`, `NULLS
+FIRST`/`LAST`, `DATE('…')`, `AS DOUBLE)`, Db2's catalog views) with SQLCODE -201, so the tests see
+the client write Informix's SQL.
+
+**Tested.** Unit tests of the SQL and the options; one test against the fake in Informix mode
+(the navigation table from `systables`, Desktop-shaped navigation step loaded, the common steps
+folded into `SELECT FIRST …` with `MDY`, an SQL error naming Informix); the DirectQuery fold
+test (each visual's grouped query sent in Informix's SQL, its values equal to the row path's);
+the Get data UI test (the M written, the preview and the load). **Not done:** a real Informix
+server; Informix types the DRDA server may describe differently from Db2's (`DATETIME` fractions,
+`INTERVAL`, `MONEY`, `LVARCHAR`, `BOOLEAN` over DRDA) are read as the client reads Db2's and were
+not compared; owners in ANSI-compliant databases (upper-cased unless quoted); names that are
+Informix keywords (written unquoted when lower case); `HierarchicalNavigation`; Desktop's
+navigation shape and type mapping for Informix.
 
 ## Not done
 

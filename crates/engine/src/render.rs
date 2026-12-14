@@ -56,6 +56,39 @@ fn slug(s: &str) -> String {
 }
 
 pub(crate) fn report_render(s: &Session, p: &Value) -> Result<Value, String> {
+    render_on(s, p, None).map(|(r, _)| r)
+}
+
+/// `report.render {page, …}` of one page under view state `view` (a viewer's own slicers,
+/// selections and View as, [`Session::export_view`]): the PNG's bytes and the answer, nothing
+/// written (`out` is refused by the caller).
+pub(crate) fn png_on(
+    s: &Session,
+    view: &crate::Interactions,
+    p: &Value,
+) -> Result<crate::export_data::ViewExport, String> {
+    if p.get("page").is_none_or(Value::is_null) {
+        return Err("`page` is required (the page to draw)".into());
+    }
+    let (result, mut pngs) = render_on(s, p, Some(view))?;
+    let (label, bytes) = pngs.pop().ok_or("the page was not drawn")?;
+    Ok(crate::export_data::ViewExport {
+        result,
+        name: format!("{}.png", slug(&label)),
+        bytes,
+    })
+}
+
+/// A drawn page: its label and PNG bytes.
+type Png = (String, Vec<u8>);
+
+/// [`report_render`] on the session's view state, or on `view`: then the PNGs come back as
+/// bytes, with their page labels, instead of inline base64.
+fn render_on(
+    s: &Session,
+    p: &Value,
+    view: Option<&crate::Interactions>,
+) -> Result<(Value, Vec<Png>), String> {
     allow(
         p,
         &[
@@ -179,7 +212,10 @@ pub(crate) fn report_render(s: &Session, p: &Value) -> Result<Value, String> {
     let snap = {
         let _view = crate::call_scope::view(ui_language, display, as_of);
         let _ki = crate::call_scope::key_influencers(key_influencers);
-        s.snapshot_with(&limits)
+        match view {
+            Some(v) => s.snapshot_view_with(v, &limits),
+            None => s.snapshot_with(&limits),
+        }
     };
     let pages: Vec<usize> = match &page_sel {
         Some(sel) => vec![
@@ -218,6 +254,7 @@ pub(crate) fn report_render(s: &Session, p: &Value) -> Result<Value, String> {
         })
     };
     let mut results = Vec::new();
+    let mut pngs = Vec::new();
     let mut empty: Vec<String> = Vec::new();
     let mut inline_bytes = 0usize;
     for i in pages {
@@ -267,7 +304,11 @@ pub(crate) fn report_render(s: &Session, p: &Value) -> Result<Value, String> {
                 if inline_bytes > MAX_INLINE_BYTES {
                     return Err("the rendered pages are too large to return inline: pass `out`".into());
                 }
-                r["image"] = json!({"mime": "image/png", "base64": base64(&img.png)});
+                if view.is_some() {
+                    pngs.push((label, img.png));
+                } else {
+                    r["image"] = json!({"mime": "image/png", "base64": base64(&img.png)});
+                }
             }
         }
         results.push(r);
@@ -318,7 +359,7 @@ pub(crate) fn report_render(s: &Session, p: &Value) -> Result<Value, String> {
     if !warnings.is_empty() {
         r["warnings"] = json!(warnings);
     }
-    Ok(r)
+    Ok((r, pngs))
 }
 
 /// One visual of the result: what was drawn (`status`, `note`) and what its evaluated dataset

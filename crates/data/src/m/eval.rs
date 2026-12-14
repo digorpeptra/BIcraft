@@ -64,6 +64,9 @@ pub(crate) struct Interp {
     pub probe_hit: Option<&'static str>,
     /// [`crate::SourceOptions::stored_text`].
     pub stored_text: bool,
+    /// While a step folds: whether its source orders the texts it compares exactly
+    /// ([`crate::connect::Source::folds_text_order`]).
+    pub text_order: bool,
     /// The source requests of the evaluation (query diagnostics), when kept.
     pub requests: Option<Vec<super::folding::SourceRequest>>,
     /// How many unseeded `List.Random` lists this evaluation has drawn (each call differs).
@@ -149,6 +152,11 @@ impl Interp {
         c
     }
 
+    /// The time left before the evaluation's deadline (zero once past it); `None`: no deadline.
+    pub(crate) fn time_left(&self) -> Option<std::time::Duration> {
+        self.deadline.map(|d| d.saturating_duration_since(Instant::now()))
+    }
+
     /// The library function `name` itself.
     pub(crate) fn builtin(&self, name: &str) -> Option<&'static lib::Builtin> {
         self.lib.get(name).copied()
@@ -167,6 +175,7 @@ impl Interp {
             probe: false,
             probe_hit: None,
             stored_text: opts.stored_text,
+            text_order: false,
             random_draws: 0,
             row_hint: None,
             peek_rows: false,
@@ -520,7 +529,11 @@ impl Interp {
                 Err(Flow::Err(Rc::new(self.error_from_value(v)?)))
             }
             Expr::Try(x, handler) => {
-                let r = self.eval(x, env);
+                // a lazy table is read here, so `try` catches the error of reading it
+                let r = match self.eval(x, env) {
+                    Ok(Value::Lazy(l)) => l.force(self).map(Value::Table),
+                    r => r,
+                };
                 match (r, handler) {
                     (Err(Flow::Fatal(f)), _) => Err(Flow::Fatal(f)),
                     (Ok(v), Handler::None) => Ok(Value::record(vec![
@@ -726,8 +739,8 @@ impl Interp {
     }
 
     pub fn field(&mut self, v: &Value, name: &str, opt: bool) -> Res<Value> {
-        if let Value::Remote(r) = v {
-            let t = Value::Table(super::remote::force(self, r)?);
+        if let Value::Remote(_) | Value::Lazy(_) = v {
+            let t = super::remote::force_value(self, v.clone())?;
             return self.field(&t, name, opt);
         }
         match v {
@@ -757,8 +770,8 @@ impl Interp {
     }
 
     fn project(&mut self, v: &Value, names: &[Rc<str>], opt: bool) -> Res<Value> {
-        if let Value::Remote(r) = v {
-            let t = Value::Table(super::remote::force(self, r)?);
+        if let Value::Remote(_) | Value::Lazy(_) = v {
+            let t = super::remote::force_value(self, v.clone())?;
             return self.project(&t, names, opt);
         }
         match v {
@@ -793,6 +806,10 @@ impl Interp {
                 return Ok(row);
             }
             let t = Value::Table(super::remote::force(self, r)?);
+            return self.item(&t, i, opt);
+        }
+        if let Value::Lazy(l) = v {
+            let t = Value::Table(l.force(self)?);
             return self.item(&t, i, opt);
         }
         match (v, i) {
@@ -1050,6 +1067,7 @@ impl Interp {
             | Value::Record(_)
             | Value::Table(_)
             | Value::Remote(_)
+            | Value::Lazy(_)
             | Value::Function(_)
             | Value::Type(_) => {
                 format!("of type {}", title(v.type_name()))

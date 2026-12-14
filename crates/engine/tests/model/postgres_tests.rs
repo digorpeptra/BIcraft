@@ -241,3 +241,131 @@ fn without_credentials_it_says_what_to_do_and_readers_are_refused() {
     assert!(e.contains("network"), "{e}");
     assert_eq!(srv.seen().logins.len(), tried);
 }
+
+/// The fake server's answers in its Vertica mode: Vertica's catalog listing, then the same tables.
+fn vertica_answer(q: &str) -> Reply {
+    if q == sql::VERTICA_OBJECTS {
+        return Reply::rows(
+            &[
+                ("table_schema", oid::VARCHAR),
+                ("table_name", oid::VARCHAR),
+                ("?column?", oid::VARCHAR),
+            ],
+            &[
+                &[Some("public"), Some("orders"), Some("TABLE")],
+                &[Some("public"), Some("recent"), Some("VIEW")],
+            ],
+        );
+    }
+    // a description reads no rows, as a server answers `LIMIT 0`
+    match (q.strip_suffix(" LIMIT 0"), answer(q)) {
+        (Some(_), Reply::Rows { columns, .. }) => Reply::Rows {
+            columns,
+            rows: Vec::new(),
+        },
+        (_, other) => other,
+    }
+}
+
+#[test]
+fn vertica_from_get_data_to_refresh() {
+    let srv = fake::start(Script {
+        method: fake::Method::Sha512,
+        vertica: true,
+        ..Script::new(USER, PASSWORD, Arc::new(vertica_answer))
+    })
+    .unwrap();
+    let server = srv.server();
+    let mut s = session();
+    let browse = json!({"kind": "vertica", "server": server, "database": "shop"});
+    let e = s.execute("source.navigate", &browse).unwrap_err();
+    assert!(e.contains("Vertica") && e.contains("source.credentials"), "{e}");
+    assert!(srv.seen().logins.is_empty());
+    let c = run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "vertica", "server": server, "user": USER, "password": PASSWORD}),
+    );
+    assert_eq!(
+        (c["kind"].as_str(), c["stored"].as_bool()),
+        (Some("vertica"), Some(true)),
+        "{c}"
+    );
+    assert!(!c.to_string().contains(PASSWORD));
+    assert!(s.pg_credentials.get(&server).is_none() && s.vertica_credentials.get(&server).is_some());
+
+    let nav = run(&mut s, "source.navigate", browse);
+    assert_eq!(nav["allow_connectors"], json!(["vertica"]));
+    let items = nav["items"].as_array().unwrap();
+    let names: Vec<&str> = items.iter().filter_map(|i| i["name"].as_str()).collect();
+    assert_eq!(names, ["public.orders", "public.recent"], "{nav}");
+    assert_eq!(items[1]["kind"], "View", "{nav}");
+    let m = items[0]["m"].as_str().unwrap().to_string();
+    for want in [
+        format!("Source = Vertica.Database(\"{server}\", \"shop\")"),
+        "public_Schema = Source{[Name=\"public\",Kind=\"Schema\"]}[Data]".to_string(),
+        "orders_Table = public_Schema{[Name=\"orders\",Kind=\"Table\"]}[Data]".to_string(),
+    ] {
+        assert!(m.contains(&want), "{want}\n{m}");
+    }
+    let p = |c: &str| json!({"expression": m, "allow_connectors": [c]});
+    assert!(s.execute("query.preview", &p("postgresql")).is_err());
+    let preview = run(&mut s, "query.preview", p("vertica"));
+    assert_eq!(preview["rows"], json!([[1, 3], [2, 5]]), "{preview}");
+    let e = s
+        .execute(
+            "query.preview",
+            &json!({
+                "expression": format!("Value.NativeQuery(Vertica.Database(\"{server}\", \"shop\"), \"SELECT 1\")"),
+                "allow_connectors": ["vertica"],
+            }),
+        )
+        .unwrap_err();
+    assert!(e.contains("Vertica"), "{e}");
+
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Orders", "m": m}], "allow_connectors": ["vertica"]}),
+    );
+    let dir = TempDir::new("engine-vertica-save");
+    run(&mut s, "file.save_as", json!({"path": dir.join("shop.pbip")}));
+    run(
+        &mut s,
+        "model.refresh",
+        json!({"tables": ["Orders"], "allow_connectors": ["vertica"]}),
+    );
+    let rows = run(&mut s, "table.rows", json!({"table": "Orders"}));
+    assert_eq!(rows["rows"].as_array().map(Vec::len), Some(2), "{rows}");
+    let seen = srv.seen();
+    assert!(!seen.vertica_startups.is_empty());
+    assert!(
+        seen.logins
+            .iter()
+            .all(|(u, d, tls)| u == USER && d == "shop" && *tls)
+    );
+    assert!(seen.auth.iter().all(|a| a.starts_with("ok")), "{:?}", seen.auth);
+
+    let settings = run(&mut s, "source.settings", json!({}));
+    let source = settings["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "vertica")
+        .cloned()
+        .unwrap_or_else(|| panic!("{settings}"));
+    assert_eq!(source["credential"], "database", "{source}");
+    let level = run(
+        &mut s,
+        "source.privacy",
+        json!({"kind": "vertica", "source": server, "level": "private"}),
+    );
+    assert_eq!(level["kind"], "vertica", "{level}");
+    let c = run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "vertica", "server": server, "clear": true}),
+    );
+    assert_eq!(c["cleared"], true, "{c}");
+    assert!(s.vertica_credentials.get(&server).is_none());
+}

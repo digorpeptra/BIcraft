@@ -10,7 +10,9 @@
 //! | `POST …/api/session` | bearer or proxy credentials only: a new private view for a native client, `{version, view, token, access}` |
 //! | `GET …/api/state?v=<view>` | the view's snapshot (JSON) |
 //! | `GET …/api/events?v=<view>` | SSE: an `event: snapshot` whenever the view should refetch |
-//! | `GET …/api/asset/<hash>?v=<view>` | an image of the view's snapshot |
+//! | `GET …/api/asset/<hash>?v=<view>` | an image of the view's snapshot, or its page drawn in high contrast |
+//! | `GET …/api/contrast/<page>?v=<view>` | page `<page>` (0-based) of the view's snapshot drawn in high contrast by the renderer, with its hit map (`bicraft_view::draw_page`) |
+//! | `GET …/api/drawn/<page>?v=<view>` | the same in the page's own colours (report-page tooltips) |
 //! | `POST …/api/interact?v=<view>` | a slicer click, a selection, a page change on this view only; an export (`export_data`, `export_pdf`) of this view |
 //! | `GET …/api/download/<id>?v=<view>` | the file an export of this view made (the view's token) |
 //! | `POST /w/<id>/view/login` | with a bearer credential: a one-time login URL for a browser |
@@ -38,7 +40,7 @@
 //! request carries the proxy's identity headers. Without a proxy, a holder of a bearer credential
 //! (an API token, an OIDC access token) asks `POST …/view/login` for a one-time URL (60 s, single
 //! use) and opens it in the browser: it sets an `HttpOnly`, `SameSite=Lax` cookie (`Secure` when
-//! the public URL is `https`) naming a server-side login (12 h at most, 2 h idle; lost at a
+//! the public URL is `https`, or the server speaks TLS) naming a server-side login (12 h at most, 2 h idle; lost at a
 //! restart unless `--viewer-logins-dir` keeps them, [`super::logins`]), valid for that
 //! workspace's viewer and the `GET`/`HEAD` file routes only. `POST …/api/logout` ends it.
 //!
@@ -47,7 +49,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::net::{IpAddr, TcpStream};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -55,8 +57,8 @@ use std::time::{Duration, Instant};
 
 use bicraft_auth::{Access, Authenticator, Denial, Identity};
 use bicraft_engine::watch::data_pending;
-use bicraft_engine::{Interactions, Session, SnapshotStamp, Source};
-use bicraft_http::{Head, Status};
+use bicraft_engine::{Interactions, ServedRoles, Session, SnapshotStamp, Source};
+use bicraft_http::{Conn, Head, Status};
 use serde_json::{Value, json};
 
 use super::logins::Login;
@@ -123,6 +125,8 @@ struct SnapKey {
     served: &'static str,
     editor: bool,
     doc: bool,
+    /// The caller's model roles and user ([`roles_key`]).
+    roles: u64,
 }
 
 /// A kept snapshot found for a view.
@@ -347,6 +351,25 @@ fn persist_logins(state: &State, logins: &mut Logins, now: Instant, force: bool)
 pub(super) struct Caller {
     pub(super) key: String,
     pub(super) access: Access,
+    /// The model roles the ACL gives this reader, and its user (docs/auth.md, "Model roles").
+    pub(super) roles: Option<ServedRoles>,
+}
+
+/// The model roles `identity` reads workspace `id` through (`None`: none, the data as stored).
+pub(super) fn served_roles(auth: &Authenticator, identity: &Identity, id: &str) -> Option<ServedRoles> {
+    let roles = auth.model_roles(identity, id);
+    (!roles.is_empty()).then(|| ServedRoles {
+        roles,
+        user: identity.user_name().to_string(),
+    })
+}
+
+/// A short key of a caller's model roles, for the kept snapshots ([`SnapKey`]).
+fn roles_key(roles: Option<&ServedRoles>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    roles.hash(&mut h);
+    h.finish()
 }
 
 /// `/w/<id>/view` (rest `""`) or `/w/<id>/view/<rest>` (rest starting with `/`).
@@ -413,15 +436,21 @@ pub(super) fn authenticate(
         super::reqlog::caller("local");
         return Ok(Caller {
             key: "local".into(),
-            access: Access::Editor,
+            access: state.served_access(Access::Editor),
+            roles: None,
         });
     };
-    let base = public_base(auth, host);
+    let base = public_base(state, auth, host);
     let resource = format!("{base}/w/{id}/mcp");
     super::reqlog::caller("unauthenticated");
     let not_found = || Reject::plain(Status::NotFound, super::WORKSPACE_NOT_FOUND, "no such workspace");
     state.admit_peer(peer).map_err(Reject::for_files)?;
-    let identity = match auth.authenticate(peer, |n| head.header(n), &[resource, base.clone()]) {
+    let identity = match auth.authenticate_with(
+        peer,
+        super::client_cert(),
+        |n| head.header(n),
+        &[resource, base.clone()],
+    ) {
         Ok(identity) => {
             super::reqlog::caller(match identity.label().split(':').next() {
                 Some("oidc") => "oidc",
@@ -478,22 +507,24 @@ pub(super) fn authenticate(
     };
     let key = identity_key(&identity);
     state.admit_identity(&key).map_err(Reject::for_files)?;
-    let access = auth.access(&identity, id).ok_or_else(not_found)?;
-    Ok(Caller { key, access })
+    let access = state.served_access(auth.access(&identity, id).ok_or_else(not_found)?);
+    let roles = served_roles(auth, &identity, id);
+    Ok(Caller { key, access, roles })
 }
 
-/// The origin the server's pages are served from: the public URL, else `http://<Host>`.
+/// The origin the server's pages are served from: the public URL, else `http://<Host>`
+/// (`https://` when the server speaks TLS).
 fn expected_origin(state: &State, host: &str) -> String {
     match &state.config.auth {
-        Some(a) => public_base(a, host),
-        None => format!("http://{}", host.to_ascii_lowercase()),
+        Some(a) => public_base(state, a, host),
+        None => format!("{}://{}", state.scheme(), host.to_ascii_lowercase()),
     }
 }
 
 /// Serves `/w/<id>/view…`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn serve(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     peer: IpAddr,
     state: &State,
     head: &Head,
@@ -537,6 +568,8 @@ pub(super) fn serve(
         id,
         rest != "/api/session" && rest != CONTROL_ROUTE,
     )?;
+    // a reader's model roles hold for every snapshot, interaction and export of this request
+    let _served = bicraft_engine::served_roles(caller.roles.clone());
     let Some(dir) = state.workspace_dir(id) else {
         return Err(Reject::plain(
             Status::NotFound,
@@ -546,7 +579,7 @@ pub(super) fn serve(
     };
     let views = state.views(id);
     purge_doc_views(state, id, &views);
-    let only = |stream: &mut TcpStream, allowed: &str| -> Option<Result<Done, Reject>> {
+    let only = |stream: &mut Conn, allowed: &str| -> Option<Result<Done, Reject>> {
         (method != allowed).then(|| {
             bicraft_http::respond_status(stream, Status::MethodNotAllowed, &[("Allow", allowed)]);
             Ok(Done::Answered)
@@ -697,6 +730,22 @@ pub(super) fn serve(
                 r.trim_start_matches(DOWNLOAD_ROUTE),
             )
         }
+        r if r.starts_with(bicraft_view::CONTRAST_ROUTE) => {
+            super::reqlog::view("contrast");
+            if let Some(r) = only(stream, "GET") {
+                return r;
+            }
+            let rest = r.trim_start_matches(bicraft_view::CONTRAST_ROUTE);
+            contrast(stream, state, &views, &caller, head, id, &dir, rest, true)
+        }
+        r if r.starts_with(bicraft_view::DRAWN_ROUTE) => {
+            super::reqlog::view("drawn");
+            if let Some(r) = only(stream, "GET") {
+                return r;
+            }
+            let rest = r.trim_start_matches(bicraft_view::DRAWN_ROUTE);
+            contrast(stream, state, &views, &caller, head, id, &dir, rest, false)
+        }
         r if r.starts_with("/api/asset/") => {
             super::reqlog::view("asset");
             if let Some(r) = only(stream, "GET") {
@@ -749,7 +798,7 @@ fn new_view(state: &State, views: &Views, caller: &Caller) -> Result<(String, St
     Ok((vid, token))
 }
 
-fn page(stream: &mut TcpStream, state: &State, views: &Views, caller: &Caller) -> Result<Done, Reject> {
+fn page(stream: &mut Conn, state: &State, views: &Views, caller: &Caller) -> Result<Done, Reject> {
     let (vid, token) = new_view(state, views, caller)?;
     let html = bicraft_view::server_page(Some(&token), &vid);
     let _ = bicraft_http::write_response(
@@ -838,7 +887,15 @@ struct Built {
     pending: bool,
 }
 
-fn build(s: &Session, ix: &Interactions, served: &Served, editor: bool, state: &State, doc: bool) -> Built {
+fn build(
+    s: &Session,
+    ix: &Interactions,
+    served: &Served,
+    editor: bool,
+    state: &State,
+    doc: bool,
+    roles: Option<&ServedRoles>,
+) -> Built {
     let mut snap = s.snapshot_view(ix);
     s.background_work();
     let assets: HashMap<String, (&'static str, Arc<[u8]>)> = s
@@ -861,6 +918,23 @@ fn build(s: &Session, ix: &Interactions, served: &Served, editor: bool, state: &
                               "doc": doc, "limits": limits(state)});
         if doc {
             view["file"] = file;
+        }
+        // a read-only server serves its editors and owners as readers: say so
+        if state.config.read_only {
+            view["read_only"] = json!(
+                "this server is read-only (bicraft-cli serve --read-only): every caller, editors and owners too, is served as a reader of the saved files"
+            );
+        }
+        // the reader's model roles; the saved file holds every row, so it is not offered
+        if let Some(r) = roles {
+            view["model_roles"] = json!(r.roles);
+            if let Some(src) = o.get_mut("source").and_then(Value::as_object_mut) {
+                src.insert(
+                    "download".into(),
+                    json!({"path": null, "unsaved": false,
+                           "reason": "model roles apply to you: the file holds every row"}),
+                );
+            }
         }
         o.insert("view".into(), view);
     }
@@ -944,7 +1018,7 @@ fn on_view<R>(
 }
 
 fn state_route(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     state: &State,
     views: &Views,
     caller: &Caller,
@@ -970,6 +1044,7 @@ fn state_route(
             served: served.name(),
             editor,
             doc: doc.is_some(),
+            roles: roles_key(caller.roles.as_ref()),
         });
         let hit = key
             .as_ref()
@@ -981,7 +1056,15 @@ fn state_route(
                 Answer::Kept(hit, last)
             }
             None => {
-                let built = build(s, &ix, served, editor, state, doc.is_some());
+                let built = build(
+                    s,
+                    &ix,
+                    served,
+                    editor,
+                    state,
+                    doc.is_some(),
+                    caller.roles.as_ref(),
+                );
                 // kept only when nothing moved while it was built (a shared call starting the
                 // Performance analyzer, midnight)
                 let key = key.filter(|k| s.snapshot_stamp() == Some(k.stamp));
@@ -1063,7 +1146,7 @@ fn state_route(
 }
 
 fn events(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     state: &State,
     views: &Views,
     caller: &Caller,
@@ -1132,13 +1215,96 @@ fn events(
     Ok(Done::Answered)
 }
 
-fn asset(
-    stream: &mut TcpStream,
+/// Pages drawn (in high contrast, or report-page tooltips) kept per workspace (each view asks
+/// again for a new snapshot).
+const KEEP_DRAWN: usize = 16;
+
+/// A page drawn in high contrast, or in its own colours, for one view ([`contrast`]), served at
+/// `api/asset/<id>` to that view only.
+pub(super) struct Drawing {
+    id: String,
+    vid: String,
+    high_contrast: bool,
+    png: Arc<[u8]>,
+}
+
+/// Answers `GET …/api/contrast/<page>?v=<view>` (`high_contrast`) or `GET
+/// …/api/drawn/<page>?v=<view>`: the page of the view's own snapshot (its slicers, selections
+/// and page, on the session it reads, with the caller's model roles) drawn by the renderer in
+/// high contrast or in its own colours (a report-page tooltip), as `bicraft-cli view` answers
+/// `GET /api/contrast/<page>` and `GET /api/drawn/<page>` (docs/view-snapshot.md, "High
+/// contrast" and "Drill, drillthrough and page tooltips"). Read-only, for readers and editors
+/// alike; the image goes to the view that asked, which keeps its latest drawing of each kind.
+#[allow(clippy::too_many_arguments)]
+fn contrast(
+    stream: &mut Conn,
+    state: &State,
     views: &Views,
     caller: &Caller,
     head: &Head,
     id: &str,
+    dir: &Path,
+    rest: &str,
+    high_contrast: bool,
 ) -> Result<Done, Reject> {
+    /// Numbers the drawings of this run, so their asset ids differ.
+    static DRAWINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let page =
+        bicraft_view::contrast_page(rest).ok_or_else(|| err(Status::BadRequest, "malformed page index"))?;
+    let Found { vid, ix, doc, .. } = view_of(views, caller, head, state.now_ms())?;
+    let editor = match &doc {
+        Some(DocView::Edit(_)) => true,
+        Some(DocView::Read(_)) => false,
+        None => caller.access >= Access::Editor,
+    };
+    let (built, _) = on_view(state, views, caller, id, dir, &doc, |s, served| {
+        build(
+            s,
+            &ix,
+            served,
+            editor,
+            state,
+            doc.is_some(),
+            caller.roles.as_ref(),
+        )
+    })
+    .map_err(|e| view_error(state, e))?;
+    let assets: HashMap<String, Arc<[u8]>> = built
+        .assets
+        .iter()
+        .map(|(k, (_, bytes))| (k.clone(), Arc::clone(bytes)))
+        .collect();
+    let seq = DRAWINGS.fetch_add(1, Ordering::Relaxed);
+    let (status, body) = match bicraft_view::draw_page(&built.snap, &assets, seq, page, high_contrast) {
+        Ok((body, png)) => {
+            if let Some(asset) = body.get("asset").and_then(Value::as_str) {
+                let mut drawn = views.drawn.lock().unwrap_or_else(|e| e.into_inner());
+                drawn.retain(|d| d.vid != vid || d.high_contrast != high_contrast);
+                drawn.push(Drawing {
+                    id: asset.to_string(),
+                    vid,
+                    high_contrast,
+                    png: Arc::from(png),
+                });
+                let extra = drawn.len().saturating_sub(KEEP_DRAWN);
+                drawn.drain(..extra);
+            }
+            (Status::Ok, body)
+        }
+        // the page shows the message next to the page it draws as usual
+        Err((status, message)) => (status, json!({ "error": message })),
+    };
+    let _ = bicraft_http::write_response(
+        stream,
+        status,
+        "application/json; charset=utf-8",
+        &[("Cache-Control", "no-store")],
+        body.to_string().as_bytes(),
+    );
+    Ok(Done::Answered)
+}
+
+fn asset(stream: &mut Conn, views: &Views, caller: &Caller, head: &Head, id: &str) -> Result<Done, Reject> {
     if !bicraft_view::valid_asset_id(id) {
         return Err(err(Status::BadRequest, "malformed asset id"));
     }
@@ -1151,14 +1317,28 @@ fn asset(
             .map(|v| v.source.clone())
             .ok_or_else(gone)?
     };
-    let assets = views
-        .assets
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&source)
-        .map(Arc::clone)
-        .ok_or_else(gone)?;
-    let (mime, bytes) = assets.get(id).ok_or_else(gone)?;
+    // the view's page drawn (in high contrast or as a tooltip), else an image of its snapshot
+    let drawn = {
+        let drawn = views.drawn.lock().unwrap_or_else(|e| e.into_inner());
+        drawn
+            .iter()
+            .find(|d| d.id == id && d.vid == vid)
+            .map(|d| Arc::clone(&d.png))
+    };
+    let (mime, bytes) = match drawn {
+        Some(png) => ("image/png", png),
+        None => {
+            let assets = views
+                .assets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&source)
+                .map(Arc::clone)
+                .ok_or_else(gone)?;
+            let (mime, bytes) = assets.get(id).ok_or_else(gone)?;
+            (*mime, Arc::clone(bytes))
+        }
+    };
     let etag = format!("\"{id}\"");
     let matched = head.header("if-none-match").is_some_and(|v| {
         v.split(',')
@@ -1178,7 +1358,7 @@ fn asset(
     let (status, body): (Status, &[u8]) = if matched {
         (Status::NotModified, &[])
     } else {
-        (Status::Ok, bytes)
+        (Status::Ok, &bytes[..])
     };
     let _ = bicraft_http::write_response(stream, status, mime, &headers, body);
     Ok(Done::Answered)
@@ -1198,7 +1378,7 @@ fn same_origin(state: &State, head: &Head, host: &str, token: &str) -> Result<()
 
 #[allow(clippy::too_many_arguments)]
 fn interact(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     state: &State,
     views: &Views,
     caller: &Caller,
@@ -1208,7 +1388,7 @@ fn interact(
     id: &str,
     dir: &Path,
 ) -> Result<Done, Reject> {
-    let reply = |stream: &mut TcpStream, status: Status, body: Value| {
+    let reply = |stream: &mut Conn, status: Status, body: Value| {
         let _ = bicraft_http::write_response(
             stream,
             status,
@@ -1276,7 +1456,7 @@ fn interact(
         let (result, _) = on_view(state, views, caller, id, dir, &doc, |s, _| {
             let (cmd, params) = bicraft_engine::view_export_request(&action)?;
             if reader {
-                s.reader_check(cmd, &params)?;
+                s.view_export_check(cmd, &params)?;
             }
             s.export_view(&ix, cmd, &params)
         })
@@ -1354,8 +1534,8 @@ pub(super) struct Offered {
     at: Instant,
 }
 
-/// Offers `bytes` to view `vid` as file `name` (a `.pdf`, `.csv` or `.xlsx`); returns the URL
-/// the page fetches it from (`api/download/<id>`, relative to the page).
+/// Offers `bytes` to view `vid` as file `name` (a type `bicraft_view::download_mime` names);
+/// returns the URL the page fetches it from (`api/download/<id>`, relative to the page).
 fn offer(views: &Views, vid: &str, caller: &Caller, name: &str, bytes: Vec<u8>) -> Result<String, String> {
     let ext = Path::new(name)
         .extension()
@@ -1396,7 +1576,7 @@ fn offer(views: &Views, vid: &str, caller: &Caller, name: &str, bytes: Vec<u8>) 
 /// the view is the caller's (404), the request comes from its page (the token; 403), the id is
 /// well formed (400) and offered to that view (404).
 fn download(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     state: &State,
     views: &Views,
     caller: &Caller,
@@ -1463,6 +1643,7 @@ fn limits(state: &State) -> Value {
         "view_idle_secs": state.config.view_idle.as_secs(),
         "autosave": state.config.allow_autosave,
         "recovery": state.config.recovery_dir.is_some(),
+        "read_only": state.config.read_only,
     })
 }
 
@@ -1483,7 +1664,7 @@ fn page_origin(state: &State, host: &str, origin: &str) -> bool {
 /// "cache_abf"}`); `None` without a body (a view that follows the workspace's session).
 fn doc_params(
     state: &State,
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     head: &Head,
     rest: Vec<u8>,
     host: &str,
@@ -1678,6 +1859,7 @@ fn new_doc_view(
             .config
             .session(dir)
             .map_err(|e| err(Status::InternalError, &e))?;
+        s.set_secured_gauge(state.metrics.secured_gauge(id));
         // revisions never repeat: an `expected_revision` of another session never matches
         s.revision = state.revision_floor(&format!("{id}/{vid}"));
         // its unsaved edits are journaled under the caller's own name (docs/recovery.md)
@@ -1720,7 +1902,7 @@ fn new_doc_view(
 /// `POST …/api/close?v=<view>`: the view goes now (a document view's session with it, unsaved
 /// edits lost: the window asks first). Answers `{"ok": true}`.
 fn close_view(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     state: &State,
     views: &Views,
     caller: &Caller,
@@ -2002,7 +2184,7 @@ pub(super) fn wake_controls(state: &State) {
 ///   same origin checks as `/api/interact`.
 #[allow(clippy::too_many_arguments)]
 fn control(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     state: &State,
     views: &Views,
     caller: &Caller,
@@ -2011,7 +2193,7 @@ fn control(
     host: &str,
     rest: &str,
 ) -> Result<Done, Reject> {
-    let answer = |stream: &mut TcpStream, status: Status, error: &str| {
+    let answer = |stream: &mut Conn, status: Status, error: &str| {
         let _ = bicraft_http::write_response(
             stream,
             status,
@@ -2233,7 +2415,7 @@ fn control_target(
 /// `POST /w/<id>/view/login`: a bearer-authenticated caller (an API token, an OIDC token, or
 /// the proxy's headers) gets a one-time URL that logs a browser in to this workspace's viewer.
 fn login(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     peer: IpAddr,
     state: &State,
     head: &Head,
@@ -2251,11 +2433,12 @@ fn login(
         ));
     };
     // credentials only (never the cookie: a login cannot extend itself)
-    let base = public_base(auth, host);
+    let base = public_base(state, auth, host);
     state.admit_peer(peer).map_err(Reject::for_files)?;
     let identity = auth
-        .authenticate(
+        .authenticate_with(
             peer,
+            super::client_cert(),
             |n| head.header(n),
             &[format!("{base}/w/{id}/mcp"), base.clone()],
         )
@@ -2317,7 +2500,7 @@ fn login(
 /// `GET /w/<id>/view/login/<code>`: redeems a one-time code (single use, 60 s) for the login
 /// cookie, then sends the browser to the page.
 fn redeem(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     state: &State,
     head: &Head,
     host: &str,
@@ -2399,7 +2582,7 @@ fn redeem(
 /// token), whose session belongs to that provider.
 #[allow(clippy::too_many_arguments)]
 fn logout(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     state: &State,
     views: &Views,
     caller: &Caller,

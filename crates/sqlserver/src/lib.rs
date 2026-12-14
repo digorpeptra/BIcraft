@@ -631,6 +631,7 @@ fn remote_columns(cols: &[Column]) -> Result<Vec<RemoteColumn>, ConnectError> {
                 ty,
                 comparable,
                 padded_text: c.ty.padded_text(),
+                binary_collation: c.ty.binary_twin(),
             })
         })
         .collect()
@@ -731,6 +732,12 @@ impl Source for SqlSource {
     }
 
     fn folds_products(&self) -> bool {
+        true
+    }
+
+    /// `BIN` / `BIN2` collations order by code point or code unit (Unicode data) or by byte
+    /// (code-page data), padding with spaces.
+    fn folds_text_order(&self) -> bool {
         true
     }
 

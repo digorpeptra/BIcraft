@@ -14,8 +14,21 @@ use bicraft_data::connect::{ConnectError, ConnectErrorKind};
 
 /// Protocol version 3.0 (`196608`) of the startup message.
 pub const PROTOCOL_3_0: i32 = 3 << 16;
-/// The request code of `SSLRequest`.
+/// The request code of `SSLRequest` (Vertica's too).
 pub const SSL_REQUEST: i32 = 80_877_103;
+
+/// Vertica's fixed protocol version of the startup message, 3.5 (vertica-python, `startup.py`).
+pub const VERTICA_PROTOCOL_BASE: u32 = 3 << 16 | 5;
+/// The Vertica protocol version BIcraft asks for, 3.16 (vertica-python's); the server answers the
+/// one it runs in the `protocol_version` parameter.
+pub const VERTICA_PROTOCOL: u32 = 3 << 16 | 16;
+/// From Vertica protocol 3.12, with complex types asked for, a row description gives each column
+/// its parent's attribute number.
+pub const VERTICA_COMPLEX_TYPES: u32 = 3 << 16 | 12;
+/// Vertica's authentication codes beyond PostgreSQL's (vertica-python, `authentication.py`).
+pub const VERTICA_HASH: i32 = 65_536;
+pub const VERTICA_HASH_MD5: i32 = 65_536 + 5;
+pub const VERTICA_HASH_SHA512: i32 = 65_536 + 512;
 
 /// The connector's name in its errors.
 pub(crate) const PRODUCT: &str = "PostgreSQL";
@@ -59,6 +72,31 @@ fn tagged(tag: u8, body: &[u8]) -> Result<Vec<u8>, ConnectError> {
 /// `StartupMessage`: protocol 3.0 and the run-time parameters (`user`, `database`, …).
 pub fn startup(params: &[(&str, &str)]) -> Result<Vec<u8>, ConnectError> {
     let mut body = PROTOCOL_3_0.to_be_bytes().to_vec();
+    for (k, v) in params {
+        cstr(&mut body, k, "parameter name")?;
+        cstr(&mut body, v, "user or database name")?;
+    }
+    body.push(0);
+    let len = i32::try_from(body.len() + 4).map_err(|_| {
+        ConnectError::new(
+            ConnectErrorKind::Limit,
+            "PostgreSQL: the startup message is too long",
+        )
+    })?;
+    let mut out = len.to_be_bytes().to_vec();
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// Vertica's startup message (vertica-python, `startup.py`): the fixed protocol version
+/// [`VERTICA_PROTOCOL_BASE`], then `protocol_version` with the version asked for
+/// ([`VERTICA_PROTOCOL`]) as four big-endian bytes between NULs (servers from 3.7 answer it),
+/// then the run-time parameters as PostgreSQL's.
+pub fn vertica_startup(params: &[(&str, &str)]) -> Result<Vec<u8>, ConnectError> {
+    let mut body = VERTICA_PROTOCOL_BASE.to_be_bytes().to_vec();
+    body.extend_from_slice(b"protocol_version\0");
+    body.extend_from_slice(&VERTICA_PROTOCOL.to_be_bytes());
+    body.push(0);
     for (k, v) in params {
         cstr(&mut body, k, "parameter name")?;
         cstr(&mut body, v, "user or database name")?;
@@ -278,6 +316,17 @@ impl<'a> Rd<'a> {
         Ok(self.i32()?.cast_unsigned())
     }
 
+    pub fn u16(&mut self) -> Result<u16, ConnectError> {
+        Ok(self.i16()?.cast_unsigned())
+    }
+
+    pub fn u64(&mut self) -> Result<u64, ConnectError> {
+        let b = self.bytes(8)?;
+        let mut a = [0u8; 8];
+        a.copy_from_slice(b);
+        Ok(u64::from_be_bytes(a))
+    }
+
     /// A C string (UTF-8; invalid bytes replaced).
     pub fn cstr(&mut self) -> Result<String, ConnectError> {
         let end = self
@@ -301,6 +350,11 @@ pub enum Auth {
     Sasl(Vec<String>),
     SaslContinue(Vec<u8>),
     SaslFinal(Vec<u8>),
+    /// Vertica's SHA-512 hash (codes `65536` and `66048`): the request's salt and the user's.
+    Sha512 {
+        salt: [u8; 4],
+        user_salt: Vec<u8>,
+    },
     /// Kerberos, GSSAPI, SSPI, …: the code.
     Other(i32),
 }
@@ -387,7 +441,85 @@ fn error_fields(rd: &mut Rd<'_>) -> Result<ServerError, ConnectError> {
     Err(protocol("an error message has too many fields"))
 }
 
+/// The body of a Vertica `RowDescription` (vertica-python, `row_description.py`): the column
+/// count; when not zero, a pool of user-defined types (count, then each base type id and name);
+/// then per column its name, its table's 64-bit id (when not zero, the table's schema and name
+/// follow), its attribute number, with `complex` ([`VERTICA_COMPLEX_TYPES`]) its parent's, then
+/// whether the type is from the pool, the type id (or its index in the pool), its size, whether
+/// it may be null, whether it is an identity, its modifier and the format code. Each type is
+/// given as the PostgreSQL type it reads as ([`crate::types::vertica`]).
+pub fn vertica_row_description(body: &[u8], complex: bool) -> Result<Vec<Field>, ConnectError> {
+    let mut rd = Rd::new(body);
+    let n = usize::from(rd.u16()?);
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let pool_len = usize::try_from(rd.u32()?).map_err(|_| protocol("a type pool too large"))?;
+    // every pool entry takes at least 5 bytes, every field at least 28
+    if pool_len > body.len() / 5 {
+        return Err(protocol("a type pool larger than its message"));
+    }
+    let mut pool = Vec::with_capacity(pool_len);
+    for _ in 0..pool_len {
+        let base = rd.u32()?;
+        rd.cstr()?;
+        pool.push(base);
+    }
+    let mut fields = Vec::with_capacity(n.min(body.len() / 28));
+    for _ in 0..n {
+        let name = rd.cstr()?;
+        let table = rd.u64()?;
+        if table != 0 {
+            rd.cstr()?;
+            rd.cstr()?;
+        }
+        let column = rd.u16()?;
+        if complex {
+            rd.u16()?;
+        }
+        let pooled = rd.u8()? == 1;
+        let id = rd.u32()?;
+        let type_len = rd.i16()?;
+        rd.u16()?; // may be null
+        rd.u16()?; // identity
+        let type_mod = rd.i32()?;
+        let format = rd.u16()?;
+        let id = if pooled {
+            let at = usize::try_from(id).map_err(|_| protocol("a type outside the type pool"))?;
+            *pool
+                .get(at)
+                .ok_or_else(|| protocol("a type outside the type pool"))?
+        } else {
+            id
+        };
+        fields.push(Field {
+            name,
+            table_oid: u32::try_from(table).unwrap_or(0),
+            column: column.cast_signed(),
+            type_oid: crate::types::vertica(id),
+            type_len,
+            type_mod,
+            format: match format {
+                0 | 1 => format.cast_signed(),
+                f => return Err(protocol(format!("a column in the format {f}"))),
+            },
+        });
+    }
+    Ok(fields)
+}
+
 impl Backend {
+    /// Parses one message of a Vertica server: its own row descriptions
+    /// ([`vertica_row_description`]), the other messages as PostgreSQL's.
+    pub fn parse_vertica(m: &Message, complex: bool) -> Result<Backend, ConnectError> {
+        if m.tag == b'T' {
+            return Ok(Backend::RowDescription(vertica_row_description(
+                &m.body, complex,
+            )?));
+        }
+        Backend::parse(m)
+    }
+
     /// Parses one message.
     pub fn parse(m: &Message) -> Result<Backend, ConnectError> {
         let mut rd = Rd::new(&m.body);
@@ -395,9 +527,22 @@ impl Backend {
             b'R' => Backend::Auth(match rd.i32()? {
                 0 => Auth::Ok,
                 3 => Auth::Cleartext,
-                5 => {
+                // Vertica's MD5 hash (`65541`) is PostgreSQL's md5 exchange
+                5 | VERTICA_HASH_MD5 => {
                     let b = rd.bytes(4)?;
                     Auth::Md5([b[0], b[1], b[2], b[3]])
+                }
+                VERTICA_HASH | VERTICA_HASH_SHA512 => {
+                    let b = rd.bytes(4)?;
+                    let salt = [b[0], b[1], b[2], b[3]];
+                    let n = rd.u32()?;
+                    if n != 16 {
+                        return Err(protocol(format!("a user salt of {n} bytes")));
+                    }
+                    Auth::Sha512 {
+                        salt,
+                        user_salt: rd.bytes(16)?.to_vec(),
+                    }
                 }
                 10 => {
                     let mut list = Vec::new();
@@ -532,5 +677,106 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    /// A Vertica column: name, table id (and its schema and table when not zero), attribute,
+    /// the parent's attribute when `complex`, then pooled, type, size, null, identity, modifier
+    /// and format.
+    fn vertica_field(out: &mut Vec<u8>, name: &str, table: u64, complex: bool, pooled: u8, id: u32) {
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(&table.to_be_bytes());
+        if table != 0 {
+            out.extend_from_slice(b"public\0orders\0");
+        }
+        out.extend_from_slice(&1u16.to_be_bytes());
+        if complex {
+            out.extend_from_slice(&0u16.to_be_bytes());
+        }
+        out.push(pooled);
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(&8i16.to_be_bytes());
+        out.extend_from_slice(&[0, 1, 0, 0]);
+        out.extend_from_slice(&(-1i32).to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+    }
+
+    #[test]
+    fn vertica_row_descriptions_and_sign_ins_parse() {
+        for complex in [false, true] {
+            let mut body = 2u16.to_be_bytes().to_vec();
+            // a type pool of one user type over VARCHAR (9)
+            body.extend_from_slice(&1u32.to_be_bytes());
+            body.extend_from_slice(&9u32.to_be_bytes());
+            body.extend_from_slice(b"email\0");
+            vertica_field(&mut body, "id", 45_035_996_273_704_982, complex, 0, 6);
+            vertica_field(&mut body, "mail", 0, complex, 1, 0);
+            let f = vertica_row_description(&body, complex).unwrap();
+            let got: Vec<(&str, u32)> = f.iter().map(|f| (f.name.as_str(), f.type_oid)).collect();
+            assert_eq!(
+                got,
+                [
+                    ("id", crate::types::oid::INT8),
+                    ("mail", crate::types::oid::VARCHAR)
+                ]
+            );
+            // read with the other layout, the same bytes are not these columns
+            assert!(vertica_row_description(&body, !complex).map_or(true, |g| g != f));
+            // a type outside the pool, a format other than text or binary
+            let mut bad = 1u16.to_be_bytes().to_vec();
+            bad.extend_from_slice(&0u32.to_be_bytes());
+            vertica_field(&mut bad, "x", 0, complex, 1, 3);
+            assert!(vertica_row_description(&bad, complex).is_err());
+            let mut fmt = 1u16.to_be_bytes().to_vec();
+            fmt.extend_from_slice(&0u32.to_be_bytes());
+            vertica_field(&mut fmt, "x", 0, complex, 0, 6);
+            if let Some(last) = fmt.last_mut() {
+                *last = 7;
+            }
+            assert!(vertica_row_description(&fmt, complex).is_err());
+        }
+        assert!(
+            vertica_row_description(&0u16.to_be_bytes(), false)
+                .unwrap()
+                .is_empty()
+        );
+        // a pool count no message could hold
+        let mut huge = 1u16.to_be_bytes().to_vec();
+        huge.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(vertica_row_description(&huge, false).is_err());
+
+        let auth = |code: i32, rest: &[u8]| {
+            let mut body = code.to_be_bytes().to_vec();
+            body.extend_from_slice(rest);
+            Backend::parse(&Message { tag: b'R', body })
+        };
+        let mut sha = vec![1, 2, 3, 4];
+        sha.extend_from_slice(&16u32.to_be_bytes());
+        sha.extend_from_slice(b"0123456789abcdef");
+        assert_eq!(
+            auth(VERTICA_HASH_SHA512, &sha).unwrap(),
+            Backend::Auth(Auth::Sha512 {
+                salt: [1, 2, 3, 4],
+                user_salt: b"0123456789abcdef".to_vec()
+            })
+        );
+        assert_eq!(
+            auth(VERTICA_HASH_MD5, &[9, 8, 7, 6]).unwrap(),
+            Backend::Auth(Auth::Md5([9, 8, 7, 6]))
+        );
+        // a user salt of another length, or cut short
+        let mut odd = vec![1, 2, 3, 4];
+        odd.extend_from_slice(&15u32.to_be_bytes());
+        odd.extend_from_slice(&[0; 15]);
+        assert!(auth(VERTICA_HASH, &odd).is_err());
+        assert!(auth(VERTICA_HASH, &sha[..12]).is_err());
+
+        let s = vertica_startup(&[("user", "u")]).unwrap();
+        let len = i32::from_be_bytes([s[0], s[1], s[2], s[3]]);
+        assert_eq!(usize::try_from(len).unwrap(), s.len());
+        assert_eq!(&s[4..8], &VERTICA_PROTOCOL_BASE.to_be_bytes());
+        assert_eq!(&s[8..25], b"protocol_version\0");
+        assert_eq!(&s[25..29], &VERTICA_PROTOCOL.to_be_bytes());
+        assert_eq!(&s[29..], b"\0user\0u\0\0");
     }
 }

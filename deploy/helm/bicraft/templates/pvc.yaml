@@ -24,7 +24,7 @@ spec:
       storage: {{ .Values.persistence.size }}
 {{- end }}
 {{- $r := .Values.recovery }}
-{{- if and $r.enabled (not $r.persistence.existingClaim) }}
+{{- if and (include "bicraft.recovery" .) (not $r.persistence.existingClaim) }}
 ---
 # The recovery journals of unsaved edits (docs/recovery.md), apart from the workspace's files.
 apiVersion: v1

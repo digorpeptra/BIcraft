@@ -624,6 +624,27 @@ fn counts(d: &Doc) -> Value {
 
 /// `model.document {format?, out?, split?, include_usage?, include_hidden?, m_source?}`.
 pub(crate) fn model_document(s: &Session, p: &Value) -> Result<Value, String> {
+    match make(s, p)? {
+        Made::Folder(result) => Ok(result),
+        Made::File(e, out) => deliver(e, out.as_deref()),
+    }
+}
+
+/// `model.document` as one file, nothing written (a viewer's export, [`Session::export_view`]).
+pub(crate) fn document_on(s: &Session, p: &Value) -> Result<ViewExport, String> {
+    match make(s, p)? {
+        Made::File(e, None) => Ok(e),
+        _ => Err("a view's export is one file that comes back to the viewer: no `out`, no `split`".into()),
+    }
+}
+
+/// What [`make`] made: a folder written (`split`), or a file to deliver to `out`.
+enum Made {
+    Folder(Value),
+    File(ViewExport, Option<PathBuf>),
+}
+
+fn make(s: &Session, p: &Value) -> Result<Made, String> {
     allow(
         p,
         &[
@@ -704,7 +725,7 @@ pub(crate) fn model_document(s: &Session, p: &Value) -> Result<Value, String> {
         result["path"] = json!(dir.display().to_string());
         result["files"] = json!(names);
         result["bytes"] = json!(total);
-        return Ok(result);
+        return Ok(Made::Folder(result));
     }
     let (bytes, ext) = match format {
         "html" => (render::html(&doc).into_bytes(), "html"),
@@ -718,12 +739,12 @@ pub(crate) fn model_document(s: &Session, p: &Value) -> Result<Value, String> {
         ));
     }
     result["bytes"] = json!(bytes.len());
-    deliver(
+    Ok(Made::File(
         ViewExport {
             result,
             name: format!("model-documentation.{ext}"),
             bytes,
         },
-        out.as_deref(),
-    )
+        out,
+    ))
 }

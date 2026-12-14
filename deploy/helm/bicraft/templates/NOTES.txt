@@ -4,7 +4,7 @@ MCP endpoint (Streamable HTTP, revision 2026-07-28):
 {{- if .Values.auth.publicUrl }}
   {{ trimSuffix "/" .Values.auth.publicUrl }}/w/{{ .Values.workspace.id }}/mcp
 {{- else }}
-  http://{{ include "bicraft.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/w/{{ .Values.workspace.id }}/mcp
+  {{ ternary "https" "http" (ne .Values.tls.secretName "") }}://{{ include "bicraft.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/w/{{ .Values.workspace.id }}/mcp
 {{- end }}
 Files (upload, download, listing): the same prefix with /files/ instead of /mcp.
 

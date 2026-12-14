@@ -1695,6 +1695,15 @@ fn export(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
                     let can = !path.is_empty();
                     if !can {
                         dim(ui, l.t("Save the file first.", "Enregistrez d'abord le fichier."));
+                    } else if app.shell.view_exports {
+                        // the browser on a server: the server converts the saved file, the browser downloads it
+                        if download_button(app, ui, l.t(
+                            "Converts the saved file and downloads it (a project as a ZIP of its folder)",
+                            "Convertit le fichier enregistré et le télécharge (un projet en ZIP de son dossier)",
+                        )) {
+                            let action = actions::view_export_convert(bs.format);
+                            app.export_view("file.convert", action, Task::Convert.id());
+                        }
                     } else if let Some(to) = target(app, bs, ui, &default_name(&path, ext, ""), &[ext]) {
                         let fmt = bs.format;
                         app.run(actions::file_convert(&path, &to, fmt), Then::Output(Task::Convert.id()));
@@ -1710,15 +1719,25 @@ fn export(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
                         Some((name, label, _)) => {
                             dim(ui, &format!("{} “{}”.", l.t("Draws the page shown:", "Dessine la page affichée :"), clip(&label, 80)));
                             ui.add_space(8.0);
-                            let safe: String = label
-                                .chars()
-                                .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' })
-                                .take(60)
-                                .collect();
-                            let def = format!("{}.png", if safe.trim().is_empty() { "page" } else { safe.trim() });
-                            if let Some(to) = target(app, bs, ui, &def, &["png"]) {
-                                let then = exported(app, Task::Render, &to);
-                                app.run(actions::report_render(&name, &to), then);
+                            if app.shell.view_exports {
+                                // the browser on a server: the page as this view shows it, downloaded
+                                if download_button(app, ui, l.t(
+                                    "Draws the page as you see it and downloads the PNG",
+                                    "Dessine la page telle que vous la voyez et télécharge le PNG",
+                                )) {
+                                    app.export_view("report.render", actions::view_export_png(&name), Task::Render.id());
+                                }
+                            } else {
+                                let safe: String = label
+                                    .chars()
+                                    .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' })
+                                    .take(60)
+                                    .collect();
+                                let def = format!("{}.png", if safe.trim().is_empty() { "page" } else { safe.trim() });
+                                if let Some(to) = target(app, bs, ui, &def, &["png"]) {
+                                    let then = exported(app, Task::Render, &to);
+                                    app.run(actions::report_render(&name, &to), then);
+                                }
                             }
                         }
                     }
@@ -1793,6 +1812,19 @@ fn redact(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str, dirty: boo
     };
     if path.is_empty() {
         dim(ui, l.t("Save the file first.", "Enregistrez d'abord le fichier."));
+    } else if app.shell.view_exports {
+        // the browser on a server: the server redacts the saved file, the browser downloads it
+        if download_button(
+            app,
+            ui,
+            l.t(
+                "Redacts a copy of the saved file and downloads it (a project as a ZIP of its folder)",
+                "Anonymise une copie du fichier enregistré et la télécharge (un projet en ZIP de son dossier)",
+            ),
+        ) {
+            let action = actions::view_export_redact(bs.redact_data);
+            app.export_view("file.redact", action, Task::Redact.id());
+        }
     } else if let Some(to) = target(
         app,
         bs,
@@ -1840,7 +1872,7 @@ fn document(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
     ));
     ui.add_space(8.0);
     // a folder cannot be downloaded: the browser writes one file
-    let folders = app.shell.download.is_none();
+    let folders = app.shell.download.is_none() && !app.shell.view_exports;
     if !folders && bs.doc_format == "folder" {
         bs.doc_format = "markdown";
     }
@@ -1878,6 +1910,21 @@ fn document(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
     );
     ui.radio_value(&mut bs.doc_m, "omit", l.t("Left out", "Omis"));
     ui.add_space(8.0);
+    if app.shell.view_exports {
+        // the browser on a server: the server documents the model it serves, the browser downloads it
+        if download_button(
+            app,
+            ui,
+            l.t(
+                "Documents the model and downloads the file",
+                "Documente le modèle et télécharge le fichier",
+            ),
+        ) {
+            let action = actions::view_export_document(bs.doc_format, bs.doc_usage, bs.doc_hidden, bs.doc_m);
+            app.export_view("model.document", action, Task::Document.id());
+        }
+        return;
+    }
     let ext = DOC_FORMATS
         .iter()
         .find(|f| f.0 == bs.doc_format)
@@ -1901,6 +1948,13 @@ fn document(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
             then,
         );
     }
+}
+
+/// The Download button of an export the server makes from the view and the browser downloads
+/// (the browser on a server, [`crate::shell::Shell::view_exports`]); true when clicked.
+fn download_button(app: &App, ui: &mut Ui, hint: &str) -> bool {
+    let l = app.lang;
+    widgets::primary(ui, l.t("Download", "Télécharger"), true, hint).clicked()
 }
 
 /// How an export's answer is kept: its task's output, then (the browser) the download of the
@@ -1950,6 +2004,24 @@ fn export_pdf(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
         bs.pdf_contrast = Some(contrast);
     }
     ui.add_space(8.0);
+    if app.shell.view_exports {
+        // the browser on a server: the server writes the PDF of this view, the browser downloads it
+        if widgets::primary(
+            ui,
+            l.t("Download", "Télécharger"),
+            true,
+            l.t(
+                "Exports the pages as you see them and downloads the PDF",
+                "Exporte les pages telles que vous les voyez et télécharge le PDF",
+            ),
+        )
+        .clicked()
+        {
+            let action = actions::view_export_pdf(pages, bs.pdf_hidden, bs.pdf_archive, contrast);
+            app.export_view("report.export_pdf", action, Task::Pdf.id());
+        }
+        return;
+    }
     let ext = "pdf";
     if let Some(to) = target(app, bs, ui, &default_name(path, ext, ""), &[ext]) {
         let then = exported(app, Task::Pdf, &to);
@@ -1962,11 +2034,16 @@ fn export_pdf(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
 
 /// Print: the pages picked as Export to PDF picks them, written to a PDF that the operating
 /// system's PDF application opens to print (the desktop), or that the browser prints
-/// (`report.print`).
+/// (`report.print`; on a server, the view's PDF, [`crate::shell::Shell::view_exports`]).
 fn print(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
     let l = app.lang;
     let browser = app.shell.print.is_some();
-    let what = if browser {
+    let what = if app.shell.view_exports {
+        l.t(
+            "Exports the pages as you see them to a PDF, then opens your browser's print dialog on it (the PDF is downloaded when the browser cannot print it).",
+            "Exporte les pages telles que vous les voyez dans un PDF, puis ouvre dessus la boîte d'impression de votre navigateur (le PDF est téléchargé quand le navigateur ne peut pas l'imprimer).",
+        )
+    } else if browser {
         l.t(
             "Writes the pages to a PDF in the workspace, then opens your browser's print dialog on it.",
             "Écrit les pages dans un PDF de l'espace de travail, puis ouvre dessus la boîte d'impression de votre navigateur.",
@@ -1981,7 +2058,11 @@ fn print(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
         return;
     };
     if widgets::primary(ui, l.t("Print…", "Imprimer…"), true, "").clicked() {
-        if browser {
+        if app.shell.view_exports {
+            // the server exports this view's PDF; the browser prints it
+            let action = actions::view_print(pages, bs.pdf_hidden);
+            app.export_view("report.export_pdf", action, Task::Print.id());
+        } else if browser {
             let to = default_name(path, "pdf", "-print");
             let then = Then::Print(Task::Print.id(), to.clone());
             app.run(actions::report_print(pages, bs.pdf_hidden, Some(&to)), then);
@@ -2136,7 +2217,7 @@ fn output(app: &App, ui: &mut Ui, task: Task) {
                 });
             }
             Some(Err(e)) => {
-                ui.label(RichText::new(format!("✕ {}", clip(e, 600))).color(t.err));
+                ui.label(RichText::new(format!("✕ {}", crate::export_dialog::reason(l, e))).color(t.err));
             }
             Some(Ok(v)) => {
                 let written = ["path", "to", "out"]
@@ -2173,10 +2254,26 @@ fn output(app: &App, ui: &mut Ui, task: Task) {
                             }
                         });
                 } else {
+                    // a view's export (the browser on a server) names the file downloaded
+                    let downloaded = v.get("download").and(v.get("name")).and_then(Value::as_str);
                     ui.label(
-                        RichText::new(match &written {
-                            Some(p) => format!("✓ {} {}", l.t("Written:", "Écrit :"), clip(p, 300)),
-                            None => l.t("✓ Done.", "✓ Terminé.").to_string(),
+                        RichText::new(match (downloaded, &written) {
+                            // a view's Print: the browser opened its print dialog on the file
+                            (Some(n), _) if v.get("printed").and_then(Value::as_bool) == Some(true) => {
+                                format!(
+                                    "✓ {} {}",
+                                    l.t(
+                                        "Sent to your browser's print dialog:",
+                                        "Envoyé à la boîte d'impression de votre navigateur :"
+                                    ),
+                                    clip(n, 300)
+                                )
+                            }
+                            (Some(n), _) => {
+                                format!("✓ {} {}", l.t("Downloaded:", "Téléchargé :"), clip(n, 300))
+                            }
+                            (None, Some(p)) => format!("✓ {} {}", l.t("Written:", "Écrit :"), clip(p, 300)),
+                            (None, None) => l.t("✓ Done.", "✓ Terminé.").to_string(),
                         })
                         .color(t.ok),
                     );

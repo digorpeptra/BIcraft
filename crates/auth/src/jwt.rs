@@ -45,6 +45,14 @@ pub enum JwtError {
     Inactive,
     /// The introspection endpoint cannot be asked or gave no usable answer.
     IntrospectionFailed,
+    /// A token without `cnf` while bound tokens are required (RFC 8705).
+    NotBound,
+    /// A `cnf` without a usable `x5t#S256` (another confirmation method, or malformed).
+    UnsupportedConfirmation,
+    /// A certificate-bound token on a request without a client certificate.
+    NoCertificate,
+    /// A certificate-bound token with another client certificate.
+    WrongCertificate,
 }
 
 impl JwtError {
@@ -65,6 +73,10 @@ impl JwtError {
             JwtError::KeysUnavailable => "issuer keys unavailable",
             JwtError::Inactive => "token not active",
             JwtError::IntrospectionFailed => "token introspection failed",
+            JwtError::NotBound => "token not bound to a client certificate",
+            JwtError::UnsupportedConfirmation => "unsupported token confirmation method",
+            JwtError::NoCertificate => "token needs a client certificate",
+            JwtError::WrongCertificate => "token bound to another client certificate",
         }
     }
 }

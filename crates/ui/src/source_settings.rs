@@ -288,7 +288,17 @@ fn kind_text(kind: &str, l: Lang) -> &'static str {
         "sqlserver" => "SQL Server",
         "postgresql" => "PostgreSQL",
         "mysql" => "MySQL",
+        "mariadb" => "MariaDB",
+        "vertica" => "Vertica",
+        "clickhouse" => "ClickHouse",
         "db2" => "Db2",
+        "informix" => "Informix",
+        "saphana" => "SAP HANA",
+        "exasol" => "Exasol",
+        "spark" => "Spark",
+        "impala" => "Impala",
+        "hivellap" => "Hive LLAP",
+        "azurehivellap" => "Azure HDInsight Interactive Query",
         "snowflake" => "Snowflake",
         "databricks" => "Databricks",
         _ => l.t("File", "Fichier"),
@@ -299,7 +309,10 @@ fn kind_icon(kind: &str) -> Icon {
     match kind {
         "web" => Icon::Language,
         "sqlserver" => Icon::Server,
-        "postgresql" | "mysql" | "db2" | "snowflake" | "databricks" => Icon::Server,
+        "postgresql" | "mysql" | "mariadb" | "vertica" | "db2" | "informix" | "saphana" | "clickhouse"
+        | "exasol" | "spark" | "impala" | "hivellap" | "azurehivellap" | "snowflake" | "databricks" => {
+            Icon::Server
+        }
         _ => Icon::File,
     }
 }
@@ -834,9 +847,17 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
                 .color(t.text_dim),
             );
         }
-        "postgresql" | "mysql" | "db2" => {
-            let my = r.kind == "mysql";
-            let db2 = r.kind == "db2";
+        "postgresql" | "mysql" | "mariadb" | "vertica" | "db2" | "informix" | "saphana" | "clickhouse"
+        | "exasol" | "spark" | "impala" | "hivellap" | "azurehivellap" => {
+            let mariadb = r.kind == "mariadb";
+            let vertica = r.kind == "vertica";
+            let my = r.kind == "mysql" || mariadb;
+            let informix = r.kind == "informix";
+            let db2 = r.kind == "db2" || informix;
+            let hana = r.kind == "saphana";
+            let clickhouse = r.kind == "clickhouse";
+            let exasol = r.kind == "exasol";
+            let hive = matches!(r.kind.as_str(), "spark" | "impala" | "hivellap" | "azurehivellap");
             ui.horizontal(|ui| {
                 let lb = ui.add_sized(
                     [110.0, 20.0],
@@ -844,8 +865,10 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut e.sql_user)
-                        .char_limit(if db2 {
+                        .char_limit(if db2 || hana || hive || clickhouse {
                             255
+                        } else if vertica || exasol {
+                            128
                         } else if my {
                             80
                         } else {
@@ -866,10 +889,45 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
                 .labelled_by(lb.id);
             });
             ui.label(
-                RichText::new(if db2 {
+                RichText::new(if informix {
+                    l.t(
+                        "An Informix user id and password. Empty: the credential stays as it is.",
+                        "Un identifiant et un mot de passe Informix. Vide : l'identifiant reste tel quel.",
+                    )
+                } else if db2 {
                     l.t(
                         "A Db2 user id and password. Empty: the credential stays as it is.",
                         "Un identifiant et un mot de passe Db2. Vide : l'identifiant reste tel quel.",
+                    )
+                } else if hana {
+                    l.t(
+                        "An SAP HANA user and password. Empty: the credential stays as it is.",
+                        "Un utilisateur et un mot de passe SAP HANA. Vide : l'identifiant reste tel quel.",
+                    )
+                } else if exasol {
+                    l.t(
+                        "An Exasol user and password. Empty: the credential stays as it is.",
+                        "Un utilisateur et un mot de passe Exasol. Vide : l'identifiant reste tel quel.",
+                    )
+                } else if hive {
+                    l.t(
+                        "A Spark, Impala or Hive LLAP user and password. Empty: the credential stays as it is.",
+                        "Un utilisateur et un mot de passe Spark, Impala ou Hive LLAP. Vide : l'identifiant reste tel quel.",
+                    )
+                } else if clickhouse {
+                    l.t(
+                        "A ClickHouse user and password. Empty: the credential stays as it is.",
+                        "Un utilisateur et un mot de passe ClickHouse. Vide : l'identifiant reste tel quel.",
+                    )
+                } else if vertica {
+                    l.t(
+                        "A Vertica user and password. Empty: the credential stays as it is.",
+                        "Un utilisateur et un mot de passe Vertica. Vide : l'identifiant reste tel quel.",
+                    )
+                } else if mariadb {
+                    l.t(
+                        "A MariaDB user and password. Empty: the credential stays as it is.",
+                        "Un utilisateur et un mot de passe MariaDB. Vide : l'identifiant reste tel quel.",
                     )
                 } else if my {
                     l.t(
@@ -956,7 +1014,9 @@ fn start_edit(app: &mut App, i: usize) {
 /// The `kind` the commands take for a row.
 fn command_kind(kind: &str) -> &str {
     match kind {
-        "web" | "sqlserver" | "postgresql" | "mysql" | "db2" | "snowflake" | "databricks" => kind,
+        "web" | "sqlserver" | "postgresql" | "mysql" | "mariadb" | "vertica" | "db2" | "informix"
+        | "saphana" | "clickhouse" | "exasol" | "spark" | "impala" | "hivellap" | "azurehivellap"
+        | "snowflake" | "databricks" => kind,
         _ => "file",
     }
 }
@@ -997,7 +1057,10 @@ fn save(app: &mut App) {
                 json!({"kind": r.kind, "server": r.source, "token": token.trim()}),
             ));
         }
-        "postgresql" | "mysql" | "db2" if !e.sql_user.trim().is_empty() => {
+        "postgresql" | "mysql" | "mariadb" | "vertica" | "db2" | "informix" | "saphana" | "clickhouse"
+        | "exasol" | "spark" | "impala" | "hivellap" | "azurehivellap"
+            if !e.sql_user.trim().is_empty() =>
+        {
             calls.push((
                 CREDENTIALS,
                 json!({
@@ -1082,7 +1145,16 @@ fn clear(app: &mut App, i: usize) {
             "sqlserver" => json!({"kind": "sqlserver", "server": r.source, "clear": true}),
             "postgresql" => json!({"kind": "postgresql", "server": r.source, "clear": true}),
             "mysql" => json!({"kind": "mysql", "server": r.source, "clear": true}),
+            "mariadb" => json!({"kind": "mariadb", "server": r.source, "clear": true}),
+            "vertica" => json!({"kind": "vertica", "server": r.source, "clear": true}),
             "db2" => json!({"kind": "db2", "server": r.source, "clear": true}),
+            "informix" => json!({"kind": "informix", "server": r.source, "clear": true}),
+            "saphana" => json!({"kind": "saphana", "server": r.source, "clear": true}),
+            "clickhouse" => json!({"kind": "clickhouse", "server": r.source, "clear": true}),
+            "exasol" => json!({"kind": "exasol", "server": r.source, "clear": true}),
+            "spark" | "impala" | "hivellap" | "azurehivellap" => {
+                json!({"kind": r.kind, "server": r.source, "clear": true})
+            }
             "snowflake" | "databricks" => json!({"kind": r.kind, "server": r.source, "clear": true}),
             _ => json!({"kind": "web", "url": r.source, "clear": true}),
         };

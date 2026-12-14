@@ -1,0 +1,18 @@
+[package]
+name = "bicraft-scripts"
+description = "Python and R scripts of BIcraft's Power Query evaluator (Python.Execute, R.Execute), run by the user's own interpreter only when explicitly allowed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+
+[dependencies]
+bicraft-data.workspace = true
+# calendar arithmetic of the exchanged dates (exchange.rs)
+bicraft-locale.workspace = true
+
+[lints]
+workspace = true

@@ -47,6 +47,10 @@
 //!   the export's time budget runs out (the rows made are written, with a warning; G142).
 //! - CSV is UTF-8 with a byte order mark, CRLF lines, RFC 4180 quoting; a text value starting
 //!   with `=`, `+`, `-` or `@` gets a leading `'` so a spreadsheet does not run it as a formula.
+//!   Its values are written as Power BI Desktop 2.160 writes them (`docs/formats/export-data.md`):
+//!   `true` / `false`, dates and date-times as `yyyy-mm-dd hh:mm:ss` whatever their format
+//!   string, a number with a format string formatted by it without digit-group separators (in
+//!   `format_culture`, default the model's culture), one without as its exact text with a `.`.
 //! - XLSX is a minimal SpreadsheetML workbook (ECMA-376: one sheet, inline strings, dates as
 //!   serial numbers with a date format) written through `bicraft-opc`.
 
@@ -193,7 +197,7 @@ pub(crate) fn export_data_on(
     p: &Value,
     out: Option<&Path>,
 ) -> Result<ViewExport, String> {
-    allow(p, &["page", "visual", "format", "kind", "out"])?;
+    allow(p, &["page", "visual", "format", "kind", "out", "format_culture"])?;
     let visual = str_param(p, "visual")?;
     // this view's View as (a viewer's own on a server), for every evaluation below
     let _view_as = crate::call_scope::view_as(view.view_as().cloned());
@@ -226,6 +230,20 @@ pub(crate) fn export_data_on(
                 k.chars().take(40).collect::<String>()
             ));
         }
+    };
+    // the culture of formatted numbers in a CSV file: Desktop writes them in its display
+    // culture; BIcraft takes `format_culture`, else the model's, as report.render does
+    let culture = match opt_str(p, "format_culture")? {
+        None => None,
+        Some(c) => match bicraft_locale::Locale::find(c) {
+            Some(l) if !l.is_invariant() => Some(l),
+            _ => {
+                return Err(format!(
+                    "unknown `format_culture` `{}` (a culture name such as \"fr-FR\")",
+                    c.chars().take(40).collect::<String>()
+                ));
+            }
+        },
     };
     if layout && format == Format::Csv {
         return Err(
@@ -321,7 +339,21 @@ pub(crate) fn export_data_on(
         .get("total_rows_over")
         .and_then(Value::as_u64)
         .unwrap_or(limit as u64);
-    let cols: Vec<Col> = columns.iter().map(|c| Col::of(c)).collect();
+    let mut cols: Vec<Col> = columns.iter().map(|c| Col::of(c)).collect();
+    // each column's format string: a CSV file writes formatted numbers as Desktop does
+    let model = s.model.as_ref();
+    for (c, f) in cols
+        .iter_mut()
+        .zip(crate::preview::export_fields(s, v, underlying))
+    {
+        c.format = model.and_then(|m| format_of(m, &f.field));
+    }
+    let loc = culture.unwrap_or_else(|| {
+        model
+            .and_then(|m| m.culture.as_deref())
+            .and_then(bicraft_locale::Locale::find)
+            .unwrap_or_else(bicraft_locale::Locale::en_us)
+    });
     // the role of each exported column: the visual's fields, in the order export_rows keeps
     let mut roles: Vec<(&bicraft_report::FieldRef, &str)> = Vec::new();
     for f in &v.fields {
@@ -336,7 +368,7 @@ pub(crate) fn export_data_on(
     let mut truncated = truncated;
     let crossed = layout && v.visual_type.as_deref() == Some("pivotTable") && roles.contains(&"Columns");
     let bytes = match format {
-        Format::Csv => csv(&cols, rows).into_bytes(),
+        Format::Csv => csv(&cols, rows, loc).into_bytes(),
         Format::Xlsx if crossed => {
             let grid = cross_table(&cols, &roles, rows);
             truncated |= grid.truncated;
@@ -513,12 +545,14 @@ fn cross_table(cols: &[Col], roles: &[&str], rows: &[Value]) -> Grid {
     }
 }
 
-/// A column of the export: its header and whether it holds text or dates.
+/// A column of the export: its header, whether it holds text or dates, and the format string
+/// of its field (a CSV file writes numbers through it).
 #[derive(Clone)]
 pub(crate) struct Col {
     pub(crate) name: String,
     text: bool,
     date: bool,
+    format: Option<String>,
 }
 
 impl Col {
@@ -528,6 +562,7 @@ impl Col {
             name: name.to_string(),
             text: true,
             date: false,
+            format: None,
         }
     }
 
@@ -541,6 +576,7 @@ impl Col {
             name: c.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
             text: ty == "string" || ty == "text",
             date: ty.contains("date"),
+            format: None,
         }
     }
 }
@@ -571,6 +607,84 @@ pub(crate) fn csv_text(v: &Value, col: &Col) -> String {
     }
 }
 
+/// A visual's cell as CSV text (before quoting), as Power BI Desktop writes it
+/// (docs/formats/export-data.md): `true` / `false`; a date or date-time
+/// `yyyy-mm-dd hh:mm:ss` whatever its format string; a number with a format string formatted
+/// by it in culture `loc` without digit-group separators, one without as its shortest exact
+/// text with a `.`; text as [`csv_text`].
+pub(crate) fn visual_csv_text(v: &Value, col: &Col, loc: &bicraft_locale::Locale) -> String {
+    use bicraft_locale::vb;
+    match v {
+        Value::Bool(b) => if *b { "true" } else { "false" }.into(),
+        Value::Number(n) => col
+            .format
+            .as_deref()
+            .filter(|f| number_format(f))
+            .zip(n.as_f64())
+            .and_then(|(f, x)| vb::format_ungrouped(vb::Value::Number(x), f, loc))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| n.to_string()),
+        Value::String(s) if !col.text && serial(s).is_some() => desktop_date_time(s),
+        other => csv_text(other, col),
+    }
+}
+
+/// Whether format string `f` formats numbers: a named number format (`General Number`,
+/// `Currency`, `Fixed`, `Standard`, `Percent`, `Scientific`, whose letters would read as date
+/// tokens) or a custom format that is not a date one.
+fn number_format(f: &str) -> bool {
+    let named = f.trim().to_ascii_lowercase();
+    matches!(
+        named.as_str(),
+        "general number" | "currency" | "fixed" | "standard" | "percent" | "scientific"
+    ) || !bicraft_locale::vb::is_date_format(f)
+}
+
+/// An ISO date or date-time (`2025-01-31`, `2025-01-31T13:45`) as Desktop's CSV writes it:
+/// `2025-01-31 00:00:00`, `2025-01-31 13:45:00`.
+fn desktop_date_time(s: &str) -> String {
+    let (d, t) = s.split_once('T').unwrap_or((s, ""));
+    let t = t.trim_end_matches('Z');
+    let mut parts = t.split(':').filter(|p| !p.is_empty());
+    let mut hms = [
+        parts.next().unwrap_or("00"),
+        parts.next().unwrap_or("00"),
+        parts.next().unwrap_or("00"),
+    ]
+    .map(|p| p.to_string());
+    for p in &mut hms {
+        if p.len() == 1 {
+            p.insert(0, '0');
+        }
+    }
+    format!("{d} {}", hms.join(":"))
+}
+
+/// The format string of an exported field: a measure's or a column's; an aggregation of a
+/// column keeps the column's (but counts, whose numbers are not the column's).
+fn format_of(m: &bicraft_model::SemanticModel, f: &bicraft_report::FieldRef) -> Option<String> {
+    use bicraft_report::FieldRef;
+    let column = |table: &str, column: &str| {
+        m.table(table)
+            .and_then(|t| t.column(column))
+            .and_then(|c| c.format_string.clone())
+    };
+    match f {
+        FieldRef::Measure { table, measure } => m
+            .table(table)
+            .and_then(|t| t.measure(measure))
+            .or_else(|| m.measure(measure).map(|(_, x)| x))
+            .and_then(|x| x.format_string.clone()),
+        FieldRef::Column { table, column: c } => column(table, c),
+        FieldRef::Aggregation {
+            table,
+            column: c,
+            function,
+        } if !function.to_ascii_lowercase().starts_with("count") => column(table, c),
+        _ => None,
+    }
+}
+
 pub(crate) fn csv_field(out: &mut String, s: &str) {
     if s.contains([',', '"', '\n', '\r']) {
         out.push('"');
@@ -581,8 +695,8 @@ pub(crate) fn csv_field(out: &mut String, s: &str) {
     }
 }
 
-/// The CSV file: a header row, then the rows.
-fn csv(cols: &[Col], rows: &[Value]) -> String {
+/// The CSV file: a header row, then the rows (numbers formatted in culture `loc`).
+fn csv(cols: &[Col], rows: &[Value], loc: &bicraft_locale::Locale) -> String {
     let mut out = String::from("\u{feff}");
     for (i, c) in cols.iter().enumerate() {
         if i > 0 {
@@ -597,7 +711,10 @@ fn csv(cols: &[Col], rows: &[Value]) -> String {
             if i > 0 {
                 out.push(',');
             }
-            csv_field(&mut out, &csv_text(cells.get(i).unwrap_or(&Value::Null), c));
+            csv_field(
+                &mut out,
+                &visual_csv_text(cells.get(i).unwrap_or(&Value::Null), c, loc),
+            );
         }
         out.push_str("\r\n");
     }
@@ -884,23 +1001,53 @@ pub(crate) fn workbook(sheets: Vec<(&str, String)>) -> Result<Vec<u8>, String> {
     .map_err(|e| format!("cannot write the workbook: {e}"))
 }
 
-/// The commands a viewer's export runs ([`Session::export_view`]).
-pub const VIEW_EXPORTS: [&str; 2] = ["visual.export_data", "report.export_pdf"];
+/// The read-only commands a viewer's export runs without `out` ([`Session::export_view`]);
+/// a view's Convert also runs [`VIEW_CONVERT`], its Redact a copy [`VIEW_REDACT`].
+pub const VIEW_EXPORTS: [&str; 4] = [
+    "visual.export_data",
+    "report.export_pdf",
+    "report.render",
+    "model.document",
+];
 
-/// Whether a viewer page's action is an export (`{action: "export_data" | "export_pdf", …}`,
-/// [`view_export_request`]) rather than a `view.interact` action.
+/// The command of a viewer's Convert (`{action: "convert", format}`): the view's saved file in
+/// another format, written under the server's temporary folder and returned, never in the
+/// workspace ([`Session::export_view`]).
+pub const VIEW_CONVERT: &str = "file.convert";
+
+/// The command of a viewer's Redact a copy (`{action: "redact", data?}`): the view's saved file
+/// redacted, written under the server's temporary folder and returned, never in the workspace
+/// ([`Session::export_view`]).
+pub const VIEW_REDACT: &str = "file.redact";
+
+/// Why a reader under model roles gets no model documentation, no converted file and no redacted
+/// copy: each holds the objects and rows those roles hide (docs/server-mode.md, "Exports from the
+/// viewer").
+pub const ROLES_HIDE_EXPORT: &str = "model roles apply to you: the model documentation, a converted file and a redacted copy hold the objects and rows they hide, so they are not offered";
+
+/// Whether a viewer page's action is an export (`{action: "export_data" | "export_pdf" |
+/// "print" | "export_png" | "document" | "convert" | "redact", …}`, [`view_export_request`])
+/// rather than a
+/// `view.interact` action.
 pub fn is_view_export(action: &Value) -> bool {
     matches!(
         action.get("action").and_then(Value::as_str),
-        Some("export_data" | "export_pdf")
+        Some("export_data" | "export_pdf" | "print" | "export_png" | "document" | "convert" | "redact")
     )
 }
 
 /// The command and parameters of a viewer page's export (docs/view-snapshot.md, "Exports"):
 /// `{action: "export_data", page?, visual, kind?, format?: "csv"|"xlsx"}` is
-/// `visual.export_data`, `{action: "export_pdf", page?, pages?: "current"|"all"}` is
-/// `report.export_pdf` of the page given (or the active one) or of every page that is not
-/// hidden. Run it with [`Session::export_view`].
+/// `visual.export_data`, `{action: "export_pdf", page?, pages?, hidden?, pdf_a?, high_contrast?}`
+/// is `report.export_pdf` of the page given (or the active one) for `pages` `"current"` or none,
+/// of every page that is not hidden for `"all"`, of a 1-based range (`"1-3, 5"`) or of a list of
+/// page names, with the options of the browser app's Export to PDF; `{action: "print", …}` is the
+/// same PDF, which the browser prints. `{action: "export_png", page, high_contrast?}` is
+/// `report.render` of that page; `{action: "document", format?: "markdown"|"html"|"xlsx",
+/// include_usage?, include_hidden?, m_source?}` is `model.document` as one file;
+/// `{action: "convert", format?: "pbix"|"pbit"|"pbip-tmdl"|"pbip-tmsl"}` is [`VIEW_CONVERT`] of
+/// the view's saved file; `{action: "redact", data?: bool}` is [`VIEW_REDACT`] of the view's saved
+/// file. Run it with [`Session::export_view`].
 pub fn view_export_request(a: &Value) -> Result<(&'static str, Value), String> {
     let text = |k: &str| -> Result<Option<&str>, String> {
         match a.get(k) {
@@ -926,48 +1073,170 @@ pub fn view_export_request(a: &Value) -> Result<(&'static str, Value), String> {
             }
             Ok(("visual.export_data", p))
         }
-        Some("export_pdf") => {
-            let pages = match (text("pages")?, text("page")?) {
-                (Some("all"), _) => json!("all"),
-                (None | Some("current"), Some(page)) => json!([page]),
-                (None | Some("current"), None) => json!("current"),
-                (Some(_), _) => return Err("`pages` must be \"current\" or \"all\"".into()),
-            };
-            Ok(("report.export_pdf", json!({"pages": pages})))
+        Some("export_png") => {
+            let page = text("page")?.ok_or("`page` is required (the page to draw)")?;
+            let mut p = json!({"page": page});
+            match a.get("high_contrast") {
+                None | Some(Value::Null) => {}
+                Some(Value::Bool(b)) => p["high_contrast"] = json!(b),
+                Some(_) => return Err("`high_contrast` must be true or false".into()),
+            }
+            Ok(("report.render", p))
         }
-        _ => Err("unknown export (`export_data` or `export_pdf`)".into()),
+        Some("document") => {
+            let mut p = json!({});
+            if let Some(f) = text("format")? {
+                if !crate::model_doc::FORMATS.contains(&f) {
+                    return Err(format!(
+                        "`format` must be one of {}",
+                        crate::model_doc::FORMATS.join(", ")
+                    ));
+                }
+                p["format"] = json!(f);
+            }
+            for k in ["include_usage", "include_hidden"] {
+                match a.get(k) {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Bool(b)) => p[k] = json!(b),
+                    Some(_) => return Err(format!("`{k}` must be true or false")),
+                }
+            }
+            if let Some(m) = text("m_source")? {
+                if !crate::model_doc::M_SOURCES.contains(&m) {
+                    return Err(format!(
+                        "`m_source` must be one of {}",
+                        crate::model_doc::M_SOURCES.join(", ")
+                    ));
+                }
+                p["m_source"] = json!(m);
+            }
+            Ok(("model.document", p))
+        }
+        Some("convert") => {
+            let format = text("format")?.unwrap_or("pbix");
+            if !crate::convert::VIEW_CONVERT_FORMATS.contains(&format) {
+                return Err(format!(
+                    "`format` must be one of {}",
+                    crate::convert::VIEW_CONVERT_FORMATS.join(", ")
+                ));
+            }
+            Ok((VIEW_CONVERT, json!({"format": format})))
+        }
+        Some("redact") => {
+            let mut p = json!({});
+            match a.get("data") {
+                None | Some(Value::Null) => {}
+                Some(Value::Bool(b)) => p["data"] = json!(b),
+                Some(_) => return Err("`data` must be true or false".into()),
+            }
+            Ok((VIEW_REDACT, p))
+        }
+        Some("export_pdf" | "print") => {
+            let page = text("page")?;
+            let current = || page.map_or(json!("current"), |p| json!([p]));
+            let pages = match a.get("pages") {
+                None | Some(Value::Null) => current(),
+                Some(Value::String(s)) if s == "current" => current(),
+                Some(Value::String(s)) if s == "all" => json!("all"),
+                // a 1-based range, as report.export_pdf reads it
+                Some(Value::String(s))
+                    if s.contains('-')
+                        && s.chars()
+                            .all(|c| c.is_ascii_digit() || matches!(c, '-' | ',' | ' ')) =>
+                {
+                    json!(s)
+                }
+                Some(Value::Array(names)) if names.iter().all(Value::is_string) => json!(names),
+                Some(_) => {
+                    return Err(
+                        "`pages` must be \"current\", \"all\", a 1-based range (\"2-4\") or a list of page names"
+                            .into(),
+                    );
+                }
+            };
+            let mut p = json!({"pages": pages});
+            for k in ["hidden", "pdf_a", "high_contrast"] {
+                match a.get(k) {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Bool(b)) => p[k] = json!(b),
+                    Some(_) => return Err(format!("`{k}` must be true or false")),
+                }
+            }
+            Ok(("report.export_pdf", p))
+        }
+        _ => Err(
+            "unknown export (`export_data`, `export_pdf`, `print`, `export_png`, `document`, `convert` or `redact`)"
+                .into(),
+        ),
     }
 }
 
 impl Session {
-    /// Runs `visual.export_data` or `report.export_pdf` under a view state of its own instead of
-    /// the session's [`Session::interactions`] (a viewer's slicers, selections and View as on a
-    /// server, [`Session::snapshot_view`]) and returns the file instead of writing it: `out` is
-    /// refused, the session is not changed and nothing is written. The command's own checks
-    /// apply (the report's export setting; in server mode its policy and paths); whether the
-    /// caller may run it (`Session::reader_check`) is the caller's to ask.
+    /// Runs one of [`VIEW_EXPORTS`], [`VIEW_CONVERT`] or [`VIEW_REDACT`] under a view state of
+    /// its own instead of the session's [`Session::interactions`] (a viewer's slicers, selections
+    /// and View as on a server, [`Session::snapshot_view`]) and returns the file instead of
+    /// writing it: `out` is refused, the session is not changed and nothing is written in the
+    /// workspace (a Convert and a Redact a copy write under the temporary folder and remove it).
+    /// The command's own checks apply (the report's export setting; in server mode its policy
+    /// and paths); under served model roles the model documentation, Convert and Redact a copy
+    /// are refused ([`ROLES_HIDE_EXPORT`]). Whether the caller may run it
+    /// ([`Session::view_export_check`]) is the caller's to ask.
     pub fn export_view(
         &self,
         view: &crate::Interactions,
         id: &str,
         params: &Value,
     ) -> Result<ViewExport, String> {
-        let Some(cmd) = crate::find_command(id).filter(|c| VIEW_EXPORTS.contains(&c.id)) else {
+        let Some(cmd) = crate::find_command(id)
+            .filter(|c| VIEW_EXPORTS.contains(&c.id) || c.id == VIEW_CONVERT || c.id == VIEW_REDACT)
+        else {
             return Err(format!(
-                "`{}` is not an export (`visual.export_data` or `report.export_pdf`)",
+                "`{}` is not an export (`visual.export_data`, `report.export_pdf`, `report.render`, `model.document`, `file.convert` or `file.redact`)",
                 id.chars().take(80).collect::<String>()
             ));
         };
         if params.get("out").is_some() {
             return Err("a view's export comes back to the viewer: `out` is not taken".into());
         }
+        if matches!(cmd.id, "model.document" | VIEW_CONVERT | VIEW_REDACT)
+            && crate::call_scope::served_now().is_some()
+        {
+            return Err(ROLES_HIDE_EXPORT.into());
+        }
+        if matches!(cmd.id, VIEW_CONVERT | VIEW_REDACT) {
+            // the session's own saved file: no path is taken from the caller
+            let run = || {
+                if cmd.id == VIEW_REDACT {
+                    crate::redact::redact_on(self, params)
+                } else {
+                    crate::convert::convert_on(self, params)
+                }
+            };
+            return std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+                .unwrap_or_else(|_| Err(format!("internal error in `{id}`")));
+        }
         let params = crate::sandbox::prepare(self.server_config(), cmd, params)?;
         let run = || match cmd.id {
             "visual.export_data" => export_data_on(self, view, &params, None),
+            "report.render" => crate::render::png_on(self, view, &params),
+            "model.document" => crate::model_doc::document_on(self, &params),
             _ => crate::export_pdf::pdf_on(self, view, &params),
         };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
             .unwrap_or_else(|_| Err(format!("internal error in `{id}`")))
+    }
+
+    /// Whether a reader may run a view's export `id` with `params` ([`view_export_request`]):
+    /// [`Session::reader_check`], except that a view's Convert and Redact a copy are open to
+    /// readers, since they write nothing in the workspace and hold only (less of) the saved file
+    /// a reader may already download ([`Session::export_view`] refuses them under model roles).
+    pub fn view_export_check(&self, id: &str, params: &Value) -> Result<(), String> {
+        if matches!(id, VIEW_CONVERT | VIEW_REDACT)
+            && ["out", "to", "path"].iter().all(|k| params.get(*k).is_none())
+        {
+            return Ok(());
+        }
+        self.reader_check(id, params)
     }
 }
 

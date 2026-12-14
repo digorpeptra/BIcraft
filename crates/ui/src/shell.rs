@@ -178,6 +178,13 @@ pub struct Shell {
     /// printed by the browser's own print); none: the engine hands the PDF to the operating
     /// system's PDF application (the desktop).
     pub print: Option<Download>,
+    /// A visual's Export data and File › Export's Export to PDF, Print, Render to PNG, Document
+    /// the model and Convert go to the source as [`crate::source::Request::Export`]: the server
+    /// runs them under the view's own state (slicers, View as, a reader's model roles) for readers
+    /// and editors alike, and the browser downloads the file (prints a Print's PDF); nothing is
+    /// written in the workspace (the browser on `bicraft-cli serve`). Off: the export command
+    /// writes the file (the desktop, where its Save dialog says).
+    pub view_exports: bool,
     /// Ends the page's sign-in on its server (the browser on `bicraft-cli serve`:
     /// `POST /w/<id>/view/api/logout`, docs/auth.md, "Signing out"), offered beside the role in
     /// the status bar; none: no sign-out (the desktop's token is its own to drop).
@@ -222,6 +229,7 @@ impl Shell {
             read_clipboard: None,
             download: None,
             print: None,
+            view_exports: false,
             sign_out: None,
             system_high_contrast: false,
             system_contrast: None,

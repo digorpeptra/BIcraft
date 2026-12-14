@@ -21,6 +21,9 @@
 //! Outside queries, every `INFO.*` but `INFO.VIEW.*` fails, as in the engine: the validator
 //! refuses the definition (`info-query-only`), and this evaluator refuses the call inside a
 //! measure of the model.
+//!
+//! Under View as or a server's model roles the functions list only what the roles may see: no
+//! object hidden by object-level security, no measure reading one (`role_metadata.rs`).
 
 use bicraft_dax::ast::Expr;
 use bicraft_model::{Column, DataType, SemanticModel, Table};
@@ -780,7 +783,9 @@ impl Engine<'_, '_> {
                 (at, o.snapshot.tables.iter().map(|t| t.name.clone()).collect())
             }),
         };
-        let model = session.model.as_ref().unwrap_or(self.model);
+        // under View as or a server's model roles: what the roles may see (role_metadata.rs)
+        let secured = session.secured_model();
+        let model = secured.as_ref().or(session.model.as_ref()).unwrap_or(self.model);
         let mut rows = rows_for(up, model, &times);
         rows.truncate(MAX_ROWS);
         rows.retain(|r| {

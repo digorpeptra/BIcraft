@@ -14,6 +14,9 @@
 //! - **Opaque access tokens** of an issuer with an introspection endpoint ([`introspect`],
 //!   RFC 7662).
 //!
+//! OIDC access tokens carrying a `cnf` thumbprint are accepted only with that client certificate
+//! ([`binding`], RFC 8705), which a trusted TLS-terminating proxy names in a header.
+//!
 //! An authenticated [`Identity`] then needs a grant in the [`acl::Acl`] for the workspace.
 //! Nothing here logs or returns a token or a secret.
 //!
@@ -26,6 +29,7 @@
 
 pub mod acl;
 pub mod b64;
+pub mod binding;
 pub mod introspect;
 pub mod jwk;
 pub mod jwt;
@@ -79,6 +83,13 @@ impl Identity {
             Source::Proxy => format!("proxy:{}", self.subject),
             Source::Token => format!("token:{}", self.subject),
         }
+    }
+
+    /// The name `USERPRINCIPALNAME()` and `USERNAME()` return for this identity under model
+    /// roles: its email when it has one, else its subject (the OIDC `sub`, the proxy's user header,
+    /// the API token's name).
+    pub fn user_name(&self) -> &str {
+        self.email.as_deref().unwrap_or(&self.subject)
     }
 
     /// The identity as JSON, to keep it between runs (the viewer's persisted logins).
@@ -175,6 +186,11 @@ pub struct AuthConfig {
     /// read again when they change ([`Authenticator::reload_tokens`]).
     pub tokens_files: Vec<(PathBuf, Vec<String>)>,
     pub acl: Acl,
+    /// Refuse OIDC access tokens that are not certificate-bound (`cnf`, RFC 8705).
+    pub require_bound_tokens: bool,
+    /// The server's own TLS verifies client certificates (`--tls-client-ca`): a source of
+    /// certificates for bound tokens besides the proxy's header.
+    pub tls_client_certs: bool,
 }
 
 impl AuthConfig {
@@ -207,6 +223,7 @@ impl AuthConfig {
                 "tokens",
                 "tokens_file",
                 "acl",
+                "require_bound_tokens",
                 "comment",
             ],
             "auth configuration",
@@ -232,6 +249,9 @@ impl AuthConfig {
         if let Some(f) = o.get("tokens_file") {
             let path = base.join(as_str(f, "tokens_file")?);
             self.add_tokens_file(&path)?;
+        }
+        if let Some(r) = o.get("require_bound_tokens") {
+            self.require_bound_tokens = r.as_bool().ok_or("`require_bound_tokens` is true or false")?;
         }
         if let Some(a) = o.get("acl") {
             let a = a.as_array().ok_or("`acl` is a list of grants")?;
@@ -506,6 +526,7 @@ fn proxy_from_json(v: &Value) -> Result<ProxyConfig, String> {
             "email_header",
             "groups_header",
             "groups_separator",
+            "cert_header",
             "comment",
         ],
         "proxy",
@@ -522,6 +543,7 @@ fn proxy_from_json(v: &Value) -> Result<ProxyConfig, String> {
     for (key, slot) in [
         ("email_header", &mut c.email_header),
         ("groups_header", &mut c.groups_header),
+        ("cert_header", &mut c.cert_header),
     ] {
         match o.get(key) {
             None => {}
@@ -564,6 +586,7 @@ pub struct Authenticator {
     /// it changed).
     tokens_seen: Mutex<Option<[u8; 32]>>,
     acl: Acl,
+    require_bound_tokens: bool,
 }
 
 impl std::fmt::Debug for Authenticator {
@@ -613,6 +636,21 @@ impl Authenticator {
         if let Some(p) = &config.proxy {
             p.check()?;
         }
+        if config.require_bound_tokens {
+            if config.issuers.is_empty() {
+                return Err(
+                    "--require-bound-tokens needs an OIDC issuer (it applies to OIDC access tokens)".into(),
+                );
+            }
+            if !config.tls_client_certs && !config.proxy.as_ref().is_some_and(|p| p.cert_header.is_some()) {
+                return Err(
+                    "--require-bound-tokens needs the client certificate: from the server's own TLS \
+                     (--tls-client-ca) or from a TLS-terminating proxy (--trusted-proxy with its \
+                     certificate header)"
+                        .into(),
+                );
+            }
+        }
         let mut scopes = config.scopes_supported;
         if scopes.is_empty() {
             for i in &config.issuers {
@@ -645,6 +683,7 @@ impl Authenticator {
             tokens_files,
             tokens_seen: Mutex::new(seen),
             acl: config.acl,
+            require_bound_tokens: config.require_bound_tokens,
         })
     }
 
@@ -730,6 +769,9 @@ impl Authenticator {
                 p.trusted.len()
             ));
         }
+        if self.require_bound_tokens {
+            parts.push("certificate-bound OIDC tokens required".into());
+        }
         let tokens = self.tokens.read().map_or(0, |t| t.len());
         if tokens > 0 || !self.tokens_files.is_empty() {
             parts.push(format!("{tokens} API token(s)"));
@@ -750,10 +792,22 @@ impl Authenticator {
 
     /// Authenticates a request from `peer`. `header` reads a request header (case-insensitive);
     /// `resources` are this request's own resource identifiers (the workspace endpoint URL and
-    /// the server's public URL), accepted as token audiences.
+    /// the server's public URL), accepted as token audiences. A client certificate comes from the
+    /// trusted proxy's header ([`Authenticator::authenticate_with`] for the server's own TLS).
     pub fn authenticate<'h>(
         &self,
         peer: IpAddr,
+        header: impl Fn(&str) -> Option<&'h str>,
+        resources: &[String],
+    ) -> Result<Identity, Denial> {
+        self.authenticate_with(peer, binding::ClientCert::Proxy, header, resources)
+    }
+
+    /// [`Authenticator::authenticate`], with the client certificate from `cert`.
+    pub fn authenticate_with<'h>(
+        &self,
+        peer: IpAddr,
+        cert: binding::ClientCert,
         header: impl Fn(&str) -> Option<&'h str>,
         resources: &[String],
     ) -> Result<Identity, Denial> {
@@ -767,6 +821,13 @@ impl Authenticator {
             }
             return proxy_identity(p, user, &header);
         }
+        let binding = binding::Binding {
+            presented: match cert {
+                binding::ClientCert::Proxy => self.presented_certificate(peer, &header)?,
+                binding::ClientCert::Tls(t) => t,
+            },
+            required: self.require_bound_tokens,
+        };
         let Some(auth) = header("authorization") else {
             return Err(Denial::Missing);
         };
@@ -800,7 +861,7 @@ impl Authenticator {
         let parsed = match jwt::parse(token) {
             Ok(p) => p,
             // not a JWT: an opaque token, for the issuers that introspect theirs
-            Err(e) => return self.introspect(token, &audiences, e),
+            Err(e) => return self.introspect(token, &audiences, &binding, e),
         };
         let iss = parsed.claims.get("iss").and_then(Value::as_str);
         let Some(issuer) = self
@@ -811,7 +872,7 @@ impl Authenticator {
             return Err(Denial::InvalidToken(jwt::JwtError::UnknownIssuer.description()));
         };
         let id = issuer
-            .validate(&parsed, &audiences)
+            .validate(&parsed, &audiences, &binding)
             .map_err(|e| Denial::InvalidToken(e.description()))?;
         let required = &issuer.config.required_scopes;
         if !required.iter().all(|s| id.scopes.contains(s)) {
@@ -827,11 +888,12 @@ impl Authenticator {
         &self,
         token: &str,
         audiences: &[String],
+        binding: &binding::Binding,
         not_jwt: jwt::JwtError,
     ) -> Result<Identity, Denial> {
         let mut why = not_jwt;
         for issuer in &self.issuers {
-            match issuer.introspect(token, audiences) {
+            match issuer.introspect(token, audiences, binding) {
                 None => {}
                 Some(Ok(id)) => {
                     let required = &issuer.config.required_scopes;
@@ -846,9 +908,35 @@ impl Authenticator {
         Err(Denial::InvalidToken(why.description()))
     }
 
+    /// The client certificate's thumbprint the proxy's certificate header names. The header is
+    /// read only from a trusted proxy address (from anyone else it is ignored: a bound token then
+    /// finds no certificate); a malformed value from a trusted proxy is a 400.
+    fn presented_certificate<'h>(
+        &self,
+        peer: IpAddr,
+        header: &impl Fn(&str) -> Option<&'h str>,
+    ) -> Result<Option<binding::Thumbprint>, Denial> {
+        let Some(p) = &self.proxy else {
+            return Ok(None);
+        };
+        let Some(value) = p.cert_header.as_deref().and_then(header) else {
+            return Ok(None);
+        };
+        if !p.trusts(peer) {
+            return Ok(None);
+        }
+        binding::header_thumbprint(value).map_err(Denial::InvalidRequest)
+    }
+
     /// The access `id` has on `workspace` (`None`: closed; answer as if it did not exist).
     pub fn access(&self, id: &Identity, workspace: &str) -> Option<Access> {
         self.acl.access(id, workspace)
+    }
+
+    /// The model roles a reader `id` reads `workspace` through ([`Acl::model_roles`]; empty:
+    /// none).
+    pub fn model_roles(&self, id: &Identity, workspace: &str) -> Vec<String> {
+        self.acl.model_roles(id, workspace)
     }
 
     /// The protected resource metadata (RFC 9728) of `resource`. `None` without an OIDC issuer

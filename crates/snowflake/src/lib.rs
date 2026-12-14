@@ -433,6 +433,11 @@ impl Source for SfSource {
         true
     }
 
+    /// Text without a collation, or under `COLLATE(c, 'utf8')`, orders by its UTF-8 bytes.
+    fn folds_text_order(&self) -> bool {
+        true
+    }
+
     fn folds_join(&self) -> bool {
         true
     }

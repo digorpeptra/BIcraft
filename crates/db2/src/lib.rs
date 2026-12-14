@@ -22,6 +22,12 @@
 //! implemented from its public specification and tested against the fake server of [`fake`].
 //! See `docs/formats/db2.md`.
 //!
+//! The same client runs IBM Informix's `Informix.Database(server, database, options)`
+//! ([`Db2Connector::informix`], the connector `informix`): Informix answers DRDA clients on its
+//! DRDA listener, so only the SQL differs ([`sql::Flavor::Informix`]: `systables` for navigation,
+//! `SELECT FIRST n`, `MDY` dates) and the options are Informix's. No real Informix server has
+//! been reached either.
+//!
 //! Role: connect connector
 
 #![deny(
@@ -63,9 +69,17 @@ pub const USER_ENV: &str = "BICRAFT_DB2_USER";
 pub const PASSWORD_ENV: &str = "BICRAFT_DB2_PASSWORD";
 pub const CA_FILE_ENV: &str = "BICRAFT_DB2_CA_FILE";
 pub const TRUST_ENV: &str = "BICRAFT_DB2_TRUST_SERVER_CERTIFICATE";
+/// The Informix connector's credentials (its TLS settings are the DRDA client's, above).
+pub const INFORMIX_USER_ENV: &str = "BICRAFT_INFORMIX_USER";
+pub const INFORMIX_PASSWORD_ENV: &str = "BICRAFT_INFORMIX_PASSWORD";
 
 /// The M function this connector runs.
 pub const FUNCTION: &str = "DB2.Database";
+
+/// The M function of IBM Informix, run by [`Db2Connector::informix`].
+pub const INFORMIX_FUNCTION: &str = "Informix.Database";
+
+pub use crate::sql::Flavor;
 
 /// The package collection of Db2's dynamic SQL packages, `PackageCollection`'s default.
 pub const DEFAULT_COLLECTION: &str = "NULLID";
@@ -146,8 +160,9 @@ impl Settings {
     }
 }
 
-/// The Db2 connector ([`Connector`] named `db2`).
+/// The Db2 connector ([`Connector`] named `db2`), or Informix's (named `informix`).
 pub struct Db2Connector {
+    flavor: Flavor,
     credentials: CredentialProvider,
     settings: Settings,
     tls: Mutex<Option<Arc<ClientConfig>>>,
@@ -156,9 +171,18 @@ pub struct Db2Connector {
 impl Db2Connector {
     pub fn new(credentials: CredentialProvider, settings: Settings) -> Self {
         Self {
+            flavor: Flavor::Db2,
             credentials,
             settings,
             tls: Mutex::new(None),
+        }
+    }
+
+    /// The IBM Informix connector: `Informix.Database` over the same DRDA client.
+    pub fn informix(credentials: CredentialProvider, settings: Settings) -> Self {
+        Self {
+            flavor: Flavor::Informix,
+            ..Self::new(credentials, settings)
         }
     }
 
@@ -197,13 +221,64 @@ fn db2_name(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '@' | '#' | '$'))
 }
 
+/// A name Informix takes as a database: a letter or `_`, then letters, digits, `_` or `$`, at
+/// most 18 bytes (the longest `RDBNAM` the client sends).
+fn informix_name(text: &str) -> bool {
+    let mut chars = text.chars();
+    text.len() <= 18
+        && chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
+}
+
+/// The options of `Informix.Database` (Microsoft Learn's M reference), checked as Db2's are.
+fn informix_options(
+    fields: &[(String, Arg)],
+    settings: &mut Settings,
+) -> Result<Option<String>, ConnectError> {
+    let function = INFORMIX_FUNCTION;
+    let mut query = None;
+    for (name, v) in fields {
+        match (name.as_str(), v) {
+            ("Query", Arg::Text(q)) => query = Some(q.clone()),
+            ("Query", Arg::Null) => {}
+            ("CommandTimeout", v) => {
+                settings.command_timeout = bicraft_data::wire::duration(function, name, v)?
+            }
+            ("ConnectionTimeout", v) => {
+                settings.connect_timeout = bicraft_data::wire::duration(function, name, v)?
+            }
+            ("HierarchicalNavigation", v) => {
+                if logical(function, name, v)? == Some(true) {
+                    return Err(unsupported(format!(
+                        "{function}: option `{name} = true` is not supported by bicraft"
+                    )));
+                }
+            }
+            (n, _) if IGNORED_OPTIONS.contains(&n) => {}
+            (n, _) => {
+                return Err(unsupported(format!(
+                    "{function}: option `{n}` is not supported by bicraft"
+                )));
+            }
+        }
+    }
+    Ok(query)
+}
+
 impl Connector for Db2Connector {
     fn name(&self) -> &'static str {
-        "db2"
+        match self.flavor {
+            Flavor::Db2 => "db2",
+            Flavor::Informix => "informix",
+        }
     }
 
     fn handles(&self, function: &str) -> bool {
-        function == FUNCTION
+        function
+            == match self.flavor {
+                Flavor::Db2 => FUNCTION,
+                Flavor::Informix => INFORMIX_FUNCTION,
+            }
     }
 
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
@@ -212,9 +287,20 @@ impl Connector for Db2Connector {
             _ => Err(unsupported(format!("{function}: the {what} must be text"))),
         };
         let server_text = text(0, "server")?;
-        let server = server::parse(&server_text).map_err(unsupported)?;
+        let informix = self.flavor == Flavor::Informix;
+        let server = if informix {
+            server::parse_informix(&server_text)
+        } else {
+            server::parse(&server_text)
+        }
+        .map_err(unsupported)?;
         let database = text(1, "database")?.trim().to_string();
-        if !db2_name(&database) {
+        if informix && !informix_name(&database) {
+            return Err(unsupported(format!(
+                "{function}: the database name must be 1 to 18 letters, digits, _ or $, starting with a letter or _"
+            )));
+        }
+        if !informix && !db2_name(&database) {
             return Err(unsupported(format!(
                 "{function}: the database name must be 1 to 18 letters, digits, _, @, # or $"
             )));
@@ -227,6 +313,7 @@ impl Connector for Db2Connector {
         let mut collection = DEFAULT_COLLECTION.to_string();
         match args.get(2) {
             None | Some(Arg::Null) => {}
+            Some(Arg::Record(fields)) if informix => query = informix_options(fields, &mut settings)?,
             Some(Arg::Record(fields)) => {
                 for (name, v) in fields {
                     match (name.as_str(), v) {
@@ -284,9 +371,15 @@ impl Connector for Db2Connector {
             return Err(unsupported(format!("{function}: the Query option is empty")));
         }
         Ok(Box::new(Db2Source {
+            flavor: self.flavor,
             server,
             server_text,
-            database: database.to_ascii_uppercase(),
+            // Db2 names databases in upper case; Informix's are sent as written
+            database: if informix {
+                database
+            } else {
+                database.to_ascii_uppercase()
+            },
             collection,
             query,
             settings,
@@ -309,6 +402,7 @@ struct Object {
 
 /// The navigation tree and queries of one connector call.
 struct Db2Source {
+    flavor: Flavor,
     server: server::Server,
     server_text: String,
     database: String,
@@ -334,6 +428,24 @@ fn text_at(row: &[RemoteValue], i: usize) -> Option<String> {
 }
 
 impl Db2Source {
+    /// The product named in messages.
+    fn label(&self) -> &'static str {
+        match self.flavor {
+            Flavor::Db2 => "Db2",
+            Flavor::Informix => "Informix",
+        }
+    }
+
+    /// `e` with its message naming Informix instead of Db2 (the client's messages say `Db2:`).
+    fn relabel(&self, mut e: ConnectError) -> ConnectError {
+        if self.flavor == Flavor::Informix
+            && let Some(rest) = e.message.strip_prefix("Db2:")
+        {
+            e.message = format!("Informix:{rest}");
+        }
+        e
+    }
+
     fn connect(&mut self) -> Result<&mut Conn, ConnectError> {
         if self.conn.is_none() {
             let credential = (self.credentials)(&self.server_text)
@@ -351,7 +463,8 @@ impl Db2Source {
                 max_reply: self.settings.max_reply_bytes,
                 max_value: self.settings.max_value_bytes,
             };
-            self.conn = Some(conn::open(&target)?);
+            let c = conn::open(&target).map_err(|e| self.relabel(e))?;
+            self.conn = Some(c);
         }
         self.conn
             .as_mut()
@@ -364,15 +477,18 @@ impl Db2Source {
         if r.is_err() {
             self.conn = None;
         }
-        r
+        r.map_err(|e| self.relabel(e))
     }
 
     fn objects(&mut self) -> Result<Vec<Object>, ConnectError> {
         if let Some(l) = &self.listing {
             return Ok(l.clone());
         }
-        let product = self.connect()?.product.clone();
-        let r = self.run(sql::objects(&product), MAX_LISTING)?;
+        let listing = match self.flavor {
+            Flavor::Informix => sql::OBJECTS_INFORMIX,
+            Flavor::Db2 => sql::objects(&self.connect()?.product.clone()),
+        };
+        let r = self.run(listing, MAX_LISTING)?;
         let list: Vec<Object> = r
             .rows
             .iter()
@@ -390,8 +506,11 @@ impl Db2Source {
 
     /// The quoted name of the table at `path`.
     fn table(&mut self, path: &[String]) -> Result<String, ConnectError> {
+        let label = self.label();
         let [name] = path else {
-            return Err(unsupported("this Db2 navigation path is not a table"));
+            return Err(unsupported(format!(
+                "this {label} navigation path is not a table"
+            )));
         };
         let list = self.objects()?;
         let o = list
@@ -400,10 +519,10 @@ impl Db2Source {
             .ok_or_else(|| {
                 ConnectError::new(
                     ConnectErrorKind::DataSource,
-                    format!("Db2: no table or view `{name}`"),
+                    format!("{label}: no table or view `{name}`"),
                 )
             })?;
-        Ok(sql::path(&[&o.schema, &o.item]))
+        Ok(sql::path_for(self.flavor, &[&o.schema, &o.item]))
     }
 
     fn table_columns(&mut self, name: &str) -> Result<Vec<RemoteColumn>, ConnectError> {
@@ -415,7 +534,7 @@ impl Db2Source {
             Ok(d) => d.iter().map(types::column).collect(),
             Err(e) => {
                 self.conn = None;
-                return Err(e);
+                return Err(self.relabel(e));
             }
         };
         self.tables.insert(name.to_string(), cols.clone());
@@ -428,7 +547,7 @@ impl Db2Source {
             return self
                 .query
                 .clone()
-                .ok_or_else(|| unsupported("a Db2 navigation table has no rows"));
+                .ok_or_else(|| unsupported(format!("a {} navigation table has no rows", self.label())));
         }
         self.select(q)
     }
@@ -443,7 +562,8 @@ impl Db2Source {
             let c = self.table_columns(&n)?;
             joined.push((n, c));
         }
-        sql::select(q, &name, &cols, &joined).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
+        sql::select_for(self.flavor, q, &name, &cols, &joined)
+            .map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
     }
 }
 
@@ -459,7 +579,10 @@ impl Source for Db2Source {
 
     fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
         if !path.is_empty() {
-            return Err(unsupported("this Db2 navigation path has no children"));
+            return Err(unsupported(format!(
+                "this {} navigation path has no children",
+                self.label()
+            )));
         }
         Ok(self
             .objects()?
@@ -504,7 +627,7 @@ impl Source for Db2Source {
             // stopped in the middle of an answer: the connection is not reused
             self.conn = None;
         }
-        chunks.finish(r?)
+        chunks.finish(r.map_err(|e| self.relabel(e))?)
     }
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
@@ -589,5 +712,42 @@ mod tests {
         assert!(open(vec![t("srv")]).is_err());
         assert!(c.handles("DB2.Database") && !c.handles("MySQL.Database"));
         assert_eq!(format!("{:?}", Password::new("secret")), "Password(***)");
+    }
+
+    #[test]
+    fn informix_options_are_its_own() {
+        let c = Db2Connector::informix(Arc::new(|_| Err("none".into())), Settings::default());
+        let open = |args: Vec<Arg>| c.open(INFORMIX_FUNCTION, &args).map(|_| ());
+        let t = |s: &str| Arg::Text(s.into());
+        let rec = |f: Vec<(&str, Arg)>| Arg::Record(f.into_iter().map(|(n, v)| (n.to_string(), v)).collect());
+        assert!(c.handles("Informix.Database") && !c.handles("DB2.Database"));
+        assert_eq!(c.name(), "informix");
+        assert!(open(vec![t("ifx.example.com:9089"), t("stores_demo")]).is_ok());
+        for ok in [
+            ("Query", t("select tabname from systables")),
+            ("CommandTimeout", Arg::Duration(60_000)),
+            ("ConnectionTimeout", Arg::Duration(5_000)),
+            ("HierarchicalNavigation", Arg::Logical(false)),
+            ("CreateNavigationProperties", Arg::Logical(true)),
+        ] {
+            assert!(
+                open(vec![t("h:9089"), t("db"), rec(vec![ok.clone()])]).is_ok(),
+                "{ok:?}"
+            );
+        }
+        // Db2's own options are not Informix's
+        for bad in [
+            ("PackageCollection", t("NULLID")),
+            ("Implementation", t("IBM")),
+            ("HierarchicalNavigation", Arg::Logical(true)),
+        ] {
+            assert!(
+                open(vec![t("h:9089"), t("db"), rec(vec![bad.clone()])]).is_err(),
+                "{bad:?}"
+            );
+        }
+        // Informix has no usual DRDA port: the server text names it
+        assert!(open(vec![t("h"), t("db")]).is_err());
+        assert!(open(vec![t("h:9089"), t("1db")]).is_err());
     }
 }

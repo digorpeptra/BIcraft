@@ -1,13 +1,15 @@
 //! The plumbing the wire-protocol SQL connectors (`bicraft-mysql`, `bicraft-postgres`,
 //! `bicraft-sqlserver`) share: the TCP connection with its timeout, the protocol and I/O errors,
-//! the `host[:port]` server text and the duration options of their M functions. Each crate keeps
+//! the `host[:port]` server text, the duration options of their M functions and the socket whose
+//! reads and writes stop at a statement's deadline ([`Timed`]). Each crate keeps
 //! its own protocol, sign-in and SQL dialect; the TLS client configuration is in [`tls`] (feature
 //! `tls`), the test servers' TLS and listener in [`fake`] (feature `fake-server`).
 //!
 //! Role: connect connector
 
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::connect::{Arg, ConnectError, ConnectErrorKind};
 
@@ -30,10 +32,90 @@ pub fn protocol(product: &str, message: impl Into<String>) -> ConnectError {
 /// An I/O error of `product`'s connection as a protocol error.
 pub fn io_error(product: &str, e: &std::io::Error) -> ConnectError {
     use std::io::ErrorKind;
+    if let Some(d) = e.get_ref().and_then(|i| i.downcast_ref::<DeadlinePassed>()) {
+        return protocol(product, d.to_string());
+    }
     match e.kind() {
         ErrorKind::UnexpectedEof => protocol(product, "the server's answer ended early"),
         ErrorKind::TimedOut | ErrorKind::WouldBlock => protocol(product, "the server did not answer in time"),
         _ => protocol(product, format!("connection failed: {e}")),
+    }
+}
+
+/// The error of a read or a write on a [`Timed`] stream past its deadline.
+#[derive(Debug)]
+struct DeadlinePassed(Duration);
+
+impl std::fmt::Display for DeadlinePassed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the statement did not finish within {} s (CommandTimeout)",
+            self.0.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for DeadlinePassed {}
+
+/// A socket whose reads and writes fail once its deadline has passed. The socket's own read
+/// timeout bounds each wait; this bounds their sum, so a server that sends one byte within each
+/// timeout cannot hold a statement past its command timeout. It sits under TLS, where one read
+/// of the connection may take many reads of the socket.
+#[derive(Debug)]
+pub struct Timed<S> {
+    inner: S,
+    deadline: Option<Instant>,
+    limit: Duration,
+}
+
+impl<S> Timed<S> {
+    /// `inner` without a deadline.
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner,
+            deadline: None,
+            limit: Duration::ZERO,
+        }
+    }
+
+    /// Starts the clock: reads and writes fail once `limit` has passed from now (never, when
+    /// that time cannot be represented).
+    pub fn start(&mut self, limit: Duration) {
+        self.deadline = Instant::now().checked_add(limit);
+        self.limit = limit;
+    }
+
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
+    fn check(&self) -> std::io::Result<()> {
+        match self.deadline {
+            Some(d) if Instant::now() >= d => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                DeadlinePassed(self.limit),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl<S: Read> Read for Timed<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.check()?;
+        self.inner.read(buf)
+    }
+}
+
+impl<S: Write> Write for Timed<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.check()?;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 

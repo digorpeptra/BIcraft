@@ -60,6 +60,7 @@ fn name_column() -> Vec<RemoteColumn> {
         ty: RemoteType::Text,
         comparable: true,
         padded_text: false,
+        binary_collation: None,
     }]
 }
 

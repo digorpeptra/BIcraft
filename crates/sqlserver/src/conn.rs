@@ -1,5 +1,7 @@
 //! One connection: TCP, `PRELOGIN`, the TLS handshake, `LOGIN7`, then SQL batches whose first
-//! result set is read.
+//! result set is read. Each batch must be answered within the command timeout, and the login
+//! within the connect and command timeouts, however slowly the server sends
+//! ([`wire::Timed`]).
 
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -12,7 +14,7 @@ use crate::login::{self, ENCRYPT_NOT_SUP, ENCRYPT_OFF, ENCRYPT_ON, ENCRYPT_REQ, 
 use crate::packet::{self, LOGIN7, PRELOGIN, REPLY, SQL_BATCH, SSPI_MESSAGE};
 use crate::sspi::Context;
 use crate::token::{Column, ServerMessage, Token, Tokens};
-use bicraft_data::wire::{self, network};
+use bicraft_data::wire::{self, Timed, network};
 
 use crate::wire::{PRODUCT, io_error, protocol};
 
@@ -47,7 +49,7 @@ const MAX_SSPI_ROUNDS: usize = 4;
 
 /// An open, logged-in connection.
 pub struct Conn {
-    stream: StreamOwned<ClientConnection, TcpStream>,
+    stream: StreamOwned<ClientConnection, Timed<TcpStream>>,
     packet_size: usize,
     max_value: usize,
     /// How long a read or a write waits, outside a liveness check.
@@ -87,11 +89,13 @@ pub fn server_error(m: &ServerMessage) -> ConnectError {
 
 /// Connects and logs in.
 pub fn open(t: &Target<'_>) -> Result<Opened, ConnectError> {
-    let mut tcp = wire::tcp(PRODUCT, t.host, t.port, t.connect_timeout)?;
+    let tcp = wire::tcp(PRODUCT, t.host, t.port, t.connect_timeout)?;
     let _ = tcp.set_nodelay(true);
     tcp.set_read_timeout(Some(t.connect_timeout))
         .and_then(|()| tcp.set_write_timeout(Some(t.connect_timeout)))
         .map_err(|e| io_error(&e))?;
+    let mut tcp = Timed::new(tcp);
+    tcp.start(t.connect_timeout.saturating_add(t.command_timeout));
     let fedauth = matches!(t.auth, Auth::Token(_));
     packet::write_message(&mut tcp, PRELOGIN, &login::prelogin(fedauth), 4096).map_err(|e| io_error(&e))?;
     let mut answer = Vec::new();
@@ -119,8 +123,9 @@ pub fn open(t: &Target<'_>) -> Result<Opened, ConnectError> {
         .filter(|n| n.len() == 32)
         .map(<[u8]>::to_vec);
     let tls = crate::tls::handshake(&mut tcp, Arc::clone(&t.tls), t.host)?;
-    tcp.set_read_timeout(Some(t.command_timeout))
-        .and_then(|()| tcp.set_write_timeout(Some(t.command_timeout)))
+    tcp.get_ref()
+        .set_read_timeout(Some(t.command_timeout))
+        .and_then(|()| tcp.get_ref().set_write_timeout(Some(t.command_timeout)))
         .map_err(|e| io_error(&e))?;
     let mut stream = StreamOwned::new(tls, tcp);
     let mut sspi = match &t.auth {
@@ -222,6 +227,7 @@ impl Conn {
     /// [`ConnectErrorKind::Limit`], and the connection must be dropped).
     pub fn query(&mut self, sql: &str, max_rows: usize) -> Result<ResultSet, ConnectError> {
         self.idle = false;
+        self.stream.sock.start(self.command_timeout);
         packet::write_message(&mut self.stream, SQL_BATCH, &login::batch(sql), self.packet_size)
             .map_err(|e| io_error(&e))?;
         let msg = packet::Message::new(&mut self.stream, &[REPLY], u64::MAX);
@@ -271,7 +277,7 @@ impl Conn {
     /// Bounds how long a read or a write waits: `bound`, or the command timeout when `None`.
     pub fn bound_wait(&mut self, bound: Option<Duration>) -> Result<(), ConnectError> {
         let t = Some(bound.unwrap_or(self.command_timeout));
-        let tcp = &self.stream.sock;
+        let tcp = self.stream.sock.get_ref();
         tcp.set_read_timeout(t)
             .and_then(|()| tcp.set_write_timeout(t))
             .map_err(|e| io_error(&e))

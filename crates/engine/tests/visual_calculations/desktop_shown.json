@@ -1,0 +1,2413 @@
+{
+ "source": "Power BI Desktop 2.160.1233.0 (Store, French UI), 2026-12-13: the synthetic report of `cargo xtask oracle-gen settle`, opened and refreshed in Desktop; the cells each table or matrix showed, read from the page DOM with tools/render-oracle/cells.mjs, numbers parsed from their displayed text. A blank cell is null; `at` names the row (and matrix column) members, null at a total. The long tables keep their first five rows.",
+ "tables": {
+  "Reg": "Group,Region,Category,Value\nG1,A,X,30\nG1,A,Y,5\nG1,B,X,10\nG1,B,Y,22\nG1,C,X,60\nG1,C,Y,15\nG2,D,X,20\nG2,D,Y,35\nG2,E,X,50\nG2,E,Y,45\nG2,F,X,40\nG2,F,Y,52\n",
+  "Mon": "Month,MonthNo,Value\nJan,1,10\nFeb,2,20\nMar,3,30\nApr,4,40\nMay,5,50\nJun,6,60\n",
+  "Keys": "K0001 to K1200, Value = the key's number"
+ },
+ "visuals": [
+  {
+   "id": "table_by_measure_walks",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Reg[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Reg[Total]"
+    }
+   ],
+   "sort": {
+    "field": "Reg[Total]",
+    "direction": "desc"
+   },
+   "calculations": [
+    [
+     "Run",
+     "RUNNINGSUM([Total])"
+    ],
+    [
+     "Prev",
+     "PREVIOUS([Total])"
+    ],
+    [
+     "First",
+     "FIRST([Total])"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Region": "E"
+     },
+     "values": {
+      "Run": 292,
+      "Prev": 55,
+      "First": 35
+     }
+    },
+    {
+     "at": {
+      "Region": "F"
+     },
+     "values": {
+      "Run": 384,
+      "Prev": 95,
+      "First": 35
+     }
+    },
+    {
+     "at": {
+      "Region": "C"
+     },
+     "values": {
+      "Run": 142,
+      "Prev": 32,
+      "First": 35
+     }
+    },
+    {
+     "at": {
+      "Region": "D"
+     },
+     "values": {
+      "Run": 197,
+      "Prev": 75,
+      "First": 35
+     }
+    },
+    {
+     "at": {
+      "Region": "A"
+     },
+     "values": {
+      "Run": 35,
+      "Prev": null,
+      "First": 35
+     }
+    },
+    {
+     "at": {
+      "Region": "B"
+     },
+     "values": {
+      "Run": 67,
+      "Prev": 35,
+      "First": 35
+     }
+    },
+    {
+     "at": {
+      "Region": null
+     },
+     "values": {
+      "Run": 384,
+      "Prev": null,
+      "First": 384
+     }
+    }
+   ]
+  },
+  {
+   "id": "table_by_measure_ranks",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Reg[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Reg[Total]"
+    }
+   ],
+   "sort": {
+    "field": "Reg[Total]",
+    "direction": "desc"
+   },
+   "calculations": [
+    [
+     "Rank",
+     "RANK()"
+    ],
+    [
+     "RowNo",
+     "ROWNUMBER()"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Region": "E"
+     },
+     "values": {
+      "Rank": 5,
+      "RowNo": 5
+     }
+    },
+    {
+     "at": {
+      "Region": "F"
+     },
+     "values": {
+      "Rank": 6,
+      "RowNo": 6
+     }
+    },
+    {
+     "at": {
+      "Region": "C"
+     },
+     "values": {
+      "Rank": 3,
+      "RowNo": 3
+     }
+    },
+    {
+     "at": {
+      "Region": "D"
+     },
+     "values": {
+      "Rank": 4,
+      "RowNo": 4
+     }
+    },
+    {
+     "at": {
+      "Region": "A"
+     },
+     "values": {
+      "Rank": 1,
+      "RowNo": 1
+     }
+    },
+    {
+     "at": {
+      "Region": "B"
+     },
+     "values": {
+      "Rank": 2,
+      "RowNo": 2
+     }
+    },
+    {
+     "at": {
+      "Region": null
+     },
+     "values": {
+      "Rank": 1,
+      "RowNo": 1
+     }
+    }
+   ]
+  },
+  {
+   "id": "table_by_region_desc_walks",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Reg[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Reg[Total]"
+    }
+   ],
+   "sort": {
+    "field": "Reg[Region]",
+    "direction": "desc"
+   },
+   "calculations": [
+    [
+     "Run",
+     "RUNNINGSUM([Total])"
+    ],
+    [
+     "Prev",
+     "PREVIOUS([Total])"
+    ],
+    [
+     "First",
+     "FIRST([Total])"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Region": "F"
+     },
+     "values": {
+      "Run": 92,
+      "Prev": null,
+      "First": 92
+     }
+    },
+    {
+     "at": {
+      "Region": "E"
+     },
+     "values": {
+      "Run": 187,
+      "Prev": 92,
+      "First": 92
+     }
+    },
+    {
+     "at": {
+      "Region": "D"
+     },
+     "values": {
+      "Run": 242,
+      "Prev": 95,
+      "First": 92
+     }
+    },
+    {
+     "at": {
+      "Region": "C"
+     },
+     "values": {
+      "Run": 317,
+      "Prev": 55,
+      "First": 92
+     }
+    },
+    {
+     "at": {
+      "Region": "B"
+     },
+     "values": {
+      "Run": 349,
+      "Prev": 75,
+      "First": 92
+     }
+    },
+    {
+     "at": {
+      "Region": "A"
+     },
+     "values": {
+      "Run": 384,
+      "Prev": 32,
+      "First": 92
+     }
+    },
+    {
+     "at": {
+      "Region": null
+     },
+     "values": {
+      "Run": 384,
+      "Prev": null,
+      "First": 384
+     }
+    }
+   ]
+  },
+  {
+   "id": "table_by_region_desc_ranks",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Reg[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Reg[Total]"
+    }
+   ],
+   "sort": {
+    "field": "Reg[Region]",
+    "direction": "desc"
+   },
+   "calculations": [
+    [
+     "Rank",
+     "RANK()"
+    ],
+    [
+     "RowNo",
+     "ROWNUMBER()"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Region": "F"
+     },
+     "values": {
+      "Rank": 1,
+      "RowNo": 1
+     }
+    },
+    {
+     "at": {
+      "Region": "E"
+     },
+     "values": {
+      "Rank": 2,
+      "RowNo": 2
+     }
+    },
+    {
+     "at": {
+      "Region": "D"
+     },
+     "values": {
+      "Rank": 3,
+      "RowNo": 3
+     }
+    },
+    {
+     "at": {
+      "Region": "C"
+     },
+     "values": {
+      "Rank": 4,
+      "RowNo": 4
+     }
+    },
+    {
+     "at": {
+      "Region": "B"
+     },
+     "values": {
+      "Rank": 5,
+      "RowNo": 5
+     }
+    },
+    {
+     "at": {
+      "Region": "A"
+     },
+     "values": {
+      "Rank": 6,
+      "RowNo": 6
+     }
+    },
+    {
+     "at": {
+      "Region": null
+     },
+     "values": {
+      "Rank": 1,
+      "RowNo": 1
+     }
+    }
+   ]
+  },
+  {
+   "id": "matrix_by_measure_walks",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Reg[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Reg[Total]"
+    }
+   ],
+   "sort": {
+    "field": "Reg[Total]",
+    "direction": "desc"
+   },
+   "calculations": [
+    [
+     "Run",
+     "RUNNINGSUM([Total])"
+    ],
+    [
+     "Prev",
+     "PREVIOUS([Total])"
+    ],
+    [
+     "First",
+     "FIRST([Total])"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Region": "E"
+     },
+     "values": {
+      "Run": 292,
+      "Prev": 55,
+      "First": 35
+     }
+    },
+    {
+     "at": {
+      "Region": "F"
+     },
+     "values": {
+      "Run": 384,
+      "Prev": 95,
+      "First": 35
+     }
+    },
+    {
+     "at": {
+      "Region": "C"
+     },
+     "values": {
+      "Run": 142,
+      "Prev": 32,
+      "First": 35
+     }
+    },
+    {
+     "at": {
+      "Region": "D"
+     },
+     "values": {
+      "Run": 197,
+      "Prev": 75,
+      "First": 35
+     }
+    },
+    {
+     "at": {
+      "Region": "A"
+     },
+     "values": {
+      "Run": 35,
+      "Prev": null,
+      "First": 35
+     }
+    },
+    {
+     "at": {
+      "Region": "B"
+     },
+     "values": {
+      "Run": 67,
+      "Prev": 35,
+      "First": 35
+     }
+    },
+    {
+     "at": {
+      "Region": null
+     },
+     "values": {
+      "Run": 384,
+      "Prev": null,
+      "First": 384
+     }
+    }
+   ]
+  },
+  {
+   "id": "matrix_by_measure_ranks",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Reg[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Reg[Total]"
+    }
+   ],
+   "sort": {
+    "field": "Reg[Total]",
+    "direction": "desc"
+   },
+   "calculations": [
+    [
+     "Rank",
+     "RANK()"
+    ],
+    [
+     "RowNo",
+     "ROWNUMBER()"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Region": "E"
+     },
+     "values": {
+      "Rank": 5,
+      "RowNo": 5
+     }
+    },
+    {
+     "at": {
+      "Region": "F"
+     },
+     "values": {
+      "Rank": 6,
+      "RowNo": 6
+     }
+    },
+    {
+     "at": {
+      "Region": "C"
+     },
+     "values": {
+      "Rank": 3,
+      "RowNo": 3
+     }
+    },
+    {
+     "at": {
+      "Region": "D"
+     },
+     "values": {
+      "Rank": 4,
+      "RowNo": 4
+     }
+    },
+    {
+     "at": {
+      "Region": "A"
+     },
+     "values": {
+      "Rank": 1,
+      "RowNo": 1
+     }
+    },
+    {
+     "at": {
+      "Region": "B"
+     },
+     "values": {
+      "Rank": 2,
+      "RowNo": 2
+     }
+    },
+    {
+     "at": {
+      "Region": null
+     },
+     "values": {
+      "Rank": 1,
+      "RowNo": 1
+     }
+    }
+   ]
+  },
+  {
+   "id": "months_orderby",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Mon[Month]"
+    },
+    {
+     "role": "Values",
+     "field": "Mon[MTotal]"
+    }
+   ],
+   "sort": null,
+   "calculations": [
+    [
+     "RunAxis",
+     "RUNNINGSUM([MTotal])"
+    ],
+    [
+     "RunOrd",
+     "RUNNINGSUM([MTotal], ORDERBY([Month]))"
+    ],
+    [
+     "PrevOrd",
+     "PREVIOUS([Month], ORDERBY([Month]))"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Month": "Jan"
+     },
+     "values": {
+      "RunAxis": 10,
+      "RunOrd": 70,
+      "PrevOrd": "Feb"
+     }
+    },
+    {
+     "at": {
+      "Month": "Feb"
+     },
+     "values": {
+      "RunAxis": 30,
+      "RunOrd": 60,
+      "PrevOrd": "Apr"
+     }
+    },
+    {
+     "at": {
+      "Month": "Mar"
+     },
+     "values": {
+      "RunAxis": 60,
+      "RunOrd": 160,
+      "PrevOrd": "Jun"
+     }
+    },
+    {
+     "at": {
+      "Month": "Apr"
+     },
+     "values": {
+      "RunAxis": 100,
+      "RunOrd": 40,
+      "PrevOrd": null
+     }
+    },
+    {
+     "at": {
+      "Month": "May"
+     },
+     "values": {
+      "RunAxis": 150,
+      "RunOrd": 210,
+      "PrevOrd": "Mar"
+     }
+    },
+    {
+     "at": {
+      "Month": "Jun"
+     },
+     "values": {
+      "RunAxis": 210,
+      "RunOrd": 130,
+      "PrevOrd": "Jan"
+     }
+    },
+    {
+     "at": {
+      "Month": null
+     },
+     "values": {
+      "RunAxis": 210,
+      "RunOrd": 210,
+      "PrevOrd": null
+     }
+    }
+   ]
+  },
+  {
+   "id": "months_rownumber_desc",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Mon[Month]"
+    },
+    {
+     "role": "Values",
+     "field": "Mon[MTotal]"
+    }
+   ],
+   "sort": null,
+   "calculations": [
+    [
+     "RowDesc",
+     "ROWNUMBER(ORDERBY([Month], DESC))"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Month": "Jan"
+     },
+     "values": {
+      "RowDesc": 4
+     }
+    },
+    {
+     "at": {
+      "Month": "Feb"
+     },
+     "values": {
+      "RowDesc": 5
+     }
+    },
+    {
+     "at": {
+      "Month": "Mar"
+     },
+     "values": {
+      "RowDesc": 2
+     }
+    },
+    {
+     "at": {
+      "Month": "Apr"
+     },
+     "values": {
+      "RowDesc": 6
+     }
+    },
+    {
+     "at": {
+      "Month": "May"
+     },
+     "values": {
+      "RowDesc": 1
+     }
+    },
+    {
+     "at": {
+      "Month": "Jun"
+     },
+     "values": {
+      "RowDesc": 3
+     }
+    },
+    {
+     "at": {
+      "Month": null
+     },
+     "values": {
+      "RowDesc": 1
+     }
+    }
+   ]
+  },
+  {
+   "id": "two_columns_by_region_desc",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Reg[Group]"
+    },
+    {
+     "role": "Values",
+     "field": "Reg[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Reg[Total]"
+    }
+   ],
+   "sort": {
+    "field": "Reg[Region]",
+    "direction": "desc"
+   },
+   "calculations": [
+    [
+     "Run",
+     "RUNNINGSUM([Total])"
+    ],
+    [
+     "Prev",
+     "PREVIOUS([Total])"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "F"
+     },
+     "values": {
+      "Run": 92,
+      "Prev": null
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "E"
+     },
+     "values": {
+      "Run": 187,
+      "Prev": 92
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "D"
+     },
+     "values": {
+      "Run": 242,
+      "Prev": 95
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "C"
+     },
+     "values": {
+      "Run": 317,
+      "Prev": 55
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "B"
+     },
+     "values": {
+      "Run": 349,
+      "Prev": 75
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "A"
+     },
+     "values": {
+      "Run": 384,
+      "Prev": 32
+     }
+    },
+    {
+     "at": {
+      "Group": null,
+      "Region": null
+     },
+     "values": {
+      "Run": 384,
+      "Prev": null
+     }
+    }
+   ]
+  },
+  {
+   "id": "matrix_by_region_desc_walks",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Reg[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Reg[Total]"
+    }
+   ],
+   "sort": {
+    "field": "Reg[Region]",
+    "direction": "desc"
+   },
+   "calculations": [
+    [
+     "Run",
+     "RUNNINGSUM([Total])"
+    ],
+    [
+     "Prev",
+     "PREVIOUS([Total])"
+    ],
+    [
+     "First",
+     "FIRST([Total])"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Region": "F"
+     },
+     "values": {
+      "Run": 92,
+      "Prev": null,
+      "First": 92
+     }
+    },
+    {
+     "at": {
+      "Region": "E"
+     },
+     "values": {
+      "Run": 187,
+      "Prev": 92,
+      "First": 92
+     }
+    },
+    {
+     "at": {
+      "Region": "D"
+     },
+     "values": {
+      "Run": 242,
+      "Prev": 95,
+      "First": 92
+     }
+    },
+    {
+     "at": {
+      "Region": "C"
+     },
+     "values": {
+      "Run": 317,
+      "Prev": 55,
+      "First": 92
+     }
+    },
+    {
+     "at": {
+      "Region": "B"
+     },
+     "values": {
+      "Run": 349,
+      "Prev": 75,
+      "First": 92
+     }
+    },
+    {
+     "at": {
+      "Region": "A"
+     },
+     "values": {
+      "Run": 384,
+      "Prev": 32,
+      "First": 92
+     }
+    },
+    {
+     "at": {
+      "Region": null
+     },
+     "values": {
+      "Run": 384,
+      "Prev": null,
+      "First": 384
+     }
+    }
+   ]
+  },
+  {
+   "id": "rows_past_the_limit_walks",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Keys[Key]"
+    },
+    {
+     "role": "Values",
+     "field": "Keys[KTotal]"
+    }
+   ],
+   "sort": {
+    "field": "Keys[KTotal]",
+    "direction": "desc"
+   },
+   "calculations": [
+    [
+     "Run",
+     "RUNNINGSUM([KTotal])"
+    ],
+    [
+     "First",
+     "FIRST([Key])"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Key": "K1200"
+     },
+     "values": {
+      "Run": 720600,
+      "First": "K0001"
+     }
+    },
+    {
+     "at": {
+      "Key": "K1199"
+     },
+     "values": {
+      "Run": 719400,
+      "First": "K0001"
+     }
+    },
+    {
+     "at": {
+      "Key": "K1198"
+     },
+     "values": {
+      "Run": 718201,
+      "First": "K0001"
+     }
+    },
+    {
+     "at": {
+      "Key": "K1197"
+     },
+     "values": {
+      "Run": 717003,
+      "First": "K0001"
+     }
+    },
+    {
+     "at": {
+      "Key": "K1196"
+     },
+     "values": {
+      "Run": 715806,
+      "First": "K0001"
+     }
+    }
+   ]
+  },
+  {
+   "id": "rows_past_the_limit_rownumber",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Keys[Key]"
+    },
+    {
+     "role": "Values",
+     "field": "Keys[KTotal]"
+    }
+   ],
+   "sort": {
+    "field": "Keys[KTotal]",
+    "direction": "desc"
+   },
+   "calculations": [
+    [
+     "RowNo",
+     "ROWNUMBER()"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Key": "K1200"
+     },
+     "values": {
+      "RowNo": 1200
+     }
+    },
+    {
+     "at": {
+      "Key": "K1199"
+     },
+     "values": {
+      "RowNo": 1199
+     }
+    },
+    {
+     "at": {
+      "Key": "K1198"
+     },
+     "values": {
+      "RowNo": 1198
+     }
+    },
+    {
+     "at": {
+      "Key": "K1197"
+     },
+     "values": {
+      "RowNo": 1197
+     }
+    },
+    {
+     "at": {
+      "Key": "K1196"
+     },
+     "values": {
+      "RowNo": 1196
+     }
+    }
+   ]
+  },
+  {
+   "id": "matrix_rows_past_the_limit",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Keys[Key]"
+    },
+    {
+     "role": "Values",
+     "field": "Keys[KTotal]"
+    }
+   ],
+   "sort": {
+    "field": "Keys[KTotal]",
+    "direction": "desc"
+   },
+   "calculations": [
+    [
+     "Run",
+     "RUNNINGSUM([KTotal])"
+    ],
+    [
+     "First",
+     "FIRST([Key])"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Key": "K1200"
+     },
+     "values": {
+      "Run": 720600,
+      "First": "K0001"
+     }
+    },
+    {
+     "at": {
+      "Key": "K1199"
+     },
+     "values": {
+      "Run": 719400,
+      "First": "K0001"
+     }
+    },
+    {
+     "at": {
+      "Key": "K1198"
+     },
+     "values": {
+      "Run": 718201,
+      "First": "K0001"
+     }
+    },
+    {
+     "at": {
+      "Key": "K1197"
+     },
+     "values": {
+      "Run": 717003,
+      "First": "K0001"
+     }
+    },
+    {
+     "at": {
+      "Key": "K1196"
+     },
+     "values": {
+      "Run": 715806,
+      "First": "K0001"
+     }
+    }
+   ]
+  },
+  {
+   "id": "lookup_category",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Reg[Group]"
+    },
+    {
+     "role": "Rows",
+     "field": "Reg[Region]"
+    },
+    {
+     "role": "Columns",
+     "field": "Reg[Category]"
+    },
+    {
+     "role": "Values",
+     "field": "Reg[Total]"
+    }
+   ],
+   "sort": null,
+   "expand": true,
+   "calculations": [
+    [
+     "L",
+     "LOOKUP([Total], [Category], \"X\")"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Group": "G1",
+      "Region": null,
+      "Category": "X"
+     },
+     "values": {
+      "L": 100
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": null,
+      "Category": "Y"
+     },
+     "values": {
+      "L": 100
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": null,
+      "Category": null
+     },
+     "values": {
+      "L": 100
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "A",
+      "Category": "X"
+     },
+     "values": {
+      "L": 30
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "A",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 30
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "A",
+      "Category": null
+     },
+     "values": {
+      "L": 30
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "B",
+      "Category": "X"
+     },
+     "values": {
+      "L": 10
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "B",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 10
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "B",
+      "Category": null
+     },
+     "values": {
+      "L": 10
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "C",
+      "Category": "X"
+     },
+     "values": {
+      "L": 60
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "C",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 60
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "C",
+      "Category": null
+     },
+     "values": {
+      "L": 60
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": null,
+      "Category": "X"
+     },
+     "values": {
+      "L": 110
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": null,
+      "Category": "Y"
+     },
+     "values": {
+      "L": 110
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": null,
+      "Category": null
+     },
+     "values": {
+      "L": 110
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "D",
+      "Category": "X"
+     },
+     "values": {
+      "L": 20
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "D",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 20
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "D",
+      "Category": null
+     },
+     "values": {
+      "L": 20
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "E",
+      "Category": "X"
+     },
+     "values": {
+      "L": 50
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "E",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 50
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "E",
+      "Category": null
+     },
+     "values": {
+      "L": 50
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "F",
+      "Category": "X"
+     },
+     "values": {
+      "L": 40
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "F",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 40
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "F",
+      "Category": null
+     },
+     "values": {
+      "L": 40
+     }
+    },
+    {
+     "at": {
+      "Group": null,
+      "Region": null,
+      "Category": "X"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": null,
+      "Region": null,
+      "Category": "Y"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": null,
+      "Region": null,
+      "Category": null
+     },
+     "values": {
+      "L": 210
+     }
+    }
+   ]
+  },
+  {
+   "id": "lookupwithtotals_category",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Reg[Group]"
+    },
+    {
+     "role": "Rows",
+     "field": "Reg[Region]"
+    },
+    {
+     "role": "Columns",
+     "field": "Reg[Category]"
+    },
+    {
+     "role": "Values",
+     "field": "Reg[Total]"
+    }
+   ],
+   "sort": null,
+   "expand": true,
+   "calculations": [
+    [
+     "L",
+     "LOOKUPWITHTOTALS([Total], [Category], \"X\")"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Group": "G1",
+      "Region": null,
+      "Category": "X"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": null,
+      "Category": "Y"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": null,
+      "Category": null
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "A",
+      "Category": "X"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "A",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "A",
+      "Category": null
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "B",
+      "Category": "X"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "B",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "B",
+      "Category": null
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "C",
+      "Category": "X"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "C",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "C",
+      "Category": null
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": null,
+      "Category": "X"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": null,
+      "Category": "Y"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": null,
+      "Category": null
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "D",
+      "Category": "X"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "D",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "D",
+      "Category": null
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "E",
+      "Category": "X"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "E",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "E",
+      "Category": null
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "F",
+      "Category": "X"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "F",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "F",
+      "Category": null
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": null,
+      "Region": null,
+      "Category": "X"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": null,
+      "Region": null,
+      "Category": "Y"
+     },
+     "values": {
+      "L": 210
+     }
+    },
+    {
+     "at": {
+      "Group": null,
+      "Region": null,
+      "Category": null
+     },
+     "values": {
+      "L": 210
+     }
+    }
+   ]
+  },
+  {
+   "id": "lookupwithtotals_region",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Reg[Group]"
+    },
+    {
+     "role": "Rows",
+     "field": "Reg[Region]"
+    },
+    {
+     "role": "Columns",
+     "field": "Reg[Category]"
+    },
+    {
+     "role": "Values",
+     "field": "Reg[Total]"
+    }
+   ],
+   "sort": null,
+   "expand": true,
+   "calculations": [
+    [
+     "L",
+     "LOOKUPWITHTOTALS([Total], [Region], \"A\")"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Group": "G1",
+      "Region": null,
+      "Category": "X"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": null,
+      "Category": "Y"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": null,
+      "Category": null
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "A",
+      "Category": "X"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "A",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "A",
+      "Category": null
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "B",
+      "Category": "X"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "B",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "B",
+      "Category": null
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "C",
+      "Category": "X"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "C",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "C",
+      "Category": null
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": null,
+      "Category": "X"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": null,
+      "Category": "Y"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": null,
+      "Category": null
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "D",
+      "Category": "X"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "D",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "D",
+      "Category": null
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "E",
+      "Category": "X"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "E",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "E",
+      "Category": null
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "F",
+      "Category": "X"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "F",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "F",
+      "Category": null
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": null,
+      "Region": null,
+      "Category": "X"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": null,
+      "Region": null,
+      "Category": "Y"
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": null,
+      "Region": null,
+      "Category": null
+     },
+     "values": {
+      "L": 35
+     }
+    }
+   ]
+  },
+  {
+   "id": "lookup_group",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Reg[Group]"
+    },
+    {
+     "role": "Rows",
+     "field": "Reg[Region]"
+    },
+    {
+     "role": "Columns",
+     "field": "Reg[Category]"
+    },
+    {
+     "role": "Values",
+     "field": "Reg[Total]"
+    }
+   ],
+   "sort": null,
+   "expand": true,
+   "calculations": [
+    [
+     "L",
+     "LOOKUP([Total], [Group], \"G1\")"
+    ]
+   ],
+   "cells": [
+    {
+     "at": {
+      "Group": "G1",
+      "Region": null,
+      "Category": "X"
+     },
+     "values": {
+      "L": 100
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": null,
+      "Category": "Y"
+     },
+     "values": {
+      "L": 42
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": null,
+      "Category": null
+     },
+     "values": {
+      "L": 142
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "A",
+      "Category": "X"
+     },
+     "values": {
+      "L": 30
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "A",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 5
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "A",
+      "Category": null
+     },
+     "values": {
+      "L": 35
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "B",
+      "Category": "X"
+     },
+     "values": {
+      "L": 10
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "B",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 22
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "B",
+      "Category": null
+     },
+     "values": {
+      "L": 32
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "C",
+      "Category": "X"
+     },
+     "values": {
+      "L": 60
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "C",
+      "Category": "Y"
+     },
+     "values": {
+      "L": 15
+     }
+    },
+    {
+     "at": {
+      "Group": "G1",
+      "Region": "C",
+      "Category": null
+     },
+     "values": {
+      "L": 75
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": null,
+      "Category": "X"
+     },
+     "values": {
+      "L": 100
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": null,
+      "Category": "Y"
+     },
+     "values": {
+      "L": 42
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": null,
+      "Category": null
+     },
+     "values": {
+      "L": 142
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "D",
+      "Category": "X"
+     },
+     "values": {
+      "L": null
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "D",
+      "Category": "Y"
+     },
+     "values": {
+      "L": null
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "D",
+      "Category": null
+     },
+     "values": {
+      "L": null
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "E",
+      "Category": "X"
+     },
+     "values": {
+      "L": null
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "E",
+      "Category": "Y"
+     },
+     "values": {
+      "L": null
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "E",
+      "Category": null
+     },
+     "values": {
+      "L": null
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "F",
+      "Category": "X"
+     },
+     "values": {
+      "L": null
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "F",
+      "Category": "Y"
+     },
+     "values": {
+      "L": null
+     }
+    },
+    {
+     "at": {
+      "Group": "G2",
+      "Region": "F",
+      "Category": null
+     },
+     "values": {
+      "L": null
+     }
+    },
+    {
+     "at": {
+      "Group": null,
+      "Region": null,
+      "Category": "X"
+     },
+     "values": {
+      "L": 100
+     }
+    },
+    {
+     "at": {
+      "Group": null,
+      "Region": null,
+      "Category": "Y"
+     },
+     "values": {
+      "L": 42
+     }
+    },
+    {
+     "at": {
+      "Group": null,
+      "Region": null,
+      "Category": null
+     },
+     "values": {
+      "L": 142
+     }
+    }
+   ]
+  }
+ ]
+}

@@ -176,3 +176,82 @@ fn auto_date_time_gives_each_date_column_its_hidden_date_table() {
     );
     assert!(local_table(model(&s), "More", "When").is_none());
 }
+
+/// The annotation `name` of a column, a table or a hierarchy's JSON.
+fn note<'a>(annotations: &'a [bicraft_model::Annotation], name: &str) -> Option<&'a str> {
+    annotations
+        .iter()
+        .find(|a| a.name == name)
+        .map(|a| a.value.as_str())
+}
+
+#[test]
+fn auto_date_time_writes_desktops_template_table_and_column_shape() {
+    // the shape Power BI Desktop 2.160 writes (docs/formats/dax-functions.md "Auto date/time
+    // applied"): one private template table per model, and in each date table Desktop's format
+    // strings and template ids
+    let mut s = shop();
+    run(&mut s, "model.set", json!({"auto_date_time": true}));
+    let m = model(&s);
+    let templates: Vec<_> = m
+        .tables
+        .iter()
+        .filter(|t| t.name.starts_with("DateTableTemplate_"))
+        .collect();
+    assert_eq!(templates.len(), 1, "one template for two date tables");
+    let template = templates[0];
+    assert!(template.is_hidden && template.extra["isPrivate"] == true);
+    assert_eq!(
+        note(&template.annotations, "__PBI_TemplateDateTable"),
+        Some("true")
+    );
+    assert!(template.extra.get("showAsVariationsOnly").is_none());
+    assert!(
+        m.relationships
+            .iter()
+            .all(|r| r.from_table != template.name && r.to_table != template.name),
+        "the template is related to nothing"
+    );
+    let ldt = m.table(&local_table(m, "Sales", "Order Date").unwrap()).unwrap();
+    let names = |t: &bicraft_model::Table| t.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(template), names(ldt));
+    let partition = ldt.partitions[0].expression.as_deref().unwrap();
+    assert!(
+        partition.starts_with("Calendar(Date(Year(MIN('Sales'[Order Date])), 1, 1)"),
+        "{partition}"
+    );
+    for t in [template, ldt] {
+        let year = t.column("Year").unwrap();
+        assert_eq!(year.format_string.as_deref(), Some("0"));
+        assert_eq!(note(&year.annotations, "TemplateId"), Some("Year"));
+        let date = t.column("Date").unwrap();
+        assert_eq!(date.format_string.as_deref(), Some("General Date"));
+        assert_eq!(
+            note(&t.column("MonthNo").unwrap().annotations, "TemplateId"),
+            Some("MonthNumber")
+        );
+        assert!(t.column("Month").unwrap().format_string.is_none());
+        let hierarchy = &t.extra["hierarchies"][0];
+        assert_eq!(
+            hierarchy["annotations"][0]["value"], "DateHierarchy",
+            "{hierarchy}"
+        );
+    }
+
+    // a later date column gets its own table, not a second template; off removes the template too
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Returns", "m": "#table(type table [Returned = date], {{#date(2024, 5, 1)}})"}),
+    );
+    let count = |s: &Session| {
+        model(s)
+            .tables
+            .iter()
+            .filter(|t| t.name.starts_with("DateTableTemplate_"))
+            .count()
+    };
+    assert_eq!(count(&s), 1);
+    let r = run(&mut s, "model.set", json!({"auto_date_time": false}));
+    assert_eq!(count(&s), 0, "{r}");
+}

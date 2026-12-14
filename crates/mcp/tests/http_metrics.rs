@@ -421,3 +421,90 @@ fn a_refused_reader_call_is_logged_and_counted_as_refused() {
     let report = server.drain(Duration::from_secs(5));
     assert!(report.clean(), "{report:?}");
 }
+
+/// A command over MCP in workspace `ws`, which must succeed.
+fn command(addr: SocketAddr, ws: &str, id: &str, params: Value) -> Value {
+    let r = call(
+        addr,
+        ws,
+        "run_command",
+        json!({"command": id, "params": params}),
+        false,
+    );
+    assert_eq!(r["isError"], false, "{id} {params}: {r}");
+    r["structuredContent"].clone()
+}
+
+/// Builds a model with roles East and West in workspace `ws` and evaluates a query viewed as
+/// each of `roles` in turn: the workspace's session keeps one secured state per role.
+fn view_as_each(addr: SocketAddr, ws: &str, roles: &[&str]) {
+    let sales = r#"#table({"Region", "Amount"}, {{"East", 100}, {"West", 12}})"#;
+    command(addr, ws, "model.new", json!({"name": "Roles"}));
+    command(
+        addr,
+        ws,
+        "table.add",
+        json!({"name": "Sales", "partition": {"source_type": "m", "expression": sales}}),
+    );
+    for (name, ty) in [("Region", "string"), ("Amount", "double")] {
+        command(
+            addr,
+            ws,
+            "column.add",
+            json!({"table": "Sales", "name": name, "data_type": ty}),
+        );
+    }
+    for role in ["East", "West"] {
+        command(addr, ws, "role.add", json!({"name": role}));
+        command(
+            addr,
+            ws,
+            "role.set_filter",
+            json!({"role": role, "table": "Sales", "filter_expression": format!("[Region] = \"{role}\"")}),
+        );
+    }
+    for role in roles {
+        command(
+            addr,
+            ws,
+            "view.interact",
+            json!({"action": "view_as", "roles": [role]}),
+        );
+        command(
+            addr,
+            ws,
+            "dax.evaluate",
+            json!({"query": "EVALUATE ROW(\"v\", SUM(Sales[Amount]))"}),
+        );
+    }
+}
+
+/// With the opt-in label, the secured states (model roles, View as) have a `workspace` series
+/// beside the process' totals, and the workspaces' series add up to them (no other test of this
+/// binary keeps a secured state).
+#[test]
+fn secured_states_have_a_workspace_series_that_adds_up_to_the_total() {
+    let (_dir, server, _lines) = start("metrics-secured", true);
+    let a = server.addr();
+    view_as_each(a, "a", &["East"]);
+    view_as_each(a, "b", &["East", "West"]);
+    let metrics = scrape(&server);
+    let series = |name: &str, ws: &str| {
+        value(&metrics, &format!("{name}{{workspace=\"{ws}\"}}"))
+            .unwrap_or_else(|| panic!("no {name} for {ws}: {metrics}"))
+    };
+    let (sa, sb) = (
+        series("bicraft_workspace_secured_states", "a"),
+        series("bicraft_workspace_secured_states", "b"),
+    );
+    assert!(sa >= 1.0 && sb > sa, "a {sa}, b {sb}: {metrics}");
+    let total = value(&metrics, "bicraft_secured_states").unwrap_or_default();
+    assert_eq!(sa + sb, total, "{metrics}");
+    let (ba, bb) = (
+        series("bicraft_workspace_secured_state_bytes", "a"),
+        series("bicraft_workspace_secured_state_bytes", "b"),
+    );
+    assert!(ba > 0.0 && bb > 0.0, "{metrics}");
+    let bytes = value(&metrics, "bicraft_secured_state_bytes").unwrap_or_default();
+    assert_eq!(ba + bb, bytes, "{metrics}");
+}

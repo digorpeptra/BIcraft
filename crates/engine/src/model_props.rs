@@ -1129,6 +1129,10 @@ pub(crate) fn model_set(s: &mut Session, p: &Value) -> Result<Value, String> {
             "discourage_implicit_measures",
             "source_query_culture",
             "auto_date_time",
+            "relationship_import",
+            "relationship_refresh",
+            "autodetect_relationships",
+            "parallel_loading",
             "force",
         ],
     )?;
@@ -1142,12 +1146,58 @@ pub(crate) fn model_set(s: &mut Session, p: &Value) -> Result<Value, String> {
         check_culture("source_query_culture", c)?;
     }
     let auto_date = opt_bool(p, "auto_date_time")?;
+    // File › Options › Data load's relationship options: the editor settings (editor_settings.rs)
+    let mut editor = Vec::new();
+    for (param, property) in crate::editor_settings::OPTIONS {
+        if let Some(on) = opt_bool(p, param)? {
+            editor.push((property, on));
+        }
+    }
+    // File › Options › Data load's parallel loading of tables (refresh_parallel.rs): 0 for
+    // BIcraft's default, else the most tables a refresh loads at once
+    let parallel = match p.get("parallel_loading") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(n) if n <= crate::refresh_parallel::MAX_WIDTH as u64 => Some(n),
+            _ => {
+                return Err(format!(
+                    "`parallel_loading` must be an integer from 0 (BIcraft's default) to {}",
+                    crate::refresh_parallel::MAX_WIDTH
+                ));
+            }
+        },
+    };
+    // Desktop keeps "One" as parallel loading off in the editor settings (a PBIX's
+    // `ReportSettings.IsParallelQueryLoadingEnabled: false`), beside the model property
+    if let Some(n) = parallel {
+        editor.push((crate::editor_settings::PARALLEL, n != 1));
+    }
     let force = force(p)?;
-    if culture.is_none() && discourage.is_none() && source_culture.is_none() && auto_date.is_none() {
+    // only Data load options change: a PBIX refresh still runs while they are the unsaved edits
+    let options_only = culture.is_none()
+        && discourage.is_none()
+        && source_culture.is_none()
+        && auto_date.is_none()
+        && (!s.dirty || unsaved_options_only(s));
+    let model_change = culture.is_some()
+        || discourage.is_some()
+        || source_culture.is_some()
+        || auto_date.is_some()
+        || parallel.is_some();
+    if !model_change && editor.is_empty() {
         return Err(
-            "model.set needs at least one of `culture`, `discourage_implicit_measures`, `source_query_culture`, `auto_date_time`"
+            "model.set needs at least one of `culture`, `discourage_implicit_measures`, `source_query_culture`, `auto_date_time`, `relationship_import`, `relationship_refresh`, `autodetect_relationships`, `parallel_loading`"
                 .into(),
         );
+    }
+    model(s)?;
+    let editor_text = crate::editor_settings::with_changes(s, &editor)?;
+    if !model_change {
+        let out = set_editor(s, editor_text, json!({}));
+        if options_only {
+            mark_options_only(s);
+        }
+        return Ok(out);
     }
     // turning auto date/time off removes its tables: refused while DAX uses one, unless force
     let mut used_by = Vec::new();
@@ -1212,6 +1262,14 @@ pub(crate) fn model_set(s: &mut Session, p: &Value) -> Result<Value, String> {
                 m.extra.shift_remove("discourageImplicitMeasures");
             }
         }
+        if let Some(n) = parallel {
+            if n == 0 {
+                m.extra.shift_remove(crate::refresh_parallel::PROPERTY);
+            } else {
+                m.extra
+                    .insert(crate::refresh_parallel::PROPERTY.into(), json!(n));
+            }
+        }
         if let Some(c) = &source_culture {
             match c {
                 Some(c) => {
@@ -1229,6 +1287,7 @@ pub(crate) fn model_set(s: &mut Session, p: &Value) -> Result<Value, String> {
             "source_query_culture": m.extra.get("sourceQueryCulture"),
             "auto_date_time": crate::auto_date::is_on(m),
             "auto_date_tables": auto_date_tables,
+            "parallel_loading": crate::refresh_parallel::setting(m).unwrap_or(0),
         }));
         edit.notes.extend(notes);
         if auto_date == Some(false) {
@@ -1237,6 +1296,37 @@ pub(crate) fn model_set(s: &mut Session, p: &Value) -> Result<Value, String> {
         }
         Ok(edit)
     })
+    .map(|out| {
+        let out = set_editor(s, editor_text, out);
+        if options_only {
+            mark_options_only(s);
+        }
+        out
+    })
+}
+
+/// The session's unsaved edits are only Data load options, set by the last command
+/// ([`Session::options_only`]): a PBIX refresh applies them instead of refusing.
+pub(crate) fn unsaved_options_only(s: &Session) -> bool {
+    s.dirty && s.options_only == Some(s.revision)
+}
+
+/// Marks the edits as Data load options only, from the revision the running command makes.
+pub(crate) fn mark_options_only(s: &mut Session) {
+    s.options_only = Some(s.revision.saturating_add(1));
+}
+
+/// Keeps `text` as the session's editor settings (when the options changed), unsaved until a
+/// save writes them, and adds the relationship options to `out`.
+fn set_editor(s: &mut Session, text: Option<String>, mut out: Value) -> Value {
+    if let Some(t) = text {
+        s.editor_settings = Some(t);
+        s.dirty = true;
+    }
+    if let Some(o) = out.as_object_mut() {
+        o.extend(crate::editor_settings::values(s));
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------

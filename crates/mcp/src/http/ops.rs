@@ -90,7 +90,7 @@ impl Drop for Running<'_> {
 // Probes
 
 /// Answers `/healthz` and `/readyz` (and returns `true`); anything else is left alone.
-pub(super) fn probe(stream: &mut std::net::TcpStream, state: &State, head: &Head) -> bool {
+pub(super) fn probe(stream: &mut bicraft_http::Conn, state: &State, head: &Head) -> bool {
     let ready = match head.path.as_str() {
         "/healthz" => None,
         "/readyz" => Some(()),
@@ -149,7 +149,7 @@ fn readiness(state: &State) -> Result<(), &'static str> {
 
 /// The 503 a request gets while the server drains: JSON-RPC for the MCP endpoint, plain JSON
 /// for the file routes, text otherwise.
-pub(super) fn refuse_draining(stream: &mut std::net::TcpStream, head: &Head) {
+pub(super) fn refuse_draining(stream: &mut bicraft_http::Conn, head: &Head) {
     let extra = [("Retry-After", DRAIN_RETRY_AFTER)];
     let message = "the server is shutting down; retry later";
     if route(&head.path).is_some() || view_route(&head.path).is_some() {
@@ -580,7 +580,9 @@ impl HttpServer {
         }
         drop(views);
         report.unsaved.sort();
-        report.temp_removed = remove_temp_dirs(&state.root);
+        if !state.config.read_only {
+            report.temp_removed = remove_temp_dirs(&state.root);
+        }
         report
     }
 }
