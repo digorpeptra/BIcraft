@@ -345,9 +345,9 @@ fn impala_anonymous_uses_bare_messages_and_navigates_databases() {
     assert_eq!(
         dbs,
         [
-            ("default".into(), "Database".into(), false),
-            ("shop".into(), "Database".into(), false),
-            ("stock".into(), "Database".into(), false)
+            ("default".into(), "Schema".into(), false),
+            ("shop".into(), "Schema".into(), false),
+            ("stock".into(), "Schema".into(), false)
         ]
     );
     let shop: Vec<_> = s
@@ -600,4 +600,135 @@ fn wrong_passwords_are_refused_on_every_transport() {
     let e = s.list(&[]).unwrap_err();
     assert_eq!(e.kind, ConnectErrorKind::Network);
     assert!(e.message.contains("BICRAFT_SPARK_CA_FILE"), "{}", e.message);
+}
+
+/// What Power BI Desktop 2.160.1233.0 wrote and showed for each connector against BIcraft's fake
+/// servers (data/tests/desktop/connector_navigator.json, docs/formats/desktop-connectors.md).
+fn recorded(connector: &str) -> serde_json::Value {
+    let all: serde_json::Value =
+        serde_json::from_str(include_str!("../../data/tests/desktop/connector_navigator.json")).unwrap();
+    all["connectors"][connector].clone()
+}
+
+/// The catalogue of the recordings: `default.sales`, the view `default.v_sales`, `ops.events`.
+fn desktop_fake(mode: Mode) -> FakeServer {
+    let answer = |sql: &str| {
+        if sql.contains("`default`.`sales`") || sql.contains("`default`.`v_sales`") {
+            let rows = if sql.ends_with("LIMIT 0") {
+                Vec::new()
+            } else {
+                sales_rows(3)
+            };
+            return Reply::Rows {
+                columns: sales_columns(),
+                rows,
+            };
+        }
+        Reply::error(40000, "42000", &format!("the fake cannot run `{sql}`"))
+    };
+    let mut script = Script::new(mode, USER, PASSWORD, Arc::new(answer)).tables(&[
+        ("default", "sales", "TABLE"),
+        ("default", "v_sales", "VIEW"),
+        ("ops", "events", "TABLE"),
+    ]);
+    script.tls = false;
+    fake::start(script).unwrap()
+}
+
+fn desktop_options(flavor: Flavor) -> SourceOptions {
+    let mut connectors = bicraft_data::connect::Connectors::new();
+    connectors.push(connector(flavor, false, credential(USER, PASSWORD)));
+    SourceOptions {
+        connectors,
+        ..SourceOptions::default()
+    }
+}
+
+/// BIcraft's Spark Navigator writes the query Desktop wrote for `default.sales`, names the items
+/// as Desktop showed them (the table alone in `default`), and that query loads.
+#[test]
+fn spark_navigator_writes_what_desktop_wrote() {
+    for (connector, mode, http) in [("spark", Mode::Sasl, false), ("spark_http", Mode::Http, true)] {
+        let r = recorded(connector);
+        let srv = desktop_fake(mode);
+        let opts = desktop_options(Flavor::Spark);
+        let (items, truncated) = bicraft_data::m::navigate::spark(&srv.server(), http, false, &opts).unwrap();
+        assert!(!truncated);
+        let mut got: Vec<(String, String)> = items.iter().map(|i| (i.name.clone(), i.kind.clone())).collect();
+        let mut want: Vec<(String, String)> = serde_json::from_value(r["items"].clone()).unwrap();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want, "{connector}");
+        let m = r["m"]
+            .as_str()
+            .unwrap()
+            .replace(r["server"].as_str().unwrap(), &srv.server());
+        let sales = items.iter().find(|i| i.name == "sales").unwrap();
+        assert_eq!(sales.m, m, "{connector}");
+        let t = load_m_with(&m, &opts).unwrap();
+        assert_eq!(t.row_count(), 3, "{connector}");
+    }
+}
+
+/// With hierarchical navigation, BIcraft's Spark Navigator lists what Desktop drew in its folders
+/// (one per database) and writes the query Desktop wrote for `default.sales`
+/// (`HierarchicalNavigation=true`, the database as a `Schema`), and that query loads.
+#[test]
+fn hierarchical_spark_navigator_writes_what_desktop_wrote() {
+    let r = recorded("spark_hierarchical");
+    let srv = desktop_fake(Mode::Sasl);
+    let opts = desktop_options(Flavor::Spark);
+    let (items, truncated) = bicraft_data::m::navigate::spark(&srv.server(), false, true, &opts).unwrap();
+    assert!(!truncated);
+    let mut got: Vec<(String, String)> = items.iter().map(|i| (i.name.clone(), i.kind.clone())).collect();
+    let folders: std::collections::BTreeMap<String, Vec<(String, String)>> =
+        serde_json::from_value(r["folders"].clone()).unwrap();
+    let mut want: Vec<(String, String)> = folders
+        .iter()
+        .flat_map(|(db, items)| items.iter().map(move |(n, k)| (format!("{db}.{n}"), k.clone())))
+        .collect();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+    let m = r["m"]
+        .as_str()
+        .unwrap()
+        .replace(r["server"].as_str().unwrap(), &srv.server());
+    let sales = items.iter().find(|i| i.name == "default.sales").unwrap();
+    assert_eq!(sales.m, m);
+    let t = load_m_with(&m, &opts).unwrap();
+    assert_eq!(t.row_count(), 3);
+}
+
+/// BIcraft's Impala Navigator writes the query Desktop wrote for `default.sales` (its options
+/// record of nulls, the database as a `Schema`), and that query loads.
+#[test]
+fn impala_navigator_writes_what_desktop_wrote() {
+    let r = recorded("impala");
+    let srv = desktop_fake(Mode::Sasl);
+    let opts = desktop_options(Flavor::Impala);
+    let (items, truncated) = bicraft_data::m::navigate::impala(&srv.server(), &opts).unwrap();
+    assert!(!truncated);
+    let m = r["m"]
+        .as_str()
+        .unwrap()
+        .replace(r["server"].as_str().unwrap(), &srv.server());
+    let sales = items.iter().find(|i| i.name == "default.sales").unwrap();
+    assert_eq!(sales.m, m);
+    let t = load_m_with(&m, &opts).unwrap();
+    assert_eq!(t.row_count(), 3);
+}
+
+/// An Impala query BIcraft wrote before its databases became `Schema`s still finds its database.
+#[test]
+fn an_impala_database_is_still_found_by_kind_database() {
+    let srv = desktop_fake(Mode::Sasl);
+    let m = format!(
+        "let\n    Source = Impala.Database(\"{}\", [Implementation=\"2.0\"]),\n    \
+         default_Database = Source{{[Name=\"default\",Kind=\"Database\"]}}[Data],\n    \
+         sales_Table = default_Database{{[Name=\"sales\",Kind=\"Table\"]}}[Data]\nin\n    sales_Table",
+        srv.server()
+    );
+    let t = load_m_with(&m, &desktop_options(Flavor::Impala)).unwrap();
+    assert_eq!(t.row_count(), 3);
 }

@@ -2,7 +2,8 @@
 //!
 //! Role: convert theme colour
 //!
-//! - [`resolve`]: the report's theme — built-in defaults for the base theme name, overlaid with the
+//! - [`resolve`]: the report's theme — built-in defaults for the base theme name (for a Fluent 2
+//!   name, BIcraft's measured values of it, `theme_fluent2.rs`), overlaid with the
 //!   base theme JSON found in the report resources (Desktop embeds it under
 //!   `StaticResources/SharedResources/BaseThemes/`), overlaid with the custom theme JSON
 //!   (`StaticResources/RegisteredResources/`).
@@ -17,6 +18,8 @@
 use bicraft_report::{Page, Report, Resource, Visual};
 use serde_json::{Map, Value, json};
 
+#[path = "theme_fluent2.rs"]
+mod fluent2;
 #[path = "theme_format.rs"]
 mod render_keys;
 pub(crate) use render_keys::series_format;
@@ -276,6 +279,11 @@ pub(crate) fn resolve(r: &Report) -> Option<Theme> {
     }
     let mut t = builtin(base.unwrap_or("default"));
     t.classic = base.is_none();
+    // a Fluent 2 base theme without its file: BIcraft's measured look of it (theme_fluent2.rs),
+    // under the file when the report carries one
+    if base.is_some_and(fluent2::is_fluent2) {
+        overlay(&mut t, &fluent2::doc());
+    }
     if let Some(doc) = base
         .and_then(|b| find_resource(r, b, "SharedResources"))
         .and_then(|res| parse_theme(&res.bytes))

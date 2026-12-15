@@ -107,7 +107,7 @@ pub(crate) fn file_to_stream(interp: &Interp, path: &str) -> Res<(PathBuf, u64)>
     Ok((full, meta.len()))
 }
 
-fn file_contents(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+pub(crate) fn file_contents(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let path = text(arg(a, 0))?;
     let (shown, full) = sandboxed(interp, "File.Contents", path)?;
     interp.fw_access("file", &shown.to_string_lossy())?;
@@ -502,6 +502,7 @@ pub(crate) fn external(name: &str) -> Option<&'static str> {
         | "ApacheHiveLLAP"
         | "AzureHiveLLAP"
         | "Exasol"
+        | "StarburstPresto"
         | "Denodo"
         | "Netezza"
         | "AnalysisServices"

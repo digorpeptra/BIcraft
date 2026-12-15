@@ -96,7 +96,7 @@ fn credentials_then_navigator_preview_load_and_refresh() {
     assert_eq!(nav["allow_connectors"], json!(["sqlserver"]));
     let items = nav["items"].as_array().unwrap();
     let names: Vec<&str> = items.iter().filter_map(|i| i["name"].as_str()).collect();
-    assert_eq!(names, ["dbo.Orders", "dbo.Recent"]);
+    assert_eq!(names, ["Orders", "Recent"]);
     assert_eq!(items[1]["kind"], "View");
     let m = items[0]["m"].as_str().unwrap().to_string();
     assert!(m.contains("Sql.Database("), "{m}");

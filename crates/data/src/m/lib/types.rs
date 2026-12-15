@@ -78,17 +78,8 @@ fn catalogue_type(s: &str) -> MType {
 /// `Function.From` gave; otherwise the plain function type.
 pub(crate) fn function_type(f: &Func) -> MType {
     match f {
-        Func::Builtin(b) => match bicraft_mlang::function(b.name) {
-            Some(c) => MType::function(FnSig {
-                params: c
-                    .params
-                    .iter()
-                    .map(|p| (Rc::from(p.name), catalogue_type(p.ty), p.optional))
-                    .collect(),
-                returns: catalogue_type(c.returns),
-            }),
-            None => MType::prim(Kind::Function),
-        },
+        Func::Builtin(b) => catalogue_function(b.name),
+        Func::Library(name) => catalogue_function(name),
         Func::Closure { params, .. } => MType::function(FnSig {
             params: params
                 .iter()
@@ -105,6 +96,35 @@ pub(crate) fn function_type(f: &Func) -> MType {
         Func::Native(Native::Typed(t, _) | Native::ScalarVector(t, _)) => (**t).clone(),
         Func::Native(_) | Func::Connector(_) => MType::prim(Kind::Function),
     }
+}
+
+/// The type of the library function `name`: its signature from the catalogue, else the plain
+/// function type. Built once per thread and function, so the function's type is one value: it
+/// equals itself and no other function's (`eval::types_equal`).
+fn catalogue_function(name: &str) -> MType {
+    thread_local! {
+        static TYPES: std::cell::RefCell<std::collections::HashMap<&'static str, MType>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let Some(c) = bicraft_mlang::function(name) else {
+        return MType::prim(Kind::Function);
+    };
+    let build = || {
+        MType::function(FnSig {
+            params: c
+                .params
+                .iter()
+                .map(|p| (Rc::from(p.name), catalogue_type(p.ty), p.optional))
+                .collect(),
+            returns: catalogue_type(c.returns),
+        })
+    };
+    TYPES
+        .try_with(|t| match t.try_borrow_mut() {
+            Ok(mut t) => t.entry(c.name).or_insert_with(build).clone(),
+            Err(_) => build(),
+        })
+        .unwrap_or_else(|_| build())
 }
 
 /// The type of a record value: a closed record type whose fields are `any`.

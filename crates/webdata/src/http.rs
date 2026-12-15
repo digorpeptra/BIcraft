@@ -328,7 +328,7 @@ impl Client {
     }
 
     /// The credential of `url` (anonymous when none is stored).
-    fn credential(&self, url: &str) -> Credential {
+    pub(crate) fn credential(&self, url: &str) -> Credential {
         self.credentials
             .as_ref()
             .and_then(|l| l(url))
@@ -401,6 +401,17 @@ impl Client {
                 }
             }
         }
+    }
+
+    /// Sends `r` once, without the cache and without following a redirect: its status, its
+    /// `Location` and the response (for a caller that checks each hop itself, as WebHDFS's).
+    pub fn send_hop(
+        &self,
+        r: &Request,
+        max_bytes: usize,
+    ) -> Result<(u16, Option<String>, Response), ConnectError> {
+        check_url(&r.url)?;
+        self.send_once(r, max_bytes)
     }
 
     /// One request, without following redirects: its status, `Location` and response.

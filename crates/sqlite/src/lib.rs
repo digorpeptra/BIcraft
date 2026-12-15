@@ -38,6 +38,7 @@ mod database;
 mod header;
 mod record;
 mod schema;
+mod wal;
 mod write;
 
 pub use btree::Rows;
@@ -45,6 +46,7 @@ pub use database::{Database, SchemaEntry};
 pub use header::{Header, TextEncoding};
 pub use record::{Row, Value};
 pub use schema::{Affinity, ColumnInfo, Generated, TableInfo, TableKind};
+pub use wal::apply_wal;
 pub use write::{DatabaseBuilder, rewrite};
 
 /// Everything that can go wrong while reading a database file.

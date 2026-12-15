@@ -211,7 +211,11 @@ Colors resolve literals and `ThemeDataColor` (`ColorId` 0 = background, 1 = fore
   the Analysis Services engine of Desktop 2.158 gave for 119 expressions (rows, column names and
   types; 64 of them `NAMEOF`, which the evaluator spells as the engine does); `table_functions_match_the_engine` compares BIcraft with them. Work is capped per visual (20 000 candidate rows, 4·10⁸ row visits,
   5 s, nesting depth); beyond that, and for any other function, hierarchy fields and AI/script
-  visuals → `unsupported` + `reason` naming what is missing. Numbers are doubles, except Currency
+  visuals → `unsupported` + `reason` naming what is missing. The work caps choose the path (the
+  row-by-row evaluator, the unfiltered data below); the 5 s cap depends on the machine's load,
+  so a visual stopped by it is `unsupported` with that reason ("the measures take longer than the
+  preview allows") and takes no other path, whose rows could differ. Loading the model's data
+  (a table's rows, a column) does not count toward the 5 s. Numbers are doubles, except Currency
   (`decimal` columns): both paths follow the engine's Currency rules (exact sums; `AVERAGE`,
   `c / n`, `c * x`, `DIVIDE(c, n)`… rounded half away from zero to 4 decimals; see
   docs/formats/dax-functions.md, "Currency arithmetic"). Column variations (`'T'[Date].[Year]`,
@@ -354,7 +358,8 @@ bottom, 2 top), evaluated in the other filters, ties at the N-th value kept, bla
   levels, columns of several tables in one condition, columns mixed with measures, unknown
   literals or fields, a measure the evaluator does not support) is skipped and named in
   `filters_ignored_reason` with `filters_ignored: true`; when the filters make the evaluation
-  unsupported, the visual's unfiltered data is returned with that flag.
+  unsupported, the visual's unfiltered data is returned with that flag (never when the
+  evaluation was stopped by its time cap: that stop is reported instead).
 - The result cache key includes a hash of the filter sources (and today's date when a relative
   date is used).
 

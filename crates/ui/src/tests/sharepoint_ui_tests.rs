@@ -1,7 +1,7 @@
-//! Get data › SharePoint folder and SharePoint list with a credential, and Home › Data source
-//! settings (credentials and privacy levels), through the accessibility tree (egui_kittest, no
-//! GPU) on an engine session, against the in-process SharePoint test site of `bicraft-webdata`
-//! (loopback only): each gesture runs its engine command (`source.credentials`,
+//! Get data › SharePoint folder and SharePoint list with a credential, Get data › Hadoop File
+//! (HDFS) anonymously, and Home › Data source settings (credentials and privacy levels), through
+//! the accessibility tree (egui_kittest, no GPU) on an engine session, against the in-process
+//! SharePoint test site and WebHDFS name node of `bicraft-webdata` (loopback only): each gesture runs its engine command (`source.credentials`,
 //! `source.navigate`, `source.load`, `source.settings`, `source.privacy`), and secrets never stay
 //! in the sent history.
 
@@ -86,6 +86,36 @@ fn get_data_sharepoint_list_lists_the_site_lists() {
     assert_eq!(p["kind"], "sharepoint_list");
     h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Tasks  (table)"));
     h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Documents  (table)"));
+}
+
+/// Get data › Hadoop File (HDFS) (G58): the folder URL alone, anonymous; Connect lists the
+/// folder's files through `source.navigate {kind: hdfs}` (no credential sent), and Load runs
+/// `Hdfs.Files` with the `hdfs` connector.
+#[test]
+fn get_data_hdfs_lists_the_folder_and_loads_its_csv_files() {
+    let mut h = app("en-US");
+    let srv = bicraft_webdata::fake::start_hdfs().unwrap();
+    let url = srv.url("/data/sales");
+    click(&mut h, "Get data");
+    click(&mut h, "Hadoop File (HDFS)");
+    type_into(&mut h, "Folder URL", &url);
+    click(&mut h, "Connect");
+    until(&mut h, "the items", |a| listed(a, 2));
+    assert!(last_sent(&h, "source.credentials").is_none());
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p, json!({"kind": "hdfs", "url": url}));
+    let items = h.state().cmd.get_data.clone().and_then(|d| d.nav).unwrap().items;
+    assert!(
+        items.iter().all(|i| i.m.contains("Hdfs.Files(")) && items.iter().any(|i| i.kind == "Combined"),
+        "{items:?}"
+    );
+    h.get_by_label("Load sales").click();
+    steps(&mut h, 3);
+    click(&mut h, "Load");
+    let p = last_sent(&h, "source.load").expect("Load runs source.load");
+    assert_eq!(p["allow_connectors"], json!(["hdfs"]), "{p}");
+    until(&mut h, "the dialog closes", |a| a.cmd.get_data.is_none());
+    until(&mut h, "the table is in the model", |a| has_table(a, "sales"));
 }
 
 fn rows(a: &App) -> Vec<crate::source_settings::Row> {
@@ -177,6 +207,8 @@ fn the_sharepoint_entries_and_settings_speak_french() {
     h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("Nom d'utilisateur"));
     h.get_by(|n| n.role() == Role::PasswordInput && n.label().as_deref() == Some("Mot de passe"));
     click(&mut h, "Liste SharePoint");
+    click(&mut h, "Fichier Hadoop (HDFS)");
+    h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("URL du dossier"));
     h.state_mut().cmd.get_data = None;
     steps(&mut h, 3);
     click(&mut h, "Paramètres de source de données");

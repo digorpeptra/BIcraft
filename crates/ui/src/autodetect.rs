@@ -118,6 +118,10 @@ fn reason(code: &str, l: Lang) -> &'static str {
             "no data to infer the cardinality from",
             "aucune donnée pour déduire la cardinalité",
         ),
+        "no_shared_value" => l.t(
+            "the columns share no value",
+            "les colonnes n'ont aucune valeur en commun",
+        ),
         "no_unique_side" => l.t(
             "neither column has unique values",
             "aucune des colonnes n'a de valeurs uniques",

@@ -3094,6 +3094,99 @@ fn a_visual_filtered_beside_time_intelligence_counts_the_rows_dax_gives() {
     }
 }
 
+/// The general evaluator's time cap lowered on this thread while it lives, as a loaded machine
+/// reaches it; restored when dropped, also when a test fails.
+struct TimeCap;
+
+impl TimeCap {
+    fn set(d: std::time::Duration) -> Self {
+        crate::preview::set_time_cap(Some(d));
+        TimeCap
+    }
+}
+
+impl Drop for TimeCap {
+    fn drop(&mut self) {
+        crate::preview::set_time_cap(None);
+    }
+}
+
+#[test]
+fn a_visual_stopped_at_its_time_cap_says_so_instead_of_showing_other_rows() {
+    // a loaded machine reaches the general evaluator's time cap (here at once): the visual says
+    // so. It is not shown without its filters (the row-by-row evaluator refuses the measure's
+    // filter on a column the visual filters by, and computes it unfiltered: other products), nor
+    // from the row-by-row evaluator, whose rows could differ; with time to spare it gives
+    // dax.evaluate's rows, filtered
+    let build = |filtered: bool| {
+        let mut s = shop();
+        add_measure(
+            &mut s,
+            "Sales",
+            "OfQty1",
+            "CALCULATE(SUM(Sales[Amount]), Sales[Qty] = 1)",
+        );
+        let v = add_visual(
+            &mut s,
+            "tableEx",
+            json!([
+                {"role": "Values", "field": "Sales[Product]"},
+                {"role": "Values", "field": "[OfQty1]"},
+            ]),
+        );
+        if filtered {
+            run(
+                &mut s,
+                "visual.filter",
+                json!({"page": "Main", "visual": v, "field": "Sales[Qty]", "in": [2, 10]}),
+            );
+        }
+        (s, v)
+    };
+    for filtered in [true, false] {
+        let (s, v) = build(filtered);
+        let d = {
+            let _cap = TimeCap::set(std::time::Duration::ZERO);
+            shown(&s, &v)
+        };
+        assert!(
+            d.get("filters_ignored").is_none(),
+            "filtered {filtered}: shown without its filters: {d}"
+        );
+        assert_eq!(d["status"], "unsupported", "filtered {filtered}: {d}");
+        assert!(
+            d["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("take longer than the preview allows")),
+            "filtered {filtered}: {d}"
+        );
+    }
+    let (mut s, v) = build(true);
+    let d = {
+        let _cap = TimeCap::set(std::time::Duration::from_secs(3600));
+        shown(&s, &v)
+    };
+    assert_eq!(d["status"], "ok", "{d}");
+    assert!(d.get("filters_ignored").is_none(), "{d}");
+    let q = "EVALUATE SUMMARIZECOLUMNS(Sales[Product], \
+             FILTER(ALL(Sales[Qty]), Sales[Qty] IN {2, 10}), \"v\", [OfQty1])";
+    // (product, value): the viewer writes 1000, dax.evaluate 1000.0
+    let pairs = |rows: Vec<Vec<String>>| {
+        let mut p: Vec<(String, f64)> = rows
+            .iter()
+            .map(|r| (r[0].clone(), r[1].parse::<f64>().unwrap()))
+            .collect();
+        p.sort_by(|a, b| a.0.cmp(&b.0));
+        p
+    };
+    let dax = pairs(dax_cells(&run(&mut s, "dax.evaluate", json!({"query": q}))));
+    let rows = pairs(shown_rows(&d));
+    assert!(
+        !dax.is_empty() && rows == dax,
+        "the viewer's {rows:?}, dax's {dax:?}"
+    );
+}
+
 /// A table visual on `Sales` (from `csv`, with `types`) with `fields` and the measures
 /// `(name, expression, format string)`, exported to CSV in `culture`: the file's text.
 fn csv_of(

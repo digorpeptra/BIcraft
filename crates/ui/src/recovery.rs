@@ -620,10 +620,17 @@ pub fn info_section(app: &mut App, ui: &mut Ui) {
     if let Some(why) = autosave_refusal(app) {
         ui.label(RichText::new(why).small().color(t.text_dim));
     }
+    ui.label(RichText::new(journal_text(app)).small().color(t.text_dim));
+}
+
+/// What the auto-recovery journal holds for the open file, in a sentence (File › Info, Options ›
+/// Current file › Auto recovery).
+pub fn journal_text(app: &App) -> String {
+    let l = app.lang;
     let journal = snap(app)
         .and_then(|s| s.get("recovery"))
         .filter(|r| r.is_object());
-    let text = match journal {
+    match journal {
         None => l
             .t(
                 "Auto-recovery is off for this file: unsaved edits are lost if the app closes.",
@@ -641,8 +648,7 @@ pub fn info_section(app: &mut App, ui: &mut Ui) {
                 edits_text(l, n)
             )
         }
-    };
-    ui.label(RichText::new(text).small().color(t.text_dim));
+    }
 }
 
 /// Autosave: saves the active document's PBIP project when the preference's delay has passed,

@@ -1,4 +1,5 @@
-//! Pages, table b-tree traversal and overflow chains.
+//! Pages, table b-tree traversal (rowid tables, and the index b-trees of `WITHOUT ROWID`
+//! tables) and overflow chains.
 
 use crate::header::{HEADER_LEN, TextEncoding, be_u16, be_u32};
 use crate::record::{Row, Value, decode_record, read_varint};
@@ -127,8 +128,18 @@ fn cell_offset(page: &[u8], hdr: &PageHeader, i: usize, page_no: u32) -> Result<
 
 /// How many payload bytes of a table-leaf cell are stored on the b-tree page itself.
 fn local_payload(p: u64, usable: u32) -> u64 {
+    local_payload_max(p, usable, u64::from(usable) - 35)
+}
+
+/// How many payload bytes of an index cell (leaf or interior) are stored on the page itself:
+/// as a table leaf, with X = ((U-12)*64/255)-23.
+fn index_local_payload(p: u64, usable: u32) -> u64 {
     let u = u64::from(usable);
-    let max_local = u - 35;
+    local_payload_max(p, usable, (u - 12) * 64 / 255 - 23)
+}
+
+fn local_payload_max(p: u64, usable: u32, max_local: u64) -> u64 {
+    let u = u64::from(usable);
     if p <= max_local {
         return p;
     }
@@ -145,6 +156,7 @@ fn read_payload(
     page_no: u32,
     start: usize,
     total: u64,
+    index: bool,
 ) -> Result<Vec<u8>> {
     let usable = u64::from(src.usable_size);
     // An honest payload never needs more pages than the file has, which also caps allocation.
@@ -153,7 +165,11 @@ fn read_payload(
             "page {page_no}: payload of {total} bytes is larger than the file"
         )));
     }
-    let local = local_payload(total, src.usable_size);
+    let local = if index {
+        index_local_payload(total, src.usable_size)
+    } else {
+        local_payload(total, src.usable_size)
+    };
     let local_usize = usize::try_from(local).map_err(|_| corrupt("payload size overflow"))?;
     let total_usize = usize::try_from(total).map_err(|_| corrupt("payload size overflow"))?;
     let local_end = start
@@ -246,7 +262,8 @@ struct Frame {
     next: usize,
 }
 
-/// Iterator over the rows of a rowid table, in rowid order.
+/// Iterator over the rows of a rowid table, in rowid order, or of a `WITHOUT ROWID` table, in
+/// primary-key order (its rows read with rowid 0).
 ///
 /// Yields `Err` once and then stops if the file turns out to be malformed.
 pub struct Rows<'a> {
@@ -255,6 +272,8 @@ pub struct Rows<'a> {
     stack: Vec<Frame>,
     visited: Visited,
     failed: bool,
+    /// Walks an index b-tree (a `WITHOUT ROWID` table), where every cell holds a row.
+    index: bool,
 }
 
 impl std::fmt::Debug for Rows<'_> {
@@ -268,12 +287,23 @@ impl std::fmt::Debug for Rows<'_> {
 
 impl<'a> Rows<'a> {
     pub(crate) fn new(src: PageSource<'a>, root: u32, layout: RowLayout) -> Result<Self> {
+        Self::start(src, root, layout, false)
+    }
+
+    /// The rows of a `WITHOUT ROWID` table rooted at `root` (an index b-tree whose keys are the
+    /// records, `layout` mapping them to the declared columns).
+    pub(crate) fn new_index(src: PageSource<'a>, root: u32, layout: RowLayout) -> Result<Self> {
+        Self::start(src, root, layout, true)
+    }
+
+    fn start(src: PageSource<'a>, root: u32, layout: RowLayout, index: bool) -> Result<Self> {
         let mut rows = Self {
             src,
             layout,
             stack: Vec::new(),
             visited: Visited::new(src.page_count),
             failed: false,
+            index,
         };
         rows.push(root)?;
         Ok(rows)
@@ -286,10 +316,13 @@ impl<'a> Rows<'a> {
         self.visited.insert(page_no)?;
         let page = self.src.page(page_no)?;
         let hdr = page_header(page, page_no)?;
-        if hdr.kind != TABLE_INTERIOR && hdr.kind != TABLE_LEAF {
-            return Err(corrupt(format!(
-                "page {page_no}: index page inside a table b-tree"
-            )));
+        let table_page = hdr.kind == TABLE_INTERIOR || hdr.kind == TABLE_LEAF;
+        if table_page == self.index {
+            return Err(corrupt(if self.index {
+                format!("page {page_no}: table page inside an index b-tree")
+            } else {
+                format!("page {page_no}: index page inside a table b-tree")
+            }));
         }
         self.stack.push(Frame {
             page_no,
@@ -311,6 +344,7 @@ impl<'a> Rows<'a> {
             page_no,
             off + n1 + n2,
             payload_len,
+            false,
         )?;
         let record = decode_record(&payload, self.src.encoding)?;
         let rowid = rowid as i64;
@@ -320,7 +354,72 @@ impl<'a> Rows<'a> {
         })
     }
 
+    /// The row held by cell `i` of an index page: a leaf cell is the payload size then the
+    /// payload; an interior cell has its 4-byte left child first.
+    fn index_row(&mut self, page_no: u32, hdr: &PageHeader, i: usize) -> Result<Row> {
+        let page = self.src.page(page_no)?;
+        let mut off = cell_offset(page, hdr, i, page_no)?;
+        if hdr.kind == INDEX_INTERIOR {
+            off += 4;
+        }
+        let (payload_len, n1) = read_varint(page, off)?;
+        let payload = read_payload(
+            &self.src,
+            &mut self.visited,
+            page,
+            page_no,
+            off + n1,
+            payload_len,
+            true,
+        )?;
+        let record = decode_record(&payload, self.src.encoding)?;
+        Ok(Row {
+            rowid: 0,
+            values: self.layout.build(0, record),
+        })
+    }
+
+    /// The next row of an index b-tree, in key order: B-tree (not B+tree) pages, so an interior
+    /// page's cell `i` comes after its left child's rows and before the next child's. `next` of
+    /// an interior frame counts steps: `2i` enters child `i`, `2i + 1` yields cell `i`, `2n`
+    /// enters the right child.
+    fn step_index(&mut self) -> Result<Option<Row>> {
+        loop {
+            let Some(frame) = self.stack.last_mut() else {
+                return Ok(None);
+            };
+            let Frame { page_no, hdr, next } = *frame;
+            if hdr.kind == INDEX_LEAF {
+                if next < hdr.n_cells {
+                    frame.next += 1;
+                    return self.index_row(page_no, &hdr, next).map(Some);
+                }
+                self.stack.pop();
+                continue;
+            }
+            let cells = hdr.n_cells.saturating_mul(2);
+            if next > cells {
+                self.stack.pop();
+                continue;
+            }
+            frame.next += 1;
+            if next == cells {
+                self.push(hdr.right_child)?;
+            } else if next % 2 == 1 {
+                return self.index_row(page_no, &hdr, next / 2).map(Some);
+            } else {
+                let page = self.src.page(page_no)?;
+                let off = cell_offset(page, &hdr, next / 2, page_no)?;
+                let child = be_u32(page, off)?;
+                self.push(child)?;
+            }
+        }
+    }
+
     fn step(&mut self) -> Result<Option<Row>> {
+        if self.index {
+            return self.step_index();
+        }
         loop {
             let Some(frame) = self.stack.last_mut() else {
                 return Ok(None);

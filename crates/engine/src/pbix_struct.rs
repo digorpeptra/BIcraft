@@ -76,6 +76,15 @@ pub(crate) fn write_model(
     model: &SemanticModel,
     root: Option<&Path>,
 ) -> Result<Package, String> {
+    write_model_with(package, model, &Load::files(root))
+}
+
+/// [`write_model`], the tables' sources run as `ld` says.
+pub(crate) fn write_model_with(
+    package: &Package,
+    model: &SemanticModel,
+    ld: &Load<'_>,
+) -> Result<Package, String> {
     let part = match package.get(bicraft_pbix::DATA_MODEL) {
         Some(p) if package.get(bicraft_pbix::DATA_MODEL_SCHEMA).is_none() => p,
         _ => return bicraft_pbix::write_model(package, model).map_err(|e| e.to_string()),
@@ -92,8 +101,7 @@ pub(crate) fn write_model(
     // refresh recalculates them; one BIcraft cannot evaluate keeps its stored rows
     let fed: Vec<String> = changes.tables_needing_data().cloned().collect();
     let readers = crate::query_steps::calculated_readers(model, &fed);
-    let gathered =
-        |ch: &bicraft_pbix::structural::Changes| gather(ch, model, &editor, &part_bytes, &Load::files(root));
+    let gathered = |ch: &bicraft_pbix::structural::Changes| gather(ch, model, &editor, &part_bytes, ld);
     let bytes = if changes.is_empty() {
         editor.write(model, &StructuralData::default())
     } else {
@@ -202,6 +210,10 @@ pub(crate) struct Load<'a> {
     /// Most import tables whose rows come from their queries loaded at once
     /// (`refresh_parallel.rs`); 0 or 1: one at a time.
     pub parallel: usize,
+    /// Where a save with `empty_tables` names the tables whose Power Query source bicraft
+    /// cannot run (an unsupported step or an external source, found by running it): they are
+    /// written without rows, their query kept; `None`: such a table is refused.
+    pub emptied: Option<&'a std::sync::Mutex<Vec<String>>>,
 }
 
 impl<'a> Load<'a> {
@@ -267,6 +279,7 @@ impl<'a> Load<'a> {
             admit: None,
             traces: None,
             parallel: 0,
+            emptied: None,
         }
     }
 
@@ -928,7 +941,7 @@ fn literal_data(
             return Err("the table declares no columns".into());
         }
         let opts = ld.options(m, &t.name, expr, limits);
-        let (rows, cols) = load_m_coded(t, m, expr, &opts).map_err(|e| match e {
+        let (rows, cols) = load_m_or_empty(t, m, expr, &opts, ld).map_err(|e| match e {
             LoadError::Source(
                 e @ (bicraft_data::Error::UnsupportedSource(_) | bicraft_data::Error::ExternalSource(_)),
             ) => format!(
@@ -976,6 +989,33 @@ fn literal_data(
 enum LoadError {
     Source(bicraft_data::Error),
     Rows(String),
+}
+
+/// [`load_m_coded`]; a source bicraft cannot run (an unsupported step or an external source),
+/// when [`Load::emptied`] asks for it, gives `t`'s empty typed table instead and names `t` there.
+fn load_m_or_empty(
+    t: &Table,
+    m: &mut SemanticModel,
+    expr: &str,
+    opts: &bicraft_data::SourceOptions,
+    ld: &Load<'_>,
+) -> Result<(usize, Cols), LoadError> {
+    let loaded = load_m_coded(t, m, expr, opts);
+    let (
+        Some(emptied),
+        Err(LoadError::Source(
+            bicraft_data::Error::UnsupportedSource(_) | bicraft_data::Error::ExternalSource(_),
+        )),
+    ) = (ld.emptied, &loaded)
+    else {
+        return loaded;
+    };
+    let mut names = emptied.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !names.contains(&t.name) {
+        names.push(t.name.clone());
+    }
+    drop(names);
+    load_m_coded(t, m, &crate::pbix_new::empty_table_query(t), opts)
 }
 
 /// The rows of an `m` partition's query mapped onto `t`'s data columns (as
@@ -1158,7 +1198,7 @@ fn partitioned_data(
         }
         let expr = p.expression.as_deref().unwrap_or_default();
         let opts = ld.options(m, &t.name, expr, limits);
-        let (rows, cols) = load_m_coded(t, m, expr, &opts).map_err(|e| match e {
+        let (rows, cols) = load_m_or_empty(t, m, expr, &opts, ld).map_err(|e| match e {
             LoadError::Source(
                 e @ (bicraft_data::Error::UnsupportedSource(_) | bicraft_data::Error::ExternalSource(_)),
             ) => format!(

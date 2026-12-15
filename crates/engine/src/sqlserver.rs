@@ -80,6 +80,16 @@ fn credential(
     if let Some(token) = sign_ins.access_token("sqlserver", &key(server)) {
         return token.map(|t| Credential::AccessToken(Password::new(t.expose())));
     }
+    // a Dataverse environment signs in with Microsoft Entra ID only: no login to fall back on
+    if bicraft_sqlserver::server::parse(server)
+        .is_ok_and(|s| bicraft_sqlserver::server::is_dataverse(&s.host))
+    {
+        return Err(format!(
+            "no Microsoft Entra sign-in for the Dataverse environment `{server}`: sign in to it in \
+             Data source settings (source.sign_in {{kind: sqlserver, server}}); Dataverse takes no \
+             SQL Server or Windows login"
+        ));
+    }
     let user = bicraft_env::var(bicraft_sqlserver::USER_ENV)
         .ok()
         .filter(|u| !u.trim().is_empty());
@@ -124,9 +134,12 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         Some(k) => ["web", "odata", "sharepoint"]
             .iter()
             .any(|w| k.eq_ignore_ascii_case(w)),
-        None => ["url", "key", "header", "token"]
-            .iter()
-            .any(|n| p.get(*n).is_some()),
+        None => {
+            p.get("account").is_none()
+                && ["url", "key", "header", "token"]
+                    .iter()
+                    .any(|n| p.get(*n).is_some())
+        }
     };
     if web {
         return crate::source_settings::web_credentials(s, p);
@@ -152,11 +165,28 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("clickhouse")) {
         return crate::clickhouse::source_credentials(s, p);
     }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("kusto")) {
+        return crate::kusto::source_credentials(s, p);
+    }
+    // an Azure Storage credential: its kind, or without a kind the `account` only it takes
+    let azure_storage = match opt_str(p, "kind")? {
+        Some(k) => k.eq_ignore_ascii_case("azurestorage"),
+        None => p.get("account").is_some(),
+    };
+    if azure_storage {
+        return crate::azstorage::source_credentials(s, p);
+    }
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("saphana")) {
         return crate::hana::source_credentials(s, p);
     }
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("exasol")) {
         return crate::exasol::source_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("bigquery")) {
+        return crate::bigquery::source_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("starburst")) {
+        return crate::starburst::source_credentials(s, p);
     }
     if let Some(flavor) = opt_str(p, "kind")?
         .map(str::to_ascii_lowercase)
@@ -178,7 +208,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         k if k.eq_ignore_ascii_case("sqlserver") => {}
         k => {
             return Err(format!(
-                "unknown `kind` `{k}` (expected sqlserver, postgresql, mysql, mariadb, vertica, db2, informix, saphana, clickhouse, exasol, spark, impala, hivellap, azurehivellap, snowflake, databricks, web, odata or sharepoint)"
+                "unknown `kind` `{k}` (expected sqlserver, postgresql, mysql, mariadb, vertica, db2, informix, saphana, clickhouse, kusto, azurestorage, exasol, bigquery, starburst, spark, impala, hivellap, azurehivellap, snowflake, databricks, web, odata or sharepoint)"
             ));
         }
     }

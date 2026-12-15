@@ -433,6 +433,7 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
         admit: Some(&admit),
         traces: Some(&traces),
         parallel: width,
+        emptied: None,
     };
     // the import tables whose query, options and sources did not change since this session's
     // last refresh of the file keep their storage (refresh_cache.rs)

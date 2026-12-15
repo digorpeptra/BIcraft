@@ -25,12 +25,15 @@ role:
 |---|---|
 | `path` | `File.Contents` |
 | `folder` | `Folder.Files`, `Folder.Contents` |
-| `server`, `database` | `Sql.Database`, `Sql.Databases`, `PostgreSQL.Database`, `MySQL.Database`, `MariaDB.Contents`, `Vertica.Database`, `DB2.Database`, `Informix.Database`, `Oracle.Database`, `Teradata.Database`, `Sybase.Database`, `SapHana.Database`, `ClickHouse.Database`, `Exasol.Database`, `ApacheHiveLLAP.Database`, `AzureHiveLLAP.Database`, `AnalysisServices.Database(s)`, `Snowflake.Databases` (server, warehouse) |
+| `server`, `database` | `Sql.Database`, `Sql.Databases`, `PostgreSQL.Database`, `MySQL.Database`, `MariaDB.Contents`, `Vertica.Database`, `DB2.Database`, `Informix.Database`, `Oracle.Database`, `Teradata.Database`, `Sybase.Database`, `SapHana.Database`, `ClickHouse.Database`, `AzureDataExplorer.Contents/Databases` and `Kusto.Contents/Databases` (cluster, database), `Exasol.Database`, `StarburstPresto.Contents` (server only), `ApacheHiveLLAP.Database`, `AzureHiveLLAP.Database`, `AnalysisServices.Database(s)`, `Snowflake.Databases` (server, warehouse) |
 | `host`, `http_path` | `Databricks.Catalogs`, `Databricks.Contents`, `Databricks.Query`, `DatabricksMultiCloud.Catalogs` |
-| `url` | `Web.Contents`, `OData.Feed`, `SharePoint.Files/Contents/Tables`, `AzureStorage.DataLake`, `Hdfs.Files/Contents` |
+| `url` | `Web.Contents`, `OData.Feed`, `SharePoint.Files/Contents/Tables`, `AzureStorage.DataLake`, `AzureStorage.BlobContents`, `AzureStorage.DataLakeContents`, `Hdfs.Files/Contents` |
 | `account` | `AzureStorage.Blobs`, `AzureStorage.Tables` |
 | `connection_string` | `Odbc.DataSource/Query`, `OleDb.DataSource/Query` |
 | `content` | `Excel.Workbook`, `Csv.Document`, `Json.Document`, `Xml.Tables/Document`, `Parquet.Document`, `Pdf.Tables`, `Lines.FromBinary`, `Access.Database` |
+
+`GoogleBigQuery.Database` is listed with no argument: it names no server (its options record,
+`BillingProject` included, is not rewritten).
 
 A `content` function is shown as the `format` of the call it reads, for example `File.Contents`
 read by `Excel.Workbook`. The link is found when the call is nested directly in the format

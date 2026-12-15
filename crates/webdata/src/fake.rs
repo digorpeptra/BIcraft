@@ -2,7 +2,8 @@
 //! answered by a handler and recorded. [`shop`] is a small synthetic site and OData v4 service
 //! (JSON and CSV files, an HTML page, a 404, entity sets `Products` and `Categories` with
 //! `$select`, `$filter` on whole-number comparisons, `$orderby`, `$top` and server-driven paging
-//! two entities a page), written for these tests.
+//! two entities a page), written for these tests. [`hdfs`] is a synthetic WebHDFS name node and
+//! data node.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -164,6 +165,7 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         301 => "Moved Permanently",
         302 => "Found",
+        307 => "Temporary Redirect",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -308,6 +310,12 @@ fn keep(e: &serde_json::Value, filter: &str) -> bool {
 }
 
 fn entity_set(r: &Request, base: &str, name: &str, all: Vec<serde_json::Value>) -> Reply {
+    entity_set_at(r, base, &format!("{base}/odata/$metadata#{name}"), all)
+}
+
+/// A page of the entity set `all` (after `$filter`, `$orderby`, `$top`, `$select`), whose
+/// `@odata.context` is `context`.
+fn entity_set_at(r: &Request, base: &str, context: &str, all: Vec<serde_json::Value>) -> Reply {
     let mut rows = all;
     if let Some(f) = r.query("$filter") {
         rows.retain(|e| keep(e, &f));
@@ -331,7 +339,8 @@ fn entity_set(r: &Request, base: &str, name: &str, all: Vec<serde_json::Value>) 
         let keep: Vec<&str> = sel.split(',').collect();
         for e in &mut rows {
             if let Some(o) = e.as_object_mut() {
-                o.retain(|k, _| k.starts_with('@') || keep.contains(&k.as_str()));
+                // a property's annotations (`name@…`) go with it
+                o.retain(|k, _| k.starts_with('@') || keep.contains(&k.split('@').next().unwrap_or(k)));
             }
         }
     }
@@ -341,7 +350,7 @@ fn entity_set(r: &Request, base: &str, name: &str, all: Vec<serde_json::Value>) 
         .unwrap_or(0);
     let page: Vec<serde_json::Value> = rows.iter().skip(skip).take(PAGE).cloned().collect();
     let mut body = serde_json::json!({
-        "@odata.context": format!("{base}/odata/$metadata#{name}"),
+        "@odata.context": context,
         "value": page,
     });
     if skip + PAGE < rows.len() {
@@ -785,4 +794,385 @@ pub fn sharepoint(r: &Request, base: &str) -> Reply {
 /// A server running [`sharepoint`].
 pub fn start_sharepoint() -> std::io::Result<FakeHttp> {
     start(Arc::new(sharepoint))
+}
+
+/// The files of the fake name node ([`hdfs`]): HDFS path and bytes, written for these tests.
+pub const HDFS_FILES: &[(&str, &str)] = &[
+    (
+        "/data/sales/2024.csv",
+        "Region,Amount\r\nNorth,10\r\nSouth,20\r\n",
+    ),
+    ("/data/sales/2025.csv", "Region,Amount\r\nEast,30\r\n"),
+    ("/data/sales/archive/old.csv", "Region,Amount\r\nWest,5\r\n"),
+    ("/data/notes.txt", "synthetic notes"),
+    // the name node sends its read to another scheme
+    ("/data/elsewhere.csv", "never read"),
+];
+
+/// A synthetic WebHDFS name node (`/webhdfs/v1/…?op=LISTSTATUS`, `op=OPEN`) over [`HDFS_FILES`]
+/// and its folders, written from the WebHDFS REST API's documented answers: a read is
+/// redirected (307) to the data node at `/datanode/webhdfs/v1/…` on the same server, except
+/// `/data/elsewhere.csv`'s, redirected to an `https` URL; an unknown path is a 404 with a
+/// `RemoteException`, `/forbidden` a 403.
+pub fn hdfs(r: &Request, base: &str) -> Reply {
+    let path = decode(r.path());
+    let remote = |status: u16, exception: &str, message: &str| {
+        Reply::new(
+            status,
+            "application/json",
+            serde_json::json!({"RemoteException": {"exception": exception,
+                "javaClassName": format!("java.io.{exception}"), "message": message}})
+            .to_string(),
+        )
+    };
+    if let Some(p) = path.strip_prefix("/datanode/webhdfs/v1") {
+        return match HDFS_FILES.iter().find(|(f, _)| *f == p) {
+            Some((_, body)) if r.query("op").as_deref() == Some("OPEN") => {
+                Reply::new(200, "application/octet-stream", *body)
+            }
+            _ => remote(404, "FileNotFoundException", "File does not exist."),
+        };
+    }
+    let Some(p) = path.strip_prefix("/webhdfs/v1") else {
+        return Reply::status(404);
+    };
+    let p = if p.is_empty() {
+        "/"
+    } else {
+        p.trim_end_matches('/')
+    };
+    let p = if p.is_empty() { "/" } else { p };
+    if p.starts_with("/forbidden") {
+        return remote(403, "AccessControlException", "Permission denied: user=dr.who");
+    }
+    match r.query("op").as_deref() {
+        Some("OPEN") => {
+            if !HDFS_FILES.iter().any(|(f, _)| *f == p) {
+                return remote(404, "FileNotFoundException", &format!("File {p} does not exist."));
+            }
+            let target = if p == "/data/elsewhere.csv" {
+                format!(
+                    "{}/datanode/webhdfs/v1{p}?op=OPEN",
+                    base.replacen("http://", "https://", 1)
+                )
+            } else {
+                format!("{base}/datanode/webhdfs/v1{p}?op=OPEN&namenoderpcaddress=nn:8020&offset=0")
+            };
+            Reply::new(307, "application/octet-stream", target)
+        }
+        Some("LISTSTATUS") => {
+            let prefix = if p == "/" {
+                "/".to_string()
+            } else {
+                format!("{p}/")
+            };
+            let mut names: Vec<(String, bool, usize)> = Vec::new();
+            for (f, body) in HDFS_FILES {
+                if *f == p {
+                    // a file's own listing: one entry with an empty name
+                    names = vec![(String::new(), false, body.len())];
+                    break;
+                }
+                let Some(rest) = f.strip_prefix(&prefix) else {
+                    continue;
+                };
+                let (name, dir) = match rest.split_once('/') {
+                    Some((d, _)) => (d.to_string(), true),
+                    None => (rest.to_string(), false),
+                };
+                if !names.iter().any(|(n, _, _)| *n == name) {
+                    names.push((name, dir, if dir { 0 } else { body.len() }));
+                }
+            }
+            if names.is_empty() {
+                return remote(404, "FileNotFoundException", &format!("File {p} does not exist."));
+            }
+            let list: Vec<serde_json::Value> = names
+                .iter()
+                .map(|(n, dir, len)| {
+                    serde_json::json!({"accessTime": if *dir { 0 } else { 1_704_103_200_000_i64 },
+                        "blockSize": 134_217_728, "childrenNum": 0, "fileId": 16_386, "group": "supergroup",
+                        "length": len, "modificationTime": 1_704_067_200_000_i64, "owner": "hdfs",
+                        "pathSuffix": n, "permission": "644", "replication": 3, "storagePolicy": 0,
+                        "type": if *dir { "DIRECTORY" } else { "FILE" }})
+                })
+                .collect();
+            Reply::json(serde_json::json!({"FileStatuses": {"FileStatus": list}}).to_string())
+        }
+        _ => remote(
+            400,
+            "IllegalArgumentException",
+            "Invalid value for webhdfs parameter \"op\"",
+        ),
+    }
+}
+
+/// A server running [`hdfs`].
+pub fn start_hdfs() -> std::io::Result<FakeHttp> {
+    start(Arc::new(hdfs))
+}
+
+/// The bearer token [`dynamics`]'s Dataverse environment accepts.
+pub const DV_TOKEN: &str = "dv-test-token";
+/// The bearer token [`dynamics`]'s Business Central API accepts.
+pub const BC_TOKEN: &str = "bc-test-token";
+/// The id of [`dynamics`]'s company `CRONUS USA, Inc.`.
+pub const BC_CRONUS: &str = "11111111-aaaa-bbbb-cccc-000000000001";
+
+/// The `$metadata` of [`dynamics`]'s Dataverse Web API: `accounts` (a choice field `industrycode`,
+/// a status `statuscode`, a lookup `_parentaccountid_value`) and `contacts`, in the
+/// `Microsoft.Dynamics.CRM` namespace with its `mscrm` alias, as the Web API names them.
+pub const DV_METADATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+  <edmx:DataServices>
+    <Schema Namespace="Microsoft.Dynamics.CRM" Alias="mscrm" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+      <EntityType Name="crmbaseentity" Abstract="true"/>
+      <EntityType Name="account" BaseType="mscrm.crmbaseentity">
+        <Key><PropertyRef Name="accountid"/></Key>
+        <Property Name="name" Type="Edm.String"/>
+        <Property Name="accountid" Type="Edm.Guid"/>
+        <Property Name="revenue" Type="Edm.Decimal"/>
+        <Property Name="statuscode" Type="Edm.Int32"/>
+        <Property Name="industrycode" Type="Edm.Int32"/>
+        <Property Name="createdon" Type="Edm.DateTimeOffset"/>
+        <Property Name="_parentaccountid_value" Type="Edm.Guid"/>
+      </EntityType>
+      <EntityType Name="contact" BaseType="mscrm.crmbaseentity">
+        <Key><PropertyRef Name="contactid"/></Key>
+        <Property Name="contactid" Type="Edm.Guid"/>
+        <Property Name="fullname" Type="Edm.String"/>
+      </EntityType>
+      <EntityContainer Name="System">
+        <EntitySet Name="accounts" EntityType="Microsoft.Dynamics.CRM.account"/>
+        <EntitySet Name="contacts" EntityType="Microsoft.Dynamics.CRM.contact"/>
+      </EntityContainer>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>"#;
+
+/// The `$metadata` of [`dynamics`]'s Business Central API (`Microsoft.NAV`).
+pub const BC_METADATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+  <edmx:DataServices>
+    <Schema Namespace="Microsoft.NAV" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+      <EntityType Name="company">
+        <Key><PropertyRef Name="id"/></Key>
+        <Property Name="id" Type="Edm.Guid"/>
+        <Property Name="name" Type="Edm.String"/>
+      </EntityType>
+      <EntityType Name="customer">
+        <Key><PropertyRef Name="id"/></Key>
+        <Property Name="id" Type="Edm.Guid"/>
+        <Property Name="number" Type="Edm.String"/>
+        <Property Name="displayName" Type="Edm.String"/>
+        <Property Name="balanceDue" Type="Edm.Decimal"/>
+        <Property Name="lastModifiedDateTime" Type="Edm.DateTimeOffset"/>
+      </EntityType>
+      <EntityType Name="item">
+        <Key><PropertyRef Name="id"/></Key>
+        <Property Name="id" Type="Edm.Guid"/>
+        <Property Name="number" Type="Edm.String"/>
+        <Property Name="unitPrice" Type="Edm.Decimal"/>
+      </EntityType>
+      <EntityContainer Name="NAV">
+        <EntitySet Name="companies" EntityType="Microsoft.NAV.company"/>
+        <EntitySet Name="customers" EntityType="Microsoft.NAV.customer"/>
+        <EntitySet Name="items" EntityType="Microsoft.NAV.item"/>
+      </EntityContainer>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>"#;
+
+fn odata_error(status: u16, code: &str, message: &str) -> Reply {
+    Reply::new(
+        status,
+        "application/json",
+        serde_json::json!({"error": {"code": code, "message": message}}).to_string(),
+    )
+}
+
+fn service_document(context: &str, sets: &[&str]) -> Reply {
+    let value: Vec<serde_json::Value> = sets
+        .iter()
+        .map(|n| serde_json::json!({"name": n, "kind": "EntitySet", "url": n}))
+        .collect();
+    Reply::new(
+        200,
+        "application/json;odata.metadata=minimal",
+        serde_json::json!({"@odata.context": context, "value": value}).to_string(),
+    )
+}
+
+/// One Dataverse account; its choice labels as the Web API gives them when the request asks for
+/// formatted values.
+fn account(a: &(&str, &str, &str, i64, &str, i64, &str), labels: bool) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "@odata.etag": "W/\"7\"",
+        "accountid": a.0, "name": a.1, "revenue": a.2, "statuscode": a.3,
+        "industrycode": a.5, "createdon": a.6, "_parentaccountid_value": null,
+    });
+    if labels {
+        v["statuscode@OData.Community.Display.V1.FormattedValue"] = serde_json::json!(a.4);
+        v["industrycode@OData.Community.Display.V1.FormattedValue"] =
+            serde_json::json!(if a.5 == 1 { "Accounting" } else { "Brokers" });
+        v["revenue@OData.Community.Display.V1.FormattedValue"] = serde_json::json!(format!("${}", a.2));
+    }
+    v
+}
+
+/// [`dynamics`]'s accounts: (id, name, revenue, statuscode, its label, industrycode, created).
+pub const DV_ACCOUNTS: &[(&str, &str, &str, i64, &str, i64, &str)] = &[
+    (
+        "a0000000-0000-0000-0000-000000000001",
+        "Fourth Coffee",
+        "1500.25",
+        1,
+        "Active",
+        1,
+        "2025-01-02T03:04:05Z",
+    ),
+    (
+        "a0000000-0000-0000-0000-000000000002",
+        "Litware",
+        "980",
+        2,
+        "Inactive",
+        2,
+        "2025-02-03T04:05:06Z",
+    ),
+    (
+        "a0000000-0000-0000-0000-000000000003",
+        "Adventure Works",
+        "75000.5",
+        1,
+        "Active",
+        2,
+        "2025-03-04T05:06:07Z",
+    ),
+];
+
+/// A synthetic Dataverse environment and Business Central API, written for these tests from the
+/// public Web API and API v2.0 references: the Dataverse Web API at `/api/data/v9.2/` (bearer
+/// [`DV_TOKEN`]: service document, `$metadata`, `accounts` and `contacts` two entities a page,
+/// formatted values when `Prefer` asks for them, `EntityDefinitions` with the accounts'
+/// attributes), and Business Central's API root at `/bc/v2.0/` (bearer [`BC_TOKEN`]):
+/// environment `Production`, its companies, and the `customers` and `items` of each company.
+pub fn dynamics(r: &Request, base: &str) -> Reply {
+    let path = r.path();
+    let auth = r.header("Authorization").unwrap_or("");
+    if let Some(rest) = path.strip_prefix("/api/data/v9.2") {
+        if auth != format!("Bearer {DV_TOKEN}") {
+            return odata_error(401, "0x80072560", "The user is not a member of the organization.");
+        }
+        let api = format!("{base}/api/data/v9.2/");
+        let labels = r
+            .header("Prefer")
+            .is_some_and(|p| p.contains("OData.Community.Display.V1.FormattedValue"));
+        return match rest {
+            "" | "/" => service_document(&format!("{api}$metadata"), &["accounts", "contacts"]),
+            "/$metadata" => Reply::new(200, "application/xml", DV_METADATA),
+            "/accounts" => entity_set_at(
+                r,
+                base,
+                &format!("{api}$metadata#accounts"),
+                DV_ACCOUNTS.iter().map(|a| account(a, labels)).collect(),
+            ),
+            "/contacts" => entity_set_at(
+                r,
+                base,
+                &format!("{api}$metadata#contacts"),
+                vec![
+                    serde_json::json!({"contactid": "c0000000-0000-0000-0000-000000000001", "fullname": "Ann Lee"}),
+                ],
+            ),
+            "/EntityDefinitions" => {
+                let attrs = if r.query("$filter").as_deref() == Some("EntitySetName eq 'accounts'") {
+                    serde_json::json!([{
+                        "LogicalName": "account",
+                        "Attributes": [
+                            {"LogicalName": "accountid", "AttributeType": "Uniqueidentifier"},
+                            {"LogicalName": "name", "AttributeType": "String"},
+                            {"LogicalName": "revenue", "AttributeType": "Money"},
+                            {"LogicalName": "statuscode", "AttributeType": "Status"},
+                            {"LogicalName": "industrycode", "AttributeType": "Picklist"},
+                            {"LogicalName": "createdon", "AttributeType": "DateTime"},
+                            {"LogicalName": "parentaccountid", "AttributeType": "Lookup"},
+                        ],
+                    }])
+                } else {
+                    serde_json::json!([])
+                };
+                Reply::json(serde_json::json!({"@odata.context": format!("{api}$metadata#EntityDefinitions"), "value": attrs}).to_string())
+            }
+            _ => odata_error(404, "0x80060888", "Resource not found for the segment."),
+        };
+    }
+    if let Some(rest) = path.strip_prefix("/bc/v2.0/") {
+        if auth != format!("Bearer {BC_TOKEN}") {
+            return odata_error(
+                401,
+                "Authentication_InvalidCredentials",
+                "The credentials provided are incorrect",
+            );
+        }
+        let Some(rest) = rest.strip_prefix("Production/api/v2.0") else {
+            return odata_error(404, "NoEnvironment", "The environment does not exist.");
+        };
+        let api = format!("{base}/bc/v2.0/Production/api/v2.0/");
+        let companies = [
+            (BC_CRONUS, "CRONUS USA, Inc."),
+            ("22222222-aaaa-bbbb-cccc-000000000002", "My Company"),
+        ];
+        if rest.is_empty() || rest == "/" {
+            return service_document(&format!("{api}$metadata"), &["companies", "customers", "items"]);
+        }
+        if rest == "/$metadata" {
+            return Reply::new(200, "application/xml", BC_METADATA);
+        }
+        if rest == "/companies" {
+            let v: Vec<serde_json::Value> = companies
+                .iter()
+                .map(|(id, n)| serde_json::json!({"id": id, "systemVersion": "1", "name": n, "displayName": n}))
+                .collect();
+            return entity_set_at(r, base, &format!("{api}$metadata#companies"), v);
+        }
+        for (id, name) in companies {
+            let Some(set) = rest.strip_prefix(&format!("/companies({id})/")) else {
+                continue;
+            };
+            let cronus = id == BC_CRONUS;
+            let rows: Vec<serde_json::Value> = match set {
+                "customers" if cronus => vec![
+                    serde_json::json!({"id": "c1000000-0000-0000-0000-000000000001", "number": "10000", "displayName": "Adatum Corporation", "balanceDue": 4316.92, "lastModifiedDateTime": "2025-06-01T10:00:00Z"}),
+                    serde_json::json!({"id": "c1000000-0000-0000-0000-000000000002", "number": "20000", "displayName": "Trey Research", "balanceDue": 0, "lastModifiedDateTime": "2025-06-02T10:00:00Z"}),
+                    serde_json::json!({"id": "c1000000-0000-0000-0000-000000000003", "number": "30000", "displayName": "School of Fine Art", "balanceDue": 120.5, "lastModifiedDateTime": "2025-06-03T10:00:00Z"}),
+                ],
+                "customers" => vec![
+                    serde_json::json!({"id": "c2000000-0000-0000-0000-000000000001", "number": "C1", "displayName": format!("{name} customer"), "balanceDue": 1, "lastModifiedDateTime": "2025-06-01T10:00:00Z"}),
+                ],
+                "items" => vec![
+                    serde_json::json!({"id": "d1000000-0000-0000-0000-000000000001", "number": "1896-S", "unitPrice": 1000.8}),
+                ],
+                _ => {
+                    return odata_error(
+                        404,
+                        "BadRequest_ResourceNotFound",
+                        "Resource not found for the segment.",
+                    );
+                }
+            };
+            return entity_set_at(r, base, &format!("{api}$metadata#companies({id})/{set}"), rows);
+        }
+        return odata_error(
+            404,
+            "BadRequest_ResourceNotFound",
+            "Resource not found for the segment.",
+        );
+    }
+    Reply::status(404)
+}
+
+/// A server running [`dynamics`].
+pub fn start_dynamics() -> std::io::Result<FakeHttp> {
+    start(Arc::new(dynamics))
 }

@@ -23,16 +23,21 @@ tenant, Azure SQL database, SharePoint site or domain controller was used.
 
 `source.sign_in {server | url, flow?, client_id?, tenant?, authority?, scope?, remember?, wait?}`
 ([mcp.md](mcp.md), *Get data*), or Home › Data source settings › select a source › **Sign in…**.
+`kind: "kusto"` with `server` signs in to an Azure Data Explorer cluster (2026-12-14, G21;
+[formats/kusto.md](formats/kusto.md)); its sign-in is keyed by the cluster's host.
+`kind: "azurestorage"` with `account` signs in to an Azure Storage account, Blob or Data Lake
+(2026-12-14, G21; [formats/azure-storage.md](formats/azure-storage.md)); its sign-in is keyed by
+the account's name.
 
 | Step | What BIcraft does |
 |---|---|
 | Endpoints | `{authority}/{tenant}/oauth2/v2.0/authorize`, `/token`, `/devicecode`; authority `https://login.microsoftonline.com` (or `BICRAFT_SIGNIN_AUTHORITY`, for a sovereign cloud), tenant `organizations` (or a tenant id or domain, `BICRAFT_SIGNIN_TENANT`) |
 | Client | a **public client** the organization registers in its tenant (no secret), redirect URI `http://localhost`, delegated permissions to the source; its id is `client_id` or `BICRAFT_SIGNIN_CLIENT_ID`. BIcraft ships no client id of its own. |
-| Scopes | SQL Server: `https://database.windows.net/.default`; a URL: `<scheme>://<host>/.default` (SharePoint Online: `https://<tenant>.sharepoint.com/.default`); `scope` overrides; `openid profile offline_access` are added (the account's name, a refresh token) |
+| Scopes | SQL Server: `https://database.windows.net/.default`, but `https://<host>/.default` for a Dataverse environment (`<org>.crm[N].dynamics.com`, its TDS endpoint: [formats/tds.md](formats/tds.md) *Dataverse*); Azure Data Explorer: `https://<cluster host>/.default` (Learn, the Kusto REST API's authentication: the cluster is the token's audience); Azure Storage: `https://storage.azure.com/.default` (Learn, *Authorize with Microsoft Entra ID*: one resource for every account); a URL: `<scheme>://<host>/.default` (a Dataverse environment's Web API for `Cds.Entities`: its URL's host; Business Central: `https://api.businesscentral.dynamics.com/.default`, derived the same way from its API root, [formats/dynamics.md](formats/dynamics.md)) (SharePoint Online: `https://<tenant>.sharepoint.com/.default`); `scope` overrides; `openid profile offline_access` are added (the account's name, a refresh token) |
 | Browser flow (default) | a loopback listener on `127.0.0.1` (and `::1`, same port) on a free port; the authorization URL with `response_type=code`, `redirect_uri=http://localhost:<port>/`, a random `state` (16 bytes) and a PKCE `S256` challenge of a random verifier (32 bytes), `prompt=select_account`. The UI opens it in the system browser; the command's answer carries it (`authorize_url`) for the CLI and MCP clients. The listener answers only a `GET /` whose `state` matches (other requests get 400/404 and are ignored, 64 at most), then exchanges the code with the verifier. |
 | Device flow | `flow: "device"`: the device code endpoint gives a user code and a verification page; the answer carries them (`user_code`, `verification_uri`), the dialog shows them; the token endpoint is polled at the provider's interval (`slow_down` adds 5 s), until approval, refusal or expiry. For machines without a browser. |
 | Background | the flow runs on its own thread (10 minutes at most); `source.settings` shows `sign_in.state` (`pending`, `signed_in`, `failed`); `wait: <seconds>` blocks the command until it ends. A new sign-in to the same source cancels the previous one. |
-| Use | SQL Server: `LOGIN7` with the `FEDAUTH` feature extension (below); Web, OData, SharePoint: `Authorization: Bearer`, for every URL under the signed-in prefix (the longest prefix wins; a credential stored with `source.credentials` for the URL comes first). |
+| Use | SQL Server: `LOGIN7` with the `FEDAUTH` feature extension (below); Azure Data Explorer: `Authorization: Bearer` on every request to the cluster (a token stored with `source.credentials {kind: kusto}` comes first); Azure Storage: `Authorization: Bearer` on every request to the account (a key or token stored with `source.credentials {kind: azurestorage}` comes first); Web, OData, SharePoint: `Authorization: Bearer`, for every URL under the signed-in prefix (the longest prefix wins; a credential stored with `source.credentials` for the URL comes first). |
 | Renewal | an access token within 2 minutes of expiry is renewed with the refresh token (`grant_type=refresh_token`) when a connector needs it; a rotated refresh token replaces the kept one. A refused renewal fails the query with "the sign-in to … has expired and could not be renewed (…): sign in again". |
 | One credential per source | `source.sign_in` clears what `source.credentials` stored for the source; Clear Permissions and Sign out run `source.sign_out`. |
 
@@ -117,7 +122,7 @@ Permissions › *Windows: use my current credentials* / *use alternate credentia
 
 The Entra endpoints, scopes and error codes are from Microsoft Learn and were exercised only
 against our provider; Azure SQL's `FEDAUTH` acceptance (including servers that send a nonce),
-SharePoint Online and Dataverse/OData tokens, sovereign-cloud authorities, conditional access
+SharePoint Online and Dataverse tokens (OData, and the TDS endpoint's resource), an Azure Data Explorer cluster's and an Azure Storage account's acceptance of the token, sovereign-cloud authorities, conditional access
 prompts in the browser, and NTLM against a real SQL Server and domain controller were not
 tried. The organization's app registration (redirect URI `http://localhost`, public client
 flows enabled for the device code, API permissions) is a prerequisite.

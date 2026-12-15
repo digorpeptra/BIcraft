@@ -11,15 +11,21 @@
 //!   table of a service's entity sets, each a remote table whose column selection, row filter,
 //!   sort and row limit fold into `$select`, `$filter`, `$orderby` and `$top`;
 //! - `SharePoint.Files`, `SharePoint.Contents`, `SharePoint.Tables` ([`SharePointConnector`],
-//!   [`sharepoint`]): a site's files, folders and lists over its REST API.
+//!   [`sharepoint`]): a site's files, folders and lists over its REST API;
+//! - `Hdfs.Files`, `Hdfs.Contents` ([`HdfsConnector`], [`hdfs`]): a Hadoop folder's files over the
+//!   name node's WebHDFS REST API;
+//! - `Cds.Entities` and `Dynamics365BusinessCentral.ApiContentsWithOptions` ([`dynamics`], run
+//!   by [`ODataConnector`]): a Dataverse environment's Web API and Business Central online's API,
+//!   OData services read with a Microsoft Entra sign-in only.
 //!
 //! Every response is read with a size cap, every request has a deadline, and a connector keeps
 //! the responses it already has (a query that reads a URL twice sends one request). Network
 //! access goes only to the URLs the query names (and, for OData, the `$metadata` and next pages
-//! on the feed's origin; for SharePoint, the site's `_api`). Credentials are the caller's
+//! on the feed's origin; for SharePoint, the site's `_api`; for HDFS, the data node the name node
+//! redirects a read to, on the same scheme). Credentials are the caller's
 //! ([`auth::Lookup`]), held in memory; a service that refuses the request is a credentials
-//! error. See docs/formats/odata.md, docs/formats/sharepoint.md and docs/formats/data-sources.md,
-//! *Web*.
+//! error. See docs/formats/odata.md, docs/formats/sharepoint.md, docs/formats/hdfs.md and
+//! docs/formats/data-sources.md, *Web*.
 
 #![deny(
     clippy::unwrap_used,
@@ -32,6 +38,8 @@
 
 pub mod auth;
 pub mod csdl;
+pub mod dynamics;
+pub mod hdfs;
 pub mod http;
 pub mod legacy;
 pub mod odata;
@@ -112,9 +120,12 @@ impl Connector for WebConnector {
     }
 }
 
-/// `OData.Feed` (`allow_connectors: ["odata"]`).
+/// `OData.Feed`, `Cds.Entities` and `Dynamics365BusinessCentral.ApiContentsWithOptions`
+/// (`allow_connectors: ["odata"]`).
 pub struct ODataConnector {
     client: Arc<http::Client>,
+    /// Business Central's API root ([`dynamics::BUSINESS_CENTRAL_ROOT`]).
+    business_central: String,
 }
 
 impl ODataConnector {
@@ -125,7 +136,16 @@ impl ODataConnector {
     pub fn with_credentials(settings: Settings, credentials: Option<auth::Lookup>) -> Self {
         Self {
             client: Arc::new(http::Client::with_credentials(settings, credentials)),
+            business_central: dynamics::BUSINESS_CENTRAL_ROOT.to_string(),
         }
+    }
+
+    /// Sends Business Central's requests to `root` (an http or https URL before the environment)
+    /// instead of Microsoft's service: tests and private endpoints.
+    pub fn with_business_central_root(mut self, root: &str) -> Result<Self, ConnectError> {
+        http::check_url(root)?;
+        self.business_central = root.trim().to_string();
+        Ok(self)
     }
 }
 
@@ -135,12 +155,28 @@ impl Connector for ODataConnector {
     }
 
     fn handles(&self, function: &str) -> bool {
-        function == "OData.Feed"
+        function == "OData.Feed" || dynamics::handles(function)
     }
 
-    fn open(&self, _: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
-        let opts = odata::options(args)?;
-        Ok(Box::new(odata::Feed::open(Arc::clone(&self.client), opts)?))
+    fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        match function {
+            dynamics::CDS => {
+                let opts = dynamics::cds_options(args)?;
+                Ok(Box::new(dynamics::Cds::new(Arc::clone(&self.client), opts)))
+            }
+            dynamics::BUSINESS_CENTRAL => {
+                let opts = dynamics::bc_options(args)?;
+                Ok(Box::new(dynamics::BusinessCentral::new(
+                    Arc::clone(&self.client),
+                    &self.business_central,
+                    opts,
+                )))
+            }
+            _ => {
+                let opts = odata::options(args)?;
+                Ok(Box::new(odata::Feed::open(Arc::clone(&self.client), opts)?))
+            }
+        }
     }
 }
 
@@ -170,5 +206,33 @@ impl Connector for SharePointConnector {
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
         let opts = sharepoint::options(function, args)?;
         Ok(Box::new(sharepoint::Call::open(Arc::clone(&self.client), opts)))
+    }
+}
+
+/// `Hdfs.Files`, `Hdfs.Contents` (`allow_connectors: ["hdfs"]`).
+pub struct HdfsConnector {
+    client: Arc<http::Client>,
+}
+
+impl HdfsConnector {
+    pub fn new(settings: Settings, credentials: Option<auth::Lookup>) -> Self {
+        Self {
+            client: Arc::new(http::Client::with_credentials(settings, credentials)),
+        }
+    }
+}
+
+impl Connector for HdfsConnector {
+    fn name(&self) -> &'static str {
+        "hdfs"
+    }
+
+    fn handles(&self, function: &str) -> bool {
+        hdfs::Function::of(function).is_some()
+    }
+
+    fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        let opts = hdfs::options(function, args)?;
+        Ok(Box::new(hdfs::Call::open(Arc::clone(&self.client), opts)))
     }
 }

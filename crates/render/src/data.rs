@@ -1988,9 +1988,47 @@ fn set_path(v: &mut Value, path: &[&str], x: Value) {
 /// The title Power BI shows when the visual has none ("Sales by Region"), in the model
 /// culture's language (Desktop writes it in its UI language).
 pub fn auto_title(v: &Value, loc: &crate::fmt::Locale) -> String {
-    // the producer's title (translated captions, Desktop's phrasing) when it gives one
+    let (head, by) = auto_title_parts(v, loc);
+    match (head.is_empty(), by.is_empty()) {
+        (_, true) => head,
+        (true, false) => by,
+        (false, false) => format!("{head} {by}"),
+    }
+}
+
+/// The automatic title split where its categories start: `("Sales", "by Region")`, the second
+/// empty when there is no "by" part. A title of categories only is the first part.
+pub fn auto_title_parts(v: &Value, loc: &crate::fmt::Locale) -> (String, String) {
+    let lang = loc.tag.to_ascii_lowercase();
+    let (and, by_w) = match lang.split(['-', '_']).next().unwrap_or("en") {
+        "fr" => (" et ", " par "),
+        "de" => (" und ", " nach "),
+        "es" => (" y ", " por "),
+        "it" => (" e ", " per "),
+        "nl" => (" en ", " per "),
+        "pt" => (" e ", " por "),
+        _ => (" and ", " by "),
+    };
+    // the producer's title (translated captions, Desktop's phrasing) when it gives one; it is in
+    // Desktop's UI language, which may not be the model culture's: the first "by" word of any
+    // language it is written in splits it
     if let Some(t) = v.get("auto_title").and_then(Value::as_str) {
-        return t.to_string();
+        let words = [by_w, " by ", " par ", " nach ", " por ", " per "];
+        let cut = words
+            .iter()
+            .filter_map(|w| t.find(w).map(|i| (i, *w)))
+            .min_by_key(|(i, _)| *i);
+        return match cut {
+            Some((i, w)) => (
+                t.get(..i).unwrap_or(t).to_string(),
+                format!(
+                    "{}{}",
+                    w.trim_start(),
+                    t.get(i.saturating_add(w.len())..).unwrap_or("")
+                ),
+            ),
+            None => (t.to_string(), String::new()),
+        };
     }
     let fs: Vec<&Value> = arr(get(v, "fields"))
         .iter()
@@ -2005,25 +2043,18 @@ pub fn auto_title(v: &Value, loc: &crate::fmt::Locale) -> String {
     };
     let vals = by(&[Rc::Val, Rc::Y2, Rc::Goal, Rc::Min, Rc::Max]);
     let cats = by(&[Rc::Cat, Rc::Leg, Rc::Col]);
-    let lang = loc.tag.to_ascii_lowercase();
-    let (and, by_w) = match lang.split(['-', '_']).next().unwrap_or("en") {
-        "fr" => (" et ", " par "),
-        "de" => (" und ", " nach "),
-        "es" => (" y ", " por "),
-        "it" => (" e ", " per "),
-        "nl" => (" en ", " per "),
-        "pt" => (" e ", " por "),
-        _ => (" and ", " by "),
-    };
     if vals.is_empty() {
-        return cats.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+        return (
+            cats.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+            String::new(),
+        );
     }
-    let mut t = vals.iter().take(3).cloned().collect::<Vec<_>>().join(and);
-    if !cats.is_empty() {
-        t.push_str(by_w);
-        t.push_str(&cats.iter().take(2).cloned().collect::<Vec<_>>().join(and));
+    let head = vals.iter().take(3).cloned().collect::<Vec<_>>().join(and);
+    if cats.is_empty() {
+        return (head, String::new());
     }
-    t
+    let tail = cats.iter().take(2).cloned().collect::<Vec<_>>().join(and);
+    (head, format!("{}{tail}", by_w.trim_start()))
 }
 
 // --- chart data ------------------------------------------------------------------------------

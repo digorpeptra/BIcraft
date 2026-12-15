@@ -1,0 +1,40 @@
+[package]
+name = "bicraft-azstorage"
+description = "Azure Blob Storage and Azure Data Lake Storage Gen2 connectors of BIcraft's Power Query evaluator (the Storage REST API, Shared Key or Microsoft Entra tokens), run only when explicitly allowed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+
+[features]
+# A scripted Azure Storage server (Blob and Data Lake endpoints) on 127.0.0.1 for the tests of
+# this crate and the engine (src/fake.rs).
+fake-server = []
+
+[dependencies]
+bicraft-data.workspace = true
+bicraft-env.workspace = true
+serde_json.workspace = true
+# x-ms-date and the dates of the listings (RFC 1123), as crates/http reads certificate dates.
+jiff.workspace = true
+# Shared Key: the account key arrives in base64 and the signature leaves in base64 (already in
+# the build: crates/bigquery, crates/exasol, crates/hive).
+base64 = "0.22"
+# Shared Key's HMAC-SHA256, from the ring rustls already uses (crates/auth, crates/exasol).
+ring = "0.17"
+# The XML listings of the Blob service, read-only, no DTD (as crates/webdata reads OData metadata).
+roxmltree = "0.21"
+# The same blocking HTTP(S) client as crates/kusto and crates/bigquery (rustls with ring,
+# webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+bicraft-azstorage = { path = ".", features = ["fake-server"] }
+# the replay and iteration variables of the fuzz smoke test (tests/fuzz_smoke.rs)
+bicraft-env.workspace = true
+
+[lints]
+workspace = true

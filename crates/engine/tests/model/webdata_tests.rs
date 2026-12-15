@@ -233,3 +233,57 @@ fn refusals() {
     assert!(e.contains("network"), "{e}");
     assert_eq!(srv.seen().len(), before);
 }
+
+/// Get data › Common Data Service (legacy): the Navigator's entity sets through the OData
+/// connector with the environment's Microsoft Entra token (here an organizational account's
+/// token stored by source.credentials), a preview with its `_display` labels, Data source
+/// settings, and the refusal without a sign-in.
+#[test]
+fn dataverse_legacy_navigator_needs_a_sign_in_then_lists_and_previews() {
+    let srv = fake::start_dynamics().unwrap();
+    let mut s = session();
+    let url = srv.url("/");
+    let e = s
+        .execute(
+            "source.navigate",
+            &json!({"kind": "dataverse_legacy", "url": url}),
+        )
+        .unwrap_err();
+    assert!(
+        e.contains("Microsoft Entra") && e.contains("source.sign_in"),
+        "{e}"
+    );
+    assert!(srv.seen().is_empty());
+    run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "web", "url": url, "authentication": "organizational", "token": fake::DV_TOKEN}),
+    );
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"kind": "dataverse_legacy", "url": url}),
+    );
+    assert_eq!(nav["allow_connectors"], json!(["odata"]));
+    let items = nav["items"].as_array().unwrap();
+    let names: Vec<&str> = items.iter().filter_map(|i| i["name"].as_str()).collect();
+    assert_eq!(names, ["accounts", "contacts"]);
+    let m = items[0]["m"].as_str().unwrap().to_string();
+    assert!(
+        m.contains(r#"entities = Source{[Group="entities"]}[Data]"#),
+        "{m}"
+    );
+    let preview = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "limit": 5, "allow_connectors": ["odata"]}),
+    );
+    assert!(preview.to_string().contains("Inactive"), "{preview}");
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Accounts", "m": m}], "allow_connectors": ["odata"]}),
+    );
+    let settings = run(&mut s, "source.settings", json!({}));
+    assert!(settings.to_string().contains("Cds.Entities"), "{settings}");
+}

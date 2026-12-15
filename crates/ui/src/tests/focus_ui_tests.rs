@@ -449,8 +449,14 @@ fn spotlight_from_more_options_dims_the_others_and_ends() {
         json!({"action": "spotlight", "page": pg, "visual": "chart"})
     );
     assert_eq!(spotlight(&h), Some((pg.clone(), "chart".to_string())));
-    // the card fades towards the page's white, the chart is drawn as before
-    assert!(card(&h) > card_before + 1.0, "{} {card_before}", card(&h));
+    // the card fades towards the page's background (an empty strip below the visuals), the
+    // chart is drawn as before
+    let page_bg = brightness(&h, 20.0, 420.0, 200.0, 40.0);
+    assert!(
+        (card(&h) - page_bg).abs() + 1.0 < (card_before - page_bg).abs(),
+        "{} {card_before} {page_bg}",
+        card(&h)
+    );
     assert!((brightness(&h, 20.0, 120.0, 400.0, 250.0) - chart_before).abs() < 0.5);
     // the menu checks it; nothing was sent (the report does not change)
     h.get_by_label("More options").click();

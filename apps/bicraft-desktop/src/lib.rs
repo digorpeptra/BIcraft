@@ -167,11 +167,14 @@ pub fn pick_save(_lang: Lang, title: &str, name: &str, exts: &[&str]) -> Option<
     d.save_file()
 }
 
-/// The native dialog of Get data: a file of `exts`, or a folder for `None`.
-pub fn pick_data(_lang: Lang, title: &str, exts: Option<&[&str]>) -> Option<PathBuf> {
+/// The native dialog of Get data: a file of `exts` (or any file), or a folder for `None`.
+pub fn pick_data(lang: Lang, title: &str, exts: Option<&[&str]>) -> Option<PathBuf> {
     let d = rfd::FileDialog::new().set_title(title);
     match exts {
-        Some(exts) => d.add_filter(exts.join(", "), exts).pick_file(),
+        Some(exts) => d
+            .add_filter(exts.join(", "), exts)
+            .add_filter(lang.t("All files", "Tous les fichiers"), &["*"])
+            .pick_file(),
         None => d.pick_folder(),
     }
 }

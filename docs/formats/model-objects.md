@@ -15,11 +15,12 @@ rules, applied in model order (tables, then columns):
 
 | Rule | BIcraft |
 |---|---|
-| Match | Same column name (ignoring case) and same data type, in two different tables not related yet; calculation group tables are left out |
+| Match | Same column name (ignoring case and the digits that end it: `Pos2` and `Pos`, `Sx3` and `Sx2`) and same data type, not a date/time, in two different tables not related yet; calculation group tables are left out |
+| Values | The two columns share at least one value in the session's data; none: passed over (`code: no_shared_value`) |
 | One per pair | The first match of a pair of tables; the others are not proposed (a second relationship would be inactive) |
-| Cardinality | Read from the session's data: one unique, non-blank side gives many-to-one (`fromCardinality` absent, the "one" side as `to`); both unique gives one-to-one (`fromCardinality: one`) |
+| Cardinality | Read from the session's data: one unique, non-blank side gives many-to-one (`fromCardinality` absent, the "one" side as `to`); both unique gives one-to-one (`fromCardinality: one`, the later table in model order as `from`) |
 | Cross filter | Many-to-one single direction (Learn: "the most common, default direction"); one-to-one both (BIcraft only writes one-to-one in both directions, see `relationship.add`) |
-| Ambiguity | A candidate that, added active after the earlier ones, gives a table two filter paths to another is passed over (`code: ambiguous`) |
+| Ambiguity | One-to-one candidates are added first, then many-to-one ones; a candidate that, added active after the earlier ones, gives a table two filter paths to another is passed over (`code: ambiguous`) |
 | No data | Passed over (`code: no_data`): there is nothing to infer the cardinality from |
 | Name | A new GUID, as Desktop names relationships |
 

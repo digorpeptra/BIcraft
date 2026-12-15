@@ -67,6 +67,10 @@ impl Role {
     }
 }
 
+/// The web source of every `Dynamics365BusinessCentral` call, which names no URL: Business
+/// Central online's API.
+pub const BUSINESS_CENTRAL: &str = "https://api.businesscentral.dynamics.com/";
+
 /// The source functions and the roles of their leading arguments.
 const FUNCTIONS: &[(&str, &[Role])] = &[
     ("File.Contents", &[Role::Path]),
@@ -86,6 +90,7 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     ("RData.FromBinary", &[Role::Content]),
     ("Sql.Database", &[Role::Server, Role::Database]),
     ("Sql.Databases", &[Role::Server]),
+    ("CommonDataService.Database", &[Role::Server]),
     ("PostgreSQL.Database", &[Role::Server, Role::Database]),
     ("MySQL.Database", &[Role::Server, Role::Database]),
     ("AzurePostgreSQL.Database", &[Role::Server, Role::Database]),
@@ -100,7 +105,12 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     ("Sybase.Database", &[Role::Server, Role::Database]),
     ("SapHana.Database", &[Role::Server]),
     ("ClickHouse.Database", &[Role::Server]),
+    ("AzureDataExplorer.Contents", &[Role::Server, Role::Database]),
+    ("AzureDataExplorer.Databases", &[Role::Server]),
+    ("Kusto.Contents", &[Role::Server, Role::Database]),
+    ("Kusto.Databases", &[Role::Server]),
     ("Exasol.Database", &[Role::Server]),
+    ("StarburstPresto.Contents", &[Role::Server]),
     ("ApacheSpark.Tables", &[Role::Server]),
     ("Impala.Database", &[Role::Server]),
     ("ApacheHiveLLAP.Database", &[Role::Server, Role::Database]),
@@ -108,18 +118,25 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     ("AnalysisServices.Database", &[Role::Server, Role::Database]),
     ("AnalysisServices.Databases", &[Role::Server]),
     ("Snowflake.Databases", &[Role::Server, Role::Warehouse]),
+    // no server: one BigQuery source per session (the engine names it `GoogleBigQuery`)
+    ("GoogleBigQuery.Database", &[]),
     ("Databricks.Catalogs", &[Role::Host, Role::HttpPath]),
     ("Databricks.Contents", &[Role::Host, Role::HttpPath]),
     ("Databricks.Query", &[Role::Host, Role::HttpPath]),
     ("DatabricksMultiCloud.Catalogs", &[Role::Host, Role::HttpPath]),
     ("Web.Contents", &[Role::Url]),
     ("OData.Feed", &[Role::Url]),
+    ("Cds.Entities", &[Role::Url]),
+    // no URL: Business Central online's API, the engine names it by its root
+    ("Dynamics365BusinessCentral.ApiContentsWithOptions", &[]),
     ("SharePoint.Files", &[Role::Url]),
     ("SharePoint.Contents", &[Role::Url]),
     ("SharePoint.Tables", &[Role::Url]),
     ("AzureStorage.Blobs", &[Role::Account]),
     ("AzureStorage.Tables", &[Role::Account]),
     ("AzureStorage.DataLake", &[Role::Url]),
+    ("AzureStorage.BlobContents", &[Role::Url]),
+    ("AzureStorage.DataLakeContents", &[Role::Url]),
     ("Hdfs.Files", &[Role::Url]),
     ("Hdfs.Contents", &[Role::Url]),
     ("Odbc.DataSource", &[Role::ConnectionString]),
@@ -643,4 +660,94 @@ pub fn text_literal(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// The ODBC drivers for SQLite whose connection strings BIcraft runs itself, reading the
+/// database file with `bicraft-sqlite` (no driver needed), compared without regard to case:
+/// the names the common SQLite ODBC drivers register (docs/formats/sqlite.md, *As a data
+/// source*).
+pub const SQLITE_DRIVERS: &[&str] = &[
+    "SQLite3 ODBC Driver",
+    "SQLite ODBC Driver",
+    "SQLite ODBC (UTF-8) Driver",
+    "Devart ODBC Driver for SQLite",
+];
+
+/// The `key=value` pairs of an ODBC connection string, keys trimmed; a value in braces keeps
+/// its `;` and `=` (`}}` is a literal `}`). A pair without `=` is skipped.
+pub fn connection_pairs(connection: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = connection;
+    while !rest.is_empty() {
+        let Some(eq) = rest.find('=') else {
+            break;
+        };
+        let (key, after) = rest.split_at(eq);
+        let after = after.get(1..).unwrap_or_default();
+        let key = key.trim_start_matches(';').trim().to_string();
+        let value_text = after.trim_start();
+        let (value, next) = if let Some(inner) = value_text.strip_prefix('{') {
+            // a braced value: up to the first `}` not doubled
+            let mut v = String::new();
+            let mut chars = inner.char_indices().peekable();
+            let mut end = inner.len();
+            while let Some((i, c)) = chars.next() {
+                if c == '}' {
+                    if chars.peek().map(|&(_, c)| c) == Some('}') {
+                        v.push('}');
+                        chars.next();
+                        continue;
+                    }
+                    end = i + 1;
+                    break;
+                }
+                v.push(c);
+            }
+            let tail = inner.get(end..).unwrap_or_default();
+            let next = tail
+                .find(';')
+                .map_or("", |s| tail.get(s + 1..).unwrap_or_default());
+            (v, next)
+        } else {
+            match value_text.find(';') {
+                Some(s) => (
+                    value_text.get(..s).unwrap_or_default().trim().to_string(),
+                    value_text.get(s + 1..).unwrap_or_default(),
+                ),
+                None => (value_text.trim().to_string(), ""),
+            }
+        };
+        if !key.is_empty() {
+            out.push((key, value));
+        }
+        rest = next;
+    }
+    out
+}
+
+/// The database file of an ODBC connection string whose driver is one of [`SQLITE_DRIVERS`]
+/// (`driver={SQLite3 ODBC Driver};database=C:\data\shop.db`), when it names one.
+pub fn sqlite_file(connection: &str) -> Option<String> {
+    sqlite_file_of(&connection_pairs(connection))
+}
+
+/// Whether `driver` (braces allowed) is one of [`SQLITE_DRIVERS`].
+pub fn is_sqlite_driver(driver: &str) -> bool {
+    let driver = driver.trim().trim_start_matches('{').trim_end_matches('}').trim();
+    SQLITE_DRIVERS.iter().any(|d| d.eq_ignore_ascii_case(driver))
+}
+
+/// [`sqlite_file`] over the pairs of a connection string (or of a connection record).
+pub fn sqlite_file_of(pairs: &[(String, String)]) -> Option<String> {
+    let get = |k: &str| {
+        pairs
+            .iter()
+            .rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case(k))
+            .map(|(_, v)| v.trim())
+    };
+    if !is_sqlite_driver(get("driver")?) {
+        return None;
+    }
+    get("database").filter(|d| !d.is_empty()).map(str::to_string)
 }

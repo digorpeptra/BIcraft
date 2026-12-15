@@ -714,6 +714,54 @@ matrix row header is a `HitAction::Menu` region `{"kind": "matrix_row", "page", 
 level, All). The visual header's drill icons are drawn by the egui UI over the page, not by the
 renderer (`bicraft-cli render` output stays the published look).
 
+## Fluent 2 base theme (2026-12-14)
+
+Power BI Desktop 2.160.1233.0 (Store, French UI), 2026-12-14: a synthetic report written by
+`cargo xtask oracle-gen fluent2` (a column chart, a line chart, a card, a column chart of eight
+series with a legend, a table, a list slicer and a text box; `themeCollection.baseTheme`
+`Fluent2-CY26SU11`, as `report.new` writes it, with no theme file) opened in Desktop and read with
+`tools/render-oracle/capture.mjs`, `frames.mjs` and `geometry.mjs` (the page DOM's text nodes,
+computed frames and SVG shapes; sizes in page pixels, colours as drawn in sRGB). What Desktop
+drew:
+
+| Part | Desktop |
+|---|---|
+| Page | background #F7F7F7 |
+| Chart, card and table containers | white, a 1 px #E6E6E6 border, 8 px corner radius, padding 14 px top, 16 px right, bottom and left, no shadow |
+| Slicer and text box | no background, border or padding |
+| Chart title | 20 px, regular weight, #242424, the values only ("Total") |
+| Chart subtitle | shown, 16 px, #616161, the rest of the automatic title ("par Region") |
+| Axis labels | 12 px Segoe UI, #616161 |
+| Gridlines | solid #F0F0F0 |
+| Legend | 12 px, #616161, round markers |
+| Data colours | the first eight are the modern palette's (#118DFF, #12239E, #E66C37, #6B007B, #E044A7, #744EC2, #D9B300, #D64550) |
+| Card | no title, the value 28 px Segoe UI Semibold #242424, its label 16.8 px #616161 |
+| Table | no title, text 14 px #242424, column headers regular over a 1 px #242424 rule, the total row bold |
+| Slicer | header 16 px #242424, items 16.8 px #242424 |
+| Text box | 14 px #242424 |
+| Line chart | a smooth curve |
+
+`report.new` names this theme without its file (docs/formats/pbip.md, "Base theme of a new
+report"), so BIcraft draws it from these measurements: `crates/engine/src/theme_fluent2.rs` holds
+them as a theme document (BIcraft's own values in the public theme schema's shape: text
+classes and visual styles), which `theme::resolve` lays under a `Fluent2-…` base theme before
+the report's own theme file, so every visual, panel and export reads them through the usual
+theme tokens; a report without a theme stays classic. On a chart whose title is automatic and
+whose subtitle is shown without text, the renderer puts the values in the title and the "by"
+part in the subtitle, as Desktop did (the producer's title is split at its first "by" word in
+any language BIcraft writes, since it follows Desktop's UI language, not the model culture).
+
+`cargo xtask render-compare` on that page, BIcraft's drawing against Desktop's capture
+(measured, 2026-12-14): mean similarity 0.952 before (the modern defaults), 0.977 after; the
+charts' texts all match in size and colour (text score 0.71 to 1.00 for the column charts, 0.82
+to 1.00 for the line chart).
+
+Left: Desktop's titles and slicer header use its `wf_standard-font` face, which BIcraft does not
+ship (it draws Segoe UI at the same size and weight); the smooth line (the renderer draws
+straight segments); the table's taller rows, regular header over a dark rule and the "Filter"
+button Desktop shows over it; the slicer's larger check boxes and spacing; the text box's 14 px
+default text.
+
 ## Tests
 
 - `crates/render/src/tests.rs`: every family renders and draws something; scatter, text, shapes,

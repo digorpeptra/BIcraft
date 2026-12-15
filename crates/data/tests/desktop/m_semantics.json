@@ -1,0 +1,750 @@
+{
+  "source": "Power BI Desktop 2.160.1233.0 (Store), 2026-12-14: PBIX files written by BIcraft (bicraft-cli run: model.new, expression.add, table.add with an M partition per probe, file.save_as {empty_tables}), opened in Desktop, refreshed (Home > Refresh) and saved by Desktop; each probe table read back with bicraft-cli dax-query. A probe query is `wrapper` with @@PROBE@@ and @@ID@@ replaced (a `raw` probe is the whole query); `outcome` is `value` (Show of the value: an error inside a record field shows as `error <Reason>: <Message>`), `error` (try caught it: Reason and Message) or `query_error` (the refresh failed on that query: the text of Desktop refresh dialog). Desktop ran with a French user interface, so its M messages are French; `messages` pairs each with the English wording BIcraft writes. No Microsoft file is stored.",
+  "wrapper": "let\n    Show = (v) =>\n        if v is null then \"null\"\n        else if v is logical then (if v then \"true\" else \"false\")\n        else if v is number then Number.ToText(v, \"R\", \"en-US\")\n        else if v is text then \"\"\"\" & Text.Replace(v, \"\"\"\", \"\"\"\"\"\") & \"\"\"\"\n        else if v is date then Date.ToText(v, \"yyyy-MM-dd\", \"en-US\")\n        else if v is list then \"{\" & Text.Combine(List.Transform(v, @Show), \", \") & \"}\"\n        else if v is record then \"[\" & Text.Combine(List.Transform(Record.FieldNames(v), (n) => n & \" = \" & (let t = try @Show(Record.Field(v, n)) in if t[HasError] then \"error \" & t[Error][Reason] & \": \" & t[Error][Message] else t[Value])), \", \") & \"]\"\n        else if v is function then \"function\"\n        else if v is type then \"type\"\n        else if v is table then \"table\"\n        else \"other\",\n    R = try (\n@@PROBE@@\n    ),\n    Out = #table(type table [Id = text, Outcome = text, Value = text, Reason = text, Message = text],\n        {{\"@@ID@@\", if R[HasError] then \"error\" else \"value\", if R[HasError] then null else Show(R[Value]), if R[HasError] then R[Error][Reason] else null, if R[HasError] then R[Error][Message] else null}})\nin\n    Out",
+  "messages": [
+    [
+      "Une référence cyclique a été détectée au cours de l'évaluation.",
+      "A cyclic reference was encountered during evaluation."
+    ],
+    [
+      "L'importation {0} ne correspond à aucune exportation. Avez-vous oublié une référence de module ?",
+      "The import {0} matches no exports. Did you miss a module reference?"
+    ],
+    [
+      "Le nom « {0} » n'existe pas dans le contexte actuel.",
+      "The name '{0}' does not exist in the current context."
+    ],
+    [
+      "Jeton Literal attendu.",
+      "Token Literal expected."
+    ],
+    [
+      "Désolé... Nous n'avons pas pu convertir la valeur {0} en type Function.",
+      "We cannot convert the value {0} to type Function."
+    ]
+  ],
+  "files": [
+    {
+      "name": "scope",
+      "shared": [
+        [
+          "Q1",
+          "41"
+        ]
+      ],
+      "cases": [
+        {
+          "id": "s01",
+          "m": "let x = 1 in [x = x]",
+          "desktop": {
+            "outcome": "value",
+            "value": "[x = 1]"
+          }
+        },
+        {
+          "id": "s02",
+          "m": "[x = @x]",
+          "desktop": {
+            "outcome": "value",
+            "value": "[x = error Expression.Error: Une référence cyclique a été détectée au cours de l'évaluation.]"
+          }
+        },
+        {
+          "id": "s03",
+          "m": "let x = 1 in [x = @x]",
+          "desktop": {
+            "outcome": "value",
+            "value": "[x = error Expression.Error: Une référence cyclique a été détectée au cours de l'évaluation.]"
+          }
+        },
+        {
+          "id": "s04",
+          "m": "[x = x]",
+          "desktop": {
+            "outcome": "value",
+            "value": "[x = error Expression.Error: L'importation x ne correspond à aucune exportation. Avez-vous oublié une référence de module ?]"
+          }
+        },
+        {
+          "id": "s05",
+          "m": "let x = 1 in let x = x + 1 in x",
+          "desktop": {
+            "outcome": "value",
+            "value": "2"
+          }
+        },
+        {
+          "id": "s06",
+          "m": "let f = (n) => if n = 0 then 1 else n * f(n - 1) in f(5)",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "L'importation f ne correspond à aucune exportation. Avez-vous oublié une référence de module ?"
+          }
+        },
+        {
+          "id": "s07",
+          "m": "let f = (n) => if n = 0 then 1 else n * @f(n - 1) in f(5)",
+          "desktop": {
+            "outcome": "value",
+            "value": "120"
+          }
+        },
+        {
+          "id": "s08",
+          "m": "[f = (n) => if n = 0 then 1 else n * f(n - 1), r = f(5)][r]",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "L'importation f ne correspond à aucune exportation. Avez-vous oublié une référence de module ?"
+          }
+        },
+        {
+          "id": "s09",
+          "m": "[f = (n) => if n = 0 then 1 else n * @f(n - 1), r = f(5)][r]",
+          "desktop": {
+            "outcome": "value",
+            "value": "120"
+          }
+        },
+        {
+          "id": "s10",
+          "m": "[a = 1, b = a + 1]",
+          "desktop": {
+            "outcome": "value",
+            "value": "[a = 1, b = 2]"
+          }
+        },
+        {
+          "id": "s11",
+          "m": "[a = b + 1, b = 2][a]",
+          "desktop": {
+            "outcome": "value",
+            "value": "3"
+          }
+        },
+        {
+          "id": "s12",
+          "m": "let x = 10 in [x = () => x][x]()",
+          "desktop": {
+            "outcome": "value",
+            "value": "10"
+          }
+        },
+        {
+          "id": "s13",
+          "m": "let x = 1 in [x = [y = x][y]][x]",
+          "desktop": {
+            "outcome": "value",
+            "value": "1"
+          }
+        },
+        {
+          "id": "s14",
+          "m": "let x = x in x",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "L'importation x ne correspond à aucune exportation. Avez-vous oublié une référence de module ?"
+          }
+        },
+        {
+          "id": "s15",
+          "m": "let a = b, b = a in a",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "Une référence cyclique a été détectée au cours de l'évaluation."
+          }
+        },
+        {
+          "id": "s16",
+          "m": "let f = 1 in [f = (n) => if n = 0 then f else n * @f(n - 1)][f](3)",
+          "desktop": {
+            "outcome": "value",
+            "value": "6"
+          }
+        },
+        {
+          "id": "s17",
+          "m": "let x = 1 in let x = @x + 1 in x",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "Une référence cyclique a été détectée au cours de l'évaluation."
+          }
+        },
+        {
+          "id": "s18",
+          "m": "let f = (n) => if n = 0 then 1 else n * f(n - 1), r = f(5) in r",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "L'importation f ne correspond à aucune exportation. Avez-vous oublié une référence de module ?"
+          }
+        },
+        {
+          "id": "s19",
+          "m": "[x = 1, y = [x = x + 1]][y]",
+          "desktop": {
+            "outcome": "value",
+            "value": "[x = 2]"
+          }
+        },
+        {
+          "id": "e01",
+          "m": "Expression.Evaluate(\"1 + 1\")",
+          "desktop": {
+            "outcome": "value",
+            "value": "2"
+          }
+        },
+        {
+          "id": "e02",
+          "m": "Expression.Evaluate(\"Text.Upper(\"\"a\"\")\")",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "[1,1-1,11] Le nom « Text.Upper » n'existe pas dans le contexte actuel."
+          }
+        },
+        {
+          "id": "e03",
+          "m": "Expression.Evaluate(\"Text.Upper(\"\"a\"\")\", #shared)",
+          "desktop": {
+            "outcome": "value",
+            "value": "\"A\""
+          }
+        },
+        {
+          "id": "e04",
+          "m": "Expression.Evaluate(\"x * 2\", [x = 21])",
+          "desktop": {
+            "outcome": "value",
+            "value": "42"
+          }
+        },
+        {
+          "id": "e05",
+          "m": "Expression.Evaluate(\"x + \", [x = 1])",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "[1,5-1,5] Jeton Literal attendu."
+          }
+        },
+        {
+          "id": "e06",
+          "m": "Expression.Evaluate(\"y\", [x = 1])",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "[1,1-1,2] Le nom « y » n'existe pas dans le contexte actuel."
+          }
+        },
+        {
+          "id": "e07",
+          "m": "Expression.Evaluate(\"#date(2024, 1, 2)\")",
+          "desktop": {
+            "outcome": "value",
+            "value": "2024-01-02"
+          }
+        },
+        {
+          "id": "e08",
+          "m": "Expression.Evaluate(\"Q1 + 1\", #shared)",
+          "desktop": {
+            "outcome": "value",
+            "value": "null"
+          }
+        },
+        {
+          "id": "e09",
+          "m": "Expression.Evaluate(\"let f = (n) => if n = 0 then 1 else n * f(n - 1) in f(5)\")",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "[1,41-1,42] Le nom « f » n'existe pas dans le contexte actuel."
+          }
+        },
+        {
+          "id": "e10",
+          "m": "Expression.Evaluate(\"[x = x]\", [x = 3])",
+          "desktop": {
+            "outcome": "value",
+            "value": "[x = 3]"
+          }
+        },
+        {
+          "id": "h01",
+          "m": "Record.FieldNames(#sections[Section1])",
+          "desktop": {
+            "outcome": "value",
+            "value": "{\"Q1\", \"s01\", \"s02\", \"s03\", \"s04\", \"s05\", \"s06\", \"s07\", \"s08\", \"s09\", \"s10\", \"s11\", \"s12\", \"s13\", \"s14\", \"s15\", \"s16\", \"s17\", \"s18\", \"s19\", \"e01\", \"e02\", \"e03\", \"e04\", \"e05\", \"e06\", \"e07\", \"e08\", \"e09\", \"e10\", \"h01\", \"h02\", \"h03\", \"h04\", \"h05\", \"h06\", \"m01\", \"m02\", \"m03\", \"m04\", \"m05\", \"m06\", \"m07\", \"m08\", \"m09\", \"m10\", \"m11\", \"m12\", \"m13\", \"m14\"}"
+          }
+        },
+        {
+          "id": "h02",
+          "m": "let t = Value.Type(#shared[Text.Upper]) in [Function = Type.Is(t, type function), Required = Type.FunctionRequiredParameters(t), Params = Record.FieldNames(Type.FunctionParameters(t)), ReturnNullable = Type.IsNullable(Type.FunctionReturn(t))]",
+          "desktop": {
+            "outcome": "value",
+            "value": "[Function = true, Required = 1, Params = {\"text\", \"culture\"}, ReturnNullable = true]"
+          }
+        },
+        {
+          "id": "h03",
+          "m": "#shared[Q1] + 1",
+          "desktop": {
+            "outcome": "value",
+            "value": "null"
+          }
+        },
+        {
+          "id": "h04",
+          "m": "#shared[Text.Upper](\"a\")",
+          "desktop": {
+            "outcome": "value",
+            "value": "\"A\""
+          }
+        },
+        {
+          "id": "h05",
+          "m": "List.FirstN(Record.FieldNames(#shared), 3)",
+          "desktop": {
+            "outcome": "value",
+            "value": "{\"Q1\", \"s01\", \"s02\"}"
+          }
+        },
+        {
+          "id": "h06",
+          "m": "Value.Type(#shared[Text.Upper]) = Value.Type(Text.Upper)",
+          "desktop": {
+            "outcome": "value",
+            "value": "true"
+          }
+        },
+        {
+          "id": "m01",
+          "m": "let g = (n) => if n = 0 then 0 else h(n - 1), h = (n) => g(n) in g(3)",
+          "desktop": {
+            "outcome": "value",
+            "value": "0"
+          }
+        },
+        {
+          "id": "m02",
+          "m": "[g = (n) => if n = 0 then 0 else h(n - 1), h = (n) => g(n)][g](3)",
+          "desktop": {
+            "outcome": "value",
+            "value": "0"
+          }
+        },
+        {
+          "id": "m03",
+          "m": "let f = () => if false then g() else 1, g = () => f() in f()",
+          "desktop": {
+            "outcome": "value",
+            "value": "1"
+          }
+        },
+        {
+          "id": "m04",
+          "m": "let f = () => g, g = f in 1",
+          "desktop": {
+            "outcome": "value",
+            "value": "1"
+          }
+        },
+        {
+          "id": "m05",
+          "m": "let f = () => g, g = f in f",
+          "desktop": {
+            "outcome": "value",
+            "value": "function"
+          }
+        },
+        {
+          "id": "m06",
+          "m": "let f = () => b, b = 2 in f()",
+          "desktop": {
+            "outcome": "value",
+            "value": "2"
+          }
+        },
+        {
+          "id": "m07",
+          "m": "let f = () => g(), g = () => 1 in f()",
+          "desktop": {
+            "outcome": "value",
+            "value": "1"
+          }
+        },
+        {
+          "id": "m08",
+          "m": "let g = (n) => let h = (m) => g(m) in if n = 0 then 0 else h(n - 1) in g(3)",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "L'importation g ne correspond à aucune exportation. Avez-vous oublié une référence de module ?"
+          }
+        },
+        {
+          "id": "m09",
+          "m": "let g = (n) => if n = 0 then 0 else @h(n - 1), h = (n) => @g(n) in g(3)",
+          "desktop": {
+            "outcome": "value",
+            "value": "0"
+          }
+        },
+        {
+          "id": "m10",
+          "m": "[a = () => b, b = 1][a]()",
+          "desktop": {
+            "outcome": "value",
+            "value": "1"
+          }
+        },
+        {
+          "id": "m11",
+          "m": "let f = (n) => if n = 0 then 0 else f(n - 1), r = [f = 5, g = f(2)] in r",
+          "desktop": {
+            "outcome": "value",
+            "value": "[f = 5, g = error Expression.Error: Désolé... Nous n'avons pas pu convertir la valeur 5 en type Function.]"
+          }
+        },
+        {
+          "id": "m12",
+          "m": "let f = (n) => if n = 0 then 1 else n * f(n - 1) in [a = f(3), b = f]",
+          "desktop": {
+            "outcome": "value",
+            "value": "[a = error Expression.Error: L'importation f ne correspond à aucune exportation. Avez-vous oublié une référence de module ?, b = function]"
+          }
+        },
+        {
+          "id": "m13",
+          "m": "let x = 1, y = () => x in [x = 2, z = y()][z]",
+          "desktop": {
+            "outcome": "value",
+            "value": "1"
+          }
+        },
+        {
+          "id": "m14",
+          "m": "let f = () => 1 in let f = () => f() + 1 in f()",
+          "desktop": {
+            "outcome": "value",
+            "value": "2"
+          }
+        }
+      ]
+    },
+    {
+      "name": "names",
+      "shared": [
+        [
+          "Q1",
+          "41"
+        ],
+        [
+          "Q2",
+          "\"hello\""
+        ]
+      ],
+      "cases": [
+        {
+          "id": "n01",
+          "m": "zz",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "L'importation zz ne correspond à aucune exportation. Avez-vous oublié une référence de module ?"
+          }
+        },
+        {
+          "id": "n02",
+          "m": "Text.NoSuch(\"a\")",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "L'importation Text.NoSuch ne correspond à aucune exportation. Avez-vous oublié une référence de module ?"
+          }
+        },
+        {
+          "id": "n03",
+          "m": "#\"No Such\"",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "L'importation No Such ne correspond à aucune exportation. Avez-vous oublié une référence de module ?"
+          }
+        },
+        {
+          "id": "n04",
+          "m": "[a = 1, b = zz]",
+          "desktop": {
+            "outcome": "value",
+            "value": "[a = 1, b = error Expression.Error: L'importation zz ne correspond à aucune exportation. Avez-vous oublié une référence de module ?]"
+          }
+        },
+        {
+          "id": "n05",
+          "m": "let a = zz in 1",
+          "desktop": {
+            "outcome": "value",
+            "value": "1"
+          }
+        },
+        {
+          "id": "n06",
+          "m": "if false then zz else 1",
+          "desktop": {
+            "outcome": "value",
+            "value": "1"
+          }
+        },
+        {
+          "id": "n07",
+          "m": "Expression.Evaluate(\"if false then zz else 1\")",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "[1,15-1,17] Le nom « zz » n'existe pas dans le contexte actuel."
+          }
+        },
+        {
+          "id": "n08",
+          "m": "[a = Q1, b = #shared[Q1]]",
+          "desktop": {
+            "outcome": "value",
+            "value": "[a = 41, b = 41]"
+          }
+        },
+        {
+          "id": "n09",
+          "m": "#shared[n01]",
+          "desktop": {
+            "outcome": "value",
+            "value": "null"
+          }
+        },
+        {
+          "id": "n10",
+          "m": "Record.Field(#sections[Section1], \"Q1\")",
+          "desktop": {
+            "outcome": "value",
+            "value": "null"
+          }
+        },
+        {
+          "id": "n11",
+          "m": "Q1",
+          "desktop": {
+            "outcome": "value",
+            "value": "41"
+          }
+        },
+        {
+          "id": "n12",
+          "m": "Expression.Evaluate(\"Q1\", [Q1 = Q1])",
+          "desktop": {
+            "outcome": "value",
+            "value": "41"
+          }
+        },
+        {
+          "id": "n14",
+          "m": "#shared[Q2]",
+          "desktop": {
+            "outcome": "value",
+            "value": "null"
+          }
+        },
+        {
+          "id": "n15",
+          "m": "Q2",
+          "desktop": {
+            "outcome": "value",
+            "value": "\"hello\""
+          }
+        },
+        {
+          "id": "n16",
+          "m": "Record.FieldNames(#sections[Section1])",
+          "desktop": {
+            "outcome": "value",
+            "value": "{\"Q1\", \"Q2\", \"n01\", \"n02\", \"n03\", \"n04\", \"n05\", \"n06\", \"n07\", \"n08\", \"n09\", \"n10\", \"n11\", \"n12\", \"n14\", \"n15\", \"n16\", \"n17\", \"n18\", \"n19\"}"
+          }
+        },
+        {
+          "id": "n17",
+          "m": "Expression.Evaluate(\"1 +\")",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "[1,4-1,4] Jeton Literal attendu."
+          }
+        },
+        {
+          "id": "n18",
+          "m": "Expression.Evaluate(\"let x = in x\")",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "[1,9-1,11] Jeton Literal attendu."
+          }
+        },
+        {
+          "id": "n19",
+          "m": "Expression.Evaluate(\"zz + yy\")",
+          "desktop": {
+            "outcome": "error",
+            "reason": "Expression.Error",
+            "message": "[1,1-1,3] Le nom « zz » n'existe pas dans le contexte actuel."
+          }
+        }
+      ]
+    },
+    {
+      "name": "top",
+      "shared": [],
+      "cases": [
+        {
+          "id": "t01",
+          "raw": true,
+          "m": "let\n    g = (n) => if n = 0 then \"0\" else h(n - 1),\n    h = (n) => g(n),\n    Out = #table(type table [Id = text, Outcome = text, Value = text, Reason = text, Message = text], {{\"t01\", \"value\", g(3), null, null}})\nin\n    Out",
+          "desktop": {
+            "outcome": "query_error",
+            "message": "Une référence cyclique a été détectée au cours de l'évaluation."
+          }
+        },
+        {
+          "id": "t02",
+          "raw": true,
+          "m": "let\n    g = (n) => if n = 0 then \"0\" else g(n - 1),\n    Out = #table(type table [Id = text, Outcome = text, Value = text, Reason = text, Message = text], {{\"t02\", \"value\", g(3), null, null}})\nin\n    Out",
+          "desktop": {
+            "outcome": "value",
+            "value": null
+          }
+        },
+        {
+          "id": "t03",
+          "raw": true,
+          "m": "let\n    Out = let g = (n) => if n = 0 then \"0\" else h(n - 1), h = (n) => g(n) in #table(type table [Id = text, Outcome = text, Value = text, Reason = text, Message = text], {{\"t03\", \"value\", g(3), null, null}})\nin\n    Out",
+          "desktop": {
+            "outcome": "value",
+            "value": "0"
+          }
+        },
+        {
+          "id": "t04",
+          "raw": true,
+          "m": "let\n    a = b,\n    b = 1,\n    Out = #table(type table [Id = text, Outcome = text, Value = text, Reason = text, Message = text], {{\"t04\", \"value\", Text.From(a), null, null}})\nin\n    Out",
+          "desktop": {
+            "outcome": "value",
+            "value": "1"
+          }
+        },
+        {
+          "id": "t05",
+          "raw": true,
+          "m": "let\n    g = (n) => if n = 0 then \"0\" else h(n - 1),\n    h = (n) => g(n),\n    Out = #table(type table [Id = text, Outcome = text, Value = text, Reason = text, Message = text], {{\"t05\", \"value\", \"1\", null, null}})\nin\n    Out",
+          "desktop": {
+            "outcome": "value",
+            "value": "1"
+          }
+        },
+        {
+          "id": "t06",
+          "raw": true,
+          "m": "let\n    g = (n) => if n = 0 then \"0\" else h(n - 1),\n    h = (n) => g(n),\n    R = try g(3),\n    Out = #table(type table [Id = text, Outcome = text, Value = text, Reason = text, Message = text], {{\"t06\", if R[HasError] then \"error\" else \"value\", if R[HasError] then null else R[Value], if R[HasError] then R[Error][Reason] else null, if R[HasError] then R[Error][Message] else null}})\nin\n    Out",
+          "desktop": {
+            "outcome": "query_error",
+            "message": "Une référence cyclique a été détectée au cours de l'évaluation."
+          }
+        },
+        {
+          "id": "t07",
+          "raw": true,
+          "m": "let\n    g = (n) => if n = 0 then \"0\" else @h(n - 1),\n    h = (n) => @g(n),\n    Out = #table(type table [Id = text, Outcome = text, Value = text, Reason = text, Message = text], {{\"t07\", \"value\", g(3), null, null}})\nin\n    Out",
+          "desktop": {
+            "outcome": "query_error",
+            "message": "Une référence cyclique a été détectée au cours de l'évaluation."
+          }
+        },
+        {
+          "id": "t08",
+          "raw": true,
+          "m": "[\n    g = (n) => if n = 0 then \"0\" else h(n - 1),\n    h = (n) => g(n),\n    Out = #table(type table [Id = text, Outcome = text, Value = text, Reason = text, Message = text], {{\"t08\", \"value\", g(3), null, null}})\n][Out]",
+          "desktop": {
+            "outcome": "value",
+            "value": "0"
+          }
+        },
+        {
+          "id": "x01",
+          "m": "Value.Type(Text.Upper) = Value.Type(Text.Upper)",
+          "desktop": {
+            "outcome": "value",
+            "value": "true"
+          }
+        },
+        {
+          "id": "x02",
+          "m": "type text = type text",
+          "desktop": {
+            "outcome": "value",
+            "value": "true"
+          }
+        },
+        {
+          "id": "x03",
+          "m": "Value.Type(1) = Value.Type(2)",
+          "desktop": {
+            "outcome": "value",
+            "value": "true"
+          }
+        },
+        {
+          "id": "x04",
+          "m": "Text.Upper = Text.Upper",
+          "desktop": {
+            "outcome": "value",
+            "value": "true"
+          }
+        },
+        {
+          "id": "x05",
+          "m": "#shared[Text.Upper] = Text.Upper",
+          "desktop": {
+            "outcome": "value",
+            "value": "true"
+          }
+        },
+        {
+          "id": "x06",
+          "m": "let f = Text.Upper in Value.Type(f) = Value.Type(Text.Upper)",
+          "desktop": {
+            "outcome": "value",
+            "value": "true"
+          }
+        },
+        {
+          "id": "x07",
+          "m": "Value.Type(Text.Upper) = Value.Type(Text.Lower)",
+          "desktop": {
+            "outcome": "value",
+            "value": "false"
+          }
+        },
+        {
+          "id": "x08",
+          "m": "(type function (x as text) as text) = (type function (x as text) as text)",
+          "desktop": {
+            "outcome": "value",
+            "value": "false"
+          }
+        }
+      ]
+    }
+  ]
+}

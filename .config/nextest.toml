@@ -38,6 +38,17 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 filter = 'package(bicraft-engine) & test(/^preview::general::(storage_tests::storage_engine_matches_the_reference_|mem_tests::topn_over_a_grouping_)/)'
 slow-timeout = { period = "120s", terminate-after = 5 }
 
+# The exports of 60,000 groups past the grouping caps (crates/engine/src/export_data_tests.rs):
+# about 130 s alone, 220-250 s in the gate (measured 2026-12-13/14), killed at 300 s once other
+# builds loaded the machine; ten minutes before they are killed, as the tests above.
+[[profile.default.overrides]]
+filter = 'package(bicraft-engine) & test(/^export_data::tests::(an_export_sorted_by_a_value_past_the_grouping_caps_|an_iterator_bicraft_does_not_stream_|an_ascending_export_past_the_grouping_caps_)/)'
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+[[profile.ci.overrides]]
+filter = 'package(bicraft-engine) & test(/^export_data::tests::(an_export_sorted_by_a_value_past_the_grouping_caps_|an_iterator_bicraft_does_not_stream_|an_ascending_export_past_the_grouping_caps_)/)'
+slow-timeout = { period = "120s", terminate-after = 5 }
+
 # Every command against empty and hostile params in four session states (about 300,000 runs):
 # a few minutes alone, more while other builds load the machine; ten minutes before it is killed.
 [[profile.default.overrides]]

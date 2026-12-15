@@ -1588,6 +1588,7 @@ impl App {
         crate::storage_ui::show(self, ui.ctx());
         crate::refresh_policy_dialog::show(self, ui.ctx());
         crate::get_data::show(self, ui.ctx());
+        crate::options_dialog::show(self, ui.ctx());
         crate::source_settings::show(self, ui.ctx());
         crate::enter_data::show(self, ui.ctx());
         crate::pq_editor::show(self, ui.ctx());

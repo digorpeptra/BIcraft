@@ -815,10 +815,10 @@ pub fn exasol_replies(data: &[u8]) {
 }
 
 /// The OData readers over one input: `$metadata` (CSDL), the URL checks, the value readers, an
-/// entity-set page against a column of every type.
+/// entity-set page against a column of every type; a WebHDFS listing and folder URL.
 pub fn odata_payloads(data: &[u8]) {
     use bicraft_data::html;
-    use bicraft_webdata::{csdl, http, legacy, odata};
+    use bicraft_webdata::{csdl, hdfs, http, legacy, odata};
     let columns: Vec<csdl::Property> = [
         ("s", "Edm.String"),
         ("b", "Edm.Boolean"),
@@ -845,7 +845,9 @@ pub fn odata_payloads(data: &[u8]) {
     })
     .collect();
     let _ = legacy::from_atom(data, "http://h/s/X");
+    let _ = hdfs::statuses(data);
     if let Ok(text) = std::str::from_utf8(data) {
+        let _ = hdfs::options("Hdfs.Files", &[bicraft_data::connect::Arg::Text(text.to_string())]);
         let _ = csdl::parse(text);
         let limits = html::Limits {
             max_nodes: 100_000,
@@ -910,10 +912,40 @@ pub fn databricks_answers(data: &[u8]) {
     let _ = bicraft_databricks::read_answer(&frames(data, 4), 10_000);
 }
 
+/// A BigQuery REST answer: three frames, the `jobs.query` response then the
+/// `jobs.getQueryResults` responses that follow it (polls, then pages), at most 10 000 rows.
+pub fn bigquery_answers(data: &[u8]) {
+    let _ = bicraft_bigquery::read_answer(&frames(data, 3), 10_000);
+}
+
 /// A ClickHouse HTTP answer in `JSONCompactEachRowWithNamesAndTypes` (names, types, then one JSON
 /// array per row, an exception text possibly in place of a row), at most 10 000 rows.
 pub fn clickhouse_answers(data: &[u8]) {
     let _ = bicraft_clickhouse::read_answer(data, 10_000);
+}
+
+/// Trino's client-protocol pages (JSON documents one after the other: `nextUri`, `columns`,
+/// `data`, an `error`), read until one has no `nextUri`, at most 10 000 rows.
+pub fn trino_pages(data: &[u8]) {
+    let _ = bicraft_trino::read_answer(data, 10_000);
+}
+
+/// An Azure Data Explorer answer, read both as a v2 query answer (a JSON array of frames: the
+/// data set header, tables or progressive fragments, the completion with its errors) and as a v1
+/// management answer (`Tables`), at most 10 000 rows.
+pub fn kusto_answers(data: &[u8]) {
+    let _ = bicraft_kusto::read_answer(data, 10_000);
+    let _ = bicraft_kusto::read_v1(data, 10_000);
+}
+
+/// An Azure Storage answer, read as each answer the connector reads: a Blob listing of
+/// containers and of blobs (XML, `NextMarker`), a Data Lake path listing (JSON) and an error
+/// body (XML or JSON), at most 10 000 items.
+pub fn azstorage_answers(data: &[u8]) {
+    let _ = bicraft_azstorage::read_containers(data, 10_000);
+    let _ = bicraft_azstorage::read_blobs(data, 10_000);
+    let _ = bicraft_azstorage::read_paths(data, 10_000);
+    let _ = bicraft_azstorage::read_error(data);
 }
 
 // ------------------------------------------------------------------------------------------------

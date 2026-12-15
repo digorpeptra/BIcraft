@@ -15,7 +15,7 @@ const MAX_SQL_LEN: usize = 1 << 20;
 pub enum TableKind {
     /// An ordinary table keyed by rowid; its rows can be read.
     Rowid,
-    /// A `WITHOUT ROWID` table, stored as an index b-tree. Listed but not readable.
+    /// A `WITHOUT ROWID` table, stored as an index b-tree whose keys are its rows.
     WithoutRowid,
     /// A virtual table (`CREATE VIRTUAL TABLE`): no storage of its own. Listed but not readable.
     Virtual,
@@ -107,6 +107,45 @@ impl TableInfo {
                 next += 1;
             }
         }
+        self.layout_with(storage)
+    }
+
+    /// The layout of a `WITHOUT ROWID` table's records: the `PRIMARY KEY` columns first, in the
+    /// key's order, then the other stored columns in declaration order (fileformat2 §2.5,
+    /// "Representation Of SQL Tables"; withoutrowid.html). A key column named twice, or a key
+    /// that names no declared column, is reported.
+    pub(crate) fn without_rowid_layout(&self) -> Result<RowLayout, String> {
+        let extras = table_extras(&self.sql)?;
+        let key = extras
+            .keys
+            .iter()
+            .find(|k| k.primary)
+            .ok_or_else(|| format!("the WITHOUT ROWID table `{}` has no PRIMARY KEY", self.name))?;
+        let mut storage: Vec<Option<usize>> = vec![None; self.columns.len()];
+        let mut next = 0usize;
+        for k in &key.columns {
+            let ci = self
+                .column_index(&k.name)
+                .ok_or_else(|| format!("primary key column `{}` is not declared", k.name))?;
+            match storage.get_mut(ci) {
+                Some(slot @ None) => *slot = Some(next),
+                _ => return Err(format!("primary key column `{}` is named twice", k.name)),
+            }
+            next += 1;
+        }
+        for (ci, c) in self.columns.iter().enumerate() {
+            if c.generated == Some(Generated::Virtual) {
+                continue;
+            }
+            if let Some(slot @ None) = storage.get_mut(ci) {
+                *slot = Some(next);
+                next += 1;
+            }
+        }
+        Ok(self.layout_with(storage))
+    }
+
+    fn layout_with(&self, storage: Vec<Option<usize>>) -> RowLayout {
         RowLayout {
             storage,
             rowid_alias: self.columns.iter().position(|c| c.rowid_alias),

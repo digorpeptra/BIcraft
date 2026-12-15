@@ -286,6 +286,10 @@ fn write_json(interp: &mut Interp, v: &Value, out: &mut String, depth: usize) ->
             let t = Value::Table(l.force(interp)?);
             write_json(interp, &t, out, depth)?;
         }
+        Value::QueryRef(_) => {
+            let q = interp.resolve(v.clone())?;
+            write_json(interp, &q, out, depth)?;
+        }
         Value::Function(_) | Value::Type(_) | Value::Remote(_) => {
             return expr_err("We can't convert values of this type to JSON.");
         }

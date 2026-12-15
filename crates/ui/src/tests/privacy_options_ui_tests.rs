@@ -1,6 +1,7 @@
-//! File › Options and settings › Privacy (`privacy_options.rs`) through the accessibility tree
-//! (egui_kittest, no GPU), over an engine session: the choice runs `source.firewall` and the
-//! page reads the file's value back from the snapshot, in English and French.
+//! File › Options and settings › Options › Current file › Privacy (`options_dialog.rs`) through the
+//! accessibility tree (egui_kittest, no GPU), over an engine session: the choice, once OK is
+//! clicked, runs `source.firewall` and the page reads the file's value back from the snapshot, in
+//! English and French.
 
 use std::path::Path;
 
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::backstage_tests::{engine_shell, steps};
 use super::harness;
+use super::report_settings_ui_tests::open_page;
 use crate::App;
 use crate::shell::Caps;
 
@@ -49,11 +51,13 @@ fn sent(h: &Harness<'_, App>) -> Vec<Value> {
 
 #[test]
 fn the_privacy_choice_runs_its_command_and_reads_back() {
-    for (lang, file, options, ignore, combine) in [
+    for (lang, file, options, page, ok, ignore, combine) in [
         (
             "en-US",
             "File",
             "Options and settings",
+            "Privacy, current file",
+            "OK",
             "Ignore the privacy levels: data of any source may be sent to another source",
             "Combine data according to each source's privacy level",
         ),
@@ -61,17 +65,19 @@ fn the_privacy_choice_runs_its_command_and_reads_back() {
             "fr-FR",
             "Fichier",
             "Options et paramètres",
+            "Confidentialité, fichier actuel",
+            "OK",
             "Ignorer les niveaux de confidentialité : les données d'une source peuvent être envoyées à une autre source",
             "Combiner les données selon le niveau de confidentialité de chaque source",
         ),
     ] {
         let mut h = app(lang);
-        h.get_by_label(file).click();
-        steps(&mut h, 3);
-        h.get_by_label(options).click();
-        steps(&mut h, 3);
+        open_page(&mut h, file, options, page);
         assert_eq!(ignored(&h), json!(false), "{lang}");
         h.get_by_label(ignore).click();
+        steps(&mut h, 3);
+        assert!(sent(&h).is_empty(), "{lang}: nothing before OK");
+        h.get_by_label(ok).click();
         steps(&mut h, 6);
         assert_eq!(sent(&h), vec![json!({"ignore_privacy_levels": true})], "{lang}");
         assert_eq!(
@@ -79,7 +85,10 @@ fn the_privacy_choice_runs_its_command_and_reads_back() {
             json!(true),
             "{lang}: the snapshot reads the file's value"
         );
+        open_page(&mut h, file, options, page);
         h.get_by_label(combine).click();
+        steps(&mut h, 3);
+        h.get_by_label(ok).click();
         steps(&mut h, 6);
         assert_eq!(ignored(&h), json!(false), "{lang}");
         assert_eq!(sent(&h).len(), 2, "{lang}");
@@ -116,10 +125,7 @@ fn a_files_option_waits_for_the_user_and_levels_are_kept_in_the_settings() {
         .collect();
     assert_eq!(replayed, vec![kept], "the kept level is set in the new session");
 
-    h.get_by_label("File").click();
-    steps(&mut h, 3);
-    h.get_by_label("Options and settings").click();
-    steps(&mut h, 3);
+    open_page(&mut h, "File", "Options and settings", "Privacy, current file");
     assert_eq!(ignored(&h), json!(true), "the file asks");
     h.get_by_label_contains("This file asks to ignore the privacy levels. They are still enforced");
 

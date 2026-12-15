@@ -316,7 +316,9 @@ fn reads_at(e: &Expr, rows: &[String], out: &mut Vec<String>, depth: usize) {
                 go(base);
             }
         }
-        Expr::Project(base, ..) | Expr::Unary(_, base) | Expr::Error(base) => go(base),
+        Expr::Project(base, ..) | Expr::Unary(_, base) | Expr::Error(base) | Expr::HidesOwnName(base) => {
+            go(base)
+        }
         Expr::Let(b, body) => {
             for (_, x) in b.iter() {
                 go(x);
@@ -364,7 +366,12 @@ fn reads_at(e: &Expr, rows: &[String], out: &mut Vec<String>, depth: usize) {
                 Handler::Catch(_, c) => go(c),
             }
         }
-        Expr::Const(_) | Expr::Ident(_) | Expr::Type(_) | Expr::NotImplemented => {}
+        Expr::Const(_)
+        | Expr::Ident(_)
+        | Expr::Inclusive(_)
+        | Expr::Type(_)
+        | Expr::NotImplemented
+        | Expr::StepCycle => {}
     }
 }
 

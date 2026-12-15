@@ -128,6 +128,8 @@ pub struct DocUi {
     pub get_data: Option<crate::get_data::GetData>,
     /// Data source settings, while open (`crate::source_settings`).
     pub source_settings: Option<crate::source_settings::Dialog>,
+    /// File › Options and settings › Options, while open (`crate::options_dialog`).
+    pub options: Option<crate::options_dialog::Dialog>,
     /// The Enter data / Edit data grid, while open (`crate::enter_data`).
     pub enter_data: Option<crate::enter_data::Grid>,
     /// The Power Query editor (Transform data), while open (`crate::pq_editor`).

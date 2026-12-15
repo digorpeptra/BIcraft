@@ -24,8 +24,9 @@ ship the fix before you disclose it.
 
 ## Supported versions
 
-BIcraft has no stable release yet. Fixes go to `main`; once releases exist, the latest one gets
-security fixes.
+Only the latest release gets security fixes. A fix lands on `main` first and ships in the next
+release ([releases](https://github.com/digorpeptra/BIcraft/releases)); BIcraft is still before 1.0,
+so older releases are not patched.
 
 ## Scope
 

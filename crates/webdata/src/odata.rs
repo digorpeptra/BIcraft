@@ -12,6 +12,7 @@
 //!
 //! See docs/formats/odata.md.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -131,6 +132,16 @@ enum Root {
     },
 }
 
+/// A text column read from an instance annotation of another property: Dataverse's
+/// `<field>_display` columns, the `OData.Community.Display.V1.FormattedValue` of `<field>`
+/// ([`crate::dynamics`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Annotated {
+    pub column: String,
+    pub property: String,
+    pub annotation: String,
+}
+
 /// One `OData.Feed` call.
 pub struct Feed {
     client: Arc<Client>,
@@ -140,6 +151,10 @@ pub struct Feed {
     legacy: bool,
     metadata_url: String,
     metadata: Option<Metadata>,
+    /// Columns in name order instead of `$metadata` order.
+    sorted: bool,
+    /// Annotation columns by entity set ([`Feed::annotate`]).
+    annotated: HashMap<String, Vec<Annotated>>,
 }
 
 /// The feed URL as a base for relative URLs: without query, ending with `/`.
@@ -252,7 +267,50 @@ impl Feed {
             legacy,
             metadata_url,
             metadata: None,
+            sorted: false,
+            annotated: HashMap::new(),
         })
+    }
+
+    /// Gives the columns in name order (ordinal), annotation columns included.
+    pub fn sort_columns(&mut self) {
+        self.sorted = true;
+    }
+
+    /// Adds `columns` to the entity set `set`: each a text column read from an instance
+    /// annotation of a property the set has (one whose property it lacks is left out). The
+    /// requests then select the property for it.
+    pub fn annotate(&mut self, set: &str, columns: Vec<Annotated>) {
+        self.annotated.insert(set.to_string(), columns);
+    }
+
+    /// Whether [`Feed::annotate`] was called for `set`.
+    pub fn is_annotated(&self, set: &str) -> bool {
+        self.annotated.contains_key(set)
+    }
+
+    /// The entity sets of the service document, by name (none for a feed that is one).
+    pub fn set_names(&self) -> Vec<String> {
+        match &self.root {
+            Root::Service(list) => list.iter().map(|e| e.name.clone()).collect(),
+            Root::Table { .. } => Vec::new(),
+        }
+    }
+
+    /// Reads every entity set at `<under>/<name>` below the service root instead of the URL the
+    /// service document gives (Business Central's `companies(<id>)/<set>`).
+    pub fn rebase_sets(&mut self, under: &str) {
+        if let Root::Service(list) = &mut self.root {
+            let root = base(&self.opts.url);
+            for e in list.iter_mut() {
+                e.url = format!("{}{}/{}", root, under.trim_matches('/'), e.name);
+            }
+        }
+    }
+
+    /// The service root's URL, as given.
+    pub fn url(&self) -> &str {
+        &self.opts.url
     }
 
     fn metadata(&mut self) -> Result<&Metadata, ConnectError> {
@@ -291,11 +349,55 @@ impl Feed {
 
     fn properties(&mut self, set: &str) -> Result<Vec<Property>, ConnectError> {
         let m = self.metadata()?;
-        m.set(set).map(|s| s.columns.clone()).ok_or_else(|| {
+        let mut props = m.set(set).map(|s| s.columns.clone()).ok_or_else(|| {
             net(format!(
                 "OData.Feed: the metadata does not describe the entity set `{set}`"
             ))
-        })
+        })?;
+        if let Some(extra) = self.annotated.get(set) {
+            let added: Vec<Property> = extra
+                .iter()
+                .filter(|a| props.iter().any(|p| p.name == a.property))
+                .filter(|a| !props.iter().any(|p| p.name == a.column))
+                .map(|a| Property {
+                    name: a.column.clone(),
+                    edm: "Edm.String".into(),
+                    ty: RemoteType::Text,
+                })
+                .collect();
+            props.extend(added);
+        }
+        if self.sorted {
+            props.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        Ok(props)
+    }
+
+    /// The annotation columns of `set`.
+    fn annotated_of(&self, set: &str) -> &[Annotated] {
+        self.annotated.get(set).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// `q` as sent: an annotation column selects its property.
+    fn sent(&self, set: &str, q: &RemoteQuery) -> RemoteQuery {
+        let ann = self.annotated_of(set);
+        let mut out = q.clone();
+        if let Some(cols) = &mut out.columns
+            && !ann.is_empty()
+        {
+            let mut mapped: Vec<String> = Vec::with_capacity(cols.len());
+            for c in cols.iter() {
+                let name = ann
+                    .iter()
+                    .find(|a| a.column == *c)
+                    .map_or(c.as_str(), |a| a.property.as_str());
+                if !mapped.iter().any(|m| m == name) {
+                    mapped.push(name.to_string());
+                }
+            }
+            *cols = mapped;
+        }
+        out
     }
 }
 
@@ -309,7 +411,7 @@ fn with_header(headers: &[(String, String)], name: &str, value: &str) -> Vec<(St
     h
 }
 
-fn check_status(r: &http::Response, url: &str) -> Result<(), ConnectError> {
+pub(crate) fn check_status(r: &http::Response, url: &str) -> Result<(), ConnectError> {
     if (200..300).contains(&r.status) {
         return Ok(());
     }
@@ -331,7 +433,7 @@ fn check_status(r: &http::Response, url: &str) -> Result<(), ConnectError> {
     Err(source(text))
 }
 
-fn get_json(client: &Client, opts: &Options, url: &str) -> Result<Value, ConnectError> {
+pub(crate) fn get_json(client: &Client, opts: &Options, url: &str) -> Result<Value, ConnectError> {
     let mut headers = with_header(&opts.headers, "Accept", ACCEPT_JSON);
     headers.push(("OData-MaxVersion".into(), "4.0".into()));
     headers.push(("MaxDataServiceVersion".into(), "3.0".into()));
@@ -560,7 +662,8 @@ impl Source for Feed {
     }
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
-        let (_, url) = self.set_at(&q.table)?;
+        let (set, url) = self.set_at(&q.table)?;
+        let q = &self.sent(&set, q);
         Ok(Some(match url {
             Some(u) => {
                 let mut pairs = self.opts.query.clone();
@@ -591,10 +694,12 @@ impl Source for Feed {
                 rows: Vec::new(),
             });
         }
+        let ann = self.annotated_of(&set).to_vec();
+        let sent = self.sent(&set, q);
         let (first, mut at) = match (&self.root, url) {
             (_, Some(u)) => {
                 let mut pairs = self.opts.query.clone();
-                pairs.extend(system_options_for(q, self.legacy));
+                pairs.extend(system_options_for(&sent, self.legacy));
                 let u = http::with_query(&u, &pairs);
                 (get_json(&self.client, &self.opts, &u)?, u)
             }
@@ -628,7 +733,7 @@ impl Source for Feed {
                         format!("OData.Feed: the entity set `{set}` has more than {max_rows} rows"),
                     ));
                 }
-                rows.push(row(e, &wanted)?);
+                rows.push(row_with(e, &wanted, &ann)?);
             }
             if rows.len() >= limit {
                 break;
@@ -681,16 +786,31 @@ pub fn page_rows(
 
 /// One entity as a row of `columns` (a missing property is null).
 pub fn row(e: &Value, columns: &[Property]) -> Result<Vec<RemoteValue>, ConnectError> {
+    row_with(e, columns, &[])
+}
+
+/// [`row`], the columns of `ann` read from their property's annotation
+/// (`<property>@<annotation>`).
+pub fn row_with(
+    e: &Value,
+    columns: &[Property],
+    ann: &[Annotated],
+) -> Result<Vec<RemoteValue>, ConnectError> {
     let Some(obj) = e.as_object() else {
         return Err(net("OData.Feed: an entity is not a JSON object"));
     };
     columns
         .iter()
         .map(|p| {
-            value(obj.get(&p.name).unwrap_or(&Value::Null), p.ty).ok_or_else(|| {
+            let key = match ann.iter().find(|a| a.column == p.name) {
+                Some(a) => format!("{}@{}", a.property, a.annotation),
+                None => p.name.clone(),
+            };
+            let v = obj.get(&key).unwrap_or(&Value::Null);
+            value(v, p.ty).ok_or_else(|| {
                 net(format!(
                     "OData.Feed: the value `{}` of the {} property `{}` does not read as its type",
-                    http::clip(&obj.get(&p.name).map(Value::to_string).unwrap_or_default()),
+                    http::clip(&v.to_string()),
                     p.edm,
                     p.name
                 ))

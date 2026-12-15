@@ -156,6 +156,102 @@ fn azure_sql_sign_in_in_the_browser_is_remembered_renewed_and_forgotten() {
     assert!(e.contains("source.credentials"), "{e}");
 }
 
+/// A Dataverse environment's TDS endpoint: its `account` table, as the Dataverse connector
+/// lists it.
+fn dataverse_answer(q: &str) -> Option<Vec<u8>> {
+    let meta = || tok::columns(&[("name", tok::NVARCHAR)]);
+    if q == bicraft_sqlserver::sql::objects(None) {
+        let mut t = tok::columns(&[
+            ("name", tok::NVARCHAR),
+            ("name", tok::NVARCHAR),
+            ("type", tok::NVARCHAR),
+        ]);
+        t.extend_from_slice(&tok::row(&[
+            &tok::nvarchar(Some("dbo")),
+            &tok::nvarchar(Some("account")),
+            &tok::nvarchar(Some("U ")),
+        ]));
+        return Some(t);
+    }
+    if q == "SELECT TOP (0) * FROM [dbo].[account]" {
+        return Some(meta());
+    }
+    q.starts_with("SELECT").then(|| {
+        let mut t = meta();
+        t.extend_from_slice(&tok::row(&[&tok::nvarchar(Some("Contoso"))]));
+        t
+    })
+}
+
+/// `source.navigate {kind: dataverse}`: a SQL Server login is refused before anything is sent;
+/// after an Entra sign-in, the environment's tables list with the Dataverse connector's
+/// navigation query, which previews through the SQL Server connector.
+#[test]
+fn dataverse_lists_and_previews_its_tables_after_an_entra_sign_in_only() {
+    const SCOPE: &str = "https://org.crm.dynamics.com/.default";
+    let p = Arc::new(fake_provider::start().unwrap());
+    let p2 = Arc::clone(&p);
+    let srv = fake::start(Script {
+        token: Some(Arc::new(move |t: &str| p2.valid(t, SCOPE))),
+        ..Script::new("reader", "pw", Arc::new(dataverse_answer))
+    })
+    .unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let mut s = session(&store);
+    let key = srv.server();
+    let navigate = json!({"kind": "dataverse", "server": key});
+    // hostile or incomplete params: an error, nothing sent
+    for bad in [
+        json!({"kind": "dataverse"}),
+        json!({"kind": "dataverse", "server": ""}),
+        json!({"kind": "dataverse", "server": 7}),
+        json!({"kind": "dataverse", "server": "https://org.crm.dynamics.com/"}),
+        json!({"kind": "dataverse", "server": format!("{key}\\inst")}),
+        json!({"kind": "dataverse", "server": "x".repeat(70_000)}),
+        json!({"kind": "dataverse", "server": key, "database": "db"}),
+        json!({"kind": "dataverse", "server": key, "query": "DELETE FROM account"}),
+    ] {
+        assert!(s.execute("source.navigate", &bad).is_err(), "{bad}");
+    }
+    run(
+        &mut s,
+        "source.credentials",
+        json!({"server": key, "user": "reader", "password": "pw"}),
+    );
+    let e = s.execute("source.navigate", &navigate).unwrap_err();
+    assert!(e.contains("Microsoft Entra ID"), "{e}");
+    assert!(srv.seen().auth.is_empty());
+
+    let started = run(
+        &mut s,
+        "source.sign_in",
+        sign_in_params(&p, json!({"server": key, "scope": SCOPE, "remember": false})),
+    );
+    assert_eq!(
+        fake_provider::browse(started["authorize_url"].as_str().unwrap()).unwrap(),
+        200
+    );
+    let r = settled(&mut s, "sqlserver", &key);
+    assert_eq!(r["sign_in"]["state"], "signed_in", "{r}");
+    let nav = run(&mut s, "source.navigate", navigate);
+    assert_eq!(nav["kind"], "dataverse");
+    assert_eq!(nav["allow_connectors"], json!(["sqlserver"]));
+    assert_eq!(nav["items"][0]["name"], "account", "{nav}");
+    let m = nav["items"][0]["m"].as_str().unwrap();
+    assert!(
+        m.contains(&format!("CommonDataService.Database(\"{key}\")"))
+            && m.contains("{[Schema=\"dbo\",Item=\"account\"]}[Data]"),
+        "{m}"
+    );
+    let v = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "allow_connectors": ["sqlserver"]}),
+    );
+    assert_eq!(v["rows"], json!([["Contoso"]]), "{v}");
+    assert!(srv.seen().auth.iter().all(|a| a == "token"));
+}
+
 #[test]
 fn web_sign_in_with_a_device_code_sends_a_bearer_token() {
     let p = Arc::new(fake_provider::start().unwrap());

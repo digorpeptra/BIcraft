@@ -20,6 +20,7 @@ mod decomp;
 #[cfg(test)]
 mod decomp_tests;
 mod expand;
+mod fluent2;
 mod grids;
 mod interactions;
 mod interactions_collect;
@@ -58,6 +59,7 @@ usage: cargo xtask oracle-gen <set> ARGS   (tools/render-oracle/README.md)
   charts OUT.pbix CMDS.json LAYOUT.json  bare columns, sparklines, visual-calculation errors
   viscalc OUT.pbix CMDS.json LAYOUT.json visual-calculation resets, axes and hidden fields
   settle OUT.pbip CMDS.json LAYOUT.json  visual-calculation sorts, row limit, lookups; constants
+  fluent2 OUT.pbix CMDS.json LAYOUT.json Desktop's new-report base theme named without its file
   parts DIR [patch]                      pie / donut / gauge / cards / KPI / funnel / treemap
   slicers DIR [patch]                    every slicer mode
   expand DIR [patch]                     expanded matrices, per-level subtotals (set `expand`)
@@ -77,6 +79,7 @@ pub fn cmd_gen(args: &[String]) -> Result<(), String> {
         ["charts", out, cmds, layout] => charts::run(out, Path::new(cmds), Path::new(layout)),
         ["viscalc", out, cmds, layout] => viscalc::run(out, Path::new(cmds), Path::new(layout)),
         ["settle", out, cmds, layout] => settle::run(out, Path::new(cmds), Path::new(layout)),
+        ["fluent2", out, cmds, layout] => fluent2::run(out, Path::new(cmds), Path::new(layout)),
         ["parts", dir] => parts::run(dir, false),
         ["parts", dir, "patch"] => parts::run(dir, true),
         ["expand", dir] => expand::run(dir, false),

@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use super::backstage_tests::{engine_shell, steps};
 use super::harness;
 use crate::App;
-use crate::backstage::Page;
 use crate::registry::Tab as RTab;
 use crate::shell::Caps;
 
@@ -146,21 +145,34 @@ fn the_presets_menu_applies_a_preset_or_opens_the_options() {
     h.get_by_label("Interactivity").click();
     steps(&mut h, 4);
     assert_eq!(setting(&h, "query_reduction")["preset"], "interactivity");
-    // Customize… opens File › Options and settings
+    // Customize… opens the Options dialog at Current file › Query reduction, as Desktop's does
     h.get_by_label("Optimization presets").click();
     steps(&mut h, 3);
     h.get_by_label("Customize…").click();
     steps(&mut h, 3);
-    assert_eq!(h.state().backstage.as_ref().map(|b| b.page), Some(Page::Options));
+    assert_eq!(
+        h.state().cmd.options.as_ref().map(|d| d.page),
+        Some(crate::options_dialog::Page::QueryReduction)
+    );
+    h.get_by_label("Add an Apply button to each slicer");
+}
+
+/// Optimize › Customize…, the option labelled `label` clicked, OK.
+fn customize(h: &mut Harness<'static, App>, label: &str) {
+    crate::options_dialog::open(h.state_mut(), crate::options_dialog::Page::QueryReduction);
+    steps(h, 3);
+    // the page fits the dialog, yet scrolled into view first should it not
+    h.get_by_label(label).scroll_to_me();
+    steps(h, 3);
+    h.get_by_label(label).click();
+    steps(h, 3);
+    h.get_by_label("OK").click();
+    steps(h, 4);
 }
 
 #[test]
 fn the_query_reduction_section_sets_each_option() {
     let mut h = app("en-US");
-    let mut bs = crate::backstage::Backstage::new(Page::Options);
-    bs.page = Page::Options;
-    h.state_mut().backstage = Some(bs);
-    steps(&mut h, 3);
     for (label, params) in [
         (
             "Disable cross highlighting/filtering by default",
@@ -171,30 +183,18 @@ fn the_query_reduction_section_sets_each_option() {
             json!({"filters": "single_button"}),
         ),
     ] {
-        // the section is low on the page: scrolled into view first
-        h.get_by_label(label).scroll_to_me();
-        steps(&mut h, 3);
-        h.get_by_label(label).click();
-        steps(&mut h, 4);
+        customize(&mut h, label);
         assert_eq!(last(&h, "report.query_reduction"), params, "{label}");
     }
     // Desktop 2.160's Query reduction leaves the slicers' own Apply buttons off
     assert_eq!(setting(&h, "query_reduction")["preset"], "query_reduction");
-    h.get_by_label("Add an Apply button to each slicer")
-        .scroll_to_me();
-    steps(&mut h, 3);
-    h.get_by_label("Add an Apply button to each slicer").click();
-    steps(&mut h, 4);
+    customize(&mut h, "Add an Apply button to each slicer");
     assert_eq!(
         last(&h, "report.query_reduction"),
         json!({"slicers": "apply_button"})
     );
     assert_eq!(setting(&h, "query_reduction")["preset"], "customized");
-    h.get_by_label("Add an Apply button to each basic filter")
-        .scroll_to_me();
-    steps(&mut h, 3);
-    h.get_by_label("Add an Apply button to each basic filter").click();
-    steps(&mut h, 4);
+    customize(&mut h, "Add an Apply button to each basic filter");
     assert_eq!(setting(&h, "query_reduction")["preset"], "customized");
 }
 

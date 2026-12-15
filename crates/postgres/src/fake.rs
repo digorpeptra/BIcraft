@@ -221,9 +221,32 @@ pub fn row_description(columns: &[(String, u32)], formats: &[i16]) -> Vec<u8> {
         b.extend_from_slice(&type_oid.to_be_bytes());
         b.extend_from_slice(&(-1i16).to_be_bytes());
         b.extend_from_slice(&(-1i32).to_be_bytes());
-        b.extend_from_slice(&formats.get(i).copied().unwrap_or(0).to_be_bytes());
+        b.extend_from_slice(&format_of(formats, i).to_be_bytes());
     }
     msg(b'T', &b)
+}
+
+/// The command tag PostgreSQL sends for a statement without a result: its first word in capitals
+/// (`SET`, `BEGIN`), `DISCARD ALL` for that statement.
+fn command_tag(sql: &str) -> String {
+    let words: Vec<String> = sql
+        .split_whitespace()
+        .take(2)
+        .map(str::to_ascii_uppercase)
+        .collect();
+    match words.as_slice() {
+        [a, b] if a == "DISCARD" => format!("{a} {b}"),
+        [a, ..] => a.clone(),
+        [] => String::new(),
+    }
+}
+
+/// The result format of column `i`: one code for every column, or one per column (`Bind`).
+fn format_of(formats: &[i16], i: usize) -> i16 {
+    match formats {
+        [one] => *one,
+        _ => formats.get(i).copied().unwrap_or(0),
+    }
 }
 
 /// Vertica's type id of the PostgreSQL type `type_oid` (`VARCHAR` for any other).
@@ -442,8 +465,20 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
     }
     note(seen, |s| s.auth.push(format!("ok {:?}", script.method)));
     let mut hello = auth(0, &[]);
-    hello.extend(msg(b'S', b"client_encoding\0UTF8\0"));
-    hello.extend(msg(b'S', b"server_version\0fake\0"));
+    // the parameters a PostgreSQL 16 server reports after a sign-in; Npgsql (Power BI Desktop's
+    // driver) reads `server_version` as a version number and refuses other text
+    // (docs/formats/desktop-connectors.md)
+    for p in [
+        &b"client_encoding\0UTF8\0"[..],
+        b"server_encoding\0UTF8\0",
+        b"server_version\x0016.4\0",
+        b"DateStyle\0ISO, MDY\0",
+        b"integer_datetimes\0on\0",
+        b"standard_conforming_strings\0on\0",
+        b"TimeZone\0UTC\0",
+    ] {
+        hello.extend(msg(b'S', p));
+    }
     if script.vertica {
         let version = asked_version.min(VERTICA_PROTOCOL).to_string();
         let mut b = b"protocol_version\0".to_vec();
@@ -494,6 +529,11 @@ fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<(
                         continue;
                     }
                     Reply::Error(code, m) => error("ERROR", &code, &m),
+                    // a statement without a result (`DISCARD ALL`, `SET …`): its command tag
+                    // only, as PostgreSQL answers it
+                    Reply::Rows { columns, rows } if columns.is_empty() && rows.is_empty() => {
+                        msg(b'C', format!("{}\0", command_tag(&sql)).as_bytes())
+                    }
                     Reply::Rows { columns, rows } => {
                         let mut out = if script.vertica {
                             vertica_row_description(&columns)
@@ -538,12 +578,24 @@ fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<(
                     p.failed = true;
                 }
                 Reply::Rows { columns, .. } => {
-                    let mut types = (p.param_types.len() as i16).to_be_bytes().to_vec();
-                    for t in &p.param_types {
-                        types.extend_from_slice(&t.to_be_bytes());
+                    // a statement's description starts with its parameter types; a portal's
+                    // (`Describe` of `P`, what Power BI Desktop's driver sends after `Bind`) is
+                    // its rows only, in the formats `Bind` asked for; no columns: `NoData`
+                    let portal = body.first() == Some(&b'P');
+                    let mut out = Vec::new();
+                    if !portal {
+                        let mut types = (p.param_types.len() as i16).to_be_bytes().to_vec();
+                        for t in &p.param_types {
+                            types.extend_from_slice(&t.to_be_bytes());
+                        }
+                        out = msg(b't', &types);
                     }
-                    let mut out = msg(b't', &types);
-                    out.extend(row_description(&columns, &[]));
+                    if columns.is_empty() {
+                        out.extend(msg(b'n', &[]));
+                    } else {
+                        let formats = if portal { p.formats.as_slice() } else { &[] };
+                        out.extend(row_description(&columns, formats));
+                    }
                     io.write_all(&out)?;
                 }
             },
@@ -593,8 +645,7 @@ fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<(
                                 .zip(&columns)
                                 .enumerate()
                                 .map(|(i, (c, (_, o)))| {
-                                    c.as_ref()
-                                        .map(|t| encode(*o, p.formats.get(i).copied().unwrap_or(0), t))
+                                    c.as_ref().map(|t| encode(*o, format_of(&p.formats, i), t))
                                 })
                                 .collect();
                             out.extend(data_row(&vals));

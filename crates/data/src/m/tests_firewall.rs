@@ -296,6 +296,45 @@ fn a_shared_query_is_named_in_its_own_refusal() {
     assert!(s.web.lock().unwrap().is_empty());
 }
 
+/// A query read through `#shared`, `#sections` or `Expression.Evaluate` is the same partition as
+/// a reference to it by name: combining queries is allowed, sending one's data to another's
+/// source is refused.
+#[test]
+fn queries_read_by_name_lookup_meet_the_same_firewall() {
+    let mut s = setup(
+        Some(Level::Private),
+        Some(Level::Public),
+        Some(Level::Organizational),
+    );
+    s.opts.shared = vec![
+        (
+            "Secret".into(),
+            format!("#table({{\"name\"}}, {{{{{}}}}})", secret(&s)),
+        ),
+        (
+            "Remote".into(),
+            "Sql.Database(\"Srv\", \"db\"){[Name = \"t\"]}[Data]".into(),
+        ),
+    ];
+    // each query names both (step `N`, never read), so their values are there to read by name
+    // lookup (a query it does not name is null there)
+    let t = load_m_with(
+        "let N = {Secret, Remote}, R = Table.Combine({#shared[Secret], #sections[Section1][Remote]}) in R",
+        &s.opts,
+    )
+    .unwrap();
+    assert_eq!(t.row_count(), 2);
+    for e in [
+        "let N = {Secret, Remote}, K = #shared[Secret]{0}[name], F = Table.SelectRows(#sections[Section1][Remote], each [name] = K) in F",
+        "let N = {Secret, Remote}, K = Record.Field(#shared, \"Secret\"){0}[name], F = Table.SelectRows(Expression.Evaluate(\"Remote\", #shared), each [name] = K) in F",
+    ] {
+        let m = firewall_error(load_m_with(e, &s.opts));
+        assert!(m.contains("Query 'Q' (step 'F')"), "{m}");
+    }
+    let log = s.sql.lock().unwrap().join("\n");
+    assert!(!log.contains("SECRET42"), "{log}");
+}
+
 /// `Sql.Database(server, db)` whose tables `t` and `d` both have the text column `name`, folding
 /// left joins when `joins`; a query returns one row of `"a"` per column it asks for.
 struct JoinSql {

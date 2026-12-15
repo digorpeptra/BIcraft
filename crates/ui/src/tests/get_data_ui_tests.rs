@@ -471,12 +471,59 @@ fn edit_data_reads_the_table_back_and_replaces_it() {
     until(&mut h, "the grid closes", |a| a.cmd.enter_data.is_none());
 }
 
+/// Get data › SQLite database (issue #22): the file's tables listed through the ODBC query
+/// Desktop runs with a SQLite driver, read by BIcraft without one, and a table loaded.
+#[test]
+fn the_gallery_reads_a_sqlite_database_and_loads_a_table() {
+    use bicraft_sqlite::{DatabaseBuilder, Value as V};
+    let dir = sources("sqlite");
+    let db = dir.join("shop.db");
+    let mut b = DatabaseBuilder::new(4096).unwrap();
+    b.create_table("items", "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        .unwrap();
+    for (i, name) in [(1, "Pen"), (2, "Ink")] {
+        b.insert("items", i, vec![V::Null, V::Text(name.into())]).unwrap();
+    }
+    std::fs::write(&db, b.finish().unwrap()).unwrap();
+    let mut h = app("en-US");
+    click(&mut h, "Get data");
+    click(&mut h, "SQLite database");
+    type_into(&mut h, "File path", &db.display().to_string());
+    click(&mut h, "Connect");
+    until(&mut h, "the items", |a| listed(a, 1));
+    let sent = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(sent["kind"], "sqlite", "{sent}");
+    let n = h
+        .state()
+        .cmd
+        .get_data
+        .as_ref()
+        .and_then(|d| d.nav.clone())
+        .unwrap();
+    assert_eq!(n.items[0].name, "items");
+    assert!(n.items[0].error.is_none(), "{:?}", n.items[0]);
+    // a single item comes ticked
+    if !n.checked.contains(&0) {
+        click(&mut h, "Load items");
+    }
+    steps(&mut h, 3);
+    click(&mut h, "Load");
+    let p = last_sent(&h, "source.load").expect("Load runs source.load");
+    assert!(
+        p["tables"][0]["m"]
+            .as_str()
+            .is_some_and(|m| m.contains("Odbc.DataSource(")),
+        "{p}"
+    );
+}
+
 #[test]
 fn the_dialogs_speak_french() {
     let mut h = app("fr-FR");
     click(&mut h, "Obtenir des données");
     h.get_by_label("Texte/CSV");
     h.get_by_label("Base de données Access");
+    h.get_by_label("Base de données SQLite");
     h.get_by_label("Se connecter");
     // the gallery's entry (the ribbon has a button of the same name)
     h.query_all_by_label("Entrer des données").last().unwrap().click();
@@ -588,8 +635,8 @@ fn get_data_sql_server_logs_in_lists_previews_and_loads() {
     let p = last_sent(&h, "source.navigate").unwrap();
     assert_eq!(p["kind"], "sqlserver", "{p}");
     assert_eq!(p["database"], "Sales", "{p}");
-    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("dbo.Recent  (view)"));
-    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("dbo.Orders  (table)"))
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Recent  (view)"));
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Orders  (table)"))
         .click();
     steps(&mut h, 3);
     let p = last_sent(&h, "query.preview").unwrap();
@@ -602,19 +649,19 @@ fn get_data_sql_server_logs_in_lists_previews_and_loads() {
             .is_some_and(|n| matches!(n.preview, Some(Ok(_))))
     });
     h.get_by_label("qty");
-    h.get_by_label("Load dbo.Orders").click();
+    h.get_by_label("Load Orders").click();
     steps(&mut h, 3);
     click(&mut h, "Load");
     let p = last_sent(&h, "source.load").expect("Load runs source.load");
     assert_eq!(p["allow_connectors"], json!(["sqlserver"]), "{p}");
-    assert_eq!(p["tables"][0]["name"], "dbo.Orders", "{p}");
+    assert_eq!(p["tables"][0]["name"], "Orders", "{p}");
     until(&mut h, "the dialog closes", |a| a.cmd.get_data.is_none());
     until(&mut h, "the table is in the model", |a| {
         a.loaded.as_ref().is_some_and(|l| {
             l.snap
                 .pointer("/model/tables")
                 .and_then(Value::as_array)
-                .is_some_and(|t| t.iter().any(|t| t["name"] == "dbo.Orders"))
+                .is_some_and(|t| t.iter().any(|t| t["name"] == "Orders"))
         })
     });
     assert!(srv.seen().logins.iter().all(|(u, _)| u == "reader"));
@@ -880,12 +927,12 @@ fn the_azure_sql_entries_write_sql_database_and_read_rows() {
         until(&mut h, "the items", |a| listed(a, 2));
         let p = last_sent(&h, "source.navigate").unwrap();
         assert_eq!(p["kind"], "sqlserver", "{entry}: {p}");
-        let m = item_m(h.state(), "dbo.Orders");
+        let m = item_m(h.state(), "Orders");
         assert!(
             m.contains(&format!("Sql.Database(\"{}\", \"Sales\")", srv.server())),
             "{entry}: {m}"
         );
-        h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("dbo.Orders  (table)"))
+        h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Orders  (table)"))
             .click();
         steps(&mut h, 3);
         until(&mut h, "the preview", previewed);
@@ -971,7 +1018,7 @@ fn the_azure_postgresql_entry_writes_its_function_and_loads_rows() {
     steps(&mut h, 3);
     click(&mut h, "Load");
     until(&mut h, "the table is in the model", |a| {
-        has_table(a, "public.orders")
+        has_table(a, "public orders")
     });
     let seen = srv.seen();
     assert!(
@@ -1026,17 +1073,15 @@ fn the_amazon_redshift_entry_writes_its_function_and_loads_rows() {
             && m.contains("orders1 = public{[Name=\"orders\"]}[Data]"),
         "{m}"
     );
-    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("public.orders  (table)"))
-        .click();
+    open_folders(&mut h, &["public"]);
+    tree_item(&h, "orders  (table)").click();
     steps(&mut h, 3);
     until(&mut h, "the preview", previewed);
     assert_eq!(preview_rows(h.state()), 2);
     h.get_by_label("Load public.orders").click();
     steps(&mut h, 3);
     click(&mut h, "Load");
-    until(&mut h, "the table is in the model", |a| {
-        has_table(a, "public.orders")
-    });
+    until(&mut h, "the table is in the model", |a| has_table(a, "orders"));
     let seen = srv.seen();
     assert!(
         !seen.logins.is_empty()
@@ -1103,7 +1148,7 @@ fn the_azure_mysql_entry_writes_its_function_and_loads_rows() {
     steps(&mut h, 3);
     click(&mut h, "Load");
     until(&mut h, "the table is in the model", |a| {
-        has_table(a, "shop.orders")
+        has_table(a, "shop orders")
     });
     let seen = srv.seen();
     assert!(
@@ -1156,17 +1201,15 @@ fn the_mariadb_entry_lists_every_database_and_loads_rows() {
             && m.contains("orders_Table = shop_Database{[Name=\"orders\",Kind=\"Table\"]}[Data]"),
         "{m}"
     );
-    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("shop.orders  (table)"))
-        .click();
+    open_folders(&mut h, &["shop"]);
+    tree_item(&h, "orders  (table)").click();
     steps(&mut h, 3);
     until(&mut h, "the preview", previewed);
     assert_eq!(preview_rows(h.state()), 2);
     h.get_by_label("Load shop.orders").click();
     steps(&mut h, 3);
     click(&mut h, "Load");
-    until(&mut h, "the table is in the model", |a| {
-        has_table(a, "shop.orders")
-    });
+    until(&mut h, "the table is in the model", |a| has_table(a, "orders"));
     let seen = srv.seen();
     assert!(
         !seen.logins.is_empty()
@@ -1251,17 +1294,15 @@ fn the_vertica_entry_writes_its_function_and_loads_rows() {
             && m.contains("orders_Table = public_Schema{[Name=\"orders\",Kind=\"Table\"]}[Data]"),
         "{m}"
     );
-    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("public.orders  (table)"))
-        .click();
+    open_folders(&mut h, &["public"]);
+    tree_item(&h, "orders  (table)").click();
     steps(&mut h, 3);
     until(&mut h, "the preview", previewed);
     assert_eq!(preview_rows(h.state()), 2);
     h.get_by_label("Load public.orders").click();
     steps(&mut h, 3);
     click(&mut h, "Load");
-    until(&mut h, "the table is in the model", |a| {
-        has_table(a, "public.orders")
-    });
+    until(&mut h, "the table is in the model", |a| has_table(a, "orders"));
     let seen = srv.seen();
     assert!(!seen.vertica_startups.is_empty());
     assert!(
@@ -1462,7 +1503,7 @@ fn the_informix_entry_writes_its_function_and_loads_rows() {
     steps(&mut h, 3);
     click(&mut h, "Load");
     until(&mut h, "the table is in the model", |a| {
-        has_table(a, "shop.orders")
+        has_table(a, "shop orders")
     });
     let seen = srv.seen();
     assert!(!seen.logins.is_empty() && seen.logins.iter().all(|(u, d)| u == "ifxuser" && d == "stores"));
@@ -1637,9 +1678,9 @@ fn get_data_exasol_signs_in_lists_and_previews() {
     assert_eq!(p["kind"], "exasol", "{p}");
     assert_eq!(p["encrypted"], true, "{p}");
     assert_eq!(p.get("database"), None, "{p}");
-    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("SHOP.RECENT  (view)"));
-    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("SHOP.ORDERS  (table)"))
-        .click();
+    open_folders(&mut h, &["SHOP"]);
+    tree_item(&h, "RECENT  (view)");
+    tree_item(&h, "ORDERS  (table)").click();
     steps(&mut h, 3);
     let p = last_sent(&h, "query.preview").unwrap();
     assert_eq!(p["allow_connectors"], json!(["exasol"]), "{p}");
@@ -1714,11 +1755,19 @@ fn hive_get_data(
     until(&mut h, "the items", |a| listed(a, 2));
     let nav = last_sent(&h, "source.navigate").unwrap();
     assert_eq!(nav.get("database").and_then(Value::as_str), database, "{nav}");
-    let prefix = if database.is_some() { "" } else { "shop." };
+    // Impala's databases are folders of the Navigator's tree; Spark's flat list names them
+    let tree = entry == "Impala";
+    let prefix = if database.is_some() || tree { "" } else { "shop." };
     let recent = format!("{prefix}recent  (view)");
     let orders = format!("{prefix}orders  (table)");
-    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some(recent.as_str()));
-    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some(orders.as_str()))
+    let role = if tree {
+        open_folders(&mut h, &["shop"]);
+        Role::TreeItem
+    } else {
+        Role::Button
+    };
+    h.get_by(|n| n.role() == role && n.label().as_deref() == Some(recent.as_str()));
+    h.get_by(|n| n.role() == role && n.label().as_deref() == Some(orders.as_str()))
         .click();
     steps(&mut h, 3);
     let preview = last_sent(&h, "query.preview").unwrap();
@@ -1985,17 +2034,15 @@ fn the_clickhouse_entry_writes_its_function_and_loads_rows() {
             && m.contains("orders_Table = shop_Database{[Name=\"orders\",Kind=\"Table\"]}[Data]"),
         "{m}"
     );
-    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("shop.orders  (table)"))
-        .click();
+    open_folders(&mut h, &["shop"]);
+    tree_item(&h, "orders  (table)").click();
     steps(&mut h, 3);
     until(&mut h, "the preview", previewed);
     assert_eq!(preview_rows(h.state()), 2);
     h.get_by_label("Load shop.orders").click();
     steps(&mut h, 3);
     click(&mut h, "Load");
-    until(&mut h, "the table is in the model", |a| {
-        has_table(a, "shop.orders")
-    });
+    until(&mut h, "the table is in the model", |a| has_table(a, "orders"));
     let seen = srv.seen();
     assert!(!seen.sign_ins.is_empty() && seen.sign_ins.iter().all(|(u, ok)| u == "reader" && *ok));
 }
@@ -2008,4 +2055,640 @@ fn the_clickhouse_entry_speaks_french() {
     click(&mut h, "ClickHouse");
     h.get_by_label("Utilisateur ClickHouse");
     h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("Base de données"));
+}
+
+/// The Google BigQuery entry's names in French.
+#[test]
+fn the_bigquery_entry_speaks_french() {
+    let (_srv, mut h) = sql_app("fr-FR");
+    click(&mut h, "Obtenir des données");
+    click(&mut h, "Google BigQuery");
+    for label in ["Projet de facturation", "Projet", "Jeton d'accès"] {
+        h.get_by(|n| {
+            matches!(n.role(), Role::TextInput | Role::PasswordInput) && n.label().as_deref() == Some(label)
+        });
+    }
+}
+
+/// The answers of the fake Trino coordinator of the Starburst test: catalog `tpch`, its schema
+/// `sf1`, its table `orders` and view `recent`.
+fn starburst_answer(q: &str) -> bicraft_trino::fake::Reply {
+    use bicraft_trino::fake::Reply;
+    use serde_json::json;
+    if q == bicraft_trino::sql::CATALOGS {
+        return Reply::rows(&[("Catalog", "varchar")], &[vec![json!("tpch")]]);
+    }
+    if q.starts_with("SELECT schema_name FROM \"tpch\"") {
+        return Reply::rows(&[("schema_name", "varchar")], &[vec![json!("sf1")]]);
+    }
+    if q.starts_with("SELECT table_name, table_type FROM \"tpch\"") {
+        return Reply::rows(
+            &[("table_name", "varchar"), ("table_type", "varchar")],
+            &[
+                vec![json!("orders"), json!("BASE TABLE")],
+                vec![json!("recent"), json!("VIEW")],
+            ],
+        );
+    }
+    let cols = [("id", "integer"), ("qty", "bigint")];
+    if q.starts_with("SELECT column_name, data_type FROM \"tpch\"") {
+        let rows: Vec<Vec<serde_json::Value>> = cols.iter().map(|(n, t)| vec![json!(n), json!(t)]).collect();
+        return Reply::rows(&[("column_name", "varchar"), ("data_type", "varchar")], &rows);
+    }
+    if q.starts_with("SELECT \"id\", \"qty\" FROM \"tpch\".\"sf1\".\"orders\"") {
+        if q.ends_with(" WHERE 1 = 0") {
+            return Reply::rows(&cols, &[]);
+        }
+        return Reply::rows(&cols, &[vec![json!(1), json!(3)], vec![json!(2), json!(5)]]);
+    }
+    Reply::error("TABLE_NOT_FOUND", &format!("the fake cannot run `{q}`"))
+}
+
+/// Get data › Starburst: a server with its port, no catalog (every catalog is listed) and a
+/// login; the Navigator writes `StarburstPresto.Contents(host, port)` then the catalog, schema
+/// and table steps by `Name` and `Kind`, previews and loads a table.
+#[test]
+fn the_starburst_entry_writes_its_function_and_loads_rows() {
+    use bicraft_trino::fake;
+    let srv = fake::start(fake::Script::new(
+        "reader",
+        "s3cret!",
+        std::sync::Arc::new(starburst_answer),
+    ))
+    .unwrap();
+    let port = srv.port();
+    let mut h = app_on(|| {
+        let mut s = session();
+        s.starburst_settings = Some(bicraft_engine::StarburstSettings {
+            encrypt: false,
+            password_over_http: true,
+            ..bicraft_engine::StarburstSettings::default()
+        });
+        s
+    });
+    click(&mut h, "Get data");
+    click(&mut h, "Starburst");
+    h.get_by_label("Starburst user");
+    assert!(h.query_by_label("SQL statement").is_none());
+    h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("Catalog"));
+    type_into(&mut h, "Server", &format!("127.0.0.1:{port}"));
+    type_into(&mut h, "User name", "reader");
+    type_into(&mut h, "Password", "s3cret!");
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the user");
+    assert_eq!(c["kind"], "starburst", "{c}");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p["kind"], "starburst", "{p}");
+    assert!(p.get("catalog").is_none() && p.get("database").is_none(), "{p}");
+    let m = item_m(h.state(), "tpch.sf1.orders");
+    assert!(
+        m.contains(&format!(
+            "Source = StarburstPresto.Contents(\"127.0.0.1\", {port})"
+        )) && m.contains("tpch_Database = Source{[Name=\"tpch\",Kind=\"Database\"]}[Data]")
+            && m.contains("sf1_Schema = tpch_Database{[Name=\"sf1\",Kind=\"Schema\"]}[Data]")
+            && m.contains("orders_Table = sf1_Schema{[Name=\"orders\",Kind=\"Table\"]}[Data]"),
+        "{m}"
+    );
+    open_folders(&mut h, &["tpch", "sf1"]);
+    tree_item(&h, "orders  (table)").click();
+    steps(&mut h, 3);
+    until(&mut h, "the preview", previewed);
+    assert_eq!(preview_rows(h.state()), 2);
+    h.get_by_label("Load tpch.sf1.orders").click();
+    steps(&mut h, 3);
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| has_table(a, "orders"));
+    let seen = srv.seen();
+    assert!(
+        !seen.requests.is_empty()
+            && seen
+                .requests
+                .iter()
+                .all(|r| r.user == "reader" && r.authorization == Some(true))
+    );
+}
+
+/// The Starburst entry's names in French.
+#[test]
+fn the_starburst_entry_speaks_french() {
+    let (_srv, mut h) = sql_app("fr-FR");
+    click(&mut h, "Obtenir des données");
+    click(&mut h, "Starburst");
+    h.get_by_label("Utilisateur Starburst");
+    h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("Catalogue"));
+}
+
+const KUSTO_TOKEN: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJub25lIn0.ui-kusto-token";
+
+/// The answers of the fake Kusto server of the Azure Data Explorer test: database `Shop` and its
+/// table `Orders`.
+fn kusto_answer(db: &str, q: &str, mgmt: bool) -> bicraft_kusto::fake::Reply {
+    use bicraft_kusto::fake::Reply;
+    if mgmt && q == ".show tables" && db == "Shop" {
+        return Reply::rows(
+            &[("TableName", "string"), ("DatabaseName", "string")],
+            &[vec![json!("Orders"), json!("Shop")]],
+        );
+    }
+    if !mgmt && db == "Shop" && q.starts_with("['Orders']") {
+        let rows = if q.ends_with("| take 0") {
+            Vec::new()
+        } else {
+            vec![vec![json!(1), json!(3)], vec![json!(2), json!(5)]]
+        };
+        return Reply::rows(&[("id", "long"), ("qty", "long")], &rows);
+    }
+    Reply::error("General_BadRequest", &format!("the fake cannot run `{q}`"))
+}
+
+/// Get data › Azure Data Explorer: a cluster, a database and an access token, no warehouse; the
+/// token goes to `source.credentials {kind: kusto}`, the Navigator writes
+/// `AzureDataExplorer.Contents(cluster, database)` then the table by `Name`, previews and loads it,
+/// every request carrying the token.
+#[test]
+fn the_kusto_entry_sends_its_token_and_loads_rows() {
+    use bicraft_kusto::fake;
+    let srv = fake::start(fake::Script::new(KUSTO_TOKEN, std::sync::Arc::new(kusto_answer))).unwrap();
+    let cluster = srv.cluster();
+    let mut h = app_on(|| {
+        let mut s = session();
+        s.kusto_settings = Some(bicraft_engine::KustoSettings {
+            encrypt: false,
+            ..bicraft_engine::KustoSettings::default()
+        });
+        s
+    });
+    click(&mut h, "Get data");
+    click(&mut h, "Azure Data Explorer (Kusto)");
+    assert!(h.query_by_label("Warehouse").is_none());
+    type_into(&mut h, "Cluster", &cluster);
+    type_into(&mut h, "Database", "Shop");
+    type_into(&mut h, "Access token", KUSTO_TOKEN);
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the token");
+    assert_eq!(
+        (c["kind"].as_str(), c["server"].as_str()),
+        (Some("kusto"), Some(cluster.as_str())),
+        "{c}"
+    );
+    until(&mut h, "the items", |a| listed(a, 1));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(
+        (p["kind"].as_str(), p["database"].as_str()),
+        (Some("kusto"), Some("Shop")),
+        "{p}"
+    );
+    assert!(
+        p.get("warehouse").is_none() && p.get("http_path").is_none(),
+        "{p}"
+    );
+    let m = item_m(h.state(), "Shop.Orders");
+    assert!(
+        m.contains(&format!(
+            "Source = AzureDataExplorer.Contents(\"https://{cluster}\", \"Shop\")"
+        )) && m.contains("Orders_Table = Source{[Name=\"Orders\"]}[Data]"),
+        "{m}"
+    );
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Shop.Orders  (table)"))
+        .click();
+    steps(&mut h, 3);
+    until(&mut h, "the preview", previewed);
+    assert_eq!(preview_rows(h.state()), 2);
+    // the one item of a database comes checked
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| has_table(a, "Orders"));
+    let seen = srv.seen();
+    assert!(!seen.requests.is_empty() && seen.requests.iter().all(|r| r.authorized));
+}
+
+/// Dataverse (G21): the entry takes the environment's domain alone (no database, login or token
+/// field), Connect runs `source.navigate {kind: dataverse, server}` without storing credentials,
+/// and without a Microsoft Entra sign-in the refusal stays in the gallery, nothing sent to the
+/// server.
+#[test]
+fn the_dataverse_entry_navigates_with_its_domain_alone() {
+    let (srv, mut h) = sql_app("en-US");
+    click(&mut h, "Get data");
+    click(&mut h, "Dataverse");
+    for field in ["Database", "User name", "Password", "Access token"] {
+        assert!(h.query_by_label(field).is_none(), "{field}");
+    }
+    type_into(&mut h, "Environment domain", &srv.server());
+    click(&mut h, "Connect");
+    until(&mut h, "the refusal", |a| {
+        a.cmd
+            .get_data
+            .as_ref()
+            .is_some_and(|d| !d.busy && d.problem.is_some())
+    });
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p, json!({"kind": "dataverse", "server": srv.server()}));
+    assert!(last_sent(&h, "source.credentials").is_none());
+    assert!(h.state().cmd.get_data.as_ref().is_some_and(|d| d.nav.is_none()));
+    assert!(srv.seen().logins.is_empty());
+}
+
+/// Common Data Service (legacy) and Business Central (G21, G58): each entry takes its
+/// environment alone (no login or token field, Business Central an optional company), Connect
+/// runs `source.navigate` with the connector's kind and nothing else, and without a Microsoft
+/// Entra sign-in the refusal stays in the gallery, nothing sent to the service.
+#[test]
+fn the_dynamics_entries_navigate_with_their_environment_alone() {
+    let srv = bicraft_webdata::fake::start_dynamics().unwrap();
+    let mut h = app("en-US");
+    click(&mut h, "Get data");
+    click(&mut h, "Common Data Service (legacy)");
+    for field in ["User name", "Password", "Access token", "Company"] {
+        assert!(h.query_by_label(field).is_none(), "{field}");
+    }
+    type_into(&mut h, "Environment URL", &srv.url("/"));
+    click(&mut h, "Connect");
+    let refused = |a: &App| {
+        a.cmd
+            .get_data
+            .as_ref()
+            .is_some_and(|d| !d.busy && d.problem.is_some())
+    };
+    until(&mut h, "the refusal", refused);
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p, json!({"kind": "dataverse_legacy", "url": srv.url("/")}));
+    let d = h.state().cmd.get_data.clone().unwrap();
+    assert!(d.nav.is_none() && d.problem.unwrap_or_default().contains("Microsoft Entra"));
+
+    click(&mut h, "Dynamics 365 Business Central");
+    for field in ["User name", "Password", "Access token"] {
+        assert!(h.query_by_label(field).is_none(), "{field}");
+    }
+    type_into(&mut h, "Environment", "Production");
+    type_into(&mut h, "Company", "CRONUS USA, Inc.");
+    click(&mut h, "Connect");
+    until(&mut h, "the refusal", refused);
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(
+        p,
+        json!({"kind": "business_central", "environment": "Production", "company": "CRONUS USA, Inc."})
+    );
+    assert!(last_sent(&h, "source.credentials").is_none());
+    assert!(srv.seen().is_empty());
+}
+
+/// The Dataverse entry's names in French.
+#[test]
+fn the_dataverse_entry_speaks_french() {
+    let (_srv, mut h) = sql_app("fr-FR");
+    click(&mut h, "Obtenir des données");
+    click(&mut h, "Dataverse");
+    h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("Domaine de l'environnement"));
+}
+
+/// The Common Data Service (legacy) and Business Central entries' names in French.
+#[test]
+fn the_dynamics_entries_speak_french() {
+    let mut h = app("fr-FR");
+    click(&mut h, "Obtenir des données");
+    click(&mut h, "Common Data Service (hérité)");
+    h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("URL de l'environnement"));
+    click(&mut h, "Dynamics 365 Business Central");
+    h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("Environnement"));
+    h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("Société"));
+}
+
+/// The Azure Data Explorer entry's names in French.
+#[test]
+fn the_kusto_entry_speaks_french() {
+    let (_srv, mut h) = sql_app("fr-FR");
+    click(&mut h, "Obtenir des données");
+    click(&mut h, "Azure Data Explorer (Kusto)");
+    h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("Cluster"));
+    h.get_by(|n| text_input(n.role()) && n.label().as_deref() == Some("Jeton d'accès"));
+    assert!(h.query_by_label("Entrepôt").is_none());
+}
+
+/// A database item's table is named as Desktop names it, dots turned to spaces (`public.sales`
+/// loads as `public sales`, data/tests/desktop/connector_navigator.json); a file's item keeps
+/// its name, and a name taken gets its number after the change.
+#[test]
+fn a_database_item_loads_under_desktops_table_name() {
+    use crate::get_data::{Item, table_names};
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../../data/tests/desktop/connector_navigator.json"
+    ))
+    .unwrap();
+    let item = |name: &str| {
+        Item {
+        name: name.into(),
+        kind: "Table".into(),
+        m: "let\n    Source = PostgreSQL.Database(\"h\", \"d\"),\n    t = Source{[Schema=\"s\",Item=\"t\"]}[Data]\nin\n    t".into(),
+        hidden: false,
+        error: None,
+    }
+    };
+    for c in recorded["connectors"].as_object().unwrap().values() {
+        // a flat list records its items, a hierarchical one its folders' items
+        let items: Vec<&Value> = match c["items"].as_array() {
+            Some(items) => items.iter().collect(),
+            None => c["folders"]
+                .as_object()
+                .unwrap()
+                .values()
+                .flat_map(|f| f.as_array().unwrap())
+                .collect(),
+        };
+        let shown = items
+            .iter()
+            .filter_map(|i| i[0].as_str())
+            .find(|n| *n == "sales" || *n == "public.sales")
+            .unwrap();
+        assert_eq!(
+            table_names(&[&item(shown)], &[], true),
+            [c["loaded"].as_str().unwrap()]
+        );
+    }
+    let (a, b) = (item("public.sales"), item("Sales.2026"));
+    assert_eq!(
+        table_names(&[&a, &a], &["public sales".into()], true),
+        ["public sales (2)", "public sales (3)"]
+    );
+    assert_eq!(table_names(&[&b], &[], false), ["Sales.2026"]);
+}
+
+/// An item of a hierarchical Navigator whose query navigates `steps` (step, `Name`, `Kind`) from
+/// a source, as BIcraft's Navigators write them.
+fn nav_item(name: &str, steps: &[(&str, &str, &str)]) -> crate::get_data::Item {
+    let mut m = String::from("let\n    Source = Impala.Database(\"h\")");
+    let mut of = "Source".to_string();
+    for (step, leaf, kind) in steps {
+        m.push_str(&format!(
+            ",\n    {step} = {of}{{[Name=\"{leaf}\",Kind=\"{kind}\"]}}[Data]"
+        ));
+        of = step.to_string();
+    }
+    m.push_str(&format!("\nin\n    {of}"));
+    crate::get_data::Item {
+        name: name.into(),
+        kind: "Table".into(),
+        m,
+        hidden: false,
+        error: None,
+    }
+}
+
+/// A hierarchical Navigator's item loads under its table's own name, as Desktop loaded Impala's
+/// `default › sales` as `sales` (data/tests/desktop/connector_navigator.json): two databases'
+/// `sales` load as `sales` and `sales (2)`.
+#[test]
+fn a_hierarchical_navigators_item_loads_under_its_tables_name() {
+    let sales = |db: &str| {
+        let schema = format!("{db}_Schema");
+        nav_item(
+            &format!("{db}.sales"),
+            &[(&schema, db, "Schema"), ("sales_Table", "sales", "Table")],
+        )
+    };
+    let (a, b) = (sales("default"), sales("ops"));
+    let names = crate::get_data::table_names(&[&a, &b], &[], true);
+    assert_eq!(names, ["sales", "sales (2)"]);
+}
+
+/// A three-level item (catalog › schema › table) loads under its table alone, and a table whose
+/// name holds a dot keeps it whole.
+#[test]
+fn a_three_level_navigators_item_loads_under_its_tables_name() {
+    let deep = nav_item(
+        "shop.public.orders",
+        &[
+            ("shop_Database", "shop", "Database"),
+            ("public_Schema", "public", "Schema"),
+            ("orders_Table", "orders", "Table"),
+        ],
+    );
+    let dotted = nav_item(
+        "shop.public.orders.2026",
+        &[
+            ("shop_Database", "shop", "Database"),
+            ("public_Schema", "public", "Schema"),
+            ("t", "orders.2026", "Table"),
+        ],
+    );
+    assert_eq!(
+        crate::get_data::table_names(&[&deep, &dotted], &[], true),
+        ["orders", "orders.2026"]
+    );
+}
+
+/// An Impala-style Navigator of two databases (`shop`: `recent` and `orders`; `ops`: `events`),
+/// as `source.navigate` answers it, open in the dialog.
+fn tree_app(lang: &str) -> Harness<'static, App> {
+    let mut h = app(lang);
+    let item = |db: &str, table: &str, kind: &str| {
+        let schema = format!("{db}_Schema");
+        let step = format!("{table}_Table");
+        let mut it = nav_item(
+            &format!("{db}.{table}"),
+            &[(&schema, db, "Schema"), (&step, table, "Table")],
+        );
+        it.m =
+            it.m.replace("Impala.Database(\"h\")", "Impala.Database(\"127.0.0.1:9\")");
+        it.kind = kind.into();
+        it
+    };
+    crate::get_data::open(h.state_mut());
+    let d = h.state_mut().cmd.get_data.as_mut().unwrap();
+    d.nav = Some(crate::get_data::Nav {
+        path: "127.0.0.1:9".into(),
+        data_root: String::new(),
+        items: vec![
+            item("shop", "recent", "View"),
+            item("shop", "orders", "Table"),
+            item("ops", "events", "Table"),
+        ],
+        checked: Default::default(),
+        selected: None,
+        preview: None,
+        search: String::new(),
+        connectors: vec!["impala".into()],
+        expanded: Default::default(),
+    });
+    steps(&mut h, 3);
+    h
+}
+
+pub(super) fn tree_item<'h>(h: &'h Harness<'_, App>, label: &'h str) -> egui_kittest::Node<'h> {
+    h.get_by(|n| n.role() == Role::TreeItem && n.label().as_deref() == Some(label))
+}
+
+/// Opens the Navigator tree's folders `folders`, one inside the other (each row is labelled
+/// `<name>  (<checked> of <total> checked)`).
+pub(super) fn open_folders(h: &mut Harness<'_, App>, folders: &[&str]) {
+    for f in folders {
+        let head = format!("{f}  (");
+        h.get_by(|n| n.role() == Role::TreeItem && n.label().is_some_and(|l| l.starts_with(head.as_str())))
+            .click();
+        steps(h, 3);
+    }
+}
+
+fn has_tree_item(h: &Harness<'_, App>, label: &str) -> bool {
+    h.query_by(|n| n.role() == Role::TreeItem && n.label().as_deref() == Some(label))
+        .is_some()
+}
+
+fn expanded(h: &Harness<'_, App>, label: &str) -> Option<bool> {
+    tree_item(h, label).accesskit_node().data().is_expanded()
+}
+
+/// A hierarchical source's Navigator (G58) shows a closed folder per database, as Desktop does,
+/// no flat `database.table` list; a click opens a folder (the accessibility tree says so) and
+/// lists its tables by their own names.
+#[test]
+fn a_hierarchical_navigator_shows_a_closed_folder_per_database() {
+    let mut h = tree_app("en-US");
+    for folder in ["shop  (0 of 2 checked)", "ops  (0 of 1 checked)"] {
+        assert_eq!(expanded(&h, folder), Some(false), "{folder}");
+    }
+    for table in ["recent  (view)", "orders  (table)", "events  (table)"] {
+        assert!(!has_tree_item(&h, table), "{table} shows in a closed folder");
+    }
+    assert!(h.query_by_label("Load shop.orders").is_none());
+    assert!(h.query_by_label("shop.orders  (table)").is_none());
+    tree_item(&h, "shop  (0 of 2 checked)").click();
+    steps(&mut h, 3);
+    assert_eq!(expanded(&h, "shop  (0 of 2 checked)"), Some(true));
+    assert_eq!(expanded(&h, "ops  (0 of 1 checked)"), Some(false));
+    assert!(has_tree_item(&h, "recent  (view)") && has_tree_item(&h, "orders  (table)"));
+    assert!(!has_tree_item(&h, "events  (table)"));
+}
+
+/// Checking a table inside a folder counts it on the folder's row, and Load sends `source.load`
+/// with its query and its table's own name.
+#[test]
+fn a_table_checked_in_a_folder_loads_under_its_name() {
+    let mut h = tree_app("en-US");
+    tree_item(&h, "shop  (0 of 2 checked)").click();
+    steps(&mut h, 3);
+    h.get_by_label("Load shop.orders").click();
+    steps(&mut h, 3);
+    assert_eq!(
+        tree_item(&h, "orders  (table)").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    tree_item(&h, "shop  (1 of 2 checked)");
+    let m = h
+        .state()
+        .cmd
+        .get_data
+        .as_ref()
+        .unwrap()
+        .nav
+        .as_ref()
+        .unwrap()
+        .items[1]
+        .m
+        .clone();
+    click(&mut h, "Load");
+    let p = last_sent(&h, "source.load").expect("Load runs source.load");
+    assert_eq!(p["tables"], json!([{"name": "orders", "m": m}]), "{p}");
+    assert_eq!(p["allow_connectors"], json!(["impala"]), "{p}");
+}
+
+/// The search finds a table inside a closed folder and opens that folder (BIcraft's choice;
+/// Desktop's searches the open folders only); the folders without a match hide.
+#[test]
+fn the_search_finds_a_table_in_a_closed_folder() {
+    let mut h = tree_app("en-US");
+    type_into(&mut h, "Search", "events");
+    assert!(has_tree_item(&h, "events  (table)"));
+    assert_eq!(expanded(&h, "ops  (0 of 1 checked)"), Some(true));
+    assert!(!has_tree_item(&h, "shop  (0 of 2 checked)"));
+    assert!(!has_tree_item(&h, "orders  (table)"));
+}
+
+/// The keyboard walks the tree: Right opens a folder then enters it, Down moves to the next row,
+/// Space checks a table, Left goes back to the folder then closes it; the focus moves with the
+/// keys (one stop per row).
+#[test]
+fn the_keyboard_opens_folders_and_checks_tables() {
+    let mut h = tree_app("en-US");
+    let focused = |h: &Harness<'_, App>, label: &str| tree_item(h, label).accesskit_node().is_focused();
+    tree_item(&h, "shop  (0 of 2 checked)").focus();
+    steps(&mut h, 2);
+    assert!(focused(&h, "shop  (0 of 2 checked)"));
+    h.key_press(Key::ArrowRight);
+    steps(&mut h, 2);
+    assert_eq!(expanded(&h, "shop  (0 of 2 checked)"), Some(true));
+    assert!(
+        focused(&h, "shop  (0 of 2 checked)"),
+        "Right opens without moving"
+    );
+    h.key_press(Key::ArrowRight);
+    steps(&mut h, 2);
+    assert!(focused(&h, "recent  (view)"));
+    h.key_press(Key::ArrowDown);
+    steps(&mut h, 2);
+    assert!(focused(&h, "orders  (table)"));
+    h.key_press(Key::Space);
+    steps(&mut h, 2);
+    assert!(
+        h.state()
+            .cmd
+            .get_data
+            .as_ref()
+            .unwrap()
+            .nav
+            .as_ref()
+            .unwrap()
+            .checked
+            .contains(&1)
+    );
+    assert!(focused(&h, "orders  (table)"));
+    h.key_press(Key::ArrowLeft);
+    steps(&mut h, 2);
+    assert!(focused(&h, "shop  (1 of 2 checked)"));
+    h.key_press(Key::ArrowLeft);
+    steps(&mut h, 2);
+    assert_eq!(expanded(&h, "shop  (1 of 2 checked)"), Some(false));
+    h.key_press(Key::ArrowDown);
+    steps(&mut h, 2);
+    assert!(focused(&h, "ops  (0 of 1 checked)"));
+}
+
+/// The tree's rows in French.
+#[test]
+fn the_navigators_tree_speaks_french() {
+    let mut h = tree_app("fr-FR");
+    tree_item(&h, "shop  (0 sur 2 coché(s))").click();
+    steps(&mut h, 3);
+    tree_item(&h, "recent  (vue)");
+    h.get_by_label("Charger shop.orders");
+}
+
+/// A flat list (`{[Schema=…,Item=…]}`, one `{[Name=…]}` step) stays flat; two or more `Name`
+/// steps make a tree, their literals read back (quotes, escapes, dots kept whole).
+#[test]
+fn only_a_hierarchical_navigators_items_make_a_tree() {
+    use crate::get_data::Item;
+    use crate::nav_tree::tree_path;
+    let item = |m: &str| Item {
+        name: "x".into(),
+        kind: "Table".into(),
+        m: m.into(),
+        hidden: false,
+        error: None,
+    };
+    let flat = item(
+        "let\n    Source = Sql.Database(\"h\", \"d\"),\n    t = Source{[Schema=\"dbo\",Item=\"t\"]}[Data]\nin\n    t",
+    );
+    let one = item(
+        "let\n    Source = AzureDataExplorer.Contents(\"c\", \"d\"),\n    t = Source{[Name=\"t\"]}[Data]\nin\n    t",
+    );
+    assert_eq!(tree_path(&flat), None);
+    assert_eq!(tree_path(&one), None);
+    let deep = item(
+        "let\n    Source = Snowflake.Databases(\"h\", \"w\"),\n    a = Source{[Name=\"SHOP\",Kind=\"Database\"]}[Data],\n    b = a{[Name = \"PUB#(#)\"\"LIC\"\"\",Kind=\"Schema\"]}[Data],\n    c = b{[Name=\"orders.2026#(tab)\",Kind=\"Table\"]}[Data]\nin\n    c",
+    );
+    assert_eq!(
+        tree_path(&deep),
+        Some(vec!["SHOP".into(), "PUB#\"LIC\"".into(), "orders.2026\t".into()])
+    );
 }

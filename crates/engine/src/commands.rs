@@ -509,9 +509,11 @@ pub static COMMANDS: &[Command] = &[
                  PostgreSQL and MySQL sources hold among the tables it loads for the first time \
                  relationships (many-to-one, single direction; composite keys and tables already \
                  related passed over), relationship_refresh on makes later refreshes update or delete \
-                 the relationships imported so as their keys change, autodetect_relationships on makes \
-                 it run relationship.autodetect on the tables it loads for the first time and add what \
-                 it finds. parallel_loading (File > Options > Data load > Parallel loading of tables): \
+                 the relationships imported so as their keys change. autodetect_relationships on (also \
+                 when no file sets it, as Desktop starts a new file; a project file without it reads as \
+                 off) makes source.load and query.apply run relationship.autodetect on the tables they \
+                 add and add what it finds, in their undo step; a refresh never does, as in Desktop \
+                 2.160. parallel_loading (File > Options > Data load > Parallel loading of tables): \
                  0 for BIcraft's default (the machine's cores, at most 8), 1 for one table at a time, \
                  up to 64 for at most that many; kept in the model's maxParallelismPerRefresh, and 1 \
                  also turns parallelQueryLoading off in the editor settings (a PBIX's \
@@ -1103,7 +1105,7 @@ pub static COMMANDS: &[Command] = &[
         params: "{name?: a query (shared expression) or a table (its M partition), partition?: a partition \
                  of that table, expression?: M text (instead of name), limit? (1-10000, default 1000), \
                  data_root?: string (the folder file functions may read; default the session's), \
-                 allow_connectors?: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"postgresql\" | \"mysql\" | \"mariadb\" | \"vertica\" | \"db2\" | \"informix\" | \"saphana\" | \"clickhouse\" | \"exasol\" | \"spark\" | \"impala\" | \"hivellap\" | \"azurehivellap\" | \"web\" | \"odata\" | \"sharepoint\"] (default none: a query that reads an \
+                 allow_connectors?: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"postgresql\" | \"mysql\" | \"mariadb\" | \"vertica\" | \"db2\" | \"informix\" | \"saphana\" | \"clickhouse\" | \"kusto\" | \"azurestorage\" | \"exasol\" | \"bigquery\" | \"starburst\" | \"spark\" | \"impala\" | \"hivellap\" | \"azurehivellap\" | \"web\" | \"odata\" | \"sharepoint\" | \"hdfs\"] (default none: a query that reads an \
                  external source fails), timeout_ms? (default 60000, at most 600000), step?: one of the \
                  query's applied steps (query.steps; default the result): the query as it is at that \
                  step, queries?: [{name, expression}] (the Power Query editor's drafts of other queries, \
@@ -1148,8 +1150,8 @@ pub static COMMANDS: &[Command] = &[
         id: "query.folding",
         label: "Query folding indicators: for each applied step of a Power Query (M) query, how much of the query up to it the source runs",
         params: "{name?: a query or a table (its M partition), partition?, expression?: M text (a draft; \
-                 instead of name), data_root?, allow_connectors?: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"postgresql\" | \"mysql\" | \"mariadb\" | \"vertica\" | \"db2\" | \"informix\" | \"saphana\" | \"clickhouse\" | \"exasol\" | \"spark\" | \"impala\" | \"hivellap\" | \"azurehivellap\" | \
-                 \"web\" | \"odata\" | \"sharepoint\"] (default none: a step that reads an external source is unknown), \
+                 instead of name), data_root?, allow_connectors?: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"postgresql\" | \"mysql\" | \"mariadb\" | \"vertica\" | \"db2\" | \"informix\" | \"saphana\" | \"clickhouse\" | \"kusto\" | \"azurestorage\" | \"exasol\" | \"bigquery\" | \"starburst\" | \"spark\" | \"impala\" | \"hivellap\" | \"azurehivellap\" | \
+                 \"web\" | \"odata\" | \"sharepoint\" | \"hdfs\"] (default none: a step that reads an external source is unknown), \
                  timeout_ms? (all the steps together; default 60000, at most 600000)}: each step is \
                  evaluated by bicraft's M evaluator without reading any remote table's rows (navigation \
                  listings and column lists may be read). Returns {name, source, steps: [{name, folding: \
@@ -1657,7 +1659,9 @@ pub static COMMANDS: &[Command] = &[
                  to its start and end; a table with another partition that is not M (DAX, entity) is \
                  refused while refresh is on. Returns {queries: [{name, source, changed?, new?, \
                  reloaded?, rows?, columns?}], refreshed, warnings, renamed, removed, groups, moves, \
-                 loads, includes (how many of each were applied)}",
+                 loads, includes (how many of each were applied), autodetected?: {added} (with autodetect \
+                 after load on: the relationships relationship.autodetect finds with a new table at one \
+                 end, added in the same step, as Desktop's Close & Apply does)}",
         run: crate::query_steps::query_apply,
         server: ServerPolicy::paths(&[PathParam::clearable("data_root")]),
         replay: Replay::Copy,
@@ -2054,7 +2058,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "source.navigate",
         label: "Get data: list the sheets, tables or items of a local file or folder, with the Power Query (M) query that loads each",
-        params: "{path: string (a file, or a folder), kind?: excel|csv|json|xml|parquet|access|folder (default: the \
+        params: "{path: string (a file, or a folder), kind?: excel|csv|json|xml|parquet|access|sqlite|folder (default: the \
                  extension, folder for a folder), delimiter?: string (a text file's, one character or \
                  \"tab\"; default found from its first line), data_root?: string (the folder file \
                  functions may read; default the session's when the path is under it, else the \
@@ -2071,7 +2075,12 @@ pub static COMMANDS: &[Command] = &[
                  Access.Database(File.Contents(path), [CreateNavigationProperties=true]) then a step \
                  _item, Source{[Schema=\"\",Item=item]}[Data]; typed by the file, no type step; a simple saved \
                  query (one table or two joined on equal columns, columns, WHERE, ORDER BY, DISTINCT, \
-                 TOP) runs, another has `error` with why and its SQL). Each item's \
+                 TOP) runs, another has `error` with why and its SQL), a SQLite database's tables and \
+                 views (.db, .sqlite, .sqlite3, .db3; Table, View: Odbc.DataSource(\"driver={SQLite3 ODBC \
+                 Driver};database=path\", [HierarchicalNavigation=true]) then a step name_Table, \
+                 Source{[Name=name,Kind=\"Table\"]}[Data] (_View for a view); read by BIcraft without a \
+                 driver, typed by the declared columns, no type step; a view that is not SELECT * FROM a \
+                 table has `error`). Each item's \
                  `m` is the query \
                  Desktop's Load writes: the source, the first row promoted to headers when it reads as \
                  one, a Table.TransformColumnTypes step with types detected from the first 200 rows; \
@@ -2080,7 +2089,7 @@ pub static COMMANDS: &[Command] = &[
                  Returns {kind, path, data_root, items: [{name, kind, m, hidden, error?}], truncated}. \
                  kind sqlserver {server: string (host, host,port or host\\instance), database: string, \
                  query?: string (a native SQL query)}: the database's user tables and views (kind Table, \
-                 View; name schema.item) through the SQL Server connector, each `m` a \
+                 View; name schema.item, the item alone in dbo) through the SQL Server connector, each `m` a \
                  Sql.Database(server, database){[Schema, Item]}[Data] query (with `query`: one item Query1, \
                  Sql.Database(server, database, [Query = …])); opens a TLS connection to the server with \
                  the credentials of source.credentials (else BICRAFT_SQLSERVER_USER / _PASSWORD), so it is \
@@ -2101,7 +2110,26 @@ pub static COMMANDS: &[Command] = &[
                  database: string}: the same as postgresql and mysql (their credentials, allow_connectors \
                  [\"postgresql\"] and [\"mysql\"]), each `m` over the Azure connectors' functions, \
                  AzurePostgreSQL.Database(server, database) and AzureDatabaseForMySQL.Database(server, \
-                 database), always over TLS; no `query`. kind mariadb {server: string (host, host:port or \
+                 database), always over TLS; no `query`. kind dataverse {server: string (a Dataverse \
+                 environment's domain, <org>.crm.dynamics.com, optionally ,port)}: the environment's tables \
+                 (schema dbo, named by logical name) over its TDS endpoint through the SQL Server connector, \
+                 each `m` a CommonDataService.Database(server){[Schema, Item]}[Data] query; Microsoft Entra \
+                 sign-in only (source.sign_in {kind: sqlserver, server}), read-only, no `query` (a \
+                 Value.NativeQuery over the source runs a SELECT in Dataverse's SQL); preview and load with \
+                 allow_connectors [\"sqlserver\"]. kind dataverse_legacy {url: string (a Dataverse \
+                 environment's URL, https://<org>.crm.dynamics.com/)}: the environment's entity sets (kind \
+                 Table) through its Web API (Common Data Service (legacy), the OData connector), each `m` \
+                 Cds.Entities(url, [ReorderColumns=null, UseFormattedValue=null]) then \
+                 Source{[Group=\"entities\"]}[Data] and entities{[EntitySetName]}[Data] (a _display column \
+                 per choice field); Microsoft Entra sign-in only (source.sign_in {kind: odata, url}). kind \
+                 business_central {environment: string (Production, a sandbox's name), company?: string (one \
+                 company alone; default every one)}: the standard API's (v2.0) entity sets of each company \
+                 (name company.set) of a Business Central online environment through the OData connector, each \
+                 `m` Dynamics365BusinessCentral.ApiContentsWithOptions(environment, company | null, null, \
+                 [UseReadOnlyReplica = null]) then {[Name=company]}[Data] (without `company`), \
+                 {[Name=\"v2.0\"]}[Data] and {[Name, Signature=\"table\"]}[Data]; Microsoft Entra sign-in only \
+                 (source.sign_in {kind: odata, url: \"https://api.businesscentral.dynamics.com/\"}). Both preview \
+                 and load with allow_connectors [\"odata\"]. kind mariadb {server: string (host, host:port or \
                  host:port;database), database?: string (default the server text's; none: every database)}: \
                  the tables and views through the MariaDB connector (the MySQL connector's client), each `m` \
                  the navigation query of MariaDB.Contents(server[, database]): with a database, \
@@ -2146,20 +2174,42 @@ pub static COMMANDS: &[Command] = &[
                  port[, database]) then Source{[Name, Kind=\"Database\"]}[Data] and db{[Name, Kind=\"Table\" or \
                  \"View\"]}[Data], with the credentials of source.credentials {kind: clickhouse} (else \
                  BICRAFT_CLICKHOUSE_USER / _PASSWORD); preview and load with allow_connectors \
-                 [\"clickhouse\"]. kind exasol {server: string (host, host list or range, :port; default port \
+                 [\"clickhouse\"]. kind kusto {server: string (an Azure Data Explorer cluster: its URL or \
+                 host), database?: string}: the databases, then each database's tables (of `database` alone when \
+                 given; name database.table), through the Azure Data Explorer connector (its REST API, HTTPS \
+                 unless BICRAFT_KUSTO_ENCRYPT=0), each `m` AzureDataExplorer.Databases(cluster) or \
+                 AzureDataExplorer.Contents(cluster, database) navigated by Name, with the access token of \
+                 source.sign_in or source.credentials {kind: kusto} (else BICRAFT_KUSTO_TOKEN); preview and \
+                 load with allow_connectors [\"kusto\"]. kind exasol {server: string (host, host list or range, :port; default port \
                  8563; host/FINGERPRINT pins the certificate), encrypted?: bool (default true)}: the \
                  schemas, then each schema's tables and views, through the Exasol connector, each `m` an \
                  Exasol.Database(server, \"Yes\" | \"No\") query navigated by Name and Kind (Schema, then \
                  Table or View), with the credentials of source.credentials {kind: exasol} (else BICRAFT_EXASOL_USER / _PASSWORD); \
-                 preview and load with allow_connectors [\"exasol\"]. kind spark {server: string (host:port, default port 10000; for protocol http a \
+                 preview and load with allow_connectors [\"exasol\"]. kind azurestorage {account: string (an Azure Storage account: its name or Blob URL), container?: string} or {url: string (a Data Lake folder, https://<account>.dfs.core.windows.net/<filesystem>[/<folder>])}: through the Azure Blob Storage and Data Lake Storage Gen2 connector, an account's containers (kind Folder, each `m` AzureStorage.Blobs(account){[Name]}[Data] with its loadable columns); with `container`, or for a Data Lake `url`, the files as a folder's (kind Folder: the file list's loadable columns; kind Combined: its CSV files appended), with the credential of source.credentials or source.sign_in {kind: azurestorage} (else BICRAFT_AZURE_STORAGE_KEY / _TOKEN); preview and load with allow_connectors [\"azurestorage\"]. kind bigquery {project?: string (one project \
+                 alone), billing_project?: string}: the tables and views of each dataset of each project the \
+                 token lists (name project.dataset.table) through the Google BigQuery connector (the BigQuery \
+                 REST API v2), each `m` GoogleBigQuery.Database([BillingProject]?) then Source{[Name]}[Data], \
+                 project{[Name, Kind=\"Schema\"]}[Data] and dataset{[Name, Kind=\"Table\" or \"View\"]}[Data], \
+                 with the token of source.credentials {kind: bigquery} (else BICRAFT_BIGQUERY_TOKEN); preview \
+                 and load with allow_connectors [\"bigquery\"]. kind starburst {server: string (host or \
+                 host:port), port?: int (default: the server text's, else 443), catalog?: string}: the tables \
+                 and views of each schema of each catalog (of `catalog` alone when given; name \
+                 catalog.schema.table) through the Starburst connector (Trino's HTTP client protocol, HTTPS \
+                 unless BICRAFT_STARBURST_ENCRYPT=0), each `m` StarburstPresto.Contents(host, port[, \
+                 [Catalog]]) navigated by Name and Kind (Database for the catalog, Schema, then Table or View), \
+                 with the credentials of source.credentials {kind: starburst} (else BICRAFT_STARBURST_USER / \
+                 _PASSWORD); preview and load with allow_connectors [\"starburst\"]. kind spark {server: string (host:port, default port 10000; for protocol http a \
                  URL http[s]://host[:port][/path], default path /cliservice), protocol?: standard (default) | \
-                 http}: the tables and views (name schema.table) through the Spark connector, each `m` an \
-                 ApacheSpark.Tables(server, SparkProtocol.Standard | SparkProtocol.HTTP){[Schema, Item]}[Data] \
-                 query, with the credentials of source.credentials {kind: spark} (else BICRAFT_SPARK_USER / \
+                 http, hierarchical?: bool (default false)}: the tables and views (name schema.table, the table alone in default) through the Spark \
+                 connector, each `m` an ApacheSpark.Tables(server, 0 | 2, [BatchSize=null, \
+                 HierarchicalNavigation=null, Implementation=null]){[Schema, Item]}[Data] query, as Desktop writes it; \
+                 with hierarchical, Desktop's view by database (name database.table): HierarchicalNavigation=true \
+                 and {[Name, Kind=\"Schema\"]}[Data]{[Name, Kind]}[Data] steps; with the credentials of source.credentials {kind: spark} (else BICRAFT_SPARK_USER / \
                  _PASSWORD); preview and load with allow_connectors [\"spark\"]. kind impala {server: string \
                  (host:port, default port 21050)}: the tables and views of each database (name database.table) \
-                 through the Impala connector, each `m` an Impala.Database(server, [Implementation=\"2.0\"]) \
-                 {[Name, Kind=\"Database\"]}[Data]{[Name, Kind]}[Data] query, with the credentials of \
+                 through the Impala connector, each `m` an Impala.Database(server, [Implementation=null, \
+                 ConnectionTimeout=null, CommandTimeout=null]) {[Name, Kind=\"Schema\"]}[Data]{[Name, Kind]}[Data] \
+                 query, as Desktop writes it, with the credentials of \
                  source.credentials {kind: impala} (else BICRAFT_IMPALA_USER / _PASSWORD); preview and load with \
                  allow_connectors [\"impala\"]. kind hivellap {server: string (host:port, default port 10500; for \
                  protocol http a URL http[s]://host[:port][/path], default port 10501 and path /cliservice), \
@@ -2200,9 +2250,13 @@ pub static COMMANDS: &[Command] = &[
                  Folder: SharePoint.Files(url, [ApiVersion = 15]) with its loadable columns; kind Combined: \
                  its CSV files appended). kind sharepoint_list {url}: the site's lists (kind Table, named by \
                  title), each `m` a SharePoint.Tables(url, [Implementation = \"2.0\", ViewMode = \"All\"])\
-                 {[Id = …]}[Items] query. These open network connections to the URL, so \
+                 {[Id = …]}[Items] query. kind hdfs {url: string (a Hadoop name node's WebHDFS address and a \
+                 folder, http[s]://host:port/folder)}: the folder's files and its subfolders' through the \
+                 HDFS connector, as a folder's (kind Folder: Hdfs.Files(url) with its loadable columns; kind \
+                 Combined: its CSV files appended), anonymously or with the credential source.credentials \
+                 {kind: web} holds for the URL. These open network connections to the URL, so \
                  they are refused to readers and in server mode unless the server allows network access; \
-                 preview and load with allow_connectors [\"web\"], [\"odata\"] or [\"sharepoint\"]. Returns \
+                 preview and load with allow_connectors [\"web\"], [\"odata\"], [\"sharepoint\"] or [\"hdfs\"]. Returns \
                  {kind, url, items, truncated, allow_connectors}. kind pbids (the default for a .pbids \
                  path) {path, connection?: number (1-based, default 1)}: the Navigator of the data \
                  source file's connection, as opening it in Desktop leads to: a local file or folder \
@@ -2230,6 +2284,7 @@ pub static COMMANDS: &[Command] = &[
                     "xml",
                     "parquet",
                     "access",
+                    "sqlite",
                     "folder",
                     "sqlserver",
                     "postgresql",
@@ -2238,12 +2293,17 @@ pub static COMMANDS: &[Command] = &[
                     "vertica",
                     "azure_postgresql",
                     "azure_mysql",
+                    "dataverse",
                     "amazon_redshift",
                     "db2",
                     "informix",
                     "saphana",
                     "clickhouse",
+                    "kusto",
+                    "azurestorage",
                     "exasol",
+                    "bigquery",
+                    "starburst",
                     "spark",
                     "impala",
                     "hivellap",
@@ -2254,6 +2314,7 @@ pub static COMMANDS: &[Command] = &[
                     "odata",
                     "sharepoint_folder",
                     "sharepoint_list",
+                    "hdfs",
                     "pbids",
                 ]),
             ),
@@ -2270,13 +2331,18 @@ pub static COMMANDS: &[Command] = &[
             P::opt("http_path", K::Text),
             P::opt("protocol", K::Enum(&["standard", "http"])),
             P::opt("port", K::Integer),
+            P::opt("catalog", K::Text),
             // Exasol's encryption (other kinds refuse it; the form sends a flag only when set)
             P::flag("encrypted", true),
+            P::opt("project", K::Text),
+            P::opt("billing_project", K::Text),
+            P::opt("account", K::Text),
+            P::opt("container", K::Text),
         ],
     },
     Command {
         id: "source.credentials",
-        label: "Data source credentials: the SQL Server login, PostgreSQL, MySQL, MariaDB, Db2, Informix, SAP HANA, Exasol, Spark, Impala or Hive LLAP user, Snowflake or Databricks token, or web source's credential bicraft uses for a source in this session",
+        label: "Data source credentials: the SQL Server login, PostgreSQL, MySQL, MariaDB, Db2, Informix, SAP HANA, Exasol, Starburst, Spark, Impala or Hive LLAP user, Snowflake, Databricks or Google BigQuery token, or web source's credential bicraft uses for a source in this session",
         params: "kind sqlserver (the default otherwise) {server: string (as the queries name it: host, host,port or \
                  host\\instance), user: string (a SQL Server login), password?: string, authentication?: sql \
                  (default) | windows (Windows authentication over NTLM: without `user`, as the signed-in \
@@ -2315,11 +2381,34 @@ pub static COMMANDS: &[Command] = &[
                  only one), clear?: bool}: for the ClickHouse connector (allow_connectors [\"clickhouse\"]), kept \
                  for the host whatever the port; without credentials here it reads BICRAFT_CLICKHOUSE_USER and \
                  BICRAFT_CLICKHOUSE_PASSWORD. Returns {kind, server (the host), authentication, stored, \
-                 cleared?}. kind exasol {server: string (as the queries name \
+                 cleared?}. kind kusto {server: string (an Azure Data Explorer cluster), token: string (a \
+                 Microsoft Entra access token for the cluster), authentication?: token (the only one), clear?: \
+                 bool}: for the Azure Data Explorer connector (allow_connectors [\"kusto\"]), sent as \
+                 Authorization Bearer and kept in memory only; bicraft does not renew a token entered here \
+                 (source.sign_in {kind: kusto} signs in and renews); without one here it uses the cluster's \
+                 sign-in, else BICRAFT_KUSTO_TOKEN. Returns {kind, server (the host, with :port when not 443), \
+                 authentication, stored, cleared?, note}. kind azurestorage (the default with `account`) {account: string (an Azure \
+                 Storage account: its name, or a Blob or Data Lake URL), authentication?: key (default) | token | sas | anonymous, \
+                 key?: string (the account key, base64), token?: string (a Microsoft Entra access token for \
+                 https://storage.azure.com; for sas, the shared access signature, sv=…&sig=…), clear?: bool}: for the Azure Blob Storage and Data Lake Storage Gen2 \
+                 connector (allow_connectors [\"azurestorage\"]): requests are signed with the key (Shared Key), \
+                 carry the token as Authorization Bearer, or carry the shared access signature in their query string (HTTPS only, or a loopback emulator); kept in memory only, by account name; without one here it \
+                 uses the account's sign-in, else BICRAFT_AZURE_STORAGE_KEY, else BICRAFT_AZURE_STORAGE_TOKEN. Returns \
+                 {kind, account (its name), authentication, stored, cleared?, note}. kind exasol {server: string (as the queries name \
                  it), user: string (an Exasol user), password: string, authentication?: database (the only one), \
                  clear?: bool}: for the Exasol connector (allow_connectors [\"exasol\"]); without credentials here \
                  it reads BICRAFT_EXASOL_USER and BICRAFT_EXASOL_PASSWORD. Returns {kind, server, authentication, \
-                 stored, cleared?}. kind spark | impala | hivellap | azurehivellap {server: string (as the \
+                 stored, cleared?}. kind bigquery {token: string (an OAuth access token), authentication?: \
+                 token (the only one), server?: \"GoogleBigQuery\" (the one BigQuery source), clear?: bool}: for \
+                 the Google BigQuery connector (allow_connectors [\"bigquery\"]), one token for every BigQuery \
+                 call of the session; without one here it reads BICRAFT_BIGQUERY_TOKEN. Returns {kind, server \
+                 (GoogleBigQuery), authentication, stored, cleared?}. kind starburst {server: string (the host; a port or \
+                 protocol is left out), user: string, password?: string (none: the user alone, for a \
+                 coordinator without passwords; a password is sent over HTTPS only), authentication?: \
+                 database (the only one), clear?: bool}: for the Starburst connector (allow_connectors \
+                 [\"starburst\"]), kept for the host whatever the port; without credentials here it reads \
+                 BICRAFT_STARBURST_USER and BICRAFT_STARBURST_PASSWORD. Returns {kind, server (the host), \
+                 authentication, stored, cleared?}. kind spark | impala | hivellap | azurehivellap {server: string (as the \
                  queries name it), user: string, password: string, authentication?: database (default) | \
                  anonymous (impala only: no user or password), clear?: bool}: for the Spark, Impala and Hive LLAP \
                  connectors (allow_connectors [\"spark\"], [\"impala\"], [\"hivellap\"], [\"azurehivellap\"]); without \
@@ -2367,7 +2456,11 @@ pub static COMMANDS: &[Command] = &[
                     "informix",
                     "saphana",
                     "clickhouse",
+                    "kusto",
+                    "azurestorage",
                     "exasol",
+                    "bigquery",
+                    "starburst",
                     "spark",
                     "impala",
                     "hivellap",
@@ -2380,6 +2473,7 @@ pub static COMMANDS: &[Command] = &[
                 ]),
             ),
             P::opt("server", K::Text),
+            P::opt("account", K::Text),
             P::opt("url", K::Text),
             P::opt(
                 "authentication",
@@ -2391,6 +2485,8 @@ pub static COMMANDS: &[Command] = &[
                     "key",
                     "bearer",
                     "windows",
+                    "token",
+                    "sas",
                 ]),
             ),
             P::opt("user", K::Text),
@@ -2404,8 +2500,9 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "source.sign_in",
         label: "Sign in to a data source with an organizational account (Microsoft Entra ID), in the browser or with a device code",
-        params: "{kind?: sqlserver (the default with `server`) | web | odata | sharepoint (the default with \
-                 `url`), server?: string (a SQL Server: Azure SQL Database or Managed Instance), url?: string \
+        params: "{kind?: sqlserver (the default with `server`) | kusto | azurestorage | web | odata | sharepoint (the default \
+                 with `url`), server?: string (a SQL Server: Azure SQL Database or Managed Instance; an Azure Data \
+                 Explorer cluster for kusto), account?: string (an Azure Storage account for azurestorage), url?: string \
                  (the level the sign-in covers, as for source.credentials), flow?: browser (default: \
                  authorization code with PKCE; the answer's `authorize_url` is the page to open, which \
                  redirects to a loopback port of this machine) | device (the answer's `user_code` is typed at \
@@ -2415,13 +2512,13 @@ pub static COMMANDS: &[Command] = &[
                  BICRAFT_SIGNIN_TENANT, else organizations), authority?: string (default \
                  BICRAFT_SIGNIN_AUTHORITY, else https://login.microsoftonline.com), scope?: string (the \
                  access token's scopes, space-separated; default https://database.windows.net/.default for \
-                 SQL Server, <scheme>://<host>/.default for a URL), remember?: bool (default true: keep the \
+                 SQL Server, https://<cluster host>/.default for kusto, https://storage.azure.com/.default for azurestorage, <scheme>://<host>/.default for a URL), remember?: bool (default true: keep the \
                  refresh token in the user's credential store, the Windows Credential Manager or an \
                  owner-only file elsewhere, so later sessions are signed in), wait?: number (seconds, 0 to \
                  600, default 0: wait for the sign-in to finish)}: starts the sign-in, replacing the source's \
                  earlier sign-in and the credential source.credentials stored for it; the flow finishes in the \
                  background (source.settings shows it). The connectors then send the access token (SQL \
-                 Server: FEDAUTH; web sources: Authorization Bearer), renewed with the refresh token when it \
+                 Server: FEDAUTH; web sources and Azure Data Explorer: Authorization Bearer), renewed with the refresh token when it \
                  expires. Returns {kind, source (normalized), flow, remember, state: pending | signed_in | \
                  failed, authorize_url?, user_code?, verification_uri?, message?, account?, expires_in?, \
                  error?, not_remembered?}; tokens are never returned, logged or saved with the model. Not \
@@ -2435,8 +2532,12 @@ pub static COMMANDS: &[Command] = &[
         shortcut: None,
         enabled: &[],
         form: &[
-            P::opt("kind", K::Enum(&["sqlserver", "web", "odata", "sharepoint"])),
+            P::opt(
+                "kind",
+                K::Enum(&["sqlserver", "kusto", "azurestorage", "web", "odata", "sharepoint"]),
+            ),
             P::opt("server", K::Text),
+            P::opt("account", K::Text),
             P::opt("url", K::Text),
             P::opt("flow", K::Enum(&["browser", "device"])),
             P::opt("client_id", K::Text),
@@ -2450,8 +2551,8 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "source.sign_out",
         label: "Sign out of a data source: forget its organizational account sign-in, in this session and in the credential store",
-        params: "{kind?: sqlserver (the default with `server`) | web | odata | sharepoint (the default with \
-                 `url`), server?: string, url?: string (as source.sign_in named it)}: stops a pending sign-in, \
+        params: "{kind?: sqlserver (the default with `server`) | kusto | azurestorage | web | odata | sharepoint (the default \
+                 with `url`), server?: string, account?: string, url?: string (as source.sign_in named it)}: stops a pending sign-in, \
                  drops the access and refresh tokens, and deletes the remembered sign-in from the user's \
                  credential store. Returns {kind, source (normalized), signed_out (the session had one), \
                  forgotten (one was remembered)}. Not available in server mode",
@@ -2462,17 +2563,21 @@ pub static COMMANDS: &[Command] = &[
         shortcut: None,
         enabled: &[],
         form: &[
-            P::opt("kind", K::Enum(&["sqlserver", "web", "odata", "sharepoint"])),
+            P::opt(
+                "kind",
+                K::Enum(&["sqlserver", "kusto", "azurestorage", "web", "odata", "sharepoint"]),
+            ),
             P::opt("server", K::Text),
+            P::opt("account", K::Text),
             P::opt("url", K::Text),
         ],
     },
     Command {
         id: "source.privacy",
         label: "Set the privacy level of a data source (None, Public, Organizational, Private), yours: never saved in the file",
-        params: "{source: string (a URL for kind web, a server for sqlserver, postgresql, mysql, mariadb, vertica, db2, informix, saphana, exasol, spark, impala, hivellap, azurehivellap or snowflake, a host for clickhouse or databricks, a path for file; a URL or a \
+        params: "{source: string (a URL for kind web, a server for sqlserver, postgresql, mysql, mariadb, vertica, db2, informix, saphana, exasol, spark, impala, hivellap, azurehivellap or snowflake, a host for clickhouse, starburst or databricks, GoogleBigQuery for bigquery, a cluster for kusto, an account (its name or a URL) for azurestorage, a path for file; a URL or a \
                  folder covers what is below it), level: none|public|organizational|private, kind?: web \
-                 (default; odata and sharepoint are the same) | sqlserver | postgresql | mysql | mariadb | vertica | db2 | informix | saphana | clickhouse | exasol | spark | impala | hivellap | azurehivellap | snowflake | databricks | file, clear?: bool (forget the \
+                 (default; odata and sharepoint are the same) | sqlserver | postgresql | mysql | mariadb | vertica | db2 | informix | saphana | clickhouse | kusto | azurestorage | exasol | bigquery | starburst | spark | impala | hivellap | azurehivellap | snowflake | databricks | file, clear?: bool (forget the \
                  source's level)}: Power Query's privacy level of the source (Microsoft Learn, Privacy \
                  levels in Power Query), the user's: kept by the session, never written in or read from \
                  the file (the desktop app keeps the levels in its settings and sets them again in each \
@@ -2507,7 +2612,11 @@ pub static COMMANDS: &[Command] = &[
                     "informix",
                     "saphana",
                     "clickhouse",
+                    "kusto",
+                    "azurestorage",
                     "exasol",
+                    "bigquery",
+                    "starburst",
                     "spark",
                     "impala",
                     "hivellap",
@@ -2560,10 +2669,13 @@ pub static COMMANDS: &[Command] = &[
         label: "Load the items picked in the Navigator: one import table per Power Query (M) query, as one edit",
         params: "{tables: [{name, m}] (1 to 100; `m` usually an item's query from source.navigate), \
                  data_root?: string (the folder file functions may read, kept for the session as \
-                 table.import does; pass source.navigate's), allow_connectors?: [\"sqlserver\" | \"postgresql\" | \"mysql\" | \"mariadb\" | \"vertica\" | \"db2\" | \"informix\" | \"saphana\" | \"clickhouse\" | \"exasol\" | \"spark\" | \"impala\" | \"hivellap\" | \"azurehivellap\" | \"web\" | \
-                 \"odata\" | \"sharepoint\"] (pass source.navigate's for a SQL Server, PostgreSQL, MySQL, MariaDB, Db2, Informix, SAP HANA, ClickHouse, Exasol, Spark, Impala, Web, OData or SharePoint source)}: table.import {name, m} for each, all or \
+                 table.import does; pass source.navigate's), allow_connectors?: [\"sqlserver\" | \"postgresql\" | \"mysql\" | \"mariadb\" | \"vertica\" | \"db2\" | \"informix\" | \"saphana\" | \"clickhouse\" | \"kusto\" | \"azurestorage\" | \"exasol\" | \"bigquery\" | \"starburst\" | \"spark\" | \"impala\" | \"hivellap\" | \"azurehivellap\" | \"web\" | \
+                 \"odata\" | \"sharepoint\"] (pass source.navigate's for a SQL Server, PostgreSQL, MySQL, MariaDB, Db2, Informix, SAP HANA, ClickHouse, Exasol, BigQuery, Starburst, Spark, Impala, Web, OData, SharePoint or HDFS source)}: table.import {name, m} for each, all or \
                  nothing (one edit.undo step; a failing table leaves the model as it was and names \
-                 itself). Returns {tables: [table.import's answer]}",
+                 itself). With autodetect after load on (model.set {autodetect_relationships}), the \
+                 relationships relationship.autodetect finds with a loaded table at one end are added in \
+                 the same step, as Desktop's Load does. Returns {tables: [table.import's answer], \
+                 autodetected?: {added}}",
         run: crate::get_data::source_load,
         server: ServerPolicy::paths(&[PathParam::clearable("data_root")]),
         replay: Replay::Copy,
@@ -4059,11 +4171,12 @@ pub static COMMANDS: &[Command] = &[
         label: "Find relationships from matching column names and the data, then add them",
         params: "{apply?: bool (default false: only answer the candidates), only?: [{from: \"Table[Column]\", \
                  to: \"Table[Column]\"}] (with apply: the candidates to add; default all)}: candidates are \
-                 two columns of two tables not related yet with the same name (ignoring case) and data \
-                 type, where the session's data shows a unique, non-blank side (the \"one\" side; both \
+                 two columns of two tables not related yet with the same name (ignoring case and the \
+                 digits that end it) and data type, not a date/time, that share a \
+                 value, where the session's data shows a unique, non-blank side (the \"one\" side; both \
                  unique: one-to-one, both directions; else many-to-one, single direction), one per pair \
-                 of tables, none that makes filter paths ambiguous. Returns {candidates: [{from, to, \
-                 from_cardinality, to_cardinality, cross_filter, active}], skipped: [{from, to, code (no_data, no_unique_side, ambiguous, \
+                 of tables, one-to-one ones first, none that makes filter paths ambiguous. Returns {candidates: [{from, to, \
+                 from_cardinality, to_cardinality, cross_filter, active}], skipped: [{from, to, code (no_data, no_shared_value, no_unique_side, ambiguous, \
                  unreadable, too_many_paths), reason}], \
                  applied: false}, or with apply {added: [... with name], skipped, applied: true}: one undo \
                  step, refused when nothing is found or `only` names a pair that is not a candidate",
@@ -4496,7 +4609,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "view.set_direct_query",
         label: "Let visuals and DAX queries read DirectQuery tables from their sources live (explicitly allowed connectors)",
-        params: "{allow_connectors: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"postgresql\" | \"mysql\" | \"mariadb\" | \"vertica\" | \"db2\" | \"informix\" | \"saphana\" | \"clickhouse\" | \"exasol\" | \"spark\" | \"impala\" | \"hivellap\" | \"azurehivellap\" | \"web\" | \"odata\" | \"sharepoint\"] \
+        params: "{allow_connectors: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"postgresql\" | \"mysql\" | \"mariadb\" | \"vertica\" | \"db2\" | \"informix\" | \"saphana\" | \"clickhouse\" | \"kusto\" | \"azurestorage\" | \"exasol\" | \"bigquery\" | \"starburst\" | \"spark\" | \"impala\" | \"hivellap\" | \"azurehivellap\" | \"web\" | \"odata\" | \"sharepoint\" | \"hdfs\"] \
                  ([] stops), max_rows?: int (1 to 50000000, default 1000000: most rows one source query may \
                  return)}: for this session only (never saved or journaled). A DirectQuery table whose query calls \
                  only allowed connectors is read from its source when a visual, dax.evaluate or report.render \
@@ -8055,7 +8168,7 @@ pub static COMMANDS: &[Command] = &[
                  table left out, excludeFromModelRefresh, is listed in `skipped`), schema?: bool (default \
                  false: data only, the rows loaded into the columns the model has; true: schema and data, \
                  each table's columns first follow its query's, as model.refresh_schema does, then the rows \
-                 load; the result's `schema` lists the column changes), allow_connectors?: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"postgresql\" | \"mysql\" | \"mariadb\" | \"vertica\" | \"db2\" | \"informix\" | \"saphana\" | \"clickhouse\" | \"exasol\" | \"spark\" | \"impala\" | \"hivellap\" | \"azurehivellap\" | \"web\" | \"odata\" | \"sharepoint\"] (default none: a \
+                 load; the result's `schema` lists the column changes), allow_connectors?: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"postgresql\" | \"mysql\" | \"mariadb\" | \"vertica\" | \"db2\" | \"informix\" | \"saphana\" | \"clickhouse\" | \"kusto\" | \"azurestorage\" | \"exasol\" | \"bigquery\" | \"starburst\" | \"spark\" | \"impala\" | \"hivellap\" | \"azurehivellap\" | \"web\" | \"odata\" | \"sharepoint\" | \"hdfs\"] (default none: a \
                  query that reads an external source fails, as before), external_links?: bool (default false: \
                  Databricks results inline, network only to the workspace host the query names; true: large \
                  results through presigned cloud-storage links, fetched without the token), data_root?: \
@@ -8101,8 +8214,13 @@ pub static COMMANDS: &[Command] = &[
                  source.credentials {kind: db2} or BICRAFT_DB2_USER / BICRAFT_DB2_PASSWORD. Informix credentials from \
                  source.credentials {kind: informix} or BICRAFT_INFORMIX_USER / BICRAFT_INFORMIX_PASSWORD. SAP HANA credentials from \
                  source.credentials {kind: saphana} or BICRAFT_SAPHANA_USER / BICRAFT_SAPHANA_PASSWORD. ClickHouse credentials from \
-                 source.credentials {kind: clickhouse} or BICRAFT_CLICKHOUSE_USER / BICRAFT_CLICKHOUSE_PASSWORD. Exasol credentials from \
-                 source.credentials {kind: exasol} or BICRAFT_EXASOL_USER / BICRAFT_EXASOL_PASSWORD. Spark, \
+                 source.credentials {kind: clickhouse} or BICRAFT_CLICKHOUSE_USER / BICRAFT_CLICKHOUSE_PASSWORD. Azure Data Explorer \
+                 tokens from source.sign_in or source.credentials {kind: kusto}, else BICRAFT_KUSTO_TOKEN. Azure Storage \
+                 credentials from source.credentials or source.sign_in {kind: azurestorage}, else BICRAFT_AZURE_STORAGE_KEY or \
+                 BICRAFT_AZURE_STORAGE_TOKEN. Exasol credentials from \
+                 source.credentials {kind: exasol} or BICRAFT_EXASOL_USER / BICRAFT_EXASOL_PASSWORD. The Google BigQuery \
+                 token from source.credentials {kind: bigquery} or BICRAFT_BIGQUERY_TOKEN. Starburst credentials from \
+                 source.credentials {kind: starburst} or BICRAFT_STARBURST_USER / BICRAFT_STARBURST_PASSWORD. Spark, \
                  Impala and Hive LLAP credentials from source.credentials {kind: spark | impala | hivellap | \
                  azurehivellap} or BICRAFT_SPARK_USER / _PASSWORD, BICRAFT_IMPALA_USER / _PASSWORD, \
                  BICRAFT_HIVELLAP_USER / _PASSWORD, BICRAFT_AZUREHIVELLAP_USER / _PASSWORD. Writes <Name>.SemanticModel/.pbi/bicraft-data.bin (bicraft's own format; \
@@ -8115,8 +8233,7 @@ pub static COMMANDS: &[Command] = &[
                  snapshot, their sources unchanged), new_tables (tables loaded for the first time: not in \
                  the previous snapshot), written (false: every table in scope was reused \
                  and nothing is computed over them, the snapshot is left as it was), skipped, not_computed: [{table, column, reason}], connectors, elapsed_ms, \
-                 warnings, autodetected?: {added} (with model.set {autodetect_relationships: true}: the \
-                 relationships relationship.autodetect finds for new_tables, added in the refresh's undo step), \
+                 warnings, \
                  source_relationships?: {added, removed, updated: [{before, after}], passed: [{table, \
                  to_table?, reason}]} (with model.set {relationship_import: true} and new tables, or \
                  {relationship_refresh: true} and relationships imported before: the sources' foreign keys \

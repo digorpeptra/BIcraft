@@ -291,16 +291,19 @@ fn kind_text(kind: &str, l: Lang) -> &'static str {
         "mariadb" => "MariaDB",
         "vertica" => "Vertica",
         "clickhouse" => "ClickHouse",
+        "kusto" => "Azure Data Explorer",
         "db2" => "Db2",
         "informix" => "Informix",
         "saphana" => "SAP HANA",
         "exasol" => "Exasol",
+        "starburst" => "Starburst",
         "spark" => "Spark",
         "impala" => "Impala",
         "hivellap" => "Hive LLAP",
         "azurehivellap" => "Azure HDInsight Interactive Query",
         "snowflake" => "Snowflake",
         "databricks" => "Databricks",
+        "bigquery" => "Google BigQuery",
         _ => l.t("File", "Fichier"),
     }
 }
@@ -310,9 +313,8 @@ fn kind_icon(kind: &str) -> Icon {
         "web" => Icon::Language,
         "sqlserver" => Icon::Server,
         "postgresql" | "mysql" | "mariadb" | "vertica" | "db2" | "informix" | "saphana" | "clickhouse"
-        | "exasol" | "spark" | "impala" | "hivellap" | "azurehivellap" | "snowflake" | "databricks" => {
-            Icon::Server
-        }
+        | "exasol" | "starburst" | "spark" | "impala" | "hivellap" | "azurehivellap" | "snowflake"
+        | "databricks" | "kusto" | "bigquery" => Icon::Server,
         _ => Icon::File,
     }
 }
@@ -329,7 +331,7 @@ enum Act {
 
 /// Whether a row's source can sign in with an organizational account.
 fn can_sign_in(r: &Row) -> bool {
-    matches!(r.kind.as_str(), "web" | "sqlserver")
+    matches!(r.kind.as_str(), "web" | "sqlserver" | "kusto")
 }
 
 /// Whether a row's source has a sign-in to sign out of.
@@ -414,6 +416,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 fn source_params(r: &Row) -> Value {
     match r.kind.as_str() {
         "sqlserver" => json!({"kind": "sqlserver", "server": r.source}),
+        "kusto" => json!({"kind": "kusto", "server": r.source}),
         _ => json!({"kind": "web", "url": r.source}),
     }
 }
@@ -818,7 +821,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
                 .color(t.text_dim),
             );
         }
-        "snowflake" | "databricks" => {
+        "snowflake" | "databricks" | "bigquery" | "kusto" => {
             ui.horizontal(|ui| {
                 let lb = ui.add_sized(
                     [110.0, 20.0],
@@ -838,6 +841,16 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
                         "A Snowflake programmatic access token. Empty: the credential stays as it is.",
                         "Un jeton d'accès programmatique Snowflake. Vide : l'identifiant reste tel quel.",
                     )
+                } else if r.kind == "bigquery" {
+                    l.t(
+                        "A Google Cloud OAuth access token. Empty: the credential stays as it is.",
+                        "Un jeton d'accès OAuth Google Cloud. Vide : l'identifiant reste tel quel.",
+                    )
+                } else if r.kind == "kusto" {
+                    l.t(
+                        "A Microsoft Entra access token for the cluster, used as given until it expires. Empty: the credential stays as it is. Sign in… signs in and renews the token itself.",
+                        "Un jeton d'accès Microsoft Entra pour le cluster, utilisé tel quel jusqu'à son expiration. Vide : l'identifiant reste tel quel. Se connecter… ouvre la session et renouvelle le jeton lui-même.",
+                    )
                 } else {
                     l.t(
                         "A Databricks personal access token. Empty: the credential stays as it is.",
@@ -848,7 +861,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
             );
         }
         "postgresql" | "mysql" | "mariadb" | "vertica" | "db2" | "informix" | "saphana" | "clickhouse"
-        | "exasol" | "spark" | "impala" | "hivellap" | "azurehivellap" => {
+        | "exasol" | "starburst" | "spark" | "impala" | "hivellap" | "azurehivellap" => {
             let mariadb = r.kind == "mariadb";
             let vertica = r.kind == "vertica";
             let my = r.kind == "mysql" || mariadb;
@@ -856,6 +869,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
             let db2 = r.kind == "db2" || informix;
             let hana = r.kind == "saphana";
             let clickhouse = r.kind == "clickhouse";
+            let starburst = r.kind == "starburst";
             let exasol = r.kind == "exasol";
             let hive = matches!(r.kind.as_str(), "spark" | "impala" | "hivellap" | "azurehivellap");
             ui.horizontal(|ui| {
@@ -865,7 +879,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut e.sql_user)
-                        .char_limit(if db2 || hana || hive || clickhouse {
+                        .char_limit(if db2 || hana || hive || clickhouse || starburst {
                             255
                         } else if vertica || exasol {
                             128
@@ -918,6 +932,11 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
                     l.t(
                         "A ClickHouse user and password. Empty: the credential stays as it is.",
                         "Un utilisateur et un mot de passe ClickHouse. Vide : l'identifiant reste tel quel.",
+                    )
+                } else if starburst {
+                    l.t(
+                        "A Starburst user and password (or a user alone). Empty: the credential stays as it is.",
+                        "Un utilisateur et un mot de passe Starburst (ou un utilisateur seul). Vide : l'identifiant reste tel quel.",
                     )
                 } else if vertica {
                     l.t(
@@ -1015,8 +1034,8 @@ fn start_edit(app: &mut App, i: usize) {
 fn command_kind(kind: &str) -> &str {
     match kind {
         "web" | "sqlserver" | "postgresql" | "mysql" | "mariadb" | "vertica" | "db2" | "informix"
-        | "saphana" | "clickhouse" | "exasol" | "spark" | "impala" | "hivellap" | "azurehivellap"
-        | "snowflake" | "databricks" => kind,
+        | "saphana" | "clickhouse" | "exasol" | "starburst" | "spark" | "impala" | "hivellap"
+        | "azurehivellap" | "snowflake" | "databricks" | "bigquery" | "kusto" => kind,
         _ => "file",
     }
 }
@@ -1050,7 +1069,7 @@ fn save(app: &mut App) {
                 calls.push((CREDENTIALS, e.auth.take_params(&r.source)));
             }
         }
-        "snowflake" | "databricks" if !e.token.is_empty() => {
+        "snowflake" | "databricks" | "bigquery" | "kusto" if !e.token.is_empty() => {
             let token = std::mem::take(&mut e.token).0;
             calls.push((
                 CREDENTIALS,
@@ -1058,7 +1077,7 @@ fn save(app: &mut App) {
             ));
         }
         "postgresql" | "mysql" | "mariadb" | "vertica" | "db2" | "informix" | "saphana" | "clickhouse"
-        | "exasol" | "spark" | "impala" | "hivellap" | "azurehivellap"
+        | "exasol" | "starburst" | "spark" | "impala" | "hivellap" | "azurehivellap"
             if !e.sql_user.trim().is_empty() =>
         {
             calls.push((
@@ -1152,10 +1171,13 @@ fn clear(app: &mut App, i: usize) {
             "saphana" => json!({"kind": "saphana", "server": r.source, "clear": true}),
             "clickhouse" => json!({"kind": "clickhouse", "server": r.source, "clear": true}),
             "exasol" => json!({"kind": "exasol", "server": r.source, "clear": true}),
+            "starburst" => json!({"kind": "starburst", "server": r.source, "clear": true}),
             "spark" | "impala" | "hivellap" | "azurehivellap" => {
                 json!({"kind": r.kind, "server": r.source, "clear": true})
             }
-            "snowflake" | "databricks" => json!({"kind": r.kind, "server": r.source, "clear": true}),
+            "snowflake" | "databricks" | "bigquery" | "kusto" => {
+                json!({"kind": r.kind, "server": r.source, "clear": true})
+            }
             _ => json!({"kind": "web", "url": r.source, "clear": true}),
         };
         send(app, CREDENTIALS, p);

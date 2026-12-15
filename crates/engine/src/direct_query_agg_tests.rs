@@ -1,6 +1,6 @@
 //! Aggregations sent to DirectQuery sources (`preview_dq_agg.rs`) over the fake Snowflake
-//! account, the fake Databricks warehouse, the fake TDS server and the fake PostgreSQL server
-//! (synthetic rows): a visual of grouped sums, counts, minimums, maximums, distinct counts and
+//! account, the fake Databricks warehouse, the fake TDS server, the fake PostgreSQL server and the
+//! fake Kusto server (synthetic rows): a visual of grouped sums, counts, minimums, maximums, distinct counts and
 //! averages gets the same values from a `GROUP BY` query as from the table's rows, and a visual
 //! that needs more reads the rows.
 
@@ -1469,6 +1469,311 @@ mod mysql {
         let seen = srv.seen();
         assert!(seen.pings > 0);
         assert_eq!(seen.logins.len(), 1);
+    }
+}
+
+mod kusto {
+    //! The fake Kusto server answers the KQL BIcraft writes over one table of whole numbers
+    //! (Shop's Orders: ID, GRP, QTY) with a small evaluator of its own: `project`, `take`,
+    //! `where <column> > <n>`, and `summarize` with `sum`, `min`, `max`, `count()` and
+    //! `countif(isnotnull(…))`, `by` keys (null keys form a group) and, without keys, one row even
+    //! for no rows (Kusto's rule). A sum over nulls alone answers 0 here, so a grouped query that
+    //! did not turn it back into a blank would differ from the rows.
+
+    use super::*;
+    use bicraft_kusto::fake::{self, Reply, Script};
+
+    const TOKEN: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJub25lIn0.agg-kusto-token";
+
+    /// ID, GRP, QTY.
+    type Row = (i64, Option<i64>, Option<i64>);
+    const T: &[Row] = &[
+        (1, Some(1), Some(4)),
+        (2, Some(1), None),
+        (3, Some(2), Some(7)),
+        (4, None, Some(1)),
+        (5, Some(2), Some(-2)),
+        (6, Some(3), None),
+    ];
+    const COLS: [&str; 3] = ["ID", "GRP", "QTY"];
+
+    /// `['name']` → name.
+    fn unquote(s: &str) -> String {
+        let s = s.trim();
+        s.strip_prefix("['")
+            .and_then(|s| s.strip_suffix("']"))
+            .unwrap_or(s)
+            .replace("\\'", "'")
+    }
+
+    /// `s` split at the `, ` outside parentheses.
+    fn items(s: &str) -> Vec<&str> {
+        let (mut out, mut depth, mut start) = (Vec::new(), 0i32, 0);
+        let b = s.as_bytes();
+        for (i, c) in b.iter().enumerate() {
+            match c {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b',' if depth == 0 && b.get(i + 1) == Some(&b' ') => {
+                    out.push(&s[start..i]);
+                    start = i + 2;
+                }
+                _ => {}
+            }
+        }
+        out.push(&s[start..]);
+        out
+    }
+
+    /// A row of whole numbers.
+    type Cells = Vec<Option<i64>>;
+
+    /// A table of named columns of whole numbers.
+    struct Tab {
+        cols: Vec<String>,
+        rows: Vec<Vec<Option<i64>>>,
+    }
+
+    impl Tab {
+        fn at(&self, r: &[Option<i64>], c: &str) -> Result<Option<i64>, String> {
+            let i = self
+                .cols
+                .iter()
+                .position(|n| n == c)
+                .ok_or(format!("no column {c}"))?;
+            Ok(r[i])
+        }
+
+        /// A `project` expression: a column, or `iff(n == 0, long(null), a)`.
+        fn expr(&self, r: &[Option<i64>], e: &str) -> Result<Option<i64>, String> {
+            if let Some(body) = e.strip_prefix("iff(").and_then(|e| e.strip_suffix(')')) {
+                let parts = items(body);
+                let [cond, then, other] = parts.as_slice() else {
+                    return Err(format!("iff `{e}`"));
+                };
+                let (n, zero) = cond.split_once(" == ").ok_or("iff condition")?;
+                let hit = self.at(r, &unquote(n))? == Some(zero.parse::<i64>().map_err(|e| e.to_string())?);
+                return if hit {
+                    if *then == "long(null)" {
+                        Ok(None)
+                    } else {
+                        Err(format!("then `{then}`"))
+                    }
+                } else {
+                    self.at(r, &unquote(other))
+                };
+            }
+            self.at(r, &unquote(e))
+        }
+    }
+
+    fn eval(q: &str) -> Result<Tab, String> {
+        let mut ops = q.split("\n| ");
+        if ops.next() != Some("['Orders']") {
+            return Err("not Orders".into());
+        }
+        let mut t = Tab {
+            cols: COLS.iter().map(|c| c.to_string()).collect(),
+            rows: T.iter().map(|r| vec![Some(r.0), r.1, r.2]).collect(),
+        };
+        for op in ops {
+            if let Some(n) = op.strip_prefix("take ") {
+                t.rows.truncate(n.parse::<usize>().map_err(|e| e.to_string())?);
+            } else if let Some(cond) = op.strip_prefix("where ") {
+                let (c, n) = cond.split_once(" > ").ok_or(format!("where `{cond}`"))?;
+                let (c, n) = (unquote(c), n.parse::<i64>().map_err(|e| e.to_string())?);
+                let mut kept = Vec::new();
+                for r in std::mem::take(&mut t.rows) {
+                    if t.at(&r, &c)?.is_some_and(|v| v > n) {
+                        kept.push(r);
+                    }
+                }
+                t.rows = kept;
+            } else if let Some(list) = op.strip_prefix("project ") {
+                let mut cols = Vec::new();
+                let mut rows = vec![Vec::new(); t.rows.len()];
+                for item in items(list) {
+                    let (name, e) = item.split_once(" = ").unwrap_or((item, item));
+                    for (out, r) in rows.iter_mut().zip(&t.rows) {
+                        out.push(t.expr(r, e)?);
+                    }
+                    cols.push(unquote(name));
+                }
+                t = Tab { cols, rows };
+            } else if let Some(rest) = op.strip_prefix("summarize ") {
+                let (aggs, keys) = rest.split_once(" by ").unwrap_or((rest, ""));
+                let keys: Vec<String> = if keys.is_empty() {
+                    Vec::new()
+                } else {
+                    items(keys).into_iter().map(unquote).collect()
+                };
+                let mut groups: Vec<(Cells, Vec<&Cells>)> = Vec::new();
+                if keys.is_empty() {
+                    groups.push((Vec::new(), t.rows.iter().collect()));
+                } else {
+                    for r in &t.rows {
+                        let k = keys.iter().map(|c| t.at(r, c)).collect::<Result<Vec<_>, _>>()?;
+                        match groups.iter_mut().find(|(g, _)| *g == k) {
+                            Some((_, m)) => m.push(r),
+                            None => groups.push((k, vec![r])),
+                        }
+                    }
+                }
+                let mut cols = keys.clone();
+                let mut rows: Vec<Vec<Option<i64>>> = groups.iter().map(|(k, _)| k.clone()).collect();
+                for item in items(aggs) {
+                    let (name, call) = item.split_once(" = ").ok_or(format!("aggregate `{item}`"))?;
+                    let (f, arg) = call.split_once('(').ok_or(format!("call `{call}`"))?;
+                    let arg = arg.strip_suffix(')').ok_or(format!("call `{call}`"))?;
+                    for (out, (_, m)) in rows.iter_mut().zip(&groups) {
+                        let vals = |c: &str| -> Result<Vec<i64>, String> {
+                            m.iter().filter_map(|r| t.at(r, c).transpose()).collect()
+                        };
+                        out.push(match f {
+                            "count" if arg.is_empty() => Some(m.len() as i64),
+                            "countif" => {
+                                let c = arg
+                                    .strip_prefix("isnotnull(")
+                                    .and_then(|a| a.strip_suffix(')'))
+                                    .ok_or(format!("countif `{arg}`"))?;
+                                Some(vals(&unquote(c))?.len() as i64)
+                            }
+                            "sum" => Some(vals(&unquote(arg))?.iter().sum()),
+                            "min" => vals(&unquote(arg))?.into_iter().min(),
+                            "max" => vals(&unquote(arg))?.into_iter().max(),
+                            _ => return Err(format!("function `{f}`")),
+                        });
+                    }
+                    cols.push(unquote(name));
+                }
+                t = Tab { cols, rows };
+            } else {
+                return Err(format!("operator `{op}`"));
+            }
+        }
+        Ok(t)
+    }
+
+    fn answer(db: &str, q: &str, mgmt: bool) -> Reply {
+        if mgmt || db != "Shop" {
+            return Reply::error("General_BadRequest", &format!("the fake does not know `{q}`"));
+        }
+        match eval(q) {
+            Ok(t) => {
+                let cols: Vec<(&str, &str)> = t.cols.iter().map(|c| (c.as_str(), "long")).collect();
+                let rows: Vec<Vec<Value>> = t
+                    .rows
+                    .iter()
+                    .map(|r| r.iter().map(|v| v.map_or(Value::Null, |v| json!(v))).collect())
+                    .collect();
+                Reply::rows(&cols, &rows)
+            }
+            Err(e) => Reply::error("General_BadRequest", &format!("the fake cannot run `{q}`: {e}")),
+        }
+    }
+
+    /// DirectQuery's grouped query in KQL (`summarize … by`) gives each visual the values its rows
+    /// give: groups with a null key, sums over blanks alone, counts, minimums, averages, distinct
+    /// counts, and totals without keys.
+    #[test]
+    fn kusto_groups_give_the_values_of_the_rows() {
+        let srv = fake::start(Script::new(TOKEN, Arc::new(answer))).unwrap();
+        let cluster = srv.cluster();
+        let query = format!(
+            "let\n    Source = AzureDataExplorer.Contents(\"https://{cluster}\", \"Shop\"),\n    \
+             Orders_Table = Source{{[Name=\"Orders\"]}}[Data]\nin\n    Orders_Table"
+        );
+        let dir = TempDir::new("engine-dq-agg-kusto");
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "Agg"}));
+        s.kusto_settings = Some(crate::KustoSettings {
+            encrypt: false,
+            ..crate::KustoSettings::default()
+        });
+        run(
+            &mut s,
+            "source.credentials",
+            json!({"kind": "kusto", "server": cluster, "token": TOKEN}),
+        );
+        run(
+            &mut s,
+            "table.add",
+            json!({"name": "Orders", "partition": {"source_type": "m", "expression": query}}),
+        );
+        for c in COLS {
+            run(
+                &mut s,
+                "column.add",
+                json!({"table": "Orders", "name": c, "data_type": "int64", "source_column": c}),
+            );
+        }
+        for (name, expr) in [
+            ("Rows", "COUNTROWS(Orders)"),
+            ("Total", "SUM(Orders[QTY])"),
+            ("Avg", "AVERAGE(Orders[QTY])"),
+            ("Cnt", "COUNT(Orders[QTY])"),
+            ("Lo", "MIN(Orders[QTY])"),
+            ("Ids", "DISTINCTCOUNT(Orders[ID])"),
+        ] {
+            run(
+                &mut s,
+                "measure.add",
+                json!({"table": "Orders", "name": name, "expression": expr}),
+            );
+        }
+        run(
+            &mut s,
+            "table.set_storage_mode",
+            json!({"table": "Orders", "mode": "directQuery"}),
+        );
+        run(&mut s, "report.new", json!({}));
+        run(&mut s, "page.add", json!({"display_name": "Main"}));
+        let mut visuals = Vec::new();
+        for fields in [
+            json!([{"role": "Values", "field": "Orders[GRP]"}, {"role": "Values", "field": "Max(Orders[QTY])"},
+                   {"role": "Values", "field": "[Rows]"}, {"role": "Values", "field": "[Total]"},
+                   {"role": "Values", "field": "[Avg]"}, {"role": "Values", "field": "[Cnt]"},
+                   {"role": "Values", "field": "[Lo]"}, {"role": "Values", "field": "[Ids]"}]),
+            json!([{"role": "Values", "field": "[Rows]"}, {"role": "Values", "field": "[Total]"}]),
+        ] {
+            visuals.push(
+                run(
+                    &mut s,
+                    "visual.add",
+                    json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300,
+                           "height": 300, "fields": fields}),
+                )["visual"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        run(&mut s, "project.new", json!({"dir": dir.path(), "name": "Agg"}));
+        run(
+            &mut s,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["kusto"]}),
+        );
+        let grouped = compare_paths(&mut s, "kusto", &visuals);
+        for d in &grouped {
+            assert_eq!(path(d), "aggregate", "{d}");
+        }
+        // the null group, and four groups in all; group 3's sum is blank (QTY is blank there)
+        assert_eq!(grouped[0]["rows"].as_array().unwrap().len(), 4, "{}", grouped[0]);
+        let queries = srv.seen().queries();
+        assert!(
+            queries
+                .iter()
+                .any(|q| q.contains("\n| summarize ") && q.contains(" by ['GRP']")),
+            "{queries:?}"
+        );
+        assert!(
+            queries
+                .iter()
+                .any(|q| q.contains("\n| where ['bicraft_kusto_rows'] > 0\n| project ")),
+            "{queries:?}"
+        );
+        assert!(srv.seen().requests.iter().all(|r| r.authorized));
     }
 }
 

@@ -223,7 +223,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, flavor: Flavor) -> 
     Ok(json!({"kind": kind, "server": key(flavor, server), "authentication": "database", "stored": true}))
 }
 
-/// `source.navigate {kind: spark, server, protocol?: standard | http}`, `{kind: impala,
+/// `source.navigate {kind: spark, server, protocol?: standard | http, hierarchical?}`, `{kind: impala,
 /// server}`, `{kind: hivellap, server, database, protocol?: standard | http}` and `{kind:
 /// azurehivellap, server, database}`: the tables and views of a Spark or Impala server or of a
 /// Hive LLAP database through its connector (network access to the server named; the
@@ -232,7 +232,7 @@ pub(crate) fn source_navigate(s: &Session, p: &Value, flavor: Flavor) -> Result<
     let kind = flavor.name();
     let product = flavor.product();
     match flavor {
-        Flavor::Spark => allow(p, &["kind", "server", "protocol"])?,
+        Flavor::Spark => allow(p, &["kind", "server", "protocol", "hierarchical"])?,
         Flavor::Impala => allow(p, &["kind", "server"])?,
         Flavor::HiveLlap => allow(p, &["kind", "server", "database", "protocol"])?,
         Flavor::AzureHiveLlap => allow(p, &["kind", "server", "database"])?,
@@ -249,6 +249,12 @@ pub(crate) fn source_navigate(s: &Session, p: &Value, flavor: Flavor) -> Result<
                 "unknown `protocol` `{other}` (expected standard or http)"
             ));
         }
+    };
+    // Desktop's view by database (`HierarchicalNavigation=true`), Spark only
+    let hierarchical = match p.get("hierarchical") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("`hierarchical` must be true or false".into()),
     };
     let database = if flavor.has_database() {
         let d = str_param(p, "database")?.trim();
@@ -277,7 +283,7 @@ pub(crate) fn source_navigate(s: &Session, p: &Value, flavor: Flavor) -> Result<
     let nav = bicraft_data::m::navigate::hive_llap;
     let database = database.unwrap_or_default();
     let (items, stopped) = match flavor {
-        Flavor::Spark => bicraft_data::m::navigate::spark(server, http, &opts).map(|i| (i, false)),
+        Flavor::Spark => bicraft_data::m::navigate::spark(server, http, hierarchical, &opts),
         Flavor::Impala => bicraft_data::m::navigate::impala(server, &opts),
         Flavor::HiveLlap => nav(
             bicraft_data::m::navigate::hive_llap_source(server, database, http),
@@ -303,6 +309,9 @@ pub(crate) fn source_navigate(s: &Session, p: &Value, flavor: Flavor) -> Result<
     });
     if matches!(flavor, Flavor::Spark | Flavor::HiveLlap) {
         out["protocol"] = json!(if http { "http" } else { "standard" });
+    }
+    if flavor == Flavor::Spark {
+        out["hierarchical"] = json!(hierarchical);
     }
     if flavor.has_database() {
         out["database"] = json!(database);

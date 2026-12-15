@@ -84,6 +84,15 @@ steps). They only write `bicraft-cli run` command and layout JSON:
   text, and the computed style of its first text nodes (titles). Read in
   docs/formats/visual-calculations.md, docs/formats/hiveserver2.md and docs/formats/pbip.md.
 
+- `fluent2 OUT.pbix CMDS.json LAYOUT.json`: one page (Fluent) of a column chart, a line chart,
+  a card, a column chart of eight series with a legend, a table, a list slicer and a text box,
+  in a report naming Desktop's new-report base theme `Fluent2-CY26SU11` without its file (as
+  `report.new` writes it); in one `bicraft-cli run` like `synth`. Capture it, then
+  `node frames.mjs PORT OUT.json PAGE...` (Desktop started as `capture.ps1` starts it) clicks each
+  page tab and writes, per visual container, the computed frame (background, border, corner
+  radius, shadow, padding) of the container and of its descendants that draw one, with the page
+  canvas's background. Read in docs/render.md, "Fluent 2 base theme".
+
 They write the same JSON as the Python scripts they replace (LF line ends), so the local sets
 below still match. All image and text comparison is Rust too.
 

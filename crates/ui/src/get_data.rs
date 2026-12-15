@@ -1,7 +1,7 @@
 //! Home › Get data (G58; Power BI Desktop's Get data and Navigator): a dialog that first shows
 //! the sources BIcraft's Power Query evaluator reads (an Excel workbook, a text or CSV file, a
-//! JSON file, an XML file, a Parquet file, an Access database, a folder, a SQL Server, PostgreSQL, MySQL, MariaDB, IBM Db2, IBM Informix, SAP HANA or Vertica
-//! database, a ClickHouse, Spark or Impala server, an Exasol cluster, a Hive LLAP or Azure HDInsight Interactive Query database; Enter
+//! JSON file, an XML file, a Parquet file, an Access database, a SQLite database, a folder, a SQL Server, PostgreSQL, MySQL, MariaDB, IBM Db2, IBM Informix, SAP HANA or Vertica
+//! database, a ClickHouse, Starburst, Spark or Impala server, an Exasol cluster, a Hive LLAP or Azure HDInsight Interactive Query database; Enter
 //! data; a
 //! blank query through `table.import`'s form), then, once a file is picked (or a server and
 //! database typed) and Connect runs `source.navigate`, the Navigator: the source's items with a
@@ -9,17 +9,24 @@
 //! runs `source.load` with the checked items (one undo step). Transform data opens the checked
 //! items in the Power Query editor (`crate::pq_editor`) instead, as new queries.
 //!
-//! Web, OData feed, SharePoint folder and SharePoint list take an http(s) address and, optionally,
+//! Web, OData feed, SharePoint folder, SharePoint list and Hadoop File (HDFS) take an http(s)
+//! address and, optionally,
 //! a credential (anonymous, basic, Web API key, bearer token) and the level (URL prefix) it
 //! applies to: Connect first runs `source.credentials {kind: web, …}` when one is chosen (the
 //! secrets are emptied once sent), then `source.navigate {kind: web | odata | sharepoint_folder |
-//! sharepoint_list, url}`; previews and Load pass the answer's `allow_connectors` (`web`,
-//! `odata`, `sharepoint`).
+//! sharepoint_list | hdfs, url}`; previews and Load pass the answer's `allow_connectors` (`web`,
+//! `odata`, `sharepoint`, `hdfs`).
 //!
 //! A Snowflake account or a Databricks SQL warehouse (G58) takes a host, a warehouse (an HTTP path
 //! for Databricks), an optional role and database (or catalog) and an access token: Connect first
 //! runs `source.credentials {kind: snowflake | databricks, server, token}` when a token is typed
-//! (the field is emptied once sent), then `source.navigate`.
+//! (the field is emptied once sent), then `source.navigate`. Google BigQuery (G21) takes an optional An Azure Data Explorer cluster (G21)
+//! billing project and project and an access token: Connect runs `source.credentials {kind:
+//! bigquery, token}` when a token is typed, then `source.navigate {kind: bigquery, project?,
+//! billing_project?}`.
+//! takes the same form without the warehouse: the cluster, an optional database and a token (else
+//! the cluster's `source.sign_in`, else `BICRAFT_KUSTO_TOKEN`), then `source.navigate {kind:
+//! kusto, server, database?}`.
 //!
 //! A SQL Server database (lot 11), a PostgreSQL, MySQL, IBM Db2 or IBM Informix database (G21) takes a server, a database, an
 //! optional SQL statement and a login; an SAP HANA database (G21) the same without the database; Spark and
@@ -36,8 +43,22 @@
 //! without a statement (`Vertica.Database`, the PostgreSQL connector's client in its Vertica mode).
 //! ClickHouse (G21) `{kind: clickhouse}` a server (`host[:port]`, 8443 by default), an optional
 //! database (none: every database) and a login, without a statement (`ClickHouse.Database`).
+//! Starburst (G21) `{kind: starburst}` a server (`host[:port]`, 443 by default), an optional
+//! catalog (none: every catalog) and a login, without a statement (`StarburstPresto.Contents`).
 //! Exasol (G21) `{kind: exasol}` a server, whether the connection is encrypted and a login,
 //! without a database or a statement (`Exasol.Database`).
+//! Azure Blob Storage (G21) takes an account's name or URL and an optional container, Azure Data
+//! Lake Storage Gen2 a folder's URL, both a credential (an account key, an organizational
+//! account's token, else its sign-in, a shared access signature, or anonymous access): Connect
+//! runs `source.credentials {kind: azurestorage, account}` when a secret is typed (emptied once
+//! sent) or anonymous
+//! access is chosen, then `source.navigate {kind: azurestorage, account, container?}` (the
+//! containers, or one container's files and its CSV files appended, as a folder's) or `{kind:
+//! azurestorage, url}`.
+//! Dataverse (G21) takes the environment's domain alone and signs in with Microsoft Entra ID only
+//! (the environment's sign-in, run from the command palette or Data source settings): Connect runs
+//! `source.navigate {kind: dataverse, server}` (`CommonDataService.Database`, the SQL Server
+//! connector over the environment's TDS endpoint), with no token field.
 //! Each database entry: Connect first runs `source.credentials` with the login
 //! (held by the session in memory only; the password field is emptied once sent and never kept
 //! in [`App::sent`]), then `source.navigate`; previews and Load pass the answer's
@@ -90,6 +111,7 @@ pub enum Source {
     Xml,
     Parquet,
     Access,
+    Sqlite,
     Folder,
     Sql,
     Postgres,
@@ -111,22 +133,32 @@ pub enum Source {
     Redshift,
     Vertica,
     ClickHouse,
+    Starburst,
     Snowflake,
     Databricks,
+    BigQuery,
+    Kusto,
+    Dataverse,
+    AzureBlob,
+    AzureDataLake,
+    DataverseLegacy,
+    BusinessCentral,
     Web,
     OData,
     SharePointFolder,
     SharePointList,
+    Hdfs,
 }
 
 impl Source {
-    pub const ALL: [Source; 33] = [
+    pub const ALL: [Source; 43] = [
         Source::Excel,
         Source::Csv,
         Source::Json,
         Source::Xml,
         Source::Parquet,
         Source::Access,
+        Source::Sqlite,
         Source::Folder,
         Source::Sql,
         Source::Postgres,
@@ -148,12 +180,21 @@ impl Source {
         Source::Redshift,
         Source::Vertica,
         Source::ClickHouse,
+        Source::Starburst,
         Source::Snowflake,
         Source::Databricks,
+        Source::BigQuery,
+        Source::Kusto,
+        Source::Dataverse,
+        Source::AzureBlob,
+        Source::AzureDataLake,
+        Source::DataverseLegacy,
+        Source::BusinessCentral,
         Source::Web,
         Source::OData,
         Source::SharePointFolder,
         Source::SharePointList,
+        Source::Hdfs,
     ];
 
     /// Whether the source is a database server (a server, a database, a login).
@@ -180,6 +221,7 @@ impl Source {
                 | Source::Redshift
                 | Source::Vertica
                 | Source::ClickHouse
+                | Source::Starburst
         )
     }
 
@@ -194,14 +236,14 @@ impl Source {
     }
 
     /// Whether the database may be left empty (MariaDB's and ClickHouse's Navigators then list
-    /// every database).
+    /// every database, Starburst's every catalog).
     fn database_optional(self) -> bool {
-        matches!(self, Source::MariaDb | Source::ClickHouse)
+        matches!(self, Source::MariaDb | Source::ClickHouse | Source::Starburst)
     }
 
     /// Whether the database runs a SQL statement typed in the gallery (the Azure PostgreSQL and
-    /// MySQL, MariaDB, Amazon Redshift, Vertica, ClickHouse, Exasol, Spark, Impala and Hive LLAP
-    /// functions take none).
+    /// MySQL, MariaDB, Amazon Redshift, Vertica, ClickHouse, Starburst, Exasol, Spark, Impala and
+    /// Hive LLAP functions take none).
     fn takes_statement(self) -> bool {
         !matches!(
             self,
@@ -211,6 +253,7 @@ impl Source {
                 | Source::Redshift
                 | Source::Vertica
                 | Source::ClickHouse
+                | Source::Starburst
                 | Source::Exasol
                 | Source::Spark
                 | Source::Impala
@@ -229,16 +272,32 @@ impl Source {
         }
     }
 
-    /// Whether the source is a cloud warehouse (a host, a warehouse, a token).
+    /// Whether the source is a cloud service (a host and a warehouse but for Azure Data Explorer, or BigQuery's projects; a
+    /// token).
     fn is_cloud(self) -> bool {
-        matches!(self, Source::Snowflake | Source::Databricks)
+        matches!(
+            self,
+            Source::Snowflake
+                | Source::Databricks
+                | Source::BigQuery
+                | Source::Kusto
+                | Source::Dataverse
+                | Source::DataverseLegacy
+                | Source::BusinessCentral
+        )
+    }
+
+    /// Whether the source is an Azure Storage account (an account or a Data Lake URL, a
+    /// credential).
+    fn is_storage(self) -> bool {
+        matches!(self, Source::AzureBlob | Source::AzureDataLake)
     }
 
     /// Whether the source is read from a URL.
     fn is_url(self) -> bool {
         matches!(
             self,
-            Source::Web | Source::OData | Source::SharePointFolder | Source::SharePointList
+            Source::Web | Source::OData | Source::SharePointFolder | Source::SharePointList | Source::Hdfs
         )
     }
 
@@ -251,6 +310,7 @@ impl Source {
             Source::Xml => "xml",
             Source::Parquet => "parquet",
             Source::Access => "access",
+            Source::Sqlite => "sqlite",
             Source::Folder => "folder",
             Source::Sql => "sqlserver",
             Source::Postgres => "postgresql",
@@ -270,12 +330,20 @@ impl Source {
             Source::Redshift => "amazon_redshift",
             Source::Vertica => "vertica",
             Source::ClickHouse => "clickhouse",
+            Source::Starburst => "starburst",
             Source::Snowflake => "snowflake",
             Source::Databricks => "databricks",
+            Source::BigQuery => "bigquery",
+            Source::Kusto => "kusto",
+            Source::Dataverse => "dataverse",
+            Source::AzureBlob | Source::AzureDataLake => "azurestorage",
+            Source::DataverseLegacy => "dataverse_legacy",
+            Source::BusinessCentral => "business_central",
             Source::Web => "web",
             Source::OData => "odata",
             Source::SharePointFolder => "sharepoint_folder",
             Source::SharePointList => "sharepoint_list",
+            Source::Hdfs => "hdfs",
         }
     }
 
@@ -287,6 +355,7 @@ impl Source {
             Source::Xml => "XML",
             Source::Parquet => "Parquet",
             Source::Access => l.t("Access database", "Base de données Access"),
+            Source::Sqlite => l.t("SQLite database", "Base de données SQLite"),
             Source::Folder => l.t("Folder", "Dossier"),
             Source::Sql => l.t("SQL Server database", "Base de données SQL Server"),
             Source::Postgres => l.t("PostgreSQL database", "Base de données PostgreSQL"),
@@ -308,12 +377,21 @@ impl Source {
             Source::Redshift => "Amazon Redshift",
             Source::Vertica => "Vertica",
             Source::ClickHouse => "ClickHouse",
+            Source::Starburst => "Starburst",
             Source::Snowflake => "Snowflake",
             Source::Databricks => "Databricks",
+            Source::BigQuery => "Google BigQuery",
+            Source::Kusto => "Azure Data Explorer (Kusto)",
+            Source::Dataverse => "Dataverse",
+            Source::AzureBlob => "Azure Blob Storage",
+            Source::AzureDataLake => "Azure Data Lake Storage Gen2",
+            Source::DataverseLegacy => l.t("Common Data Service (legacy)", "Common Data Service (hérité)"),
+            Source::BusinessCentral => "Dynamics 365 Business Central",
             Source::Web => "Web",
             Source::OData => l.t("OData feed", "Flux OData"),
             Source::SharePointFolder => l.t("SharePoint folder", "Dossier SharePoint"),
             Source::SharePointList => l.t("SharePoint list", "Liste SharePoint"),
+            Source::Hdfs => l.t("Hadoop File (HDFS)", "Fichier Hadoop (HDFS)"),
         }
     }
 
@@ -342,6 +420,10 @@ impl Source {
             Source::Access => l.t(
                 "The tables and saved queries of an Access database (.accdb, .mdb), its columns typed by the file. Simple saved queries run (one table or a join, conditions, sorting, DISTINCT, TOP); the others are listed with the reason and their SQL; encrypted or password-protected databases are not read.",
                 "Les tables et requêtes enregistrées d'une base de données Access (.accdb, .mdb), ses colonnes typées par le fichier. Les requêtes enregistrées simples sont exécutées (une table ou une jointure, conditions, tri, DISTINCT, TOP) ; les autres sont listées avec la raison et leur SQL ; les bases chiffrées ou protégées par un mot de passe ne sont pas lues.",
+            ),
+            Source::Sqlite => l.t(
+                "The tables and views of a SQLite database file (.db, .sqlite, .sqlite3, .db3), read by BIcraft without a driver; columns typed by their declared types. The query is the ODBC one Power BI Desktop runs with a SQLite ODBC driver installed. Views other than SELECT * FROM a table are listed but not loadable.",
+                "Les tables et vues d'un fichier de base de données SQLite (.db, .sqlite, .sqlite3, .db3), lu par BIcraft sans pilote ; colonnes typées par leurs types déclarés. La requête est la requête ODBC que Power BI Desktop exécute avec un pilote ODBC SQLite installé. Les vues autres que SELECT * FROM une table sont listées mais ne se chargent pas.",
             ),
             Source::Folder => l.t(
                 "The list of a folder's files, and its CSV files appended into one table.",
@@ -423,6 +505,10 @@ impl Source {
                 "The tables and views of each database of a ClickHouse server, read through its HTTP interface. The connection is HTTPS unless BICRAFT_CLICKHOUSE_ENCRYPT says otherwise; the user name and password are kept in memory for this session only, never in the file; the port is 8443 unless given.",
                 "Les tables et vues de chaque base d'un serveur ClickHouse, lues par son interface HTTP. La connexion passe par HTTPS sauf si BICRAFT_CLICKHOUSE_ENCRYPT dit autre chose ; le nom d'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier ; le port est 8443 sauf s'il est indiqué.",
             ),
+            Source::Starburst => l.t(
+                "The tables and views of each schema of each catalog of a Starburst Enterprise (Trino) server, read through Trino's HTTP client protocol. The connection is HTTPS unless BICRAFT_STARBURST_ENCRYPT says otherwise; the user name and password are kept in memory for this session only, never in the file; the port is 443 unless given.",
+                "Les tables et vues de chaque schéma de chaque catalogue d'un serveur Starburst Enterprise (Trino), lues par le protocole client HTTP de Trino. La connexion passe par HTTPS sauf si BICRAFT_STARBURST_ENCRYPT dit autre chose ; le nom d'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier ; le port est 443 sauf s'il est indiqué.",
+            ),
             Source::Vertica => l.t(
                 "The tables and views of each schema of a Vertica database, through the PostgreSQL connector's client in its Vertica mode. The connection is encrypted unless BICRAFT_POSTGRESQL_ENCRYPT says otherwise; the user name and password are kept in memory for this session only, never in the file; the port is 5433 unless given.",
                 "Les tables et vues de chaque schéma d'une base Vertica, par le client du connecteur PostgreSQL dans son mode Vertica. La connexion est chiffrée sauf si BICRAFT_POSTGRESQL_ENCRYPT dit autre chose ; le nom d'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier ; le port est 5433 sauf s'il est indiqué.",
@@ -434,6 +520,34 @@ impl Source {
             Source::Databricks => l.t(
                 "The tables and views of a Databricks workspace's catalogs, read through a SQL warehouse with a personal access token. The token is kept in memory for this session only, never in the file.",
                 "Les tables et vues des catalogues d'un espace de travail Databricks, lues par un entrepôt SQL avec un jeton d'accès personnel. Le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::BigQuery => l.t(
+                "The tables and views of each dataset of the Google Cloud projects a token can read, through BigQuery's REST API with an OAuth access token. Queries run and are billed in the billing project. The token is kept in memory for this session only, never in the file.",
+                "Les tables et vues de chaque jeu de données des projets Google Cloud qu'un jeton peut lire, par l'API REST de BigQuery avec un jeton d'accès OAuth. Les requêtes s'exécutent et sont facturées dans le projet de facturation. Le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::Kusto => l.t(
+                "The tables of each database of an Azure Data Explorer cluster, read through its REST API in KQL with a Microsoft Entra access token: the token typed here, or the cluster's sign-in (Sign in to a data source, in the command palette), which BIcraft runs and renews itself. The token is kept in memory for this session only, never in the file.",
+                "Les tables de chaque base d'un cluster Azure Data Explorer, lues par son API REST en KQL avec un jeton d'accès Microsoft Entra : le jeton saisi ici, ou la session ouverte pour le cluster (Se connecter à une source de données, dans la palette de commandes), que BIcraft ouvre et renouvelle lui-même. Le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::Dataverse => l.t(
+                "The tables of a Dataverse environment (Power Platform), read through its read-only SQL (TDS) endpoint by the SQL Server connector. It signs in with Microsoft Entra ID only: sign in to the environment first (Sign in to a data source, in the command palette), which BIcraft runs and renews itself.",
+                "Les tables d'un environnement Dataverse (Power Platform), lues par son point de terminaison SQL (TDS) en lecture seule, par le connecteur SQL Server. La connexion se fait uniquement avec Microsoft Entra ID : connectez-vous d'abord à l'environnement (Se connecter à une source de données, dans la palette de commandes), session que BIcraft ouvre et renouvelle lui-même.",
+            ),
+            Source::AzureBlob => l.t(
+                "The containers of an Azure Storage account and their files, read through the Blob service's REST API; with a container named, its files and its CSV files appended. A file's content is read when a query uses it.",
+                "Les conteneurs d'un compte Azure Storage et leurs fichiers, lus par l'API REST du service Blob ; avec un conteneur nommé, ses fichiers et ses fichiers CSV ajoutés. Le contenu d'un fichier est lu quand une requête l'utilise.",
+            ),
+            Source::AzureDataLake => l.t(
+                "The files under a folder of an Azure Data Lake Storage Gen2 filesystem, subfolders included, and its CSV files appended. A file's content is read when a query uses it.",
+                "Les fichiers d'un dossier d'un système de fichiers Azure Data Lake Storage Gen2, sous-dossiers compris, et ses fichiers CSV ajoutés. Le contenu d'un fichier est lu quand une requête l'utilise.",
+            ),
+            Source::DataverseLegacy => l.t(
+                "The tables of a Dataverse environment read through its Web API (OData), with a text label column added for each choice field. It signs in with Microsoft Entra ID only: sign in to the environment's URL first (Sign in to a data source, in the command palette), which BIcraft runs and renews itself.",
+                "Les tables d'un environnement Dataverse lues par son API web (OData), avec une colonne de libellé ajoutée pour chaque champ de choix. La connexion se fait uniquement avec Microsoft Entra ID : connectez-vous d'abord à l'URL de l'environnement (Se connecter à une source de données, dans la palette de commandes), session que BIcraft ouvre et renouvelle lui-même.",
+            ),
+            Source::BusinessCentral => l.t(
+                "The tables of the standard API (v2.0) of each company of a Business Central online environment, read through its OData API. It signs in with Microsoft Entra ID only: sign in to https://api.businesscentral.dynamics.com/ first (Sign in to a data source, in the command palette), which BIcraft runs and renews itself.",
+                "Les tables de l'API standard (v2.0) de chaque société d'un environnement Business Central en ligne, lues par son API OData. La connexion se fait uniquement avec Microsoft Entra ID : connectez-vous d'abord à https://api.businesscentral.dynamics.com/ (Se connecter à une source de données, dans la palette de commandes), session que BIcraft ouvre et renouvelle lui-même.",
             ),
             Source::Web => l.t(
                 "A JSON document or a delimited text file at an http or https address. Web pages (HTML) are not read.",
@@ -450,6 +564,10 @@ impl Source {
             Source::SharePointList => l.t(
                 "The lists of a SharePoint site and their items. Type the site's root address, not a list's.",
                 "Les listes d'un site SharePoint et leurs éléments. Saisissez l'adresse racine du site, pas celle d'une liste.",
+            ),
+            Source::Hdfs => l.t(
+                "Every file of a Hadoop folder, subfolders included, and its CSV files appended, through the name node's WebHDFS REST API. Type its http or https address and the folder (http://host:9870/folder). No Kerberos.",
+                "Tous les fichiers d'un dossier Hadoop, sous-dossiers compris, et ses fichiers CSV ajoutés, par l'API REST WebHDFS du nœud de noms. Saisissez son adresse http ou https et le dossier (http://hôte:9870/dossier). Pas de Kerberos.",
             ),
         }
     }
@@ -476,12 +594,21 @@ impl Source {
             | Source::AzureMySql
             | Source::Redshift
             | Source::Vertica
-            | Source::ClickHouse => Icon::Server,
-            Source::Snowflake | Source::Databricks => Icon::Server,
+            | Source::ClickHouse
+            | Source::Starburst => Icon::Server,
+            Source::Snowflake
+            | Source::Databricks
+            | Source::BigQuery
+            | Source::Kusto
+            | Source::Dataverse
+            | Source::DataverseLegacy
+            | Source::BusinessCentral => Icon::Server,
             Source::Web => Icon::Language,
             Source::OData => Icon::Link,
-            Source::SharePointFolder => Icon::Folder,
-            Source::Json | Source::Xml | Source::Parquet | Source::Access => Icon::File,
+            Source::SharePointFolder | Source::Hdfs | Source::AzureBlob | Source::AzureDataLake => {
+                Icon::Folder
+            }
+            Source::Json | Source::Xml | Source::Parquet | Source::Access | Source::Sqlite => Icon::File,
             _ => Icon::Table,
         }
     }
@@ -494,6 +621,7 @@ impl Source {
             Source::Xml => Some(&["xml"]),
             Source::Parquet => Some(&["parquet"]),
             Source::Access => Some(&["accdb", "mdb"]),
+            Source::Sqlite => Some(&["db", "sqlite", "sqlite3", "db3"]),
             Source::Folder
             | Source::Sql
             | Source::Postgres
@@ -515,12 +643,21 @@ impl Source {
             | Source::Redshift
             | Source::Vertica
             | Source::ClickHouse
+            | Source::Starburst
             | Source::Snowflake
             | Source::Databricks
+            | Source::BigQuery
+            | Source::Kusto
+            | Source::Dataverse
+            | Source::AzureBlob
+            | Source::AzureDataLake
+            | Source::DataverseLegacy
+            | Source::BusinessCentral
             | Source::Web
             | Source::OData
             | Source::SharePointFolder
-            | Source::SharePointList => None,
+            | Source::SharePointList
+            | Source::Hdfs => None,
         }
     }
 }
@@ -555,6 +692,8 @@ pub struct Nav {
     pub search: String,
     /// The connectors the source's queries need (`allow_connectors` of the answer).
     pub connectors: Vec<String>,
+    /// The open folders of a hierarchical source's tree, by path ([`crate::nav_tree`]).
+    pub expanded: BTreeSet<Vec<String>>,
 }
 
 /// A password typed in the dialog: never printed, emptied once sent.
@@ -597,19 +736,67 @@ pub struct SqlForm {
     pub plain: bool,
 }
 
-/// A Snowflake account's or a Databricks warehouse's connection, typed in the gallery.
+/// A Snowflake account's, a Databricks warehouse's or an Azure Data Explorer cluster's connection,
+/// typed in the gallery.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CloudForm {
-    /// The account host (Snowflake) or the workspace host (Databricks).
+    /// The account host (Snowflake), the workspace host (Databricks); unused for BigQuery or the cluster (Azure Data
+    /// Explorer).
     pub server: String,
-    /// The warehouse (Snowflake) or the SQL warehouse's HTTP path (Databricks).
+    /// The warehouse (Snowflake), the SQL warehouse's HTTP path (Databricks) or the billing
+    /// project (BigQuery; empty: the first project listed); unused for Azure
+    /// Data Explorer.
     pub warehouse: String,
     /// A role (Snowflake only); empty: the user's default.
     pub role: String,
-    /// One database (Snowflake) or catalog (Databricks) to list; empty: every one.
+    /// One database (Snowflake), catalog (Databricks) or project (BigQuery) to list; empty: every one.
     pub database: String,
     /// An access token; empty: the token entered before for this host, else the environment's.
     pub token: Secret,
+}
+
+/// How an Azure Storage account authenticates (`source.credentials {kind: azurestorage,
+/// authentication}`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StorageAuth {
+    /// The account key (Shared Key); empty: the credential the session already holds.
+    #[default]
+    Key,
+    /// A Microsoft Entra access token; empty: the account's sign-in.
+    Organizational,
+    /// A shared access signature (SAS) token.
+    Sas,
+    Anonymous,
+}
+
+impl StorageAuth {
+    pub const ALL: [StorageAuth; 4] = [
+        StorageAuth::Key,
+        StorageAuth::Organizational,
+        StorageAuth::Sas,
+        StorageAuth::Anonymous,
+    ];
+
+    pub fn text(self, l: Lang) -> &'static str {
+        match self {
+            StorageAuth::Key => l.t("Account key", "Clé de compte"),
+            StorageAuth::Organizational => l.t("Organizational account", "Compte professionnel"),
+            StorageAuth::Sas => l.t("Shared access signature (SAS)", "Signature d'accès partagé (SAS)"),
+            StorageAuth::Anonymous => l.t("Anonymous", "Anonyme"),
+        }
+    }
+}
+
+/// An Azure Storage account's (Blob) or Data Lake folder's connection, typed in the gallery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StorageForm {
+    /// The account's name or URL (Blob), or the folder's URL (Data Lake).
+    pub account: String,
+    /// One container to list as a folder (Blob); empty: the account's containers.
+    pub container: String,
+    pub auth: StorageAuth,
+    /// The account key or the access token typed; emptied once sent.
+    pub secret: Secret,
 }
 
 /// How a web source authenticates (`source.credentials {kind: web, authentication}`).
@@ -733,6 +920,8 @@ pub struct GetData {
     pub sql: SqlForm,
     /// A Snowflake account or a Databricks warehouse.
     pub cloud: CloudForm,
+    /// An Azure Storage account or Data Lake folder.
+    pub storage: StorageForm,
     /// The address of a Web, OData or SharePoint source.
     pub url: String,
     /// The credential of a Web, OData or SharePoint source.
@@ -771,6 +960,7 @@ fn open_on(app: &mut App, source: Source) {
         delimiter: String::new(),
         sql: SqlForm::default(),
         cloud: CloudForm::default(),
+        storage: StorageForm::default(),
         url: String::new(),
         auth: WebAuth::default(),
         nav: None,
@@ -882,10 +1072,12 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                     {
                         d.source = src;
                     }
-                    let path = match (v.get("server"), v.get("url")) {
-                        (Some(_), _) if s(&v, "database").is_empty() => s(&v, "server"),
-                        (Some(_), _) => format!("{} › {}", s(&v, "server"), s(&v, "database")),
-                        (None, Some(_)) => s(&v, "url"),
+                    let path = match (v.get("server"), v.get("url"), v.get("account")) {
+                        (Some(_), _, _) if s(&v, "database").is_empty() => s(&v, "server"),
+                        (Some(_), _, _) => format!("{} › {}", s(&v, "server"), s(&v, "database")),
+                        (None, Some(_), _) => s(&v, "url"),
+                        (None, None, Some(_)) if s(&v, "container").is_empty() => s(&v, "account"),
+                        (None, None, Some(_)) => format!("{} › {}", s(&v, "account"), s(&v, "container")),
                         _ => s(&v, "path"),
                     };
                     let connectors = v
@@ -905,6 +1097,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         items,
                         preview: None,
                         search: String::new(),
+                        expanded: BTreeSet::new(),
                     });
                     d.problem = None;
                     if one {
@@ -972,6 +1165,10 @@ pub fn connect(app: &mut App) {
     }
     if d.source.is_url() {
         connect_url(app);
+        return;
+    }
+    if d.source.is_storage() {
+        connect_storage(app);
         return;
     }
     let path = d.path.trim().to_string();
@@ -1043,6 +1240,63 @@ fn connect_url(app: &mut App) {
     );
 }
 
+/// Connect on an Azure Storage account or Data Lake folder: `source.credentials {kind:
+/// azurestorage}` when a key, token or shared access signature is typed (the field is emptied at
+/// once) or anonymous access is chosen, then `source.navigate`.
+fn connect_storage(app: &mut App) {
+    let l = app.lang;
+    let Some(d) = app.cmd.get_data.as_mut() else {
+        return;
+    };
+    let account = d.storage.account.trim().to_string();
+    if account.is_empty() {
+        d.problem = Some(if d.source == Source::AzureDataLake {
+            l.t("Type the folder's URL.", "Saisissez l'URL du dossier.")
+                .into()
+        } else {
+            l.t(
+                "Type the account's name or URL.",
+                "Saisissez le nom ou l'URL du compte.",
+            )
+            .into()
+        });
+        return;
+    }
+    // nothing typed: the credential the session holds, the sign-in or the environment's
+    if d.storage.auth != StorageAuth::Anonymous && d.storage.secret.is_empty() {
+        navigate(app);
+        return;
+    }
+    let f = &mut d.storage;
+    let mut params = json!({"kind": "azurestorage", "account": account});
+    match f.auth {
+        StorageAuth::Anonymous => params["authentication"] = json!("anonymous"),
+        StorageAuth::Key => {
+            params["authentication"] = json!("key");
+            params["key"] = json!(std::mem::take(&mut f.secret).0.trim());
+        }
+        StorageAuth::Organizational => {
+            params["authentication"] = json!("token");
+            params["token"] = json!(std::mem::take(&mut f.secret).0.trim());
+        }
+        StorageAuth::Sas => {
+            params["authentication"] = json!("sas");
+            params["token"] = json!(std::mem::take(&mut f.secret).0.trim());
+        }
+    }
+    d.generation = d.generation.wrapping_add(1);
+    d.busy = true;
+    d.problem = None;
+    let g = d.generation;
+    app.run(
+        Call {
+            id: CREDENTIALS,
+            params,
+        },
+        Then::GetData(Step::Credentials(g)),
+    );
+}
+
 /// Connect on a SQL Server, PostgreSQL, MySQL, Db2, Informix or SAP HANA database: `source.credentials` when a login is typed
 /// (the password field is emptied at once), then `source.navigate`.
 fn connect_sql(app: &mut App) {
@@ -1091,17 +1345,39 @@ fn connect_sql(app: &mut App) {
     );
 }
 
-/// Connect on a Snowflake account or a Databricks warehouse: `source.credentials` when a token is
-/// typed (the field is emptied at once), then `source.navigate`.
+/// Connect on a Snowflake account, a Databricks warehouse or an Azure Data Explorer cluster:
+/// `source.credentials` when a token is typed (the field is emptied at once), then
+/// `source.navigate`.
 fn connect_cloud(app: &mut App) {
     let l = app.lang;
     let Some(d) = app.cmd.get_data.as_mut() else {
         return;
     };
+    let bigquery = d.source == Source::BigQuery;
     let server = d.cloud.server.trim().to_string();
-    if server.is_empty() || d.cloud.warehouse.trim().is_empty() {
+    let kusto = d.source == Source::Kusto;
+    // Microsoft Entra sign-in only: no token typed here
+    let signed_in = matches!(
+        d.source,
+        Source::Dataverse | Source::DataverseLegacy | Source::BusinessCentral
+    );
+    if !bigquery && (server.is_empty() || (!kusto && !signed_in && d.cloud.warehouse.trim().is_empty())) {
         d.problem = Some(
-            if d.source == Source::Snowflake {
+            if d.source == Source::Dataverse {
+                l.t(
+                    "Type the environment's domain.",
+                    "Saisissez le domaine de l'environnement.",
+                )
+            } else if d.source == Source::DataverseLegacy {
+                l.t(
+                    "Type the environment's URL.",
+                    "Saisissez l'URL de l'environnement.",
+                )
+            } else if d.source == Source::BusinessCentral {
+                l.t("Type the environment.", "Saisissez l'environnement.")
+            } else if kusto {
+                l.t("Type the cluster.", "Saisissez le cluster.")
+            } else if d.source == Source::Snowflake {
                 l.t(
                     "Type the server and the warehouse.",
                     "Saisissez le serveur et l'entrepôt.",
@@ -1116,7 +1392,7 @@ fn connect_cloud(app: &mut App) {
         );
         return;
     }
-    if d.cloud.token.is_empty() {
+    if d.cloud.token.is_empty() || signed_in {
         navigate(app);
         return;
     }
@@ -1126,10 +1402,15 @@ fn connect_cloud(app: &mut App) {
     d.problem = None;
     let g = d.generation;
     let kind = d.source.kind();
+    let params = if bigquery {
+        json!({"kind": kind, "token": token.trim()})
+    } else {
+        json!({"kind": kind, "server": server, "token": token.trim()})
+    };
     app.run(
         Call {
             id: CREDENTIALS,
-            params: json!({"kind": kind, "server": server, "token": token.trim()}),
+            params,
         },
         Then::GetData(Step::Credentials(g)),
     );
@@ -1144,7 +1425,26 @@ fn navigate(app: &mut App) {
     d.generation = d.generation.wrapping_add(1);
     d.busy = true;
     d.problem = None;
-    let p = if d.source.is_cloud() {
+    let p = if d.source == Source::BigQuery {
+        let c = &d.cloud;
+        let mut p = json!({"kind": "bigquery"});
+        if !c.database.trim().is_empty() {
+            p["project"] = json!(c.database.trim());
+        }
+        if !c.warehouse.trim().is_empty() {
+            p["billing_project"] = json!(c.warehouse.trim());
+        }
+        p
+    } else if d.source == Source::DataverseLegacy {
+        json!({"kind": d.source.kind(), "url": d.cloud.server.trim()})
+    } else if d.source == Source::BusinessCentral {
+        let c = &d.cloud;
+        let mut p = json!({"kind": d.source.kind(), "environment": c.server.trim()});
+        if !c.database.trim().is_empty() {
+            p["company"] = json!(c.database.trim());
+        }
+        p
+    } else if d.source.is_cloud() {
         let c = &d.cloud;
         let mut p = json!({"kind": d.source.kind(), "server": c.server.trim()});
         if d.source == Source::Snowflake {
@@ -1152,11 +1452,26 @@ fn navigate(app: &mut App) {
             if !c.role.trim().is_empty() {
                 p["role"] = json!(c.role.trim());
             }
-        } else {
+        } else if d.source == Source::Databricks {
             p["http_path"] = json!(c.warehouse.trim());
         }
-        if !c.database.trim().is_empty() {
+        if !c.database.trim().is_empty() && d.source != Source::Dataverse {
             p["database"] = json!(c.database.trim());
+        }
+        p
+    } else if d.source.is_storage() {
+        let f = &d.storage;
+        let mut p = json!({"kind": "azurestorage"});
+        if d.source == Source::AzureDataLake {
+            p["url"] = json!(f.account.trim());
+        } else {
+            p["account"] = json!(f.account.trim());
+            if !f.container.trim().is_empty() {
+                p["container"] = json!(f.container.trim());
+            }
+        }
+        if !detect {
+            p["detect_types"] = json!(false);
         }
         p
     } else if d.source.is_url() {
@@ -1169,7 +1484,13 @@ fn navigate(app: &mut App) {
     } else {
         let mut p = json!({"kind": d.source.kind(), "server": d.sql.server.trim()});
         if d.source.takes_database() && !(d.source.database_optional() && d.sql.database.trim().is_empty()) {
-            p["database"] = json!(d.sql.database.trim());
+            // Starburst's field is its catalog
+            let key = if d.source == Source::Starburst {
+                "catalog"
+            } else {
+                "database"
+            };
+            p[key] = json!(d.sql.database.trim());
         }
         if d.source.takes_statement() && !d.sql.query.trim().is_empty() {
             p["query"] = json!(d.sql.query.trim());
@@ -1241,15 +1562,26 @@ fn taken(app: &App) -> Vec<String> {
 }
 
 /// The table names of the checked items: the item's name, else `Name (2)`, `Name (3)`… the first
-/// one no table and no other checked item has.
-pub fn table_names(items: &[&Item], taken: &[String]) -> Vec<String> {
+/// one no table and no other checked item has. The dots of an item of a database's flat list
+/// (reached by `{[Schema=…,Item=…]}`) become spaces, as Desktop names `public.sales` `public
+/// sales` (`database`: the items come through a connector; docs/formats/desktop-connectors.md).
+/// An item of a hierarchical Navigator (`database.table`, `catalog.schema.table`) is named after
+/// its table alone, as Desktop named Impala's `default › sales` `sales`.
+pub fn table_names(items: &[&Item], taken: &[String], database: bool) -> Vec<String> {
     let mut used: Vec<String> = taken.to_vec();
     let mut out = Vec::with_capacity(items.len());
     for it in items {
-        let base = if it.name.trim().is_empty() {
+        let name = if database && it.m.contains("{[Schema=") {
+            it.name.replace('.', " ")
+        } else if let Some(leaf) = leaf_name(it).filter(|_| database) {
+            leaf.to_string()
+        } else {
+            it.name.clone()
+        };
+        let base = if name.trim().is_empty() {
             "Query".to_string()
         } else {
-            it.name.trim().to_string()
+            name.trim().to_string()
         };
         let name = std::iter::once(base.clone())
             .chain((2..10_000).map(|i| format!("{base} ({i})")))
@@ -1261,6 +1593,44 @@ pub fn table_names(items: &[&Item], taken: &[String]) -> Vec<String> {
     out
 }
 
+/// The table's own name of a hierarchical Navigator's item: the part of its name after a dot
+/// that its query's last `{[Name=…]}` navigation step names (`default.sales` and
+/// `default_Schema{[Name="sales",Kind="Table"]}[Data]` give `sales`). The part is matched
+/// against that step's text literal, so a table whose name holds a dot keeps it whole.
+fn leaf_name(it: &Item) -> Option<&str> {
+    const KEY: &str = "{[Name=";
+    let at = it.m.rfind(KEY)?.checked_add(KEY.len())?;
+    let literal = it.m.get(at..)?;
+    it.name
+        .match_indices('.')
+        .filter_map(|(i, _)| it.name.get(i.checked_add(1)?..))
+        .find(|leaf| {
+            !leaf.trim().is_empty()
+                && literal
+                    .strip_prefix(m_text(leaf).as_str())
+                    .is_some_and(|rest| rest.starts_with(',') || rest.starts_with(']'))
+        })
+}
+
+/// `s` as an M text literal, escaped as BIcraft's Navigators write it (bicraft-data's `m_text`).
+fn m_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().saturating_add(2));
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\"\""),
+            '#' => out.push_str("#(#)"),
+            '\r' => out.push_str("#(cr)"),
+            '\n' => out.push_str("#(lf)"),
+            '\t' => out.push_str("#(tab)"),
+            c if c.is_control() => out.push_str(&format!("#({:04X})", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// The `source.load` call of the checked items.
 pub fn load_call(app: &App) -> Option<Call> {
     let n = app.cmd.get_data.as_ref()?.nav.as_ref()?;
@@ -1268,7 +1638,7 @@ pub fn load_call(app: &App) -> Option<Call> {
     if items.is_empty() {
         return None;
     }
-    let names = table_names(&items, &taken(app));
+    let names = table_names(&items, &taken(app), !n.connectors.is_empty());
     let tables: Vec<Value> = items
         .iter()
         .zip(names)
@@ -1491,6 +1861,8 @@ fn gallery(
                 cloud_fields(ui, &mut d.cloud, d.source, l, t, acts);
             } else if d.source.is_url() {
                 url_fields(ui, d, l, t, acts);
+            } else if d.source.is_storage() {
+                storage_fields(ui, &mut d.storage, d.source, l, t, acts);
             } else {
                 file_fields(ui, d, l, browse, files, acts);
             }
@@ -1513,9 +1885,16 @@ fn gallery(
                     Source::Snowflake | Source::Databricks => {
                         !d.cloud.server.trim().is_empty() && !d.cloud.warehouse.trim().is_empty()
                     }
-                    Source::Web | Source::OData | Source::SharePointFolder | Source::SharePointList => {
-                        !d.url.trim().is_empty()
+                    Source::BigQuery => true,
+                    Source::Kusto | Source::Dataverse | Source::DataverseLegacy | Source::BusinessCentral => {
+                        !d.cloud.server.trim().is_empty()
                     }
+                    Source::AzureBlob | Source::AzureDataLake => !d.storage.account.trim().is_empty(),
+                    Source::Web
+                    | Source::OData
+                    | Source::SharePointFolder
+                    | Source::SharePointList
+                    | Source::Hdfs => !d.url.trim().is_empty(),
                     _ => !d.path.trim().is_empty(),
                 };
                 let ok = !d.busy && ready;
@@ -1586,6 +1965,7 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
         ),
         Source::Vertica => l.t("host or host:port (default 5433)", "hôte ou hôte:port (5433 par défaut)"),
         Source::ClickHouse => l.t("host or host:port (default 8443)", "hôte ou hôte:port (8443 par défaut)"),
+        Source::Starburst => l.t("host or host:port (default 443)", "hôte ou hôte:port (443 par défaut)"),
         Source::Exasol => l.t(
             "host, host1..3 range or host,host list, optionally :port (default 8563); host/FINGERPRINT pins the certificate",
             "hôte, plage hôte1..3 ou liste hôte,hôte, avec :port en option (8563 par défaut) ; hôte/EMPREINTE épingle le certificat",
@@ -1600,8 +1980,19 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
         acts.push(Act::Connect);
     }
     if source.takes_database() {
-        let mut r = labelled_text(ui, l.t("Database", "Base de données"), &mut f.database, 330.0);
-        if source.database_optional() {
+        let starburst = source == Source::Starburst;
+        let label = if starburst {
+            l.t("Catalog", "Catalogue")
+        } else {
+            l.t("Database", "Base de données")
+        };
+        let mut r = labelled_text(ui, label, &mut f.database, 330.0);
+        if starburst {
+            r = r.on_hover_text(l.t(
+                "Optional: empty lists every catalog",
+                "Facultatif : vide, tous les catalogues sont listés",
+            ));
+        } else if source.database_optional() {
             r = r.on_hover_text(l.t(
                 "Optional: empty lists every database",
                 "Facultatif : vide, toutes les bases sont listées",
@@ -1658,6 +2049,7 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
         Source::Redshift => l.t("Amazon Redshift user", "Utilisateur Amazon Redshift"),
         Source::Vertica => l.t("Vertica user", "Utilisateur Vertica"),
         Source::ClickHouse => l.t("ClickHouse user", "Utilisateur ClickHouse"),
+        Source::Starburst => l.t("Starburst user", "Utilisateur Starburst"),
         Source::Exasol => l.t("Exasol user", "Utilisateur Exasol"),
         _ => l.t("SQL Server login", "Identifiant SQL Server"),
     };
@@ -1722,6 +2114,10 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
             "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_CLICKHOUSE_USER and BICRAFT_CLICKHOUSE_PASSWORD. A user name and its password only, sent in the request's headers over HTTPS; other sign-in methods are not supported.",
             "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_CLICKHOUSE_USER et BICRAFT_CLICKHOUSE_PASSWORD. Un nom d'utilisateur et son mot de passe seulement, envoyés dans les en-têtes de la requête par HTTPS ; les autres méthodes de connexion ne sont pas prises en charge.",
         ),
+        Source::Starburst => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_STARBURST_USER and BICRAFT_STARBURST_PASSWORD. A user name and its password (basic authentication, sent over HTTPS only), or a user name alone for a server without passwords; Kerberos, OAuth, access tokens and Microsoft Entra sign-in are not supported.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_STARBURST_USER et BICRAFT_STARBURST_PASSWORD. Un nom d'utilisateur et son mot de passe (authentification de base, envoyée par HTTPS seulement), ou un nom d'utilisateur seul pour un serveur sans mot de passe ; les connexions Kerberos, OAuth, par jeton d'accès et Microsoft Entra ne sont pas prises en charge.",
+        ),
         Source::Vertica => l.t(
             "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_VERTICA_USER and BICRAFT_VERTICA_PASSWORD. A database user and its password only (SHA-512, MD5 or the password itself inside TLS); Kerberos and OAuth sign-in are not supported.",
             "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_VERTICA_USER et BICRAFT_VERTICA_PASSWORD. Un utilisateur de base de données et son mot de passe seulement (SHA-512, MD5 ou le mot de passe lui-même dans TLS) ; les connexions Kerberos et OAuth ne sont pas prises en charge.",
@@ -1770,12 +2166,34 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
     ui.label(RichText::new(note).color(t.text_dim));
 }
 
-/// A Snowflake account (server, warehouse, optional role and database) or a Databricks warehouse
-/// (server hostname, HTTP path, optional catalog), and the access token.
+/// A Snowflake account (server, warehouse, optional role and database), a Databricks warehouse
+/// (server hostname, HTTP path, optional catalog) or an Azure Data Explorer cluster (cluster,
+/// optional database), and the access token.
 fn cloud_fields(ui: &mut Ui, f: &mut CloudForm, source: Source, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     let enter = |ui: &Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if source == Source::BigQuery {
+        bigquery_fields(ui, f, l, t, acts);
+        return;
+    }
+    if source == Source::Dataverse {
+        dataverse_fields(ui, f, l, t, acts);
+        return;
+    }
+    if source == Source::DataverseLegacy || source == Source::BusinessCentral {
+        dynamics_fields(ui, f, source, l, t, acts);
+        return;
+    }
     let snow = source == Source::Snowflake;
-    let (server, hint) = if snow {
+    let kusto = source == Source::Kusto;
+    let (server, hint) = if kusto {
+        (
+            l.t("Cluster", "Cluster"),
+            l.t(
+                "The cluster's URL: https://<cluster>.<region>.kusto.windows.net",
+                "L'URL du cluster : https://<cluster>.<région>.kusto.windows.net",
+            ),
+        )
+    } else if snow {
         (
             l.t("Server", "Serveur"),
             l.t(
@@ -1796,22 +2214,24 @@ fn cloud_fields(ui: &mut Ui, f: &mut CloudForm, source: Source, l: Lang, t: &Tok
     if enter(ui, &r) {
         acts.push(Act::Connect);
     }
-    let r = if snow {
-        labelled_text(ui, l.t("Warehouse", "Entrepôt"), &mut f.warehouse, 330.0)
-    } else {
-        labelled_text(ui, l.t("HTTP path", "Chemin HTTP"), &mut f.warehouse, 330.0).on_hover_text(l.t(
-            "The SQL warehouse's HTTP path: /sql/1.0/warehouses/<id>",
-            "Le chemin HTTP de l'entrepôt SQL : /sql/1.0/warehouses/<id>",
-        ))
-    };
-    if enter(ui, &r) {
-        acts.push(Act::Connect);
+    if !kusto {
+        let r = if snow {
+            labelled_text(ui, l.t("Warehouse", "Entrepôt"), &mut f.warehouse, 330.0)
+        } else {
+            labelled_text(ui, l.t("HTTP path", "Chemin HTTP"), &mut f.warehouse, 330.0).on_hover_text(l.t(
+                "The SQL warehouse's HTTP path: /sql/1.0/warehouses/<id>",
+                "Le chemin HTTP de l'entrepôt SQL : /sql/1.0/warehouses/<id>",
+            ))
+        };
+        if enter(ui, &r) {
+            acts.push(Act::Connect);
+        }
     }
     if snow {
         labelled_text(ui, l.t("Role", "Rôle"), &mut f.role, 200.0)
             .on_hover_text(l.t("Optional", "Facultatif"));
     }
-    let label = if snow {
+    let label = if snow || kusto {
         l.t("Database", "Base de données")
     } else {
         l.t("Catalog", "Catalogue")
@@ -1839,7 +2259,12 @@ fn cloud_fields(ui: &mut Ui, f: &mut CloudForm, source: Source, l: Lang, t: &Tok
     if enter(ui, &r) {
         acts.push(Act::Connect);
     }
-    let note = if snow {
+    let note = if kusto {
+        l.t(
+            "A Microsoft Entra access token for the cluster, used as given until it expires. Kept in memory for this session only, never in the file. Empty: the token entered before for this cluster, else the cluster's sign-in (Sign in to a data source, in the command palette, which BIcraft runs and renews itself), else BICRAFT_KUSTO_TOKEN.",
+            "Un jeton d'accès Microsoft Entra pour le cluster, utilisé tel quel jusqu'à son expiration. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi pour ce cluster, sinon la session ouverte pour le cluster (Se connecter à une source de données, dans la palette de commandes, que BIcraft ouvre et renouvelle lui-même), sinon BICRAFT_KUSTO_TOKEN.",
+        )
+    } else if snow {
         l.t(
             "A programmatic access token. Kept in memory for this session only, never in the file. Empty: the token entered before for this server, else BICRAFT_SNOWFLAKE_TOKEN or the file BICRAFT_SNOWFLAKE_TOKEN_FILE names. Key pair, OAuth and password sign-in are not supported.",
             "Un jeton d'accès programmatique. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi pour ce serveur, sinon BICRAFT_SNOWFLAKE_TOKEN ou le fichier que nomme BICRAFT_SNOWFLAKE_TOKEN_FILE. Les connexions par paire de clés, OAuth et mot de passe ne sont pas prises en charge.",
@@ -1853,12 +2278,239 @@ fn cloud_fields(ui: &mut Ui, f: &mut CloudForm, source: Source, l: Lang, t: &Tok
     ui.label(RichText::new(note).color(t.text_dim));
 }
 
+/// Dataverse: the environment's domain; Microsoft Entra sign-in only, so no token field.
+fn dataverse_fields(ui: &mut Ui, f: &mut CloudForm, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
+    let r = labelled_text(
+        ui,
+        l.t("Environment domain", "Domaine de l'environnement"),
+        &mut f.server,
+        330.0,
+    )
+    .on_hover_text(l.t(
+        "<org>.crm.dynamics.com, without https:// or a trailing /",
+        "<org>.crm.dynamics.com, sans https:// ni / final",
+    ));
+    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        acts.push(Act::Connect);
+    }
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(l.t(
+            "Signs in with Microsoft Entra ID only (no SQL Server or Windows login, no token typed here): sign in to the environment first (Sign in to a data source, in the command palette). The endpoint is read-only; a native query runs SELECT statements only.",
+            "Connexion uniquement avec Microsoft Entra ID (ni identifiant SQL Server ou Windows, ni jeton saisi ici) : connectez-vous d'abord à l'environnement (Se connecter à une source de données, dans la palette de commandes). Le point de terminaison est en lecture seule ; une requête native n'exécute que des instructions SELECT.",
+        ))
+        .color(t.text_dim),
+    );
+}
+
+/// Common Data Service (legacy): the environment's URL; Business Central: the environment and
+/// an optional company. Both sign in with Microsoft Entra ID only, so no token field.
+fn dynamics_fields(ui: &mut Ui, f: &mut CloudForm, source: Source, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
+    let enter = |ui: &Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let sign_in = if source == Source::DataverseLegacy {
+        let r = labelled_text(
+            ui,
+            l.t("Environment URL", "URL de l'environnement"),
+            &mut f.server,
+            330.0,
+        )
+        .on_hover_text(l.t(
+            "https://<org>.crm.dynamics.com/",
+            "https://<org>.crm.dynamics.com/",
+        ));
+        if enter(ui, &r) {
+            acts.push(Act::Connect);
+        }
+        l.t(
+            "Signs in with Microsoft Entra ID only (no token typed here): sign in to the environment's URL first (Sign in to a data source, in the command palette).",
+            "Connexion uniquement avec Microsoft Entra ID (aucun jeton saisi ici) : connectez-vous d'abord à l'URL de l'environnement (Se connecter à une source de données, dans la palette de commandes).",
+        )
+    } else {
+        let r =
+            labelled_text(ui, l.t("Environment", "Environnement"), &mut f.server, 260.0).on_hover_text(l.t(
+                "The environment's name: Production, or a sandbox's name",
+                "Le nom de l'environnement : Production, ou celui d'un bac à sable",
+            ));
+        if enter(ui, &r) {
+            acts.push(Act::Connect);
+        }
+        let r = labelled_text(ui, l.t("Company", "Société"), &mut f.database, 260.0).on_hover_text(l.t(
+            "Optional: one company's name; empty: every company",
+            "Facultatif : le nom d'une société ; vide : toutes les sociétés",
+        ));
+        if enter(ui, &r) {
+            acts.push(Act::Connect);
+        }
+        l.t(
+            "Signs in with Microsoft Entra ID only (no token typed here): sign in to https://api.businesscentral.dynamics.com/ first (Sign in to a data source, in the command palette). Listing the environments is not supported: type one.",
+            "Connexion uniquement avec Microsoft Entra ID (aucun jeton saisi ici) : connectez-vous d'abord à https://api.businesscentral.dynamics.com/ (Se connecter à une source de données, dans la palette de commandes). La liste des environnements n'est pas prise en charge : saisissez-en un.",
+        )
+    };
+    ui.add_space(6.0);
+    ui.label(RichText::new(sign_in).color(t.text_dim));
+}
+
+/// Google BigQuery: an optional billing project and project, and an access token.
+fn bigquery_fields(ui: &mut Ui, f: &mut CloudForm, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
+    let enter = |ui: &Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let r = labelled_text(
+        ui,
+        l.t("Billing project", "Projet de facturation"),
+        &mut f.warehouse,
+        260.0,
+    )
+    .on_hover_text(l.t(
+        "Optional: the project whose jobs run the queries; empty: the first project listed",
+        "Facultatif : le projet dont les tâches exécutent les requêtes ; vide : le premier projet listé",
+    ));
+    if enter(ui, &r) {
+        acts.push(Act::Connect);
+    }
+    let r = labelled_text(ui, l.t("Project", "Projet"), &mut f.database, 260.0).on_hover_text(l.t(
+        "Optional: list only this one",
+        "Facultatif : ne lister que celui-ci",
+    ));
+    if enter(ui, &r) {
+        acts.push(Act::Connect);
+    }
+    ui.add_space(6.0);
+    let r = ui
+        .horizontal(|ui| {
+            let r = ui.add_sized(
+                [110.0, 20.0],
+                egui::Label::new(l.t("Access token", "Jeton d'accès")),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut f.token.0)
+                    .password(true)
+                    .char_limit(8 * 1024)
+                    .desired_width(330.0),
+            )
+            .labelled_by(r.id)
+        })
+        .inner;
+    if enter(ui, &r) {
+        acts.push(Act::Connect);
+    }
+    ui.label(
+        RichText::new(l.t(
+            "An OAuth access token. Kept in memory for this session only, never in the file. Empty: the token entered before, else BICRAFT_BIGQUERY_TOKEN. Browser sign-in and service-account keys are not supported.",
+            "Un jeton d'accès OAuth. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi, sinon BICRAFT_BIGQUERY_TOKEN. La connexion par le navigateur et les clés de compte de service ne sont pas prises en charge.",
+        ))
+        .color(t.text_dim),
+    );
+}
+
+/// Azure Blob Storage (an account's name or URL, an optional container) or Azure Data Lake Storage
+/// Gen2 (a folder's URL), then the credential: an account key, an organizational account (a
+/// token typed here, else the account's sign-in) or anonymous access.
+fn storage_fields(
+    ui: &mut Ui,
+    f: &mut StorageForm,
+    source: Source,
+    l: Lang,
+    t: &Tokens,
+    acts: &mut Vec<Act>,
+) {
+    let enter = |ui: &Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let r = if source == Source::AzureDataLake {
+        labelled_text(ui, "URL", &mut f.account, 330.0).on_hover_text(l.t(
+            "https://<account>.dfs.core.windows.net/<filesystem>[/<folder>]",
+            "https://<compte>.dfs.core.windows.net/<système de fichiers>[/<dossier>]",
+        ))
+    } else {
+        labelled_text(
+            ui,
+            l.t("Account name or URL", "Nom ou URL du compte"),
+            &mut f.account,
+            330.0,
+        )
+        .on_hover_text(l.t(
+            "<account>, or https://<account>.blob.core.windows.net",
+            "<compte>, ou https://<compte>.blob.core.windows.net",
+        ))
+    };
+    if enter(ui, &r) {
+        acts.push(Act::Connect);
+    }
+    if source == Source::AzureBlob {
+        let r = labelled_text(ui, l.t("Container", "Conteneur"), &mut f.container, 200.0).on_hover_text(l.t(
+            "Optional: list this container's files and its CSV files appended",
+            "Facultatif : lister les fichiers de ce conteneur et ses fichiers CSV ajoutés",
+        ));
+        if enter(ui, &r) {
+            acts.push(Act::Connect);
+        }
+    }
+    ui.add_space(6.0);
+    ui.label(RichText::new(l.t("Credentials", "Informations d'identification")).font(theme::bold(13.0)));
+    ui.horizontal(|ui| {
+        let r = ui.add_sized(
+            [110.0, 20.0],
+            egui::Label::new(l.t("Authentication", "Authentification")),
+        );
+        egui::ComboBox::from_id_salt("bicraft-get-data-storage-auth")
+            .selected_text(f.auth.text(l))
+            .width(330.0)
+            .show_ui(ui, |ui| {
+                for m in StorageAuth::ALL {
+                    ui.selectable_value(&mut f.auth, m, m.text(l));
+                }
+            })
+            .response
+            .labelled_by(r.id);
+    });
+    let label = match f.auth {
+        StorageAuth::Key => Some(l.t("Account key", "Clé de compte")),
+        StorageAuth::Organizational => Some(l.t("Access token", "Jeton d'accès")),
+        StorageAuth::Sas => Some(l.t("SAS token", "Jeton SAS")),
+        StorageAuth::Anonymous => None,
+    };
+    if let Some(label) = label {
+        let r = ui
+            .horizontal(|ui| {
+                let r = ui.add_sized([110.0, 20.0], egui::Label::new(label));
+                ui.add(
+                    egui::TextEdit::singleline(&mut f.secret.0)
+                        .password(true)
+                        .char_limit(16 * 1024)
+                        .desired_width(330.0),
+                )
+                .labelled_by(r.id)
+            })
+            .inner;
+        if enter(ui, &r) {
+            acts.push(Act::Connect);
+        }
+    }
+    let note = match f.auth {
+        StorageAuth::Key => l.t(
+            "The storage account's access key; each request is signed with it, the key itself is never sent. Kept in memory for this session only, never in the file. Empty: the credential entered before for this account, else its sign-in, else BICRAFT_AZURE_STORAGE_KEY or BICRAFT_AZURE_STORAGE_TOKEN.",
+            "La clé d'accès du compte de stockage ; chaque requête est signée avec elle, la clé elle-même n'est jamais envoyée. Gardée en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'identifiant déjà saisi pour ce compte, sinon sa session, sinon BICRAFT_AZURE_STORAGE_KEY ou BICRAFT_AZURE_STORAGE_TOKEN.",
+        ),
+        StorageAuth::Organizational => l.t(
+            "A Microsoft Entra access token for Azure Storage, used as given until it expires. Empty: the account's sign-in (Sign in to a data source, in the command palette, or Data source settings › Sign in…), which BIcraft runs and renews itself. Kept in memory for this session only, never in the file.",
+            "Un jeton d'accès Microsoft Entra pour Azure Storage, utilisé tel quel jusqu'à son expiration. Vide : la session ouverte pour le compte (Se connecter à une source de données, dans la palette de commandes, ou Paramètres de source de données › Se connecter…), que BIcraft ouvre et renouvelle lui-même. Gardé en mémoire pour cette session seulement, jamais dans le fichier.",
+        ),
+        StorageAuth::Sas => l.t(
+            "The shared access signature's token (sv=…&sig=…), with or without its leading ?: it is added to each request's address, which is always HTTPS. Kept in memory for this session only, never in the file. Empty: the credential entered before for this account.",
+            "Le jeton de la signature d'accès partagé (sv=…&sig=…), avec ou sans son ? initial : il est ajouté à l'adresse de chaque requête, toujours en HTTPS. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'identifiant déjà saisi pour ce compte.",
+        ),
+        StorageAuth::Anonymous => l.t(
+            "Anonymous: requests carry no credential (public containers only).",
+            "Anonyme : les requêtes ne portent aucun identifiant (conteneurs publics seulement).",
+        ),
+    };
+    ui.label(RichText::new(note).color(t.text_dim));
+}
+
 /// A Web, OData or SharePoint source: its address (Desktop's From Web, Basic), then the
 /// credential and the level it applies to (Desktop's Access Web content).
 fn url_fields(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     let label = match d.source {
         Source::OData => l.t("Feed URL", "URL du flux"),
         Source::SharePointFolder | Source::SharePointList => l.t("Site URL", "URL du site"),
+        Source::Hdfs => l.t("Folder URL", "URL du dossier"),
         _ => "URL",
     };
     let r = labelled_text(ui, label, &mut d.url, 330.0);
@@ -2013,7 +2665,10 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
         // the items
         ui.vertical(|ui| {
             ui.set_width(250.0);
-            labelled_text(ui, l.t("Search", "Rechercher"), &mut n.search, 120.0);
+            let tree = crate::nav_tree::is_tree(n);
+            if labelled_text(ui, l.t("Search", "Rechercher"), &mut n.search, 120.0).changed() && tree {
+                crate::nav_tree::open_matches(n);
+            }
             let needle = n.search.trim().to_lowercase();
             egui::ScrollArea::vertical()
                 .id_salt("bicraft-get-data-items")
@@ -2024,6 +2679,13 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
                             RichText::new(l.t("Nothing to load here.", "Rien à charger ici."))
                                 .color(t.text_dim),
                         );
+                    }
+                    // a hierarchical source: a folder per database (docs/formats/desktop-connectors.md)
+                    if tree {
+                        if let Some(i) = crate::nav_tree::show(ui, n, l, t) {
+                            acts.push(Act::Select(i));
+                        }
+                        return;
                     }
                     for (i, it) in n.items.iter().enumerate() {
                         if !needle.is_empty() && !it.name.to_lowercase().contains(&needle) {
@@ -2138,7 +2800,7 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
     });
 }
 
-fn kind_text(kind: &str, l: Lang) -> &'static str {
+pub(crate) fn kind_text(kind: &str, l: Lang) -> &'static str {
     match kind {
         "View" => l.t("view", "vue"),
         "Query" => l.t("query", "requête"),

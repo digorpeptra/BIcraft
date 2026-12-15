@@ -952,20 +952,87 @@ for a bounded time), the snapshot is taken again until every visual has it. The 
 
 ## File › Options and settings (G63, G106)
 
-The Options page (`crates/ui/src/options_page.rs`) lists the current file's Regional settings,
-Data load, Privacy, Semantic model, Report settings, Query reduction and saving, then the global
-pages. A control that changes the file runs its command (`model.set`, `model.set_annotation`,
-`report.settings`) and reads its value back from the snapshot. Detect column types and headers
-is a window preference that Get data sends as `source.navigate {detect_types}`. Privacy opens
-the Data source settings dialog, where each source gets its privacy level (enforced by the privacy firewall, G46) and its sign-in. Data load's three
-relationship options are checkboxes (`model.set`), each with what BIcraft does with it (a
-project's refresh applies all three); Parallel loading of tables is Default, One table at a time
-or Custom with the most tables loaded at once (`model.set {parallel_loading}`). Options BIcraft does
-not apply (Desktop's global pages: Power Query
-editor, DirectQuery, R and Python, security, updates, usage data, diagnostics, preview features,
-DAX query view) are listed with the reason, never as controls. The Report settings say which
-settings BIcraft's viewer applies; the others are kept for the Power BI service and Desktop
-(`docs/formats/pbir.md` "Report settings").
+**What Desktop shows** (Power BI Desktop 2.160.1233.0, Store, French UI, dark theme, observed
+on 2026-12-14 on a synthetic one-table PBIX written by `bicraft-cli`; window captures kept outside
+the repository). File › Options and settings is a page with two entries, each an icon and a name:
+Options and Data source settings. Options opens a modal dialog, about 1,000 × 800 at 100 % scale,
+titled "Options" at its top left, with a close button at the top right. On the left, a list of
+pages under two uppercase headings: GLOBAL (Data load, Power Query editor, DirectQuery, R
+scripting, Python scripting, Security, Privacy, Regional settings, Updates, Usage data,
+Diagnostics, Preview features, Save and recover, Report settings, Copilot) and CURRENT FILE (Data
+load, Regional settings, Privacy, Auto recovery, Semantic model settings, Query reduction, Report
+settings). The page shown has a filled row with an accent bar at its left; a vertical rule
+separates the list from the page. The page on the right has no title of its own: it starts with
+its first section heading (semibold, larger than the body), then check boxes, radio groups,
+lists, number fields, helper paragraphs, small information icons and "Learn more" links; it
+scrolls inside its own area, with its own scroll bar, only when it is longer than the dialog. OK
+(filled with the accent) and Cancel sit at the bottom right. The dialog always opens on Global ›
+Data load, with the keyboard focus on that row of the list. A change applies only on OK: a check
+box changed, then Escape, then the dialog opened again showed the file's value. Desktop's dialog
+has no search box. Data source settings is a smaller dialog: a title, one sentence, two radio
+buttons (data sources in the current file, global permissions), a search box with a sort button,
+the list of sources with their icons, Export PBIDS, Edit permissions… and Clear permissions (with
+a menu), and Close at the bottom right.
+
+**BIcraft's page and dialog** (`crates/ui/src/options_page.rs`, `options_dialog.rs`). The File
+view's Options and settings page has the same two entries; either closes the File view and opens
+its dialog over the document (Optimize › Optimization presets › Customize… opens Options at
+Current file › Query reduction). The Options dialog, at most 980 × 800 and smaller in a smaller
+window (the whole page list shows without scrolling once the window is about 870 points high),
+follows Desktop's arrangement: the title and a close button, the page list under GLOBAL and CURRENT
+FILE (a row of the shown page filled in `selected` with a 3 px `accent` bar and its name in
+semibold, so colour is not the only signal), a rule, the page on the right with its title (BIcraft's
+addition, 16 semibold, also a polite live region, so a screen reader hears the page that opens, as
+"Report settings, current file page") and its sections (14 semibold), OK and Cancel at the bottom
+right, and at the bottom left how many changes OK will apply. Every page is
+drawn from one table (`options_dialog::ITEMS`): each row has its page, section, label, helper
+text and control. Changes are pending until OK, which runs one command per target with every
+value changed (`model.set`, `report.settings`, `report.query_reduction`, `source.firewall`) and
+saves the window preferences (type detection for Get data, Save automatically); a change taken
+back is no change. Cancel, the close button and Escape drop everything. Each page reads its values
+back from the snapshot (`model.*`, `report.settings`, `report.export_data_mode`), so it always
+shows the file's state. Desktop's options BIcraft does not apply stay on their page as a note (an
+information icon, the option's name and "Not applied by BIcraft:" with the reason), never as a
+control that does nothing: the global Power Query editor, DirectQuery, R, Python, Security,
+Updates, Usage data, Diagnostics, Preview features and AI assistant pages hold only notes. Page by
+page: Global › Data load has type detection (a window preference Get data sends as
+`source.navigate {detect_types}`); Global › Save and recover has Save automatically; Current file
+› Data load has the three relationship options, auto date/time and parallel loading of tables
+(Default, One table at a time, Custom with the most tables loaded at once); Current file ›
+Regional settings has the model culture (`model.set {culture}`), the report's default locale for
+format strings (`report.settings {locale}`, Automatic when none) and display units none; Current
+file › Privacy has the two privacy choices (`source.firewall`; a file's option to ignore the levels
+applies only once chosen here) and the Data source settings button; Current file › Auto recovery
+says what the journal holds; Semantic model settings has discourage implicit measures; Query
+reduction has the cross-highlighting, slicer and filter options; Report settings has every
+`report.settings` flag BIcraft writes, grouped as Desktop groups them, and the Export data choice.
+
+**Search** (BIcraft's own). The box at the top of the list filters by the words typed, ignoring
+case and accents, over every row's page, section, label and helper text (and the paragraphs of
+its section), in the window's language and in English, so an English name finds an option in
+French. While words are typed the list shows the matching options grouped under their page
+(each result's accessible name is its label, then its page and scope); the count, or "No setting
+matches" with the words, shows under the box and is a polite live region. Choosing a result opens
+its page, scrolls to the option, gives it the keyboard focus and marks it in `accent_soft` for a
+moment; the notes of options BIcraft does not apply are found too.
+
+**Keyboard.** The list has the focus when the dialog opens; Tab and Shift+Tab go through the
+search box, the list, the page's controls, OK and Cancel without leaving the dialog (a dialog is
+modal for the keyboard, `keyboard.rs`); the arrow keys move egui's focus; Enter or Space opens the
+focused page or result. Ctrl+F (Cmd+F on macOS) focuses the search box, Down arrow in it moves to
+the first result and Enter opens it; Escape in the box with words clears them, otherwise Escape is
+Cancel; Enter with nothing focused is OK. The same egui code runs in the browser app.
+
+Tests: `crates/ui/src/tests/options_dialog_ui_tests.rs` (pages, OK, Cancel and Escape, keyboard,
+search in English and French, every row found by its own label and drawn on its page),
+`report_settings_ui_tests.rs`, `privacy_options_ui_tests.rs`, `optimize_ui_tests.rs`.
+
+**What still differs from Desktop.** BIcraft adds the page title, the search box and the count
+of pending changes; it has no information icons with tooltips nor "Learn more" links (the helper
+text is shown under the control instead); Desktop's Global › Data load and Privacy offer choices
+BIcraft does not keep (notes); Data source settings keeps its own layout (a list with each source's
+credential and level, Edit Permissions, Clear Permissions, Sign in…), without Desktop's scope
+radios, search box and Export PBIDS.
 
 ## Auto-recovery and autosave
 

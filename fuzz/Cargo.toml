@@ -41,12 +41,16 @@ bicraft-mysql = { path = "../crates/mysql" }
 bicraft-db2 = { path = "../crates/db2" }
 bicraft-hana = { path = "../crates/hana" }
 bicraft-exasol = { path = "../crates/exasol" }
+bicraft-trino = { path = "../crates/trino" }
 bicraft-webdata = { path = "../crates/webdata" }
 bicraft-data = { path = "../crates/data" }
 bicraft-engine = { path = "../crates/engine" }
 bicraft-snowflake = { path = "../crates/snowflake" }
 bicraft-databricks = { path = "../crates/databricks" }
+bicraft-bigquery = { path = "../crates/bigquery" }
 bicraft-clickhouse = { path = "../crates/clickhouse" }
+bicraft-kusto = { path = "../crates/kusto" }
+bicraft-azstorage = { path = "../crates/azstorage" }
 bicraft-http = { path = "../crates/http" }
 
 [profile.release]
@@ -256,6 +260,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "trino_pages"
+path = "fuzz_targets/trino_pages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "odata_payloads"
 path = "fuzz_targets/odata_payloads.rs"
 test = false
@@ -326,8 +337,29 @@ doc = false
 bench = false
 
 [[bin]]
+name = "bigquery_answers"
+path = "fuzz_targets/bigquery_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "clickhouse_answers"
 path = "fuzz_targets/clickhouse_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kusto_answers"
+path = "fuzz_targets/kusto_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "azstorage_answers"
+path = "fuzz_targets/azstorage_answers.rs"
 test = false
 doc = false
 bench = false

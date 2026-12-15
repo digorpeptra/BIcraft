@@ -1,0 +1,15 @@
+{
+ "source": "Power BI Desktop 2.160.1233.0 (Store, French UI), 2026-12-14: what Desktop drew for a synthetic report written by `cargo xtask oracle-gen fluent2` whose report.json names the base theme Fluent2-CY26SU11 without its file, read from the page DOM (tools/render-oracle capture.mjs, frames.mjs, geometry.mjs); sizes in page pixels, colours as drawn in sRGB. Our own measurements; no Desktop or theme file is kept.",
+ "page_background": "#F7F7F7",
+ "frame": {"background": "#FFFFFF", "border": "#E6E6E6", "radius_px": 8, "padding_px": {"top": 14, "bottom": 16, "left": 16, "right": 16}},
+ "title": {"size_px": 20, "color": "#242424"},
+ "subtitle": {"size_px": 16, "color": "#616161", "shown": true},
+ "axis_labels": {"size_px": 12, "color": "#616161"},
+ "gridlines": "#F0F0F0",
+ "legend": {"size_px": 12, "color": "#616161"},
+ "data_colors": ["#118DFF", "#12239E", "#E66C37", "#6B007B", "#E044A7", "#744EC2", "#D9B300", "#D64550"],
+ "card": {"value_px": 28, "value_color": "#242424", "label_px": 16.8, "label_color": "#616161"},
+ "table": {"text_px": 14, "color": "#242424"},
+ "slicer": {"header_px": 16, "items_px": 16.8, "color": "#242424", "frame": false},
+ "textbox": {"frame": false}
+}

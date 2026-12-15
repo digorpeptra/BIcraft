@@ -2186,8 +2186,9 @@ fn atom(col: &RemoteColumn, op: CmpOp, value: &Value, stored_text: bool, text_or
 fn mentions(e: &Expr, name: &str) -> bool {
     let m = |x: &Expr| mentions(x, name);
     match e {
-        Expr::Const(_) | Expr::NotImplemented => false,
-        Expr::Ident(n) => &**n == name,
+        Expr::Const(_) | Expr::NotImplemented | Expr::StepCycle => false,
+        Expr::Ident(n) | Expr::Inclusive(n) => &**n == name,
+        Expr::HidesOwnName(x) => m(x),
         Expr::Let(b, body) => b.iter().any(|(_, x)| m(x)) || m(body),
         Expr::Record(b) => b.iter().any(|(_, x)| m(x)),
         Expr::If(c, t, f) => m(c) || m(t) || m(f),

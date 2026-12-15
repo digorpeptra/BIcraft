@@ -52,11 +52,15 @@ other.
 | `db2_replies` | db2 | `ddm::read_dss` over the stream and `ddm::objects` of each structure; `SQLCARD` through `types::sqlca`, `SQLDARD` through `types::sqldard` and `QRYDSC` through `types::qrydsc` (three representations: big-endian, little-endian, hexadecimal floats), `QRYDTA` through `types::row` against the columns described so far, every value decoded by its kind | a DRDA reply stream |
 | `hana_replies` | hana | `proto::read` over the stream (1 MiB cap per message) and each part through its parser: `types::metadata`, `types::row` against the columns described so far (every value decoder), `proto::parse_errors`, `proto::parse_fields`, `auth::server_data` and `auth::reply_proof` (the server's proof) under both SCRAM methods, `proto::parse_options`, `cesu::decode` and `types::decimal` on other parts | an SAP HANA reply stream |
 | `exasol_replies` | exasol | `ws::read_message` over the stream (1 MiB cap per message; fragments, pings, pongs and close frames), each text through `proto::reply` and `json::parse`; `proto::public_key` then `rsa::PublicKey::from_hex` and an encryption; `proto::result_set` and `proto::fetched` against the columns described so far, every value through `types::value`; `types::DataType::parse` on each member | an Exasol WebSocket stream |
-| `odata_payloads` | webdata | `csdl::parse` (`$metadata`), the URL checks, `odata::date` / `time` / `base64`, `odata::page_rows` against a column of every type (JSON light, verbose JSON, Atom), `legacy::from_atom`, the HTML reader (`bicraft_data::html`: parse, every table, a selector from the input) | text or bytes |
+| `odata_payloads` | webdata | `csdl::parse` (`$metadata`), the URL checks, `odata::date` / `time` / `base64`, `odata::page_rows` against a column of every type (JSON light, verbose JSON, Atom), `legacy::from_atom`, the HTML reader (`bicraft_data::html`: parse, every table, a selector from the input), `hdfs::statuses` (a WebHDFS listing) and `hdfs::options` (a folder URL) | text or bytes |
 | `m_evaluate` | data | `m::load_m` (parsing and evaluation together, no file access, no connector) on the text as a query and as the one cell of a `#table`, which forces a value the query would leave unread; the default `Limits` but a 5 s wall-clock cap (the smoke test: 2 million units of work, 1 s); the error `load_m` makes of a panic on its evaluation thread is a finding | M text (lossy UTF-8) |
 | `snowflake_answers` | snowflake | `read_answer`: each body through `decode_body` (gzip by its magic, 1 MiB cap), the statement's answer through `parse_result`, partitions through `parse_partition`, the row caps (10 000 rows), every cell through the type readers | three frames: the HTTP 200 answer, partitions 1 and 2 |
 | `databricks_answers` | databricks | `read_answer`: the `SUCCEEDED` answer's manifest (`truncated`, columns), the chunk loop the connector runs (inline `data_array`, `external_links` read as files, `next_chunk_index`), the row caps (10 000 rows), every cell through the type readers | four frames, taken in the order the connector asks for them: the answer, then each chunk or link file |
 | `clickhouse_answers` | clickhouse | `read_answer`: the names and types lines, each row against the types (every value reader), an exception text in place of a row, the line, column and row caps (10 000 rows) | an HTTP answer body |
+| `bigquery_answers` | bigquery | `read_answer`: the `jobs.query` answer, then each `jobs.getQueryResults` poll and page in order (`jobComplete`, the job reference, the page token checks), the schema (nested records, depth and field caps), every cell against its field (every value reader, `TIMESTAMP` seconds, base64, records and repeated fields as JSON text), error objects, the row cap (10 000 rows) | three frames: the first answer, then two polls or pages |
+| `trino_pages` | trino | `read_answer`: a stream of Trino statement pages (JSON objects one after another), each read as the client reads it: `nextUri`, the columns (their type names mapped to M types), every cell through the type readers, the `error` object; the column cap (10 000) and the row cap (10 000 rows) | concatenated JSON pages |
+| `azstorage_answers` | azstorage | `read_containers`, `read_blobs`, `read_paths`, `read_error`: the Blob service's XML listings (no DTD, a node cap; `Encoded` names, `NextMarker`, properties), the Data Lake service's JSON path listing (members as text or JSON values), the XML and JSON error bodies, the item caps (10 000 items) | an HTTP answer body |
+| `kusto_answers` | kusto | `read_answer` and `read_v1`: the v2 frames (the data set header, the primary result table, the progressive header, fragments and completion, the data set completion and its errors), an error object among the rows, each cell against its column's type, the frame, column and row caps (10 000 rows); the v1 `Tables` answer | a REST answer body |
 | `ocsp_answer` | http | `check_answer`: the OCSP answer a responder sent about a client certificate, checked as the server checks it (response status, basic response, responder id, nonce, the delegated responder's certificate, every single response with its CertID, status and dates, the signature with ring) against the client certificate and its issuer's certificate, both parsed from the input too | three frames: the DER answer, the client certificate, the issuer's certificate |
 
 Encodings (implemented in `fuzz/src/lib.rs` and in each smoke test's `smoke` module):
@@ -93,7 +97,7 @@ takes longer than **3 s** in a debug build (`-slow.bin`), or makes no progress f
 | opc | opc_package, opc_text | 30 000 + 50 000 | 0.5 s |
 | xpress9 | xpress9_decompress, xpress9_datamodel | 10 000 + 8 000 | 4 s |
 | abf | abf_parse | 15 000 | 5.5 s |
-| sqlite | sqlite_database | 15 000 | 2.6 s |
+| sqlite | sqlite_database, sqlite_wal (smoke only: mutated `-wal` files applied to a SQLite-written WAL-mode database, 2026-12-14) | 15 000 + 4 000 | 2.6 s + under 1 s |
 | vertipaq | 5 targets | 5 × 50 000 | 0.5 s |
 | metadata | metadata_sqlitedb, metadata_rows | 6 000 + 6 000 | 4.5 s |
 | tmsl | tmsl_read | 20 000 | 3 s |
@@ -115,6 +119,10 @@ takes longer than **3 s** in a debug build (`-slow.bin`), or makes no progress f
 | snowflake | snowflake_answers | 50 000 | 0.3 s |
 | databricks | databricks_answers | 50 000 | 0.3 s |
 | clickhouse | clickhouse_answers | 50 000 | not timed |
+| bigquery | bigquery_answers | 50 000 | not timed |
+| trino | trino_pages | 50 000 | not timed |
+| kusto | kusto_answers | 50 000 | not timed |
+| azstorage | azstorage_answers | 50 000 | not timed |
 | http | ocsp_answer | 20 000 | 0.15 s |
 
 Environment variables:
@@ -129,7 +137,7 @@ Environment variables:
   BICRAFT_FUZZ_SEED_DIR="$PWD/fuzz/corpus" BICRAFT_FUZZ_SMOKE_ITERS=0 cargo test --test fuzz_smoke \
     -p bicraft-opc -p bicraft-xpress9 -p bicraft-abf -p bicraft-sqlite -p bicraft-vertipaq \
     -p bicraft-metadata -p bicraft-tmsl -p bicraft-tmdl -p bicraft-pbir -p bicraft-layout \
-    -p bicraft-dax -p bicraft-mcp -p bicraft-pbix -p bicraft-sqlserver -p bicraft-webdata     -p bicraft-data -p bicraft-snowflake -p bicraft-databricks -p bicraft-hana -p bicraft-clickhouse -p bicraft-exasol
+    -p bicraft-dax -p bicraft-mcp -p bicraft-pbix -p bicraft-sqlserver -p bicraft-webdata     -p bicraft-data -p bicraft-snowflake -p bicraft-databricks -p bicraft-hana -p bicraft-clickhouse -p bicraft-kusto -p bicraft-azstorage -p bicraft-exasol -p bicraft-bigquery -p bicraft-trino
   ```
 
 ## Servers that never stop (database clients)
@@ -162,6 +170,11 @@ The Exasol client (2026-12-13, `crates/exasol`) has the same deadline (a drip pr
 `hostile_servers_stop_fast`), caps each WebSocket message at the reply limit (256 MiB by
 default; frames without end and one oversized frame stop at it), answers at most 100,000 control
 frames per message, and fetches no more rows than the result set announced.
+The Trino client (2026-12-14, `crates/trino`) bounds a whole statement, `nextUri` chain included, by the
+command timeout (each HTTP request by what is left of it), each page at 64 MiB and the answer at
+`max_response_bytes` (1 GiB by default), and sends the cancel (`DELETE` on the last `nextUri`)
+when it stops early; an endless chain of pages, a stalled server and a drip are tested in
+`fake_trino`'s `hostile_answers_are_bounded_and_cancelled`.
 Still bounded by the deadline alone, with no count: PostgreSQL, MySQL and SQL Server messages read
 and discarded (notices, a second result set's rows, rows after an error), Db2 warning-only rows.
 

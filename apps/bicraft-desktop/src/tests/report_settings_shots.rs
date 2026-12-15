@@ -1,6 +1,7 @@
-//! Screenshots of File › Options and settings drawn with wgpu (`--features gpu-tests`), saved
-//! into `BICRAFT_DESKTOP_SHOTS` when set: light, dark and French, after Personalize visuals and
-//! the Filters pane's visibility to readers were changed.
+//! Screenshots of File › Options and settings › Options drawn with wgpu (`--features
+//! gpu-tests`), saved into `BICRAFT_DESKTOP_SHOTS` when set: light, dark and French, the dialog
+//! on Global › Data load, on Report settings with Personalize visuals and the Filters pane's
+//! visibility to readers changed (pending), and on a search, then the values applied by OK.
 
 use std::path::{Path, PathBuf};
 
@@ -64,7 +65,7 @@ fn report_settings_screenshots() {
     let shots = bicraft_env::var_os("BICRAFT_DESKTOP_SHOTS").map(PathBuf::from);
     let dir = Temp::new("report-settings-shots");
     let path = shop(dir.path());
-    for (lang, theme, b, (file, options, personalize, pane)) in [
+    for (lang, theme, b, (file, options, page, personalize, pane, search, words)) in [
         (
             "en-US",
             "light",
@@ -72,8 +73,11 @@ fn report_settings_screenshots() {
             (
                 "File",
                 "Options and settings",
-                "Personalize visuals",
+                "Report settings, current file",
+                "Let report readers personalize the visuals",
                 "Show the Filters pane to report readers",
+                "Search settings",
+                "filter",
             ),
         ),
         (
@@ -83,8 +87,11 @@ fn report_settings_screenshots() {
             (
                 "File",
                 "Options and settings",
-                "Personalize visuals",
+                "Report settings, current file",
+                "Let report readers personalize the visuals",
                 "Show the Filters pane to report readers",
+                "Search settings",
+                "filter",
             ),
         ),
         (
@@ -94,8 +101,11 @@ fn report_settings_screenshots() {
             (
                 "Fichier",
                 "Options et paramètres",
-                "Personnaliser les visuels",
+                "Paramètres du rapport, fichier actuel",
+                "Permettre aux lecteurs du rapport de personnaliser les visuels",
                 "Afficher le volet Filtres aux lecteurs du rapport",
+                "Rechercher un paramètre",
+                "filtre",
             ),
         ),
     ] {
@@ -119,18 +129,37 @@ fn report_settings_screenshots() {
         h.get_by_label(options).click();
         h.step();
         h.step();
-        let was = setting(h.state(), "personalize_visuals");
+        save(&mut h, &shots, &format!("options-page-{theme}-{lang}"));
+        h.get_by_label("Options").click();
+        // the click, then the window's first (measuring) frame, then the dialog drawn
+        h.step();
+        h.step();
+        h.step();
+        save(&mut h, &shots, &format!("options-dialog-{theme}-{lang}"));
+        h.get_by_label(page).click();
+        h.step();
+        h.step();
+        let was = (
+            setting(h.state(), "personalize_visuals"),
+            setting(h.state(), "filter_pane_visible"),
+        );
         h.get_by_label(personalize).click();
-        wait(&mut h, "personalize visuals", |a| {
-            setting(a, "personalize_visuals") != was
-        });
-        let was = setting(h.state(), "filter_pane_visible");
+        h.step();
+        h.get_by_label(pane).scroll_to_me();
+        h.step();
         h.get_by_label(pane).click();
-        wait(&mut h, "the Filters pane's visibility", |a| {
-            setting(a, "filter_pane_visible") != was
-        });
         h.step();
         h.step();
         save(&mut h, &shots, &format!("report-settings-{theme}-{lang}"));
+        h.get_by_label(search).focus();
+        h.step();
+        h.get_by_label(search).type_text(words);
+        h.step();
+        h.step();
+        save(&mut h, &shots, &format!("options-search-{theme}-{lang}"));
+        h.get_by_label("OK").click();
+        wait(&mut h, "both settings applied by OK", |a| {
+            setting(a, "personalize_visuals") != was.0 && setting(a, "filter_pane_visible") != was.1
+        });
     }
 }

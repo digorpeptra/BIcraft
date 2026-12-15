@@ -131,8 +131,9 @@ pub fn place(kind: &str, name: &str) -> String {
 }
 
 /// A data source's name as levels are keyed: URLs with the scheme and host in lower case, the
-/// path as written, without query, fragment or trailing `/`; servers in lower case; paths with
-/// `/` separators and no trailing separator.
+/// path as written, without query, fragment or trailing `/`; servers in lower case; Azure Data
+/// Explorer clusters as their host; Azure Storage accounts as their name; paths with `/`
+/// separators and no trailing separator.
 pub fn normalize(kind: &str, source: &str) -> String {
     let t = source.trim();
     match kind {
@@ -157,6 +158,51 @@ pub fn normalize(kind: &str, source: &str) -> String {
                 p
             } else {
                 trimmed.to_string()
+            }
+        }
+        // an Azure Data Explorer cluster, written as a URL or a host: its host, `:port` when not 443
+        "kusto" => {
+            let l = t.to_ascii_lowercase();
+            let host = l
+                .split_once("://")
+                .map_or(l.as_str(), |(_, r)| r)
+                .trim_end_matches('/');
+            host.strip_suffix(":443").unwrap_or(host).to_string()
+        }
+        // an Azure Storage account, written as its name or as a Blob or Data Lake URL: the account
+        // name (`host:port/account` on an IP address or localhost, as bicraft_azstorage::key)
+        "azurestorage" => {
+            let l = t.to_ascii_lowercase();
+            let Some((scheme, rest)) = l.split_once("://") else {
+                // a name, a host, or a name already normalized in path style (`host:port/account`)
+                return if l.contains('/') {
+                    l
+                } else {
+                    l.split('.').next().unwrap_or(&l).to_string()
+                };
+            };
+            let mut parts = rest.split('/').filter(|p| !p.is_empty());
+            let authority = parts.next().unwrap_or("");
+            let (host, port) = match authority.strip_prefix('[') {
+                Some(r) => {
+                    let (h, after) = r.split_once(']').unwrap_or((r, ""));
+                    (h, after.strip_prefix(':'))
+                }
+                None => match authority.split_once(':') {
+                    Some((h, p)) => (h, Some(p)),
+                    None => (authority, None),
+                },
+            };
+            if host == "localhost" || host.parse::<std::net::IpAddr>().is_ok() {
+                let port = port.unwrap_or(if scheme == "https" { "443" } else { "80" });
+                let shown = if host.contains(':') {
+                    format!("[{host}]")
+                } else {
+                    host.to_string()
+                };
+                format!("{shown}:{port}/{}", parts.next().unwrap_or(""))
+            } else {
+                host.split('.').next().unwrap_or(host).to_string()
             }
         }
         _ => t.to_ascii_lowercase(),

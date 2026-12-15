@@ -1,15 +1,16 @@
-# SQLite database files (`metadata.sqlitedb`)
+# SQLite database files (`metadata.sqlitedb`, and SQLite files as a data source)
 
 | | |
 |---|---|
-| Used for | `metadata.sqlitedb` inside the `DataModel` ABF backup: Analysis Services keeps the tabular model metadata (tables such as `Model`, `Table`, `Column`, `Measure`, `Relationship`, `Annotation`) in it |
+| Used for | `metadata.sqlitedb` inside the `DataModel` ABF backup: Analysis Services keeps the tabular model metadata (tables such as `Model`, `Table`, `Column`, `Measure`, `Relationship`, `Annotation`) in it; and since 2026-12-14 (issue #22) users' own SQLite files in Get data ([As a data source](#as-a-data-source)) |
 | Crate | `bicraft-sqlite` (layer L0, no workspace dependencies) |
-| Sources | The public-domain format description: <https://www.sqlite.org/fileformat2.html> (file format), <https://www.sqlite.org/datatype3.html> (affinity), <https://www.sqlite.org/lang_createtable.html> (`CREATE TABLE` grammar, rowid aliases, `WITHOUT ROWID`), <https://www.sqlite.org/gencol.html> (generated columns) |
+| Sources | The public-domain format description: <https://www.sqlite.org/fileformat2.html> (file format, §4 the write-ahead log), <https://www.sqlite.org/datatype3.html> (affinity), <https://www.sqlite.org/lang_createtable.html> (`CREATE TABLE` grammar, rowid aliases, `WITHOUT ROWID`), <https://www.sqlite.org/withoutrowid.html> (`WITHOUT ROWID` storage), <https://www.sqlite.org/gencol.html> (generated columns); for the data source, Microsoft Learn's *ODBC* connector page for Power BI / Power Query (the ODBC Navigator, `HierarchicalNavigation`) and the Power Query M reference for `Odbc.DataSource` and `Odbc.Query` |
 | Method | Implemented from those documents only. SQLite itself is used as the test oracle (fixtures written and read back through the `rusqlite` dev-dependency, SQLite compiled from its bundled source; never a normal dependency); no SQLite code is ported. |
 | Date | 2026-10-13 |
 
-The reader works on an in-memory image: the file comes out of a decompressed archive, so there is
-never a live writer, a WAL or a hot journal. The [writer](#writer) produces a complete image in
+The reader works on an in-memory image. For `metadata.sqlitedb` the file comes out of a
+decompressed archive, so there is never a live writer, a WAL or a hot journal; a user's database
+in WAL mode is read with its `-wal` file's committed frames applied first ([`apply_wal`](#wal)). The [writer](#writer) produces a complete image in
 memory, so an edited `metadata.sqlitedb` can be packed back into a `DataModel` without bundling
 C SQLite.
 
@@ -24,6 +25,7 @@ db.column_names("Measure")?;                // Vec<String>
 for row in db.rows("Measure")? { let row = row?; /* Row { rowid, values } */ }
 db.rows_vec("Measure")?;                    // Vec<Row>
 db.query_all("Measure")?;                   // Vec<BTreeMap<String, Value>>
+let image = apply_wal(&db_bytes, &wal_bytes)?; // the image with a `-wal` file's commits applied
 ```
 
 `Value` is `Null | Integer(i64) | Real(f64) | Text(String) | Blob(Vec<u8>)`. Table lookup is
@@ -36,9 +38,10 @@ read like a table.
 |---|---|
 | Header | Magic; page size 512 to 32768 and the `1` encoding of 65536; reserved bytes per page (usable size must be at least 480); read version 1 and 2 (read version > 2 is rejected); schema format 0 to 4; text encoding UTF-8, UTF-16le, UTF-16be (0 is read as UTF-8). |
 | Page count | The in-header size (offset 28) is used only when it is non-zero and the change counter (offset 24) equals version-valid-for (offset 92); otherwise the count comes from the file length. Either way it is capped at the number of whole pages in the file. |
-| B-trees | Table interior (`0x05`) and leaf (`0x0D`) pages; page 1 has its b-tree header at offset 100 while cell offsets stay relative to the page start. Index pages (`0x02`, `0x0A`) are recognised but never read: a table traversal that reaches one reports corruption. |
+| B-trees | Table interior (`0x05`) and leaf (`0x0D`) pages; page 1 has its b-tree header at offset 100 while cell offsets stay relative to the page start. Index pages (`0x02`, `0x0A`) are read only as the storage of a `WITHOUT ROWID` table (below); a table traversal that reaches an index page, or the reverse, reports corruption. |
 | Payloads | Table-leaf local size: with usable size U and payload P, X = U-35, M = ((U-12)\*32/255)-23, K = M+((P-M) mod (U-4)); local = P if P ≤ X, else K if K ≤ X, else M. Overflow pages: 4-byte next-page number then U-4 content bytes. |
 | Records | Varints (1 to 9 bytes); serial types 0 to 9, even ≥ 12 blob, odd ≥ 13 text; 10 and 11 are rejected. Text is decoded per the database encoding; invalid sequences become U+FFFD. |
+| `WITHOUT ROWID` tables (2026-12-14) | Their index b-tree walked in key order: B-tree pages (every interior cell holds a row, after its left child's rows), a cell being the payload size varint and the payload (an interior cell has its 4-byte left child first), the local part as for index cells (X = ((U-12)\*64/255)-23, same M and K). A record holds the `PRIMARY KEY` columns first, in the key's order, then the other stored columns in declaration order; the reader maps them back to declaration order. Such rows have rowid 0. A table whose key names an undeclared column, or a column twice, is `Error::Schema`. Checked against SQLite (`tests/user_files.rs`: 512-byte pages, interior levels, overflowing key cells, a `DESC` key, a VIRTUAL generated column). |
 | Rows | In rowid order. An `INTEGER PRIMARY KEY` column reads as the rowid. Columns with REAL affinity read stored integers as reals (SQLite stores integral reals as integers). Records shorter than the table (rows written before `ALTER TABLE ADD COLUMN`) take the column's literal `DEFAULT`, with affinity applied, else NULL. |
 | Schema | `CREATE TABLE` parsing: `TEMP`, `IF NOT EXISTS`, `schema.name`; quoted identifiers `"x"`, `[x]`, `` `x` `` and `'x'`; `--` and `/* */` comments; type names of several words with `(n)` / `(n, m)`; column and table constraints (skipped except for `PRIMARY KEY`, `DEFAULT` and generated columns); `WITHOUT ROWID` and `STRICT` options. `decl_type` is the type text as written. |
 
@@ -53,12 +56,11 @@ named in a table constraint `PRIMARY KEY (x DESC)` is. `INT PRIMARY KEY` is not 
 
 | Case | Behaviour |
 |---|---|
-| `WITHOUT ROWID` tables | Listed with `kind = WithoutRowid`; `rows()` returns `Error::Unsupported`. |
 | Virtual tables (`CREATE VIRTUAL TABLE`) | Listed with `kind = Virtual`; `rows()` returns `Error::Unsupported`. Their shadow tables are ordinary tables and readable. |
 | VIRTUAL generated columns | Not stored in the record; read as `Null` (expressions are not evaluated). STORED generated columns are read normally. |
 | Non-literal `DEFAULT` (`CURRENT_TIMESTAMP`, expressions) | Missing values read as `Null`. |
 | Index b-trees | Not exposed (index names are in `schema()`). |
-| WAL / rollback journal / freelist / pointer-map pages | Ignored. A WAL-mode file (header versions 2/2) reads like any other once checkpointed; frames still in a `-wal` file are not seen (the reader takes one image, never the side files). Freelist trunk and leaf pages and pointer-map pages are never reached from a b-tree, so databases with freelists and both auto-vacuum modes (full and incremental) read normally. |
+| Rollback journal / freelist / pointer-map pages | Ignored. A hot `-journal` (an interrupted transaction in rollback mode) is not rolled back. A WAL-mode file (header versions 2/2) reads like any other once checkpointed; `Database` takes one image and never reads side files: the caller applies a `-wal` file with [`apply_wal`](#wal) (the `Odbc.DataSource` reader does). Freelist trunk and leaf pages and pointer-map pages are never reached from a b-tree, so databases with freelists and both auto-vacuum modes (full and incremental) read normally. |
 | `CREATE TABLE ... AS SELECT` text | SQLite never stores it (it stores a synthesised column list); if found, the table gets a `parse_error`. |
 | A `CREATE TABLE` that does not parse | The table is listed with `parse_error` set; `rows()` / `column_names()` return `Error::Schema`. Other tables stay readable. |
 
@@ -113,6 +115,79 @@ committed set did not cover.
 `tests/hostile.rs` truncates, bit-flips and hand-crafts files (page cycles, overflow self-loops, a
 200-level chain, a 2^62-byte payload claim, broken schema SQL) and checks that reading returns
 `Err` or valid data without panicking.
+
+## WAL
+
+`apply_wal(db, wal)` returns the database image with the committed frames of a write-ahead log
+applied (fileformat2 §4). The WAL header is 32 bytes (magic `0x377f0682`, little-endian
+checksums, or `0x377f0683`, big-endian; format version; page size; checkpoint sequence; two salts;
+a checksum of the first 24 bytes); each frame is a 24-byte header (page number; the database size
+in pages after the commit for a commit frame, else 0; the two salts; a cumulative checksum over
+the frame header's first 8 bytes and the page) and a page. A frame counts when its salts equal the
+header's and its checksum matches; reading stops at the first frame that does not, and only frames
+up to the last valid commit apply. The last copy of each page wins and the image takes the last
+commit's size. A WAL with a bad header, a bad header checksum or no valid commit returns the image
+unchanged, as SQLite treats such a log. A page size that is not a power of two from 512 to 65536,
+or a commit claiming more pages than the database and the log hold together, is
+`Error::Corrupt`. The output is never larger than the two inputs together. The `-shm` index is not
+read (it only caches what the frames say). Tested against SQLite (`tests/user_files.rs`: a
+connection left open with two transactions in the log; a torn last frame keeps only the first
+transaction) and by the `sqlite_wal` fuzz smoke test (mutated logs over a SQLite-written one).
+
+## As a data source
+
+Power BI Desktop has no SQLite connector: people reach SQLite through its ODBC connector with a
+third-party SQLite ODBC driver installed. BIcraft's Get data has a *SQLite database* entry of its
+own (EN, FR) that writes the M such a setup runs, and BIcraft evaluates that M itself, reading
+the file with this crate; no driver is needed. The M:
+
+```
+let
+    Source = Odbc.DataSource("driver={SQLite3 ODBC Driver};database=C:\data\shop.db", [HierarchicalNavigation=true]),
+    people_Table = Source{[Name="people",Kind="Table"]}[Data]
+in
+    people_Table
+```
+
+The navigation step follows the ODBC Navigator with hierarchical navigation as Microsoft Learn's
+ODBC connector page shows it (`<name>_<Kind> = <parent>{[Name=…,Kind=…]}[Data]`), for a driver that
+reports no catalogs or schemas. **Not compared with Desktop**: no SQLite ODBC driver is installed
+on the maintainers' machine, and installing one needs the maintainer's OK. A path holding `;`,
+`{` or `}` is written in braces (`}` doubled).
+
+| Area | Rule |
+|---|---|
+| Drivers | `Odbc.DataSource` and `Odbc.Query` run only when `driver=` names one of `SQLite3 ODBC Driver`, `SQLite ODBC Driver`, `SQLite ODBC (UTF-8) Driver` (the names Christian Werner's SQLite ODBC driver registers) or `Devart ODBC Driver for SQLite`, compared without regard to case, braces allowed. `database=` names the file. Any other driver, or a `dsn=`, is an external source BIcraft never runs (`Error::ExternalSource`); a SQLite driver without `database=` is a `DataSource.Error`. The connection may be a record of text fields. |
+| Paths | Absolute (Windows or POSIX), or relative to the first file root (Desktop's driver would resolve it from its working folder). Read as `File.Contents` reads a file: under the allowed roots, within the byte cap, stamped for the refresh cache, a `file` source for the privacy firewall and Data source settings. A missing file is a `DataSource.Error`, a file that is not SQLite a `DataFormat.Error`. |
+| WAL | A WAL-mode file (header bytes 18-19 = 2) has its `-wal` file's committed frames applied ([WAL](#wal)); the `-wal` path is stamped too, so a refresh sees a log that appears or changes. The log is capped like the file. |
+| Navigation table | `Name`, `Data`, `Schema` (null), `Item` (the name), `Kind` (`Table`, then `View`, in schema order); SQLite's own `sqlite_` tables and every index are left out. Each `Data` is read when first used. Options `HierarchicalNavigation` and `CreateNavigationProperties` (logical) are accepted and change nothing; any other option is refused. |
+| Views | No SQL engine: a view whose statement is `SELECT * FROM <table>` (no column list) gives that table's rows; any other view is listed with a `Data` error saying BIcraft does not run SQL views, so the Navigator marks it not loadable. |
+| `Odbc.Query` | Runs only `SELECT * FROM <table>` (the name quoted or not, `main.` allowed, one trailing `;`, comments skipped); any other statement is refused as unsupported, naming the one form it runs. |
+| Virtual tables | Listed; their `Data` is the error saying BIcraft does not read them. |
+
+### Types
+
+The column's M type comes from its declared type through SQLite's affinity rules (datatype3 §3.1):
+
+| Declared type | Affinity | M type | Why |
+|---|---|---|---|
+| contains `INT` (and the `INTEGER PRIMARY KEY` rowid) | INTEGER | `Int64.Type` | SQLite stores 64-bit integers |
+| contains `CHAR`, `CLOB` or `TEXT` | TEXT | `text` | |
+| contains `BLOB` | BLOB | `binary` | the model cannot load a binary column, so such a table's item says so |
+| none | BLOB | `any` | a column without a type holds any storage class |
+| contains `REAL`, `FLOA` or `DOUB` | REAL | `number` | stored integers read as numbers, as SQLite reads them |
+| contains `DATE`, `TIME` or `BOOL` (no `INT`) | NUMERIC | `any` | SQLite keeps dates as text, Julian-day reals or Unix-time integers, and booleans as integers; there is no one conversion, so the values stay as stored for a type step to convert |
+| anything else (`NUMERIC`, `DECIMAL(10,2)`, …) | NUMERIC | `number` | |
+
+A value whose storage class does not fit its column's type keeps its own type (text in a
+`NUMERIC` column stays text): no silent coercion. Such a cell then fails the load into a typed
+model column, as the Navigator item's error says.
+
+### Limits
+
+As the other file sources: the file and its log within `max_bytes`, rows within `max_rows`, the
+evaluation's step budget; a damaged file is an error, never a crash (the reader's hostile and fuzz
+tests, `tests_sqlite.rs` in `bicraft-data` with a bit-flipped file).
 
 ## Writer
 

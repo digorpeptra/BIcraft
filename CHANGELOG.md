@@ -10,6 +10,71 @@ files.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-15
+
+Eighth public release: nine more connectors (Google BigQuery, Starburst, Azure Data Explorer,
+Dataverse, Azure Blob Storage, Azure Data Lake Storage Gen2, Hadoop File System, Common Data
+Service (legacy) and Business Central), SQLite database files in Get data, `#shared`,
+`#sections` and `Expression.Evaluate` in Power Query, M names and scopes checked against Power BI
+Desktop, a tree Navigator and an Options dialog. Archives for Windows x64 (installed and
+portable), Linux x64 and macOS (Apple silicon and Intel, unsigned and not notarized), with
+`SHA256SUMS` and a CycloneDX bill of materials.
+
+### Added
+
+- **More connectors** (G21): Google BigQuery (`GoogleBigQuery.Database`, REST API v2), Starburst
+  (`StarburstPresto.Contents`, Trino's HTTP client protocol), Azure Data Explorer
+  (`AzureDataExplorer.Contents` and `Kusto.*`, its REST API), Dataverse
+  (`CommonDataService.Database`, its TDS endpoint, Microsoft Entra ID sign-in only, read-only
+  queries), Azure Blob Storage and Azure Data Lake Storage Gen2 (`AzureStorage.Blobs`,
+  `AzureStorage.DataLake` and their `*Contents` functions, with account key, Microsoft Entra ID,
+  shared access signature or anonymous access) and Hadoop File System (`Hdfs.Files`,
+  `Hdfs.Contents`, WebHDFS), Common Data Service (legacy) (`Cds.Entities`, its OData Web API,
+  Microsoft Entra ID sign-in only) and Dynamics 365 Business Central
+  (`Dynamics365BusinessCentral.ApiContentsWithOptions`, its OData API). Each has its Get data
+  entry, Navigator, credentials, privacy levels and Data source settings. All are tested against
+  fake servers of BIcraft's own only. 40 of about 211 connectors in Desktop's Get data run (31 in
+  0.7.0).
+- **SQLite database files in Get data** (#22): Get data › SQLite database lists a file's tables and
+  views and writes the ODBC query Power BI Desktop runs with a SQLite ODBC driver
+  (`Odbc.DataSource` with `driver={SQLite3 ODBC Driver}`); BIcraft reads the file itself, without
+  a driver, for preview, load and refresh. The SQLite reader now reads `WITHOUT ROWID` tables and
+  the committed frames of a `-wal` file.
+- **`#shared`, `#sections` and `Expression.Evaluate`** (G108) run in the M evaluator: queries are
+  evaluated only when read, once, through the privacy firewall; a query that reads itself is a
+  cyclic reference.
+- **File › Options and settings › Options** (G106) is a dialog arranged as Desktop's, with a page
+  list, pending changes until OK, and a search box over every setting.
+- **Relationships at load** (G106): Load in Get data and Close & Apply detect relationships for
+  the tables they add, with the matching rules Power BI Desktop 2.160 follows; a refresh adds
+  none.
+
+### Changed
+
+- **The Navigator** (G58) shows a hierarchical source as a tree, one folder per database or
+  catalog; its search opens the folders that hold a match. A table loads under its own name
+  (`sales`, not `default.sales`), as Desktop names it.
+- **Spark, Impala and SQL Server Navigators** write the queries Power BI Desktop 2.160 wrote
+  against the same servers (Spark's `ApacheSpark.Tables` options and hierarchical navigation,
+  Impala's schema steps, SQL Server's table names without `dbo.`).
+- **M identifier scope** follows the M specification (G108): a plain name in its own definition
+  reads the enclosing scope and `@name` refers to the definition itself, as in recursion; a model
+  query that does not parse is an error only where it is read. Compared with Power BI Desktop
+  2.160 on 83 probe queries: an unbound name is a catchable `Expression.Error` raised where it is
+  read, `Expression.Evaluate` checks every name before running and places its syntax errors, a
+  query the evaluated query does not name reads as null through `#shared` and `#sections`, and a
+  cycle between a query's steps fails it with an error `try` does not catch.
+- **New reports** take the Fluent 2 look of Desktop's current base theme when its file is not
+  given (G146), and a chart's automatic title splits into a title and a "by …" subtitle.
+- **A visual stopped by the preview's time cap** says so instead of showing rows without its
+  filters, and data loading no longer counts against that cap.
+
+### Fixed
+
+- **Saving a new PBIX with `empty_tables`** writes every table whose source BIcraft cannot run
+  empty with its query kept, whatever steps come before the source.
+- **The selected visual's header** no longer covers its right-click menu.
+
 ## [0.7.0] - 2026-12-14
 
 Seventh public release: fourteen more database connectors, Access databases, PDF tables, R data
@@ -596,7 +661,8 @@ Archives for Windows x64 and Linux x64 (glibc 2.35 or newer) with `SHA256SUMS`.
 - Many details still to be compared with Power BI Desktop ([docs/gaps.md](docs/gaps.md)).
 - The binaries are not code-signed.
 
-[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.8.0
 [0.7.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.7.0
 [0.6.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.6.0
 [0.5.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.5.0

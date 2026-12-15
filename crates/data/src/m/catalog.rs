@@ -179,6 +179,11 @@ fn documented() -> &'static HashSet<String> {
     })
 }
 
+/// The documented function names (`Namespace.Name`), in no order: part of what `#shared` lists.
+pub(crate) fn documented_names() -> impl Iterator<Item = &'static str> {
+    documented().iter().map(String::as_str)
+}
+
 fn evaluated() -> &'static HashSet<&'static str> {
     static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
     SET.get_or_init(|| super::lib::table().into_keys().collect())
@@ -186,7 +191,7 @@ fn evaluated() -> &'static HashSet<&'static str> {
 
 /// Classifies a library name (`Table.SelectRows`, `#date`, `Int64.Type`, `Sql.Database`).
 pub fn library_name(name: &str) -> LibraryName {
-    if evaluated().contains(name) {
+    if evaluated().contains(name) || name == "#shared" || name == "#sections" {
         return LibraryName::Evaluated;
     }
     if super::lib::files::external(name).is_some() && name.contains('.') {

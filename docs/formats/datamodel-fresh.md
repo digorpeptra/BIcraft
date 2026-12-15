@@ -35,10 +35,13 @@ DAX evaluator.
 - `file.save_as {path: "x.pbix"}`, `file.convert`, `bicraft-cli convert IN OUT.pbix [--data-root DIR]`
   take this path whenever the source has no data (`built_from_scratch: true` in the result).
 - A table whose source BIcraft cannot run (database, web and script connectors, a file outside
-  `data_root`) is refused with its name. With `empty_tables: true` (`--empty-tables`) it is
-  written without rows from a stand-in empty `#table` of its columns, then its real query is put
-  back in `Partition.QueryDefinition` (`bicraft_pbix::fresh::set_partition_queries`), so
-  Desktop runs it on the next refresh (`empty_tables` in the result lists them).
+  `data_root`, a function its evaluator lacks such as `Identity.From`) is refused with its name. With
+  `empty_tables: true` (`--empty-tables`) it is written without rows: the query is found
+  unrunnable as the table is written (whatever steps come before the source), its rows then come
+  from a stand-in empty `#table` of its columns, and its real query stays in
+  `Partition.QueryDefinition`, so Desktop runs it on the next refresh (`empty_tables` in the
+  result lists them). A DirectQuery table is always written from the stand-in, its real query
+  put back afterwards (`bicraft_pbix::fresh::set_partition_queries`).
 - Refused because they point at objects that do not exist yet: a model `defaultMeasure`, an
   expression's `parameterValuesColumn` (set them after the first save).
 

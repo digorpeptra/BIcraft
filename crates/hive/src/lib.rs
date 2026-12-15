@@ -11,8 +11,9 @@
 //! bare messages), encrypted with TLS unless the caller turns that off, or over HTTP with basic
 //! authentication (`SparkProtocol.HTTP`, Hive LLAP's HTTP transport, Azure HDInsight) ([`conn`]):
 //!
-//! - navigation: the databases and their tables and views (`Name`, `Kind` `Database`, then
-//!   `Table`/`View`), for Spark a flat list (`Name` `schema.table`, `Schema`, `Item`, `Kind`),
+//! - navigation: the databases and their tables and views (`Name`, `Kind` `Database`, for
+//!   Impala `Schema`, then `Table`/`View`), for Spark a flat list (`Name` `schema.table`, the
+//!   bare table name in `default`, `Schema`, `Item`, `Kind`),
 //!   for Hive LLAP the tables and views of the call's database (`Name`, `Kind`);
 //! - the folded query of a table ([`bicraft_data::connect::RemoteQuery`]: columns, row filter,
 //!   sort, row limit, grouping, left joins) as one `SELECT` ([`sql`]); `Value.NativeQuery` on
@@ -290,6 +291,9 @@ fn read_options(
         Some(Arg::Record(fields)) => {
             for (name, v) in fields {
                 match (flavor, name.as_str(), v) {
+                    // Desktop's dialogs write every option, null when left empty
+                    // (docs/formats/desktop-connectors.md)
+                    (_, "CommandTimeout" | "ConnectionTimeout", Arg::Null) => {}
                     (_, "CommandTimeout", v) => {
                         settings.command_timeout = bicraft_data::wire::duration(function, name, v)?
                     }
@@ -462,6 +466,16 @@ struct Object {
     view: bool,
 }
 
+/// An object's `Name` in Spark's flat list: `schema.table`, the bare table name in the `default`
+/// database, as Desktop's Navigator shows them (docs/formats/desktop-connectors.md).
+fn flat_name(o: &Object) -> String {
+    if o.schema == "default" {
+        o.name.clone()
+    } else {
+        format!("{}.{}", o.schema, o.name)
+    }
+}
+
 /// The navigation tree and queries of one connector call.
 struct HiveSource {
     flavor: Flavor,
@@ -616,7 +630,7 @@ impl HiveSource {
             (None, false, [name]) => self
                 .objects(None)?
                 .into_iter()
-                .find(|o| format!("{}.{}", o.schema, o.name) == *name)
+                .find(|o| flat_name(o) == *name)
                 .ok_or_else(|| missing(name))?,
             _ => {
                 return Err(unsupported(format!(
@@ -664,13 +678,29 @@ impl HiveSource {
 }
 
 impl Source for HiveSource {
+    /// Impala's databases are listed as `Schema`, as Desktop's Navigator shows them; a query
+    /// BIcraft wrote before that (`{[Name = "shop", Kind = "Database"]}`) still finds its database.
     fn lookup(
         &mut self,
-        _path: &[String],
-        _name: &str,
-        _kind: Option<&str>,
+        path: &[String],
+        name: &str,
+        kind: Option<&str>,
     ) -> Result<Option<NavEntry>, ConnectError> {
-        Ok(None)
+        if self.flavor != Flavor::Impala
+            || !self.hierarchical
+            || self.database.is_some()
+            || !path.is_empty()
+            || kind != Some("Database")
+            || !self.schemas()?.iter().any(|s| s == name)
+        {
+            return Ok(None);
+        }
+        Ok(Some(NavEntry {
+            name: name.to_string(),
+            kind: "Database".into(),
+            leaf: false,
+            fields: Vec::new(),
+        }))
     }
 
     fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
@@ -699,7 +729,14 @@ impl Source for HiveSource {
                 .into_iter()
                 .map(|s| NavEntry {
                     name: s,
-                    kind: "Database".into(),
+                    // Desktop's Impala and hierarchical Spark Navigators call a database a
+                    // Schema (docs/formats/desktop-connectors.md)
+                    kind: if matches!(self.flavor, Flavor::Impala | Flavor::Spark) {
+                        "Schema"
+                    } else {
+                        "Database"
+                    }
+                    .into(),
                     leaf: false,
                     fields: Vec::new(),
                 })
@@ -715,7 +752,7 @@ impl Source for HiveSource {
                 .map(|o| {
                     entry(
                         o,
-                        format!("{}.{}", o.schema, o.name),
+                        flat_name(o),
                         vec![
                             ("Schema".into(), o.schema.clone()),
                             ("Item".into(), o.name.clone()),

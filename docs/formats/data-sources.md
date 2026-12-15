@@ -166,7 +166,8 @@ Supported:
 
 Not supported, each an `UnsupportedSource`:
 
-- sections, `#shared`, `#sections`, `Expression.Evaluate`
+- section documents (`section Section1; …`): a model's queries are the members of one section,
+  `Section1`, which `#shared` and `#sections` give (*The shared environment*)
 - a two-argument comparer function among several sort criteria, or in `Table.Max`, `Table.Min`
   and the other functions that take sort criteria (`Table.Sort` and `List.Sort` take one alone or
   with an `Order`)
@@ -186,9 +187,12 @@ Not supported, each an `UnsupportedSource`:
 
 How unknown names are reported:
 
-- An unknown dotted name: ``M function `X` is not supported by BIcraft``.
-- An unknown plain name: a reference to another query or parameter that was not supplied in
-  `shared`.
+- An unknown dotted name: ``M function `X` is not supported by BIcraft`` (BIcraft cannot tell
+  a name nothing defines from a library function it lacks; Desktop gives the missing-name error).
+- An unknown plain name (a query or parameter not supplied in `shared`, a misspelt step, a
+  recursion written without `@`): Power Query's `Expression.Error` "The import X matches no
+  exports. Did you miss a module reference?", raised where the name is read, so `try` catches
+  it (*Names and scopes in Power BI Desktop*).
 
 ### Evaluation model
 
@@ -196,7 +200,18 @@ How unknown names are reported:
   built (so `[Threshold = 3, A = Threshold]` gives `A = 3`), then each enclosing `let`, record or
   function, then the shared queries and parameters (`SourceOptions::shared`, evaluated once each,
   lazily, in any order, and allowed to reference each other), then the library. Another record's
-  fields are never in scope. A parameter's `meta` record does not change its value: `6 meta
+  fields are never in scope. A plain name inside the initializer of the `let` variable or record
+  field of that name does not see that binding (the M specification's exclusive identifier
+  references, the same for `let` and records): `let x = 1 in [x = x]` is `[x = 1]`, and with no
+  enclosing `x` the name is bound nowhere (the missing-name error where it is read). `@x`, an
+  inclusive reference, does see it: recursion is written
+  `let f = (n) => if n = 0 then 1 else n * @f(n - 1) in f(5)` (120), and `[x = @x]` is the
+  cyclic-reference error. Power BI Desktop 2.160.1233.0 does the same, in `let` and records
+  alike (*Names and scopes in Power BI Desktop*). A shared query naming itself stays a cyclic
+  reference. Pinned by
+  `a_plain_name_in_its_own_initializer_reads_the_enclosing_scope` and
+  `an_inclusive_reference_sees_the_binding_being_initialized` (`tests_shared.rs`). A parameter's
+  `meta` record does not change its value: `6 meta
   [IsParameterQuery=true, Type="Number"]` is 6 and `"6"` stays text. Pinned by
   `shared_expressions_in_record_initializers` (crates/data) and
   `import_m_reads_a_parameter_in_a_record_initializer` and `query_preview_reads_a_shared_expression_in_a_record` (crates/engine).
@@ -438,9 +453,138 @@ compared with Desktop.
 | Access databases (tenth lot, 2026-12-13) | `Access.Database(database, options)` reads Jet 4 (`.mdb`) and ACE (`.accdb`) files with `bicraft-access` ([access.md](access.md)): a navigation table `Name`, `Data`, `Schema` (empty), `Item` (the name), `Kind`, the user tables first (`Kind` "Table"), then the saved queries (`Kind` "View"), each sorted by name; a table's `Data` its rows typed from the column types (text, memo, yes/no, byte, integer, long, large number, single, double, currency, date/time, GUID as `Guid.From` writes it, decimal, binary), deleted rows left out; OLE, attachment, multi-value and extended-date cells, a linked table's `Data` and a saved query's `Data` are errors saying why (BIcraft runs no Access query). `CreateNavigationProperties` is accepted and adds nothing; other options, encrypted and password-protected files, and Jet 3 files are refused. The shape is BIcraft's reading (the Learn page describes no result) and nothing was compared with Desktop; the tests read databases BIcraft's script created with the Access database engine (`tools/access-fixtures`) |
 | Access databases, second lot (2026-12-13) | Each table of `Access.Database`'s navigation table is read the first time its `Data` is used (field and item access, library calls, `try`, comparisons read it), once; a table that does not read is an error there, never when the database is listed. Get data's *Access database* entry and `source.navigate {kind: access}` list the tables and saved queries (*Navigator* below); load and refresh run their queries. Saved queries' SQL is still not rebuilt ([access.md](access.md), *Left*) |
 | Access databases, third lot (2026-12-13) | A saved query's SQL is rebuilt from its rows in `MSysQueries`, and the simple select queries run over the reader: one table or saved query, or two joined once on equal columns (inner, left, right), a list of columns (aliases kept, typed as the columns they read), `WHERE` with comparisons, `IS NULL`, `LIKE` (Access's wildcards), `BETWEEN`, `AND`, `OR`, `NOT`, `ORDER BY` (nulls first when ascending), `DISTINCT`, `TOP n` (ties kept). Any other query's `Data` is an error saying why, with its rebuilt SQL. The rows are compared with those the Access database engine gave the fixture script for the same queries ([access.md](access.md), *Saved queries*); nothing was compared with Desktop |
+| SQLite database files (2026-12-14, issue #22) | `Odbc.DataSource(connectionString, options)` and `Odbc.Query(connectionString, query, options)` run when the connection string (text, or a record of text fields) names a SQLite ODBC driver (`driver=` one of `SQLite3 ODBC Driver`, `SQLite ODBC Driver`, `SQLite ODBC (UTF-8) Driver`, `Devart ODBC Driver for SQLite`, compared without regard to case, braces allowed) and a `database=` file: BIcraft reads the file itself with `bicraft-sqlite`, no driver needed, as `File.Contents` reads a file (under the file roots, a relative path from the first root, the byte cap, the refresh stamps, the privacy firewall as a `file` source). `Odbc.DataSource` gives a navigation table `Name`, `Data`, `Schema` (null), `Item`, `Kind` ("Table", then "View"; SQLite's own `sqlite_` tables left out), each `Data` read when first used; options `HierarchicalNavigation` and `CreateNavigationProperties` are accepted, others refused. `Odbc.Query` runs only `SELECT * FROM <table>`, anything else is refused as unsupported. Any other driver, or a `dsn=`, stays an external source, never run. Types and the reader's limits: [sqlite.md](sqlite.md), *As a data source*. Not compared with Desktop |
 | R data files (eleventh lot, 2026-12-13) | `RData.FromBinary(stream)` reads R workspaces (`.RData`, `.rda`) and `.rds` files in the XDR format, versions 2 and 3, plain or gzip-compressed, with `bicraft-rdata` ([rdata.md](rdata.md)): a record with a field per data frame, named as the object (a `.rds` file's is `Data`, BIcraft's reading), each a table typed from its columns (logical, `Int32.Type`, `Double.Type`, text, factors as their levels' text, `Date` as date, `POSIXct` as datetimezone at UTC), R's `NA` as null; objects that are not data frames are left out; list, complex, raw, matrix and `integer64` columns are errors in their cells; bzip2, xz and zstd compression and the ASCII and native formats are refused by name. Tested on files written by the MIT Python package `rdata`'s writer and on streams BIcraft's tests write; R itself was not run and nothing was compared with Desktop |
 | Scripts (2026-12-13) | `Python.Execute(script, arguments)` and `R.Execute(script, arguments)` (one or two arguments, as `#shared` counts them) run the script with the user's own Python (pandas) or R through the script connectors `bicraft-scripts` registers when the caller allows `python` or `r` ([scripts.md](scripts.md)): each table field of `arguments` becomes a data frame of that name, the result is a `Name`/`Value` navigation table of the data frames the script leaves (BIcraft's reading of the step Desktop writes, `Source{[Name = "dataset"]}[Value]`), typed as scripts.md's table says; another argument value is an `Expression.Error`, the script's failure a `DataSource.Error` with the interpreter's message. Learn has no reference page for either; nothing was compared with Desktop, and R was not run |
 | Web pages (G69, 2026-12-01) | `Web.Page(html)` and `Html.Table(html, columnNameSelectorPairs, options)` read a text or a binary value (UTF-8 unless a byte order mark says otherwise) with BIcraft's own tolerant HTML reader (`crates/data/src/html.rs`, written from the public HTML and CSS Selectors standards: not a conforming HTML5 parser). It closes what pages leave open (paragraphs, list items, table sections, rows and cells; a row straight in a table goes into an implied `tbody`, as browsers do), skips comments, `script` and `style` content, and decodes numeric character references and the common named ones (markup, spaces and punctuation, Latin-1; an unknown name stays as written). `Web.Page` gives one row per `table` element in page order (nested tables too), columns `Caption` (the `caption` text, null when none), `Source` (`Table`), `ClassName` and `Id` (the attributes, null when absent), `Data` (the table), then one row `Document` (`Caption` and `Source` both `Document`) whose `Data` is the page as a tree: rows `Kind`, `Name`, `Children`, `Text`, an element's attributes first (`Attribute`, its name, its value in `Text`), then its child elements (`Element`, the upper-case tag name, their own rows in `Children`) and texts (`Text`; text that is only white space left out). A table's rows are its header section, its bodies and loose rows, then its footer, as a page shows them; `rowspan` and `colspan` repeat the cell's text in every place it covers (a `rowspan` stops at the end of its section, `0` reaches it; `colspan` at most 1000); the header rows are the `thead`'s, else the leading rows made only of `th` cells; a column is named by its header texts joined with a space (repeats from spans once), `Column<n>` when none, `_1`, `_2`… added to a repeated name; a cell's text has its white space runs made one space and a `br` a line break; a row shorter than the table ends with nulls. `Html.Table`: a column per `{name, selector}` or `{name, selector, transform}`; a column's value is the matched element's text, or what `transform` gives for the record `[TextContent, Attributes]` (`Attributes` a record of the element's attributes). With the option `RowSelector`, a row per element it matches, each column taking its first match from that element up to the next row's start (so the public reference's example, a name in the row element and a title just after it, reads as the reference shows); without it, each column lists its matches in page order and shorter columns end with nulls. Selectors: type (case-insensitive), `*`, `#id`, `.class`, `[attr]`, `[attr=v]`, `~=`, `^=`, `$=`, `*=`, `|=`, `:nth-child()`, `:nth-last-child()`, `:nth-of-type()`, `:nth-last-of-type()` (`an+b`, `odd`, `even`), `:first-child`, `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, comma lists, and the descendant, `>`, `+`, `~` combinators; anything else is an `Expression.Error`. The reference's two examples are tests. Bounds of ours: 16 nodes per allowed row (at most 4 million), elements nested at most 256 deep (deeper ones kept flat), a table's grid at most 16 million cells and the evaluation's column cap, a cell's text cut at the cell size cap, and the work of texts, tables and selector matching counted against the evaluation's steps (a cap error beyond). `Web.BrowserContents` (a page run as a browser would, scripts included) is not provided |
+
+### The shared environment (`#shared`, `#sections`, `Expression.Evaluate`, G108, 2026-12-14)
+
+Sources: the Microsoft Learn pages of `Expression.Evaluate`
+(learn.microsoft.com/powerquery-m/expression-evaluate) and of the M language's sections
+(learn.microsoft.com/powerquery-m/m-spec-sections); the names Power BI Desktop 2.159.1231.0's
+`#shared` listed (`crates/mlang/tests/oracle/m_signatures.json`, black box). Code:
+`crates/data/src/m/eval/shared.rs`; tests: `crates/data/src/m/tests_shared.rs`,
+`queries_read_by_name_lookup_meet_the_same_firewall` (`tests_firewall.rs`) and
+`empty_tables_writes_every_source_that_cannot_run` (crates/engine, a PBIX whose `#shared` queries
+now load their rows). Compared with Power BI Desktop 2.160.1233.0 on 2026-12-14: *Names and
+scopes in Power BI Desktop* below.
+
+- **`#shared`** is a record: the document's queries first, in the order the evaluation was given
+  them (`SourceOptions::shared`), then the library's names in ordinal order: the functions the
+  evaluator runs, the constants and types of BIcraft's catalogue, and the documented functions it
+  does not run. The `#` intrinsics (`#date`, `#table`, …) are not listed, as in Desktop's. Every
+  constant the evaluator knows is in that catalogue (`HiveProtocol.*`, `SparkProtocol.*` and
+  `JoinKind.LeftSemi`/`RightSemi` since 2026-12-14, a test checks it); the recording has no value
+  names, so these were not checked against Desktop's. A
+  query named like a library name hides it. Measured on 2026-12-14 (a one-off test listing
+  `Record.FieldNames(#shared)` against the recording): 757 fields, 655 functions and 102 other
+  values, where Desktop listed 941 functions and 201 values; 287 of Desktop's function names are
+  absent (functions BIcraft neither runs nor documents) and one name BIcraft lists as documented
+  (`Facebook.Graph`) is not in Desktop's. The recording keeps names in ordinal order, not
+  Desktop's field order, so the order of the fields was not compared.
+- **A documented function BIcraft does not run** is a function value (`is function` is true, as
+  in Desktop): calling it gives exactly what calling the name written in the query gives (an
+  allowed connector runs; otherwise the external-source or not-supported refusal, which `try` does
+  not catch); its type is the catalogue's signature when the catalogue has one, else the plain
+  function type. Leaving such names out would have turned the refusal into a missing field.
+- **`#sections`** is `[Section1 = [<query> = …, …]]`: a model's queries are the members of one
+  section.
+- **Queries the evaluated query does not name are null there.** In Desktop's refresh,
+  `#shared[Q]`, `#sections[Section1][Q]` and `Expression.Evaluate("Q", #shared)` give null unless
+  the query being evaluated also names `Q` by a plain reference (anywhere in its text, a step
+  never read included); the names stay listed. BIcraft gives null for every query that the
+  evaluated query does not name directly or through the queries it names (that transitive
+  closure is BIcraft's reading: Desktop was observed on direct names only, and Desktop's Power
+  Query editor preview was not compared).
+- **Laziness.** Building `#shared` or `#sections` evaluates no query (each is built once per
+  evaluation, its work counted against the step cap). A query field is read when a step uses it
+  (`#shared[Q]`, `Record.Field(#shared, "Q")`, a row's `[Value]`), through the query's own slot:
+  once per evaluation, shared with references by name, and a query that reaches itself this way
+  gets the cyclic-reference error. `Record.ToTable(#shared)` keeps each query unread until a step
+  reads its cell; loading a cell no step read is refused (as loading a function value is).
+- **`Expression.Evaluate(text, environment)`** parses `text` as an expression and evaluates it
+  with only the fields of `environment` in scope (none when it is left out) and the `#`
+  intrinsics: not the caller's steps, queries or the library, so
+  `Expression.Evaluate("Text.Upper(""a"")")` fails and `Expression.Evaluate("Text.Upper(""a"") & Q", #shared)` works. Every name of the
+  text is checked before it runs, as Desktop does: the first one the environment lacks, even in
+  a branch never taken, is the `Expression.Error` "[1,1-1,11] The name 'Text.Upper' does not
+  exist in the current context." (the range is the name's, line and column, end exclusive).
+  Text that does not parse is an `Expression.Error` too, placed the same way at the token where
+  parsing stopped: a missing operand is Desktop's "Token Literal expected.", other errors keep
+  BIcraft's own words after the range.
+- **Privacy firewall.** A query read through `#shared`, `#sections` or an environment record is
+  the same partition as a reference to it by name: its sources and what it inherits pass to the
+  step that read it, so name lookup is no way around the firewall.
+- **In the engine**, a query that reads `#shared` or `#sections` is given every query of the
+  model, its own included (*In the engine* below), in the model's order: the shared expressions,
+  then the tables, the reading table at its own place, as Desktop's `#sections` lists them. A
+  shared query that does not parse is an `Expression.SyntaxError` naming the query, raised only
+  where it is read (a size cap is still an error at once), so the other queries reading `#shared`
+  still run. Desktop does not get that far: it does not open a model holding such a query (an
+  "M engine" error at open, then an empty report), so BIcraft's behaviour is its own; its
+  `expression.add` and `partition.set` refuse such text unless forced.
+
+### Names and scopes in Power BI Desktop (G108, 2026-12-14)
+
+Source: black-box observation of Power BI Desktop 2.160.1233.0 (Store), 2026-12-14. BIcraft
+wrote PBIX files (`bicraft-cli run`: one table per probe whose M partition wraps the probe in
+`try` and writes its outcome as text, plus non-loaded queries `Q1 = 41` and `Q2 = "hello"`);
+Desktop opened them, refreshed (Home › Refresh) and saved them, and BIcraft read the loaded rows
+back (`bicraft-cli dax-query`). A query that failed the refresh was read from Desktop's refresh
+dialog. Desktop ran with a French interface, so its M messages were French; the English messages
+below are the same messages in English as BIcraft writes them. The probes and Desktop's answers
+are `crates/data/tests/desktop/m_semantics.json` (83 probes); the test
+`names_and_scopes_follow_desktop` (`crates/data/src/m/tests_shared.rs`) runs each one through
+BIcraft beside the same queries and compares value, reason and message: all agree but one
+(the unknown dotted name, below).
+
+| Probe | Desktop |
+|---|---|
+| `let x = 1 in [x = x]` | `[x = 1]`: the field's own name reads the enclosing `x` (the M specification's exclusive reference) |
+| `[x = @x]`, `let x = 1 in [x = @x]` | a record whose field `x` is the cyclic-reference error |
+| `[x = x]`, `let x = x in x` | the missing-name error (in the field, or for the expression) |
+| `let f = (n) => if n = 0 then 1 else n * f(n - 1) in f(5)`, the same as a record field | the missing-name error for `f` when called: recursion without `@` is not accepted, in a `let` or a record |
+| the same with `@f` | 120 |
+| `let x = 1 in let x = x + 1 in x`; `let x = 1 in let x = @x + 1 in x` | 2; the cyclic-reference error |
+| `[a = 1, b = a + 1]`, `[a = b + 1, b = 2][a]` | siblings see each other: `[a = 1, b = 2]`, 3 |
+| `let g = (n) => … h(n - 1), h = (n) => g(n) in g(3)` (nested), the same as a record | 0: mutually recursive functions in a nested `let` or a record work |
+| the same two functions as steps of a query's outermost `let`, read | the query fails with the cyclic-reference error, also with `@g`/`@h` and also when another top-level step wraps the call in `try`; unread, they do no harm |
+| `zz`, `#"No Such"`, `Text.NoSuch("a")`, `[a = 1, b = zz]` | `Expression.Error` "The import zz matches no exports. Did you miss a module reference?", raised where read (`let a = zz in 1` and `if false then zz else 1` give 1) |
+| `Expression.Evaluate("1 + 1")`, `("x * 2", [x = 21])`, `("#date(2024, 1, 2)")` | 2, 42, the date |
+| `Expression.Evaluate("Text.Upper(""a"")")`, `("y", [x = 1])`, `("if false then zz else 1")` | `Expression.Error` "[1,1-1,11] The name 'Text.Upper' does not exist in the current context." (and `[1,1-1,2]`, `[1,15-1,17]`): names are checked before the text runs |
+| `Expression.Evaluate("x + ", [x = 1])`, `("1 +")`, `("let x = in x")` | `Expression.Error` "[1,5-1,5] Token Literal expected." (`[1,4-1,4]`, `[1,9-1,11]`) |
+| `Expression.Evaluate("Text.Upper(""a"")", #shared)` | `"A"` |
+| `#shared[Q1] + 1`, `Expression.Evaluate("Q1 + 1", #shared)`, `#sections[Section1][Q1]`, `#shared[Q2]`, `#shared[n01]` | null: a query the evaluated query does not name reads as null |
+| `[a = Q1, b = #shared[Q1]]`, `Expression.Evaluate("Q1", [Q1 = Q1])` | `[a = 41, b = 41]`, 41: named, it has its value |
+| `Record.FieldNames(#sections[Section1])` | the non-loaded queries first, then the tables in the model's order, the reading one included at its place |
+| `List.FirstN(Record.FieldNames(#shared), 3)` | the document's queries first |
+| `Value.Type(#shared[Text.Upper])` | a function type, 1 required parameter, parameters `text` and `culture`, nullable return |
+| `Text.Upper = Text.Upper`, `#shared[Text.Upper] = Text.Upper` | true |
+| `Value.Type(Text.Upper) = Value.Type(Text.Upper)`, `type text = type text`, `Value.Type(1) = Value.Type(2)` | true |
+| `Value.Type(Text.Upper) = Value.Type(Text.Lower)`, two function types written the same | false |
+| a model whose non-loaded query does not parse (`let x = in x`) | the file does not open: an "M engine" error dialog, then an empty report |
+
+What BIcraft does with these:
+
+- **Scopes** were already the specification's (G108, 2026-12-14) and agree with Desktop. Desktop
+  does not accept recursion without `@`, so BIcraft keeps refusing it; since 2026-12-14 the
+  refusal is Desktop's catchable missing-name error, raised where the name is read, instead of
+  stopping the evaluation, and `m.validate` reports the plain own name as an undefined name
+  (`check.rs`, `scopes_functions_records_each_and_catch`).
+- **Top-level step cycles**: a step of a query's outermost `let` on a cycle of two or more steps
+  (static references, through function bodies) fails the evaluation with the cyclic-reference
+  error when read, which `try` does not catch (`mark_step_cycles` in `crates/data/src/m/mod.rs`);
+  nested lets and records keep calling each other freely.
+- **Unknown names**: plain names give the missing-name error above. A dotted name BIcraft does
+  not know stays refused as not supported: it may be one of the library functions BIcraft lacks
+  (`#shared` lists 941 functions in Desktop), so calling it missing would be wrong there.
+- **`Expression.Evaluate`**, **`#shared` values**, **the order of `#sections`**: as described in
+  *The shared environment*.
+- **Equality**: a library function equals itself however it is reached; primitive types compare
+  by kind, nullability and facet; a library function's type equals itself (the type is built once
+  per function); other types and function types written in M are never equal (not compared
+  further).
 
 ### Desktop's "Enter data"
 
@@ -490,6 +634,7 @@ follow Power Query's usual English names, not checked against a Desktop capture)
 | JSON | a list: the file; a record: the record and each list or record field | `Json.Document(File.Contents(p))`, then `Table.FromRecords` (records) or `Table.FromList` (other values), `Record.ToTable` |
 | XML | the root element (named after it) and each element path whose cells hold tables (`root/child/…`), depth first; a path whose tables hold only nested tables is not listed | `Xml.Tables(File.Contents(p))`, then per path segment a step named after the element, `Table.Combine(List.Select(<previous>[<element>], each _ is table))` (each parent's tables appended), then `#"Removed Nested Tables" = Table.RemoveColumns(…)` when columns hold tables, so the item loads. BIcraft's own steps over its own `Xml.Tables` shape (*Added in G108* above), not Desktop's: Desktop's XML Navigator was not observed. A child element that is a single text element in one parent and a table in another keeps only its tables |
 | Access (`.accdb`, `.mdb`) | each table and saved query (`Table`, `View`), in the navigation table's order | `Access.Database(File.Contents(p), [CreateNavigationProperties=true])`, `_<item> = Source{[Schema="",Item=…]}[Data]`, no type step (the file types the columns); a simple saved query's item previews its rows, another has the error saying why with its SQL ([access.md](access.md), *Get data*, *Saved queries*) |
+| SQLite (`.db`, `.sqlite`, `.sqlite3`, `.db3`) | each table and view (`Table`, `View`), in schema order | `Odbc.DataSource("driver={SQLite3 ODBC Driver};database=p", [HierarchicalNavigation=true])`, `<name>_Table = Source{[Name=…,Kind="Table"]}[Data]` (`_View` for a view), no type step (the declared columns type it); a view that is not `SELECT * FROM` a table has the error saying BIcraft does not run SQL views. The shape of Desktop's ODBC Navigator with hierarchical navigation for a driver without catalogs or schemas, from Microsoft Learn's ODBC connector page; not compared with Desktop (no SQLite ODBC driver installed) ([sqlite.md](sqlite.md), *As a data source*) |
 | Folder | the file list, and `<folder> (combined)` when it holds CSV files | `Folder.Files(p)` then `Table.SelectColumns` (without `Content`); the combined item `Table.Combine` of the `.csv` files read as the first one |
 | SQL Server database (`server`, `database`, `query?`) | each user table and view, or the SQL statement's result | `Sql.Database(server, database)`, `Source{[Schema=…,Item=…]}[Data]`; with a statement `Sql.Database(server, database, [Query=…])` ([tds.md](tds.md)) |
 | PostgreSQL database (`server`, `database`, `query?`) | each table, view, materialized view and foreign table the user may read, or the SQL statement's result | `PostgreSQL.Database(server, database)`, `Source{[Schema=…,Item=…]}[Data]`; with a statement `PostgreSQL.Database(server, database, [Query=…])` (*PostgreSQL* below) |
@@ -500,6 +645,7 @@ follow Power Query's usual English names, not checked against a Desktop capture)
 | Web (`url`, Desktop's *From Web*, Basic) | as a JSON file (the content starts with `{` or `[`), as an HTML page (it starts with `<` and has an `html`, `head`, `body`, `table`, `meta` or `title` tag or an HTML doctype near its start: each table that has rows, named by its caption, else `Table <n>`, its position in `Web.Page`'s result; a page with none is refused), or as a text file (anything else); an XML document is refused | `Json.Document(Web.Contents(url))`, `Web.Page(Web.Contents(url))` then `Data<n> = Source{n}[Data]`, or `Csv.Document(Web.Contents(url),[…])`, the rest as for files; a JSON or text item is named after the URL's last path segment ([odata.md](odata.md), *Web.Contents*). Desktop's own web Navigator may write another shape (it has also used `Web.BrowserContents` and `Html.Table`); not compared |
 | OData feed (`url`) | each entity set of the service document (`Kind` `Table`); a feed URL that is an entity set: that table | `OData.Feed(url, null, [Implementation="2.0"])`, `Source{[Name=…,Signature="table"]}[Data]` in a step `<Name>_table` ([odata.md](odata.md)) |
 | SharePoint folder (`url`, a site) | the site's files as a folder: `Combine` and `Load` items, as for a local folder | `SharePoint.Files(url, [ApiVersion = 15])`, the rest as for a folder ([sharepoint.md](sharepoint.md)) |
+| Hadoop File (HDFS) (`url`, a name node's WebHDFS address and a folder) | the folder's files as a folder: `Combine` and `Load` items, as for a local folder | `Hdfs.Files(url)`, the rest as for a folder ([hdfs.md](hdfs.md)) |
 | SharePoint list (`url`, a site) | each list of the site that is not hidden, named by its `Title` (`Kind` `Table`) | `SharePoint.Tables(url, [Implementation = "2.0", ViewMode = "All"])`, `Source{[Id="<id>"]}[Items]` in a step named after the list's id ([sharepoint.md](sharepoint.md)) |
 
 The delimiter is the one given, else tab for `.tsv`, else the most frequent of `,` `;` tab `|` in
@@ -1020,7 +1166,17 @@ with the web credentials and privacy levels), and **Snowflake** (`Snowflake.Data
 `crates/mysql`, [mysql.md](mysql.md)), and **MariaDB** (`MariaDB.Contents`, 2026-12-13: the MySQL
 client, [mysql.md](mysql.md) *MariaDB*), and **Vertica** (`Vertica.Database`,
 2026-12-13: the PostgreSQL client's Vertica mode, [vertica.md](vertica.md)), and **ClickHouse** (`ClickHouse.Database`,
-2026-12-13: `crates/clickhouse`, [clickhouse.md](clickhouse.md)), and **IBM Db2** (`DB2.Database`, 2026-12-11: `crates/db2`,
+2026-12-13: `crates/clickhouse`, [clickhouse.md](clickhouse.md)), and **Google BigQuery**
+(`GoogleBigQuery.Database`, 2026-12-14: `crates/bigquery`, [bigquery.md](bigquery.md)), and **Starburst** (`StarburstPresto.Contents`,
+2026-12-14: `crates/trino`, Trino's client protocol, [trino.md](trino.md)), and **Azure Data Explorer**
+(`AzureDataExplorer.Contents`, `AzureDataExplorer.Databases`, `Kusto.*`, 2026-12-14: `crates/kusto`,
+[kusto.md](kusto.md)), and **Azure Blob Storage** and **Azure Data Lake Storage Gen2**
+(`AzureStorage.Blobs`, `AzureStorage.DataLake` and their `…Contents`, 2026-12-14: `crates/azstorage`,
+[azure-storage.md](azure-storage.md)), and **HDFS** (`Hdfs.Files`, `Hdfs.Contents`, 2026-12-14: `crates/webdata`, the
+name node's WebHDFS REST API, [hdfs.md](hdfs.md)), and **Dataverse** (`CommonDataService.Database`, 2026-12-14: the SQL Server
+connector over the environment's TDS endpoint, [tds.md](tds.md) *Dataverse*), and **Common Data Service (legacy)** and
+**Business Central** (`Cds.Entities`, `Dynamics365BusinessCentral.ApiContentsWithOptions`, 2026-12-14: the
+OData connector, [dynamics.md](dynamics.md)), and **IBM Db2** (`DB2.Database`, 2026-12-11: `crates/db2`,
 [db2.md](db2.md)), and **IBM Informix** (`Informix.Database`, 2026-12-13: the same DRDA client,
 [db2.md](db2.md) *IBM Informix*), and **SAP HANA** (`SapHana.Database`, 2026-12-13: `crates/hana`,
 [hana.md](hana.md)), and **Spark**, **Impala** and **Hive LLAP** (`ApacheSpark.Tables`,
@@ -1054,9 +1210,9 @@ so only for `model.refresh {allow_connectors: ["databricks"]}` (CLI `bicraft-cli
   for the session ([model-objects.md](model-objects.md) "DirectQuery evaluation");
 - without registration a connector function is `Error::ExternalSource`;
 - registering one family does not enable another (`Sql.Database` needs `"sqlserver"`,
-  `Snowflake.Databases` needs `"snowflake"`, `PostgreSQL.Database` needs `"postgresql"`, `MySQL.Database` needs `"mysql"`, `DB2.Database` needs `"db2"`, `SapHana.Database` needs `"saphana"`, `ApacheSpark.Tables` needs `"spark"`, `Impala.Database` needs `"impala"`, `ApacheHiveLLAP.Database` needs `"hivellap"`, `AzureHiveLLAP.Database` needs `"azurehivellap"`, `Exasol.Database` needs `"exasol"`).
+  `Snowflake.Databases` needs `"snowflake"`, `PostgreSQL.Database` needs `"postgresql"`, `MySQL.Database` needs `"mysql"`, `DB2.Database` needs `"db2"`, `SapHana.Database` needs `"saphana"`, `ApacheSpark.Tables` needs `"spark"`, `Impala.Database` needs `"impala"`, `ApacheHiveLLAP.Database` needs `"hivellap"`, `AzureHiveLLAP.Database` needs `"azurehivellap"`, `Exasol.Database` needs `"exasol"`, `StarburstPresto.Contents` needs `"starburst"`).
 
-`query.preview`, `source.navigate` (SQL Server, PostgreSQL, MySQL, Db2, SAP HANA, Exasol, Spark, Impala, Hive LLAP, Web, OData), `source.load` and `table.import` take the same
+`query.preview`, `source.navigate` (SQL Server, PostgreSQL, MySQL, Db2, SAP HANA, Exasol, Starburst, Spark, Impala, Hive LLAP, Web, OData), `source.load` and `table.import` take the same
 `allow_connectors` list since lot 11; `table.import` and `source.load` then read only the
 columns (`Table.FirstN(query, 0)`), the rows come with `model.refresh`.
 
@@ -1489,7 +1645,13 @@ PostgreSQL documentation, chapter *Frontend/Backend Protocol* (*Message Flow*, *
 of each type), and the system catalogs `pg_class` and `pg_namespace`; RFC 5802 and RFC 7677
 (SCRAM-SHA-256); Microsoft Learn's Power Query *PostgreSQL database* connector page for the
 function, its options and what the Navigator shows; the Power Query M reference. Tested against
-an in-process fake server, and once against a real PostgreSQL server (below).
+an in-process fake server, and once against a real PostgreSQL server (below). Desktop
+2.160.1233.0's own PostgreSQL driver was pointed at the fake (2026-12-14,
+[desktop-connectors.md](desktop-connectors.md)): it wrote the `PostgreSQL.Database(server,
+database)` and `Source{[Schema=…,Item=…]}[Data]` steps BIcraft writes, showed `schema.table`
+items and loaded `public.sales` as the table `public sales`; the fake now sends a numeric
+`server_version`, answers `Describe` of a portal and a simple-query `DISCARD ALL` as that driver
+needs.
 
 `PostgreSQL.Database(server, database [, options])`, the function Desktop writes:
 
@@ -1689,7 +1851,10 @@ PostgreSQL protocol), with the credentials of kind `postgresql`, privacy kind `p
   query unnests key arrays, which Redshift's SQL lacks.
 
 Get data's *Amazon Redshift* entry writes the navigation query (`source.navigate {kind:
-amazon_redshift}`, no SQL statement). **No real Redshift was available**: tested against the fake
+amazon_redshift}`, no SQL statement). Desktop 2.160.1233.0's own Redshift driver did not get
+past the fake (2026-12-14, [desktop-connectors.md](desktop-connectors.md)): it requires TLS and
+rejects the fake's test certificate, so what its Navigator writes was not seen. **No real
+Redshift was available**: tested against the fake
 PostgreSQL server only (`amazon_redshift_runs_over_tls_in_its_dialect` in
 `crates/postgres/tests/fake_pg.rs`, `the_amazon_redshift_entry_writes_its_function_and_loads_rows`
 in `crates/ui`), so the catalog query, the dialect choices and the type mapping (Redshift's
@@ -1752,6 +1917,41 @@ Status: implemented 2026-12-13 (G21), in `crates/clickhouse`, allowed by `allow_
 `clickhouse`: [clickhouse.md](clickhouse.md). No real ClickHouse server has been reached: it is
 tested against the fake HTTP server of `crates/clickhouse/src/fake.rs` only.
 
+### Google BigQuery
+
+Status: implemented 2026-12-14 (G21), in `crates/bigquery`, allowed by `allow_connectors:
+["bigquery"]` (CLI `--allow-connector bigquery`). `GoogleBigQuery.Database([options])` over
+BigQuery's REST API v2 with an OAuth access token, navigated by project, dataset (`Kind =
+"Schema"`) then table or view, with GoogleSQL for folded and grouped queries, queries run in the
+billing project and credentials of kind `bigquery` (one source, `GoogleBigQuery`):
+[bigquery.md](bigquery.md). Real BigQuery has not been reached: it is tested against the fake REST
+server of `crates/bigquery/src/fake.rs` only; `BICRAFT_BIGQUERY_API_ROOT` points the client at it
+(or at a private endpoint).
+
+### Azure Data Explorer (Kusto)
+
+Status: implemented 2026-12-14 (G21), in `crates/kusto`, allowed by `allow_connectors: ["kusto"]`
+(CLI `--allow-connector kusto`). `AzureDataExplorer.Contents(cluster [, database [, tableOrQuery [,
+options]]])`, `AzureDataExplorer.Databases(cluster [, options])` and the older `Kusto.*` names over
+the Kusto REST API (HTTPS by default), navigated by database then table (`Name`), with KQL for
+folded and grouped queries and a Microsoft Entra access token (entered, from BIcraft's own sign-in,
+or `BICRAFT_KUSTO_TOKEN`): [kusto.md](kusto.md). No real cluster has been reached: it is tested
+against the fake Kusto REST server of `crates/kusto/src/fake.rs` only.
+
+### Azure Blob Storage and Azure Data Lake Storage Gen2
+
+Status: implemented 2026-12-14 (G21), in `crates/azstorage`, allowed by `allow_connectors:
+["azurestorage"]` (CLI `--allow-connector azurestorage`). `AzureStorage.Blobs(account [, options])`
+gives the account's containers (`Name`, `Data`), each container's `Data` its blobs as a files
+table (`Content`, `Name`, `Extension`, `Date accessed`, `Date modified`, `Date created`,
+`Attributes`, `Folder Path`); `AzureStorage.DataLake(url [, options])` the files under a Data Lake
+folder, flat or with `HierarchicalNavigation`; `AzureStorage.BlobContents` and
+`AzureStorage.DataLakeContents` one file's bytes. Requests carry a Shared Key signature (the
+account key), a Microsoft Entra access token (entered, or BIcraft's own sign-in), or nothing:
+[azure-storage.md](azure-storage.md). No real account has been reached: it is tested against the
+fake storage server of `crates/azstorage/src/fake.rs` only. `AzureStorage.Tables` is still
+refused.
+
 ### IBM Informix
 
 Status: implemented 2026-12-13 (G21), over `crates/db2`'s DRDA client, allowed by
@@ -1768,6 +1968,16 @@ Status: implemented 2026-12-13 (G21), `crates/hana` (layer L3), allowed by
 connection steps, type mapping, folding, credentials and tests are in [hana.md](hana.md). No
 real SAP HANA server has been reached yet: it is tested against a scripted server of our own
 only.
+
+### Starburst
+
+Status: implemented 2026-12-14 (G21), `crates/trino` (layer L3), allowed by
+`allow_connectors: ["starburst"]` (CLI `--allow-connector starburst`).
+`StarburstPresto.Contents(Host, Port [, options])` over Trino's HTTP client protocol (HTTPS by
+default), navigated by catalog, schema, then table (`Name` and `Kind`), with Trino's SQL for folded
+and grouped queries and credentials of kind `starburst`: [trino.md](trino.md). No real Starburst or
+Trino server has been reached: it is tested against the fake coordinator of
+`crates/trino/src/fake.rs` only.
 
 ### Exasol
 
@@ -1966,7 +2176,7 @@ Every place the engine needs a partition's rows calls `load_partition_opts` / `l
 | Field | Value |
 |---|---|
 | `culture` | the model's `sourceQueryCulture`, else its `culture` |
-| `shared` | the model's M `expressions` and the single M partition of every other table (by table name), restricted to the names the query mentions, directly or through each other (`#"name"` or a whole identifier). Unrelated queries are never parsed. |
+| `shared` | the model's M `expressions` and the single M partition of every other table (by table name), restricted to the names the query mentions, directly or through each other (`#"name"` or a whole identifier). Unrelated queries are never parsed. A query that reads `#shared` or `#sections` (or mentions one that does) gets every query, its own included (G108). |
 | `file_roots` | the session's `data_root` as a one-folder allow-list: empty unless a command was given `data_root` (`file.open`, `file.save`, `file.save_as`, `table.import`, `table.set_data`, `bicraft-cli view --data-root`). `file.open` without it resets it. Never inferred from the file's location. |
 | `limits` | defaults, `max_rows` = the save's or the preview's row cap |
 | `clock_utc_ms`, `clock_local_offset_minutes` | the time of the evaluation (`model.refresh`: its start time) and the local clock's offset at that instant: `DateTimeZone.UtcNow()` and `DateTime.LocalNow()` give the import, save or preview time (`table.add_refresh_info` relies on it) |

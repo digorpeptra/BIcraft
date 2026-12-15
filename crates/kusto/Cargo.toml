@@ -1,0 +1,32 @@
+[package]
+name = "bicraft-kusto"
+description = "Azure Data Explorer (Kusto) connector of BIcraft's Power Query evaluator (the Kusto REST API, KQL), run only when explicitly allowed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+
+[features]
+# A scripted Kusto REST server on 127.0.0.1 for the tests of this crate, the engine and the UI
+# (src/fake.rs).
+fake-server = []
+
+[dependencies]
+bicraft-data.workspace = true
+bicraft-env.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The same blocking HTTP(S) client as crates/clickhouse and crates/databricks (rustls with ring,
+# webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+bicraft-kusto = { path = ".", features = ["fake-server"] }
+# the replay and iteration variables of the fuzz smoke test (tests/fuzz_smoke.rs)
+bicraft-env.workspace = true
+
+[lints]
+workspace = true

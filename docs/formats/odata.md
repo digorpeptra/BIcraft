@@ -184,6 +184,12 @@ origin is refused.
 | not JSON, no `value` list, a value of the wrong type, `$metadata` not CSDL | `Error::Connector` |
 | an entity set the service document does not name | catchable `DataSource.Error` |
 
+The same client runs `Cds.Entities` (a Dataverse environment's Web API) and
+`Dynamics365BusinessCentral.ApiContentsWithOptions` (Business Central's API): see
+[dynamics.md](dynamics.md). A feed can then hold label columns read from another property's
+instance annotation (`<field>_display`, from `<field>@OData.Community.Display.V1.FormattedValue`;
+selecting one selects its property) and give its columns in name order.
+
 ## Not implemented
 
 Windows authentication and OAuth sign-in (Basic, Web API key and a supplied bearer token are

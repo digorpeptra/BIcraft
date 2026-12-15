@@ -45,6 +45,13 @@ bicraft-tmsl = { workspace = true, optional = true }
 bicraft-vertipaq = { workspace = true, optional = true }
 bicraft-parquet = { workspace = true, optional = true }
 bicraft-xpress9 = { workspace = true, optional = true }
+# The scripted database servers of `cargo xtask fake-serve` (re-runs xtask with `--features fakes`).
+bicraft-postgres = { workspace = true, optional = true, features = ["fake-server"] }
+bicraft-sqlserver = { workspace = true, optional = true, features = ["fake-server"] }
+bicraft-hive = { workspace = true, optional = true, features = ["fake-server"] }
+bicraft-db2 = { workspace = true, optional = true, features = ["fake-server"] }
+bicraft-mysql = { workspace = true, optional = true, features = ["fake-server"] }
+bicraft-trino = { workspace = true, optional = true, features = ["fake-server"] }
 
 [dev-dependencies]
 # The render oracle test renders the local reference reports (rcmp/oracle.rs).
@@ -54,6 +61,14 @@ bicraft-render.workspace = true
 
 [features]
 net = ["dep:ureq"]
+fakes = [
+    "dep:bicraft-postgres",
+    "dep:bicraft-sqlserver",
+    "dep:bicraft-hive",
+    "dep:bicraft-db2",
+    "dep:bicraft-mysql",
+    "dep:bicraft-trino",
+]
 bench = [
     "dep:bicraft-data",
     "dep:bicraft-dax",

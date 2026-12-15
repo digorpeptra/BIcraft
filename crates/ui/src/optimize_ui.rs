@@ -1,8 +1,8 @@
 //! Desktop's Optimize ribbon in the app (`docs/gaps.md` G60): Analyze › Optimize holds Pause
 //! visuals (a toggle: `report.pause_visuals`), Refresh visuals (`report.refresh_visuals`) and
 //! Optimization presets (a menu: Query reduction, Interactivity, Customize…, which runs
-//! `report.query_reduction` or opens File › Options and settings at its Query reduction
-//! section). While the report is paused a banner over the views says so, with Refresh and Resume
+//! `report.query_reduction` or opens the Options dialog at Current file › Query reduction,
+//! as Desktop's Customize does). While the report is paused a banner over the views says so, with Refresh and Resume
 //! visual queries, as Desktop's report banner. The Optimize tab holds these groups, plus the
 //! Performance analyzer button that Analyze › Performance also has.
 //!
@@ -17,7 +17,6 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::actions::Call;
 use crate::app::Then;
-use crate::backstage::{Backstage, Page};
 use crate::icons::{self, Icon};
 use crate::registry::Cmd;
 use crate::theme::{self, Tokens};
@@ -121,7 +120,7 @@ pub fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) -> bool {
                         app.run(call(PRESETS, json!({"preset": p})), Then::Nothing);
                     }
                     Some(None) => {
-                        app.backstage = Some(Backstage::new(Page::Options));
+                        crate::options_dialog::open(app, crate::options_dialog::Page::QueryReduction);
                     }
                     None => {}
                 }
@@ -193,111 +192,6 @@ pub fn banner(app: &mut App, ui: &mut Ui) {
     }
     if resume {
         pause(app, false);
-    }
-}
-
-/// File › Options and settings › Query reduction: the options each preset sets, one by one
-/// (Desktop's Customize).
-pub fn query_reduction_section(app: &mut App, ui: &mut Ui) {
-    let l = app.lang;
-    let t = Tokens::of(app.prefs.theme);
-    let qr = snap_settings(app)
-        .get("query_reduction")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let on = crate::ribbon::state(app, PRESETS).is_ok();
-    ui.add_space(18.0);
-    ui.label(
-        RichText::new(l.t("Query reduction", "Réduction des requêtes"))
-            .font(theme::bold(16.0))
-            .color(t.text),
-    );
-    ui.label(
-        RichText::new(l.t(
-            "Fewer queries while readers select: what the Optimize ribbon's presets set.",
-            "Moins de requêtes pendant les sélections des lecteurs : ce que règlent les préréglages du ruban Optimiser.",
-        ))
-        .font(theme::font(12.5))
-        .color(t.text_dim),
-    );
-    let mut run: Option<Value> = None;
-    let mut cross = qr.get("disable_cross_highlighting").and_then(Value::as_bool) == Some(true);
-    if ui
-        .add_enabled(
-            on,
-            egui::Checkbox::new(
-                &mut cross,
-                l.t(
-                    "Disable cross highlighting/filtering by default",
-                    "Désactiver par défaut la sélection et le filtrage croisés",
-                ),
-            ),
-        )
-        .changed()
-    {
-        run = Some(json!({"disable_cross_highlighting": cross}));
-    }
-    let slicers = qr.get("slicers").and_then(Value::as_str).unwrap_or("instantly");
-    ui.add_space(6.0);
-    ui.label(
-        RichText::new(l.t("Slicers", "Segments"))
-            .font(theme::bold(13.0))
-            .color(t.text),
-    );
-    for (id, en, fr) in [
-        (
-            "instantly",
-            "Instantly apply slicer changes",
-            "Appliquer immédiatement les changements des segments",
-        ),
-        (
-            "apply_button",
-            "Add an Apply button to each slicer",
-            "Ajouter un bouton Appliquer à chaque segment",
-        ),
-    ] {
-        if ui
-            .add_enabled(on, egui::RadioButton::new(slicers == id, l.t(en, fr)))
-            .clicked()
-            && slicers != id
-        {
-            run = Some(json!({"slicers": id}));
-        }
-    }
-    let filters = qr.get("filters").and_then(Value::as_str).unwrap_or("instantly");
-    ui.add_space(6.0);
-    ui.label(
-        RichText::new(l.t("Filters", "Filtres"))
-            .font(theme::bold(13.0))
-            .color(t.text),
-    );
-    for (id, en, fr) in [
-        (
-            "instantly",
-            "Instantly apply basic filter changes",
-            "Appliquer immédiatement les changements des filtres de base",
-        ),
-        (
-            "apply_buttons",
-            "Add an Apply button to each basic filter",
-            "Ajouter un bouton Appliquer à chaque filtre de base",
-        ),
-        (
-            "single_button",
-            "Add a single Apply button to the filter pane to apply changes at once",
-            "Ajouter un seul bouton Appliquer au volet Filtres pour appliquer les changements en une fois",
-        ),
-    ] {
-        if ui
-            .add_enabled(on, egui::RadioButton::new(filters == id, l.t(en, fr)))
-            .clicked()
-            && filters != id
-        {
-            run = Some(json!({"filters": id}));
-        }
-    }
-    if let Some(p) = run {
-        app.run(call(PRESETS, p), Then::Nothing);
     }
 }
 

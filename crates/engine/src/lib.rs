@@ -22,6 +22,8 @@ mod about;
 mod aggs_derive;
 mod analyze;
 mod auto_date;
+mod azstorage;
+mod bigquery;
 mod bookmarks;
 mod bound_values;
 mod builtin_visuals;
@@ -80,6 +82,7 @@ mod icons;
 mod images;
 mod import;
 mod interact;
+mod kusto;
 mod layout;
 mod lineage;
 mod m_assist;
@@ -167,6 +170,7 @@ mod sources;
 mod sparklines;
 pub mod spec_visual;
 mod sqlserver;
+mod starburst;
 mod storage_mode;
 mod storage_stats;
 mod synonyms;
@@ -210,6 +214,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 pub use about::licenses_text;
+pub use azstorage::AzStorageCredentials;
+pub use bicraft_azstorage::Settings as AzStorageSettings;
+pub use bicraft_bigquery::{Settings as BigQuerySettings, Token as BigQueryToken};
 pub use bicraft_clickhouse::{
     Credential as ClickHouseCredential, Password as ClickHousePassword, Settings as ClickHouseSettings,
 };
@@ -220,6 +227,7 @@ pub use bicraft_exasol::{
 };
 pub use bicraft_hana::{Credential as HanaCredential, Password as HanaPassword, Settings as HanaSettings};
 pub use bicraft_hive::{Credential as HiveCredential, Password as HivePassword, Settings as HiveSettings};
+pub use bicraft_kusto::{Settings as KustoSettings, Token as KustoToken};
 pub use bicraft_mysql::{
     Credential as MySqlCredential, Password as MySqlPassword, Settings as MySqlSettings,
 };
@@ -228,6 +236,10 @@ pub use bicraft_report;
 pub use bicraft_report::Report;
 pub use bicraft_snowflake::{Token as SnowflakeToken, token_from_env as snowflake_token_from_env};
 pub use bicraft_sqlserver::{Credential as SqlCredential, Password as SqlPassword, Settings as SqlSettings};
+pub use bicraft_trino::{
+    Credential as StarburstCredential, Password as StarburstPassword, Settings as StarburstSettings,
+};
+pub use bigquery::BigQueryCredentials;
 pub use call_scope::{ServedRoles, ServedScope, served_now, served_roles};
 pub use clickhouse::ClickHouseCredentials;
 pub use clock::{LocalClock, MAX_OFFSET_MINUTES, OffsetFn, local_clock, set_local_clock};
@@ -246,6 +258,7 @@ pub use history::{DEFAULT_MAX_BYTES, DEFAULT_MAX_STEPS, HistoryLimits};
 pub use hive::HiveCredentials;
 pub use images::SnapshotAsset;
 pub use interact::{Interactions, ViewAs};
+pub use kusto::KustoTokens;
 pub use mysql::MySqlCredentials;
 pub use obs::{EngineGauges, SecuredGauge, engine_gauges};
 pub use postgres::{PgCredentials, VerticaCredentials};
@@ -262,6 +275,7 @@ pub use shared::{SharedFn, runs_shared, shared_fn};
 pub use snapshot::{SNAPSHOT_VERSION, SnapshotLimits, SnapshotStamp};
 pub use source_settings::{PrivacyLevel, UserPrivacy};
 pub use sqlserver::SqlCredentials;
+pub use starburst::StarburstCredentials;
 pub use ui_lang::{SUPPORTED_LANGUAGES, UiLanguage};
 
 /// What `file.open` loaded.
@@ -428,12 +442,41 @@ pub struct Session {
     /// [`ClickHouseSettings::from_env`] (`BICRAFT_CLICKHOUSE_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`,
     /// `_ENCRYPT`).
     pub clickhouse_settings: Option<ClickHouseSettings>,
+    /// The Google BigQuery access token of this session (`source.credentials {kind: bigquery}`,
+    /// `bigquery.rs`): in memory only, never saved, journaled or returned.
+    pub bigquery_credentials: BigQueryCredentials,
+    /// How the BigQuery connector reaches the API; `None` (the default):
+    /// [`BigQuerySettings::from_env`] (`BICRAFT_BIGQUERY_API_ROOT`).
+    pub bigquery_settings: Option<BigQuerySettings>,
+    /// Access tokens of Azure Data Explorer clusters for this session (`source.credentials {kind:
+    /// kusto}`, `kusto.rs`), by cluster: in memory only, never saved, journaled or returned.
+    pub kusto_tokens: KustoTokens,
+    /// How the Azure Data Explorer connector connects; `None` (the default):
+    /// [`KustoSettings::from_env`] (`BICRAFT_KUSTO_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`,
+    /// `_ENCRYPT`).
+    pub kusto_settings: Option<KustoSettings>,
+    /// Credentials of Azure Storage accounts for this session (`source.credentials {kind:
+    /// azurestorage}`, `azstorage.rs`), by account: in memory only, never saved, journaled or
+    /// returned.
+    pub azstorage_credentials: AzStorageCredentials,
+    /// How the Azure Blob Storage and Data Lake connector connects; `None` (the default):
+    /// [`AzStorageSettings::from_env`] (`BICRAFT_AZURE_STORAGE_CA_FILE`,
+    /// `_TRUST_SERVER_CERTIFICATE`, `_ENCRYPT`).
+    pub azstorage_settings: Option<AzStorageSettings>,
     /// Credentials of Exasol sources for this session (`source.credentials {kind: exasol}`,
     /// `exasol.rs`): in memory only, never saved, journaled or returned.
     pub exasol_credentials: ExasolCredentials,
     /// How the Exasol connector connects; `None` (the default): [`ExasolSettings::from_env`]
     /// (`BICRAFT_EXASOL_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`).
     pub exasol_settings: Option<ExasolSettings>,
+    /// Credentials of Starburst sources for this session (`source.credentials {kind:
+    /// starburst}`, `starburst.rs`), by host: in memory only, never saved, journaled or
+    /// returned.
+    pub starburst_credentials: StarburstCredentials,
+    /// How the Starburst connector connects; `None` (the default):
+    /// [`StarburstSettings::from_env`] (`BICRAFT_STARBURST_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`,
+    /// `_ENCRYPT`).
+    pub starburst_settings: Option<StarburstSettings>,
     /// Credentials of Spark, Impala and Hive LLAP sources for this session (`source.credentials
     /// {kind: spark | impala | hivellap | azurehivellap}`, `hive.rs`): in memory only, never saved,
     /// journaled or returned.

@@ -443,8 +443,14 @@ fn invoke(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     interp.call(&f, args)
 }
 
-fn evaluate(_: &mut Interp, _: &[Value]) -> Res<Value> {
-    unsupported("`Expression.Evaluate`")
+/// `Expression.Evaluate(document, optional environment)`: the text evaluated with only the
+/// environment record's fields in scope (`eval::shared`).
+fn evaluate(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    let document = text(arg(a, 0))?;
+    match arg(a, 1) {
+        Value::Null => interp.evaluate_text(document, None),
+        env => interp.evaluate_text(document, Some(record(env)?)),
+    }
 }
 
 fn comparer_from_culture(_: &mut Interp, a: &[Value]) -> Res<Value> {

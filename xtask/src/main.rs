@@ -21,6 +21,7 @@ mod dist;
 mod docs_check;
 mod engine_bench;
 mod engine_variants;
+mod fake_serve;
 mod font_subset;
 mod geo_bundle;
 mod heavy;
@@ -109,6 +110,10 @@ commands:
   engine-bench gen|bicraft|rounds|merge|compare|check|queries ARGS
                   bicraft's DAX evaluator on generated data and queries; results checked
                   against reference answers (xtask/engine-bench; docs/benchmarks.md)
+  fake-serve KIND --port 18000..18199 [--user NAME] [--cred FILE] [--plain]
+                  one of BIcraft's scripted database servers on a loopback port with a synthetic
+                  catalogue, logging what a client sends (re-runs xtask with --features fakes;
+                  docs/formats/desktop-connectors.md)
   csv-bench --csv FILE [--reader m|csv] [--runs N]
                   time and peak memory of the CSV ingestion over the engine bench's Ventes.csv
                   (re-runs xtask in release with --features bench; docs/benchmarks.md)
@@ -186,6 +191,7 @@ fn main() -> ExitCode {
         Some("concurrency-bench") => conc_bench::cmd(args.get(1..).unwrap_or(&[])),
         Some("corpus") => corpus::cmd(args.get(1..).unwrap_or(&[])),
         Some("csv-bench") => csv_bench::cmd(args.get(1..).unwrap_or(&[])),
+        Some("fake-serve") => fake_serve::cmd(args.get(1..).unwrap_or(&[])),
         Some("font-subset") => font_subset::cmd(args.get(1..).unwrap_or(&[])),
         Some("geo-bundle") => geo_bundle::cmd(args.get(1..).unwrap_or(&[])),
         Some("layers") => cmd_layers(),

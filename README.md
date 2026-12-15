@@ -114,11 +114,11 @@ BIcraft is pre-1.0 and under active development (see the [roadmap](ROADMAP.md)).
   VertiPaq encoder and compressed with XPress9. Tables go up to the format's 1,999,999,997 rows;
   a 20 M-row table BIcraft built opens in Power BI Desktop with the same answers.
 - **Load and refresh data with its own Power Query engine**: an M evaluator in Rust refreshes a
-  model from CSV, Excel, JSON, XML, Parquet, PDF tables, Access databases, R data files and
+  model from CSV, Excel, JSON, XML, Parquet, PDF tables, Access databases, SQLite databases, R data files and
   folders, and, when the caller allows it, from SQL Server (with Azure SQL, Synapse and Managed
   Instance), PostgreSQL and MySQL (with their Azure services and Amazon Redshift), MariaDB,
-  Vertica, ClickHouse, IBM Db2, IBM Informix, SAP HANA, Exasol, Spark, Impala, Hive LLAP,
-  Snowflake, Databricks, Web, OData and SharePoint, and Python and R scripts in the user's own
+  Vertica, ClickHouse, Starburst, IBM Db2, IBM Informix, SAP HANA, Exasol, Spark, Impala, Hive LLAP,
+  Snowflake, Databricks, Google BigQuery, Azure Data Explorer, Azure Blob Storage, Azure Data Lake Storage Gen2, Dataverse, Business Central, Web, OData, SharePoint and Hadoop (HDFS), and Python and R scripts in the user's own
   interpreter, with query folding, sign-in with a Microsoft
   Entra ID account or Windows authentication, privacy levels and the privacy firewall. The
   Power Query editor, the Navigator and `.pbids` files lead to the same queries; DirectQuery
@@ -200,8 +200,9 @@ validated edits, each one undo step:
   or a domain server; no Kerberos. Databricks has not been tried against a real workspace,
   Snowflake against one trial account only, PostgreSQL and MySQL against one local test server each,
   and Azure SQL, Synapse, Azure PostgreSQL and MySQL, Amazon Redshift, IBM Db2, IBM Informix,
-  SAP HANA, Spark, Impala, Hive LLAP, MariaDB, Vertica, ClickHouse and Exasol against a fake
-  server of BIcraft's own only. Access databases, PDF tables and R data files are read by
+  SAP HANA, Spark, Impala, Hive LLAP, MariaDB, Vertica, ClickHouse, Exasol, Starburst, Google BigQuery, Azure Data Explorer, Azure Blob Storage, Azure Data Lake Storage Gen2, Dataverse (its SQL endpoint and,
+  through Common Data Service (legacy), its Web API), Business Central and HDFS against a fake
+  server of BIcraft's own only. Access databases, SQLite databases, PDF tables and R data files are read by
   BIcraft's own readers and not compared with Desktop; R scripts were never run in BIcraft's
   tests. The privacy firewall has not been compared with
   Desktop's. Other connectors are reported, not run, and a connector runs only when the caller
@@ -390,13 +391,14 @@ ranked; [CHANGELOG.md](CHANGELOG.md) has the changes by release and
 
 ## Downloads
 
-The current release is **v0.7.0** (2026-12-14), with fourteen more database connectors, Access
-databases, PDF tables, R data files and Python and R scripts in Power Query, TLS, client
-certificates and model roles on the server, and visual calculations and Data load options
-checked against Power BI Desktop (v0.1.0 came out on 2026-11-28, v0.2.0 and v0.3.0, the first
-with macOS archives, on 2026-12-02, v0.4.0, with the report templates, on 2026-12-04, v0.5.0,
-with faster loads and a portable mode, on 2026-12-09, v0.6.0, with server access levels and an
-IBM Db2 connector, on 2026-12-12). Its archives are
+The current release is **v0.8.0** (2026-12-15), with nine more connectors (Google BigQuery,
+Starburst, Azure Data Explorer, Dataverse, Azure Blob Storage, Azure Data Lake Storage Gen2,
+Hadoop File System, Common Data Service (legacy) and Business Central), SQLite database files in
+Get data, and Power Query's names and scopes checked against Power BI Desktop (v0.1.0 came out on
+2026-11-28, v0.2.0 and v0.3.0, the first with macOS archives, on 2026-12-02, v0.4.0, with the
+report templates, on 2026-12-04, v0.5.0, with faster loads and a portable mode, on 2026-12-09,
+v0.6.0, with server access levels and an IBM Db2 connector, on 2026-12-12, v0.7.0, with fourteen
+more database connectors, Access databases and PDF tables, on 2026-12-14). Its archives are
 on the [releases page](https://github.com/digorpeptra/BIcraft/releases), with `SHA256SUMS`, one
 checksum per archive, and, since v0.6.0, a CycloneDX bill of materials of both programs
 (`bicraft-<version>.cdx.json`). Each archive holds both programs: `bicraft`, the desktop app, and
@@ -404,9 +406,9 @@ checksum per archive, and, since v0.6.0, a CycloneDX bill of materials of both p
 
 | Platform | Archive | Holds |
 |---|---|---|
-| Windows x64 (Windows 10 or later) | `bicraft-0.7.0-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
-| Linux x64 (glibc) | `bicraft-0.7.0-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
-| macOS, Apple silicon or Intel | `bicraft-0.7.0-macos-arm64.tar.gz`, `bicraft-0.7.0-macos-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| Windows x64 (Windows 10 or later) | `bicraft-0.8.0-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
+| Linux x64 (glibc) | `bicraft-0.8.0-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| macOS, Apple silicon or Intel | `bicraft-0.8.0-macos-arm64.tar.gz`, `bicraft-0.8.0-macos-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
 
 Both run from the extracted folder. `install.ps1` copies the two programs to
 `%LOCALAPPDATA%\bicraft\bin`; `install.sh` copies `bin/` and `share/` under `~/.local` (or a

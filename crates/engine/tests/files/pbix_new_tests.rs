@@ -372,3 +372,102 @@ fn external_sources_are_refused_or_written_empty() {
             .contains("Sql.Database")
     );
 }
+
+/// A query over Power Query's own shared environment (`#shared`): listing connector constants.
+const SHARED_M: &str = r#"let
+    Names = List.Select(Record.FieldNames(#shared), each Text.Contains(_, "Protocol") or Text.StartsWith(_, "Odbc")),
+    Kind = (v) => if v is number then "number" else if v is text then "text" else if v is function then "function" else if v is record then "record" else if v is type then "type" else "other",
+    Rows = List.Transform(Names, (n) => let v = Record.Field(#shared, n) in {n, Kind(v)}),
+    Result = #table(type table [Name = text, Kind = text], Rows)
+in
+    Result"#;
+
+/// A query reading a function's parameters from `#shared`.
+const SHARED_PARAMS_M: &str = r#"let
+    Fns = List.Select({"Sql.Database", "Odbc.Query"}, each Record.HasFields(#shared, _)),
+    Params = List.Combine(List.Transform(Fns, (f) => let t = Value.Type(Record.Field(#shared, f)), names = Record.FieldNames(Type.FunctionParameters(t)) in
+        List.Transform(List.Positions(names), (i) => {f, names{i}}))),
+    Result = #table(type table [Function = text, Param = text], Params)
+in
+    Result"#;
+
+fn shared_model(s: &mut Session) {
+    run(s, "model.new", json!({"name": "Shared"}));
+    for (table, m, cols) in [
+        ("Consts", SHARED_M, ["Name", "Kind"]),
+        ("Params", SHARED_PARAMS_M, ["Function", "Param"]),
+    ] {
+        run(
+            s,
+            "table.add",
+            json!({"name": table, "partition": {"source_type": "m", "expression": m}}),
+        );
+        for c in cols {
+            run(
+                s,
+                "column.add",
+                json!({"table": table, "name": c, "data_type": "string"}),
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_tables_writes_every_source_that_cannot_run() {
+    let dir = TempDir::new("fresh-shared-empty");
+    let mut s = Session::new();
+    shared_model(&mut s);
+    // and a source bicraft refuses to run, beside them
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "Remote", "partition": {"source_type": "m",
+        "expression": "Odbc.Query(\"dsn=x\", \"select 1 as Id\")"}}),
+    );
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": "Remote", "name": "Id", "data_type": "int64"}),
+    );
+    let path = dir.join("fresh_shared_empty.pbix");
+    // the evaluator has `#shared` (G108): without `empty_tables` only the source that cannot run
+    // is refused
+    let e = s.execute("file.save_as", &json!({"path": path})).unwrap_err();
+    assert!(
+        e.contains("'Remote'") && !e.contains("'Consts'") && !e.contains("'Params'"),
+        "{e}"
+    );
+    // with it, that table is written without rows; the `#shared` queries load their rows
+    let out = run(
+        &mut s,
+        "file.save_as",
+        json!({"path": path, "empty_tables": true}),
+    );
+    assert_eq!(out["empty_tables"], json!(["Remote"]), "{out}");
+    let e = editor(&path);
+    assert_eq!(e.row_count("Remote").unwrap(), Some(0));
+    for t in ["Consts", "Params"] {
+        assert!(e.row_count(t).unwrap().is_some_and(|n| n > 0), "{t}");
+    }
+    // a function the evaluator runs and one it lacks, both listed as functions
+    let consts: Vec<(CellValue, CellValue)> = values(&e, "Consts", "Name")
+        .into_iter()
+        .zip(values(&e, "Consts", "Kind"))
+        .collect();
+    for (name, kind) in [("Odbc.Query", "function"), ("Odbc.InferOptions", "function")] {
+        assert!(
+            consts.contains(&(CellValue::Text(name.into()), CellValue::Text(kind.into()))),
+            "{name}: {consts:?}"
+        );
+    }
+    let params = values(&e, "Params", "Param");
+    assert!(params.contains(&CellValue::Text("query".into())), "{params:?}");
+    let remote = e.base().tables.iter().find(|t| t.name == "Remote").unwrap();
+    assert!(
+        remote.partitions[0]
+            .expression
+            .as_deref()
+            .unwrap()
+            .contains("Odbc.Query")
+    );
+}

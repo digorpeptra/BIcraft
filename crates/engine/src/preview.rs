@@ -2484,8 +2484,10 @@ fn compute_inner(
     // why the conditional formatting rules that read measures were left out
     let mut unformatted: Option<String> = None;
     let mut result = run(&mut ctx, &full);
+    // a stop at the time cap is reported: the paths below would show other rows
     if let Err(Fail::Unsupported(r)) = &result
         && !extra.is_empty()
+        && !general::timed_out(r)
     {
         // without the hidden fields (their conditions and rules are then not applied)
         let r = r.clone();
@@ -2506,6 +2508,7 @@ fn compute_inner(
     }
     if let Err(Fail::Unsupported(r)) = &result
         && !plan.items.is_empty()
+        && !general::timed_out(r)
     {
         // without the filters: the unfiltered data, flagged
         let r = r.clone();
@@ -6086,6 +6089,13 @@ pub(crate) fn set_export_caps(cap: Option<usize>, deadline: Option<Duration>) {
     general::first::set_deadline(deadline);
 }
 
+/// Lowers the general evaluator's time cap for one visual to `d` on this thread, as a loaded
+/// machine reaches it (tests); `None` restores it.
+#[cfg(test)]
+pub(crate) fn set_time_cap(d: Option<Duration>) {
+    general::set_time_cap(d);
+}
+
 /// The evaluator order in the viewer's result keys: a result computed one way is not read back
 /// for the other, so a test comparing the two in one session compares them, not the cache.
 #[cfg(test)]
@@ -6156,7 +6166,11 @@ fn grid(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> {
     }
     let storage = match general::evaluate(ctx, v, q) {
         Ok(g) => return Ok(g),
-        Err(Fail::Unsupported(r)) if r == crate::CANCELLED => return unsupported(r),
+        // stopped by the client or at the time cap (the machine's load): no other path, whose
+        // rows could differ
+        Err(Fail::Unsupported(r)) if r == crate::CANCELLED || general::timed_out(&r) => {
+            return unsupported(r);
+        }
         Err(e) => e,
     };
     let by_row = row_by_row(ctx, v, q);
