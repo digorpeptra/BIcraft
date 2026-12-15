@@ -58,6 +58,7 @@ pub mod cp {
     pub const CNTQRY: u16 = 0x2006;
     pub const CLSQRY: u16 = 0x2005;
     pub const RDBCMM: u16 = 0x200E;
+    pub const RDBRLLBCK: u16 = 0x200F;
     pub const PKGNAMCSN: u16 = 0x2113;
     pub const QRYBLKSZ: u16 = 0x2114;
     pub const MAXBLKEXT: u16 = 0x2141;

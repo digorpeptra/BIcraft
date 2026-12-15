@@ -24,6 +24,8 @@ bicraft-model.workspace = true
 bicraft-opc.workspace = true
 # `Access.Database` (`m::lib::access`)
 bicraft-access.workspace = true
+# `Odbc.DataSource` / `Odbc.Query` over SQLite files (`m::lib::odbc`)
+bicraft-sqlite.workspace = true
 # `RData.FromBinary` (`m::lib::rdata`)
 bicraft-rdata.workspace = true
 # `Parquet.Document` (`m::lib::parquet`)
@@ -49,6 +51,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
+# SQLite itself writes the databases `Odbc.DataSource` reads in tests (m/tests_sqlite.rs)
+rusqlite.workspace = true
 # the fuzz smoke test reads BICRAFT_FUZZ_* (tests/fuzz_smoke.rs)
 bicraft-env.workspace = true
 

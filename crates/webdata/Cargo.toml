@@ -15,6 +15,8 @@ fake-server = []
 
 [dependencies]
 bicraft-data.workspace = true
+# the dates of WebHDFS listings (milliseconds since 1970) as calendar dates (`hdfs.rs`)
+bicraft-locale.workspace = true
 serde_json.workspace = true
 # Blocking HTTP(S) client with rustls (ring) and the bundled Mozilla roots, the configuration
 # bicraft-databricks already uses: no async runtime, no OpenSSL. Licences: MIT/Apache-2.0 (ureq),

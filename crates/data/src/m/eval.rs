@@ -17,6 +17,7 @@ use super::value::{
 use crate::Error;
 
 mod prefix;
+mod shared;
 mod stream;
 
 pub(crate) const MS_PER_DAY: i64 = 86_400_000;
@@ -33,6 +34,12 @@ pub(crate) struct Frame {
     names: Vec<Rc<str>>,
     slots: Vec<RefCell<Slot>>,
     parent: Env,
+    /// The environment `Expression.Evaluate` was given (`shared`): a name it does not bind is
+    /// not looked up further (no enclosing scope, shared query or library name).
+    sealed: bool,
+    /// A scope with no names of its own, over the frame whose binding `hides` is being
+    /// initialized ([`Interp::initializer`]): a plain reference skips that binding.
+    hides: Option<usize>,
 }
 
 impl std::fmt::Debug for Frame {
@@ -87,6 +94,10 @@ pub(crate) struct Interp {
     compact_at: usize,
     globals: Env,
     lib: HashMap<&'static str, &'static lib::Builtin>,
+    /// `#shared` and `#sections` once built (`shared`): their fields never change during an
+    /// evaluation.
+    shared_record: Option<Value>,
+    sections_record: Option<Value>,
 }
 
 impl Drop for Interp {
@@ -188,6 +199,8 @@ impl Interp {
             compact_at: 1024,
             globals: None,
             lib: lib::table(),
+            shared_record: None,
+            sections_record: None,
         };
         if !shared.is_empty() {
             let (names, exprs): (Vec<_>, Vec<_>) = shared.into_iter().unzip();
@@ -198,6 +211,8 @@ impl Interp {
                     .map(|e| RefCell::new(Slot::Pending(e)))
                     .collect(),
                 parent: None,
+                sealed: false,
+                hides: None,
             });
             me.globals = Some(frame);
         }
@@ -266,6 +281,8 @@ impl Interp {
                 .map(|(_, e)| RefCell::new(Slot::Pending(e.clone())))
                 .collect(),
             parent: parent.clone(),
+            sealed: false,
+            hides: None,
         });
         if self.lazy_frames.len() >= self.compact_at {
             self.lazy_frames.retain(|w| w.strong_count() > 0);
@@ -290,7 +307,9 @@ impl Interp {
                     {
                         f.inherit(*carried);
                     }
-                    return v.clone().check();
+                    let v = v.clone();
+                    drop(slot);
+                    return self.resolve(v)?.check();
                 }
                 Slot::Busy => return expr_err("A cyclic reference was encountered during evaluation."),
                 Slot::Pending(e) => {
@@ -307,7 +326,8 @@ impl Interp {
             let shared = self.globals.as_ref().is_some_and(|g| Rc::ptr_eq(g, frame));
             f.enter(shared.then_some(name), name);
         }
-        let r = self.eval(&expr, &Some(frame.clone()));
+        let (expr, env) = Self::initializer(frame, i, &expr);
+        let r = self.eval(expr, &env);
         let carried = self.firewall.as_mut().map_or(0, |f| f.leave());
         let stored = Value::store(r)?;
         if let Ok(mut slot) = cell.try_borrow_mut() {
@@ -316,13 +336,56 @@ impl Interp {
         stored.check()
     }
 
-    fn lookup(&mut self, env: &Env, name: &str) -> Res<Value> {
-        let mut cur = env.clone();
-        while let Some(f) = cur {
-            if let Some(i) = f.names.iter().position(|n| &**n == name) {
-                return self.force(&f, i);
+    /// Binding `i` of `frame`'s initializer `expr`, and the scope it is evaluated in: the
+    /// frame, or for [`Expr::HidesOwnName`] a scope over it that hides binding `i` from plain
+    /// references (the M specification's exclusive identifier references).
+    fn initializer<'e>(frame: &Rc<Frame>, i: usize, expr: &'e Expr) -> (&'e Expr, Env) {
+        match expr {
+            Expr::HidesOwnName(inner) => {
+                let hiding = Frame {
+                    names: Vec::new(),
+                    slots: Vec::new(),
+                    parent: Some(Rc::clone(frame)),
+                    sealed: false,
+                    hides: Some(i),
+                };
+                (inner, Some(Rc::new(hiding)))
             }
+            e => (e, Some(Rc::clone(frame))),
+        }
+    }
+
+    /// The binding a reference to `name` from `env` reaches among the enclosing scopes (`@name`
+    /// when `inclusive`, which sees a binding being initialized): `Err(true)` when the search
+    /// stopped at Expression.Evaluate's environment, `Err(false)` when no scope binds it.
+    fn bound(env: &Env, name: &str, inclusive: bool) -> Result<(Rc<Frame>, usize), bool> {
+        let mut cur = env.clone();
+        let mut hidden = None;
+        while let Some(f) = cur {
+            if let Some(i) = f.names.iter().position(|n| &**n == name)
+                && (inclusive || hidden != Some(i))
+            {
+                return Ok((f, i));
+            }
+            if f.sealed {
+                return Err(true);
+            }
+            hidden = f.hides;
             cur = f.parent.clone();
+        }
+        Err(false)
+    }
+
+    fn lookup(&mut self, env: &Env, name: &str, inclusive: bool) -> Res<Value> {
+        match Self::bound(env, name, inclusive) {
+            Ok((f, i)) => return self.force(&f, i),
+            Err(true) if !name.starts_with('#') => return shared::not_in_environment(name),
+            Err(_) => {}
+        }
+        match name {
+            "#shared" => return self.shared_record(),
+            "#sections" => return self.sections_record(),
+            _ => {}
         }
         if let Some(g) = self.globals.clone()
             && let Some(i) = g.names.iter().position(|n| &**n == name)
@@ -346,8 +409,11 @@ impl Interp {
         if name.contains('.') || name.starts_with('#') {
             unsupported(format!("M function `{name}` is not supported by bicraft"))
         } else {
-            unsupported(format!(
-                "M name `{name}` is not defined (a reference to another query or parameter that was not supplied?)"
+            // Power BI Desktop 2.160.1233.0: a name nothing binds is an Expression.Error raised
+            // where it is read, so `try` catches it and a step that never reads it is fine
+            // (docs/formats/data-sources.md, *Names and scopes in Power BI Desktop*)
+            expr_err(format!(
+                "The import {name} matches no exports. Did you miss a module reference?"
             ))
         }
     }
@@ -356,14 +422,21 @@ impl Interp {
         self.enter()?;
         let r = self.eval_inner(e, env);
         self.depth = self.depth.saturating_sub(1);
-        r
+        // a query read through `#shared` or `#sections` (`Record.Field(#shared, "Q")`)
+        match r {
+            Ok(v @ Value::QueryRef(_)) => self.resolve(v),
+            r => r,
+        }
     }
 
     fn eval_inner(&mut self, e: &Expr, env: &Env) -> Res<Value> {
         self.tick(1)?;
         match e {
             Expr::Const(v) => Ok(v.clone()),
-            Expr::Ident(name) => self.lookup(env, name),
+            Expr::Ident(name) => self.lookup(env, name, false),
+            Expr::Inclusive(name) => self.lookup(env, name, true),
+            // a binding's own initializer is evaluated by `force`; anywhere else it is its value
+            Expr::HidesOwnName(e) => self.eval(e, env),
             Expr::Let(bindings, body) => {
                 let frame = self.lazy_frame(bindings, env);
                 self.eval(body, &Some(frame))
@@ -562,6 +635,10 @@ impl Interp {
                 }
             }
             Expr::NotImplemented => expr_err("Not Implemented"),
+            Expr::StepCycle => fatal(Error::Evaluation {
+                reason: "Expression.Error".into(),
+                message: "A cyclic reference was encountered during evaluation.".into(),
+            }),
         }
     }
 
@@ -669,6 +746,16 @@ impl Interp {
 
     fn call_inner(&mut self, func: &Func, mut args: Vec<Value>) -> Res<Value> {
         self.tick(1)?;
+        // a library function called back with a query read through `#shared` (`List.Transform`
+        // over its values): the function gets the query's value
+        if args.iter().any(|v| matches!(v, Value::QueryRef(_))) {
+            for a in &mut args {
+                if let Value::QueryRef(_) = a {
+                    let r = self.resolve(std::mem::replace(a, Value::Null));
+                    *a = Value::store(r)?;
+                }
+            }
+        }
         match func {
             Func::Closure { params, body, env } => {
                 let required = params.iter().filter(|p| !p.optional).count();
@@ -691,6 +778,8 @@ impl Interp {
                     names: params.iter().map(|p: &Param| p.name.clone()).collect(),
                     slots: args.into_iter().map(|v| RefCell::new(Slot::Done(v, 0))).collect(),
                     parent: env.clone(),
+                    sealed: false,
+                    hides: None,
                 });
                 self.eval(body, &Some(frame))
             }
@@ -718,6 +807,15 @@ impl Interp {
                 lib::call_native(self, n, args)
             }
             Func::Connector(name) => super::remote::open(self, name, &args),
+            Func::Library(name) => {
+                let f = self.lookup(&None, name, false)?;
+                if let Value::Function(g) = &f
+                    && let Func::Library(_) = &**g
+                {
+                    return unsupported(format!("M function `{name}` is not supported by bicraft"));
+                }
+                self.call(&f, args)
+            }
         }
     }
 
@@ -733,6 +831,7 @@ impl Interp {
                 ) => t.ext().sig.map_or(0, |s| s.params.len()),
                 Func::Native(_) => 1,
                 Func::Connector(_) => 3,
+                Func::Library(_) => 0,
             },
             _ => 0,
         }
@@ -1209,7 +1308,31 @@ pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
                     .zip(y.rows.iter())
                     .all(|(p, q)| p.iter().zip(q.iter()).all(|(c, d)| values_equal(c, d)))
         }
-        (V::Function(x), V::Function(y)) => Rc::ptr_eq(x, y),
+        // a library function equals itself however it was reached (`Text.Upper = #shared[Text.Upper]`)
+        (V::Function(x), V::Function(y)) => {
+            Rc::ptr_eq(x, y)
+                || match (&**x, &**y) {
+                    (Func::Builtin(a), Func::Builtin(b)) => std::ptr::eq(*a, *b),
+                    (Func::Library(a), Func::Library(b)) | (Func::Connector(a), Func::Connector(b)) => a == b,
+                    _ => false,
+                }
+        }
+        (V::Type(x), V::Type(y)) => types_equal(x, y),
+        _ => false,
+    }
+}
+
+/// Type equality as Power BI Desktop 2.160.1233.0 answered it: primitive types are equal when
+/// their kind, nullability and facet are (`type text = type text`, `Value.Type(1) =
+/// Value.Type(2)`); a function's type equals the type of the same function only
+/// (`Value.Type(Text.Upper) = Value.Type(Text.Upper)`, not `Value.Type(Text.Lower)` nor a second
+/// function type written the same); other types are never equal (not compared with Desktop).
+fn types_equal(a: &MType, b: &MType) -> bool {
+    match (&a.ext, &b.ext, &a.fields, &b.fields) {
+        (None, None, None, None) => a.kind == b.kind && a.nullable == b.nullable && a.facet == b.facet,
+        (Some(x), Some(y), None, None) => {
+            a.kind == Kind::Function && b.kind == Kind::Function && x.sig.is_some() && Rc::ptr_eq(x, y)
+        }
         _ => false,
     }
 }

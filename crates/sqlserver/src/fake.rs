@@ -11,7 +11,9 @@ use std::thread::JoinHandle;
 
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
-use crate::login::{ENCRYPT_ON, unscramble};
+use crate::login::unscramble;
+/// The `PRELOGIN` encryption values of [`Script::encryption`].
+pub use crate::login::{ENCRYPT_NOT_SUP, ENCRYPT_OFF, ENCRYPT_ON, ENCRYPT_REQ};
 use crate::packet::{self, LOGIN7, PRELOGIN, REPLY, SQL_BATCH};
 use crate::wire::utf16;
 
@@ -54,7 +56,8 @@ pub struct Script {
     /// Never answer a liveness check: the connection stays open and silent, as a server that
     /// stopped answering without closing it.
     pub silent_checks: bool,
-    /// The `PRELOGIN` encryption answer (`ENCRYPT_ON` by default).
+    /// The `PRELOGIN` encryption answer (`ENCRYPT_ON` by default); `ENCRYPT_OFF`: a server that
+    /// does not force encryption, answering what the client asks (all, the login only or no TLS).
     pub encryption: u8,
     pub answer: Answer,
 }
@@ -297,14 +300,31 @@ fn windows_login<S: io::Read + io::Write>(
 }
 
 fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<Seen>) -> io::Result<()> {
-    read_message(&mut tcp, &[PRELOGIN])?;
+    let hello = read_message(&mut tcp, &[PRELOGIN])?;
+    // ENCRYPT_ON or ENCRYPT_REQ: every byte after `PRELOGIN` goes through TLS. ENCRYPT_OFF: a
+    // server that does not force encryption answers what the client asked ([MS-TDS] 2.2.6.5):
+    // ON (all through TLS), OFF (only `LOGIN7` through TLS) or NOT_SUP (nothing through TLS), as
+    // Power BI Desktop's unencrypted retry asks (docs/formats/desktop-connectors.md).
+    let asked = crate::login::prelogin_encryption(&hello).unwrap_or(ENCRYPT_ON);
+    let answer = match script.encryption {
+        ENCRYPT_OFF => match asked {
+            ENCRYPT_ON | ENCRYPT_REQ => ENCRYPT_ON,
+            ENCRYPT_NOT_SUP => ENCRYPT_NOT_SUP,
+            _ => ENCRYPT_OFF,
+        },
+        other => other,
+    };
     packet::write_message(
         &mut tcp,
         REPLY,
-        &prelogin_answer(script.encryption, script.token.is_some()),
+        &prelogin_answer(answer, script.token.is_some()),
         4096,
     )?;
-    if script.encryption != ENCRYPT_ON && script.encryption != crate::login::ENCRYPT_REQ {
+    if answer == ENCRYPT_NOT_SUP && script.encryption == ENCRYPT_OFF {
+        let login = read_message(&mut tcp, &[LOGIN7])?;
+        return session(&mut tcp, &login, script, seen);
+    }
+    if answer != ENCRYPT_ON && answer != ENCRYPT_REQ && answer != ENCRYPT_OFF {
         return Ok(());
     }
     let mut conn = ServerConnection::new(tls).map_err(other)?;
@@ -325,7 +345,22 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
     }
     let mut s = StreamOwned::new(conn, tcp);
     let login = read_message(&mut s, &[LOGIN7])?;
-    let l = parse_login(&login).ok_or_else(|| other("malformed LOGIN7"))?;
+    if answer == ENCRYPT_OFF {
+        // only the login went through TLS: the rest is plain TDS
+        let (_, mut tcp) = s.into_parts();
+        return session(&mut tcp, &login, script, seen);
+    }
+    session(&mut s, &login, script, seen)
+}
+
+/// The sign-in of the `LOGIN7` payload `login`, then the batches, on `s`.
+fn session<S: io::Read + io::Write>(
+    s: &mut S,
+    login: &[u8],
+    script: &Script,
+    seen: &Mutex<Seen>,
+) -> io::Result<()> {
+    let l = parse_login(login).ok_or_else(|| other("malformed LOGIN7"))?;
     if let Ok(mut g) = seen.lock() {
         g.logins.push((l.user.clone(), l.database.clone()));
     }
@@ -343,7 +378,7 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
             )
         }
         (None, Some(first)) => match &script.windows {
-            Some(w) => match windows_login(&mut s, w, first)? {
+            Some(w) => match windows_login(s, w, first)? {
                 Some(identity) => (true, format!("windows {identity}"), identity),
                 None => (false, String::new(), String::new()),
             },
@@ -361,7 +396,7 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
     if !accepted {
         let mut t = tok::error(18456, 14, &format!("Login failed for user '{shown}'."));
         t.extend_from_slice(&tok::done_error());
-        return packet::write_message(&mut s, REPLY, &t, 4096);
+        return packet::write_message(s, REPLY, &t, 4096);
     }
     let mut t = tok::envchange_database("master");
     if l.fedauth.is_some() {
@@ -370,14 +405,14 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
     }
     t.extend_from_slice(&tok::loginack());
     t.extend_from_slice(&tok::done(0));
-    packet::write_message(&mut s, REPLY, &t, 4096)?;
+    packet::write_message(s, REPLY, &t, 4096)?;
     let mut answered = 0usize;
     loop {
         if script.close_after.is_some_and(|n| answered >= n) {
             // the server ends the idle connection: the client sees it closed
             return Ok(());
         }
-        let batch = read_message(&mut s, &[SQL_BATCH])?;
+        let batch = read_message(s, &[SQL_BATCH])?;
         let headers = batch
             .get(..4)
             .and_then(|h| <[u8; 4]>::try_from(h).ok())
@@ -389,13 +424,13 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
             }
             if script.silent_checks {
                 // as a server that stopped answering: read what the client sends, until it closes
-                let _ = io::copy(&mut s, &mut io::sink());
+                let _ = io::copy(s, &mut io::sink());
                 return Ok(());
             }
             let mut t = tok::columns(&[("", &[0x38])]);
             t.extend_from_slice(&tok::row(&[&1i32.to_le_bytes()]));
             t.extend_from_slice(&tok::done(1));
-            packet::write_message(&mut s, REPLY, &t, 4096)?;
+            packet::write_message(s, REPLY, &t, 4096)?;
             continue;
         }
         if let Ok(mut g) = seen.lock() {
@@ -413,7 +448,7 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
                 t
             }
         };
-        packet::write_message(&mut s, REPLY, &reply, 4096)?;
+        packet::write_message(s, REPLY, &reply, 4096)?;
     }
 }
 

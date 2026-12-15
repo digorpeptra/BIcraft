@@ -419,6 +419,10 @@ pub(crate) enum Func {
     Native(Native),
     /// A function of an allowed connector (`crate::connect`), by its M name.
     Connector(Rc<str>),
+    /// A library name `#shared` lists that the evaluator has no function for (`eval::shared`):
+    /// calling it resolves the name as a reference written in a query does (an allowed connector
+    /// runs; otherwise that reference's error).
+    Library(Rc<str>),
 }
 
 /// A file `Folder.Files` / `Folder.Contents` lists: read only when its content is used.
@@ -623,6 +627,11 @@ pub(crate) enum Value {
     Remote(Rc<super::remote::Remote>),
     /// A table read on first use ([`LazyTable`]).
     Lazy(Rc<LazyTable>),
+    /// A document query read through `#shared` or `#sections` (`eval::shared`), by its index
+    /// among the evaluation's shared queries: evaluated when first read, in the same slot as a
+    /// reference to it by name. The evaluator reads it before an expression's value or a
+    /// function's argument is used, so only records, lists and tables hold one.
+    QueryRef(usize),
 }
 
 impl Value {
@@ -704,6 +713,7 @@ impl Value {
             Value::Function(_) => Kind::Function,
             Value::Type(_) => Kind::Type,
             Value::Error(_) => Kind::None,
+            Value::QueryRef(_) => Kind::Any,
         }
     }
 

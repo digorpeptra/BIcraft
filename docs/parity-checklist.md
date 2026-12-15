@@ -82,7 +82,7 @@ Open P0 authoring items: Refresh from databases and online services (SQL Server,
 
 Open P0 viewer items in the app: none.
 
-**Desktop UI inventory** (183 groups, 1615 controls read in Desktop, 127 of them out of scope): of the 1488 in-scope controls, 613 sit in groups BIcraft has done, 683 partial, 192 missing; **coverage 64%** (done 1, partial 0.5, weighted by controls).
+**Desktop UI inventory** (183 groups, 1615 controls read in Desktop, 127 of them out of scope): of the 1488 in-scope controls, 615 sit in groups BIcraft has done, 681 partial, 192 missing; **coverage 64%** (done 1, partial 0.5, weighted by controls).
 
 | Surface | Groups | Controls | Done | Partial | Missing | Out of scope | Coverage |
 |---|---|---|---|---|---|---|---|
@@ -94,7 +94,7 @@ Open P0 viewer items in the app: none.
 | TMDL view | 3 | 21 | 14 | 7 | 0 | 0 | 83% |
 | Chrome | 4 | 21 | 19 | 0 | 0 | 2 | 100% |
 | Menus | 8 | 87 | 0 | 87 | 0 | 0 | 50% |
-| File view | 9 | 36 | 4 | 29 | 0 | 3 | 56% |
+| File view | 9 | 36 | 6 | 27 | 0 | 3 | 59% |
 | Panes | 29 | 420 | 296 | 109 | 0 | 15 | 87% |
 | Dialogs | 41 | 480 | 56 | 170 | 185 | 69 | 34% |
 | Power Query | 22 | 151 | 36 | 102 | 0 | 13 | 63% |
@@ -178,7 +178,7 @@ command reached only through a form is **P**.
 | Files | Save as a project (PBIP: TMDL or TMSL, PBIR) | P1 | D | `file.save_as`, `file.convert`, `project.new` | yes (File view) |
 | Files | Upgrade a legacy report layout to PBIR | P2 | D | `file.save_as`, `file.convert` | yes (File view) |
 | Files | Import an Excel Power Pivot workbook | P2 | P | `file.open` (`.xlsx`, `.xlsm`; then `file.save_as`, `file.convert`; checked on a workbook Excel 16.0 saved; connections, calculated columns and hierarchies from Excel not yet, G100) | yes (File view, Ctrl+O) |
-| Files | Options dialog: the global and current-file settings (data load, regional settings, privacy, auto recovery, semantic model settings, query reduction, report settings) | P1 | P | `report.settings` (the Report settings section), `report.query_reduction`, `model.set {culture}` (Regional settings: the model culture from the cultures BIcraft formats with); Save automatically and the auto-recovery journal (window preferences, docs/recovery.md); Data load (type detection for Get data, a window preference; auto date/time, `model.set_annotation`), Privacy (the Data source settings dialog; levels recorded, not applied), Semantic model (discourage implicit measures, `model.set`); the load options and global pages BIcraft has no state for are listed as not applied, with the reason (G106) | yes (File › Options and settings: Regional settings, Data load, Privacy, Semantic model, Report settings, Query reduction, Save automatically, Global options) |
+| Files | Options dialog: the global and current-file settings (data load, regional settings, privacy, auto recovery, semantic model settings, query reduction, report settings) | P1 | P | a modal dialog arranged as Desktop 2.160's (GLOBAL and CURRENT FILE pages, changes applied by OK, a search box of BIcraft's own, 2026-12-14); `report.settings` (the Report settings page, Export data, the default locale for format strings), `report.query_reduction`, `model.set {culture}` (Regional settings: the model culture from the cultures BIcraft formats with); Save automatically and the auto-recovery journal (window preferences, docs/recovery.md); Data load (type detection for Get data, a window preference; auto date/time, `model.set_annotation`), Privacy (the Data source settings dialog; levels applied by the privacy firewall), Semantic model (discourage implicit measures, `model.set`); the load options and global pages BIcraft has no state for are listed as not applied, with the reason (G106) | yes (File › Options and settings: Regional settings, Data load, Privacy, Semantic model, Report settings, Query reduction, Save automatically, Global options) |
 | Pages | Add, duplicate, remove, rename, reorder pages; set the opening page | P0 | D | `page.add`, `page.remove`, `page.rename`, `page.move`, `page.set_active`; duplicate is `report.extract` then `report.apply` | yes (page tabs) |
 | Pages | Hide a page; page size and display option | P1 | D | `page.add {width, height, display_option}`, `page.set_type {hidden, width, height}` | yes (page tabs, form) |
 | Pages | Page background and wallpaper | P1 | D | `page.format {background_*, wallpaper_*, size, vertical_alignment}` (colour, transparency, image, fit) | yes (Report › Page format window) |
@@ -463,7 +463,7 @@ Publish, Share and sign-in (they need an account).
 | File view | Get data list: Excel workbook, Power BI semantic models, dataflows, SQL Server, Analysis Services, Text/CSV, web, OData feed, blank query, template apps, more | 11 | P | Get data; Refresh from databases (P) · user's own; semantic models, dataflows and template apps closed (Microsoft cloud/Fabric) · Home › Data › Get data (misplaced: not in File) · G58 |
 | File view | Import: Power BI template, visual from a file, visual from the visual store, Excel workbook contents | 4 | P | Open; Custom visuals; the store out of scope; Power Pivot import (P) · none; the store closed (visual store) · File › Import, Insert › Visuals (placed) · G58, G80, G100 |
 | File view | Export: PDF (export as a template no longer shown in 2.160) | 1 | D | Export to PDF · none · File › Export (placed) |
-| File view | Options and settings: options, data source settings | 2 | P | Options dialog (P); Data source settings · none · File › Options, Home › Queries (placed) · G106 |
+| File view | Options and settings: options, data source settings | 2 | D | Options dialog (D: a modal dialog with Desktop's page list, OK and Cancel, 2026-12-14); Data source settings · none · File › Options and settings (both entries), Home › Queries (placed) · G106 |
 | File view | About | 1 | D | Licences page · none · File › About (placed) |
 | Panes | Visualizations › Build: about 44 visual types (new or changed: goals (preview), Gantt (preview), image, ArcGIS, Power Apps, Power Automate, paginated report; the Q&A visual and the multi-row card left the gallery), all visual types, get more visuals | 46 | P | Visuals rows (AI visuals, Gantt P; service visuals out of scope) · none; ArcGIS, Power Apps, Power Automate, paginated report and goals closed · Build pane gallery, Visual tab › Type (placed) · G33, G34, G99 |
 | Panes | Visualizations › Theme tab (new in 2.160): update the theme from this visual, theme settings, colours, text, visual properties, page, filter pane, filter cards | 8 | P | Themes rows (customize the current theme) · none · Design › Themes › Customize (misplaced: a pane tab) · G128 |

@@ -849,3 +849,43 @@ fn informix_navigation_loads_and_folds_in_its_sql() {
     // Db2's SQL is refused by the Informix fake
     assert!(fake::not_informix(FOLDED) && !fake::not_informix(IFX_FOLDED));
 }
+
+/// A request DSS of `object`, then its single reply's objects.
+fn exchange(io: &mut std::net::TcpStream, corr: u16, object: Vec<u8>) -> Vec<(u16, Vec<u8>)> {
+    use std::io::Write;
+    io.write_all(&ddm::frame(dss::REQUEST, 0, corr, &object)).unwrap();
+    let d = ddm::read_dss(io, 1 << 20).unwrap();
+    assert_eq!(d.corr, corr);
+    ddm::objects(&d.data)
+        .unwrap()
+        .into_iter()
+        .map(|(c, b)| (c, b.to_vec()))
+        .collect()
+}
+
+/// Without TLS, the fake speaks DRDA on the bare connection, and it ends a unit of work rolled
+/// back (`RDBRLLBCK`, which Power BI Desktop's Db2 client sends after its sign-in,
+/// docs/formats/desktop-connectors.md) with `ENDUOWRM` and a rolled-back disposition.
+#[test]
+fn a_plain_fake_answers_a_rollback() {
+    let srv = fake::start(Script {
+        tls: false,
+        ..script()
+    })
+    .unwrap();
+    let mut io = std::net::TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+    io.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let excsat = Ddm::new(cp::EXCSAT).encode();
+    assert_eq!(exchange(&mut io, 1, excsat)[0].0, cp::EXCSATRD);
+    let reply = exchange(&mut io, 2, Ddm::new(cp::RDBRLLBCK).encode());
+    let (code, data) = &reply[0];
+    assert_eq!(*code, cp::ENDUOWRM);
+    let disposition = ddm::objects(data)
+        .unwrap()
+        .into_iter()
+        .find(|(c, _)| *c == 0x2115)
+        .map(|(_, b)| b.to_vec());
+    assert_eq!(disposition, Some(vec![2]), "rolled back");
+    assert_eq!(srv.seen().rollbacks, 1);
+    assert!(srv.seen().unsupported.is_empty());
+}

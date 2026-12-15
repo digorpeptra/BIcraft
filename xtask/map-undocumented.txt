@@ -642,7 +642,6 @@ no-role crates/ui/src/pq_deps.rs
 no-role crates/ui/src/pq_editor.rs
 no-role crates/ui/src/pq_tabs.rs
 no-role crates/ui/src/prefs.rs
-no-role crates/ui/src/privacy_options.rs
 no-role crates/ui/src/props_pane.rs
 no-role crates/ui/src/quick_dialog.rs
 no-role crates/ui/src/recovery.rs

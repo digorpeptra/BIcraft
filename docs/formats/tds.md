@@ -93,6 +93,39 @@ these services need is already the connector's behaviour:
 **No real Azure service was tried**: the three entries are tested against the scripted server
 (`the_azure_sql_entries_write_sql_database_and_read_rows` in `crates/ui`).
 
+## Dataverse (2026-12-14, G21)
+
+**Sources.** Microsoft Learn: the Power Query connector page "Dataverse"
+(`power-query/connectors/dataverse`, updated 2026-12-02), "Use SQL to query data"
+(`power-apps/developer/data-platform/dataverse-sql-query`, 2026-06-02) and "How Dataverse SQL
+differs from Transact-SQL" (`…/how-dataverse-sql-differs-from-transact-sql`, 2026-02-28).
+
+The Dataverse connector's function is `CommonDataService.Database(server, options)`: `server` the
+environment's domain (`<org>.crm.dynamics.com`, typed without `https://` or the trailing `/`),
+optional (without it Desktop lists the environments the user can reach), and one documented
+option, `CreateNavigationProperties` (relationship columns). The environment answers TDS on
+port 1433 (5558 when 1433 is blocked, written `<org>.crm.dynamics.com,5558`), read-only,
+Microsoft Entra ID only; SQL Server and Windows logins fail. Native queries go through
+`Value.NativeQuery(Source, query, null, [EnableFolding=true])`.
+
+BIcraft runs it in the SQL Server connector (`allow_connectors: ["sqlserver"]`):
+
+| Need | In BIcraft |
+|---|---|
+| Server | the environment's domain, optionally `,port`; logged in to the environment's default database (`LOGIN7` with no database). Without a server, the function is refused: listing environments needs the Power Platform service, which BIcraft does not call. A `https://` address, an instance name or another option than `CreateNavigationProperties` (which changes nothing: BIcraft adds no relationship columns) is refused |
+| Sign-in | only a Microsoft Entra access token (`FEDAUTH`): a stored login, a Windows account or the environment variables' login is refused before any connection. `source.sign_in {kind: sqlserver, server}` asks for a token whose resource is the environment's own URL (`https://<org>.crm[N].dynamics.com/.default`; Azure SQL's resource for other servers); without a sign-in, the error says to sign in |
+| Navigation | the flat list of the SQL Server connector over `sys.objects` and `sys.schemas`: Dataverse's tables are in `dbo`, so each is named by its logical name alone; each item's `m` is `CommonDataService.Database(server){[Schema="dbo",Item=…]}[Data]` (`source.navigate {kind: dataverse, server}`) |
+| Folding | the SQL Server connector's `SELECT` (columns, filter, sort, `TOP`, groupings, joins): Learn lists all of these in Dataverse's SQL |
+| Native query | checked before it is sent: it must start with `SELECT` or `DECLARE`, and no word outside its literals, quoted names and comments may be one Learn lists as refused: DML (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `SELECT … INTO`), DDL, DCL, transactions, procedures (`EXEC`), control of flow, `WITH` (common table expressions, hints), `OPTION`, `OVER`, `ROLLUP`, `CUBE`, grouping sets, `FREETEXT`, `AT TIME ZONE` (`sql::dataverse_refusal`) |
+| Relationships | not read: Dataverse's SQL refuses the metadata functions, so `Tables.GetRelationships` finds none |
+
+**No real Dataverse environment was tried**: the connector is tested against the scripted
+server taking tokens (`dataverse_signs_in_with_entra_only_and_reads_its_tables` in
+`tests/fake_tds.rs`, `dataverse_lists_and_previews_its_tables_after_an_entra_sign_in_only` in
+the engine's tests). Whether the environment answers the `sys.objects` listing, the token
+resource and the type mapping of Dataverse's own column types (choice, lookup, owner) are
+unverified. The legacy connector (`Cds.Entities`, over the OData Web API) is not run.
+
 ## Navigation
 
 `Sql.Database(server, database)` is a navigation table of the database's user tables and views
@@ -100,7 +133,7 @@ these services need is already the connector's behaviour:
 
 | Column | Value |
 |---|---|
-| `Name` | `schema.item` |
+| `Name` | `schema.item`, the item alone in `dbo` |
 | `Data` | the table (lazy) |
 | `Schema`, `Item` | the schema and the object name |
 | `Kind` | `Table` or `View` |
@@ -121,8 +154,13 @@ in
     dbo_Orders
 ```
 
-These shapes are BIcraft's own reading of the M reference; they were not compared with a query
-Desktop wrote against a real server.
+Desktop 2.160.1233.0 wrote this query, and showed `dbo`'s items without their schema, against
+BIcraft's scripted server ([desktop-connectors.md](desktop-connectors.md), 2026-12-14); no real
+server was involved. Desktop's own driver signed in, listed, previewed and loaded once the fake
+answered its version query with four columns and took its login-only encryption
+(`PRELOGIN` `ENCRYPT_OFF`: TLS around `LOGIN7`, the session in clear text), which Desktop asks
+for after the user agrees to connect without encryption. BIcraft's client still always encrypts
+the whole session.
 
 ## Query folding
 
@@ -185,6 +223,8 @@ are connector errors. Readers of the token stream are fuzzed (`tds_tokens`,
   identity or a password (only the interactive sign-in); `MultiSubnetFailover`, `MaxDegreeOfParallelism` and the
   other options listed in `IGNORED_OPTIONS` are accepted and change nothing.
 - `Sql.Databases` is not offered by the Get data gallery (M only).
+- Dataverse: no environment list without a server, no Dataverse (legacy) `Cds.Entities`, never
+  run against a real environment (*Dataverse*).
 - Never run against a real SQL Server or Azure SQL: the TLS-in-PRELOGIN handshake, routing and
   the Browser lookup are tested against our scripted server only.
   `BICRAFT_SQLSERVER_TEST_SERVER` (with the user and password variables) runs one opt-in test

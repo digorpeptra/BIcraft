@@ -194,6 +194,9 @@ pub struct Script {
     /// Never end a query (a hostile server): its rows without the end, then an empty query block
     /// for each `CNTQRY`.
     pub endless: bool,
+    /// Run the TLS handshake first, else speak DRDA on the bare connection (a listener without
+    /// TLS, the port Db2's and Informix's DRDA listeners use by default).
+    pub tls: bool,
     pub answer: Answer,
 }
 
@@ -212,6 +215,7 @@ impl Script {
             implicit_close: true,
             informix: false,
             endless: false,
+            tls: true,
             answer,
         }
     }
@@ -260,6 +264,10 @@ pub struct Seen {
     pub continues: usize,
     pub closes: usize,
     pub commits: usize,
+    /// `RDBRLLBCK` commands (a client resetting its unit of work).
+    pub rollbacks: usize,
+    /// The code points of the commands it answered as not supported (`CMDNSPRM`).
+    pub unsupported: Vec<u16>,
 }
 
 /// A running fake server; it stops with the test process.
@@ -565,9 +573,16 @@ struct Open {
 }
 
 fn serve(tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<Seen>) -> io::Result<()> {
-    let conn = ServerConnection::new(tls).map_err(other)?;
-    let mut stream = StreamOwned::new(conn, tcp);
-    let io: &mut dyn Io = &mut stream;
+    let mut plain;
+    let mut stream;
+    let io: &mut dyn Io = if script.tls {
+        let conn = ServerConnection::new(tls).map_err(other)?;
+        stream = StreamOwned::new(conn, tcp);
+        &mut stream
+    } else {
+        plain = tcp;
+        &mut plain
+    };
     let little = script.little;
     let ddm_s = |t: &str| -> Vec<u8> {
         if script.unicode {
@@ -778,8 +793,15 @@ fn serve(tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<S
                     send(io, corr, &[(true, ca.encode())])?;
                 }
             }
-            cp::RDBCMM => {
-                note(seen, |s| s.commits += 1);
+            cp::RDBCMM | cp::RDBRLLBCK => {
+                // the unit of work's disposition (UOWDSP): 1 committed, 2 rolled back
+                let disposition = if command == cp::RDBCMM {
+                    note(seen, |s| s.commits += 1);
+                    1
+                } else {
+                    note(seen, |s| s.rollbacks += 1);
+                    2
+                };
                 let ca = Ddm {
                     cp: cp::SQLCARD,
                     data: vec![0xFF],
@@ -788,12 +810,13 @@ fn serve(tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<S
                     io,
                     corr,
                     &[
-                        (false, rm(cp::ENDUOWRM, 4).u8(0x2115, 1).encode()),
+                        (false, rm(cp::ENDUOWRM, 4).u8(0x2115, disposition).encode()),
                         (true, ca.encode()),
                     ],
                 )?;
             }
             _ => {
+                note(seen, |s| s.unsupported.push(command));
                 send(io, corr, &[(false, rm(cp::CMDNSPRM, 8).encode())])?;
             }
         }

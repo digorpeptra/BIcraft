@@ -1,0 +1,45 @@
+{
+  "source": "Power BI Desktop 2.160.1233.0 (Store), 2026-12-14: Get data › connector › Navigator against BIcraft's scripted servers on 127.0.0.1 (cargo xtask fake-serve, synthetic catalogue), one table checked and loaded, the report saved and its partition M read; the Navigator's items as it drew them (spark_hierarchical: its folders, one per database, and their items). See docs/formats/desktop-connectors.md.",
+  "connectors": {
+    "postgresql": {
+      "server": "127.0.0.1:18001",
+      "items": [["public.v_sales", "View"], ["public.sales", "Table"]],
+      "loaded": "public sales",
+      "m": "let\n    Source = PostgreSQL.Database(\"127.0.0.1:18001\", \"shop\"),\n    public_sales = Source{[Schema=\"public\",Item=\"sales\"]}[Data]\nin\n    public_sales"
+    },
+    "sqlserver": {
+      "server": "127.0.0.1,18002",
+      "items": [["sales", "Table"], ["v_sales", "View"], ["ops.events", "Table"]],
+      "loaded": "sales",
+      "m": "let\n    Source = Sql.Database(\"127.0.0.1,18002\", \"shop\"),\n    dbo_sales = Source{[Schema=\"dbo\",Item=\"sales\"]}[Data]\nin\n    dbo_sales"
+    },
+    "spark": {
+      "server": "127.0.0.1:18004",
+      "items": [["v_sales", "View"], ["ops.events", "Table"], ["sales", "Table"]],
+      "loaded": "sales",
+      "m": "let\n    Source = ApacheSpark.Tables(\"127.0.0.1:18004\", 0, [BatchSize=null, HierarchicalNavigation=null, Implementation=null]),\n    default_sales = Source{[Schema=\"default\",Item=\"sales\"]}[Data]\nin\n    default_sales"
+    },
+    "spark_http": {
+      "server": "http://127.0.0.1:18005/cliservice",
+      "items": [["v_sales", "View"], ["ops.events", "Table"], ["sales", "Table"]],
+      "loaded": "sales",
+      "m": "let\n    Source = ApacheSpark.Tables(\"http://127.0.0.1:18005/cliservice\", 2, [BatchSize=null, HierarchicalNavigation=null, Implementation=null]),\n    default_sales = Source{[Schema=\"default\",Item=\"sales\"]}[Data]\nin\n    default_sales"
+    },
+    "spark_hierarchical": {
+      "server": "127.0.0.1:18016",
+      "folders": {
+        "default": [["v_sales", "View"], ["sales", "Table"]],
+        "global_temp": [],
+        "ops": [["events", "Table"]]
+      },
+      "loaded": "sales",
+      "m": "let\n    Source = ApacheSpark.Tables(\"127.0.0.1:18016\", 0, [BatchSize=null, HierarchicalNavigation=true, Implementation=null]),\n    default_Schema = Source{[Name=\"default\",Kind=\"Schema\"]}[Data],\n    sales_Table = default_Schema{[Name=\"sales\",Kind=\"Table\"]}[Data]\nin\n    sales_Table"
+    },
+    "impala": {
+      "server": "127.0.0.1:18006",
+      "items": [["default", "Schema"], ["ops", "Schema"], ["v_sales", "View"], ["sales", "Table"]],
+      "loaded": "sales",
+      "m": "let\n    Source = Impala.Database(\"127.0.0.1:18006\", [Implementation=null, ConnectionTimeout=null, CommandTimeout=null]),\n    default_Schema = Source{[Name=\"default\",Kind=\"Schema\"]}[Data],\n    sales_Table = default_Schema{[Name=\"sales\",Kind=\"Table\"]}[Data]\nin\n    sales_Table"
+    }
+  }
+}

@@ -52,6 +52,7 @@ mod wire;
 pub use wire::{ColumnChunk, ColumnChunks, Handed, ValueWriter};
 mod xml;
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 pub use catalog::{LibraryName, identifier, library_name};
@@ -121,7 +122,7 @@ pub fn source_keys(expressions: &[String], opts: &SourceOptions) -> Result<(Vec<
     on_eval_thread(move || {
         let mut shared = Vec::with_capacity(opts.shared.len());
         for (name, text) in &opts.shared {
-            let e = parser::parse(text, &opts.limits)?;
+            let e = parse_shared(name, text, &opts.limits)?;
             shared.push((Rc::<str>::from(name.as_str()), Rc::new(e)));
         }
         let mut interp = eval::Interp::new(&opts, shared);
@@ -444,13 +445,182 @@ fn evaluate(expression: &str, opts: &SourceOptions) -> Result<TableData, Error> 
 type Parsed = (ast::Expr, Vec<(Rc<str>, Rc<ast::Expr>)>);
 
 fn parsed(expression: &str, opts: &SourceOptions) -> Result<Parsed, Error> {
-    let main = parser::parse(expression, &opts.limits)?;
+    let main = mark_step_cycles(parser::parse(expression, &opts.limits)?);
     let mut shared = Vec::with_capacity(opts.shared.len());
     for (name, text) in &opts.shared {
-        let e = parser::parse(text, &opts.limits)?;
+        let e = mark_step_cycles(parse_shared(name, text, &opts.limits)?);
         shared.push((Rc::<str>::from(name.as_str()), Rc::new(e)));
     }
+    unnamed_as_null(&main, &mut shared);
     Ok((main, shared))
+}
+
+/// The shared queries `main` never names, directly or through the queries it names, as null:
+/// Power BI Desktop 2.160.1233.0's refresh gives them, read through `#shared`, `#sections` or an
+/// environment record built from them, as null fields (their names stay listed).
+fn unnamed_as_null(main: &ast::Expr, shared: &mut [(Rc<str>, Rc<ast::Expr>)]) {
+    let mut named = vec![false; shared.len()];
+    let mut todo: Vec<Vec<check::Reference>> = vec![check::free_references(main, &[])];
+    while let Some(refs) = todo.pop() {
+        for r in refs {
+            // the first query of that name, as a reference by name finds it
+            let hit = shared.iter().position(|(n, _)| **n == *r.name);
+            if let Some(i) = hit
+                && let Some(seen) = named.get_mut(i)
+                && !*seen
+            {
+                *seen = true;
+                if let Some((_, e)) = shared.get(i) {
+                    todo.push(check::free_references(e, &[]));
+                }
+            }
+        }
+    }
+    for ((_, e), named) in shared.iter_mut().zip(named) {
+        if !named {
+            *e = Rc::new(ast::Expr::Const(Value::Null));
+        }
+    }
+}
+
+/// `e` with each step of its outermost `let` that lies on a cycle of two or more steps (one names
+/// another that names it back, through functions too, with `@` or not) made an
+/// [`ast::Expr::StepCycle`]: Power BI Desktop 2.160.1233.0 fails a query reading such a step with
+/// the cyclic-reference error, which a `try` in another step does not catch, while the same
+/// functions in a nested `let` or a record call each other freely (docs/formats/data-sources.md,
+/// *Names and scopes in Power BI Desktop*). A step naming only itself is not a cycle here.
+fn mark_step_cycles(e: ast::Expr) -> ast::Expr {
+    let ast::Expr::Let(bindings, body) = e else {
+        return e;
+    };
+    let index: HashMap<&str, usize> = bindings
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, (n, _))| (&**n, i))
+        .collect();
+    let deps: Vec<Vec<usize>> = bindings
+        .iter()
+        .enumerate()
+        .map(|(i, (_, x))| {
+            let mut d: Vec<usize> = check::free_references(x, &[])
+                .iter()
+                .filter_map(|r| index.get(r.name.as_str()).copied())
+                .filter(|&j| j != i)
+                .collect();
+            d.sort_unstable();
+            d.dedup();
+            d
+        })
+        .collect();
+    let cyclic = in_cycles(&deps);
+    if !cyclic.iter().any(|&c| c) {
+        return ast::Expr::Let(bindings, body);
+    }
+    let marked: Vec<(Rc<str>, Rc<ast::Expr>)> = bindings
+        .iter()
+        .zip(cyclic)
+        .map(|((n, x), c)| {
+            let x = if c {
+                Rc::new(ast::Expr::StepCycle)
+            } else {
+                Rc::clone(x)
+            };
+            (Rc::clone(n), x)
+        })
+        .collect();
+    ast::Expr::Let(Rc::new(marked), body)
+}
+
+/// Which nodes of the graph `deps` (each node's successors) lie in a strongly connected component
+/// of two or more nodes (Tarjan's algorithm with an explicit stack: no recursion).
+fn in_cycles(deps: &[Vec<usize>]) -> Vec<bool> {
+    let n = deps.len();
+    let mut index = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut out = vec![false; n];
+    let mut next = 0usize;
+    for root in 0..n {
+        if index.get(root) != Some(&usize::MAX) {
+            continue;
+        }
+        // (node, position of the next successor to visit)
+        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+        while let Some(&mut (v, ref mut at)) = work.last_mut() {
+            if *at == 0 && index.get(v) == Some(&usize::MAX) {
+                if let (Some(iv), Some(lv), Some(sv)) =
+                    (index.get_mut(v), low.get_mut(v), on_stack.get_mut(v))
+                {
+                    *iv = next;
+                    *lv = next;
+                    *sv = true;
+                }
+                next = next.saturating_add(1);
+                stack.push(v);
+            }
+            let succ = deps.get(v).and_then(|d| d.get(*at)).copied();
+            *at = at.saturating_add(1);
+            match succ {
+                Some(w) if index.get(w) == Some(&usize::MAX) => work.push((w, 0)),
+                Some(w) => {
+                    if on_stack.get(w) == Some(&true) {
+                        let iw = index.get(w).copied().unwrap_or(usize::MAX);
+                        if let Some(lv) = low.get_mut(v) {
+                            *lv = (*lv).min(iw);
+                        }
+                    }
+                }
+                None => {
+                    work.pop();
+                    let lv = low.get(v).copied().unwrap_or(0);
+                    if let Some(&(u, _)) = work.last()
+                        && let Some(lu) = low.get_mut(u)
+                    {
+                        *lu = (*lu).min(lv);
+                    }
+                    if index.get(v) == Some(&lv) {
+                        let mut members = Vec::new();
+                        while let Some(w) = stack.pop() {
+                            if let Some(s) = on_stack.get_mut(w) {
+                                *s = false;
+                            }
+                            members.push(w);
+                            if w == v {
+                                break;
+                            }
+                        }
+                        if members.len() > 1 {
+                            for w in members {
+                                if let Some(o) = out.get_mut(w) {
+                                    *o = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The shared query `name`'s text parsed. One that does not parse is an expression raising its
+/// syntax error, read only when the query is (Expression.SyntaxError): the queries that do not
+/// read it, through `#shared` and `#sections` too, still run. A size cap stays an error at once.
+fn parse_shared(name: &str, text: &str, limits: &Limits) -> Result<ast::Expr, Error> {
+    match parser::parse(text, limits) {
+        Err(e @ Error::LimitExceeded(_)) => Err(e),
+        Err(e) => {
+            let error = Value::record(vec![
+                ("Reason", Value::text("Expression.SyntaxError")),
+                ("Message", Value::text(format!("The query `{name}`: {e}"))),
+            ]);
+            Ok(ast::Expr::Error(Box::new(ast::Expr::Const(error))))
+        }
+        ok => ok,
+    }
 }
 
 /// An evaluation's error as [`Error`], as [`finish_table`] says it.
@@ -584,6 +754,11 @@ fn cell(v: &Value, declared: Option<DataType>, errors_as_null: bool) -> Result<C
         Value::Time(ms) => CellValue::DateTime(cv::ole_value(0, *ms)),
         Value::Duration(ms) => CellValue::Real(*ms as f64 / eval::MS_PER_DAY as f64),
         Value::Error(e) => return Err(format!("{}: {}", e.reason, e.message)),
+        Value::QueryRef(_) => {
+            return Err(
+                "a query of `#shared` or `#sections` that no step read cannot be loaded into a column".into(),
+            );
+        }
         other => {
             return Err(format!(
                 "a {} value cannot be loaded into a column",
@@ -712,7 +887,11 @@ mod tests_scan;
 #[cfg(test)]
 mod tests_script;
 #[cfg(test)]
+mod tests_shared;
+#[cfg(test)]
 mod tests_sources;
+#[cfg(test)]
+mod tests_sqlite;
 #[cfg(test)]
 mod tests_steps;
 #[cfg(test)]

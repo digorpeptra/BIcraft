@@ -62,14 +62,44 @@ const MAX_CANDIDATES: usize = 20_000;
 /// read its first rows instead ([`first::first_rows`]).
 pub(super) const CANDIDATES_CAP: &str = "combinations of grouping values to evaluate";
 
-/// The refusal of an evaluation past its work or time cap ([`Engine::tick`]): an export may then
-/// read its first rows instead ([`first::first_rows`]).
+/// The refusal of an evaluation past its work cap ([`Engine::tick`]): an export may then read its
+/// first rows instead ([`first::first_rows`]).
 pub(super) const WORK_CAP: &str = "the measures need more work than the preview allows";
+
+/// How the stop of an evaluation past its time cap ends ([`Engine::tick`]). It depends on the
+/// machine's load, not on the visual: the viewer reports it and never takes another path for it
+/// (the row-by-row evaluator, the visual without its filters), which could give other rows.
+pub(super) const TIME_CAP: &str = "the measures take longer than the preview allows";
+
+/// Whether refusal `r` is a stop at the time cap ([`TIME_CAP`], also inside a measure's error).
+pub(super) fn timed_out(r: &str) -> bool {
+    r.ends_with(TIME_CAP)
+}
 
 #[cfg(test)]
 thread_local! {
     /// Tests lower the candidates cap, so small visuals take the paths past it.
     static CANDIDATES: Cell<Option<usize>> = const { Cell::new(None) };
+    /// Tests lower the time cap, as a loaded machine reaches it.
+    static TIME: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Caps the time of the evaluations made on this thread at `d` instead of [`MAX_TIME`] (tests).
+#[cfg(test)]
+pub(super) fn set_time_cap(d: Option<Duration>) {
+    TIME.with(|c| c.set(d));
+}
+
+/// The time cap of an evaluation ([`MAX_TIME`], lower in some tests).
+fn max_time() -> Duration {
+    #[cfg(test)]
+    {
+        TIME.with(Cell::get).unwrap_or(MAX_TIME)
+    }
+    #[cfg(not(test))]
+    {
+        MAX_TIME
+    }
 }
 
 /// Caps the candidates of the visuals evaluated on this thread at `cap` instead of
@@ -1114,7 +1144,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             day_first: reg.day_first,
             work: 0,
             start: Instant::now(),
-            max_time: MAX_TIME,
+            max_time: max_time(),
             max_work: MAX_WORK,
             max_candidates: max_candidates(),
             col_types: HashMap::new(),
@@ -1318,8 +1348,11 @@ impl<'c, 'a> Engine<'c, 'a> {
 
     fn tick(&mut self, n: usize) -> Result<(), Fail> {
         self.work = self.work.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        if self.work > self.max_work || self.start.elapsed() > self.max_time {
+        if self.work > self.max_work {
             return unsupported(WORK_CAP);
+        }
+        if self.start.elapsed() > self.max_time {
+            return unsupported(TIME_CAP);
         }
         if self.ctx.s.is_cancelled() {
             return unsupported(crate::CANCELLED);
@@ -1422,6 +1455,17 @@ impl<'c, 'a> Engine<'c, 'a> {
         None
     }
 
+    /// Runs `f`, a load of the model's data (a table's rows, a column), outside the time cap: the
+    /// load is not the evaluation's work, and how long it takes depends on the machine's load
+    /// (a Power Query table of 200,000 rows loaded in 1 s on a quiet machine and past the 5 s
+    /// cap on a loaded one, measured); the time it took is given back to the evaluation.
+    fn loading<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let started = Instant::now();
+        let r = f(self);
+        self.start = self.start.checked_add(started.elapsed()).unwrap_or(self.start);
+        r
+    }
+
     fn rows(&mut self, t: TabId) -> Result<usize, Fail> {
         let Some(info) = self.tabs.get(t) else {
             return internal();
@@ -1433,7 +1477,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             return Ok(n);
         }
         let name = info.name.clone();
-        let n = self.ctx.rows(&name)?;
+        let n = self.loading(|e| e.ctx.rows(&name))?;
         if let Some(info) = self.tabs.get_mut(t) {
             info.rows = Some(n);
         }
@@ -1452,7 +1496,7 @@ impl<'c, 'a> Engine<'c, 'a> {
         // a calculation group's rows are its items (never the stored ones)
         let d = match self.group_col_data(c) {
             Some(d) => Arc::new(d?),
-            None => self.ctx.column(&tname, &name)?,
+            None => self.loading(|e| e.ctx.column(&tname, &name))?,
         };
         if d.rows() != self.rows(t)? {
             return dax_error(format!("columns of '{tname}' have different lengths"));

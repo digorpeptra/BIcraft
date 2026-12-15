@@ -198,8 +198,9 @@ fn mentions(e: &Expr, param: &str, depth: usize) -> bool {
     }
     let m = |x: &Expr| mentions(x, param, depth + 1);
     match e {
-        Expr::Const(_) | Expr::NotImplemented => false,
-        Expr::Ident(n) => **n == *param,
+        Expr::Const(_) | Expr::NotImplemented | Expr::StepCycle => false,
+        Expr::Ident(n) | Expr::Inclusive(n) => **n == *param,
+        Expr::HidesOwnName(x) => m(x),
         Expr::Let(bindings, body) => bindings.iter().any(|(_, x)| m(x)) || m(body),
         Expr::Record(bindings) => bindings.iter().any(|(_, x)| m(x)),
         Expr::If(c, t, f) => m(c) || m(t) || m(f),

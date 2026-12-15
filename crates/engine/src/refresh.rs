@@ -56,7 +56,11 @@ pub const CONNECTORS: &[&str] = &[
     "informix",
     "saphana",
     "clickhouse",
+    "kusto",
+    "azurestorage",
     "exasol",
+    "bigquery",
+    "starburst",
     "spark",
     "impala",
     "hivellap",
@@ -64,6 +68,7 @@ pub const CONNECTORS: &[&str] = &[
     "web",
     "odata",
     "sharepoint",
+    "hdfs",
     "python",
     "r",
 ];
@@ -76,7 +81,7 @@ pub(crate) fn family_of(function: &str) -> Option<&'static str> {
     Some(match function {
         "DatabricksMultiCloud.Catalogs" | "Databricks.Catalogs" => "databricks",
         "Snowflake.Databases" => "snowflake",
-        "Sql.Database" | "Sql.Databases" => "sqlserver",
+        "Sql.Database" | "Sql.Databases" | "CommonDataService.Database" => "sqlserver",
         "PostgreSQL.Database" | "AzurePostgreSQL.Database" | "AmazonRedshift.Database" => "postgresql",
         "MySQL.Database" | "AzureDatabaseForMySQL.Database" => "mysql",
         "MariaDB.Contents" => "mariadb",
@@ -85,14 +90,25 @@ pub(crate) fn family_of(function: &str) -> Option<&'static str> {
         "Informix.Database" => "informix",
         "SapHana.Database" => "saphana",
         "ClickHouse.Database" => "clickhouse",
+        "AzureDataExplorer.Contents"
+        | "AzureDataExplorer.Databases"
+        | "Kusto.Contents"
+        | "Kusto.Databases" => "kusto",
+        "AzureStorage.Blobs"
+        | "AzureStorage.BlobContents"
+        | "AzureStorage.DataLake"
+        | "AzureStorage.DataLakeContents" => "azurestorage",
         "Exasol.Database" => "exasol",
+        "GoogleBigQuery.Database" => "bigquery",
+        "StarburstPresto.Contents" => "starburst",
         "ApacheSpark.Tables" => "spark",
         "Impala.Database" => "impala",
         "ApacheHiveLLAP.Database" => "hivellap",
         "AzureHiveLLAP.Database" => "azurehivellap",
         "Web.Contents" => "web",
-        "OData.Feed" => "odata",
+        "OData.Feed" | "Cds.Entities" | "Dynamics365BusinessCentral.ApiContentsWithOptions" => "odata",
         "SharePoint.Files" | "SharePoint.Contents" | "SharePoint.Tables" => "sharepoint",
+        "Hdfs.Files" | "Hdfs.Contents" => "hdfs",
         _ => return None,
     })
 }
@@ -403,7 +419,11 @@ pub(crate) fn connectors(
             "informix" => out.push(crate::db2::informix_connector(s)?),
             "saphana" => out.push(crate::hana::connector(s)?),
             "clickhouse" => out.push(crate::clickhouse::connector(s)?),
+            "kusto" => out.push(crate::kusto::connector(s)?),
+            "azurestorage" => out.push(crate::azstorage::connector(s)?),
             "exasol" => out.push(crate::exasol::connector(s)?),
+            "bigquery" => out.push(crate::bigquery::connector(s)?),
+            "starburst" => out.push(crate::starburst::connector(s)?),
             "spark" => out.push(crate::hive::connector(s, bicraft_hive::Flavor::Spark)?),
             "impala" => out.push(crate::hive::connector(s, bicraft_hive::Flavor::Impala)?),
             "hivellap" => out.push(crate::hive::connector(s, bicraft_hive::Flavor::HiveLlap)?),
@@ -411,6 +431,7 @@ pub(crate) fn connectors(
             "web" => out.push(crate::webdata::web(s)?),
             "odata" => out.push(crate::webdata::odata(s)?),
             "sharepoint" => out.push(crate::webdata::sharepoint(s)?),
+            "hdfs" => out.push(crate::webdata::hdfs(s)?),
             "python" => out.push(crate::scripting::connector(s, bicraft_scripts::Language::Python)?),
             "r" => out.push(crate::scripting::connector(s, bicraft_scripts::Language::R)?),
             other => {
@@ -560,29 +581,8 @@ pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String>
         }
         (Err(e), None) => Err(e),
     };
-    // autodetect new relationships after data is loaded (File › Options › Data load), in the
-    // refresh's undo step
-    let r = r.map(|mut v| {
-        let new_tables: Vec<String> = v
-            .get("new_tables")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect();
-        match crate::editor_settings::autodetect_after_refresh(s, &new_tables) {
-            Ok(Some(added)) => v["autodetected"] = added,
-            Ok(None) => {}
-            // the data is loaded: the refresh still succeeds, with why nothing was added
-            Err(e) => {
-                if let Some(w) = v.get_mut("warnings").and_then(Value::as_array_mut) {
-                    w.push(json!(format!("autodetect after load added nothing: {e}")));
-                }
-            }
-        }
-        v
-    });
+    // no autodetect after load here: Desktop 2.160.1233.0's refresh adds no relationship, even
+    // with the option on; Get data's Load and Close & Apply do (editor_settings.rs)
     if r.is_ok() {
         s.direct_query.invalidate();
         s.preview.dq_clear();
@@ -702,8 +702,8 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
     // the previous refresh's rows: kept for the tables out of scope, reused for the queries
     // whose definition, options and sources did not change (refresh_cache.rs)
     let previous = open_snapshot(s).ok().flatten();
-    // the tables an earlier load holds, so that autodetect after load knows the new ones
-    // (editor_settings.rs): the previous snapshot's; without one, `None` (every table) when the
+    // the tables an earlier load holds, so that the relationships from the sources know the new
+    // ones (relationship_source.rs): the previous snapshot's; without one, `None` (every table) when the
     // project's data is Desktop's cache.abf, whose tables are not listed here
     let loaded_before: Option<Vec<String>> = match &previous {
         Some(prev) => Some(prev.snapshot.tables.iter().map(|t| t.name.clone()).collect()),
@@ -907,8 +907,8 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
             failures.join("; ")
         ));
     }
-    // The tables loaded for the first time (autodetect after load, model_refresh, and the
-    // relationships from the sources): not in an earlier load.
+    // The tables loaded for the first time (the result's `new_tables` and the relationships from
+    // the sources): not in an earlier load.
     let new_tables: Vec<String> = match &loaded_before {
         Some(before) => loaded
             .iter()

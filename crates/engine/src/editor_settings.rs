@@ -17,8 +17,9 @@
 //! Applied by `model.refresh` on a project or a PBIX: `relationshipImportEnabled` (the sources'
 //! foreign keys among the tables it loads for the first time become relationships) and
 //! `relationshipRefreshEnabled` (the relationships imported so follow their keys), both in
-//! `relationship_source.rs`; `autodetectRelationships` (`relationship.autodetect` on the tables it
-//! loads for the first time, [`autodetect_after_refresh`]), on a project only.
+//! `relationship_source.rs`. `autodetectRelationships` is applied where Desktop applies it, by
+//! the commands that load new tables (Get data's Load, Close & Apply; [`autodetect_after_load`]),
+//! never by a refresh.
 
 use serde_json::{Map, Value, json};
 
@@ -290,27 +291,25 @@ pub(crate) fn with_changes(s: &Session, changes: &[(&str, bool)]) -> Result<Opti
     Ok(Some(text))
 }
 
-/// After a refresh: with `autodetectRelationships` on, `relationship.autodetect` on the tables
-/// the refresh loaded for the first time (`new_tables`), its candidates that touch one of them
-/// added in the refresh's undo step. Returns the added relationships, or `None` when the option
-/// is not on or no table is new. Not on a PBIX: relationships added after its refresh are saved
-/// only when their "one" side is already stored for them, which a refreshed table's need not be.
-pub(crate) fn autodetect_after_refresh(
-    s: &mut Session,
-    new_tables: &[String],
-) -> Result<Option<Value>, String> {
-    if get(s, AUTODETECT) != Some(true) {
-        return Ok(None);
+/// Whether autodetect after load is on, as Power BI Desktop 2.160 reads the file: the value the
+/// file sets; a PBIX's `Settings` part without the key, on (`PACKAGE`); a project file without
+/// the property, off; no settings at all (a new model, a project without the file), on, as
+/// Desktop starts a new file.
+fn autodetect_on(s: &Session) -> bool {
+    match object(s) {
+        None => true,
+        Some(o) => lookup(&o, AUTODETECT).unwrap_or(is_package_form(&o)),
     }
-    if matches!(s.source, Some(Source::Package { .. })) {
-        return Err(
-            "a PBIX refresh does not autodetect relationships yet: run relationship.autodetect after it \
-             (a relationship added to a table whose key column is not stored for one may be refused at \
-             file.save)"
-                .into(),
-        );
-    }
-    if new_tables.is_empty() {
+}
+
+/// After Get data's Load (`source.load`) or the Power Query editor's Close & Apply
+/// (`query.apply`) added `new_tables` with their data: with autodetect after load on,
+/// `relationship.autodetect`'s candidates with one of them at one end are added in the same undo
+/// step. Returns the added relationships, or `None` when the option is off or no table is new.
+/// Desktop 2.160.1233.0 autodetects at those loads only, never on a refresh
+/// (docs/formats/pbip.md, "When Desktop autodetects relationships").
+pub(crate) fn autodetect_after_load(s: &mut Session, new_tables: &[String]) -> Result<Option<Value>, String> {
+    if new_tables.is_empty() || !autodetect_on(s) {
         return Ok(None);
     }
     crate::relationship_autodetect::apply_for_tables(s, new_tables).map(Some)

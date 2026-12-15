@@ -103,8 +103,9 @@ impl Database {
         Ok(t.column_names())
     }
 
-    /// Iterate over the rows of a rowid table in rowid order. `sqlite_schema` (or
-    /// `sqlite_master`) can be read too.
+    /// Iterate over the rows of a table: a rowid table in rowid order, a `WITHOUT ROWID` table
+    /// in primary-key order (each row with rowid 0). `sqlite_schema` (or `sqlite_master`) can be
+    /// read too.
     pub fn rows(&self, table: &str) -> Result<Rows<'_>> {
         if is_schema_table(table) && self.table(table).is_none() {
             return Rows::new(self.source(), 1, RowLayout::plain(SCHEMA_COLUMNS.len()));
@@ -121,10 +122,11 @@ impl Database {
         match t.kind {
             TableKind::Rowid => {}
             TableKind::WithoutRowid => {
-                return Err(Error::Unsupported(format!(
-                    "`{}` is a WITHOUT ROWID table",
-                    t.name
-                )));
+                let layout = t.without_rowid_layout().map_err(|reason| Error::Schema {
+                    table: t.name.clone(),
+                    reason,
+                })?;
+                return Rows::new_index(self.source(), t.root_page, layout);
             }
             TableKind::Virtual => {
                 return Err(Error::Unsupported(format!("`{}` is a virtual table", t.name)));

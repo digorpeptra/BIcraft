@@ -18,7 +18,8 @@ use bicraft_opc::Package;
 
 /// The `DataModel` part of `model`, built from scratch. `root`: the folder Power Query sources
 /// may read. `empty_tables`: write the tables whose source bicraft cannot run without rows
-/// instead of refusing them; their names are returned.
+/// instead of refusing them; their names are returned (with the DirectQuery tables), in model
+/// order.
 pub(crate) fn data_model(
     model: &SemanticModel,
     root: Option<&Path>,
@@ -26,20 +27,35 @@ pub(crate) fn data_model(
 ) -> Result<(Vec<u8>, Vec<String>), String> {
     let model = bicraft_pbix::fresh::with_model_name(model);
     // a DirectQuery table holds no imported rows: it is always written without them
-    let (write, emptied) = without_rows(&model, root, empty_tables);
+    let (write, direct) = without_rows(&model);
     let now = filetime_now()?;
     let empty = bicraft_pbix::fresh::empty_data_model_at(&model, now)
         .map_err(|e| format!("the new DataModel cannot be written: {e}"))?;
     let mut package = Package::default();
     package.put(bicraft_pbix::DATA_MODEL, empty, true);
-    let built = crate::pbix_struct::write_model(&package, &write, root)?;
+    // a source that cannot run is found by running it, as the table is written: its query stays
+    let unrun = std::sync::Mutex::new(Vec::new());
+    let ld = crate::pbix_struct::Load {
+        emptied: empty_tables.then_some(&unrun),
+        ..crate::pbix_struct::Load::files(root)
+    };
+    let built = crate::pbix_struct::write_model_with(&package, &write, &ld)?;
     let mut part = built
         .get(bicraft_pbix::DATA_MODEL)
         .map(|p| p.data.clone())
         .ok_or("internal error: the built package has no DataModel")?;
-    if !emptied.is_empty() {
-        part = restore_queries(&part, &model, &emptied)?;
+    if !direct.is_empty() {
+        part = restore_queries(&part, &model, &direct)?;
     }
+    let unrun = unrun
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let emptied = model
+        .tables
+        .iter()
+        .filter(|t| direct.contains(&t.name) || unrun.contains(&t.name))
+        .map(|t| t.name.clone())
+        .collect();
     Ok((part, emptied))
 }
 
@@ -52,35 +68,6 @@ fn filetime_now() -> Result<i64, String> {
         .ok()
         .and_then(|t| t.checked_add(116_444_736_000_000_000))
         .ok_or_else(|| "clock overflow".to_string())
-}
-
-/// Whether the M partition of `t` cannot be run by bicraft (an external connector, or a source
-/// it does not support).
-fn is_external(model: &SemanticModel, t: &Table, root: Option<&Path>) -> bool {
-    let [p] = t.partitions.as_slice() else {
-        return false;
-    };
-    if !p.source_type.eq_ignore_ascii_case("m") {
-        return false;
-    }
-    let expr = p.expression.as_deref().unwrap_or_default();
-    // Only find out whether the source runs: one row is enough.
-    let limits = bicraft_data::Limits {
-        max_rows: 1,
-        ..bicraft_data::Limits::default()
-    };
-    let opts = crate::datasrc::source_options(
-        Some(model),
-        &crate::source_settings::UserPrivacy::default(),
-        &t.name,
-        expr,
-        root,
-        limits,
-    );
-    matches!(
-        bicraft_data::m::load_m_with(expr, &opts),
-        Err(bicraft_data::Error::UnsupportedSource(_) | bicraft_data::Error::ExternalSource(_))
-    )
 }
 
 /// The M type name of a column for an empty `#table`.
@@ -101,7 +88,7 @@ fn m_name(name: &str) -> String {
 }
 
 /// An empty, typed `#table` with the data columns of `t` (by source column).
-fn empty_table_query(t: &Table) -> String {
+pub(crate) fn empty_table_query(t: &Table) -> String {
     let cols: Vec<String> = t
         .columns
         .iter()
@@ -114,13 +101,13 @@ fn empty_table_query(t: &Table) -> String {
     format!("#table(type table [{}], {{}})", cols.join(", "))
 }
 
-/// `model` with every DirectQuery table, and with `external` every table whose source cannot
-/// run, given an empty literal source (so it is written without rows), and those tables' names.
-fn without_rows(model: &SemanticModel, root: Option<&Path>, external: bool) -> (SemanticModel, Vec<String>) {
+/// `model` with every DirectQuery table given an empty literal source (so it is written without
+/// rows), and those tables' names.
+fn without_rows(model: &SemanticModel) -> (SemanticModel, Vec<String>) {
     let mut m = model.clone();
     let mut names = Vec::new();
     for t in &mut m.tables {
-        if crate::storage_mode::is_direct_query(model, t) || (external && is_external(model, t, root)) {
+        if crate::storage_mode::is_direct_query(model, t) {
             let query = empty_table_query(t);
             if let Some(p) = t.partitions.first_mut() {
                 p.expression = Some(query);

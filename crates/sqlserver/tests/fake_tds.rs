@@ -303,8 +303,8 @@ fn native_query_and_databases_navigation() {
     assert_eq!(
         col(&t, "Name"),
         [
-            CellValue::Text("dbo.Orders".into()),
-            CellValue::Text("dbo.Recent".into()),
+            CellValue::Text("Orders".into()),
+            CellValue::Text("Recent".into()),
             CellValue::Text("sales.Targets".into())
         ]
     );
@@ -343,9 +343,9 @@ fn relationships_are_the_foreign_keys_among_the_navigated_tables() {
         )
     };
     let both = (
-        vec!["dbo.Orders".to_string(), "dbo.Orders".to_string()],
+        vec!["Orders".to_string(), "Orders".to_string()],
         vec!["city,day".to_string(), "parent".to_string()],
-        vec!["sales.Targets".to_string(), "dbo.Orders".to_string()],
+        vec!["sales.Targets".to_string(), "Orders".to_string()],
         vec!["city,day".to_string(), "id".to_string()],
     );
     let server = srv.server();
@@ -589,7 +589,7 @@ fn sources_sharing_a_pool_sign_in_once() {
         c.open("Sql.Database", &args).unwrap()
     };
     let q = RemoteQuery {
-        table: vec!["dbo.Orders".into()],
+        table: vec!["Orders".into()],
         ..RemoteQuery::default()
     };
     // a connector per evaluation, as the engine makes them, all on the session's pool
@@ -619,7 +619,7 @@ fn sources_sharing_a_pool_sign_in_once() {
 
     // a server error (the view's columns are not there): that connection does not go back
     let view = RemoteQuery {
-        table: vec!["dbo.Recent".into()],
+        table: vec!["Recent".into()],
         ..RemoteQuery::default()
     };
     let e = open(&c, &srv, None).fetch(&view, 10).unwrap_err();
@@ -692,7 +692,7 @@ fn a_silent_pooled_connection_is_replaced_within_the_check_bound() {
     .with_pool(Pool::with_check_timeout(Duration::from_millis(200)));
     let args = [Arg::Text(srv.server()), Arg::Text("Sales".into())];
     let q = RemoteQuery {
-        table: vec!["dbo.Orders".into()],
+        table: vec!["Orders".into()],
         ..RemoteQuery::default()
     };
     let fetch = || c.open("Sql.Database", &args).unwrap().fetch(&q, 10).unwrap();
@@ -783,4 +783,87 @@ fn windows_login_as_the_signed_in_user() {
         "{} logins seen",
         auth.len()
     );
+}
+
+/// `CommonDataService.Database`, Power Query's Dataverse connector, over the environment's TDS
+/// endpoint: a login other than a Microsoft Entra token is refused before anything is sent; with
+/// a token, the flat list of tables, a navigated table whose steps fold into one `SELECT`, a
+/// native query, and a native query that writes refused before it is sent.
+#[test]
+fn dataverse_signs_in_with_entra_only_and_reads_its_tables() {
+    let srv = fake::start(Script {
+        token: Some(Arc::new(|t: &str| t == "eyJ.token-for-dataverse.sig")),
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    let source = format!("CommonDataService.Database(\"{}\")", srv.server());
+    let list = format!("Table.RemoveColumns({source}, {{\"Data\"}})");
+    // a SQL Server login is refused before any connection
+    let sql_login = Credential::Sql {
+        user: USER.into(),
+        password: Password::new(PASSWORD),
+    };
+    let e = load_m_with(&list, &options(&with(sql_login))).unwrap_err();
+    assert!(e.to_string().contains("Microsoft Entra ID"), "{e}");
+    assert!(srv.seen().logins.is_empty() && srv.seen().auth.is_empty());
+
+    let c = with(Credential::AccessToken(Password::new(
+        "eyJ.token-for-dataverse.sig",
+    )));
+    let t = load_m_with(&list, &options(&c)).unwrap();
+    assert_eq!(
+        col(&t, "Name"),
+        [
+            CellValue::Text("Orders".into()),
+            CellValue::Text("Recent".into()),
+            CellValue::Text("sales.Targets".into())
+        ]
+    );
+    let seen = srv.seen();
+    // the token's login, to the environment's default database
+    assert_eq!(seen.auth, ["token"]);
+    assert_eq!(seen.logins, [(String::new(), String::new())]);
+
+    // Desktop's navigation step, the common steps folded
+    let m = format!(
+        "let\n    Source = CommonDataService.Database(\"{}\", [CreateNavigationProperties=false]),\n    \
+         dbo_Orders = Source{{[Schema=\"dbo\",Item=\"Orders\"]}}[Data],\n    \
+         Rows = Table.SelectRows(dbo_Orders, each [qty] >= 2 and [day] >= #date(2026, 1, 1)),\n    \
+         Cols = Table.SelectColumns(Rows, {{\"id\", \"qty\"}}),\n    \
+         Sorted = Table.Sort(Cols, {{{{\"qty\", Order.Descending}}, {{\"id\", Order.Ascending}}}}),\n    \
+         Top = Table.FirstN(Sorted, 2)\nin\n    Top",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "id"), [CellValue::Int(1)]);
+    assert_eq!(
+        srv.seen().batches.last().unwrap(),
+        "SELECT TOP (2) [id], [qty] FROM [dbo].[Orders] WHERE [qty] >= 2 AND [day] >= DATEFROMPARTS(2026, 1, 1) ORDER BY [qty] DESC, [id] ASC"
+    );
+
+    // a read runs as written; a write is refused before it is sent
+    let native = |q: &str| {
+        load_m_with(
+            &format!("Value.NativeQuery({source}, \"{q}\", null, [EnableFolding=true])"),
+            &options(&c),
+        )
+    };
+    let t = native("SELECT 42 AS n, N'é' AS t").unwrap();
+    assert_eq!(col(&t, "n"), [CellValue::Int(42)]);
+    let sent = srv.seen().batches.len();
+    let e = native("DELETE FROM [dbo].[Orders]").unwrap_err();
+    assert!(e.to_string().contains("read-only"), "{e}");
+    assert_eq!(srv.seen().batches.len(), sent);
+
+    // the environment must be named; Learn's one option is taken, others are refused
+    for bad in [
+        "CommonDataService.Database()".to_string(),
+        "CommonDataService.Database(\"https://org.crm.dynamics.com/\")".to_string(),
+        format!(
+            "CommonDataService.Database(\"{}\", [Query=\"SELECT 1\"])",
+            srv.server()
+        ),
+    ] {
+        assert!(load_m_with(&bad, &options(&c)).is_err(), "{bad}");
+    }
 }

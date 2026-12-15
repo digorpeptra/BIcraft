@@ -585,6 +585,54 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     source settings, `source.navigate {kind: clickhouse}` and Get data's ClickHouse entry.
     Differences in [formats/clickhouse.md](formats/clickhouse.md). **No real ClickHouse server was
     available**: tested only against the fake HTTP server of `crates/clickhouse/src/fake.rs`.
+  - **Azure Data Explorer (2026-12-14):** `AzureDataExplorer.Contents(cluster [, database [,
+    tableOrQuery [, options]]])`, `AzureDataExplorer.Databases(cluster [, options])` and the older
+    `Kusto.*` names run over the Kusto REST API (a new crate, `crates/kusto`, layer L3, connector
+    `kusto`): HTTPS by default, a Microsoft Entra access token as a bearer token, the v2 answer's
+    frames read as they arrive (one `DataTable` or progressive fragments) and bounded in frames,
+    columns, rows, bytes and time, partial failures (`HasErrors`, an error among the rows) and
+    refused tokens reported; navigation by database then table (`Name`) from `.show databases` and
+    `.show tables`, one database when the call names it; a query argument run as given; Kusto's
+    types mapped to M (`timespan`, `guid` and `dynamic` as text); folded queries and DirectQuery's
+    grouped query in KQL (`['name']`, `datetime(…)`, `!=` with `isnull`, sums blank over blanks
+    alone through `countif(isnotnull(…))`, no row for no rows without keys); Learn's options
+    (`MaxRows`, `MaxSize`, `NoTruncate`, `AdditionalSetStatements`, `Timeout`,
+    `ClientRequestIdPrefix`; `CaseInsensitive=true` refused). The token comes from
+    `source.credentials {kind: kusto}` (memory only, not renewed), else the cluster's sign-in,
+    which BIcraft runs itself (`source.sign_in {kind: kusto}`, scope `https://<cluster
+    host>/.default`, renewed), else `BICRAFT_KUSTO_TOKEN`; privacy levels and Data source settings
+    keyed by the cluster's host; `source.navigate {kind: kusto}` and Get data's Azure Data Explorer
+    entry. KQL rather than Kusto's T-SQL subset, and each dialect difference, in
+    [formats/kusto.md](formats/kusto.md). **No real cluster was available**: tested only against
+    the fake REST server of `crates/kusto/src/fake.rs`.
+  - **Azure Blob Storage and Azure Data Lake Storage Gen2 (2026-12-14):** `AzureStorage.Blobs`,
+    `AzureStorage.DataLake`, `AzureStorage.BlobContents` and `AzureStorage.DataLakeContents` run
+    over the Storage REST API (a new crate, `crates/azstorage`, layer L3, connector
+    `azurestorage`): HTTPS by default; the account key as a Shared Key signature, a Microsoft
+    Entra access token as a bearer token, or anonymous access; the containers (`Name`, `Data`),
+    each container's blobs and a Data Lake folder's files (flat, or one level with
+    `HierarchicalNavigation`) as files tables whose `Content` is read when used, so the file
+    functions combine them; listings paged by `NextMarker` and `x-ms-continuation`, bounded in
+    pages, bytes, rows and time; missing items catchable. Credentials from `source.credentials
+    {kind: azurestorage}` (memory only), else the account's sign-in (`source.sign_in {kind:
+    azurestorage}`, scope `https://storage.azure.com/.default`), else `BICRAFT_AZURE_STORAGE_KEY`
+    or `_TOKEN`; privacy levels and Data source settings keyed by the account's name;
+    `source.navigate {kind: azurestorage, account | url}`. Fuzz target `azstorage_answers`.
+    [formats/azure-storage.md](formats/azure-storage.md). **No real account was available**:
+    tested only against the fake server of `crates/azstorage/src/fake.rs`. Later the same day:
+    Get data's *Azure Blob Storage* (account, optional container) and *Azure Data Lake Storage
+    Gen2* (folder URL) entries, EN and FR, with an account key, an organizational account's token
+    (else its sign-in), a shared access signature or anonymous access; `source.navigate {kind:
+    azurestorage, account, container}` and `{…, url}` list the files as a folder's (the file list
+    and its CSV files appended, `navigate::file_list`), each container of an account its loadable
+    columns; shared access signatures (`source.credentials {…, authentication: "sas", token}`)
+    appended to each request's query string, sent only over HTTPS or to a loopback address, masked
+    in errors. Left: service principals, `AzureStorage.Tables` (Learn lists Account key only and
+    documents no columns: the Table service's REST API, its fake and a navigation shape are a lot
+    of their own), a Data Lake file's `Date created` (*Path - List* has no creation time; *Get
+    Properties* has `x-ms-creation-time`, format undocumented, one request per file; listing the
+    folder through the Blob endpoint, which gives `Creation-Time`, is the likely route), Data
+    source settings' account key and SAS fields.
   - **Exasol (2026-12-13):** `Exasol.Database(server, encrypted)` runs over `crates/exasol`
     (layer L3, connector `exasol`), a client of Exasol's JSON API on a WebSocket (RFC 6455, its
     own frame reader and bounded JSON parser): TLS when `encrypted` is `"Yes"` (bundled roots,
@@ -600,6 +648,41 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     `source.navigate {kind: exasol, server, encrypted?}` and Get data's Exasol entry. Sources
     and differences in [formats/exasol.md](formats/exasol.md). **No real Exasol server was
     available**: tested only against a scripted server of our own.
+  - **Google BigQuery (2026-12-14):** `GoogleBigQuery.Database([options])` runs over BigQuery's
+    REST API v2 (a new crate, `crates/bigquery`, layer L3, connector `bigquery`): an OAuth access
+    token as a bearer header (`source.credentials {kind: bigquery, token}`, memory only, or
+    `BICRAFT_BIGQUERY_TOKEN`); navigation by project, dataset (`Kind = "Schema"`) and table or
+    view from the paged listings, columns from `tables.get`; queries posted in the billing project
+    (Learn's `BillingProject`, else the first project listed), polled while `jobComplete` is false
+    and read page by page, all under one deadline (`CommandTimeout`) and bounded in pages, bytes
+    and rows; BigQuery's types mapped to M (`TIMESTAMP` as a datetimezone at offset 0, records and
+    repeated fields as JSON text); folded queries and DirectQuery's grouped query in GoogleSQL
+    (backticks per part of `project.dataset.table`, `DATE '…'`, `NULLS FIRST`/`LAST`, no
+    `COLLATE`; DAX's Currency rounding times `NUMERIC '0.0001'`, as `0.0001` is a `FLOAT64`);
+    Learn's options (`BillingProject`, `UseStorageApi` accepted, `ConnectionTimeout`,
+    `CommandTimeout`, `Implementation`); privacy levels and Data source settings with the one
+    source `GoogleBigQuery`, `source.navigate {kind: bigquery, project?, billing_project?}` and
+    Get data's Google BigQuery entry. `BICRAFT_BIGQUERY_API_ROOT` points the client at another
+    root, for tests and private endpoints. Differences in [formats/bigquery.md](formats/bigquery.md).
+    **Never tried against real BigQuery**: tested only against the fake REST server of
+    `crates/bigquery/src/fake.rs`.
+  - **Starburst (2026-12-14):** `StarburstPresto.Contents(Host, Port [, options])` runs over
+    `crates/trino` (layer L3, connector `starburst`), a client of Trino's HTTP client protocol
+    (`POST /v1/statement`, then each page's `nextUri`): HTTPS by default (bundled roots,
+    `BICRAFT_STARBURST_CA_FILE`, `BICRAFT_STARBURST_TRUST_SERVER_CERTIFICATE`), basic
+    authentication with a user and optional password (the password sent over HTTPS only), the
+    `Catalog` option (also `X-Trino-Catalog`) and `ExtraConnectionString`'s TLS properties; one
+    deadline per statement, each page and the whole answer capped in bytes, the rows at the
+    caller's cap, a statement stopped early cancelled with a `DELETE` on its last `nextUri`, a
+    `nextUri` on another origin refused, `429`/`502`/`503`/`504` retried; navigation by catalog,
+    schema, then table or view (`Name` and `Kind`) from `SHOW CATALOGS` and `information_schema`;
+    Trino's types mapped to M (`timestamp with time zone` with an offset only); folded queries and
+    DirectQuery's grouped query in Trino's SQL (`NULLS FIRST`/`LAST`, `U&''` for NUL, `CAST(… AS
+    double)` for doubles); credentials of kind `starburst` (memory only, or
+    `BICRAFT_STARBURST_USER` / `_PASSWORD`), privacy levels, Data source settings,
+    `source.navigate {kind: starburst, server, port?, catalog?}` and Get data's Starburst entry.
+    Sources and differences in [formats/trino.md](formats/trino.md). **No real Starburst or Trino
+    server was available**: tested only against the fake coordinator of `crates/trino/src/fake.rs`.
   - **Azure's databases (2026-12-12):** Get data's *Azure SQL database*, *Azure Synapse Analytics
     SQL* and *Azure SQL Managed Instance* entries write `Sql.Database(server, database)` (Learn's
     Azure SQL database and Azure Synapse Analytics (SQL DW) connector pages) through the SQL
@@ -614,6 +697,56 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     Azure service was tried**: fake servers only (`azure_servers_run_over_tls_only` in both
     crates, four Get data UI tests) ([formats/data-sources.md](formats/data-sources.md), *Azure
     Database for PostgreSQL*; [formats/mysql.md](formats/mysql.md)).
+  - **Dataverse (2026-12-14):** the SQL Server connector runs `CommonDataService.Database(server
+    [, [CreateNavigationProperties]])`, Power Query's Dataverse connector (Learn's Dataverse
+    connector page and "Use SQL to query data"), over the environment's TDS endpoint
+    (`<org>.crm.dynamics.com`, port 1433 or a `,port`): Microsoft Entra sign-in only (a stored
+    login, a Windows account or the environment variables' login refused before any connection;
+    `source.sign_in` asks for a token for the environment's own URL), the environment's default
+    database, the flat list of its tables (`dbo`, so named by logical name), the SQL Server
+    connector's folded `SELECT`, `Value.NativeQuery` limited to Dataverse's read-only SQL (a
+    `SELECT` or `DECLARE`; DML, DDL, procedures, `INTO`, `WITH`, `OPTION`, `OVER`, `ROLLUP`,
+    `CUBE`, grouping sets, `FREETEXT` and `AT TIME ZONE` refused before sending), no foreign keys
+    read; `source.navigate {kind: dataverse, server}`, privacy levels and Data source settings of
+    kind `sqlserver`, Get data's *Dataverse* entry. **No real environment was tried**: the fake TDS
+    server only (`dataverse_signs_in_with_entra_only_and_reads_its_tables`,
+    `dataverse_lists_and_previews_its_tables_after_an_entra_sign_in_only`, two Get data UI tests)
+    ([formats/tds.md](formats/tds.md), *Dataverse*).
+  - **Hadoop File System (2026-12-14):** `Hdfs.Files(url)` and `Hdfs.Contents(url)` run
+    (`allow_connectors: ["hdfs"]`, `crates/webdata/src/hdfs.rs`) over the name node's WebHDFS
+    REST API (Apache Hadoop's *WebHDFS REST API*: `op=LISTSTATUS`, `op=OPEN`): the URL is the name
+    node's `http` or `https` address and the folder (`hdfs://` refused with the form to use); the
+    columns of `Folder.Files` (`Content` read when used, dates from the listing's milliseconds as
+    UTC, no creation time), subfolders followed at most 64 deep and 10 000 folders, a read
+    following the name node's redirect to a data node on the same scheme only, at most 10
+    redirects; anonymous, or the credential stored for the URL (`source.credentials {kind: web}`),
+    no Kerberos; privacy levels and Data source settings as a web source; `source.navigate {kind:
+    hdfs, url}` and Get data's *Hadoop File (HDFS)* entry. **No real cluster was tried**: the fake
+    name node only (`hdfs_files_lists_every_file_and_combines_csv_contents`,
+    `hdfs_contents_navigates_folders_with_dates_and_sizes`,
+    `hdfs_refusals_are_errors_with_their_reason`, a Get data UI test)
+    ([formats/hdfs.md](formats/hdfs.md)).
+  - **Common Data Service (legacy) and Business Central (2026-12-15):** the OData connector
+    (`allow_connectors: ["odata"]`) also runs `Cds.Entities(url [, options])`, a Dataverse
+    environment's Web API (`<url>api/data/v9.2/`), and
+    `Dynamics365BusinessCentral.ApiContentsWithOptions(environment, company, apiRoute [,
+    options])`, Business Central online's API (`api.businesscentral.dynamics.com/v2.0/<environment>/
+    api/<route>/`), both over its OData client and with a Microsoft Entra sign-in only (any other
+    credential refused before a request; `source.sign_in {kind: odata, url}`). `Cds.Entities`:
+    `Source{[Group="entities"]}[Data]` then `{[EntitySetName]}[Data]`, `ReorderColumns` (columns in
+    name order) and `UseFormattedValue` (a `<field>_display` label column per choice, state and
+    status field, from `EntityDefinitions` and the `FormattedValue` annotation; a label column
+    selects its field), `Prefer: odata.maxpagesize=5000`. Business Central: the companies, the
+    `v2.0` route (or a custom `publisher/group/version` given), then the entity sets read at
+    `companies(<id>)/<set>`; `UseReadOnlyReplica`, `AcceptLanguage`, `Timeout` and
+    `ODataMaxPageSize`; no environment list (refused with the reason).
+    `source.navigate {kind: dataverse_legacy, url}` and `{kind: business_central, environment,
+    company?}`, privacy levels and Data source settings as web sources, Get data's two entries.
+    **No real environment or tenant was tried**: the fake OData services only
+    (`crates/webdata/tests/dynamics.rs`, an engine and two Get data UI tests)
+    ([formats/dynamics.md](formats/dynamics.md)). `DynamicsNav.Contents` and the other
+    `Dynamics365BusinessCentral.*` and `Cds.*` functions stay refused: Learn documents neither their
+    arguments nor their navigation, and NAV's services sign in with Windows or NAV accounts.
   - **Amazon Redshift (2026-12-12):** the PostgreSQL connector runs `AmazonRedshift.Database(server,
     database [, options])` (Learn's Amazon Redshift connector page: `Implementation` and `BatchSize`
     accepted, `ProviderName` refused), navigated by schema then table on `Name` as Learn's sample,
@@ -662,6 +795,31 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   statement's `max_wait` before each partition or chunk. Each tested against its fake server (a
   drip proxy, endless rows or blocks, slow partitions), seen red without its change
   ([fuzzing.md](fuzzing.md#servers-that-never-stop-database-clients)).
+- **Done 2026-12-14 (Desktop's drivers against the fakes, branch
+  `feat/desktop-connectors-vs-fakes`).** `cargo xtask fake-serve` runs the PostgreSQL, SQL
+  Server and HiveServer2 fakes on a loopback port with a synthetic catalogue, and Power BI
+  Desktop 2.160.1233.0's own PostgreSQL, SQL Server, Spark (TCP and HTTP) and Impala drivers
+  signed in, listed, previewed and loaded through them
+  ([desktop-connectors.md](formats/desktop-connectors.md)). What those drivers send, read from
+  the fakes' logs, now has an answer in the fakes: a numeric PostgreSQL `server_version`,
+  `Describe` of a portal and a simple-query `DISCARD ALL`; SQL Server's login-only encryption
+  (`PRELOGIN` `ENCRYPT_OFF`); a SASL response frame with the status `OK`, `GetInfo` and
+  `GetColumns` in HiveServer2. BIcraft's Spark and Impala connectors take the options record
+  Desktop writes (`ConnectionTimeout=null`, `CommandTimeout=null`), Impala's databases are
+  `Schema`s and the flat lists name `dbo`'s (SQL Server) and `default`'s (Spark) tables without
+  their schema, as Desktop does. Amazon Redshift's driver insists on TLS with a certificate
+  Windows trusts, so it did not get through.
+- **Done 2026-12-14 (second round, branch `feat/desktop-connectors-vs-fakes-2`).**
+  `cargo xtask fake-serve` also runs the Db2 and Informix (DRDA), MySQL, Vertica (PostgreSQL
+  fake) and Starburst (Trino fake) fakes; the Db2 fake speaks DRDA without TLS when asked,
+  answers `RDBRLLBCK` (a rollback, sent by Desktop's Db2 client after its sign-in) and logs the
+  commands it does not support. Desktop 2.160.1233.0's IBM Db2 and Informix connectors run
+  Microsoft's DRDA client, which signed in to the fake (unencrypted, after Desktop's prompt) but
+  asks for SQL application manager level 8 or later and reads no level-7 description, so no
+  Navigator came up; MySQL's (.NET) and Vertica's (ODBC) drivers are not installed with Desktop;
+  Starburst's driver never reached the fake. Spark's hierarchical navigation was recorded and
+  BIcraft's Spark connector and Navigator now follow it (G58)
+  ([desktop-connectors.md](formats/desktop-connectors.md)).
 - **Left.**
   - **M:**
     - compare with Desktop: the row order of right and full outer joins, the columns of
@@ -675,7 +833,9 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   - **DAX:** compare the wildcards with the engine (a lone `~`); whatever else the evaluator
     does not support is refused with the reason (`FORMAT` follows the model culture since M10.1).
   - **Connectors:** a first run against a real Databricks workspace (the user's, with their
-    token); Arrow results; OAuth U2M; other connectors (Oracle, BigQuery, …);
+    token); Arrow results; OAuth U2M; other connectors (Oracle, BigQuery, …); Azure Storage: a
+    real account, service principals, Azure Table Storage (`AzureStorage.Tables`), Data Lake
+    files' `Date created`;
     comparing the Databricks type mapping with Desktop's connector; proxies. Snowflake: key-pair
     (JWT) and OAuth sign-in, proxies, private link hosts (accepted, never tried), multi-partition
     and gzip answers and the time, timestamp, binary and semi-structured types from a real account
@@ -692,7 +852,10 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     and the encrypted user id and password mechanisms, Kerberos, a connection pool, large
     objects, `XML` and `DECFLOAT` (refused with a `CAST` advice), EBCDIC text beyond printable
     ASCII, `HierarchicalNavigation`, text folding, the navigation shape, type mapping and error
-    texts against Desktop's Db2 connector.
+    texts against Desktop's Db2 connector (2026-12-14: Desktop's client, Microsoft's DRDA client,
+    needs a server at SQL application manager level 8 or later; the fake's level-8 to 11
+    description and communications area layouts are not written, the public DRDA volumes at
+    hand being the 1998 editions, so the comparison stopped at its first catalogue statement).
     SAP HANA (2026-12-13): a first run against a real server or HANA Cloud instance (the
     message, part and value layouts follow the reference only; SAP's PDF could not be fetched
     while writing or on 2026-12-13, so the note lists what to check against it), the server's
@@ -701,6 +864,18 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     calculation view navigation (only tables and views by schema are listed), parameterized
     native queries, text folding, the navigation shape, type mapping and error texts against
     Desktop's SAP HANA connector.
+    Dataverse (2026-12-14): a first run against a real environment (whether it answers the
+    `sys.objects` listing, takes a token for the environment's URL, and how its choice, lookup
+    and owner columns type), the environment list without a server (needs the Power Platform
+    service), the port 5558 fallback, the Navigator's M against Desktop's.
+    Common Data Service (legacy) and Business Central (2026-12-15): a first run against a real
+    environment and tenant (the fakes follow Learn's Web API and API v2.0 references: whether
+    `EntityDefinitions` takes a filter on `EntitySetName`, whether Business Central's service
+    document and `$metadata` list its entity sets as such), the navigation tables' column names
+    and the M against Desktop's (Learn gives neither), Business Central's environment list
+    (needs its administration service), multi-select choice labels, relationship columns,
+    `DynamicsNav.Contents` (no public description) and the other `Dynamics365BusinessCentral.*`
+    functions.
     Spark and Impala (2026-12-13): a first run against a real Spark
     Thrift server, Impala daemon or HiveServer2 (only the fake was available); Hive LLAP's
     Navigator shape against Desktop (its transport constants settled 2026-12-14; Learn announces
@@ -732,6 +907,19 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     names written as documented), `DateTime` time zones, `Int128` and wider as
     numbers, arrays, maps and tuples as M values, a CA file added to the bundled roots, and the
     Navigator's M, type mapping and error texts against Desktop's ClickHouse connector.
+    Google BigQuery (2026-12-14): a first run against real BigQuery (the requests, paging, error
+    reasons and value encodings are from Google's REST reference, unchecked), service-account
+    sign-in (a JWT signed with the JSON key), browser sign-in and token refresh, the Storage Read
+    API, retries on `rateLimitExceeded` and 5xx answers, `Value.NativeQuery`,
+    `GoogleBigQueryAad.Database`, materialized views hidden as Desktop does, records and repeated
+    fields as M values, and the Navigator's M, types and nested JSON text against Desktop's
+    connector.
+    Azure Data Explorer (2026-12-14): a first run against a real cluster (the frames, request
+    properties, error codes and management commands are from Learn, unchecked, and the token's
+    acceptance by a cluster untried), `AzureDataExplorer.KqlDatabase` (Fabric),
+    `Value.NativeQuery`, `CaseInsensitive=true`, functions, materialized views and external tables
+    in the Navigator, `timespan` as an M duration and `dynamic` as M lists and records, joins, row
+    expressions and text order in folds, and the Navigator's M against Desktop's connector.
     Exasol (2026-12-13): a first run against a real Exasol server (the sign-in, the result-set
     layout, column by column as the documentation's prose says, and numbers sent as JSON numbers
     or strings are from Exasol's protocol documentation, unchecked); compression, the
@@ -739,6 +927,12 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     values (read as text), access and refresh tokens and certificate sign-in, ODBC data source
     names (`DSN=`), and the Navigator's M against Desktop's Exasol connector (it needs Exasol's
     ODBC driver, not installed).
+    Starburst (2026-12-14): a first run against a real Starburst or Trino server (the value shapes
+    in `data` are BIcraft's reading of Trino's type pages, unchecked), the `Role` option, the
+    system proxy, access tokens, Kerberos, OAuth and Microsoft Entra ID (`StarburstAad.Contents`),
+    named time zones in `timestamp with time zone`, the spooling protocol, session properties
+    (`X-Trino-Set-*`), and the Navigator's kinds, M, type mapping and error texts against
+    Desktop's Starburst connector (it needs Starburst's ODBC driver, not installed).
     Azure (2026-12-12): a first run against a real Azure SQL database, Synapse pool, managed
     instance and Azure PostgreSQL and MySQL server (none was available; the TDS gateway redirect
     is parsed but never exercised), Entra sign-in with a service principal or managed identity
@@ -751,6 +945,19 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     Entra sign-in (`ProviderName`), a SQL statement from Get data (`Value.NativeQuery` runs), the
     system tables Learn says Desktop's Navigator shows, foreign keys, and the Navigator query
     against Desktop's.
+    HDFS (2026-12-14): a first run against a real name node, Kerberos (SPNEGO) and delegation
+    tokens, `LISTSTATUS_BATCH` paging of very large folders, the Get data entry's name and
+    Navigator against Desktop's (Learn's HDFS connector page was not found on 2026-12-14).
+    Denodo (2026-12-14, not started): `Denodo.Contents` stays refused. Learn's Denodo connector
+    page documents `Denodo.Contents(DSN, debug, options)` (a DSN name or a connection string
+    `SERVER=…;PORT=…;DATABASE=…[;SSLmode=…]` without `Driver`, `debug` a nullable logical, the
+    options `ConnectionTimeout`, `QueryTimeout`, `UserAgent`, `Compression` and
+    `CreateNavigationProperties`, Basic, Kerberos and Entra sign-in); Denodo's ODBC interface
+    follows PostgreSQL's protocol. What its catalogue answers over that protocol (`pg_catalog`, or
+    `GET_VIEWS()`), which sign-in methods and query modes it takes, its default ODBC port and how
+    much of VQL matches PostgreSQL's SQL could not be read from Denodo's public pages on
+    2026-12-14, so a client over `crates/postgres` would guess its navigation and folding; it
+    waits for those facts (or a Denodo server to try).
     Bounded database clients (2026-12-13): PostgreSQL, MySQL and SQL Server messages read and
     discarded (notices, a later result set's rows, rows after an error) and Db2's warning-only
     rows are bounded by the statement deadline alone, with no count or byte budget; Hive's HTTP
@@ -759,7 +966,7 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     values, encrypted files and columns stored in other files are refused; the file is read
     whole (no column pruning, row-group streaming or combine of a folder's `.parquet` files);
     the type mapping, the options and the error texts not compared with Desktop.
-- **Where.** `crates/data`, `crates/parquet`, `crates/databricks`, `crates/snowflake`, `crates/postgres`, `crates/mysql`, `crates/db2`, `crates/hive`, `crates/clickhouse`, `crates/engine/src/refresh.rs`,
+- **Where.** `crates/data`, `crates/parquet`, `crates/databricks`, `crates/snowflake`, `crates/postgres`, `crates/mysql`, `crates/db2`, `crates/hive`, `crates/clickhouse`, `crates/bigquery`, `crates/kusto`, `crates/engine/src/refresh.rs`,
   `crates/engine/src/preview_eval*.rs`, `crates/engine/src/pbix_struct.rs`.
 - **Connectors against Desktop 2.160 (2026-12-02).** Desktop 2.160.1151.0's Get data lists about
   211 connectors (counted on captures, ±3; [parity-checklist.md](parity-checklist.md) "Desktop UI
@@ -770,7 +977,11 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   database, Azure Synapse Analytics SQL and Azure Database for PostgreSQL (fake servers only; the
   gallery's Azure SQL Managed Instance and Azure Database for MySQL entries are not counted, as
   they were not seen in Desktop's list), and Amazon Redshift (fake server only), and since 2026-12-13
-  MariaDB (fake server only), and Vertica (fake server only), and ClickHouse (fake server only). Order for the rest, by what users
+  MariaDB (fake server only), and Vertica (fake server only), and ClickHouse (fake server only), and since 2026-12-14 Google
+  BigQuery (fake server only), and since 2026-12-14 Starburst (fake server only), and since
+  2026-12-14 Azure Data Explorer (fake server only), and since 2026-12-14 Dataverse (fake TDS
+  server only), and since 2026-12-15 Common Data Service (legacy) and Dynamics 365 Business
+  Central (fake OData services only). Order for the rest, by what users
   connect to and what needs no closed service: first the other databases on the user's own
   servers (Oracle, Teradata, Sybase,
   Access) and the open forms (ODBC, PDF); then the third-party online services, each its own REST API; Fabric (8 entries),
@@ -841,6 +1052,26 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   ([formats/bicraft-visuals-format-gaps.md](formats/bicraft-visuals-format-gaps.md) "Seen in
   Desktop").
 - **Effort.** M (per visual: S to M).
+
+### G161. SQLite database files as a data source (2026-12-14, issue #22)
+
+- **Done (2026-12-14).** Get data › SQLite database (EN, FR), `source.navigate {kind: sqlite}`
+  (`.db`, `.sqlite`, `.sqlite3`, `.db3`): the tables and views through
+  `Odbc.DataSource("driver={SQLite3 ODBC Driver};database=…", [HierarchicalNavigation=true])` and
+  a `<name>_Table = Source{[Name=…,Kind="Table"]}[Data]` step, the M a SQLite ODBC driver runs in
+  Power BI Desktop; BIcraft evaluates `Odbc.DataSource` and `Odbc.Query` (`SELECT * FROM <table>`
+  only) itself when the connection names a SQLite driver, reading the file with `bicraft-sqlite`;
+  other ODBC drivers are never run. Preview, load, refresh, Data source settings (the file) and
+  privacy levels as a file source; PBIX and PBIP keep the M as written. The reader gained
+  `WITHOUT ROWID` tables and the committed frames of a `-wal` file
+  ([formats/sqlite.md](formats/sqlite.md), *As a data source*, *WAL*).
+- **Left.** The Navigator's shape and the M were not compared with Desktop: that needs a SQLite
+  ODBC driver installed on the maintainers' machine (the maintainer's OK). SQL views other than
+  `SELECT * FROM` a table are listed but not loadable, and `Odbc.Query` runs nothing else (no SQL
+  engine). A hot rollback journal (`-journal`) is not rolled back. BLOB columns, and text in a
+  number column, do not load into the model (the item says so). Relative paths resolve from the
+  first file root, where Desktop's driver uses its own working folder.
+- **Effort.** S (the Desktop check), L (a SQL subset for views and queries).
 
 ## P3
 
@@ -2431,6 +2662,36 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   Data source settings lists, edits and clears its credential. Tested against the fake ClickHouse
   server only (`the_clickhouse_entry_writes_its_function_and_loads_rows`,
   `the_clickhouse_entry_speaks_french`).
+- **Azure Data Explorer (2026-12-14, G21).** An entry after Databricks (`source.navigate {kind:
+  kusto}`), the cloud form without a warehouse: a cluster (its URL or host), an optional database
+  (empty: every database, `AzureDataExplorer.Databases(cluster)` then a `<database>_Database` and a
+  `<table>_Table` step; given, `AzureDataExplorer.Contents(cluster, database)`), an access token
+  (kept in memory, emptied once sent), a cluster hint and a note on where the token comes from
+  (EN, FR); Data source settings lists, edits, clears and signs in its credential. Tested against
+  the fake Kusto server only (`the_kusto_entry_sends_its_token_and_loads_rows`,
+  `the_kusto_entry_speaks_french`).
+- **Dataverse (2026-12-14, G21).** An entry after Azure Data Explorer (`source.navigate {kind:
+  dataverse, server}`): the environment's domain alone (no database, login or token field: it
+  signs in with Microsoft Entra ID only, through the environment's sign-in) and a note saying so
+  (EN, FR); Connect stores no credentials. Desktop groups it under Power Platform; BIcraft's
+  gallery has no groups. Tested against the fake TDS server only
+  (`the_dataverse_entry_navigates_with_its_domain_alone`, `the_dataverse_entry_speaks_french`).
+- **Hadoop File (HDFS) (2026-12-14, G21).** An entry after SharePoint list (`source.navigate
+  {kind: hdfs, url}`): the folder URL (the name node's WebHDFS address and the folder) and a
+  credential, anonymous by default, as the Web entries; a note on the WebHDFS address and that
+  Kerberos is not supported (EN, FR). The Navigator is a folder's (the file list from
+  `Hdfs.Files(url)` and its CSV files combined). Tested against the fake name node only
+  (`get_data_hdfs_lists_the_folder_and_loads_its_csv_files`; French labels in
+  `the_sharepoint_entries_and_settings_speak_french`).
+- **Common Data Service (legacy) and Dynamics 365 Business Central (2026-12-15, G21).** Two
+  entries after Dataverse: the environment's URL (`source.navigate {kind: dataverse_legacy,
+  url}`), and the environment with an optional company (`{kind: business_central, environment,
+  company?}`), no login or token field (both sign in with Microsoft Entra ID only) and a note
+  saying so (EN, FR); Connect stores no credentials. Tested without a sign-in only (the refusal
+  stays in the gallery, nothing sent: `the_dynamics_entries_navigate_with_their_environment_alone`,
+  `the_dynamics_entries_speak_french`); the Navigator itself is tested in the engine
+  (`dataverse_legacy_navigator_needs_a_sign_in_then_lists_and_previews`) and webdata
+  (`navigator_items_load`).
 - **Exasol (2026-12-13, G21).** An entry after SAP HANA (`source.navigate {kind: exasol}`): a
   server (host list or range, default port 8563), an Encrypted (TLS) check box (on: `"Yes"`), a
   user and password, no database or SQL statement; `Exasol.Database(server, "Yes" | "No")` then a
@@ -2439,11 +2700,62 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   server only (`get_data_exasol_signs_in_lists_and_previews`). With ClickHouse and Exasol the
   gallery holds 33 sources, more than a 900-pixel window shows: the source list now scrolls (at
   most 560 pixels), so the dialog and its *Other* entries stay on screen.
+- **Google BigQuery (2026-12-14, G21).** An entry after Databricks (`source.navigate {kind:
+  bigquery, project?, billing_project?}`): an optional billing project and project and an access
+  token, emptied once sent (`source.credentials {kind: bigquery, token}`); sign-in note (EN, FR);
+  Data source settings lists, edits and clears its token (kind `bigquery`, source
+  `GoogleBigQuery`). Tested against the fake BigQuery REST server only
+  (`get_data_bigquery_stores_the_token_lists_previews_and_loads`).
+- **Starburst (2026-12-14, G21).** An entry after ClickHouse (`source.navigate {kind: starburst}`): a
+  server (`host:port`, port 443 by default), an optional catalog (empty: every catalog,
+  `StarburstPresto.Contents(host, port)` then a `<catalog>_Database`, a `<schema>_Schema` and a
+  `<table>_Table` or `_View` step; a catalog adds `[Catalog="…"]`), a user and optional password,
+  no SQL statement; server hint and sign-in note (EN, FR); Data source settings lists, edits and
+  clears its credential. Tested against the fake coordinator only
+  (`the_starburst_entry_writes_its_function_and_loads_rows`, `the_starburst_entry_speaks_french`).
+  The gallery holds 34 sources.
+- **Compared with Desktop (2026-12-14).** Desktop 2.160.1233.0's Get data was pointed at
+  BIcraft's fake servers ([desktop-connectors.md](formats/desktop-connectors.md)): its PostgreSQL
+  and SQL Server Navigators write the queries BIcraft writes; its Spark Navigator writes
+  `ApacheSpark.Tables(server, 0 | 2, [BatchSize=null, HierarchicalNavigation=null,
+  Implementation=null])` and its Impala Navigator `Impala.Database(server, [Implementation=null,
+  ConnectionTimeout=null, CommandTimeout=null])` with `<db>_Schema` steps, which BIcraft now
+  writes too; SQL Server's `dbo` and Spark's `default` items show without their schema, as
+  BIcraft now lists them; the table of an item of such a flat list is named with its dots
+  turned into spaces (`public sales`), as the Navigator dialog now names it. Tests read the recording
+  (`crates/data/tests/desktop/connector_navigator.json`).
+- **Hierarchical Navigators' table names (2026-12-14).** The Navigator dialog loads an item of a
+  hierarchical Navigator (`database.table`, `catalog.schema.table`) under its table's own name,
+  the name its query's last `{[Name=…]}` step navigates to (`table_names` in
+  `crates/ui/src/get_data.rs`), with the ` (2)` suffix when two tables share it. Desktop was
+  observed doing so for Impala only (`default › sales` loaded as `sales`); Db2's, Snowflake's,
+  Databricks', BigQuery's, Starburst's, Azure Data Explorer's, ClickHouse's, Exasol's, Vertica's
+  and the other hierarchical Navigators follow the same rule, not yet observed for them.
+- **Spark's hierarchical navigation and more drivers (2026-12-14, second round).** Desktop
+  2.160.1233.0's Spark Navigator with its hierarchical view writes `ApacheSpark.Tables(server, 0,
+  [BatchSize=null, HierarchicalNavigation=true, Implementation=null])`, a `<db>_Schema` and a
+  `<table>_Table` step; `source.navigate {kind: spark, hierarchical: true}` now writes the same and
+  the Spark connector lists a hierarchical server's databases as `Schema` (a Desktop query of that
+  shape failed in BIcraft before). Desktop's tree (a folder per database, listed when opened) is
+  described in [desktop-connectors.md](formats/desktop-connectors.md) for the UI lot. Desktop's
+  IBM Db2 and Informix connectors (its Microsoft DRDA client) signed in to the fake but read no
+  level-7 description; MySQL's and Vertica's drivers are not installed with Desktop; Starburst's
+  never reached the fake: no M recorded for them.
+- **Hierarchical Navigators as a tree (2026-12-14).** The Navigator dialog draws the items of a
+  hierarchical Navigator (Impala, Spark's hierarchical view, Snowflake, Databricks, BigQuery and
+  the others whose queries navigate by `{[Name=…]}` more than once) as Desktop does, a closed
+  folder per database or catalog (and schema, for three levels) holding its tables under their
+  own names (`crates/ui/src/nav_tree.rs`); flat lists stay flat. A folder's row counts its
+  checked tables; the search finds tables in closed folders and opens theirs (BIcraft's choice:
+  Desktop searches the open folders only); arrows, Right/Left, Space and Enter work the tree, each
+  row a tree item with its expanded or checked state. Pure view state: the queries and the
+  loaded names do not change. Unlike Desktop, every database is listed at once, not when its
+  folder opens ([desktop-connectors.md](formats/desktop-connectors.md)).
 - **Left.** No other database or online connector in the gallery (beyond the Azure ones and Amazon
-  Redshift of 2026-12-12, SAP HANA, IBM Informix, Spark, Impala, Hive LLAP, Azure HDInsight Interactive Query, MariaDB, Vertica, ClickHouse and Exasol of 2026-12-13); the SAP HANA entry's Navigator (no packages
-  or calculation views), the Informix entry's (its Schema/Item step is BIcraft's choice) and the Spark, Impala, Hive LLAP, MariaDB, Vertica, ClickHouse and Exasol
-  entries' (BIcraft's own shapes; Spark's call written without options) not compared with Desktop's; the Azure and Amazon Redshift entries' Navigator queries not compared
-  with Desktop's; the XML Navigator's M not
+  Redshift of 2026-12-12, SAP HANA, IBM Informix, Spark, Impala, Hive LLAP, Azure HDInsight Interactive Query, MariaDB, Vertica, ClickHouse and Exasol of 2026-12-13, Google BigQuery, Starburst, Azure Data Explorer, Dataverse and Hadoop File (HDFS) of 2026-12-14); Azure Blob Storage and Azure Data Lake Storage Gen2 have gallery entries (2026-12-14; their Navigator lists one container at a time as a folder, BIcraft's own shape, not compared with Desktop) but no account key or SAS fields in Data source settings; the SAP HANA entry's Navigator (no packages
+  or calculation views), the Informix entry's (its Schema/Item step is BIcraft's choice) and the Hive LLAP (no entry in Desktop 2.160's gallery), MariaDB, Vertica, ClickHouse, Exasol, Google BigQuery, Starburst Azure Data Explorer and Hadoop File (HDFS)
+  entries' (BIcraft's own shapes) not compared with Desktop's (Informix, Vertica and Starburst tried 2026-12-14: Desktop's client or driver did not get through, see above); the Db2 entry's Navigator not compared (same reason); Get data's *Spark* entry has no hierarchical option (`source.navigate` has); the Azure and Amazon Redshift entries' Navigator queries not compared
+  with Desktop's (Redshift's driver needs a certificate Windows trusts); the XML Navigator's M not
   compared with what Desktop's XML Navigator writes; the Snowflake and Databricks Navigator queries not compared with
   what Desktop's Navigator writes; the Navigator's M (step names, `Csv.Document` without
   `Columns`, BIcraft's own folder combine) not compared with what Desktop writes; xlsx is tested
@@ -4577,6 +4889,27 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   commands that add a table, a change to `editor_settings.rs` left for its own lot. Import from sources and update on refresh
   were not reachable: they need a SQL Server, PostgreSQL or MySQL service with foreign keys, and
   none runs on the observation machine.
+- **Autodetect moved to the loads (2026-12-14**, branch `feat/desktop-autodetect-fluent2`, Power
+  BI Desktop 2.160.1233.0, Store). Seen on a new report loading synthetic CSV files one at a time
+  (Get data › Text/CSV › Load), a blank query applied with Close & Apply, the option turned off
+  and on, a refresh: Desktop autodetects at Get data's Load and Close & Apply, between the table
+  loaded and the tables already there, never at a refresh nor between two tables already loaded;
+  names compare ignoring case and the digits that end them (`Pos2` and `Pos`, `Sx3` and `Sx2`;
+  not `AlphaX` and `Alpha`); types must be equal; date/time keys are never related, with or
+  without auto date/time; columns that share no value are not, one shared value is enough; a
+  one-to-one pair makes the loaded table its "from" end and is kept over a many-to-one candidate
+  whose path would be ambiguous with it. Now `source.load` and `query.apply` (for the tables it
+  adds) run `relationship.autodetect`'s rules on the tables they add when the option is on (or not
+  set at all), in their undo step (`autodetected.added`, a failure a warning); `model.refresh`
+  autodetects nothing, on a project or a PBIX; the command follows the same name, type, value and
+  order rules (`no_shared_value`). The steps and what Desktop added are recorded in
+  `crates/engine/tests/desktop/autodetect_on_load.json`, replayed by
+  `loads_autodetect_the_relationships_desktop_added_and_a_refresh_adds_none`
+  ([formats/pbip.md](formats/pbip.md#editor-settings-pbieditorsettingsjson-g106)). Left: two CSV
+  tables Desktop loaded without promoting their header (columns `Column1`, `Column2`, text only)
+  stayed unrelated though their `Column1` values were the same unique texts, which BIcraft would
+  relate (left out of the recorded steps); Enter data (`table.enter_data`) and Desktop's handling
+  of several loaded at once in one Load were not observed.
 - **A PBIX refresh applies them too (2026-12-13).** `model.refresh` on a PBIX loads its import
   tables up to `maxParallelismPerRefresh` at once (`crates/engine/src/pbix_struct.rs`,
   `load_in_parallel`: each over its own copy of the model, results and errors taken in model order,
@@ -4608,6 +4941,18 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   could then be refused at `file.save` when their "one" column is value-encoded; the refresh warns
   instead); a relationship whose tables are not both refreshed is passed over; Desktop's own count of first-loaded tables in a PBIX.
 - **Effort.** S.
+- **Options dialog (2026-12-14**, branch `feat/options-dialog`**).** File › Options and settings is
+  now Desktop's page of two entries (Options, Data source settings), and Options a modal dialog
+  arranged as Desktop 2.160.1233.0's (observed that day on a synthetic PBIX): the page list under
+  GLOBAL and CURRENT FILE, one page at a time, OK and Cancel; changes are pending until OK, which
+  runs one command per target (`model.set`, `report.settings`, `report.query_reduction`,
+  `source.firewall`), Cancel and Escape drop them. Every page is drawn from one table, which a
+  search box (BIcraft's own) reads too: case and accent insensitive, in the window's language and
+  English, results grouped by page, the option chosen focused and marked. New on the pages: Export
+  data and the default locale for format strings (`report.settings`); display units none moved to
+  Regional settings as in Desktop ([desktop.md](desktop.md#file--options-and-settings-g63-g106)).
+  **Left:** Desktop's information icons, tooltips and Learn more links; Data source settings keeps
+  its own layout (no scope radios, search or Export PBIDS).
 
 ### G111. BIcraft visuals built in left (2026-11-23)
 
@@ -5792,10 +6137,26 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     `report.new` and `project.new` now write that reference alone (`NEW_REPORT_BASE_THEME`,
     `crates/pbip/src/create.rs`), so a new BIcraft report opens in Desktop as Desktop's own does
     ([formats/pbip.md](formats/pbip.md#base-theme-of-a-new-report-2026-12-13)).
+  - Fluent 2's look measured and drawn (2026-12-14, branch `feat/desktop-autodetect-fluent2`,
+    Power BI Desktop 2.160.1233.0): a synthetic report naming `Fluent2-CY26SU11` without its file
+    (`cargo xtask oracle-gen fluent2`) captured in Desktop with `tools/render-oracle` (texts,
+    frames through the new `frames.mjs`, shapes); BIcraft's own measurements are kept as a theme
+    document in `crates/engine/src/theme_fluent2.rs`, laid under a `Fluent2-…` base theme by
+    `theme::resolve`: #F7F7F7 page, white containers with a 1 px #E6E6E6 border, 8 px radius and
+    14/16 px padding, 20 px #242424 regular titles, 16 px #616161 subtitles, #616161 axis and legend
+    labels, #F0F0F0 gridlines, a bottom legend without title, the card's 28 px semibold value,
+    white table rows, slicers and text boxes without frame; an automatic chart title over an
+    empty subtitle is split ("Total" / "par Region"). `render-compare` on that page: mean
+    similarity 0.952 → 0.977, every chart text matched ([render.md](render.md), "Fluent 2 base
+    theme"). Tests: `a_fluent2_base_theme_named_without_its_file_takes_desktops_drawn_values`
+    (reads `crates/engine/tests/desktop/fluent2_drawn.json`),
+    `an_empty_subtitle_takes_the_by_part_of_the_automatic_title`. A new report now opens in that
+    look (`report.new` names the base theme); the app draws the selected visual's header before
+    its right-click menu, which the header covered and blocked where they overlapped.
 - **Left.**
-  - BIcraft's renderer draws a base theme named without its file with its built-in modern palette,
-    not Fluent 2's look (Desktop: a 20 px #242424 title and a 16 px #616161 subtitle; BIcraft a
-    14 px semibold title), so a new report's drawing differs from Desktop's.
+  - Fluent 2 details not drawn: Desktop's `wf_standard-font` title face (BIcraft draws Segoe UI),
+    the smooth line, the table's taller rows, header rule and "Filter" button, the slicer's check
+    boxes and spacing, the text box's 14 px default text.
 - **Done (2026-12-10).** A French template is written with a `fr-FR` model culture
   (`template.new`, `Lang::culture`): the energy template's "Coûts et carbone" page wrote its axis
   dates ("Jan 2026") and data labels ("95.2%") in English in BIcraft, because the renderer follows

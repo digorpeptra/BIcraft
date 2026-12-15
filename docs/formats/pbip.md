@@ -60,7 +60,7 @@ Data load's relationship options:
 |---|---|---|
 | `relationshipImportEnabled` | Import relationships from data sources on first load | applied by `model.refresh` (below) |
 | `relationshipRefreshEnabled` | Update or delete relationships when refreshing data | applied by `model.refresh` (below) |
-| `autodetectRelationships` | Autodetect new relationships after data is loaded | applied by `model.refresh` (below) |
+| `autodetectRelationships` | Autodetect new relationships after data is loaded | applied by `source.load` and `query.apply` (below) |
 
 `bicraft_pbip::read_editor_settings` and `write_editor_settings` move the text; the engine
 (`crates/engine/src/editor_settings.rs`) keeps it as read at `file.open` and changes it only when
@@ -109,22 +109,54 @@ that `relationship.autodetect` relates, opened, refreshed and saved in Desktop:
 So Desktop writes a `version` property instead of `$schema`, writes only the true options of a
 file it read (a false one is dropped, so absent reads as false), and gives a project without the
 file its own defaults, five options on. Its refresh adds no relationship for tables the model
-already defines, whether never loaded (no cache) or added to the model outside Desktop; autodetect
-after load presumably belongs to loading a new query (Get data, Power Query's Close & Apply; not
-observed). BIcraft's
-`model.refresh` autodetects on the tables it loads for the first time (below), which disagrees
-with Desktop for a project without a data snapshot; aligning it, by moving autodetect to the
-commands that add a table, is left (G106). BIcraft still writes `$schema`, not `version`, and
-creates no file for a project without one; Desktop opened the `$schema` form.
+already defines, whether never loaded (no cache) or added to the model outside Desktop. BIcraft
+still writes `$schema`, not `version`, and creates no file for a project without one; Desktop
+opened the `$schema` form.
 
-**Autodetect after data is loaded.** With `autodetectRelationships` true, `model.refresh` on a
-project runs `relationship.autodetect`'s rules ([model-objects.md](model-objects.md)) and adds the
-candidates that have, at one end, a table this refresh loaded for the first time, in the refresh's
-own undo step; the result lists those tables in `new_tables` and the relationships in
-`autodetected.added`. A table is loaded for the first time when the project's previous data
-snapshot (`.pbi/bicraft-data.bin`) does not hold it; a project read from Desktop's `cache.abf`
-without a snapshot gives no new tables, since the cache's tables are not listed. False or absent:
-the refresh adds nothing.
+**When Desktop autodetects relationships (2026-12-14).** Power BI Desktop 2.160.1233.0 (Store,
+French UI), started without a file (a new report, its Data load options at their defaults), then
+synthetic CSV files loaded one at a time with Home › Get data › Text/CSV › Load, one blank query
+typed in the Power Query editor and applied with Close & Apply, File › Options › Current file ›
+Data load › "Autodetect new relationships after data is loaded" turned off and on, Home ›
+Refresh, and the file saved; the relationships read from the saved file after each batch. The
+steps and what each added are recorded in `crates/engine/tests/desktop/autodetect_on_load.json`.
+
+| Step | Relationships Desktop added |
+|---|---|
+| Get data › Load of a table, option on | those between the loaded table and the tables already there |
+| Close & Apply of a new query, option on | the same, for the query's table |
+| Load with the option off | none |
+| Refresh, option on, two tables already loaded that would match | none |
+| Load of an unrelated table, option on, two tables already loaded that would match | none: only pairs with the loaded table at one end are looked at |
+| Columns `saleid` and `SaleId` | related: names compare without regard to case |
+| Columns `Pos2` and `Pos`, `Omega7` and `Omega`, `Sx3` and `Sx2` | related: digits that end a name are ignored |
+| Columns `AlphaX` and `Alpha`, `Bet` and `Beta`, `Gamme` and `Gamma` | not related |
+| A whole-number and a text column of one name | not related: the types must be equal |
+| Text, whole-number and decimal keys | related |
+| Date/time keys of one name sharing values, with and without auto date/time | not related |
+| Whole-number keys of one name sharing no value | not related |
+| A many side holding one value the one side lacks (1, 1, 9 against 1, 2, 3) | related |
+| A column named `Column1` from a CSV header | related like any other name |
+| Both columns unique | one-to-one, cross filter both directions, the loaded table at the "from" end |
+| One column unique | many-to-one, single direction, from the repeating side |
+| A new table matching a table by a one-to-one key and another by a many-to-one key whose path would be ambiguous with it | the one-to-one relationships kept, the many-to-one one left out |
+
+The relationships were all active. Six CSV files of text only, whose header Desktop kept as a
+row (columns `Column1`, `Column2`), are left out of the recorded steps: two of them, whose
+`Column1` values were the same unique texts, stayed unrelated, for a reason these files do not
+settle.
+
+BIcraft follows this. `relationship.autodetect`'s rules ([model-objects.md](model-objects.md))
+compare names ignoring case and the digits that end them, pass over date/time columns and
+columns that share no value (`no_shared_value`), add one-to-one candidates before many-to-one
+ones, and make the later table of a one-to-one pair its "from" end. With
+`autodetectRelationships` on, `source.load` (Get data's Load) and `query.apply` (Close & Apply,
+for the new tables it loads) add the candidates with one of the tables they added at one end, in
+their own undo step, listed in their result's `autodetected.added`; a failure to autodetect is a
+warning, never a failed load. `model.refresh` adds none. On means the option set true, or no
+setting at all (a new model, Desktop's default); a project file without the property, or a PBIX
+`Settings` part with `IsRelationshipAutodetectionEnabled: false`, is off. `table.import` and
+`table.enter_data` do not autodetect (Enter data was not observed).
 
 **Relationships from the data sources.** Microsoft Learn's Data load options page names the two
 options; what a key becomes and which relationships a refresh may touch are BIcraft's own rules
@@ -191,9 +223,7 @@ rows, `empty_tables`, or never loaded); the relationships added, moved or delete
 the file with the rows, only between tables the refresh writes again (whose key columns are then
 stored as a relationship's "one" side needs), and recorded in the model's own annotation
 `BIcraft_SourceRelationships` (a JSON list of from table, from column, to table, to column)
-instead of the project's data snapshot. Autodetect after load is not applied to a PBIX: it needs
-the loaded rows, and a relationship added after the refresh may be refused at save when its "one"
-column is not stored for it.
+instead of the project's data snapshot. A refresh autodetects nothing (above).
 
 ## Versions chosen, and why
 
@@ -253,9 +283,8 @@ So Desktop draws a named base theme it ships without the report carrying the fil
 and `project.new` (`bicraft_pbip::blank_report` and the created project) now write the
 `baseTheme` reference alone, with Desktop's `reportVersionAtImport`
 (`NEW_REPORT_BASE_THEME`), so a new BIcraft report opens in Desktop as Desktop's own new report
-does. BIcraft's renderer resolves the name to its built-in modern palette (the file's text classes
-and visual styles are not known without it), so its drawing of such a report is not Desktop's
-Fluent 2 look yet.
+does. BIcraft's renderer draws such a report with its own measurements of Desktop's Fluent 2
+look (2026-12-14, [render.md](../render.md), "Fluent 2 base theme").
 
 ## Safety rules
 

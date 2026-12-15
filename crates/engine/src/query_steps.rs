@@ -1148,7 +1148,25 @@ fn apply_all(
             }
         }
     }
-    Ok(json!({"queries": results, "refreshed": refresh, "warnings": warnings}))
+    // Desktop's Close & Apply autodetects the relationships of the tables it adds (File › Options ›
+    // Data load), in the same step
+    let added: Vec<String> = results
+        .iter()
+        .filter(|r| r["new"] == json!(true) && r["source"] == json!("table"))
+        .filter_map(|r| r["name"].as_str().map(str::to_string))
+        .collect();
+    let autodetected = match crate::editor_settings::autodetect_after_load(s, &added) {
+        Ok(a) => a,
+        Err(e) => {
+            warnings.push(format!("autodetect after load added nothing: {e}"));
+            None
+        }
+    };
+    let mut out = json!({"queries": results, "refreshed": refresh, "warnings": warnings});
+    if let Some(a) = autodetected {
+        out["autodetected"] = a;
+    }
+    Ok(out)
 }
 
 /// Why each partition of `parts` that is neither M nor a range cannot be reloaded from the table's

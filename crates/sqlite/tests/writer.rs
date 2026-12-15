@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rusqlite::OptionalExtension;
 
-use bicraft_sqlite::{Database, DatabaseBuilder, Error, Generated, Row, Value, rewrite};
+use bicraft_sqlite::{Database, DatabaseBuilder, Error, Generated, Row, TableKind, Value, rewrite};
 use serde_json::{Value as J, json};
 
 const FIXTURES: &[&str] = &[
@@ -224,6 +224,15 @@ fn jv(v: &Value) -> J {
     }
 }
 
+/// The rows `rewrite` can rebuild a table from: every rowid table's (a `WITHOUT ROWID` table can
+/// only be kept).
+fn rebuildable(db: &Database, t: &str) -> Option<Vec<Row>> {
+    db.table(t)
+        .is_none_or(|i| i.kind == TableKind::Rowid)
+        .then(|| db.rows_vec(t).ok())
+        .flatten()
+}
+
 fn rows_json(rows: &[Row]) -> J {
     J::Array(
         rows.iter()
@@ -250,12 +259,14 @@ fn check_both(label: &str, bytes: &[u8]) -> Database {
         if computed {
             continue;
         }
-        assert_eq!(
-            view["tables"][&t.name],
-            rows_json(&rows),
-            "{label}: table {}",
-            t.name
-        );
+        let mut ours = rows_json(&rows);
+        if t.kind == TableKind::WithoutRowid {
+            // no rowid: SQLite's dump has none either
+            for r in ours.as_array_mut().into_iter().flatten() {
+                r.as_array_mut().unwrap().remove(0);
+            }
+        }
+        assert_eq!(view["tables"][&t.name], ours, "{label}: table {}", t.name);
     }
     for e in db.schema().iter().filter(|e| e.kind == "index") {
         let n = db.rows_vec(&e.tbl_name).map(|r| r.len()).ok();
@@ -894,7 +905,7 @@ fn output_is_deterministic() {
     let db = fixture("basic");
     let keep = rewrite(&db, |_| None).unwrap();
     assert_eq!(keep, rewrite(&db, |_| None).unwrap());
-    let rebuilt = |t: &str| db.rows_vec(t).ok();
+    let rebuilt = |t: &str| rebuildable(&db, t);
     assert_eq!(rewrite(&db, rebuilt).unwrap(), rewrite(&db, rebuilt).unwrap());
 }
 
@@ -946,7 +957,7 @@ fn rewrite_identity_every_fixture() {
             let out = if mode == "keep" {
                 rewrite(&db, |_| None)
             } else {
-                rewrite(&db, |t| db.rows_vec(t).ok())
+                rewrite(&db, |t| rebuildable(&db, t))
             }
             .unwrap_or_else(|e| panic!("{label}: {e}"));
             let back = Database::from_bytes(&out).unwrap();
@@ -1098,7 +1109,7 @@ fn rewrite_hostile_inputs() {
                 continue;
             };
             let _ = rewrite(&db, |_| None);
-            let _ = rewrite(&db, |t| db.rows_vec(t).ok());
+            let _ = rewrite(&db, |t| rebuildable(&db, t));
         }
         // truncations
         for len in [clean.len() / 2, clean.len() - 1, 1024] {
@@ -1127,7 +1138,7 @@ fn real_metadata_db_identity() {
         let out = if mode == "keep" {
             rewrite(&db, |_| None)
         } else {
-            rewrite(&db, |t| db.rows_vec(t).ok())
+            rewrite(&db, |t| rebuildable(&db, t))
         }
         .unwrap();
         let back = Database::from_bytes(&out).unwrap();

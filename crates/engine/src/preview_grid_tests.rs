@@ -514,6 +514,36 @@ fn the_row_by_row_fallback_caps_its_groups() {
     assert!(reason.contains("groups (preview limit)"), "{reason}");
 }
 
+/// The time cap counts the evaluation, not the load of the model's data: a visual whose table
+/// (Power Query, 200,000 rows) takes longer to load than the cap is evaluated, not stopped.
+#[test]
+fn the_time_cap_does_not_count_loading_the_data() {
+    let mut s = model(200_000);
+    let first = s
+        .report
+        .as_ref()
+        .map(|r| r.pages[0].name.clone())
+        .unwrap_or_default();
+    run(
+        &mut s,
+        "page.rename",
+        json!({"page": first, "display_name": "Main"}),
+    );
+    let v = add(
+        &mut s,
+        "Main",
+        "tableEx",
+        json!([{"role": "Values", "field": "Sales[Product]"}, {"role": "Values", "field": "[Units]"}]),
+    );
+    // (the cap is this test thread's)
+    crate::preview::set_time_cap(Some(std::time::Duration::from_millis(200)));
+    let snap = settled(&s, &crate::SnapshotLimits::default());
+    crate::preview::set_time_cap(None);
+    let d = find(&snap, &v);
+    assert_eq!(d["status"], "ok", "{d}");
+    assert_eq!(d["total_rows"], 23, "{}", d["total_rows"]);
+}
+
 /// Under a memory limit the fallback's groups are counted against it instead of capped: a
 /// visual over the cap draws when the limit admits its groups, and names the limit when not.
 #[test]

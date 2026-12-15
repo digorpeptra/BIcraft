@@ -385,6 +385,26 @@ fn a_custom_theme_without_a_base_theme_draws_classic_titles() {
     );
 }
 
+/// Power BI Desktop 2.160.1233.0 (Fluent 2 base theme, 2026-12-14, docs/render.md): a chart
+/// with an automatic title and a subtitle shown without text puts the values in the title and
+/// "by Region" in the subtitle; a subtitle with its own text keeps the whole automatic title.
+#[test]
+fn an_empty_subtitle_takes_the_by_part_of_the_automatic_title() {
+    let chart = |sub: Value| {
+        json!({"name": "c", "type": "clusteredColumnChart", "x": 0, "y": 0, "width": 400, "height": 280,
+               "auto_title": "Total by Region", "data": cat_val(),
+               "format": {"title": {"show": true}, "subtitle": sub}})
+    };
+    let runs = |v: Value| -> Vec<String> { texts(&snap(json!([v]))).into_iter().map(|r| r.text).collect() };
+    let split = runs(chart(json!({"show": true})));
+    assert!(split.contains(&"Total".to_string()), "{split:?}");
+    assert!(split.contains(&"by Region".to_string()), "{split:?}");
+    assert!(!split.contains(&"Total by Region".to_string()), "{split:?}");
+    let own = runs(chart(json!({"show": true, "text": "Mine"})));
+    assert!(own.contains(&"Total by Region".to_string()), "{own:?}");
+    assert!(own.contains(&"Mine".to_string()), "{own:?}");
+}
+
 fn snap_with(visuals: Value) -> Value {
     snap(visuals)
 }

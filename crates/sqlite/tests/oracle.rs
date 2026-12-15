@@ -131,7 +131,8 @@ fn check_fixture(name: &str) {
         }
         if wt["without_rowid"].as_bool().unwrap() {
             assert_eq!(info.kind, TableKind::WithoutRowid, "{ctx}");
-            assert!(matches!(db.rows(tname), Err(Error::Unsupported(_))), "{ctx}");
+            // its rows (not dumped by the generator) are checked against SQLite in user_files.rs
+            db.rows_vec(tname).unwrap_or_else(|e| panic!("{ctx}: {e}"));
             continue;
         }
         assert_eq!(info.kind, TableKind::Rowid, "{ctx}");

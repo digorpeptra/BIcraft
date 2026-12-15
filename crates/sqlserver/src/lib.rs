@@ -6,7 +6,8 @@
 //! `Sql.Databases(server, options)`, over **TDS 7.4** ([MS-TDS], Microsoft's public Open
 //! Specification) on TCP, always encrypted with TLS ([`tls`]), with SQL Server, Windows or Microsoft Entra authentication:
 //!
-//! - navigation: the database's user tables and views (`Name` `schema.item`, `Schema`, `Item`,
+//! - navigation: the database's user tables and views (`Name` `schema.item`, the bare item in
+//!   `dbo`, as Desktop's Navigator shows them, `Schema`, `Item`,
 //!   `Kind` `Table`/`View`), or its schemas then their tables with `HierarchicalNavigation =
 //!   true`; `Sql.Databases` lists the databases first (`Kind = "Database"`);
 //! - the folded query of a table ([`bicraft_data::connect::RemoteQuery`]: columns, row filter,
@@ -24,6 +25,12 @@
 //! logs in with a Microsoft Entra access token (`FEDAUTH`, [`Credential::AccessToken`]) and with
 //! Windows authentication (NTLM: as the signed-in Windows user through Windows' SSPI, or with a
 //! domain account's name and password on any OS).
+//!
+//! It also runs `CommonDataService.Database(server, options)`, Power Query's Dataverse connector,
+//! over the environment's TDS endpoint (`<org>.crm.dynamics.com`, port 1433): Microsoft Entra
+//! sign-in only, the flat list of the environment's tables (schema `dbo`, by logical name),
+//! folded `SELECT`s, and native queries limited to the read-only subset Dataverse's SQL takes
+//! ([`sql::dataverse_refusal`]).
 //! See `docs/formats/tds.md`.
 
 #![deny(
@@ -249,10 +256,13 @@ impl Connector for SqlServerConnector {
     }
 
     fn handles(&self, function: &str) -> bool {
-        matches!(function, "Sql.Database" | "Sql.Databases")
+        matches!(function, "Sql.Database" | "Sql.Databases" | DATAVERSE)
     }
 
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        if function == DATAVERSE {
+            return self.open_dataverse(args);
+        }
         let text = |i: usize, what: &str| match args.get(i) {
             Some(Arg::Text(t)) => Ok(t.clone()),
             _ => Err(unsupported(format!("{function}: the {what} must be text"))),
@@ -317,7 +327,83 @@ impl Connector for SqlServerConnector {
             prelude: String::new(),
             fold: false,
             hierarchical,
+            dataverse: false,
             settings,
+            credentials: Arc::clone(&self.credentials),
+            tls: self.tls()?,
+            conn: None,
+            pool: self.pool.clone(),
+            key: None,
+            listings: HashMap::new(),
+            tables: HashMap::new(),
+        }))
+    }
+}
+
+/// The M function of Power Query's Dataverse connector.
+const DATAVERSE: &str = "CommonDataService.Database";
+
+impl SqlServerConnector {
+    /// `CommonDataService.Database(server, options)`: a Dataverse environment's TDS endpoint
+    /// (`server` its host, `<org>.crm.dynamics.com`, optionally `,port`), logged in to its
+    /// default database. Learn's one option, `CreateNavigationProperties` (relationship columns,
+    /// which bicraft does not add), changes nothing; without a server, Desktop lists the
+    /// environments through the Power Platform service, which bicraft does not call.
+    fn open_dataverse(&self, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        let server_text = match args.first() {
+            Some(Arg::Text(t)) => t.trim().to_string(),
+            None | Some(Arg::Null) => {
+                return Err(unsupported(format!(
+                    "{DATAVERSE}: give the environment's domain (<org>.crm.dynamics.com); listing \
+                     the environments you can reach needs the Power Platform service, which bicraft \
+                     does not call"
+                )));
+            }
+            Some(_) => return Err(unsupported(format!("{DATAVERSE}: the server must be text"))),
+        };
+        if args.len() > 2 {
+            return Err(unsupported(format!("{DATAVERSE} takes at most 2 arguments")));
+        }
+        if server_text.contains("://") || server_text.ends_with('/') {
+            return Err(unsupported(format!(
+                "{DATAVERSE}: give the environment's domain without https:// or a trailing / \
+                 (<org>.crm.dynamics.com)"
+            )));
+        }
+        let server = server::parse(&server_text).map_err(unsupported)?;
+        if server.instance.is_some() {
+            return Err(unsupported(format!(
+                "{DATAVERSE}: a Dataverse environment has no instance name"
+            )));
+        }
+        match args.get(1) {
+            None | Some(Arg::Null) => {}
+            Some(Arg::Record(fields)) => {
+                for (name, v) in fields {
+                    match (name.as_str(), v) {
+                        ("CreateNavigationProperties", Arg::Logical(_) | Arg::Null) => {}
+                        (n, _) => {
+                            return Err(unsupported(format!(
+                                "{DATAVERSE}: option `{n}` is not supported by bicraft (it takes \
+                                 CreateNavigationProperties, true or false)"
+                            )));
+                        }
+                    }
+                }
+            }
+            Some(_) => return Err(unsupported(format!("{DATAVERSE}: the options must be a record"))),
+        }
+        Ok(Box::new(SqlSource {
+            server,
+            server_text,
+            all: false,
+            database: None,
+            query: None,
+            prelude: String::new(),
+            fold: false,
+            hierarchical: false,
+            dataverse: true,
+            settings: self.settings.clone(),
             credentials: Arc::clone(&self.credentials),
             tls: self.tls()?,
             conn: None,
@@ -337,6 +423,16 @@ struct Object {
     view: bool,
 }
 
+/// A table's `Name` in the flat navigation table: `schema.item`, the bare item in `dbo`
+/// (docs/formats/desktop-connectors.md).
+fn flat_name(schema: &str, item: &str) -> String {
+    if schema == "dbo" {
+        item.to_string()
+    } else {
+        format!("{schema}.{item}")
+    }
+}
+
 /// The navigation tree and queries of one connector call.
 struct SqlSource {
     server: server::Server,
@@ -350,6 +446,9 @@ struct SqlSource {
     /// `Value.NativeQuery` with `EnableFolding = true`: later steps fold over the query.
     fold: bool,
     hierarchical: bool,
+    /// `CommonDataService.Database`: Microsoft Entra sign-in only, native queries checked
+    /// against Dataverse's SQL, no foreign keys read.
+    dataverse: bool,
     settings: Settings,
     credentials: CredentialProvider,
     tls: Arc<ClientConfig>,
@@ -400,6 +499,19 @@ impl SqlSource {
         if self.conn.is_none() {
             let credential = (self.credentials)(&self.server_text)
                 .map_err(|e| ConnectError::new(ConnectErrorKind::Credentials, e))?;
+            // Dataverse's TDS endpoint takes Microsoft Entra ID only (Learn): a login or a
+            // Windows account never leaves bicraft
+            if self.dataverse && !matches!(credential, Credential::AccessToken(_)) {
+                return Err(ConnectError::new(
+                    ConnectErrorKind::Credentials,
+                    format!(
+                        "Dataverse: `{}` signs in with a Microsoft Entra ID account only, not a SQL \
+                         Server or Windows login: sign in to it (Data source settings › Sign in…, \
+                         source.sign_in)",
+                        self.server_text
+                    ),
+                ));
+            }
             // a native query may change the session: its connection is its own
             let key = self.query.is_none().then(|| self.key(&credential));
             let reused = key.and_then(|k| self.pool.0.take(k));
@@ -572,7 +684,7 @@ impl SqlSource {
                 let list = self.objects(db.clone())?;
                 let o = list
                     .iter()
-                    .find(|o| format!("{}.{}", o.schema, o.item) == *name)
+                    .find(|o| flat_name(&o.schema, &o.item) == *name)
                     .ok_or_else(|| {
                         ConnectError::new(
                             ConnectErrorKind::DataSource,
@@ -675,7 +787,7 @@ impl Source for SqlSource {
         Ok(match (self.hierarchical, rest) {
             (false, []) => objects
                 .iter()
-                .map(|o| object_entry(o, format!("{}.{}", o.schema, o.item)))
+                .map(|o| object_entry(o, flat_name(&o.schema, &o.item)))
                 .collect(),
             (true, []) => {
                 let mut schemas: Vec<String> = objects.iter().map(|o| o.schema.clone()).collect();
@@ -755,9 +867,13 @@ impl Source for SqlSource {
 
     /// The foreign keys of each database the tables at `tables` are in, from `sys.foreign_keys`
     /// and `sys.foreign_key_columns` (the evaluator keeps those among `tables`); the tables get
-    /// their navigation paths (`schema.item`, or the schema then the item with hierarchical
+    /// their navigation paths (the flat `Name`, or the schema then the item with hierarchical
     /// navigation, after the database for `Sql.Databases`).
     fn foreign_keys(&mut self, tables: &[Vec<String>]) -> Result<Option<Vec<ForeignKey>>, ConnectError> {
+        // Dataverse's SQL reads no catalog of keys (its metadata functions are refused)
+        if self.dataverse {
+            return Ok(None);
+        }
         let mut databases: Vec<Option<String>> = Vec::new();
         for path in tables {
             let (db, _) = self.split(path)?;
@@ -774,7 +890,7 @@ impl Source for SqlSource {
                 if hierarchical {
                     path.extend([schema.to_string(), item.to_string()]);
                 } else {
-                    path.push(format!("{schema}.{item}"));
+                    path.push(flat_name(schema, item));
                 }
                 path
             }));
@@ -801,6 +917,11 @@ impl Source for SqlSource {
         if native.query.trim().is_empty() {
             return Err(unsupported("Value.NativeQuery: the query is empty"));
         }
+        if self.dataverse
+            && let Some(why) = sql::dataverse_refusal(&native.query)
+        {
+            return Err(unsupported(format!("Value.NativeQuery on Dataverse: {why}")));
+        }
         let prelude = sql::declares(&native.named("SQL Server")?).map_err(unsupported)?;
         Ok(Some(Box::new(SqlSource {
             server: self.server.clone(),
@@ -811,6 +932,7 @@ impl Source for SqlSource {
             prelude,
             fold: native.fold,
             hierarchical: false,
+            dataverse: self.dataverse,
             settings: self.settings.clone(),
             credentials: Arc::clone(&self.credentials),
             tls: Arc::clone(&self.tls),

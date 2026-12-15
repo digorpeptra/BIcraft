@@ -78,23 +78,24 @@ fn the_preview_lists_candidates_and_changes_nothing() {
     assert_eq!(
         pairs(&v, "candidates"),
         [
+            // both sides unique: one-to-one first, the later table at the "from" end
+            p("Priority[Project]", "Budget[Project]"),
             p("Sales[ProductKey]", "Product[ProductKey]"),
             p("Sales[Region]", "Region[Region]"),
-            p("Budget[Project]", "Priority[Project]"),
         ]
     );
     let c = &v["candidates"];
     assert_eq!(
         (
-            c[0]["from_cardinality"].clone(),
-            c[0]["to_cardinality"].clone(),
-            c[0]["cross_filter"].clone()
+            c[1]["from_cardinality"].clone(),
+            c[1]["to_cardinality"].clone(),
+            c[1]["cross_filter"].clone()
         ),
         (json!("many"), json!("one"), json!("single"))
     );
-    // both sides unique: one-to-one, both directions
+    // one-to-one, both directions
     assert_eq!(
-        (c[2]["from_cardinality"].clone(), c[2]["cross_filter"].clone()),
+        (c[0]["from_cardinality"].clone(), c[0]["cross_filter"].clone()),
         (json!("one"), json!("both"))
     );
     // the model and the undo history are as they were
@@ -110,7 +111,7 @@ fn apply_adds_them_in_one_undo_step() {
     assert_eq!(v["added"].as_array().map(Vec::len), Some(3));
     let m = s.model.as_ref().unwrap();
     assert_eq!(m.relationships.len(), 3);
-    let r = &m.relationships[2];
+    let r = &m.relationships[0];
     assert_eq!(r.cross_filtering_behavior.as_deref(), Some("bothDirections"));
     assert_eq!(r.from_cardinality.as_deref(), Some("one"));
     assert_eq!(r.name.len(), 36, "a GUID name, as Desktop names them");
@@ -153,7 +154,7 @@ fn no_unique_side_no_data_or_another_type_gives_no_candidate() {
     let mut s = Session::new();
     run(&mut s, "model.new", json!({"name": "M"}));
     import(&mut s, "A", "#table(type table [K = number], {{1}, {1}})");
-    import(&mut s, "B", "#table(type table [K = number], {{2}, {2}})");
+    import(&mut s, "B", "#table(type table [K = number], {{1}, {1}})");
     // C[K] is text: no match with A[K] or B[K]
     import(&mut s, "C", "#table(type table [K = text], {{\"1\"}})");
     // tables without data
@@ -215,8 +216,9 @@ fn a_candidate_that_makes_paths_ambiguous_is_left_out() {
         json!({"from": "Sales[K]", "to": "Product[K]"}),
     );
     let v = run(&mut s, "relationship.autodetect", json!({}));
-    // Region → Sales is found first; Region → Product would give Region two paths to Sales
-    assert_eq!(pairs(&v, "candidates"), [p("Sales[R]", "Region[R]")]);
+    // Region ↔ Sales (both unique: one-to-one) comes first; Product → Region would give two
+    // paths between Product and Sales
+    assert_eq!(pairs(&v, "candidates"), [p("Region[R]", "Sales[R]")]);
     assert_eq!(pairs(&v, "skipped"), [p("Product[R]", "Region[R]")]);
     assert!(
         v["skipped"][0]["reason"].as_str().unwrap().contains("ambiguous"),
@@ -253,8 +255,8 @@ fn what_it_adds_is_saved_to_pbip_and_pbix() {
         assert_eq!(got.len(), 3, "{format}: {list}");
         assert!(
             got.contains(&(
-                "Budget[Project]".into(),
                 "Priority[Project]".into(),
+                "Budget[Project]".into(),
                 "one".into(),
                 "both".into()
             )),

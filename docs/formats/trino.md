@@ -1,0 +1,166 @@
+# Starburst connector (Trino's client protocol, `crates/trino`)
+
+Status: implemented 2026-12-14 (G21), **not yet tried against a real Starburst or Trino server**:
+none was available, so the protocol is implemented from the sources below and tested against the
+scripted coordinator of `crates/trino/src/fake.rs` only.
+`StarburstPresto.Contents(Host, Port [, options])` in BIcraft's Power Query evaluator, over Trino's
+HTTP client protocol (Starburst Enterprise is a Trino distribution), HTTPS unless the caller turns
+encryption off, signing in with a user name and password (basic authentication) or a user name
+alone. Opt-in like the other database connectors ([data-sources.md](data-sources.md),
+*Connectors*): it runs only for `allow_connectors: ["starburst"]` (CLI `--allow-connector
+starburst`).
+
+**Sources.** Microsoft Learn's page `power-query/connectors/starburst-presto` (*Starburst*, updated
+2026-10-09: data source kind `StarburstPresto`, the function with a required `Host` text and `Port`
+number (443 in its example) and an optional options record with `Role`, `Catalog` (restricts the
+Navigator to one catalog), `UseSystemProxy` (`No` by default) and `ExtraConnectionString` (the
+driver's non-credential properties, `AllowSelfSignedServerCert=1;Min_TLS=1.2` in its example);
+Import and DirectQuery; sign-in by password, access token, Kerberos or OAuth; the Navigator by
+catalog then table; no default port stated, no M example). Its sibling page
+`power-query/connectors/starburst` (`StarburstAad.Contents`, Microsoft Entra ID) is not run.
+Trino's public documentation (trino.io, Trino 484, read on 2026-12-14; Trino is Apache-2.0):
+`develop/client-protocol` (`POST /v1/statement` with the SQL as body; the `X-Trino-User`,
+`X-Trino-Source`, `X-Trino-Catalog` and `X-Trino-Schema` request headers, needed on the first
+request only; the `QueryResults` page with `id`, `nextUri`, `columns`, `data`, `updateType`,
+`error`; following `nextUri` with `GET` until it is absent; `DELETE` on `nextUri` to stop a query;
+`502`, `503`, `504` retried after 50–100 ms, `429` after `Retry-After`; any other status a
+failure; `status` for humans only), `language/types` (the type names), `security/password-file`
+(password authentication requires TLS) and the `SHOW CATALOGS` and `information_schema` pages. The
+protocol page does not say how each type's values are written in `data`: the shapes below are
+BIcraft's reading, checked against its own fake only. No code was read or copied; no GPL source
+was read.
+
+## The function
+
+`StarburstPresto.Contents(Host, Port [, options])` (two or three arguments, as the M signatures
+list). `Host` is a host name or address, an `http://` or `https://` prefix and a trailing `/`
+dropped; `Port` a whole number from 1 to 65535 (the Get data entry's default: 443, Learn's
+example; a `host:port` server text gives it too). `options` is a record:
+
+| Option | Effect |
+|---|---|
+| `Catalog` | the Navigator lists this catalog alone; sent as `X-Trino-Catalog` |
+| `Role` | empty only: a role is refused (not supported yet) |
+| `UseSystemProxy` | `No` (or empty, `false`) only: BIcraft connects directly, `Yes` is refused |
+| `ExtraConnectionString` | `Key=Value;…`: `AllowSelfSignedServerCert=0/1` (trust any certificate), `SSL=0/1` (plain HTTP or HTTPS), `Min_TLS=1.0/1.1/1.2` (rustls negotiates TLS 1.2 or 1.3; `1.3` is refused); any other property is refused by name |
+
+Any other option is refused with an error naming it. `Value.NativeQuery` is refused (Learn
+documents no native query).
+
+## Navigation
+
+The source is a table of catalogs (`Name`, `Kind = "Database"`, `Data`), each a table of its schemas
+(`Kind = "Schema"`), each a table of its tables and views (`Kind = "Table"` or `"View"`). Learn names
+only catalogs and tables; the kinds are BIcraft's reading (the ones Power Query's ODBC navigators
+use), not compared with Desktop. BIcraft's Navigator writes:
+
+```
+let
+    Source = StarburstPresto.Contents("sb.example.com", 443),
+    tpch_Database = Source{[Name="tpch",Kind="Database"]}[Data],
+    sf1_Schema = tpch_Database{[Name="sf1",Kind="Schema"]}[Data],
+    orders_Table = sf1_Schema{[Name="orders",Kind="Table"]}[Data]
+in
+    orders_Table
+```
+
+with `[Catalog="tpch"]` as third argument when a catalog is typed. The listings: `SHOW CATALOGS`;
+`SELECT schema_name FROM "c"."information_schema"."schemata"` (without `information_schema`);
+`SELECT table_name, table_type FROM "c"."information_schema"."tables" WHERE table_schema = '…'`
+(`VIEW` a view, anything else a table); a table's columns from
+`"c"."information_schema"."columns"` in `ordinal_position` order (none: the table does not
+exist, an error).
+
+## Requests
+
+Each statement is one `POST /v1/statement` (the SQL as UTF-8 text), then a `GET` on each page's
+`nextUri` until a page has none. Every request carries `X-Trino-User`, `X-Trino-Source: bicraft`
+and, with a password, `Authorization: Basic …`; the first also `X-Trino-Catalog` when the options
+name one. A password is sent over HTTPS only (Trino accepts passwords only over TLS); over plain
+HTTP (`BICRAFT_STARBURST_ENCRYPT=0`, `SSL=0`) a credential with a password is refused before
+anything is sent, and a user alone is sent. The tests set `Settings::password_over_http` to reach
+the plain-HTTP fake.
+
+Bounds: one deadline from the `POST` to the last byte of the last page (the command timeout, 10
+minutes by default), each page at most 64 MiB, all pages together at most 1 GiB, the rows at the
+caller's cap, at most 10 000 columns. A query stopped early (a cap, the deadline, an error while
+handing the rows on) is cancelled with a `DELETE` on its last `nextUri` (5 s at most, its answer
+not read). `429`, `502`, `503` and `504` are retried after 100 ms (`Retry-After`, capped at 1 s),
+50 times at most. No redirect, no proxy, and a `nextUri` on another scheme, host or port than the
+server's is refused (neither followed nor cancelled): requests carry the credentials to the server
+the query names only. A coordinator behind a proxy that names itself otherwise in `nextUri` is
+therefore refused; Trino's forwarded-header setting fixes that on the server.
+
+Errors: `401` or `403` is a credentials error; a page's `error` (`errorName`, `message`) a catchable
+`DataSource.Error` (`Starburst: TABLE_NOT_FOUND: …`); another status a network error naming it.
+
+## Types
+
+| Trino | M | Value in `data` | Filters fold |
+|---|---|---|---|
+| `varchar`, `varchar(n)` | text | string | yes |
+| `char(n)` | text | string (padded) | no (padded comparison) |
+| `boolean` | logical | `true`/`false` | yes |
+| `tinyint`, `smallint`, `integer`, `bigint` | `Int8`…`Int64` | number | yes |
+| `decimal(p,s)` | decimal | string | yes |
+| `double` | double | number, `"NaN"`, `"Infinity"`, `"-Infinity"` | yes |
+| `real` | single | as `double` | no (single precision) |
+| `date` | date | `"yyyy-mm-dd"` (years 0000–9999) | yes |
+| `time(p)` | time | `"hh:mm:ss[.f…]"` (up to 12 digits, milliseconds kept) | no |
+| `timestamp(p)` | date-time | `"yyyy-mm-dd hh:mm:ss[.f…]"` | no |
+| `timestamp(p) with time zone` | date-time-zone | `"… UTC"` or `"… ±hh:mm"`; a named zone (`Europe/Paris`) is refused | no |
+| `varbinary` | binary | base64 string | no |
+| `time with time zone`, `json`, `uuid`, `ipaddress`, intervals, `array`, `map`, `row`, others | text | the value's JSON text | no |
+| `unknown` (a `NULL` column) | any | `null` | no |
+
+## SQL and folding
+
+Folded queries and DirectQuery's grouped query are written by `crates/trino/src/sql.rs` through the
+shared writer (`bicraft_data::sql_text`, `RowSql`). Trino's dialect, where it differs:
+
+| Point | Trino | Written |
+|---|---|---|
+| Identifier quoting | double quotes, `"` doubled; every name folded to lower case, quoted or not | `"c"."s"."t"` |
+| Text literals | `'…'`, `'` doubled, no backslash escapes; Unicode literals `U&'…'` | plain, or `U&'…\0000…'` (backslash doubled) for a text holding NUL |
+| Decimal literals | `0.0001` is an exact `DECIMAL` | Currency rounding `… * 0.0001`, as PostgreSQL |
+| Double literals | `1.5` is a `DECIMAL`; `1.5e0` a `DOUBLE` | `CAST(1.5e0 AS double)` |
+| `CAST` | `bigint`, `double`; decimal or double to `bigint` rounds half away from zero | only whole values cast to `bigint` (the Currency's ten-thousandths, a rounding's floor) |
+| Dates | `DATE 'yyyy-mm-dd'` | years 0000–9999, others refused |
+| String comparison | code points, no collation, no `COLLATE` | nothing written |
+| NULL ordering | nulls last both ways by default | `ASC NULLS FIRST`, `DESC NULLS LAST` (M's order) |
+| Function names | case-insensitive | upper case, as elsewhere |
+| Empty `IN` | not allowed | `1 = 0` |
+| `SUM` of whole numbers | `bigint` already | the shared `CAST(… AS bigint)` kept |
+| Row limit | `LIMIT n` | `LIMIT n` |
+
+The connector folds sorts, groupings, row expressions (products, Currency rounding) and left joins
+of tables of the same call (`folds_text_order` stays off). DirectQuery's grouped query was compared
+with the rows' values on the fake's SQL evaluator (`crates/engine/src/direct_query_fold_tests.rs`,
+`mod trino`), never on Trino.
+
+## Credentials
+
+`source.credentials {kind: starburst, server, user, password?}` keeps a user and password in memory
+for the host (any port), never in the file; without one, `BICRAFT_STARBURST_USER` (and
+`BICRAFT_STARBURST_PASSWORD`, optional). `BICRAFT_STARBURST_ENCRYPT=0` connects over plain HTTP,
+`BICRAFT_STARBURST_TRUST_SERVER_CERTIFICATE=1` accepts any certificate, `BICRAFT_STARBURST_CA_FILE`
+names PEM CA certificates. Access tokens, Kerberos, OAuth, roles and Microsoft Entra ID
+(`StarburstAad.Contents`) are not supported.
+
+## Tested
+
+Against BIcraft's fake coordinator only (`crates/trino/tests/fake_trino.rs`): the basic
+authentication header on every request, `nextUri` paging over several pages, the navigation
+statements, every type above, query errors, a `401`, a `503` retried, a `nextUri` on another host
+refused, a password over plain HTTP refused, and hostile answers: pages that never end (with rows:
+the row and byte caps; without: the deadline), a page sent a byte at a time (the deadline), a page
+larger than the byte cap, each followed by its `DELETE`. The engine test
+(`crates/engine/tests/model/starburst_tests.rs`) runs Get data to refresh, the UI test the Get data
+entry; `tests/fuzz_smoke.rs` and the cargo-fuzz target `trino_pages` mutate the pages.
+
+## Not done
+
+A real Starburst or Trino server; the `Role` option; access tokens, Kerberos, OAuth, Microsoft
+Entra ID; named time zones in `timestamp with time zone`; the spooling protocol
+(`X-Trino-Query-Data-Encoding`); session properties and the `X-Trino-Set-*` answer headers (no
+statement BIcraft sends changes the session); the Navigator's kinds and M compared with Desktop.

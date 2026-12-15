@@ -51,6 +51,8 @@ pub(crate) struct IdentAt {
     /// Byte range of the identifier token (`#"quoted"` included).
     pub start: usize,
     pub end: usize,
+    /// `@name` ([`Expr::Inclusive`]).
+    pub inclusive: bool,
 }
 
 const EOF: Token = Token {
@@ -136,8 +138,9 @@ impl Parser<'_> {
         t
     }
 
-    /// An identifier reference read from token `t`, with its position recorded.
-    fn ident(&mut self, name: &str, t: &Token) -> Expr {
+    /// An identifier reference read from token `t` (`@name` when `inclusive`), with its position
+    /// recorded.
+    fn ident(&mut self, name: &str, t: &Token, inclusive: bool) -> Expr {
         let name: Rc<str> = name.into();
         self.idents.push(IdentAt {
             name: name.clone(),
@@ -145,8 +148,26 @@ impl Parser<'_> {
             column: t.column,
             start: t.start,
             end: t.end,
+            inclusive,
         });
-        Expr::Ident(name)
+        if inclusive {
+            Expr::Inclusive(name)
+        } else {
+            Expr::Ident(name)
+        }
+    }
+
+    /// `e`, the initializer of the let variable or record field `name` whose identifier
+    /// references were recorded from `from` on, marked [`Expr::HidesOwnName`] when a plain
+    /// reference in it names `name` (the M specification's exclusive identifier references).
+    fn initializer(&self, name: &str, from: usize, e: Expr) -> Expr {
+        let own = self
+            .idents
+            .get(from..)
+            .unwrap_or_default()
+            .iter()
+            .any(|i| !i.inclusive && &*i.name == name);
+        if own { Expr::HidesOwnName(Box::new(e)) } else { e }
     }
 
     fn err_here(&self, message: impl Into<String>) -> Error {
@@ -264,7 +285,9 @@ impl Parser<'_> {
                 loop {
                     let name = self.name()?;
                     self.expect("=")?;
+                    let from = self.idents.len();
                     let e = self.expr()?;
+                    let e = self.initializer(&name, from, e);
                     bindings.push((name, Rc::new(e)));
                     if !self.eat(",") {
                         break;
@@ -578,12 +601,12 @@ impl Parser<'_> {
                 Ok(match h.as_str() {
                     "#infinity" => Expr::Const(Value::num(f64::INFINITY)),
                     "#nan" => Expr::Const(Value::num(f64::NAN)),
-                    _ => self.ident(&h, &t),
+                    _ => self.ident(&h, &t, false),
                 })
             }
             Tok::Quoted(s) => {
                 self.bump();
-                Ok(self.ident(&s, &t))
+                Ok(self.ident(&s, &t, false))
             }
             Tok::Ident(s) => match s.as_str() {
                 "true" => {
@@ -601,14 +624,14 @@ impl Parser<'_> {
                 kw if KEYWORDS.contains(&kw) => Err(self.err_here(format!("unexpected keyword `{kw}`"))),
                 _ => {
                     self.bump();
-                    Ok(self.ident(&s, &t))
+                    Ok(self.ident(&s, &t, false))
                 }
             },
             Tok::Punct("@") => {
                 self.bump();
                 let at = self.peek().clone();
                 let name = self.name()?;
-                Ok(self.ident(&name, &at))
+                Ok(self.ident(&name, &at, true))
             }
             Tok::Punct("...") => {
                 self.bump();
@@ -658,7 +681,9 @@ impl Parser<'_> {
                 let mut name = name;
                 loop {
                     self.expect("=")?;
+                    let from = self.idents.len();
                     let e = self.expr()?;
+                    let e = self.initializer(&name, from, e);
                     fields.push((name, Rc::new(e)));
                     if self.eat("]") {
                         break;

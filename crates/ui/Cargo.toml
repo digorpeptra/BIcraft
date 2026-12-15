@@ -43,6 +43,8 @@ bicraft-mem.workspace = true
 bicraft-engine = { workspace = true, features = ["fake-endpoints"] }
 # gzip partitions of the fake Snowflake account (testsupport/fake_snowflake.rs; already in the tree)
 flate2.workspace = true
+# Writes the SQLite database of the Get data › SQLite database test (get_data_ui_tests.rs).
+bicraft-sqlite.workspace = true
 # Builds the tests' own tiny `.pbiviz` packages (custom_visuals_ui_tests.rs).
 bicraft-opc.workspace = true
 # The local OAuth 2.0 provider of the sign-in tests (signin_ui_tests.rs).
@@ -59,8 +61,17 @@ bicraft-db2 = { workspace = true, features = ["fake-server"] }
 bicraft-hana = { workspace = true, features = ["fake-server"] }
 # The scripted fake ClickHouse HTTP server of the ClickHouse source test (get_data_ui_tests.rs).
 bicraft-clickhouse = { workspace = true, features = ["fake-server"] }
+# The scripted fake BigQuery REST server of the Google BigQuery source test (get_data_cloud_ui_tests.rs).
+bicraft-bigquery = { workspace = true, features = ["fake-server"] }
+# The scripted fake Kusto REST server of the Azure Data Explorer source test (get_data_ui_tests.rs).
+bicraft-kusto = { workspace = true, features = ["fake-server"] }
+# The scripted fake storage server of the Azure Blob Storage and Data Lake source tests
+# (get_data_storage_ui_tests.rs).
+bicraft-azstorage = { workspace = true, features = ["fake-server"] }
 # The scripted fake Exasol server of the Exasol source test (get_data_ui_tests.rs).
 bicraft-exasol = { workspace = true, features = ["fake-server"] }
+# The scripted fake Trino coordinator of the Starburst source test (get_data_ui_tests.rs).
+bicraft-trino = { workspace = true, features = ["fake-server"] }
 # The scripted fake HiveServer2 server of the Spark and Impala source tests (get_data_ui_tests.rs).
 bicraft-hive = { workspace = true, features = ["fake-server"] }
 # The test HTTP server of the Web and OData source tests (get_data_ui_tests.rs).

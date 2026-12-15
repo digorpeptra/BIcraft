@@ -63,13 +63,15 @@ ported or generated from the IDL.
   `Implementation` (`"1.0"`, `"2.0"` or null; accepted, BIcraft has one implementation; Learn
   documents `"2.0"` for the HTTP protocol only, and BIcraft refuses `"2.0"` with the Standard
   protocol as Learn says Desktop does), `ConnectionTimeout` and `CommandTimeout` (durations, as
-  for the other connectors). Any other option is refused with its name.
+  for the other connectors). Each option may be null, as Desktop's Get data writes the ones left
+  empty ([desktop-connectors.md](desktop-connectors.md)). Any other option is refused with its
+  name.
 
 `Impala.Database(server [, options])`:
 
 - **Server**: `host[:port]` (port 21050 by default, as Learn says).
 - **Options**: `Implementation` (`"2.0"`, `"1.0"` or null; accepted, see above),
-  `ConnectionTimeout`, `CommandTimeout`. Any other option is refused.
+  `ConnectionTimeout`, `CommandTimeout` (each may be null). Any other option is refused.
 
 `ApacheHiveLLAP.Database(server, database, thriftTransport [, options])`:
 
@@ -129,15 +131,20 @@ reads the recording) and Hive LLAP takes exactly the allowed transports
 
 ## Navigation
 
-Learn does not describe the Navigator's columns; the shapes below are BIcraft's, **not compared
-with Desktop**:
+Learn does not describe the Navigator's columns. Spark's flat list and Impala's tree were
+compared with what Desktop 2.160.1233.0 wrote and showed against the fake server
+([desktop-connectors.md](desktop-connectors.md), 2026-12-14); Spark's tree and Hive LLAP's list
+are BIcraft's shapes, **not compared with Desktop**:
 
-- `Impala.Database`: the databases (`GetSchemas`), each a row `Name`, `Kind` = `Database`; under
-  each, its tables and views (`GetTables`), `Name`, `Kind` = `Table` or `View`, reached as
-  `Source{[Name="db",Kind="Database"]}[Data]{[Name="t",Kind="Table"]}[Data]`.
-- `ApacheSpark.Tables`: a flat list of every table, `Name` `schema.table`, `Schema`, `Item`,
-  `Kind` (`Table` or `View`), reached as `Source{[Schema="s",Item="t"]}[Data]`; with
-  `HierarchicalNavigation = true`, the Impala tree.
+- `Impala.Database`: the databases (`GetSchemas`), each a row `Name`, `Kind` = `Schema` (as
+  Desktop's Navigator shows them); under each, its tables and views (`GetTables`), `Name`,
+  `Kind` = `Table` or `View`, reached as
+  `Source{[Name="db",Kind="Schema"]}[Data]{[Name="t",Kind="Table"]}[Data]`. A database asked
+  as `Kind="Database"`, the form BIcraft wrote before 2026-12-14, is still found.
+- `ApacheSpark.Tables`: a flat list of every table, `Name` `schema.table` (the table alone in
+  `default`, as Desktop shows it), `Schema`, `Item`, `Kind` (`Table` or `View`), reached as
+  `Source{[Schema="s",Item="t"]}[Data]`; with `HierarchicalNavigation = true`, a database
+  (`Kind` = `Database`) → table tree.
 - `ApacheHiveLLAP.Database` and `AzureHiveLLAP.Database`: the tables and views of the call's
   database (`GetTables` with that schema), `Name`, `Kind` = `Table` or `View`, reached as
   `Source{[Name="t",Kind="Table"]}[Data]`. The session opens in that database (`OpenSession`'s
@@ -259,12 +266,16 @@ Since 2026-12-13 (`crates/engine/src/hive.rs`; Hive LLAP the same day, later):
   `BICRAFT_SPARK_PASSWORD` or `BICRAFT_IMPALA_USER` / `BICRAFT_IMPALA_PASSWORD`, else names
   what to do. `source.settings` lists the sources with their credential kind (`database` or
   `anonymous`); `source.privacy {kind: spark | impala}` sets their levels.
-- `source.navigate {kind: spark, server, protocol?: standard | http}` writes
-  `ApacheSpark.Tables(server, SparkProtocol.Standard | SparkProtocol.HTTP)` (no options: Learn
-  shows no complete call) then a `Source{[Schema=…,Item=…]}[Data]` step per item;
-  `{kind: impala, server}` writes `Impala.Database(server, [Implementation="2.0"])` (Learn's
-  example) then a `<db>_Database` and a `<table>_Table` (or `_View`) step. Both are BIcraft's
-  own shapes, not compared with Desktop's Navigator.
+- `source.navigate {kind: spark, server, protocol?: standard | http, hierarchical?}` writes
+  `ApacheSpark.Tables(server, 0 | 2, [BatchSize=null, HierarchicalNavigation=null,
+  Implementation=null])` then a `Source{[Schema=…,Item=…]}[Data]` step per item; with
+  `hierarchical: true` (since 2026-12-14), `HierarchicalNavigation=true` then a `<db>_Schema` and
+  a `<table>_Table` (or `_View`) step, the connector listing a hierarchical server's databases as
+  `Schema` as Desktop does;
+  `{kind: impala, server}` writes `Impala.Database(server, [Implementation=null,
+  ConnectionTimeout=null, CommandTimeout=null])` then a `<db>_Schema` and a `<table>_Table` (or
+  `_View`) step: what Desktop 2.160.1233.0's Get data wrote against the fake server
+  ([desktop-connectors.md](desktop-connectors.md)).
 - Get data's *Spark* and *Impala* entries (EN, FR): a server, Spark's protocol, Impala's
   anonymous access check box, a user and password; Data source settings edits and clears the
   credentials.
@@ -294,13 +305,17 @@ in the app `get_data_spark_over_http_signs_in_lists_and_previews`,
 with nulls, rows over several fetches, the asynchronous status polls, server errors, a refused
 sign-in on each transport, navigation of both shapes, and hostile replies. The fake implements
 the protocol from this note, so a misreading of the specifications would be shared by both
-sides: only a real server can settle it.
+sides: only a real server can settle it. Desktop's own Spark and Impala drivers were pointed at
+the fake (2026-12-14, [desktop-connectors.md](desktop-connectors.md)): they signed in, listed,
+previewed and loaded once the fake also answered `GetInfo`, `GetColumns`, `set -v` and
+`DESCRIBE`, and took a SASL response frame sent with the status `OK`, as Desktop's Spark driver
+sends it.
 
 ## Not done
 
 - Not tried against a real Spark, Impala, Hive LLAP server or HDInsight cluster.
 - Hive LLAP: the Navigator's shape (and whether it writes `HiveProtocol.Standard` or the
-  number) not checked against Desktop; Learn announces the connector's deprecation from April
-  2026.
+  number) not checked against Desktop: Desktop 2.160.1233.0's Get data has no Hive LLAP entry;
+  Learn announces the connector's deprecation from April 2026.
 - `AzureSpark.Tables` (HDInsight), Kerberos, SASL quality of protection, the compressed
   `binaryColumns` row sets, the Thrift compact protocol.

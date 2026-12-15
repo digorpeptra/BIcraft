@@ -70,7 +70,16 @@ pub(crate) type Bindings = Rc<Vec<(Rc<str>, Rc<Expr>)>>;
 #[derive(Debug)]
 pub(crate) enum Expr {
     Const(Value),
+    /// A plain (exclusive) identifier reference: inside the initializer of a let variable or
+    /// record field, it does not see that binding itself.
     Ident(Rc<str>),
+    /// `@name`, an inclusive identifier reference: it also sees the let variable or record field
+    /// being initialized (recursion through `@f`).
+    Inclusive(Rc<str>),
+    /// The initializer of a let variable or record field that names its own binding by a plain
+    /// reference: evaluated with that binding hidden from plain references, which reach the
+    /// enclosing scope instead (`Interp::initializer`).
+    HidesOwnName(Box<Expr>),
     Let(Bindings, Box<Expr>),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     Func(Rc<Vec<Param>>, Rc<Expr>),
@@ -92,4 +101,8 @@ pub(crate) enum Expr {
     Error(Box<Expr>),
     Try(Box<Expr>, Handler),
     NotImplemented,
+    /// A step of a query's outermost `let` that depends on another step depending back on it:
+    /// reading it fails the evaluation with the cyclic-reference error, which `try` does not
+    /// catch (set by `m::mark_step_cycles`, evaluation only; Power BI Desktop 2.160.1233.0).
+    StepCycle,
 }

@@ -116,9 +116,10 @@ fn let_aliases_and_parens() {
         load("let a = b, b = a in a"),
         Err(Error::Evaluation { .. })
     ));
+    // a name nothing binds: Power BI Desktop's missing-name error (tests/desktop/m_semantics.json)
     assert!(matches!(
         load("let a = #table({\"A\"}, {}) in zz"),
-        Err(Error::UnsupportedSource(_))
+        Err(Error::Evaluation { message, .. }) if message.contains("The import zz matches no exports")
     ));
 }
 
@@ -128,7 +129,6 @@ fn unsupported_sources() {
         // File access is disabled without a file root.
         "let Source = Csv.Document(File.Contents(\"x.csv\")) in Source",
         "#table(type table [A = list], {})",
-        "#table(Columns, {})",
         "42",
         "DateTime.LocalNow()",
         "Folder.Files(\"x\")",

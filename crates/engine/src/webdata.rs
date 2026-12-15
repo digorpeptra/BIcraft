@@ -1,14 +1,15 @@
 //! The Web, OData and SharePoint connectors of the session (lot 11): `allow_connectors: ["web"]`
 //! registers `Web.Contents`, `["odata"]` registers `OData.Feed`, `["sharepoint"]` registers
-//! `SharePoint.Files`, `SharePoint.Contents` and `SharePoint.Tables` (`refresh::connectors`).
+//! `SharePoint.Files`, `SharePoint.Contents` and `SharePoint.Tables`, `["hdfs"]` registers
+//! `Hdfs.Files` and `Hdfs.Contents` (`refresh::connectors`).
 //! Each request carries the credential the session holds for its URL (`source.credentials {kind:
 //! web}`, anonymous otherwise). All need network access (refused in server mode unless the server
-//! allows it). See docs/formats/odata.md, docs/formats/sharepoint.md and
+//! allows it). See docs/formats/odata.md, docs/formats/sharepoint.md, docs/formats/hdfs.md and
 //! docs/formats/data-sources.md, *Web*.
 
 use std::sync::Arc;
 
-use bicraft_webdata::{ODataConnector, Settings, SharePointConnector, WebConnector};
+use bicraft_webdata::{HdfsConnector, ODataConnector, Settings, SharePointConnector, WebConnector};
 
 use crate::Session;
 
@@ -28,12 +29,20 @@ pub(crate) fn web(s: &Session) -> Result<Arc<WebConnector>, String> {
     )))
 }
 
+/// The environment variable that sends Business Central's requests elsewhere than Microsoft's
+/// service (tests, private endpoints): an http or https URL before the environment.
+pub const BUSINESS_CENTRAL_ROOT_ENV: &str = "BICRAFT_BUSINESSCENTRAL_API_ROOT";
+
 pub(crate) fn odata(s: &Session) -> Result<Arc<ODataConnector>, String> {
     crate::sandbox::require_network(s, "the OData connector")?;
-    Ok(Arc::new(ODataConnector::with_credentials(
-        Settings::default(),
-        Some(lookup(s)),
-    )))
+    let c = ODataConnector::with_credentials(Settings::default(), Some(lookup(s)));
+    let c = match bicraft_env::var(BUSINESS_CENTRAL_ROOT_ENV) {
+        Ok(root) if !root.trim().is_empty() => c
+            .with_business_central_root(&root)
+            .map_err(|e| format!("{BUSINESS_CENTRAL_ROOT_ENV}: {}", e.message))?,
+        _ => c,
+    };
+    Ok(Arc::new(c))
 }
 
 pub(crate) fn sharepoint(s: &Session) -> Result<Arc<SharePointConnector>, String> {
@@ -42,4 +51,9 @@ pub(crate) fn sharepoint(s: &Session) -> Result<Arc<SharePointConnector>, String
         Settings::default(),
         Some(lookup(s)),
     )))
+}
+
+pub(crate) fn hdfs(s: &Session) -> Result<Arc<HdfsConnector>, String> {
+    crate::sandbox::require_network(s, "the HDFS connector")?;
+    Ok(Arc::new(HdfsConnector::new(Settings::default(), Some(lookup(s)))))
 }

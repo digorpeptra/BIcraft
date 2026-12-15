@@ -100,9 +100,11 @@ fn uint_param(p: &Value, key: &str, default: u64, max: u64) -> Result<u64, Strin
 fn fail_text(f: Fail, timeout_ms: u64) -> String {
     match f {
         Fail::Unsupported(r) if r == crate::CANCELLED => r,
-        Fail::Unsupported(r) if r.contains("more work than the preview allows") => format!(
-            "the query needs more than its budget (timeout_ms {timeout_ms}, or the cap of {MAX_WORK} row visits)"
-        ),
+        Fail::Unsupported(r) if r.contains("more work than the preview allows") || super::timed_out(&r) => {
+            format!(
+                "the query needs more than its budget (timeout_ms {timeout_ms}, or the cap of {MAX_WORK} row visits)"
+            )
+        }
         Fail::Unsupported(r) => format!(
             "not supported by bicraft's DAX evaluator: {}",
             r.replace("is not evaluated by the preview", "is not supported")

@@ -219,7 +219,7 @@ fn customize_applies_every_section_in_one_undo_step() {
     pointer_click(&mut h, at);
     let at = dialog_node(&h, "Arial").rect().center();
     pointer_click(&mut h, at);
-    // Visuals › Border: on
+    // Visuals › Border: off (the new report's Fluent 2 base theme draws borders)
     dialog_node(&h, "Visuals").click();
     steps(&mut h, 2);
     dialog_node(&h, "Border").click();
@@ -247,7 +247,7 @@ fn customize_applies_every_section_in_one_undo_step() {
     assert_eq!(
         p["styles"],
         json!([
-            {"visual_type": "*", "object": "border", "property": "show", "value": true},
+            {"visual_type": "*", "object": "border", "property": "show", "value": false},
             {"visual_type": "page", "object": "filterCard", "property": "backgroundColor",
              "value": {"color": "#E6E6E6"}, "state": "Applied"}
         ])
@@ -270,7 +270,7 @@ fn customize_applies_every_section_in_one_undo_step() {
     steps(&mut h, 3);
     let d = h.state().cmd.theme.clone().expect("the dialog opens");
     assert_eq!(d.name, "Harbour lights");
-    assert_eq!(d.values["vis.border.show"], true);
+    assert_eq!(d.values["vis.border.show"], false);
     h.state_mut().cmd.theme = None;
     // one undo step
     crate::ribbon::invoke(h.state_mut(), "edit.undo", json!({}));
@@ -310,8 +310,9 @@ fn high_contrast_in_the_app_and_for_the_report() {
         h.state().shown.as_ref().is_some_and(|(k, _)| !k.high_contrast)
     });
     assert_eq!(h.state().prefs.theme, Brightness::HighContrast);
+    // the Fluent 2 base theme's page background, #F7F7F7
     let page = h.state().shown.clone().unwrap().1.unwrap();
-    assert_eq!(&page.rgba[..3], &[255, 255, 255]);
+    assert_eq!(&page.rgba[..3], &[247, 247, 247]);
     h.get_by_label("High-contrast colours").click();
     steps(&mut h, 3);
     assert!(h.state().prefs.report_contrast);

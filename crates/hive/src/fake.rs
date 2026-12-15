@@ -130,6 +130,10 @@ pub struct Script {
     pub polls: u32,
     /// Schema, name and `TABLE_TYPE` of each table `GetTables` lists.
     pub tables: Vec<(String, String, String)>,
+    /// Schema, table and columns of each table `GetColumns` describes.
+    pub columns: Vec<(String, String, Vec<Col>)>,
+    /// The `GetInfo` answers for the DBMS name (and the server name) and version.
+    pub dbms: (String, String),
     pub answer: Answer,
 }
 
@@ -143,6 +147,8 @@ impl Script {
             protocol: PROTOCOL_V10,
             polls: 1,
             tables: Vec::new(),
+            columns: Vec::new(),
+            dbms: ("Apache Hive".into(), "3.1.3".into()),
             answer,
         }
     }
@@ -153,6 +159,12 @@ impl Script {
             .iter()
             .map(|(s, n, t)| (s.to_string(), n.to_string(), t.to_string()))
             .collect();
+        self
+    }
+
+    /// With the columns `GetColumns` describes for `schema.table`.
+    pub fn columns(mut self, schema: &str, table: &str, columns: &[Col]) -> Self {
+        self.columns.push((schema.into(), table.into(), columns.to_vec()));
         self
     }
 }
@@ -179,6 +191,8 @@ pub struct Seen {
     pub closed_operations: usize,
     pub canceled_operations: usize,
     pub closed_sessions: usize,
+    /// Every call's method name, in order (those it does not answer too).
+    pub calls: Vec<String>,
 }
 
 /// A running fake server; it stops with the test process.
@@ -256,7 +270,9 @@ fn session<S: Read + Write>(mut s: BufReader<S>, script: &Script, seen: &Mutex<S
             s.read_exact(&mut head)?;
             let mut response = vec![0u8; u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize];
             s.read_exact(&mut response)?;
-            let ok = head[0] == sasl::COMPLETE
+            // the response frame is COMPLETE from BIcraft's client, OK from Power BI Desktop's
+            // Spark driver (docs/formats/desktop-connectors.md)
+            let ok = (head[0] == sasl::COMPLETE || head[0] == sasl::OK)
                 && mech == b"PLAIN"
                 && response == plain_response(&script.user, &script.password);
             let user = response.split(|b| *b == 0).nth(1).unwrap_or_default();
@@ -389,6 +405,13 @@ struct State {
     ops: HashMap<Vec<u8>, Op>,
 }
 
+/// The `TGetInfoType` values the fake answers.
+mod info_type {
+    pub const SERVER_NAME: i32 = 13;
+    pub const DBMS_NAME: i32 = 17;
+    pub const DBMS_VER: i32 = 18;
+}
+
 fn ok() -> Val {
     Val::Struct(Fields::new().with(1, Val::I32(status::SUCCESS)))
 }
@@ -424,6 +447,7 @@ fn handle<R: Read>(r: &mut R, script: &Script, seen: &Mutex<Seen>, st: &mut Stat
     let m = thrift::read_message(r, 64 << 20).map_err(other)?;
     let arg = m.body.strct(1).cloned().unwrap_or_default();
     let mut resp = Fields::new();
+    note(seen, |n| n.calls.push(m.name.clone()));
     // results are read only once the operation finished, as HiveServer2 requires
     if matches!(
         m.name.as_str(),
@@ -531,6 +555,31 @@ fn handle<R: Read>(r: &mut R, script: &Script, seen: &Mutex<Seen>, st: &mut Stat
                 Reply::Raw(bytes) => return Ok(Out::Raw(bytes)),
             }
         }
+        "GetInfo" => {
+            // TGetInfoReq: 2 the TGetInfoType; TGetInfoResp: 2 the TGetInfoValue union (1 text)
+            let info = match arg.get(2) {
+                Some(Val::I32(n)) => *n,
+                _ => -1,
+            };
+            let text = match info {
+                info_type::SERVER_NAME | info_type::DBMS_NAME => Some(&script.dbms.0),
+                info_type::DBMS_VER => Some(&script.dbms.1),
+                _ => None,
+            };
+            resp = match text {
+                Some(t) => resp
+                    .with(1, ok())
+                    .with(2, Val::Struct(Fields::new().with(1, Val::text(t)))),
+                None => resp.with(
+                    1,
+                    Val::Struct(
+                        Fields::new()
+                            .with(1, Val::I32(status::ERROR))
+                            .with(5, Val::text(&format!("Unrecognized GetInfoType value: {info}"))),
+                    ),
+                ),
+            };
+        }
         method::GET_SCHEMAS => {
             let mut schemas: Vec<String> = script.tables.iter().map(|t| t.0.clone()).collect();
             schemas.dedup();
@@ -562,6 +611,101 @@ fn handle<R: Read>(r: &mut R, script: &Script, seen: &Mutex<Seen>, st: &mut Stat
                     .filter(|t| like(&p, &t.0.chars().collect::<Vec<_>>()))
                     .map(|(s, n, t)| vec![None, Some(s.clone()), Some(n.clone()), Some(t.clone()), None])
                     .collect(),
+                polls_left: 0,
+                fail: None,
+                fetched: 0,
+            };
+            let h = new_op(st, op);
+            resp = resp.with(1, ok()).with(2, h);
+        }
+        "GetColumns" => {
+            // TGetColumnsReq: 3 schema pattern, 4 table pattern, 5 column pattern (absent: all);
+            // the answer has the columns of JDBC's `getColumns`
+            let pattern = |i: i16| {
+                arg.text(i)
+                    .unwrap_or_else(|| "%".into())
+                    .chars()
+                    .collect::<Vec<_>>()
+            };
+            let (sp, tp, cp) = (pattern(3), pattern(4), pattern(5));
+            let chars = |t: &str| t.chars().collect::<Vec<_>>();
+            let mut rows = Vec::new();
+            for (schema, table, cols) in &script.columns {
+                if !like(&sp, &chars(schema)) || !like(&tp, &chars(table)) {
+                    continue;
+                }
+                for (i, c) in cols
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| like(&cp, &chars(&c.name)))
+                {
+                    let (jdbc, name, size) = jdbc_type(c);
+                    let n = |v: i32| Some(v.to_string());
+                    rows.push(vec![
+                        None,
+                        Some(schema.clone()),
+                        Some(table.clone()),
+                        Some(c.name.clone()),
+                        n(jdbc),
+                        Some(name),
+                        size.and_then(n),
+                        None,
+                        c.scale.and_then(n),
+                        n(10),
+                        n(1),
+                        Some(String::new()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        n(i32::try_from(i).unwrap_or(0).saturating_add(1)),
+                        Some("YES".into()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("NO".into()),
+                    ]);
+                }
+            }
+            let int = [4usize, 6, 8, 9, 10, 13, 14, 15, 16];
+            let columns = [
+                "TABLE_CAT",
+                "TABLE_SCHEM",
+                "TABLE_NAME",
+                "COLUMN_NAME",
+                "DATA_TYPE",
+                "TYPE_NAME",
+                "COLUMN_SIZE",
+                "BUFFER_LENGTH",
+                "DECIMAL_DIGITS",
+                "NUM_PREC_RADIX",
+                "NULLABLE",
+                "REMARKS",
+                "COLUMN_DEF",
+                "SQL_DATA_TYPE",
+                "SQL_DATETIME_SUB",
+                "CHAR_OCTET_LENGTH",
+                "ORDINAL_POSITION",
+                "IS_NULLABLE",
+                "SCOPE_CATALOG",
+                "SCOPE_SCHEMA",
+                "SCOPE_TABLE",
+                "SOURCE_DATA_TYPE",
+                "IS_AUTO_INCREMENT",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| match i {
+                7 => Col::new(name, id::TINYINT),
+                21 => Col::new(name, id::SMALLINT),
+                i if int.contains(&i) => Col::new(name, id::INT),
+                _ => Col::new(name, id::STRING),
+            })
+            .collect();
+            let op = Op {
+                columns,
+                rows,
                 polls_left: 0,
                 fail: None,
                 fetched: 0,
@@ -677,6 +821,29 @@ fn handle<R: Read>(r: &mut R, script: &Script, seen: &Mutex<Seen>, st: &mut Stat
     )
     .map(Out::Reply)
     .map_err(other)
+}
+
+/// A column's JDBC type code, type name and size, as `GetColumns` gives them.
+fn jdbc_type(c: &Col) -> (i32, String, Option<i32>) {
+    match (c.complex, c.type_id) {
+        (true, _) => (2003, "ARRAY<STRING>".into(), None),
+        (_, id::BOOLEAN) => (16, "BOOLEAN".into(), None),
+        (_, id::TINYINT) => (-6, "TINYINT".into(), Some(3)),
+        (_, id::SMALLINT) => (5, "SMALLINT".into(), Some(5)),
+        (_, id::INT) => (4, "INT".into(), Some(10)),
+        (_, id::BIGINT) => (-5, "BIGINT".into(), Some(19)),
+        (_, id::FLOAT) => (6, "FLOAT".into(), Some(7)),
+        (_, id::DOUBLE) => (8, "DOUBLE".into(), Some(15)),
+        (_, id::TIMESTAMP) => (93, "TIMESTAMP".into(), Some(29)),
+        (_, id::BINARY) => (-2, "BINARY".into(), None),
+        (_, id::DECIMAL) => (
+            3,
+            format!("DECIMAL({},{})", c.precision.unwrap_or(10), c.scale.unwrap_or(0)),
+            c.precision,
+        ),
+        (_, id::DATE) => (91, "DATE".into(), Some(10)),
+        _ => (12, "STRING".into(), Some(i32::MAX)),
+    }
 }
 
 /// The `TColumnDesc` of a column.

@@ -1,0 +1,1419 @@
+{
+ "source": "Power BI Desktop 2.160.1233.0 (Store, French UI), 2026-12-14: a new report (Desktop started without a file, so its Data load options at their defaults), synthetic CSV files loaded one at a time with Home > Get data > Text/CSV > Load, one blank query typed in the Power Query editor then Close & Apply (`apply`), File > Options > Current file > Data load > Autodetect new relationships turned off and on (`autodetect`), Home > Refresh (`refresh`); the columns and types are those Desktop gave (a CSV of text only kept Column1, Column2 and its header as a row); the relationships Desktop added at each step were read from the file Desktop saved. Six CSV files of text only, which Desktop loaded with their header as a row (columns Column1, Column2), are left out: two of them stayed unrelated though their Column1 values matched, a reason not settled. Our own synthetic data and observations; no Desktop file is kept.",
+ "steps": [
+  {
+   "load": "Sales",
+   "columns": [
+    [
+     "SaleId",
+     "int64"
+    ],
+    [
+     "ProductKey",
+     "int64"
+    ],
+    [
+     "StoreKey",
+     "int64"
+    ],
+    [
+     "Amount",
+     "int64"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     1,
+     10,
+     5
+    ],
+    [
+     2,
+     1,
+     20,
+     7
+    ],
+    [
+     3,
+     2,
+     10,
+     3
+    ],
+    [
+     4,
+     3,
+     30,
+     9
+    ],
+    [
+     5,
+     2,
+     20,
+     4
+    ],
+    [
+     6,
+     4,
+     10,
+     6
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "Store",
+   "columns": [
+    [
+     "StoreKey",
+     "int64"
+    ],
+    [
+     "City",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     10,
+     "Lyon"
+    ],
+    [
+     20,
+     "Nantes"
+    ],
+    [
+     30,
+     "Lille"
+    ]
+   ],
+   "added": [
+    {
+     "from": "Sales[StoreKey]",
+     "to": "Store[StoreKey]",
+     "one_to_one": false,
+     "both_directions": false,
+     "active": true
+    }
+   ]
+  },
+  {
+   "apply": "Requête1",
+   "columns": [
+    [
+     "ProductKey",
+     "int64"
+    ],
+    [
+     "Label",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "a"
+    ],
+    [
+     2,
+     "b"
+    ],
+    [
+     3,
+     "c"
+    ],
+    [
+     4,
+     "d"
+    ]
+   ],
+   "added": [
+    {
+     "from": "Sales[ProductKey]",
+     "to": "Requête1[ProductKey]",
+     "one_to_one": false,
+     "both_directions": false,
+     "active": true
+    }
+   ]
+  },
+  {
+   "autodetect": false
+  },
+  {
+   "load": "Promo",
+   "columns": [
+    [
+     "ProductKey",
+     "int64"
+    ],
+    [
+     "Discount",
+     "int64"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     5
+    ],
+    [
+     2,
+     10
+    ],
+    [
+     3,
+     0
+    ],
+    [
+     4,
+     15
+    ]
+   ],
+   "added": []
+  },
+  {
+   "autodetect": true
+  },
+  {
+   "refresh": true,
+   "added": []
+  },
+  {
+   "load": "Case",
+   "columns": [
+    [
+     "saleid",
+     "int64"
+    ],
+    [
+     "Qty",
+     "int64"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     3
+    ],
+    [
+     1,
+     4
+    ],
+    [
+     2,
+     5
+    ]
+   ],
+   "added": [
+    {
+     "from": "Case[saleid]",
+     "to": "Sales[SaleId]",
+     "one_to_one": false,
+     "both_directions": false,
+     "active": true
+    }
+   ]
+  },
+  {
+   "load": "Code",
+   "columns": [
+    [
+     "ProductKey",
+     "int64"
+    ],
+    [
+     "Code",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "P1"
+    ],
+    [
+     2,
+     "P2"
+    ],
+    [
+     3,
+     "P3"
+    ],
+    [
+     4,
+     "P4"
+    ]
+   ],
+   "added": [
+    {
+     "from": "Code[ProductKey]",
+     "to": "Requête1[ProductKey]",
+     "one_to_one": true,
+     "both_directions": true,
+     "active": true
+    },
+    {
+     "from": "Code[ProductKey]",
+     "to": "Promo[ProductKey]",
+     "one_to_one": true,
+     "both_directions": true,
+     "active": true
+    }
+   ]
+  },
+  {
+   "load": "Bag",
+   "columns": [
+    [
+     "BagNo",
+     "int64"
+    ],
+    [
+     "Tag",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "a"
+    ],
+    [
+     2,
+     "a"
+    ],
+    [
+     3,
+     "b"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "Num",
+   "columns": [
+    [
+     "Num",
+     "int64"
+    ],
+    [
+     "NumName",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "one"
+    ],
+    [
+     2,
+     "two"
+    ],
+    [
+     3,
+     "three"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "Ref",
+   "columns": [
+    [
+     "RefNo",
+     "int64"
+    ],
+    [
+     "Num",
+     "int64"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     1
+    ],
+    [
+     2,
+     1
+    ],
+    [
+     3,
+     2
+    ]
+   ],
+   "added": [
+    {
+     "from": "Ref[Num]",
+     "to": "Num[Num]",
+     "one_to_one": false,
+     "both_directions": false,
+     "active": true
+    }
+   ]
+  },
+  {
+   "load": "TRef",
+   "columns": [
+    [
+     "Row",
+     "int64"
+    ],
+    [
+     "TextKey",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "k1"
+    ],
+    [
+     2,
+     "k1"
+    ],
+    [
+     3,
+     "k2"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "DKey",
+   "columns": [
+    [
+     "Day",
+     "dateTime"
+    ],
+    [
+     "DayName",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     "2025-01-01",
+     "a"
+    ],
+    [
+     "2025-01-02",
+     "b"
+    ],
+    [
+     "2025-01-03",
+     "c"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "DRef",
+   "columns": [
+    [
+     "Line",
+     "int64"
+    ],
+    [
+     "Day",
+     "dateTime"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "2025-01-01"
+    ],
+    [
+     2,
+     "2025-01-01"
+    ],
+    [
+     3,
+     "2025-01-02"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "CRef",
+   "columns": [
+    [
+     "OrderNo",
+     "int64"
+    ],
+    [
+     "CustCode",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "C001"
+    ],
+    [
+     2,
+     "C001"
+    ],
+    [
+     3,
+     "C002"
+    ],
+    [
+     4,
+     "C004"
+    ],
+    [
+     5,
+     "C005"
+    ],
+    [
+     6,
+     "C003"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "XKey",
+   "columns": [
+    [
+     "Rate",
+     "dateTime"
+    ],
+    [
+     "RateName",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     "2026-05-01",
+     "a"
+    ],
+    [
+     "2026-05-02",
+     "b"
+    ],
+    [
+     "2026-05-03",
+     "c"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "XRef",
+   "columns": [
+    [
+     "Pos",
+     "int64"
+    ],
+    [
+     "Rate",
+     "dateTime"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "2026-05-01"
+    ],
+    [
+     2,
+     "2026-05-01"
+    ],
+    [
+     3,
+     "2026-05-02"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "YKey",
+   "columns": [
+    [
+     "Ratio",
+     "double"
+    ],
+    [
+     "RName",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1.5,
+     "a"
+    ],
+    [
+     2.5,
+     "b"
+    ],
+    [
+     3.5,
+     "c"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "YRef",
+   "columns": [
+    [
+     "Pos2",
+     "int64"
+    ],
+    [
+     "Ratio",
+     "double"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     1.5
+    ],
+    [
+     2,
+     1.5
+    ],
+    [
+     3,
+     2.5
+    ]
+   ],
+   "added": [
+    {
+     "from": "YRef[Ratio]",
+     "to": "YKey[Ratio]",
+     "one_to_one": false,
+     "both_directions": false,
+     "active": true
+    },
+    {
+     "from": "YRef[Pos2]",
+     "to": "XRef[Pos]",
+     "one_to_one": true,
+     "both_directions": true,
+     "active": true
+    }
+   ]
+  },
+  {
+   "load": "TK2",
+   "columns": [
+    [
+     "Code2",
+     "string"
+    ],
+    [
+     "N",
+     "int64"
+    ]
+   ],
+   "rows": [
+    [
+     "k1",
+     1
+    ],
+    [
+     "k2",
+     2
+    ],
+    [
+     "k3",
+     3
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "TR2",
+   "columns": [
+    [
+     "Row2",
+     "int64"
+    ],
+    [
+     "Code2",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "k1"
+    ],
+    [
+     2,
+     "k1"
+    ],
+    [
+     3,
+     "k2"
+    ]
+   ],
+   "added": [
+    {
+     "from": "TR2[Code2]",
+     "to": "TK2[Code2]",
+     "one_to_one": false,
+     "both_directions": false,
+     "active": true
+    },
+    {
+     "from": "TR2[Row2]",
+     "to": "TRef[Row]",
+     "one_to_one": true,
+     "both_directions": true,
+     "active": true
+    }
+   ]
+  },
+  {
+   "load": "Kind2",
+   "columns": [
+    [
+     "StoreKey",
+     "string"
+    ],
+    [
+     "N",
+     "int64"
+    ]
+   ],
+   "rows": [
+    [
+     "s10",
+     1
+    ],
+    [
+     "s20",
+     2
+    ],
+    [
+     "s30",
+     3
+    ]
+   ],
+   "added": [
+    {
+     "from": "Kind2[N]",
+     "to": "TK2[N]",
+     "one_to_one": true,
+     "both_directions": true,
+     "active": true
+    }
+   ]
+  },
+  {
+   "load": "Lab2",
+   "columns": [
+    [
+     "TagNo",
+     "int64"
+    ],
+    [
+     "Nm",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "a"
+    ],
+    [
+     2,
+     "b"
+    ],
+    [
+     3,
+     "c"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "Bag2",
+   "columns": [
+    [
+     "BagId",
+     "int64"
+    ],
+    [
+     "TagNo",
+     "int64"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     1
+    ],
+    [
+     2,
+     1
+    ],
+    [
+     3,
+     2
+    ]
+   ],
+   "added": [
+    {
+     "from": "Bag2[TagNo]",
+     "to": "Lab2[TagNo]",
+     "one_to_one": false,
+     "both_directions": false,
+     "active": true
+    }
+   ]
+  },
+  {
+   "load": "Dup2",
+   "columns": [
+    [
+     "TagNo",
+     "int64"
+    ],
+    [
+     "Nm2",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "p"
+    ],
+    [
+     2,
+     "q"
+    ],
+    [
+     3,
+     "r"
+    ]
+   ],
+   "added": [
+    {
+     "from": "Dup2[TagNo]",
+     "to": "Lab2[TagNo]",
+     "one_to_one": true,
+     "both_directions": true,
+     "active": true
+    }
+   ]
+  },
+  {
+   "load": "Al",
+   "columns": [
+    [
+     "Alpha",
+     "int64"
+    ],
+    [
+     "An",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "a"
+    ],
+    [
+     2,
+     "b"
+    ],
+    [
+     3,
+     "c"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "Al2",
+   "columns": [
+    [
+     "AlRow",
+     "int64"
+    ],
+    [
+     "AlphaX",
+     "int64"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     1
+    ],
+    [
+     2,
+     1
+    ],
+    [
+     3,
+     2
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "Be",
+   "columns": [
+    [
+     "Beta",
+     "int64"
+    ],
+    [
+     "Bn",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "a"
+    ],
+    [
+     2,
+     "b"
+    ],
+    [
+     3,
+     "c"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "Be2",
+   "columns": [
+    [
+     "BeRow",
+     "int64"
+    ],
+    [
+     "Bet",
+     "int64"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     1
+    ],
+    [
+     2,
+     1
+    ],
+    [
+     3,
+     2
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "Ga",
+   "columns": [
+    [
+     "Gamma",
+     "int64"
+    ],
+    [
+     "Gn",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "a"
+    ],
+    [
+     2,
+     "b"
+    ],
+    [
+     3,
+     "c"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "Ga2",
+   "columns": [
+    [
+     "GaRow",
+     "int64"
+    ],
+    [
+     "Gamme",
+     "int64"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     1
+    ],
+    [
+     2,
+     1
+    ],
+    [
+     3,
+     2
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "Om",
+   "columns": [
+    [
+     "Omega",
+     "int64"
+    ],
+    [
+     "On",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "a"
+    ],
+    [
+     2,
+     "b"
+    ],
+    [
+     3,
+     "c"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "Om2",
+   "columns": [
+    [
+     "OmRow",
+     "int64"
+    ],
+    [
+     "Omega7",
+     "int64"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     1
+    ],
+    [
+     2,
+     1
+    ],
+    [
+     3,
+     2
+    ]
+   ],
+   "added": [
+    {
+     "from": "Om2[Omega7]",
+     "to": "Om[Omega]",
+     "one_to_one": false,
+     "both_directions": false,
+     "active": true
+    }
+   ]
+  },
+  {
+   "auto_date_time": false
+  },
+  {
+   "load": "DK3",
+   "columns": [
+    [
+     "When",
+     "dateTime"
+    ],
+    [
+     "WName",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     "2025-02-01",
+     "a"
+    ],
+    [
+     "2025-02-02",
+     "b"
+    ],
+    [
+     "2025-02-03",
+     "c"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "DR3",
+   "columns": [
+    [
+     "WRow",
+     "int64"
+    ],
+    [
+     "When",
+     "dateTime"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "2025-02-01"
+    ],
+    [
+     2,
+     "2025-02-01"
+    ],
+    [
+     3,
+     "2025-02-02"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "RK",
+   "columns": [
+    [
+     "Rk",
+     "int64"
+    ],
+    [
+     "RName",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "a"
+    ],
+    [
+     2,
+     "b"
+    ],
+    [
+     3,
+     "c"
+    ]
+   ],
+   "added": [
+    {
+     "from": "RK[RName]",
+     "to": "YKey[RName]",
+     "one_to_one": true,
+     "both_directions": true,
+     "active": true
+    }
+   ]
+  },
+  {
+   "load": "RS",
+   "columns": [
+    [
+     "SRow",
+     "int64"
+    ],
+    [
+     "Rk",
+     "int64"
+    ]
+   ],
+   "rows": [
+    [
+     7,
+     7
+    ],
+    [
+     8,
+     7
+    ],
+    [
+     9,
+     8
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "PK",
+   "columns": [
+    [
+     "Pnum",
+     "int64"
+    ],
+    [
+     "PName",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "a"
+    ],
+    [
+     2,
+     "b"
+    ],
+    [
+     3,
+     "c"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "PQ",
+   "columns": [
+    [
+     "QRow",
+     "int64"
+    ],
+    [
+     "Pnum5",
+     "int64"
+    ]
+   ],
+   "rows": [
+    [
+     7,
+     7
+    ],
+    [
+     8,
+     7
+    ],
+    [
+     9,
+     8
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "CK5",
+   "columns": [
+    [
+     "Column1",
+     "int64"
+    ],
+    [
+     "CName",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "a"
+    ],
+    [
+     2,
+     "b"
+    ],
+    [
+     3,
+     "c"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "CR5",
+   "columns": [
+    [
+     "CRow",
+     "int64"
+    ],
+    [
+     "Column1",
+     "int64"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     1
+    ],
+    [
+     2,
+     1
+    ],
+    [
+     3,
+     2
+    ]
+   ],
+   "added": [
+    {
+     "from": "CR5[Column1]",
+     "to": "CK5[Column1]",
+     "one_to_one": false,
+     "both_directions": false,
+     "active": true
+    }
+   ]
+  },
+  {
+   "load": "OK5",
+   "columns": [
+    [
+     "Ok",
+     "int64"
+    ],
+    [
+     "OkName",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "a"
+    ],
+    [
+     2,
+     "b"
+    ],
+    [
+     3,
+     "c"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "OR5",
+   "columns": [
+    [
+     "ORow",
+     "int64"
+    ],
+    [
+     "Ok",
+     "int64"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     1
+    ],
+    [
+     2,
+     1
+    ],
+    [
+     3,
+     9
+    ]
+   ],
+   "added": [
+    {
+     "from": "OR5[Ok]",
+     "to": "OK5[Ok]",
+     "one_to_one": false,
+     "both_directions": false,
+     "active": true
+    }
+   ]
+  },
+  {
+   "load": "SK5",
+   "columns": [
+    [
+     "Sx2",
+     "int64"
+    ],
+    [
+     "SName",
+     "string"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     "a"
+    ],
+    [
+     2,
+     "b"
+    ],
+    [
+     3,
+     "c"
+    ]
+   ],
+   "added": []
+  },
+  {
+   "load": "SR5",
+   "columns": [
+    [
+     "SLine",
+     "int64"
+    ],
+    [
+     "Sx3",
+     "int64"
+    ]
+   ],
+   "rows": [
+    [
+     1,
+     1
+    ],
+    [
+     2,
+     1
+    ],
+    [
+     3,
+     2
+    ]
+   ],
+   "added": [
+    {
+     "from": "SR5[Sx3]",
+     "to": "SK5[Sx2]",
+     "one_to_one": false,
+     "both_directions": false,
+     "active": true
+    }
+   ]
+  }
+ ]
+}

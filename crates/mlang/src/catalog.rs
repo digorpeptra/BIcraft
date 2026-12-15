@@ -356,6 +356,8 @@ Number.Sqrt(number as nullable number) as nullable number | The square root.
 Number.Tan(number as nullable number) as nullable number | The tangent of an angle in radians.
 Number.Tanh(number as nullable number) as nullable number | The hyperbolic tangent.
 Number.ToText(number as nullable number, optional format as nullable text, optional culture as nullable text) as nullable text | Writes a number as text, in a format and culture.
+Odbc.DataSource(connectionString as any, optional options as nullable record) as table | With a SQLite ODBC driver, the tables and views of the SQLite database file the connection string names, read by BIcraft without the driver, as a navigation table (Name, Data, Schema, Item, Kind \"Table\" or \"View\"); other drivers are never run.
+Odbc.Query(connectionString as any, query as text, optional options as nullable record) as table | With a SQLite ODBC driver, the rows of SELECT * FROM a table of the SQLite database file the connection string names; other queries and drivers are not run.
 Parquet.Document(binary as binary, optional options as nullable record) as table | Reads a flat Parquet file's bytes as a table, typed by the file; nested and repeated columns are refused.
 Parquet.Metadata(binary as binary) as record | The footer metadata of a Parquet file's bytes as a record named as the Parquet format specification names it: schema, row groups and their column chunks, key-value pairs.
 Pdf.Tables(pdf as binary, optional options as nullable record) as table | The pages of a PDF file as a navigation table (Id, Name, Kind \"Page\", Data), each page's text in rows by baseline and columns by gaps; StartPage and EndPage select pages.
@@ -621,7 +623,7 @@ Xml.Tables(contents as any, optional options as nullable record, optional encodi
 /// `description | Name Name …`.
 pub(crate) const CONSTANTS: &str = "\
 How a sort orders values | Order.Ascending Order.Descending
-How two tables join | JoinKind.Inner JoinKind.LeftOuter JoinKind.RightOuter JoinKind.FullOuter JoinKind.LeftAnti JoinKind.RightAnti
+How two tables join | JoinKind.Inner JoinKind.LeftOuter JoinKind.RightOuter JoinKind.FullOuter JoinKind.LeftAnti JoinKind.RightAnti JoinKind.LeftSemi JoinKind.RightSemi
 How a join is worked out | JoinAlgorithm.Dynamic
 What a step does with a missing field or column | MissingField.Error MissingField.Ignore MissingField.UseNull
 How Table.Group groups rows | GroupKind.Local GroupKind.Global
@@ -642,7 +644,9 @@ A number constant | Number.PI Number.E Number.Epsilon Number.PositiveInfinity Nu
 A text encoding (code page) | TextEncoding.Utf8 TextEncoding.Utf16 TextEncoding.Unicode TextEncoding.BigEndianUnicode TextEncoding.Windows TextEncoding.Ascii
 The culture of the evaluation | Culture.Current
 The parameter node of an expression tree | RowExpression.Row ItemExpression.Item
-A type | Any.Type None.Type Null.Type Logical.Type Number.Type Text.Type Date.Type DateTime.Type DateTimeZone.Type Time.Type Duration.Type Binary.Type List.Type Record.Type Table.Type Function.Type Type.Type Int64.Type Int32.Type Int16.Type Int8.Type Byte.Type Double.Type Single.Type Decimal.Type Currency.Type Percentage.Type RankKind.Type PercentileMode.Type
+The protocol of a Spark connection | SparkProtocol.Standard SparkProtocol.Azure SparkProtocol.HTTP
+The transport of a Hive LLAP connection | HiveProtocol.Standard HiveProtocol.HTTP
+A type | Any.Type None.Type Null.Type Logical.Type Number.Type Text.Type Date.Type DateTime.Type DateTimeZone.Type Time.Type Duration.Type Binary.Type List.Type Record.Type Table.Type Function.Type Type.Type Int64.Type Int32.Type Int16.Type Int8.Type Byte.Type Double.Type Single.Type Decimal.Type Currency.Type Percentage.Type RankKind.Type PercentileMode.Type SparkProtocol.Type HiveProtocol.Type
 ";
 
 /// The M keywords, with what each one does.

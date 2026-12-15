@@ -216,7 +216,7 @@ Other editing commands, through `run_command` or `batch`:
 | `dax.set_queries` | `{tabs: [{name, text?}], default_tab?}`: replaces the tabs (names are file names: valid on Windows and Linux, unique ignoring case); an unsaved change of its own (`dirty.queries` of the snapshot, no undo step) that `file.save` writes into a PBIP project (one `.dax` file per tab, `.pbi/daxQueries.json`), `file.save_as` and `project.new` into the new project. A PBIX, PBIT or model.bim keeps them for the session (a save warns). The snapshot's `dax_queries` holds the same tabs and a `generation` that changes with every `file.open` |
 | `relationship.remove` | `{name}` or `{from, to}` |
 | `relationship.set` | `{name}` or `{from, to}`, then `new_name?` (unique, case-insensitive; renames it in place, column variations that name it follow, nothing else names relationships: DAX uses their columns, reports do not refer to them; on a PBIX the row is renamed), `active?`, `cross_filter?: single\|both`, `from_cardinality?`, `to_cardinality?: one\|many`, `security_filtering?: single\|both\|none`: changes the relationship in place (same name); refused for a second active relationship between two tables, a new ambiguous filter path, one-to-many (swap the ends), security filtering both without cross filtering both, a one-to-one with `cross_filter: "single"` (a one-to-one left single-direction, e.g. from an older file, is made both with a note), and a new "one" side with duplicates or blanks (when the data is known). Also `new_from?` / `new_to?` (move an end; a new "one" end is checked against the data), `assume_referential_integrity?`, and `check: true` (the review without a change, as `relationship.add`). On a PBIX, a cardinality or an end change rebuilds its storage under the same name |
-| `relationship.autodetect` | `{apply?, only?: [{from, to}]}`: what Manage relationships › Autodetect finds (same column name and data type in two unrelated tables, a unique non-blank side in the data, one per pair of tables, no ambiguous path; `docs/formats/model-objects.md`). Without `apply`, answers `{candidates, skipped: [{from, to, code, reason}]}` and changes nothing; with `apply: true`, adds them (or those `only` names) in one undo step |
+| `relationship.autodetect` | `{apply?, only?: [{from, to}]}`: what Manage relationships › Autodetect finds (same column name, ignoring case and ending digits, and data type, not a date/time, in two unrelated tables, a shared value and a unique non-blank side in the data, one per pair of tables, one-to-one first, no ambiguous path; `docs/formats/model-objects.md`). Without `apply`, answers `{candidates, skipped: [{from, to, code, reason}]}` and changes nothing; with `apply: true`, adds them (or those `only` names) in one undo step |
 | `diagram.move` | `{table, x, y}` or `{tables: [{table, x, y}]}`, then `diagram?` (a layout tab's name; default the selected one): puts each table's card at that top-left corner of the model diagram, adding its node when the diagram has none (docs/formats/diagram-layout.md); the model becomes dirty and `file.save` writes the layout back (PBIX `DiagramLayout`, PBIP `diagramLayout.json`; a `model.bim` has no place for it, with a warning). One undo step. The Model view's drag of a card runs it, with the cards the file had no place for yet at their current places |
 | `diagram.add` | `{name, tables?: [table]}`: a new layout tab after the others (unique name ignoring case, at most 100 layouts), its tables placed in rows of four, made the selected one. One undo step |
 | `diagram.rename` | `{name, new_name}`: `selectedDiagram` and `defaultDiagram` follow. One undo step |
@@ -494,6 +494,70 @@ way for both; where the rows go differs (*On a PBIX* below):
   and DirectQuery's grouped query are written in ClickHouse's SQL (a rounded product is refused);
   `Value.NativeQuery` is refused. Tested against a fake HTTP server only, never a real ClickHouse
   server ([formats/clickhouse.md](formats/clickhouse.md)).
+- **Google BigQuery.** `allow_connectors: ["bigquery"]` runs `GoogleBigQuery.Database([options])`
+  over BigQuery's REST API v2, with the access token `source.credentials {kind: "bigquery", token}`
+  holds (one per session; `clear: true` drops it) or, without one, `BICRAFT_BIGQUERY_TOKEN`;
+  `source.navigate {kind: "bigquery", project?, billing_project?}` lists every project's (or one
+  project's) datasets, tables and views; queries run in the billing project (`BillingProject`, else
+  the first project listed); folded queries and DirectQuery's grouped query are written in
+  GoogleSQL; `Value.NativeQuery` is refused. Privacy levels and Data source settings name the
+  source `GoogleBigQuery`. `BICRAFT_BIGQUERY_API_ROOT` replaces Google's API root, for tests and
+  private endpoints. Tested against a fake REST server only, never real BigQuery
+  ([formats/bigquery.md](formats/bigquery.md)).
+- **Starburst (Trino).** `allow_connectors: ["starburst"]` runs `StarburstPresto.Contents(host,
+  port [, options])` over Trino's HTTP client protocol (HTTPS unless `SSL=0` in
+  `ExtraConnectionString` or `BICRAFT_STARBURST_ENCRYPT=0`; the Get data entry's default port 443),
+  with the user and optional password `source.credentials {kind: "starburst"}` holds or, without
+  one, `BICRAFT_STARBURST_USER` and `BICRAFT_STARBURST_PASSWORD` (a password is sent over HTTPS
+  only); `source.navigate {kind: "starburst", server, port?, catalog?}` lists every catalog's
+  schemas and tables (`Name`/`Kind` steps) or one catalog's; folded queries and DirectQuery's
+  grouped query are written in Trino's SQL; `Value.NativeQuery` is refused. Tested against a fake
+  coordinator only, never a real Starburst or Trino server ([formats/trino.md](formats/trino.md)).
+- **Azure Data Explorer.** `allow_connectors: ["kusto"]` runs `AzureDataExplorer.Contents(cluster
+  [, database [, tableOrQuery [, options]]])`, `AzureDataExplorer.Databases(cluster [, options])`
+  and the older `Kusto.*` names over the Kusto REST API (HTTPS unless `BICRAFT_KUSTO_ENCRYPT=0`),
+  with a Microsoft Entra access token: the one `source.credentials {kind: "kusto", server, token}`
+  holds (used as given, never renewed), else the cluster's sign-in, which BIcraft runs itself
+  (`source.sign_in {kind: "kusto", server}`, scope `https://<cluster host>/.default`, renewed),
+  else `BICRAFT_KUSTO_TOKEN`; `source.navigate {kind: "kusto", server, database?}` lists every
+  database's tables or one database's (`Name` steps); folded queries and DirectQuery's grouped query
+  are written in KQL; a query argument runs as given; `Value.NativeQuery` and
+  `AzureDataExplorer.KqlDatabase` are refused. Tested against a fake REST server only, never a real
+  cluster ([formats/kusto.md](formats/kusto.md)).
+- **Dataverse.** `allow_connectors: ["sqlserver"]` also runs `CommonDataService.Database(server [,
+  [CreateNavigationProperties]])` over the environment's TDS endpoint, signed in with Microsoft
+  Entra ID only (`source.sign_in {kind: "sqlserver", server}`, scope `https://<environment
+  host>/.default`; a login is refused before connecting); `source.navigate {kind: "dataverse",
+  server}` lists the environment's tables (schema `dbo`, by logical name); `Value.NativeQuery`
+  runs a `SELECT` in Dataverse's read-only SQL and refuses writes and the other statements Learn
+  lists as unsupported before sending them. Tested against the fake TDS server only, never a real
+  environment ([formats/tds.md](formats/tds.md), *Dataverse*).
+- **Azure Blob Storage and Azure Data Lake Storage Gen2.** `allow_connectors: ["azurestorage"]` runs
+  `AzureStorage.Blobs(account [, options])` (the containers, `Name` and `Data`; each container's
+  blobs a files table), `AzureStorage.DataLake(url [, options])` (the files under a Data Lake
+  folder, flat or with `HierarchicalNavigation = true`), `AzureStorage.BlobContents(url)` and
+  `AzureStorage.DataLakeContents(url)` over the Storage REST API (HTTPS unless
+  `BICRAFT_AZURE_STORAGE_ENCRYPT=0`). Requests are signed with the account key that
+  `source.credentials {kind: "azurestorage", account, key}` holds (Shared Key), or carry a Microsoft
+  Entra token (`authentication: "token"`, or `source.sign_in {kind: "azurestorage", account}`,
+  scope `https://storage.azure.com/.default`, renewed), carry a shared access signature in their
+  query string (`authentication: "sas", token`, over HTTPS or to a loopback address only), or
+  nothing (`authentication: "anonymous"`); without one, `BICRAFT_AZURE_STORAGE_KEY`, then `BICRAFT_AZURE_STORAGE_TOKEN`.
+  `source.navigate {kind: "azurestorage", account}` lists the containers (each its files' loadable
+  columns); with `container`, or `{kind: "azurestorage", url}` for a Data Lake folder, it lists the
+  files as a folder's: the file list and its CSV files appended (Get data's Azure Blob Storage and
+  Azure Data Lake Storage Gen2 entries). A file's `Content` is read
+  when used, so `Csv.Document`, `Excel.Workbook` and the other file functions combine blobs.
+  Tested against a fake storage server only, never a real account
+  ([formats/azure-storage.md](formats/azure-storage.md)).
+- **Common Data Service (legacy) and Business Central.** `allow_connectors: ["odata"]` also runs
+  `Cds.Entities(url [, options])` (a Dataverse environment's Web API) and
+  `Dynamics365BusinessCentral.ApiContentsWithOptions(environment, company, apiRoute [, options])`
+  over the OData client, with a Microsoft Entra sign-in only (`source.sign_in {kind: "odata",
+  url}`: the environment's URL, or `https://api.businesscentral.dynamics.com/`; any other
+  credential is refused before a request); `source.navigate {kind: "dataverse_legacy", url}` lists
+  the entity sets, `{kind: "business_central", environment, company?}` each company's standard API
+  entity sets. Tested against fake OData services only ([formats/dynamics.md](formats/dynamics.md)).
 - **IBM Informix.** `allow_connectors: ["informix"]` runs `Informix.Database(server, database [,
   [Query = …]])` over the Db2 connector's DRDA client, inside TLS on the server's DRDA port (the
   server text must name it), with the user id and password `source.credentials {kind:
@@ -612,9 +676,7 @@ so Desktop (and every other reader) opens the file with the new data:
   relationship needs), so they leave nothing to save; one whose two tables are not both refreshed is
   passed over with why. They are recorded in the model's `BIcraft_SourceRelationships`
   annotation, so a later refresh updates or deletes only them (`source_relationships`).
-  `autodetect_relationships` is not applied to a PBIX (a warning says so): Autodetect needs the
-  loaded rows, and a relationship added after the refresh may be refused by `file.save` when its
-  "one" column is not stored for it.
+  A refresh autodetects no relationship (as Desktop 2.160.1233.0's refresh, G106).
 - **Memory.** The `DataModel` part, its decompressed backup and each refreshed table's rows (as
   they load) are reserved against the process' memory limit (`BICRAFT_MEMORY_LIMIT`,
   [beyond-ram.md](beyond-ram.md)): what does not fit is refused before anything is written. Tables
@@ -681,7 +743,8 @@ one behind the viewer and calculated tables; no Power BI Desktop, also on Linux)
 - **Caps**: `max_rows` (default 10,000, at most 1,000,000 per `EVALUATE`), `timeout_ms` (default
   30,000, at most 600,000), 20 billion row visits, 2 million grouping combinations per
   `SUMMARIZECOLUMNS`, 2 million rows per table function, 20 million result cells, 1 MB of query
-  text.
+  text. `timeout_ms` counts the evaluation, not loading the model's data (a table's rows, a
+  column), which it never interrupted.
 
 Agreement with Analysis Services on a corpus of queries is measured in `docs/dax-oracle.md`.
 
@@ -1631,13 +1694,14 @@ all-or-nothing (a `measure.add` whose format string is refused adds no measure).
   ([formats/dax-functions.md](formats/dax-functions.md#auto-datetime-applied-g106)).
   `relationship_import`, `relationship_refresh` and `autodetect_relationships` (Data load's
   relationship options) set the editor settings a PBIP keeps in `.pbi/editorSettings.json` (a
-  PBIX in its `Settings` part), applied by `model.refresh` on a project or a PBIX (Autodetect on
-  a project only; on a PBIX, changed and not yet saved, they are applied by the next refresh
-  without refusing it for unsaved edits, and stay unsaved until `file.save`):
+  PBIX in its `Settings` part), the two from the sources applied by `model.refresh` on a project
+  or a PBIX (on a PBIX, changed and not yet saved, they are applied by the next refresh without
+  refusing it for unsaved edits, and stay unsaved until `file.save`), Autodetect by the loads:
   `relationship_import` makes the sources' foreign keys among the tables it loads for the first
   time relationships, `relationship_refresh` makes later refreshes update or delete the ones
-  imported so (`source_relationships`), `autodetect_relationships` adds the relationships
-  Autodetect finds for the tables it loads for the first time (`new_tables`, `autodetected`).
+  imported so (`source_relationships`), `autodetect_relationships` (on unless a file sets it
+  off) makes `source.load` and `query.apply` add the relationships Autodetect finds for the tables
+  they add (`autodetected`), never a refresh, as Desktop 2.160.1233.0 does.
   `parallel_loading` (0 for BIcraft's default, 1 for one table at a time, up to 64) is how many
   import tables a refresh loads at once, kept in the model's `maxParallelismPerRefresh`;
   1 also turns `parallelQueryLoading` off in the editor settings (a PBIX's
@@ -1688,9 +1752,12 @@ What Home › Get data and Home › Enter data do in the app, as commands (`run_
 
 - **`source.navigate {path, kind?, delimiter?, data_root?, detect_types?}`** (read): lists the
   items of a local Excel workbook, text/CSV file, JSON file, XML file, Parquet file, Access
-  database or folder (`kind`: `excel`, `csv`, `json`, `xml`, `parquet`, `access`, `folder`, else
-  from the extension; `access` lists the tables and saved queries of a `.accdb` or `.mdb` file,
-  [formats/access.md](formats/access.md) "Get data") with the M query of each:
+  database, SQLite database or folder (`kind`: `excel`, `csv`, `json`, `xml`, `parquet`,
+  `access`, `sqlite`, `folder`, else from the extension; `access` lists the tables and saved
+  queries of a `.accdb` or `.mdb` file, [formats/access.md](formats/access.md) "Get data";
+  `sqlite` the tables and views of a `.db`, `.sqlite`, `.sqlite3` or `.db3` file through
+  `Odbc.DataSource` with a SQLite driver, [formats/sqlite.md](formats/sqlite.md) "As a data
+  source") with the M query of each:
   `{kind, path, data_root, items: [{name, kind, m, hidden, error?}], truncated}`. The query
   reads files only under `data_root`: the one given, else the session's root when the path is
   under it, else the file's folder (the folder itself for `folder`). In server mode the paths
@@ -1715,6 +1782,11 @@ What Home › Get data and Home › Enter data do in the app, as commands (`run_
   its `SharePoint.Tables(url, [Implementation = "2.0", ViewMode = "All"])` query; the answer's
   `allow_connectors` is `["sharepoint"]`. Needs a bearer token for the site
   (`source.credentials`) and network access. [formats/sharepoint.md](formats/sharepoint.md).
+- **`source.navigate {kind: "hdfs", url}`** (refused to readers): the files of a Hadoop folder and
+  its subfolders through the name node's WebHDFS REST API (`url`: `http[s]://host:port/folder`), as
+  a folder (`Hdfs.Files(url)`, `Combine` and `Load` items); the answer's `allow_connectors` is
+  `["hdfs"]`. Anonymous, or the credential `source.credentials {kind: "web"}` stored for the URL;
+  no Kerberos; needs network access. [formats/hdfs.md](formats/hdfs.md).
 - **`source.navigate {path: "….pbids", connection?}`** (read): the Navigator of a Power BI data
   source file's connection (1-based, default 1), as Desktop opens one: a local file or folder is
   listed as above (with `pbids: {path, connection, connections, protocol}`); a database or a URL
@@ -2299,8 +2371,9 @@ CLI keep no journal.
     empty database image gets every table as a structural save adds it: M queries run in
     BIcraft's Power Query evaluator (files only under `data_root`), calculated tables and
     columns in its DAX evaluator. A table whose source BIcraft cannot run (database, web and
-    script connectors) is refused with its name; `empty_tables: true` writes it without rows,
-    keeping its query, for Desktop to load on refresh (listed in `empty_tables`).
+    script connectors, functions its evaluator lacks such as `Identity.From`) is refused with its name;
+    `empty_tables: true` writes it without rows, keeping its query, for Desktop to load on
+    refresh (listed in `empty_tables`), whatever steps its query takes before that source.
 
   - The report keeps its form: a legacy report stays legacy (`report.json` in a PBIP,
     `Report/Layout` in a package, with its unsaved edits patched in) unless `report_format:

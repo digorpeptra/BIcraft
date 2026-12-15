@@ -187,17 +187,25 @@ pub(crate) fn ambiguous_pairs(m: &SemanticModel) -> Option<Vec<(String, String)>
     Some(out)
 }
 
+/// The key a relationship matches a value by (text ignoring case, numbers by value); `None` for a
+/// blank.
+pub(crate) fn value_key(v: &CellValue) -> Option<String> {
+    Some(match v {
+        CellValue::Null => return None,
+        CellValue::Text(s) => format!("t{}", s.to_lowercase()),
+        CellValue::Int(n) => format!("n{}", *n as f64),
+        CellValue::Real(x) | CellValue::DateTime(x) => format!("n{x}"),
+        CellValue::Decimal(d) => format!("n{}", *d as f64 / 10_000.0),
+        CellValue::Bool(b) => format!("b{b}"),
+    })
+}
+
 /// Unique, non-blank values ("one" side). `Err` names the first problem.
 pub(crate) fn check_unique(values: &[CellValue]) -> Result<(), String> {
     let mut seen = std::collections::HashSet::with_capacity(values.len());
     for (i, v) in values.iter().enumerate() {
-        let key = match v {
-            CellValue::Null => return Err(format!("has a blank value (row {})", i.saturating_add(1))),
-            CellValue::Text(s) => format!("t{}", s.to_lowercase()),
-            CellValue::Int(n) => format!("n{}", *n as f64),
-            CellValue::Real(x) | CellValue::DateTime(x) => format!("n{x}"),
-            CellValue::Decimal(d) => format!("n{}", *d as f64 / 10_000.0),
-            CellValue::Bool(b) => format!("b{b}"),
+        let Some(key) = value_key(v) else {
+            return Err(format!("has a blank value (row {})", i.saturating_add(1)));
         };
         if !seen.insert(key) {
             return Err(format!("has duplicate values (row {})", i.saturating_add(1)));

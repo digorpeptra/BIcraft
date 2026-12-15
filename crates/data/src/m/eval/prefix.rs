@@ -172,7 +172,7 @@ impl Interp {
     /// it then).
     fn slot_prefix(&mut self, env: &super::Env, name: &str, n: usize, shape: Shape) -> Res<(Value, bool)> {
         let Some((frame, i)) = self.pending(env, name) else {
-            let v = self.lookup(env, name)?;
+            let v = self.lookup(env, name, false)?;
             return self.cut(v, n, shape);
         };
         let (v, all) = self.in_slot(&frame, i, |me, expr, env| me.eval_prefix(expr, env, n, shape))?;
@@ -181,15 +181,12 @@ impl Interp {
 
     /// The binding `name` visible from `env` when it is not evaluated yet: its frame and index.
     pub(super) fn pending(&self, env: &super::Env, name: &str) -> Option<(Rc<super::Frame>, usize)> {
-        let mut cur = env.clone();
-        let mut found = None;
-        while let Some(f) = cur {
-            if let Some(i) = f.names.iter().position(|x| &**x == name) {
-                found = Some((f, i));
-                break;
-            }
-            cur = f.parent.clone();
-        }
+        let mut found = match Self::bound(env, name, false) {
+            Ok(b) => Some(b),
+            // Expression.Evaluate's environment: nothing further is in scope (the lookup says so)
+            Err(true) => return None,
+            Err(false) => None,
+        };
         if found.is_none()
             && let Some(g) = self.globals.clone()
             && let Some(i) = g.names.iter().position(|x| &**x == name)
@@ -245,7 +242,8 @@ impl Interp {
             }
             _ => false,
         };
-        let r = f(self, &expr, &Some(frame.clone()));
+        let (inner, env) = Self::initializer(frame, i, &expr);
+        let r = f(self, inner, &env);
         if step && let Some(fw) = self.firewall.as_mut() {
             fw.leave();
         }

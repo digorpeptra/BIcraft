@@ -479,7 +479,7 @@ fn binary_formats_stay_bounded_on_hostile_input() {
         .is_err()
     );
     // a choice that keeps choosing itself stops at the read depth cap
-    let rec = "let f = BinaryFormat.Choice(BinaryFormat.Byte, (k) => f) in f(Binary.FromList(List.Repeat({1}, 1000)))";
+    let rec = "let f = BinaryFormat.Choice(BinaryFormat.Byte, (k) => @f) in f(Binary.FromList(List.Repeat({1}, 1000)))";
     assert!(
         load_m_with(
             &format!("#table({{\"V\"}}, {{{{{rec}}}}})"),

@@ -743,6 +743,129 @@ fn a_custom_theme_without_base_sets_the_axis_label_sizes() {
     assert_eq!(own["x_axis"]["font_size"], 10, "{own}");
 }
 
+/// A report naming Desktop's Fluent 2 base theme without its file (as `report.new` writes it)
+/// takes the look Power BI Desktop 2.160.1233.0 drew for it (tests/desktop/fluent2_drawn.json):
+/// frames, title and subtitle, axis and legend colours, card, table and slicer text, page
+/// background; a report without a theme stays classic (theme null).
+#[test]
+fn a_fluent2_base_theme_named_without_its_file_takes_desktops_drawn_values() {
+    let drawn: Value = serde_json::from_str(include_str!("../desktop/fluent2_drawn.json")).unwrap();
+    let pt = |px: &Value| (px.as_f64().unwrap() * 0.75 * 100.0).round() / 100.0;
+    let num = |v: &Value| (v.as_f64().unwrap() * 100.0).round() / 100.0;
+    let upper = |v: &Value| v.as_str().unwrap_or_default().to_ascii_uppercase();
+    let mut s = model_session();
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let mut names = Vec::new();
+    for (ty, role) in [
+        ("clusteredColumnChart", "Y"),
+        ("card", "Values"),
+        ("tableEx", "Values"),
+        ("slicer", "Values"),
+        ("textbox", ""),
+    ] {
+        let fields = if role.is_empty() {
+            json!([])
+        } else if ty == "slicer" {
+            json!([{"role": role, "field": "Product[Product]"}])
+        } else {
+            json!([{"role": role, "field": "[Total]"}])
+        };
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": page, "visual_type": ty, "x": 0, "y": 0, "width": 300, "height": 200, "fields": fields}),
+        );
+        names.push(v["visual"].clone());
+    }
+    let snap = s.snapshot();
+    let p = &snap["report"]["pages"][0];
+    let format = |name: &Value| {
+        p["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == *name)
+            .unwrap()["format"]
+            .clone()
+    };
+    assert_eq!(upper(&p["background"]), drawn["page_background"], "{p}");
+    let chart = format(&names[0]);
+    let frame = &drawn["frame"];
+    assert_eq!(upper(&chart["background"]["color"]), frame["background"]);
+    assert_eq!(upper(&chart["border"]["color"]), frame["border"]);
+    assert_eq!(chart["border"]["show"], true);
+    assert_eq!(num(&chart["border"]["radius"]), num(&frame["radius_px"]));
+    for side in ["top", "bottom", "left", "right"] {
+        assert_eq!(
+            num(&chart["padding"][side]),
+            num(&frame["padding_px"][side]),
+            "{side}"
+        );
+    }
+    assert_eq!(num(&chart["title"]["font_size"]), pt(&drawn["title"]["size_px"]));
+    assert_eq!(upper(&chart["title"]["color"]), drawn["title"]["color"]);
+    assert_eq!(chart["subtitle"]["show"], drawn["subtitle"]["shown"]);
+    assert_eq!(
+        num(&chart["subtitle"]["font_size"]),
+        pt(&drawn["subtitle"]["size_px"])
+    );
+    assert_eq!(upper(&chart["subtitle"]["color"]), drawn["subtitle"]["color"]);
+    for axis in ["x_axis", "y_axis"] {
+        assert_eq!(
+            upper(&chart[axis]["labels_color"]),
+            drawn["axis_labels"]["color"],
+            "{axis}"
+        );
+        assert_eq!(
+            upper(&chart[axis]["gridline_color"]),
+            drawn["gridlines"],
+            "{axis}"
+        );
+    }
+    assert_eq!(upper(&chart["legend"]["labels_color"]), drawn["legend"]["color"]);
+    let colors: Vec<String> = snap["report"]["theme"]["data_colors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(8)
+        .map(upper)
+        .collect();
+    assert_eq!(json!(colors), drawn["data_colors"]);
+    let card = format(&names[1]);
+    assert_eq!(
+        num(&card["labels"]["font_size"]),
+        pt(&drawn["card"]["value_px"]),
+        "{card}"
+    );
+    assert_eq!(upper(&card["labels"]["color"]), drawn["card"]["value_color"]);
+    assert_eq!(
+        num(&card["category_labels"]["font_size"]),
+        pt(&drawn["card"]["label_px"])
+    );
+    assert_eq!(
+        upper(&card["category_labels"]["color"]),
+        drawn["card"]["label_color"]
+    );
+    let slicer = format(&names[3]);
+    assert_eq!(slicer["background"]["show"], drawn["slicer"]["frame"], "{slicer}");
+    assert_eq!(slicer["border"]["show"], drawn["slicer"]["frame"]);
+    assert_eq!(
+        num(&slicer["slicer_header"]["font_size"]),
+        pt(&drawn["slicer"]["header_px"])
+    );
+    assert_eq!(
+        num(&slicer["slicer_items"]["font_size"]),
+        pt(&drawn["slicer"]["items_px"])
+    );
+    let text = format(&names[4]);
+    assert_eq!(text["background"]["show"], drawn["textbox"]["frame"], "{text}");
+
+    // no theme collection: still the classic look
+    s.report.as_mut().unwrap().theme_collection = Some(json!({}));
+    assert_eq!(s.snapshot()["report"]["theme"], Value::Null);
+}
+
 #[test]
 fn snapshot_carries_visual_data() {
     let mut s = model_session();

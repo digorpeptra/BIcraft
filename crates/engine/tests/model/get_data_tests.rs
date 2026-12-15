@@ -285,6 +285,103 @@ fn navigate_lists_an_access_database_and_load_and_refresh_read_its_table() {
     );
 }
 
+/// A SQLite database file written by `bicraft-sqlite` with `n` people.
+fn write_sqlite(path: &std::path::Path, n: i64) {
+    use bicraft_sqlite::{DatabaseBuilder, Value as V};
+    let mut b = DatabaseBuilder::new(4096).unwrap();
+    b.create_table(
+        "people",
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, score REAL)",
+    )
+    .unwrap();
+    for i in 1..=n {
+        b.insert(
+            "people",
+            i,
+            vec![V::Null, V::Text(format!("P{i}")), V::Real(i as f64 / 2.0)],
+        )
+        .unwrap();
+    }
+    std::fs::write(path, b.finish().unwrap()).unwrap();
+}
+
+/// A SQLite database (issue #22): Get data lists its tables through `Odbc.DataSource` with a
+/// SQLite driver, BIcraft reads the file without the driver, load and refresh read it again
+/// after it changes; Data source settings show it as a file; another ODBC driver is never run.
+#[test]
+fn navigate_lists_a_sqlite_database_and_load_and_refresh_read_it() {
+    let dir = TempDir::new("engine-get-data-sqlite");
+    let db = dir.join("shop.sqlite");
+    write_sqlite(&db, 3);
+    let mut s = model(None);
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"path": db.display().to_string()}),
+    );
+    assert_eq!(nav["kind"], "sqlite");
+    let item = &nav["items"][0];
+    assert_eq!(
+        (&item["name"], &item["kind"]),
+        (&json!("people"), &json!("Table"))
+    );
+    assert!(item.get("error").is_none(), "{item}");
+    let m = item["m"].as_str().unwrap().to_string();
+    assert!(
+        m.contains("Odbc.DataSource(\"driver={SQLite3 ODBC Driver};database="),
+        "{m}"
+    );
+    assert!(
+        m.contains(r#"people_Table = Source{[Name="people",Kind="Table"]}[Data]"#),
+        "{m}"
+    );
+    let loaded = run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "People", "m": m}], "data_root": nav["data_root"]}),
+    );
+    assert_eq!(loaded["tables"][0]["rows"], 3);
+    assert_eq!(
+        loaded["tables"][0]["columns"][0],
+        json!({"name": "id", "data_type": "int64"})
+    );
+    // the project's refresh reads the file again after it changes
+    run(&mut s, "file.save_as", json!({"path": dir.join("shop.pbip")}));
+    write_sqlite(&db, 5);
+    run(
+        &mut s,
+        "model.refresh",
+        json!({"tables": ["People"], "data_root": nav["data_root"]}),
+    );
+    let read = run(&mut s, "table.rows", json!({"table": "People", "limit": 100}));
+    assert_eq!(read["rows"].as_array().map(Vec::len), Some(5), "{read}");
+    // Data source settings: the database file, which takes a privacy level
+    let settings = run(&mut s, "source.settings", json!({}));
+    let file = settings["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "file" && x["functions"] == json!(["Odbc.DataSource"]))
+        .cloned()
+        .unwrap_or_else(|| panic!("{settings}"));
+    assert!(
+        file["source"].as_str().unwrap().ends_with("shop.sqlite"),
+        "{file}"
+    );
+    run(
+        &mut s,
+        "source.privacy",
+        json!({"kind": "file", "source": file["source"], "level": "organizational"}),
+    );
+    // another ODBC driver reads a database BIcraft never opens
+    let e = fails(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Other", "m": "Odbc.DataSource(\"dsn=Shop\")"}], "data_root": nav["data_root"]}),
+    );
+    assert!(e.contains("never connects"), "{e}");
+}
+
 #[test]
 fn load_is_all_or_nothing() {
     let dir = samples();

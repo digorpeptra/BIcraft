@@ -206,6 +206,12 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
         // the Edit interactions mode's icon sets, over the targets
         crate::interactions::overlay(app, ui, rect, zoom);
     }
+    // the header before the menu: a right click selects the visual and opens its menu in the
+    // same frame, and the area shown first lies under the other (the header took the clicks on
+    // the menu items it covered)
+    if app.cmd.visual.is_some() && !header_hidden(app) {
+        header(app, ui, rect, zoom);
+    }
     let ids = if app.cmd.visual.is_some() { VISUAL } else { EMPTY };
     crate::keyboard::context_menu(resp, |ui| {
         ui.set_min_width(180.0);
@@ -250,9 +256,6 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
             .collect();
         run_items_at(app, ui, &ids);
     });
-    if app.cmd.visual.is_some() && !header_hidden(app) {
-        header(app, ui, rect, zoom);
-    }
     crate::export_dialog::show(app, ui.ctx());
 }
 

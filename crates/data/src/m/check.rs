@@ -6,6 +6,8 @@
 //! Scoping follows the M specification: the variables of a `let` are in scope in all its
 //! variable expressions and its body, the fields of a record expression in all its field
 //! expressions, function parameters in the body, `each` defines `_`, and `catch` its parameter.
+//! A plain name in the initializer of the variable or field of that name does not see it (it
+//! reads the enclosing scope; `@name` does see it), as the evaluator and Power BI Desktop do.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -179,6 +181,11 @@ enum Work<'a> {
     Enter(&'a Rc<Vec<Param>>),
     /// Leaves a scope: drop names down to this length.
     Pop(usize),
+    /// Hides the scope entry at this index from plain references: the let variable or record
+    /// field whose initializer is visited next ([`Expr::HidesOwnName`]).
+    Hide(usize),
+    /// Shows the entry [`Work::Hide`] hid last again.
+    Unhide,
 }
 
 /// What [`free_names`] collects in one walk.
@@ -188,6 +195,15 @@ struct Walked {
     texts: Vec<String>,
     fields: Vec<String>,
     names: Vec<String>,
+}
+
+/// The free names of the parsed expression `tree` in source order, placed by `idents` (as
+/// [`parse_with_idents`] returns them; without one, a reference has no position).
+pub(crate) fn free_references(tree: &Expr, idents: &[IdentAt]) -> Vec<Reference> {
+    let at: HashMap<usize, &IdentAt> = idents.iter().map(|i| (key(&i.name), i)).collect();
+    let mut references = free_names(tree, &at).references;
+    references.sort_by_key(|r| r.span.map_or(usize::MAX, |s| s.0));
+    references
 }
 
 /// The comments of `src` (which parsed): what lies between its tokens besides white space.
@@ -216,12 +232,22 @@ fn comments(src: &str, limits: &Limits) -> Vec<String> {
 fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Walked {
     let mut found = Walked::default();
     let mut scope: Vec<Rc<str>> = Vec::new();
+    // scope entries a plain reference skips (the M specification's exclusive references)
+    let mut hidden: Vec<usize> = Vec::new();
     let mut stack = vec![Work::Expr(tree)];
     // Children are pushed in reverse so they are visited in source order.
     while let Some(w) = stack.pop() {
         let e = match w {
             Work::Pop(n) => {
                 scope.truncate(n);
+                continue;
+            }
+            Work::Hide(i) => {
+                hidden.push(i);
+                continue;
+            }
+            Work::Unhide => {
+                hidden.pop();
                 continue;
             }
             Work::Enter(params) => {
@@ -249,9 +275,14 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Walked {
         };
         match e {
             Expr::Const(Value::Text(t)) => found.texts.push(t.to_string()),
-            Expr::Const(_) | Expr::NotImplemented => {}
-            Expr::Ident(name) => {
-                if !scope.iter().any(|s| **s == **name) {
+            Expr::Const(_) | Expr::NotImplemented | Expr::StepCycle => {}
+            Expr::Ident(name) | Expr::Inclusive(name) => {
+                let inclusive = matches!(e, Expr::Inclusive(_));
+                let bound = scope
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| **s == **name && (inclusive || !hidden.contains(&i)));
+                if !bound {
                     let pos = at.get(&key(name));
                     found.references.push(Reference {
                         name: name.to_string(),
@@ -262,21 +293,19 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Walked {
                 }
             }
             Expr::Let(bindings, body) => {
-                stack.push(Work::Pop(scope.len()));
+                let base = scope.len();
+                stack.push(Work::Pop(base));
                 scope.extend(bindings.iter().map(|(n, _)| n.clone()));
                 found.names.extend(bindings.iter().map(|(n, _)| n.to_string()));
                 stack.push(Work::Expr(body));
-                for (_, x) in bindings.iter().rev() {
-                    stack.push(Work::Expr(x));
-                }
+                push_initializers(&mut stack, bindings, base);
             }
             Expr::Record(bindings) => {
-                stack.push(Work::Pop(scope.len()));
+                let base = scope.len();
+                stack.push(Work::Pop(base));
                 scope.extend(bindings.iter().map(|(n, _)| n.clone()));
                 found.fields.extend(bindings.iter().map(|(n, _)| n.to_string()));
-                for (_, x) in bindings.iter().rev() {
-                    stack.push(Work::Expr(x));
-                }
+                push_initializers(&mut stack, bindings, base);
             }
             Expr::Func(params, body) => {
                 stack.push(Work::Pop(scope.len()));
@@ -318,7 +347,7 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Walked {
                     }
                 }
             }
-            Expr::Unary(_, x) | Expr::Error(x) => stack.push(Work::Expr(x)),
+            Expr::Unary(_, x) | Expr::Error(x) | Expr::HidesOwnName(x) => stack.push(Work::Expr(x)),
             Expr::Binary(_, a, b) | Expr::Meta(a, b) => {
                 stack.push(Work::Expr(b));
                 stack.push(Work::Expr(a));
@@ -345,6 +374,21 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Walked {
         }
     }
     found
+}
+
+/// Pushes the initializers of `bindings` (scope entries from `base` on) to be visited in source
+/// order, each one that names its own binding with that binding hidden from plain references
+/// (a plain `x` in `[x = x]` reads the enclosing scope, as in the evaluator and Power BI Desktop).
+fn push_initializers<'a>(stack: &mut Vec<Work<'a>>, bindings: &'a [(Rc<str>, Rc<Expr>)], base: usize) {
+    for (i, (_, x)) in bindings.iter().enumerate().rev() {
+        if let Expr::HidesOwnName(inner) = &**x {
+            stack.push(Work::Unhide);
+            stack.push(Work::Expr(inner));
+            stack.push(Work::Hide(base.saturating_add(i)));
+        } else {
+            stack.push(Work::Expr(x));
+        }
+    }
 }
 
 /// The value kind of `e` when its text tells it.

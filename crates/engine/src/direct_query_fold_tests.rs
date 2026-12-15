@@ -1,5 +1,5 @@
 //! G141: iterators over row expressions the source computes as DAX does are sent to the fake
-//! PostgreSQL, MySQL, Snowflake, SQL Server, Databricks, SAP HANA, Informix, Spark, Impala and ClickHouse servers in the `GROUP BY` query: sums
+//! PostgreSQL, MySQL, Snowflake, SQL Server, Databricks, SAP HANA, Informix, Spark, Impala, ClickHouse, BigQuery and Trino servers in the `GROUP BY` query: sums
 //! and differences with constants (DAX's blanks), `RELATED` columns of a dimension joined
 //! many-to-one, `FILTER` conditions of comparisons, `IN` lists, `&&`, `||` and `NOT`, `IF` and
 //! `SWITCH` bodies, `DIVIDE` and `/` by a constant. Each visual gets the values of the rows
@@ -14,7 +14,7 @@
 //! with SQL's own rules: NULL propagates (three-valued `AND`, `OR`, `NOT`), a division by 0
 //! fails, whole numbers are exact 64-bit integers, decimals (a literal such as `0.0001` too)
 //! exact, doubles IEEE; ClickHouse's literal `0.0001` is a double instead, its
-//! `toDecimal128('0.0001', 4)` the exact decimal, its arithmetic between a decimal and a
+//! `toDecimal128('0.0001', 4)` the exact decimal (GoogleSQL's `NUMERIC '0.0001'` too), its arithmetic between a decimal and a
 //! double fails, and its function names are read only as documented (`sum`, `nullIf`, …);
 //! with a narrow dialect (SQL Server, Databricks,
 //! PostgreSQL's `integer`), the whole-number columns and constants are 32-bit `int`s whose sums
@@ -887,6 +887,14 @@ impl Sql {
                     return None;
                 };
                 self.sym(")").then(|| E::Cast(Box::new(e), ty))?
+            }
+            // GoogleSQL's `NUMERIC '0.0001'`: the exact decimal of the text
+            Tok::Word(w) if w == "NUMERIC" && matches!(self.peek(), Some(Tok::Str(_))) => {
+                let Some(Tok::Str(t)) = self.peek().cloned() else {
+                    return None;
+                };
+                self.at += 1;
+                E::Lit(V::D(decimal_units(&t)?))
             }
             // ClickHouse's `toDecimal128('0.0001', 4)`: the exact decimal of the text
             Tok::Word(w) if w == "TODECIMAL128" => {
@@ -3129,6 +3137,137 @@ mod clickhouse {
     }
 }
 
+mod bigquery {
+    use super::*;
+    use bicraft_bigquery::fake::{self, Reply, Script, Table};
+
+    const TOKEN: &str = "fold-bq-token";
+    const PROJECT: &str = "fold-proj";
+
+    /// GoogleSQL's names in backticks; its `STRING` compares byte for byte (`Coll::Exact`).
+    const BQ: Dialect = Dialect {
+        open: '`',
+        close: '`',
+        narrow: None,
+        region: Coll::Exact,
+        pad: false,
+        bare: false,
+        many: false,
+        clickhouse: false,
+    };
+
+    /// A fake column type as BigQuery's REST API names it.
+    fn bq_type(t: &Ty) -> &'static str {
+        match t {
+            Ty::I | Ty::N => "INT64",
+            Ty::F => "FLOAT64",
+            Ty::D => "NUMERIC",
+            Ty::T => "STRING",
+        }
+    }
+
+    /// A value as the REST API writes it: infinities are `Infinity` and `-Infinity`.
+    fn bq_text(t: &str) -> &str {
+        match t {
+            "inf" => "Infinity",
+            "-inf" => "-Infinity",
+            other => other,
+        }
+    }
+
+    /// The answers of [`BQ`], every value as text, as the REST API sends them.
+    fn reply(q: &str) -> Reply {
+        let (cols, out) = match answer(&BQ, q) {
+            Ok(a) => a,
+            Err(e) => return Reply::error(400, "invalidQuery", &format!("the fake cannot run `{q}`: {e}")),
+        };
+        let cols: Vec<(&str, &str)> = cols.iter().map(|(n, t, _)| (n.as_str(), bq_type(t))).collect();
+        let rows: Vec<Vec<Option<&str>>> = out
+            .iter()
+            .map(|r| r.iter().map(|v| v.as_deref().map(bq_text)).collect())
+            .collect();
+        Reply::rows(&cols, &rows)
+    }
+
+    fn start(measures: &[(&str, &str)]) -> (fake::FakeServer, TempDir, Session, Vec<String>) {
+        let tables = ["sales", "product", "category", "segment"]
+            .iter()
+            .map(|t| {
+                let (cols, _) = table(t, false, false).unwrap();
+                let cols: Vec<(&str, &str)> = cols.iter().map(|(n, ty)| (n.as_str(), bq_type(ty))).collect();
+                Table::new(PROJECT, "shop", t, &cols)
+            })
+            .collect();
+        let srv = fake::start(Script::new(TOKEN, &[PROJECT], tables, Arc::new(reply))).unwrap();
+        let query = |t: &str, db: &str| {
+            format!(
+                "let\n    Source = GoogleBigQuery.Database(),\n    \
+                 p = Source{{[Name=\"{PROJECT}\"]}}[Data],\n    \
+                 d = p{{[Name=\"{db}\",Kind=\"Schema\"]}}[Data],\n    \
+                 t = d{{[Name=\"{t}\",Kind=\"Table\"]}}[Data]\nin\n    t"
+            )
+        };
+        let dir = TempDir::new("engine-dq-fold-bigquery");
+        let root = srv.root();
+        let (s, visuals) = session(&dir, "bigquery", &query, "shop", measures, |s| {
+            s.bigquery_settings = Some(crate::BigQuerySettings {
+                api_root: root,
+                ..crate::BigQuerySettings::default()
+            });
+            run(
+                s,
+                "source.credentials",
+                json!({"kind": "bigquery", "token": TOKEN}),
+            );
+        });
+        (srv, dir, s, visuals)
+    }
+
+    /// BigQuery's grouped queries answer every visual with the rows' values: sums, `RELATED`
+    /// columns through a join on the dataset's table, filters, and text conditions as lists of
+    /// the source's values compared without a `COLLATE`.
+    #[test]
+    fn bigquery_iterators_related_columns_and_text_conditions_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(MEASURES);
+        check(&mut s, "bigquery", &visuals);
+        let queries = srv.seen().sql();
+        for want in [
+            "FROM `fold-proj`.`shop`.`sales`",
+            "FROM `fold-proj`.`shop`.`product` WHERE `PK` IS NOT NULL) AS `bicraft_join0`",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+        let count = || srv.seen().sql().iter().filter(|q| is_joined_group(q)).count();
+        hostile(&mut s, &visuals[0], &count);
+
+        let (srv, _dir, mut s, visuals) = start(TEXT_CONDS);
+        check(&mut s, "bigquery", &visuals);
+        let queries = srv.seen().sql();
+        assert!(
+            queries
+                .iter()
+                .any(|q| q.contains("`REGION` IN ('East', 'east', 'East ')")),
+            "{queries:#?}"
+        );
+        assert!(queries.iter().all(|q| !q.contains("COLLATE")), "{queries:#?}");
+    }
+
+    /// DAX's Currency rounding is sent in the grouped query and gives the values of the rows:
+    /// the rounded double's whole number of ten-thousandths by the exact `NUMERIC '0.0001'`, never
+    /// by `0.0001`, which GoogleSQL reads as a `FLOAT64`.
+    #[test]
+    fn bigquery_currency_rounding_and_divisions_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(DIVS);
+        check(&mut s, "bigquery", &visuals);
+        let queries = srv.seen().sql();
+        let tail = " AS INT64) * NUMERIC '0.0001')";
+        for want in ["FLOOR(ABS(", " THEN 1 ELSE 0 END", tail] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+        assert!(queries.iter().all(|q| !q.contains("* 0.0001")), "{queries:#?}");
+    }
+}
+
 mod mysql {
     use super::*;
     use bicraft_mysql::fake::{self, Col, Reply, Script};
@@ -4614,6 +4753,122 @@ mod exasol {
         );
         let count = || srv.seen().queries.iter().filter(|q| is_joined_group(q)).count();
         hostile(&mut s, &visuals[0], &count);
+    }
+}
+
+mod trino {
+    use super::*;
+    use bicraft_trino::fake::{self, Reply, Script};
+
+    const USER: &str = "reader";
+    const PASSWORD: &str = "fold-trino-s3cret";
+
+    /// The columns of a table as Trino's `information_schema.columns` gives them: whole numbers
+    /// `bigint` (narrow ones `integer`), decimals `decimal(38,4)`, doubles `double`, texts
+    /// `varchar`.
+    fn trino_type(t: &Ty) -> &'static str {
+        match t {
+            Ty::I => "bigint",
+            Ty::N => "integer",
+            Ty::F => "double",
+            Ty::D => "decimal(38,4)",
+            Ty::T => "varchar",
+        }
+    }
+
+    /// The fake's answer: each table's columns, then the answers of [`PG`] (Trino quotes names
+    /// in double quotes, as PostgreSQL), every value as Trino's JSON writes it (decimals as
+    /// text, other numbers as numbers).
+    fn reply(q: &str) -> Reply {
+        let two = [("column_name", "varchar"), ("data_type", "varchar")];
+        if q.starts_with("SELECT column_name, data_type FROM \"tpch\".\"information_schema\".\"columns\"") {
+            for (t, cols) in [
+                ("sales", &SALE_COLS[..]),
+                ("product", &PRODUCT_COLS[..]),
+                ("category", &CATEGORY_COLS[..]),
+                ("segment", &SEGMENT_COLS[..]),
+            ] {
+                if q.contains(&format!("table_name = '{t}'")) {
+                    let rows: Vec<Vec<Value>> = cols
+                        .iter()
+                        .map(|(n, ty)| vec![json!(n), json!(trino_type(ty))])
+                        .collect();
+                    return Reply::rows(&two, &rows);
+                }
+            }
+            return Reply::rows(&two, &[]);
+        }
+        let (cols, out) = match answer(&PG, q) {
+            Ok(a) => a,
+            Err(e) => return Reply::error("SYNTAX_ERROR", &format!("the fake cannot run `{q}`: {e}")),
+        };
+        let columns: Vec<(&str, &str)> = cols.iter().map(|(n, t, _)| (n.as_str(), trino_type(t))).collect();
+        let rows: Vec<Vec<Value>> = out
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .zip(&cols)
+                    .map(|(v, (_, t, _))| match (v, t) {
+                        (None, _) => Value::Null,
+                        (Some(v), Ty::D | Ty::T) => json!(v),
+                        (Some(v), _) => serde_json::from_str::<Value>(v).unwrap_or_else(|_| json!(v)),
+                    })
+                    .collect()
+            })
+            .collect();
+        Reply::rows(&columns, &rows)
+    }
+
+    /// Trino's grouped queries answer every visual with the rows' values: sums, `RELATED`
+    /// columns through a join, filters; a Currency rounding by the exact `DECIMAL` 0.0001.
+    #[test]
+    fn trino_iterators_related_columns_and_currency_rounding_are_sent_in_the_group_by() {
+        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(reply))).unwrap();
+        let port = srv.port();
+        let query = |t: &str, schema: &str| {
+            format!(
+                "let\n    Source = StarburstPresto.Contents(\"127.0.0.1\", {port}),\n    \
+                 c = Source{{[Name=\"tpch\",Kind=\"Database\"]}}[Data],\n    \
+                 s = c{{[Name=\"{schema}\",Kind=\"Schema\"]}}[Data],\n    \
+                 t = s{{[Name=\"{t}\",Kind=\"Table\"]}}[Data]\nin\n    t"
+            )
+        };
+        let start = |measures: &[(&str, &str)], name: &str| {
+            let dir = TempDir::new(name);
+            let (s, visuals) = session(&dir, "starburst", &query, "shop", measures, |s| {
+                s.starburst_settings = Some(crate::StarburstSettings {
+                    encrypt: false,
+                    password_over_http: true,
+                    ..crate::StarburstSettings::default()
+                });
+                run(
+                    s,
+                    "source.credentials",
+                    json!({"kind": "starburst", "server": "127.0.0.1", "user": USER, "password": PASSWORD}),
+                );
+            });
+            (dir, s, visuals)
+        };
+        let (_dir, mut s, visuals) = start(MEASURES, "engine-dq-fold-trino");
+        check(&mut s, "starburst", &visuals);
+        let queries = srv.seen().queries;
+        for want in [
+            "SUM(CAST(\"QTY\" AS bigint) * \"bicraft_dq_d0_v0\") AS ",
+            "FROM \"tpch\".\"shop\".\"product\" WHERE \"PK\" IS NOT NULL) AS \"bicraft_join0\"",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+        let count = || srv.seen().queries.iter().filter(|q| is_joined_group(q)).count();
+        hostile(&mut s, &visuals[0], &count);
+
+        let (_dir, mut s, visuals) = start(DIVS, "engine-dq-fold-trino-divs");
+        check(&mut s, "starburst", &visuals);
+        let queries = srv.seen().queries;
+        let units = "CAST(CAST((\"AMOUNT\") * 10000 AS bigint) AS double)";
+        for want in [units, " * 0.0001)", "CAST(\"PRICE\" AS double)"] {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+        assert!(queries.iter().all(|q| !q.contains("COLLATE")), "{queries:#?}");
     }
 }
 

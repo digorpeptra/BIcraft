@@ -804,6 +804,7 @@ fn file_query(path: &str) -> String {
         "xml" => format!("Xml.Tables({contents})"),
         "parquet" => format!("Parquet.Document({contents})"),
         "accdb" | "mdb" => format!("Access.Database({contents}, [CreateNavigationProperties=true])"),
+        "db" | "sqlite" | "sqlite3" | "db3" => bicraft_data::m::navigate::sqlite_source(path),
         _ => contents,
     }
 }

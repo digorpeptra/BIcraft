@@ -195,7 +195,13 @@ pub(crate) fn date_kinds(tree: &Expr) -> Vec<(String, DateKind)> {
         stack.push(Work::Done(e));
         let mut children: Vec<&Expr> = Vec::new();
         match e {
-            Expr::Const(_) | Expr::Ident(_) | Expr::NotImplemented | Expr::Type(_) => {}
+            Expr::Const(_)
+            | Expr::Ident(_)
+            | Expr::Inclusive(_)
+            | Expr::NotImplemented
+            | Expr::StepCycle
+            | Expr::Type(_) => {}
+            Expr::HidesOwnName(x) => children.push(x),
             Expr::Let(bindings, body) => {
                 children.extend(bindings.iter().map(|(_, x)| &**x));
                 children.push(body);

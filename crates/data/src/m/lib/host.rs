@@ -234,6 +234,7 @@ fn is_data_source(_: &mut Interp, a: &[Value]) -> Res<Value> {
     };
     Ok(Value::Logical(match &**f {
         Func::Connector(_) => true,
+        Func::Library(name) => super::files::external(name).is_some(),
         Func::Builtin(b) => {
             matches!(b.name, "File.Contents" | "Folder.Contents" | "Folder.Files")
                 || super::files::external(b.name).is_some()

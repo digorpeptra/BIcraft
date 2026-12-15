@@ -1131,10 +1131,19 @@ fn draw_visual(
     });
     let mut top = 0.0f32;
     let mut hy = pt;
+    // an automatic title over an empty subtitle, on a chart: the title keeps the values and the
+    // subtitle takes "by Region", as Power BI Desktop 2.160.1233.0 drew its Fluent 2 base theme's
+    // charts (docs/render.md, "Fluent 2 base theme")
+    let auto = f.title.text.is_empty() && sk(v, "title").is_empty();
+    let split = (f.title.show && auto && f.sub.show && f.sub.text.is_empty() && CHARTS.contains(&kname))
+        .then(|| data::auto_title_parts(v, &ctx.loc))
+        .filter(|(head, by)| !head.is_empty() && !by.is_empty());
     if f.title.show {
         // a title from a field (conditional formatting) comes first
         let t = if !f.title.text.is_empty() {
             f.title.text.clone()
+        } else if let Some((head, _)) = &split {
+            head.clone()
         } else if sk(v, "title").is_empty() {
             auto_title(v, &ctx.loc)
         } else {
@@ -1160,7 +1169,9 @@ fn draw_visual(
     if f.sub.show {
         // an empty subtitle shows the automatic title ("Sales by Region") on charts, as Desktop
         // does; tables, cards and slicers have none
-        let text = if f.sub.text.is_empty() && CHARTS.contains(&kname) {
+        let text = if let Some((_, by)) = &split {
+            by.clone()
+        } else if f.sub.text.is_empty() && CHARTS.contains(&kname) {
             auto_title(v, &ctx.loc)
         } else if f.sub.text.is_empty() {
             String::new()

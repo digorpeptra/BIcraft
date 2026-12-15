@@ -19,6 +19,15 @@ pub const DEFAULT_PORT: u16 = 1433;
 /// The SQL Server Browser's port.
 const BROWSER_PORT: u16 = 1434;
 
+/// Whether `host` is a Dataverse environment's (`<org>.crm[N].dynamics.com`, Microsoft Learn,
+/// "Use SQL to query data"): its TDS endpoint takes a Microsoft Entra token whose resource is the
+/// environment's own URL.
+pub fn is_dataverse(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    h.strip_suffix(".dynamics.com")
+        .is_some_and(|org| org.contains(".crm") && !org.starts_with('.'))
+}
+
 fn bad(text: &str, why: &str) -> String {
     format!("`{text}` is not a SQL Server name ({why}); expected host, host,port or host\\instance")
 }
@@ -141,6 +150,25 @@ mod tests {
             host: host.into(),
             port,
             instance: instance.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn dataverse_hosts() {
+        for h in [
+            "contoso.crm.dynamics.com",
+            "Org1.CRM4.dynamics.com",
+            "org.api.crm.dynamics.com.",
+        ] {
+            assert!(is_dataverse(h), "{h}");
+        }
+        for h in [
+            "db.example.com",
+            "x.dynamics.com",
+            "crm.dynamics.com.example.com",
+            ".crm.dynamics.com",
+        ] {
+            assert!(!is_dataverse(h), "{h}");
         }
     }
 

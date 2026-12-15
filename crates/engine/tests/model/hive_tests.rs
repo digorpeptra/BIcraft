@@ -157,7 +157,9 @@ fn spark_over_http_credentials_then_navigator_preview_load_and_refresh() {
         &srv,
         json!({"kind": "spark", "server": server, "protocol": "http"}),
         ["shop.orders", "shop.recent"],
-        &format!("ApacheSpark.Tables(\"{server}\", SparkProtocol.HTTP)"),
+        &format!(
+            "ApacheSpark.Tables(\"{server}\", 2, [BatchSize=null, HierarchicalNavigation=null, Implementation=null])"
+        ),
         r#"Source{[Schema="shop",Item="orders"]}[Data]"#,
     );
 }
@@ -171,8 +173,10 @@ fn impala_credentials_then_navigator_preview_load_and_refresh() {
         &srv,
         json!({"kind": "impala", "server": server}),
         ["shop.orders", "shop.recent"],
-        &format!("Impala.Database(\"{server}\", [Implementation=\"2.0\"])"),
-        r#"shop_Database{[Name="orders",Kind="Table"]}[Data]"#,
+        &format!(
+            "Impala.Database(\"{server}\", [Implementation=null, ConnectionTimeout=null, CommandTimeout=null])"
+        ),
+        r#"shop_Schema{[Name="orders",Kind="Table"]}[Data]"#,
     );
 }
 

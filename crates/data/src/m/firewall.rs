@@ -262,9 +262,16 @@ pub(crate) fn connector_source(
 ) -> (String, String) {
     let ns = function.split('.').next().unwrap_or(function);
     let kind = match ns {
-        "Web" | "OData" | "SharePoint" => "web",
+        "Web" | "OData" | "SharePoint" | "Cds" | "Dynamics365BusinessCentral" => "web",
         "Sql" => "sqlserver",
         _ => connector,
     };
-    (kind.to_string(), first_text.unwrap_or("").to_string())
+    // `GoogleBigQuery.Database` names no server: one source, as Desktop keeps one BigQuery
+    // connection (Learn); Business Central's API is one service, whatever the environment
+    let name = match ns {
+        "GoogleBigQuery" => "GoogleBigQuery",
+        "Dynamics365BusinessCentral" => super::sources::BUSINESS_CENTRAL,
+        _ => first_text.unwrap_or(""),
+    };
+    (kind.to_string(), name.to_string())
 }

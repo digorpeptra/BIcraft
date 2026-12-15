@@ -27,6 +27,7 @@ pub(crate) mod misc;
 pub(crate) mod misc_more;
 pub(crate) mod native_query;
 pub(crate) mod number;
+pub(crate) mod odbc;
 pub(crate) mod parquet;
 pub(crate) mod parquet_meta;
 pub(crate) mod partition;
@@ -110,6 +111,7 @@ pub(crate) fn table() -> HashMap<&'static str, &'static Builtin> {
         arrow::FUNCS,
         pdf_tables::FUNCS,
         access::FUNCS,
+        odbc::FUNCS,
         rdata::FUNCS,
     ] {
         for f in group {

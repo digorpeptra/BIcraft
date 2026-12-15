@@ -1,7 +1,8 @@
 //! The model's editor settings (`editor_settings.rs`, G106): a PBIP's `.pbi/editorSettings.json`
 //! read at open, its relationship options changed by `model.set` (unknown properties kept, the
-//! file untouched while nothing changed), and autodetect after load, which makes `model.refresh`
-//! add the relationships of the tables it loads for the first time.
+//! file untouched while nothing changed), and autodetect after load: Get data's Load and Close &
+//! Apply add the relationships of the tables they add, a refresh adds none, as Power BI Desktop
+//! 2.160.1233.0 did.
 
 use serde_json::{Value, json};
 
@@ -119,48 +120,139 @@ fn editor_settings_keep_unknown_properties_and_their_bytes() {
     assert_eq!(option(&back, "relationship_refresh"), json!(true));
 }
 
-#[test]
-fn a_refresh_autodetects_the_relationships_of_new_tables_when_the_option_is_on() {
-    let dir = TempDir::new("autodetect-on-load");
-    let (mut s, _) = shop(&dir);
-    run(&mut s, "model.set", json!({"autodetect_relationships": true}));
-    let r = run(&mut s, "model.refresh", json!({}));
-    let added = r["autodetected"]["added"].as_array().cloned().unwrap_or_default();
-    assert_eq!(added.len(), 1, "{r}");
-    assert_eq!(
-        (added[0]["from"].clone(), added[0]["to"].clone()),
-        (json!("Sales[ProductKey]"), json!("Product[ProductKey]"))
-    );
-    assert_eq!(s.model.as_ref().unwrap().relationships.len(), 1);
-    // in the refresh's own undo step
-    run(&mut s, "edit.undo", json!({}));
-    assert!(s.model.as_ref().unwrap().relationships.is_empty());
-    assert_eq!(option(&s, "autodetect_relationships"), json!(true));
-
-    // a table loaded before is not new: only the new one is looked at
-    import(
-        &mut s,
-        "Category",
-        "#table(type table [Name = text, Group = text], {{\"Bike\", \"Road\"}, {\"Car\", \"Road\"}})",
-    );
-    let r = run(&mut s, "model.refresh", json!({}));
-    assert_eq!(r["new_tables"], json!(["Category"]), "{r}");
-    let added = r["autodetected"]["added"].as_array().cloned().unwrap_or_default();
-    assert_eq!(added.len(), 1, "{r}");
-    assert_eq!(
-        (added[0]["from"].clone(), added[0]["to"].clone()),
-        (json!("Product[Name]"), json!("Category[Name]"))
-    );
+/// The M of a table of `columns` (`[name, type]`, types as TMSL names them) and `rows`.
+fn table_m(columns: &[Value], rows: &[Value]) -> String {
+    let ty = |t: &str| match t {
+        "int64" => "Int64.Type",
+        "double" => "number",
+        "dateTime" => "datetime",
+        _ => "text",
+    };
+    let head: Vec<String> = columns
+        .iter()
+        .map(|c| format!("#\"{}\" = {}", c[0].as_str().unwrap(), ty(c[1].as_str().unwrap())))
+        .collect();
+    let cell = |v: &Value, t: &str| match (v, t) {
+        (Value::String(d), "dateTime") => {
+            let p: Vec<i32> = d.split('-').map(|x| x.parse().unwrap()).collect();
+            format!("#datetime({}, {}, {}, 0, 0, 0)", p[0], p[1], p[2])
+        }
+        (Value::String(x), _) => format!("\"{x}\""),
+        (n, _) => n.to_string(),
+    };
+    let body: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let cells: Vec<String> = r
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(columns)
+                .map(|(v, c)| cell(v, c[1].as_str().unwrap()))
+                .collect();
+            format!("{{{}}}", cells.join(", "))
+        })
+        .collect();
+    format!(
+        "#table(type table [{}], {{{}}})",
+        head.join(", "),
+        body.join(", ")
+    )
 }
 
+/// `{from, to, one_to_one, both_directions, active}` of an `autodetected.added` entry.
+fn shape(a: &Value) -> Value {
+    // `'Requête1'[ProductKey]` as DAX quotes it, `Requête1[ProductKey]` as recorded
+    let plain = |v: &Value| json!(v.as_str().unwrap().replace('\'', ""));
+    json!({
+        "from": plain(&a["from"]),
+        "to": plain(&a["to"]),
+        "one_to_one": a["from_cardinality"] == "one",
+        "both_directions": a["cross_filter"] == "both",
+        "active": a["active"],
+    })
+}
+
+fn sorted(mut v: Vec<Value>) -> Vec<Value> {
+    v.sort_by_key(|x| x.to_string());
+    v
+}
+
+/// Replays what Power BI Desktop 2.160.1233.0 was seen to do (tests/desktop/autodetect_on_load.json):
+/// tables loaded one at a time by Get data's Load (`source.load`) and Close & Apply
+/// (`query.apply`), the option turned off and on, a refresh; each step adds the relationships
+/// Desktop added, no more.
 #[test]
-fn a_refresh_adds_no_relationship_when_the_option_is_off() {
-    let dir = TempDir::new("autodetect-off");
-    let (mut s, _) = shop(&dir);
-    run(&mut s, "model.set", json!({"autodetect_relationships": false}));
-    let r = run(&mut s, "model.refresh", json!({}));
-    assert!(r.get("autodetected").is_none(), "{r}");
-    assert!(s.model.as_ref().unwrap().relationships.is_empty());
+fn loads_autodetect_the_relationships_desktop_added_and_a_refresh_adds_none() {
+    let doc: Value = serde_json::from_str(include_str!("../desktop/autodetect_on_load.json")).unwrap();
+    let dir = TempDir::new("autodetect-on-load");
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Autodetect"}));
+    // a project, so that the refresh step can run (it refreshes a saved project)
+    let path = dir.path().join("Autodetect.pbip");
+    run(
+        &mut s,
+        "file.save_as",
+        json!({"path": path.to_string_lossy(), "format": "pbip-tmdl"}),
+    );
+    // every step that differs, so that one failure shows each rule that broke
+    let mut wrong = Vec::new();
+    for (i, step) in doc["steps"].as_array().unwrap().iter().enumerate() {
+        let (r, added) = if let Some(on) = step.get("autodetect") {
+            run(&mut s, "model.set", json!({"autodetect_relationships": on}));
+            continue;
+        } else if let Some(on) = step.get("auto_date_time") {
+            run(&mut s, "model.set", json!({"auto_date_time": on}));
+            continue;
+        } else if step.get("refresh").is_some() {
+            run(&mut s, "file.save", json!({}));
+            let before = s.model.as_ref().unwrap().relationships.len();
+            let r = run(&mut s, "model.refresh", json!({}));
+            let after = s.model.as_ref().unwrap().relationships.len();
+            if after != before {
+                wrong.push(format!(
+                    "step {i} refresh: {before} relationships before, {after} after"
+                ));
+            }
+            (r, vec![])
+        } else {
+            let m = table_m(
+                step["columns"].as_array().unwrap(),
+                step["rows"].as_array().unwrap(),
+            );
+            let r = if let Some(name) = step.get("load") {
+                run(&mut s, "source.load", json!({"tables": [{"name": name, "m": m}]}))
+            } else {
+                let name = &step["apply"];
+                run(
+                    &mut s,
+                    "query.apply",
+                    json!({"queries": [{"name": name, "expression": m}]}),
+                )
+            };
+            let added = r["autodetected"]["added"].as_array().cloned().unwrap_or_default();
+            (r, added.iter().map(shape).collect())
+        };
+        let want = step["added"].as_array().cloned().unwrap_or_default();
+        let (added, want) = (sorted(added), sorted(want));
+        if added != want {
+            let name = step.get("load").or(step.get("apply")).unwrap_or(&Value::Null);
+            wrong.push(format!(
+                "step {i} {name}: added {added:?}, Desktop {want:?} ({r})"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // the last load's relationship is in its own undo step
+    let last = doc["steps"].as_array().unwrap().last().unwrap();
+    let rels = s.model.as_ref().unwrap().relationships.len();
+    run(&mut s, "edit.undo", json!({}));
+    let m = s.model.as_ref().unwrap();
+    assert!(m.tables.iter().all(|t| t.name != last["load"].as_str().unwrap()));
+    assert_eq!(
+        m.relationships.len() + last["added"].as_array().unwrap().len(),
+        rels
+    );
 }
 
 #[test]

@@ -105,7 +105,8 @@ pub(crate) fn mentions(expr: &str, name: &str) -> bool {
 /// The named M expressions `expr` (the partition of table `table`) may reference: the model's M
 /// expressions (queries, parameters) and the single M partition of every other table, keeping
 /// only those `expr` mentions, directly or through each other. Unrelated queries are left out,
-/// so one the evaluator cannot parse never blocks another table.
+/// so one the evaluator cannot parse never blocks another table. A query that reads `#shared`
+/// or `#sections` (itself or through a query it mentions) gets them all, its own included.
 pub(crate) fn shared_for(m: &SemanticModel, table: &str, expr: &str) -> Vec<(String, String)> {
     shared_with_drafts(m, table, expr, &[])
 }
@@ -131,11 +132,14 @@ pub(crate) fn shared_with_drafts(
             .filter(|e| (e.kind.is_empty() || e.kind.eq_ignore_ascii_case("m")) && !drafted(&e.name))
             .map(|e| (e.name.clone(), e.expression.clone())),
     );
+    // where the table's own query stands among the model's queries (`#sections` lists it there)
+    let mut own_at = None;
     for t in &m.tables {
-        if t.name.eq_ignore_ascii_case(table)
-            || drafted(&t.name)
-            || candidates.iter().any(|(n, _)| n == &t.name)
-        {
+        if t.name.eq_ignore_ascii_case(table) {
+            own_at = Some(candidates.len());
+            continue;
+        }
+        if drafted(&t.name) || candidates.iter().any(|(n, _)| n == &t.name) {
             continue;
         }
         if let [p] = t.partitions.as_slice()
@@ -155,6 +159,22 @@ pub(crate) fn shared_with_drafts(
                 pending.push(e);
             }
         }
+    }
+    // `#shared` and `#sections` reach any query by a name computed at run time (G108): every
+    // query is given, the table's own one too (reading itself there is a cyclic reference), in
+    // the model's order: the shared expressions, then the tables, as Power BI Desktop
+    // 2.160.1233.0's `#sections` lists them
+    let dynamic = |text: &str| text.contains("#shared") || text.contains("#sections");
+    if dynamic(expr)
+        || used
+            .iter()
+            .any(|&i| candidates.get(i).is_some_and(|(_, e)| dynamic(e)))
+    {
+        if !table.is_empty() && !candidates.iter().any(|(n, _)| n.eq_ignore_ascii_case(table)) {
+            let at = own_at.unwrap_or(candidates.len()).min(candidates.len());
+            candidates.insert(at, (table.to_string(), expr.to_string()));
+        }
+        return candidates;
     }
     candidates
         .into_iter()
@@ -229,6 +249,19 @@ mod tests {
     use super::*;
     use bicraft_model::{NamedExpression, Partition, Table};
 
+    /// A table whose one partition is the M query `expr`.
+    fn m_table(name: &str, expr: &str) -> Table {
+        Table {
+            name: name.into(),
+            partitions: vec![Partition {
+                source_type: "m".into(),
+                expression: Some(expr.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn mentions_whole_names_only() {
         assert!(mentions("let a = Param in a", "Param"));
@@ -280,6 +313,18 @@ mod tests {
         assert_eq!(names(shared_for(&m, "T", "Other")), ["Rate", "Base", "Other"]);
         assert_eq!(names(shared_for(&m, "Other", "Base")), ["Rate", "Base"]);
         assert!(shared_for(&m, "T", "#table({}, {})").is_empty());
+        // a name lookup at run time reaches every query, the table's own one too (G108)
+        let all = ["Rate", "Broken", "Base", "Other", "T"];
+        assert_eq!(names(shared_for(&m, "T", "Record.Field(#shared, \"Base\")")), all);
+        assert_eq!(names(shared_for(&m, "T", "#sections[Section1]")), all);
+        // a table of the model reading them stands at its own place, after the expressions
+        let mut m2 = m.clone();
+        m2.tables.insert(0, m_table("T", "1"));
+        m2.tables.push(m_table("Last", "2"));
+        assert_eq!(
+            names(shared_for(&m2, "T", "#sections[Section1]")),
+            ["Rate", "Broken", "Base", "T", "Other", "Last"]
+        );
         let o = source_options(
             Some(&m),
             &Default::default(),

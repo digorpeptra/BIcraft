@@ -41,6 +41,19 @@ fn scopes_functions_records_each_and_catch() {
         free("let f = (n) => if n = 0 then 1 else n * @f(n - 1) in f(5)"),
         Vec::<String>::new()
     );
+    // a plain name in its own let variable's or record field's initializer does not see that
+    // binding (the evaluator and Power BI Desktop: tests/desktop/m_semantics.json)
+    assert_eq!(
+        free("let f = (n) => if n = 0 then 1 else n * f(n - 1) in f(5)"),
+        ["f"]
+    );
+    assert_eq!(free("[x = x]"), ["x"]);
+    assert_eq!(free("[f = (n) => f(n), r = f(1)]"), ["f"]);
+    assert_eq!(free("let g = (n) => let h = (m) => g(m) in h(n) in g(1)"), ["g"]);
+    assert!(free("let x = 1 in [x = x]").is_empty());
+    assert!(free("[x = @x]").is_empty());
+    assert!(free("let x = 1 in let x = x + 1 in x").is_empty());
+    assert!(free("[x = let x = 2 in x]").is_empty());
     assert_eq!(free("#\"My Query\" & Other"), ["My Query", "Other"]);
     assert_eq!(free("1 is number and (x as text) = \"\""), ["x"]);
     assert_eq!(free("type table [A = Int64.Type, B = t]"), ["Int64.Type", "t"]);

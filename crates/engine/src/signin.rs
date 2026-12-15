@@ -1,6 +1,6 @@
 //! Sign-in to data sources with an organizational account (G46, G68, G69): `source.sign_in` and
-//! `source.sign_out`, and the access tokens the SQL Server, Web, OData and SharePoint connectors
-//! send. See docs/sign-in.md.
+//! `source.sign_out`, and the access tokens the SQL Server, Azure Data Explorer, Azure Storage,
+//! Web, OData and SharePoint connectors send. See docs/sign-in.md.
 //!
 //! `source.sign_in` starts OAuth 2.0 with Microsoft Entra ID (`bicraft_auth::signin`): in the
 //! system browser (authorization code with PKCE, a loopback redirect; the answer carries the
@@ -44,6 +44,8 @@ const RENEW_MARGIN: i64 = 120;
 const MAX_SIGN_INS: usize = 200;
 /// Longest `wait`.
 const MAX_WAIT_SECS: f64 = 600.0;
+/// The access token scope of Azure Storage (Blob and Data Lake), for every account.
+const AZURE_STORAGE_SCOPE: &str = "https://storage.azure.com/.default";
 
 /// Where a sign-in stands.
 #[derive(Clone)]
@@ -76,7 +78,7 @@ struct Entry {
 
 #[derive(Default)]
 struct Inner {
-    /// By (kind `sqlserver` | `web`, normalized source).
+    /// By (kind `sqlserver` | `kusto` | `web`, normalized source).
     entries: HashMap<(String, String), Entry>,
     /// Sources looked up in the store and not found there, so it is not read for every request.
     absent: HashSet<(String, String)>,
@@ -464,11 +466,28 @@ impl SignIns {
 fn source_param(p: &Value) -> Result<(String, String, String), String> {
     let web = match opt_str(p, "kind")?.map(str::to_ascii_lowercase).as_deref() {
         Some("sqlserver") => false,
+        Some("kusto") => {
+            let server = str_param(p, "server")?;
+            bicraft_kusto::cluster(server)?;
+            return Ok((
+                "kusto".into(),
+                bicraft_kusto::key(server),
+                server.trim().to_string(),
+            ));
+        }
+        Some("azurestorage") => {
+            let account = crate::azstorage::account_param(p)?;
+            return Ok((
+                "azurestorage".into(),
+                bicraft_azstorage::key(account),
+                account.trim().to_string(),
+            ));
+        }
         Some("web" | "odata" | "sharepoint") => true,
         None => p.get("url").is_some() && p.get("server").is_none(),
         Some(k) => {
             return Err(format!(
-                "unknown `kind` `{k}` (expected sqlserver, web, odata or sharepoint)"
+                "unknown `kind` `{k}` (expected sqlserver, kusto, azurestorage, web, odata or sharepoint)"
             ));
         }
     };
@@ -513,6 +532,7 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
         &[
             "kind",
             "server",
+            "account",
             "url",
             "flow",
             "client_id",
@@ -543,7 +563,17 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
         .unwrap_or_else(|| signin::ENTRA_AUTHORITY.to_string());
     let scopes: Vec<String> = match opt_str(p, "scope")?.map(str::trim).filter(|v| !v.is_empty()) {
         Some(sc) => sc.split_whitespace().map(str::to_string).collect(),
-        None if kind == "sqlserver" => vec![signin::AZURE_SQL_SCOPE.to_string()],
+        // a Dataverse environment's TDS endpoint takes a token for the environment's own URL
+        None if kind == "sqlserver" => match bicraft_sqlserver::server::parse(&given) {
+            Ok(srv) if bicraft_sqlserver::server::is_dataverse(&srv.host) => {
+                vec![format!("https://{}/.default", srv.host)]
+            }
+            _ => vec![signin::AZURE_SQL_SCOPE.to_string()],
+        },
+        // the cluster's own URL is the token's resource (Learn, Kusto REST API authentication)
+        None if kind == "kusto" => vec![format!("https://{source}/.default")],
+        // Azure Storage's resource, whatever the account (Learn, Authorize with Microsoft Entra ID)
+        None if kind == "azurestorage" => vec![AZURE_STORAGE_SCOPE.to_string()],
         None => vec![signin::default_scope(&given).ok_or("give the `scope` of the source's access token")?],
     };
     let wait = match p.get("wait") {
@@ -562,6 +592,12 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
         "sqlserver" => {
             s.sql_credentials.clear(&given);
         }
+        "kusto" => {
+            s.kusto_tokens.clear(&given);
+        }
+        "azurestorage" => {
+            s.azstorage_credentials.clear(&given);
+        }
         _ => {
             s.web_credentials.clear(&given);
         }
@@ -577,7 +613,7 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
 
 /// `source.sign_out`.
 pub(crate) fn sign_out(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["kind", "server", "url"])?;
+    allow(p, &["kind", "server", "account", "url"])?;
     let (kind, source, _) = source_param(p)?;
     let (signed_out, forgotten) = s.sign_ins.sign_out(&(kind.clone(), source.clone()))?;
     Ok(json!({"kind": kind, "source": source, "signed_out": signed_out, "forgotten": forgotten}))

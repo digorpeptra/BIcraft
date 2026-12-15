@@ -355,6 +355,142 @@ pub fn foreign_keys(database: Option<&str>) -> String {
     )
 }
 
+/// The words Dataverse's SQL refuses, with why (Microsoft Learn, "How Dataverse SQL differs from
+/// Transact-SQL": no DML, DDL, DCL, TCL, procedures or control of flow, no `INTO`, `OPTION`,
+/// `WITH` (common table expressions, hints), `OVER`, `ROLLUP`, `CUBE`, grouping sets, full-text
+/// `FREETEXT`).
+const DATAVERSE_REFUSED: &[(&str, &str)] = &[
+    ("INSERT", "the TDS endpoint is read-only"),
+    ("UPDATE", "the TDS endpoint is read-only"),
+    ("DELETE", "the TDS endpoint is read-only"),
+    ("MERGE", "the TDS endpoint is read-only"),
+    ("TRUNCATE", "the TDS endpoint is read-only"),
+    ("BULK", "the TDS endpoint is read-only"),
+    (
+        "INTO",
+        "SELECT … INTO writes a table and the TDS endpoint is read-only",
+    ),
+    ("CREATE", "it takes no data definition statement"),
+    ("ALTER", "it takes no data definition statement"),
+    ("DROP", "it takes no data definition statement"),
+    ("GRANT", "it takes no permission statement"),
+    ("REVOKE", "it takes no permission statement"),
+    ("DENY", "it takes no permission statement"),
+    ("EXEC", "it runs no stored procedure"),
+    ("EXECUTE", "it runs no stored procedure"),
+    ("BEGIN", "it takes no transaction or block"),
+    ("COMMIT", "it takes no transaction"),
+    ("ROLLBACK", "it takes no transaction"),
+    ("SAVE", "it takes no transaction"),
+    ("TRAN", "it takes no transaction"),
+    ("TRANSACTION", "it takes no transaction"),
+    ("USE", "it takes no USE"),
+    ("PRINT", "it takes no PRINT"),
+    ("IF", "it takes no IF … ELSE"),
+    ("WHILE", "it takes no WHILE"),
+    ("GOTO", "it takes no GOTO"),
+    ("WAITFOR", "it takes no WAITFOR"),
+    ("RAISERROR", "it takes no RAISERROR"),
+    ("THROW", "it takes no THROW"),
+    ("OPENROWSET", "it reads no other data source"),
+    ("OPENQUERY", "it reads no other data source"),
+    ("OPENDATASOURCE", "it reads no other data source"),
+    ("WITH", "it takes no common table expression or hint (WITH)"),
+    ("OPTION", "it takes no query hint (OPTION)"),
+    ("OVER", "it takes no window function (OVER)"),
+    ("ROLLUP", "it takes no ROLLUP"),
+    ("CUBE", "it takes no CUBE"),
+    ("GROUPING", "it takes no grouping sets"),
+    ("FREETEXT", "it takes no FREETEXT"),
+    ("FREETEXTTABLE", "it takes no FREETEXT"),
+    ("DBCC", "it takes no DBCC"),
+    ("BACKUP", "it takes no BACKUP"),
+    ("RESTORE", "it takes no RESTORE"),
+    ("KILL", "it takes no KILL"),
+    ("SHUTDOWN", "it takes no SHUTDOWN"),
+    ("RECONFIGURE", "it takes no RECONFIGURE"),
+    ("CHECKPOINT", "it takes no CHECKPOINT"),
+];
+
+/// The keywords of a T-SQL text in order, upper case: its words outside string literals,
+/// quoted identifiers (`[…]`, `"…"`) and comments (`--`, nested `/* */`); variables (`@x`) and
+/// temporary names (`#t`) left out.
+fn keywords(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' | '[' => {
+                let close = if c == '[' { ']' } else { c };
+                while let Some(d) = chars.next() {
+                    // a doubled closing character stands for itself
+                    if d == close && chars.next_if_eq(&close).is_none() {
+                        break;
+                    }
+                }
+            }
+            '-' if chars.next_if_eq(&'-').is_some() => {
+                for d in chars.by_ref() {
+                    if d == '\n' {
+                        break;
+                    }
+                }
+            }
+            '/' if chars.next_if_eq(&'*').is_some() => {
+                let mut depth = 1usize;
+                while depth > 0 {
+                    match chars.next() {
+                        None => break,
+                        Some('/') if chars.next_if_eq(&'*').is_some() => depth = depth.saturating_add(1),
+                        Some('*') if chars.next_if_eq(&'/').is_some() => depth = depth.saturating_sub(1),
+                        Some(_) => {}
+                    }
+                }
+            }
+            c if c.is_alphabetic() || c == '_' || c == '@' || c == '#' => {
+                let mut word = String::from(c);
+                while let Some(d) =
+                    chars.next_if(|d| d.is_alphanumeric() || matches!(d, '_' | '@' | '#' | '$'))
+                {
+                    word.push(d);
+                }
+                if !word.starts_with(['@', '#']) {
+                    out.push(word.to_uppercase());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Why Dataverse's TDS endpoint would refuse a native query, `None` when it is a read in the
+/// subset Dataverse's SQL takes (Microsoft Learn: `SELECT`, with `DECLARE`d variables): a
+/// statement that writes or changes anything, and the documented exclusions
+/// ([`DATAVERSE_REFUSED`], `AT TIME ZONE`), are refused before anything is sent.
+pub fn dataverse_refusal(query: &str) -> Option<String> {
+    let words = keywords(query);
+    match words.first().map(String::as_str) {
+        None => return Some("the query has no statement".into()),
+        Some("SELECT" | "DECLARE") => {}
+        Some(w) => {
+            return Some(format!(
+                "Dataverse's SQL runs SELECT statements only (the TDS endpoint is read-only), not {w}"
+            ));
+        }
+    }
+    if let Some((w, why)) = words
+        .iter()
+        .find_map(|w| DATAVERSE_REFUSED.iter().find(|(r, _)| *r == w.as_str()))
+    {
+        return Some(format!("Dataverse's SQL refuses {w}: {why}"));
+    }
+    if words.windows(2).any(|p| p == ["TIME", "ZONE"]) {
+        return Some("Dataverse's SQL refuses AT TIME ZONE".into());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,6 +622,37 @@ mod tests {
         assert_eq!(text_literal("it's"), "N'it''s'");
         assert_eq!(path(&["a]", "b"]), "[a]]].[b]");
         assert!(objects(Some("S]x")).contains("FROM [S]]x].sys.objects AS o JOIN [S]]x].sys.schemas"));
+    }
+
+    #[test]
+    fn dataverse_takes_reads_only() {
+        // reads, with refused words only inside literals, quoted names and comments
+        for q in [
+            "SELECT TOP 10 name FROM account",
+            "  select [update], \"delete\" FROM account WHERE name <> 'drop table x'' --'",
+            "-- insert\nSELECT 1 /* exec /* nested */ update */",
+            "DECLARE @n int = 5; SELECT TOP (@n) CASE WHEN x = 1 THEN 'a' ELSE 'b' END FROM #t",
+            "SELECT a.name, c.fullname FROM account a JOIN contact c ON c.parentcustomerid = a.accountid UNION SELECT 'x', 'y'",
+        ] {
+            assert_eq!(dataverse_refusal(q), None, "{q}");
+        }
+        // writes, definitions, procedures and the documented exclusions
+        for (q, word) in [
+            ("INSERT INTO account (name) VALUES ('x')", "INSERT"),
+            ("SELECT 1; DELETE FROM account", "DELETE"),
+            ("SELECT name INTO #copy FROM account", "INTO"),
+            ("WITH c AS (SELECT 1 AS n) SELECT n FROM c", "WITH"),
+            ("SELECT * FROM account WITH (NOLOCK)", "WITH"),
+            ("EXEC sp_who", "EXEC"),
+            ("select row_number() over (order by name) from account", "OVER"),
+            ("SELECT createdon AT TIME ZONE 'UTC' FROM account", "TIME ZONE"),
+            ("SELECT 1 OPTION (MAXDOP 1)", "OPTION"),
+            ("", "no statement"),
+            ("/* only */ -- comments", "no statement"),
+        ] {
+            let why = dataverse_refusal(q).unwrap_or_default();
+            assert!(why.contains(word), "{q}: {why}");
+        }
     }
 }
 
