@@ -141,6 +141,12 @@ teal, on greens and on light greys); it now draws the same as Desktop (`axes::in
 a template, set the labels' colour wherever a fill is light: white is what Desktop draws
 otherwise.
 
+The white is the theme's background colour (Power BI Desktop 2.161.732.0, 2026-12-16, the render
+test report opened as written and with BIcraft's dusk theme set over it, [render.md](../render.md#desktop-capture-of-the-render-test-report-2026-12-16)):
+under the dusk theme, whose background is `#1E2130`, the automatic inside labels of columns, bars,
+funnel stages and treemap tiles were drawn `#1E2130` on its light fills (`#7FB2FF`, `#FFB454`).
+BIcraft draws the theme's background colour too.
+
 ## A constant line does not hide the labels it crosses (2026-12-08)
 
 The sales forecast template's "43%" (the "Best case" segment of a stacked `barChart` that a 2 px

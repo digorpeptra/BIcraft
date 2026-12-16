@@ -1,0 +1,62 @@
+{
+  "source": "Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-16: the render test report we generate (cargo xtask oracle-gen rendertest, saved as a PBIX by bicraft-cli), opened as written (its Fluent 2 base theme) and with BIcraft's dusk theme set over it, read through the report page's DOM (tools/render-oracle/capture.mjs, geometry.mjs). Colours as drawn (sRGB); sizes in report-page pixels. docs/render.md, \"Desktop capture of the render test report\".",
+  "themes": [
+    {
+      "name": "fluent2",
+      "background": "#FFFFFF",
+      "good": "#9FD89F",
+      "bad": "#EEACB2",
+      "inside_labels_note": "Automatic data labels inside columns, bars (clustered and stacked, inside end, centre and base), funnel stages and treemap tiles, label colour not set: the theme's background colour on every fill.",
+      "fills": ["#118DFF", "#12239E", "#E66C37"],
+      "inside_label": "#FFFFFF",
+      "kpi_note": "A KPI whose value meets its goal: the value in the theme's good colour, its trend area the same colour at 20 % opacity over the white visual (#ECF7EC).",
+      "kpi_value": "#9FD89F",
+      "kpi_area": "#ECF7EC",
+      "waterfall_increase": "#9FD89F",
+      "waterfall_decrease": "#EEACB2"
+    },
+    {
+      "name": "dusk",
+      "background": "#1E2130",
+      "foreground": "#F0F2F7",
+      "good": "#5CD6B8",
+      "bad": "#FF8A8A",
+      "fills": ["#7FB2FF", "#FFB454"],
+      "inside_label": "#1E2130",
+      "kpi_value": "#5CD6B8",
+      "waterfall_increase": "#5CD6B8",
+      "waterfall_decrease": "#FF8A8A"
+    }
+  ],
+  "page_navigator": {
+    "note": "A page navigator of 19 pages, 1240 x 60, styles not set, on the Fluent 2 base theme and with the dusk theme over it: one button per page, no frame around the visual, no accent bar. The selected fill is the theme's first data colour darkened by 40 % in both (#118DFF gives #0A5599, #7FB2FF gives #4C6B99).",
+    "text_px": 14,
+    "bold": false,
+    "themes": [
+      {"theme": "fluent2", "fill": "#FFFFFF", "outline": "#D1D1D1", "text": "#242424", "selected_fill": "#0A5599", "selected_text": "#FFFFFF"},
+      {"theme": "dusk", "fill": "#1E2130", "outline": "#D1D1D1", "text": "#F0F2F7", "selected_fill": "#4C6B99", "selected_text": "#1E2130"}
+    ]
+  },
+  "fluent2_marks": {
+    "note": "Marks on the Fluent 2 base theme, report as written: stacked columns and bars with a white gap between two segments; area and combo lines smooth, 3 px; pie and donut with a legend at the right and labels \"value (percent)\"; rectangle, oval and arrow shapes without a frame, filling the visual's box, filled with the first data colour and outlined in it darkened (#0D6ABF round #118DFF); action buttons without a frame, filled #0E71CC (#118DFF darkened by 20 %) with a white icon and text; the page navigator's labels wrapped onto two lines, then cut with an ellipsis.",
+    "stack_gap_px": 1,
+    "stack_gap": "#FFFFFF",
+    "line_px": 3,
+    "pie_legend": "right",
+    "pie_label": "value (percent)",
+    "shape_fill": "#118DFF",
+    "shape_outline": "#0D6ABF",
+    "button_fill": "#0E71CC",
+    "button_text": "#FFFFFF",
+    "navigator_label_lines": 2
+  },
+  "subtitles": {
+    "note": "Charts with an automatic title, the Fluent 2 base theme's subtitle shown without text: a title with a by part is split (title, then the by part as subtitle); a title without one is drawn alone, with no subtitle.",
+    "cases": [
+      {"type": "kpi", "auto_title": "Total and Goal by Date", "title": "Total and Goal", "subtitle": "by Date"},
+      {"type": "gauge", "auto_title": "Margin %", "title": "Margin %", "subtitle": null},
+      {"type": "gauge", "auto_title": "Total and Goal", "title": "Total and Goal", "subtitle": null},
+      {"type": "filledMap", "auto_title": "Country and Region", "title": "Country and Region", "subtitle": null}
+    ]
+  }
+}

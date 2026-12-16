@@ -24,7 +24,9 @@ pub fn workbook(dir: &Path) -> PathBuf {
 pub fn open_from_file_view(path: &Path, lang: &str, size: (f32, f32)) -> Harness<'static, App> {
     let mut app = crate::app(lang, None).with_sync_render();
     let picked = path.to_path_buf();
-    app.shell.pick_file = Some(Box::new(move |_| Some(picked.clone())));
+    app.shell.pick_file = Some(Box::new(move |_, slot| {
+        *slot.borrow_mut() = Some(Some(picked.clone()))
+    }));
     let mut h = harness(app, size);
     h.step();
     h.step();

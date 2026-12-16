@@ -810,6 +810,9 @@ fn slicer(v: &Visual) -> Value {
         if let Some(b) = lit_bool(sel, "singleSelect") {
             o.insert("single_select".into(), json!(b));
         }
+        if let Some(b) = lit_bool(sel, "strictSingleSelect") {
+            o.insert("strict_single".into(), json!(b));
+        }
         if let Some(b) = lit_bool(sel, "selectAllCheckboxEnabled") {
             o.insert("select_all".into(), json!(b));
         }

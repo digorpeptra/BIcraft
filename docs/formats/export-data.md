@@ -39,14 +39,74 @@ neither the summarized/underlying choice nor XLSX. What the file holds:
 |---|---|---|
 | Encoding, line ends | UTF-8 with a byte order mark, CRLF, last line ended | same |
 | Header | the visual's column names (`Region`, `Total`; an aggregated column by its column name) | same |
-| Rows | the visual's rows in its order, no total row | same, but text sorts by its characters: Desktop put `=Gloves` before `-Pedals`, BIcraft puts `'-Pedals` first (left in [gaps](../gaps-open.md#g53-export-to-pdf-and-of-a-visuals-data-m1121--done-pdfua-and-pdfa-checked-by-verapdf-on-synthetic-files)) |
+| Rows | the visual's rows in its order, no total row; a text sort in Desktop's text order (below) | same since 2026-12-15 (was by characters) |
 | Quoting | a field with a comma or a quote is quoted, quotes doubled | same |
 | Text starting with `=` or `-` | a leading `'` (`'=Gloves`, `'-Pedals`; `+` and `@` not tried) | same; BIcraft also prefixes `+` and `@` |
 | Blank | empty field | same |
+| Empty text | `""` (a blank and an empty text both in a column: the blank first, empty, then `""`) | same since 2026-12-15 (was an empty field) |
 | Boolean | `true`, `false` (a `"TRUE";"TRUE";"FALSE"` format string ignored) | same since 2026-12-13 (was `True`, `False`) |
 | Date and date-time | `2025-06-30 00:00:00`, `2025-01-15 13:45:30`, whatever the format string (`dd/mm/yyyy` on the column or the measure ignored) | same since 2026-12-13 (was ISO: `2025-06-30`, `2025-01-15T13:45:30`) |
 | Number without a format string | its exact shortest text with `.`: `12.345`, `0.03333333333333333`, `1000000`, `-1` | same |
 | Number with a format string (column or measure) | formatted by it in the display culture, **without digit-group separators**: `#,0.00` → `1234,50`; `#,0` → `1234500`; `0.0%` → `0,1%`; `\$#,0.00;(\$#,0.00)` → `$1234,57`, `($0,50)`; `0.00E+00` → `1,23E+03`; `General Number` → `1234,567`; `0` → `1235` | same since 2026-12-13, in `format_culture` (default the model's culture, as `report.render`); the observed comma came from Desktop's French display, the models being en-US |
+
+### Text order
+
+Power BI Desktop 2.160.1233.0 (Store, French UI), 2026-12-15: a table visual over 90 synthetic
+words (`cargo xtask oracle-gen fluentparts`, page Sort: mixed case, accents, ligatures, digits,
+every ASCII symbol, spaces, an empty text, a blank, Greek, Cyrillic, Hebrew, Arabic, Thai, Hangul
+and Han) sorted ascending by the word, exported with Export data
+(`tools/render-oracle/export.mjs`). The recorded CSV is
+`crates/engine/tests/desktop/export_text_order.json`. Desktop's order:
+
+- the blank first, then the empty text;
+- symbols, then digits, then letters; the ASCII symbols in code point order, except `+ < = >`,
+  which come after `~`;
+- `-` and `'` are passed over (`co-op` sorts as `coop`); of two texts equal without them, the
+  one without them comes first;
+- letters ignore case and accents first (`é` with `e`); `æ`, `œ`, `ß` sort as `ae`, `oe`, `ss`,
+  `ø` as `o`; of two texts equal so far, the one without accents comes first;
+- other scripts after Latin, in code point order (Greek, Cyrillic, Hebrew, Arabic, Thai), Hangul
+  before Han;
+- texts differing only by the case of a Latin letter are one value (the first spelling loaded);
+  Greek `Ω` and `ω` stayed two values.
+
+`bicraft_locale::collation` gives this order (a key of three levels: the letters' base, their
+accents, the passed-over characters); the engine sorts text by it, so a table sorted by text, its
+CSV and the other places that sort text through the preview engine follow Desktop.
+
+#### DAX comparisons of text (Desktop 2.161.732.0)
+
+Power BI Desktop 2.161.732.0 (Store, French UI; the Store had updated it), 2026-12-15: DAX queries
+written by `cargo xtask oracle-gen fluentchecks` (`queries.json`) run on the engine of the
+report it generates, through the public ADOMD.NET client (`xtask/interaction-oracle/replay.ps1
+-Queries`): `<`, `=` and `==` between every pair of 118 texts of a table constructor (the 90
+words above and 28 more: one letter with two different accents, Greek and Cyrillic in both cases,
+ligatures against their letters, `-`, `'` and a space inside a word, a Latin digraph), `MINX`,
+`MAXX` and a sorted `CONCATENATEX` over small sets that tie, `MIN`/`MAX` of the column, `TOPN`
+both ways and `ORDER BY`. The answers are recorded as `crates/engine/tests/desktop/dax_text_order.json`.
+
+- `<` orders texts as the export sorts them, with the accents compared from the left, a letter
+  without accent first, then acute, grave, circumflex, diaeresis (`ee` < `eé` < `eè` < `ée` <
+  `èe` < `êe` < `ëe`; `resume` < `resumé` < `résumé` < `rèsume`); `Ǆ` sorts as `dz`.
+- `=` ignores case in every script (`Ωmega` = `ωmega`, `жук` = `ЖУК`, `Ǆ` = `ǆ`), treats a
+  ligature as its letters (`ß` = `ss`, `straße` = `strasse`, `Œuf` = `oeuf`; the export's sort
+  still puts the letters first, `oeuf` before `Œuf`), and keeps accents,
+  `-` and `'` as differences (`ecole` < `école`, `coop` < `co-op`, `its` < `it's`). A blank
+  equals the empty text under `=`, not under `==`; `==` agreed with `=` everywhere else.
+- `MINX` and `MAXX` keep the first of equal values (`Œuf` for both over `Œuf`, `oeuf`); sorts keep
+  equal values in their order; `MIN` of the column is the empty text (the blank left out).
+- The engine wrote texts that differ only by ASCII case with the first one's spelling, in the
+  column and in a table constructor alike (`Apple`, `APPLE` came back as `apple`; 110 distinct
+  values of 118), while Greek, Cyrillic and `Ǆ` kept their spellings.
+
+`bicraft_locale::collation::compare_without_case` is that comparison (the sort key without its
+code-point level), and the DAX evaluator's `<`, `=`, `MIN`, `MAX`, `TOPN` and `ORDER BY` use
+it. A column the DAX evaluator builds from a table constructor, and a calculated column it
+computes, keep one spelling per value as a stored column does (`TextStorage` of the model's
+culture: en-US, ASCII case only), the first met; `SELECTCOLUMNS` and the other functions copy
+those values. Left: the order of accents other than acute, grave, circumflex and diaeresis was
+not observed, nor the spelling of texts that differ only by ASCII case when a DAX function
+computes them in a query (`SELECTCOLUMNS(T, "x", UPPER(…))`); BIcraft keeps those as computed.
 
 `visual.export_data` writes CSV this way (`bicraft_locale::vb::format_ungrouped`); an
 aggregation of a column (Sum, Average, Min, Max…) takes the column's format string, counts take

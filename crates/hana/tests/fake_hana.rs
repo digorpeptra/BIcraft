@@ -609,3 +609,41 @@ fn plain_tcp_when_turned_off_but_never_to_hana_cloud() {
             .is_ok()
     );
 }
+
+/// An ODBC connection string naming SAP HANA's `HDBODBC` driver runs through the SAP HANA
+/// connector: `Odbc.DataSource` is `SapHana.Database(serverNode)`'s navigation table, its tables
+/// read as the connector's own; `Odbc.Query` runs the statement as the `Query` option does; a key
+/// store password in the string is refused and never shown, a tenant name (`databaseName`) and a
+/// missing serverNode named.
+#[test]
+fn odbc_connection_strings_of_the_hana_driver_run_through_the_connector() {
+    let srv = fake::start(script()).unwrap();
+    let o = options(&connector());
+    let cs = format!(
+        "driver={{HDBODBC}};serverNode={};encrypt=TRUE;sslValidateCertificate=TRUE",
+        srv.server()
+    );
+    let t = load_m_with(
+        &format!(
+            "Table.RemoveColumns(Odbc.DataSource(\"{cs}\"){{[Schema=\"SHOP\",Item=\"ORDERS\"]}}[Data], {{\"RAW\"}})"
+        ),
+        &o,
+    )
+    .unwrap();
+    assert_eq!(t.row_count(), 2);
+    let t = load_m_with(&format!("Odbc.Query(\"{cs}\", \"{NATIVE}\")"), &o).unwrap();
+    assert_eq!(t.row_count(), 1);
+    assert_eq!(srv.seen().queries.last().unwrap(), NATIVE);
+    let before = srv.seen().queries.len();
+    for (bad, says) in [
+        (format!("{cs};sslKeyStorePassword=Hunter2"), "credential"),
+        (format!("{cs};databaseName=T1"), "`databasename`"),
+        ("driver={HDBODBC32};encrypt=TRUE".to_string(), "servernode=…"),
+    ] {
+        let e = load_m_with(&format!("Odbc.DataSource(\"{bad}\")"), &o)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(says) && !e.contains("Hunter2"), "{bad}: {e}");
+    }
+    assert_eq!(srv.seen().queries.len(), before);
+}

@@ -545,3 +545,45 @@ fn plain_tcp_fingerprints_and_host_lists() {
     let hosts = format!("127.0.0.2,127.0.0.1:{}", srv.port);
     assert!(native_on(&connector(), &hosts, "Yes", NATIVE).is_ok());
 }
+
+/// An ODBC connection string naming Exasol's driver runs through the Exasol connector:
+/// `Odbc.DataSource` is `Exasol.Database(exahost, "Yes")`'s schemas, navigated by `Name` and
+/// `Kind`, Get data's listing naming each table `schema.table`; `Odbc.Query` runs the statement at
+/// the root; a password in the string is refused and never shown, `EXASCHEMA` (a session default
+/// `Exasol.Database` does not take) and a missing host named.
+#[test]
+fn odbc_connection_strings_of_the_exasol_driver_run_through_the_connector() {
+    let srv = fake::start(script()).unwrap();
+    let o = options(&connector());
+    let cs = format!("DRIVER={{Exasol Driver}};EXAHOST={}", srv.server());
+    let t = load_m_with(
+        &format!(
+            "Odbc.DataSource(\"{cs}\"){{[Name=\"SHOP\",Kind=\"Schema\"]}}[Data]{{[Name=\"ORDERS\",Kind=\"Table\"]}}[Data]"
+        ),
+        &o,
+    )
+    .unwrap();
+    assert_eq!(t.row_count(), 2);
+    let target = bicraft_data::m::odbc_drivers::target_of(&cs).unwrap();
+    let bicraft_data::m::odbc_drivers::Listing::Tree(levels) = target.listing else {
+        panic!("{target:?}");
+    };
+    let (items, _) = bicraft_data::m::navigate::odbc_tree(&cs, levels, &o).unwrap();
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, ["SHOP.ORDERS", "SHOP.RECENT", "STOCK.ITEMS"]);
+    let t = load_m_with(&format!("Odbc.Query(\"{cs}\", \"{NATIVE}\")"), &o).unwrap();
+    assert_eq!(t.row_count(), 1);
+    assert_eq!(srv.seen().queries.last().unwrap(), NATIVE);
+    let before = srv.seen().queries.len();
+    for (bad, says) in [
+        (format!("{cs};EXAUID={USER};EXAPWD=Hunter2"), "credential"),
+        (format!("{cs};EXASCHEMA=SHOP"), "`exaschema`"),
+        ("DRIVER={Exasol};Description=x".to_string(), "exahost=…"),
+    ] {
+        let e = load_m_with(&format!("Odbc.DataSource(\"{bad}\")"), &o)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(says) && !e.contains("Hunter2"), "{bad}: {e}");
+    }
+    assert_eq!(srv.seen().queries.len(), before);
+}

@@ -1,0 +1,34 @@
+[package]
+name = "bicraft-xmla"
+description = "Analysis Services connector of BIcraft's Power Query evaluator (XML for Analysis over HTTP(S), msmdpump.dll), run only when explicitly allowed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+
+[features]
+# A scripted XMLA endpoint on 127.0.0.1 for the tests of this crate and the engine (src/fake.rs).
+fake-server = []
+
+[dependencies]
+bicraft-data.workspace = true
+bicraft-env.workspace = true
+# Basic sign-in's header and xsd:base64Binary cells (already in the build: crates/azstorage,
+# crates/bigquery).
+base64 = "0.22"
+# The SOAP answers, read-only, no DTD (as crates/azstorage and crates/webdata read XML).
+roxmltree = "0.21"
+# The same blocking HTTP(S) client as crates/kusto and crates/clickhouse (rustls with ring,
+# webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+bicraft-xmla = { path = ".", features = ["fake-server"] }
+# the replay and iteration variables of the fuzz smoke test (tests/fuzz_smoke.rs)
+bicraft-env.workspace = true
+
+[lints]
+workspace = true

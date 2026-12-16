@@ -1,0 +1,23 @@
+[package]
+name = "bicraft-duckdb"
+description = "Pure-Rust reader of DuckDB database files; part of BIcraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["duckdb", "database", "pure-rust"]
+categories = ["database", "parser-implementations"]
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+bicraft-env.workspace = true
+# the tests read the gzipped fixtures (already in the dependency tree through bicraft-data)
+miniz_oxide = "0.9"

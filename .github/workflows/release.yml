@@ -11,6 +11,8 @@
 # README says how to pass Gatekeeper), each with the README, the MCP reference, BIcraft's Power BI
 # visuals, the licences and the notices. bicraft-<version>-windows-x64-portable.zip is the Windows
 # archive plus an empty `portable` file next to the programs (portable mode, docs/desktop.md).
+# bicraft-<version>-x86_64.AppImage, from the Linux job, is the Linux archive's files as an AppImage
+# (docs/desktop.md, "The AppImage"), smoke-tested by `dist` with --appimage-extract-and-run.
 # bicraft-<version>.cdx.json is the CycloneDX bill of materials of the two programs (`cargo xtask
 # sbom`). SHA256SUMS lists every archive and the bill of materials.
 name: Release
@@ -79,8 +81,11 @@ jobs:
 
       # Builds both programs, packages them and smoke-tests the archive from its extracted copy
       # (both --version lines against the workspace version, the desktop app's offscreen render,
-      # the MCP handshake, the install script).
+      # the MCP handshake, the install script; on macOS the desktop app in a real window, driven
+      # through its control channel, docs/ci.md "The desktop app in a real window").
       - name: cargo xtask dist
+        env:
+          BICRAFT_SMOKE_WINDOW: ${{ matrix.only == 'macos' && '1' || '' }}
         run: cargo xtask dist --only ${{ matrix.only }} --out "$RUNNER_TEMP/dist"
 
       - name: Check the version against the tag
@@ -122,6 +127,7 @@ jobs:
           path: |
             ${{ runner.temp }}/dist/*.zip
             ${{ runner.temp }}/dist/*.tar.gz
+            ${{ runner.temp }}/dist/*.AppImage
           if-no-files-found: error
 
   release:
@@ -154,7 +160,7 @@ jobs:
       - name: SHA256SUMS
         working-directory: dist
         run: |
-          sha256sum *.zip *.tar.gz *.cdx.json | sort -k2 > SHA256SUMS
+          sha256sum *.zip *.tar.gz *.AppImage *.cdx.json | sort -k2 > SHA256SUMS
           cat SHA256SUMS
 
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
@@ -168,5 +174,6 @@ jobs:
           files: |
             dist/*.zip
             dist/*.tar.gz
+            dist/*.AppImage
             dist/*.cdx.json
             dist/SHA256SUMS

@@ -10,9 +10,11 @@
 //! page (the command timeout), each page's bytes ([`reply::MAX_PAGE`]), all pages' bytes and the
 //! rows. No proxy, no redirect, and a `nextUri` on another scheme, host or port than the
 //! server's is refused: requests go to the server the query names and nowhere else. The
-//! password goes only in the `Authorization` header (basic authentication), only over HTTPS
-//! unless [`Settings::password_over_http`] is set for tests, and appears in no message, log or
-//! error.
+//! password or access token goes only in the `Authorization` header (basic authentication, or a
+//! bearer token, which names the user itself: no `X-Trino-User` then), only over HTTPS unless
+//! [`Settings::password_over_http`] is set for tests, and appears in no message, log or error.
+//! A role the coordinator set (`X-Trino-Set-Role`, the answer to `SET ROLE`) is read from the
+//! answers and sent back as `X-Trino-Role` (Trino documentation, *Client protocol*).
 //!
 //! Role: connect connector
 
@@ -21,7 +23,16 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn};
 
-use crate::{Credential, Settings, reply};
+use crate::{Credential, Settings, Token, reply};
+
+/// How a statement signs in.
+#[derive(Debug, Clone)]
+pub(crate) enum Auth {
+    /// A user name, with its password when it has one (basic authentication).
+    Basic(Credential),
+    /// An access token (`Authorization: Bearer`); the coordinator reads the user from it.
+    Bearer(Token),
+}
 
 /// The `X-Trino-Source` of every request.
 pub const SOURCE: &str = "bicraft";
@@ -134,27 +145,33 @@ impl Client {
         })
     }
 
-    /// The `Authorization` header of `credential`: basic authentication when it has a password,
-    /// only over HTTPS (unless the settings allow plain HTTP); none without a password.
-    fn authorization(&self, credential: &Credential) -> Result<Option<String>, ConnectError> {
-        if credential.password.text().is_empty() {
+    /// The `Authorization` header of `auth`: basic authentication when it has a password, a
+    /// bearer token, only over HTTPS (unless the settings allow plain HTTP); none without a
+    /// password.
+    fn authorization(&self, auth: &Auth) -> Result<Option<String>, ConnectError> {
+        if let Auth::Basic(c) = auth
+            && c.password.text().is_empty()
+        {
             return Ok(None);
         }
         if !self.tls && !self.password_over_http {
             return Err(ConnectError::new(
                 ConnectErrorKind::Credentials,
                 format!(
-                    "Starburst: a password is sent only over HTTPS, and this connection is plain \
-                     HTTP ({}=0 or SSL=0); connect over HTTPS, or sign in without a password",
+                    "Starburst: a password or access token is sent only over HTTPS, and this \
+                     connection is plain HTTP ({}=0 or SSL=0); connect over HTTPS, or sign in \
+                     without a password",
                     crate::ENCRYPT_ENV
                 ),
             ));
         }
-        let pair = format!("{}:{}", credential.user, credential.password.text());
-        Ok(Some(format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(pair)
-        )))
+        Ok(Some(match auth {
+            Auth::Basic(c) => format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", c.user, c.password.text()))
+            ),
+            Auth::Bearer(t) => format!("Bearer {}", t.text()),
+        }))
     }
 
     fn timed_out(&self) -> ConnectError {
@@ -164,31 +181,39 @@ impl Client {
         ))
     }
 
-    /// Runs `statement`, handing each row to `row` as its page arrives: the answer's columns.
-    /// More than `max_rows` rows is [`ConnectErrorKind::Limit`].
+    /// Runs `statement` with the role `role` set (`X-Trino-Role`), handing each row to `row` as
+    /// its page arrives: the answer's columns, and the role the coordinator set if it named one
+    /// (`X-Trino-Set-Role`). More than `max_rows` rows is [`ConnectErrorKind::Limit`].
     pub(crate) fn run(
         &self,
-        credential: &Credential,
+        credential: &Auth,
+        role: Option<&str>,
         statement: &str,
         max_rows: usize,
         row: &mut reply::RowSink<'_>,
-    ) -> Result<Vec<RemoteColumn>, ConnectError> {
+    ) -> Result<(Vec<RemoteColumn>, Option<String>), ConnectError> {
         let auth = self.authorization(credential)?;
         let deadline = Instant::now()
             .checked_add(self.timeout)
             .unwrap_or_else(Instant::now);
         let req = Req {
-            user: &credential.user,
+            user: match credential {
+                Auth::Basic(c) => Some(c.user.as_str()),
+                Auth::Bearer(_) => None,
+            },
             auth: auth.as_deref(),
+            bearer: matches!(credential, Auth::Bearer(_)),
+            role,
             deadline,
         };
+        let mut set_role: Option<String> = None;
         let mut used = 0u64;
         let mut answer = reply::Answer::new(max_rows);
         // the page being fetched, or the next one: what a cancellation names
         let mut pending: Option<String> = None;
         let result = (|| {
             let url = format!("{}v1/statement", self.base);
-            let mut page = self.request(&req, &url, Some(statement), &mut used)?;
+            let mut page = self.request(&req, &url, Some(statement), &mut used, &mut set_role)?;
             loop {
                 pending.clone_from(&page.next_uri);
                 if let Some(u) = &pending
@@ -203,12 +228,12 @@ impl Client {
                 }
                 match answer.page(page, row)? {
                     None => return Ok(()),
-                    Some(next) => page = self.request(&req, &next, None, &mut used)?,
+                    Some(next) => page = self.request(&req, &next, None, &mut used, &mut set_role)?,
                 }
             }
         })();
         match result {
-            Ok(()) => Ok(answer.columns()),
+            Ok(()) => Ok((answer.columns(), set_role)),
             Err(e) => {
                 if let Some(u) = pending {
                     self.cancel(&req, &u);
@@ -227,8 +252,10 @@ impl Client {
             .config()
             .timeout_global(Some(CANCEL_TIMEOUT))
             .build()
-            .header("X-Trino-User", req.user)
             .header("X-Trino-Source", SOURCE);
+        if let Some(u) = req.user {
+            r = r.header("X-Trino-User", u);
+        }
         if let Some(a) = req.auth {
             r = r.header("Authorization", a);
         }
@@ -242,6 +269,7 @@ impl Client {
         url: &str,
         body: Option<&str>,
         used: &mut u64,
+        set_role: &mut Option<String>,
     ) -> Result<reply::Page, ConnectError> {
         for _ in 0..=MAX_RETRIES {
             let remaining = req.deadline.saturating_duration_since(Instant::now());
@@ -256,11 +284,16 @@ impl Client {
                         .config()
                         .timeout_global(Some(remaining))
                         .build()
-                        .header("X-Trino-User", req.user)
                         .header("X-Trino-Source", SOURCE)
                         .header("Content-Type", "text/plain; charset=utf-8");
+                    if let Some(u) = req.user {
+                        r = r.header("X-Trino-User", u);
+                    }
                     if let Some(c) = &self.catalog {
                         r = r.header("X-Trino-Catalog", c);
+                    }
+                    if let Some(role) = req.role {
+                        r = r.header("X-Trino-Role", role);
                     }
                     if let Some(a) = req.auth {
                         r = r.header("Authorization", a);
@@ -274,8 +307,10 @@ impl Client {
                         .config()
                         .timeout_global(Some(remaining))
                         .build()
-                        .header("X-Trino-User", req.user)
                         .header("X-Trino-Source", SOURCE);
+                    if let Some(u) = req.user {
+                        r = r.header("X-Trino-User", u);
+                    }
                     if let Some(a) = req.auth {
                         r = r.header("Authorization", a);
                     }
@@ -293,6 +328,14 @@ impl Client {
                     .map_or(RETRY_WAIT, |s| Duration::from_secs(s).min(Duration::from_secs(1)));
                 std::thread::sleep(wait.min(req.deadline.saturating_duration_since(Instant::now())));
                 continue;
+            }
+            if let Some(v) = resp
+                .headers()
+                .get("x-trino-set-role")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| !v.is_empty() && v.len() <= 4096)
+            {
+                *set_role = Some(v.to_string());
             }
             let left = self.max_bytes.saturating_sub(*used);
             if status == 200 {
@@ -315,12 +358,20 @@ impl Client {
             if matches!(status, 401 | 403) {
                 return Err(ConnectError::new(
                     ConnectErrorKind::Credentials,
-                    format!(
-                        "Starburst refused the user name or password (HTTP {status}); check the \
-                         credentials entered for this server (source.credentials), else {} and {}",
-                        crate::USER_ENV,
-                        crate::PASSWORD_ENV
-                    ),
+                    if req.bearer {
+                        format!(
+                            "Starburst refused the access token (HTTP {status}); sign in again \
+                             (source.sign_in {{kind: starburst}}) or enter a new token for this \
+                             server (source.credentials {{kind: starburst, authentication: token}})"
+                        )
+                    } else {
+                        format!(
+                            "Starburst refused the user name or password (HTTP {status}); check the \
+                             credentials entered for this server (source.credentials), else {} and {}",
+                            crate::USER_ENV,
+                            crate::PASSWORD_ENV
+                        )
+                    },
                 ));
             }
             // a failed query's page with its error, else the status and the start of the text
@@ -359,8 +410,12 @@ impl Client {
 
 /// What every request of one statement carries.
 struct Req<'a> {
-    user: &'a str,
+    /// `X-Trino-User`: none with a bearer token, which names the user.
+    user: Option<&'a str>,
     auth: Option<&'a str>,
+    bearer: bool,
+    /// `X-Trino-Role`.
+    role: Option<&'a str>,
     deadline: Instant,
 }
 

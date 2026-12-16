@@ -1,0 +1,475 @@
+//! Embed tokens (docs/embedding.md, gap G162): short-lived credentials an owner issues so that
+//! another site can show one report of a workspace, view only, in a frame.
+//! Role: authenticate token (server)
+//!
+//! A token is `bce_<payload>.<signature>`: the payload is a JSON object in unpadded base64url,
+//! the signature HMAC-SHA256 over `bicraft-embed-v1.<payload>` with the server's embed secret
+//! (`--embed-secret-file`, 32 bytes at least). The payload holds:
+//!
+//! | Field | Meaning |
+//! |---|---|
+//! | `v` | 1 |
+//! | `ws` | the workspace |
+//! | `file` | the workspace file the token opens (workspace-relative, `/` separators) |
+//! | `access` | always `reader`: a token with anything else is refused |
+//! | `iat`, `exp` | issued and expiry times (Unix seconds); at most [`MAX_TTL_SECS`] apart |
+//! | `roles` | the model roles the viewer reads the data through (may be empty) |
+//! | `user` | the name `USERPRINCIPALNAME()` returns under those roles (needs `roles`) |
+//! | `jti` | 128 random bits, so two tokens are never equal |
+//!
+//! Nothing is stored on the server: a token is valid while its signature and times hold, so
+//! changing the secret invalidates every token signed with the old one. The checks are coarse on
+//! purpose: a refusal names its class ([`EmbedDenial`]), never a claim value or the secret.
+
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+use crate::{Secret, b64, tokens};
+
+/// The prefix of an embed token.
+pub const PREFIX: &str = "bce_";
+/// The longest life of a token, and the default one.
+pub const MAX_TTL_SECS: u64 = 24 * 3600;
+pub const DEFAULT_TTL_SECS: u64 = 3600;
+/// The shortest life of a token.
+pub const MIN_TTL_SECS: u64 = 60;
+/// Clocks of the replicas that issue and check tokens may differ this much.
+const LEEWAY_SECS: u64 = 60;
+/// The shortest secret.
+pub const MIN_SECRET_BYTES: usize = 32;
+/// The longest token read (larger ones are refused before any decoding).
+const MAX_TOKEN_BYTES: usize = 8 * 1024;
+/// Model roles a token may carry at most, and the longest name.
+const MAX_ROLES: usize = 64;
+const MAX_NAME: usize = 256;
+/// What the signature covers before the payload.
+const CONTEXT: &str = "bicraft-embed-v1.";
+
+/// The server's embed secret: never printed (`Debug` hides it).
+#[derive(Clone, PartialEq, Eq)]
+pub struct EmbedKey(Secret);
+
+impl std::fmt::Debug for EmbedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EmbedKey(<redacted>)")
+    }
+}
+
+impl EmbedKey {
+    /// A key from secret bytes: at least [`MIN_SECRET_BYTES`].
+    pub fn new(secret: &[u8]) -> Result<EmbedKey, String> {
+        if secret.len() < MIN_SECRET_BYTES {
+            return Err(format!(
+                "the embed secret must have at least {MIN_SECRET_BYTES} bytes (it has {})",
+                secret.len()
+            ));
+        }
+        Ok(EmbedKey(Secret(secret.to_vec())))
+    }
+
+    /// The key in a file (trailing white space dropped, as a `Secret` mounted as a file or written
+    /// by `echo` ends with a newline). The error names the file, never its content.
+    pub fn from_file(path: &Path) -> Result<EmbedKey, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let end = bytes
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .map_or(0, |i| i.saturating_add(1));
+        EmbedKey::new(bytes.get(..end).unwrap_or_default()).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// A new random secret (256 bits, hex), to write to the secret file.
+    pub fn generate_secret() -> Result<String, String> {
+        tokens::random_hex(32)
+    }
+
+    fn sign(&self, payload_b64: &str) -> Vec<u8> {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.0.0);
+        let mut msg = String::with_capacity(CONTEXT.len().saturating_add(payload_b64.len()));
+        msg.push_str(CONTEXT);
+        msg.push_str(payload_b64);
+        ring::hmac::sign(&key, msg.as_bytes()).as_ref().to_vec()
+    }
+
+    fn verify(&self, payload_b64: &str, sig: &[u8]) -> bool {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.0.0);
+        let mut msg = String::with_capacity(CONTEXT.len().saturating_add(payload_b64.len()));
+        msg.push_str(CONTEXT);
+        msg.push_str(payload_b64);
+        ring::hmac::verify(&key, msg.as_bytes(), sig).is_ok()
+    }
+}
+
+/// What a token grants: one file of one workspace, read only, through `roles` as `user`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedGrant {
+    pub workspace: String,
+    pub file: String,
+    pub roles: Vec<String>,
+    pub user: Option<String>,
+    /// Expiry (Unix seconds).
+    pub expires: u64,
+}
+
+/// What to put in a new token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedRequest {
+    pub workspace: String,
+    pub file: String,
+    pub roles: Vec<String>,
+    pub user: Option<String>,
+    /// The token's life in seconds ([`MIN_TTL_SECS`] to [`MAX_TTL_SECS`]).
+    pub ttl_secs: u64,
+}
+
+/// Why a token is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedDenial {
+    /// Not a token this server signed, malformed, or tampered with: 401.
+    Invalid,
+    /// Past its expiry, or issued in the future: 401.
+    Expired,
+    /// Valid, but for another workspace: 403.
+    WrongWorkspace,
+    /// Valid, but asking more than reader access: 403.
+    NotReader,
+}
+
+impl EmbedDenial {
+    /// The HTTP status the refusal answers with.
+    pub fn status(self) -> u16 {
+        match self {
+            EmbedDenial::Invalid | EmbedDenial::Expired => 401,
+            EmbedDenial::WrongWorkspace | EmbedDenial::NotReader => 403,
+        }
+    }
+
+    /// A coarse description: no claim value, no secret.
+    pub fn describe(self) -> &'static str {
+        match self {
+            EmbedDenial::Invalid => "invalid embed token",
+            EmbedDenial::Expired => "embed token expired",
+            EmbedDenial::WrongWorkspace => "this embed token is for another workspace",
+            EmbedDenial::NotReader => "an embed token gives reader access only",
+        }
+    }
+}
+
+/// Whether a bearer credential is an embed token (by its prefix only).
+pub fn is_embed_token(token: &str) -> bool {
+    token.starts_with(PREFIX)
+}
+
+/// The current Unix time.
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// A workspace-relative file name a token may name: not empty, at most 1024 bytes, `/`
+/// separators, no `..`, `.` or empty segment, no absolute path, no drive, no control character.
+fn valid_file(f: &str) -> bool {
+    !f.is_empty()
+        && f.len() <= 1024
+        && !f.starts_with('/')
+        && !f.contains('\\')
+        && !f.contains(':')
+        && !f.chars().any(char::is_control)
+        && f.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
+}
+
+fn valid_name(s: &str) -> bool {
+    !s.trim().is_empty() && s.chars().count() <= MAX_NAME && !s.chars().any(char::is_control)
+}
+
+/// Checks a request before it is signed (the issuing command and endpoint).
+pub fn check_request(r: &EmbedRequest) -> Result<(), String> {
+    if r.workspace.is_empty() || r.workspace.len() > 128 {
+        return Err("an embed token needs a workspace".into());
+    }
+    if !valid_file(&r.file) {
+        return Err("the file must be a workspace-relative path (`/` separators, no `..`)".into());
+    }
+    if !(MIN_TTL_SECS..=MAX_TTL_SECS).contains(&r.ttl_secs) {
+        return Err(format!(
+            "an embed token lasts {MIN_TTL_SECS} s to {MAX_TTL_SECS} s ({} h)",
+            MAX_TTL_SECS / 3600
+        ));
+    }
+    if r.roles.len() > MAX_ROLES || !r.roles.iter().all(|x| valid_name(x)) {
+        return Err(format!(
+            "at most {MAX_ROLES} model roles, each a name of 1 to {MAX_NAME} characters"
+        ));
+    }
+    if let Some(u) = &r.user {
+        if !valid_name(u) {
+            return Err(format!("the user is a name of 1 to {MAX_NAME} characters"));
+        }
+        if r.roles.is_empty() {
+            return Err("an effective user needs model roles (`--role`), which apply it".into());
+        }
+    }
+    Ok(())
+}
+
+/// Signs a token for `r`, issued now. Returns the token and its expiry (Unix seconds).
+pub fn issue(key: &EmbedKey, r: &EmbedRequest) -> Result<(String, u64), String> {
+    issue_at(key, r, now_secs())
+}
+
+/// [`issue`] at time `now` (tests).
+pub fn issue_at(key: &EmbedKey, r: &EmbedRequest, now: u64) -> Result<(String, u64), String> {
+    check_request(r)?;
+    let exp = now.saturating_add(r.ttl_secs);
+    let jti = tokens::random_hex(16)?;
+    let payload = json!({
+        "v": 1,
+        "ws": r.workspace,
+        "file": r.file,
+        "access": "reader",
+        "iat": now,
+        "exp": exp,
+        "roles": r.roles,
+        "user": r.user,
+        "jti": jti,
+    });
+    Ok((sign_payload(key, &payload), exp))
+}
+
+/// Signs any payload (tests build tampered and editor-scoped tokens with it).
+pub fn sign_payload(key: &EmbedKey, payload: &Value) -> String {
+    let p = b64::encode(payload.to_string().as_bytes());
+    let s = b64::encode(&key.sign(&p));
+    format!("{PREFIX}{p}.{s}")
+}
+
+/// Checks `token` for workspace `workspace` now.
+pub fn verify(key: &EmbedKey, token: &str, workspace: &str) -> Result<EmbedGrant, EmbedDenial> {
+    verify_at(key, token, workspace, now_secs())
+}
+
+/// [`verify`] at time `now`.
+pub fn verify_at(key: &EmbedKey, token: &str, workspace: &str, now: u64) -> Result<EmbedGrant, EmbedDenial> {
+    use EmbedDenial::{Expired, Invalid, NotReader, WrongWorkspace};
+    if token.len() > MAX_TOKEN_BYTES {
+        return Err(Invalid);
+    }
+    let body = token.strip_prefix(PREFIX).ok_or(Invalid)?;
+    let (p, s) = body.split_once('.').ok_or(Invalid)?;
+    let sig = b64::decode(s).ok_or(Invalid)?;
+    // the signature first: nothing of an unsigned payload is read
+    if !key.verify(p, &sig) {
+        return Err(Invalid);
+    }
+    let bytes = b64::decode(p).ok_or(Invalid)?;
+    let Ok(Value::Object(o)) = serde_json::from_slice::<Value>(&bytes) else {
+        return Err(Invalid);
+    };
+    if o.get("v").and_then(Value::as_u64) != Some(1) {
+        return Err(Invalid);
+    }
+    let text = |k: &str| o.get(k).and_then(Value::as_str);
+    let (Some(iat), Some(exp)) = (
+        o.get("iat").and_then(Value::as_u64),
+        o.get("exp").and_then(Value::as_u64),
+    ) else {
+        return Err(Invalid);
+    };
+    if exp <= iat || exp.saturating_sub(iat) > MAX_TTL_SECS {
+        return Err(Invalid);
+    }
+    if now >= exp || iat > now.saturating_add(LEEWAY_SECS) {
+        return Err(Expired);
+    }
+    if text("access") != Some("reader") {
+        return Err(NotReader);
+    }
+    let ws = text("ws").ok_or(Invalid)?;
+    if ws != workspace {
+        return Err(WrongWorkspace);
+    }
+    let file = text("file").filter(|f| valid_file(f)).ok_or(Invalid)?;
+    let roles = match o.get("roles") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) if a.len() <= MAX_ROLES => a
+            .iter()
+            .map(|r| r.as_str().filter(|r| valid_name(r)).map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Invalid)?,
+        Some(_) => return Err(Invalid),
+    };
+    let user = match o.get("user") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(u)) if valid_name(u) && !roles.is_empty() => Some(u.clone()),
+        Some(_) => return Err(Invalid),
+    };
+    Ok(EmbedGrant {
+        workspace: ws.to_string(),
+        file: file.to_string(),
+        roles,
+        user,
+        expires: exp,
+    })
+}
+
+/// A short stable key of a token, for the views it opens (never the token): the first 16 bytes
+/// of its SHA-256, in hex.
+pub fn token_key(token: &str) -> String {
+    tokens::digest(token)
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key() -> EmbedKey {
+        EmbedKey::new(&[7u8; 32]).unwrap()
+    }
+
+    fn request() -> EmbedRequest {
+        EmbedRequest {
+            workspace: "sales".into(),
+            file: "Sales.pbix".into(),
+            roles: vec!["West".into()],
+            user: Some("ana@example.com".into()),
+            ttl_secs: 3600,
+        }
+    }
+
+    #[test]
+    fn a_token_round_trips_and_names_nothing_secret() {
+        let (t, exp) = issue_at(&key(), &request(), 1_000_000).unwrap();
+        assert!(t.starts_with(PREFIX));
+        assert_eq!(exp, 1_003_600);
+        let g = verify_at(&key(), &t, "sales", 1_000_100).unwrap();
+        assert_eq!(g.file, "Sales.pbix");
+        assert_eq!(g.roles, vec!["West".to_string()]);
+        assert_eq!(g.user.as_deref(), Some("ana@example.com"));
+        // two tokens for the same request differ
+        assert_ne!(issue_at(&key(), &request(), 1_000_000).unwrap().0, t);
+        assert!(!format!("{:?}", key()).contains("7"));
+    }
+
+    #[test]
+    fn refusals() {
+        let (t, _) = issue_at(&key(), &request(), 1_000_000).unwrap();
+        // expired, or issued in the future
+        assert_eq!(
+            verify_at(&key(), &t, "sales", 1_003_600),
+            Err(EmbedDenial::Expired)
+        );
+        assert_eq!(verify_at(&key(), &t, "sales", 999_000), Err(EmbedDenial::Expired));
+        // another workspace
+        assert_eq!(
+            verify_at(&key(), &t, "hr", 1_000_100),
+            Err(EmbedDenial::WrongWorkspace)
+        );
+        // another secret (rotation)
+        let other = EmbedKey::new(&[8u8; 32]).unwrap();
+        assert_eq!(
+            verify_at(&other, &t, "sales", 1_000_100),
+            Err(EmbedDenial::Invalid)
+        );
+        // a payload changed after signing
+        let (p, s) = t.trim_start_matches(PREFIX).split_once('.').unwrap();
+        let mut doc: Value = serde_json::from_slice(&b64::decode(p).unwrap()).unwrap();
+        doc["file"] = json!("Other.pbix");
+        let forged = format!("{PREFIX}{}.{s}", b64::encode(doc.to_string().as_bytes()));
+        assert_eq!(
+            verify_at(&key(), &forged, "sales", 1_000_100),
+            Err(EmbedDenial::Invalid)
+        );
+        // a signed token asking for editor access
+        doc["file"] = json!("Sales.pbix");
+        doc["access"] = json!("editor");
+        let editor = sign_payload(&key(), &doc);
+        assert_eq!(
+            verify_at(&key(), &editor, "sales", 1_000_100),
+            Err(EmbedDenial::NotReader)
+        );
+        // a signed token living longer than the cap
+        doc["access"] = json!("reader");
+        doc["exp"] = json!(1_000_000 + MAX_TTL_SECS + 1);
+        let long = sign_payload(&key(), &doc);
+        assert_eq!(
+            verify_at(&key(), &long, "sales", 1_000_100),
+            Err(EmbedDenial::Invalid)
+        );
+        // garbage
+        for bad in ["", "bce_", "bce_.", "bce_x.y", "bct_abc", &"bce_a".repeat(3000)] {
+            assert_eq!(
+                verify_at(&key(), bad, "sales", 1_000_100),
+                Err(EmbedDenial::Invalid),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn embed_origins_are_checked() {
+        for (given, kept) in [
+            ("https://portal.example.com", "https://portal.example.com"),
+            ("HTTPS://Portal.Example.com/", "https://portal.example.com"),
+            ("http://localhost:8080", "http://localhost:8080"),
+            ("https://[::1]:8443", "https://[::1]:8443"),
+        ] {
+            assert_eq!(crate::check_embed_origin(given).as_deref(), Ok(kept), "{given}");
+        }
+        for bad in [
+            "*",
+            "https://*",
+            "https://*.example.com",
+            "portal.example.com",
+            "ftp://portal.example.com",
+            "https://portal.example.com/app",
+            "https://portal.example.com?x",
+            "https://user@portal.example.com",
+            "https://portal.example.com:0",
+            "https://portal.example.com:99999",
+            "https://portal.example.com:80x",
+            "https://bad_host.example.com",
+            "https://[nope]",
+            "'self'",
+            "https://a.example.com https://b.example.com",
+            "https://a.example.com;script-src *",
+        ] {
+            assert!(crate::check_embed_origin(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn requests_are_checked() {
+        let mut r = request();
+        r.ttl_secs = MAX_TTL_SECS + 1;
+        assert!(check_request(&r).is_err());
+        r.ttl_secs = 30;
+        assert!(check_request(&r).is_err());
+        for f in [
+            "",
+            "/abs.pbix",
+            "../x.pbix",
+            "a/../b.pbix",
+            "C:/x.pbix",
+            "a\\b.pbix",
+            "a//b",
+        ] {
+            let mut r = request();
+            r.file = f.into();
+            assert!(check_request(&r).is_err(), "{f}");
+        }
+        let mut r = request();
+        r.roles.clear();
+        assert!(check_request(&r).is_err(), "a user without roles");
+        r.user = None;
+        assert!(check_request(&r).is_ok());
+        assert!(EmbedKey::new(&[1u8; 31]).is_err());
+    }
+}

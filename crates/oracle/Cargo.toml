@@ -1,0 +1,36 @@
+[package]
+name = "bicraft-oracle"
+description = "Oracle Database connector of BIcraft's Power Query evaluator (TNS and TTC over TCP or TLS; O5LOGON password sign-in), run only when explicitly allowed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+
+[features]
+# A scripted Oracle server on 127.0.0.1 for the tests of this crate and of the engine (src/fake.rs).
+fake-server = ["bicraft-data/fake-server"]
+
+[dependencies]
+bicraft-data = { workspace = true, features = ["tls"] }
+bicraft-env.workspace = true
+bicraft-locale.workspace = true
+# TLS without an async runtime and without OpenSSL, configured as crates/hana does: rustls with
+# ring and the bundled Mozilla roots. ring also gives the sign-in its SHA-1, SHA-512, PBKDF2 and
+# random keys. Licences: Apache-2.0/ISC/MIT (rustls), Apache-2.0 AND ISC (ring);
+# THIRD_PARTY_NOTICES.md.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+# The AES block cipher of the O5LOGON sign-in (ring does not expose AES in CBC mode), and the MD5
+# of its 11g session key, already in the build (bicraft-postgres). Licences: MIT OR Apache-2.0;
+# THIRD_PARTY_NOTICES.md.
+aes = "0.8"
+md5 = "0.6"
+
+[dev-dependencies]
+bicraft-oracle = { path = ".", features = ["fake-server"] }
+
+[lints]
+workspace = true

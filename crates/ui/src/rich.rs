@@ -158,6 +158,8 @@ pub struct RichUi {
     pub buttons: bool,
     /// The workspace image chooser (the browser: no file dialog) for this target.
     pub choose_image: Option<ImageTarget>,
+    /// The target of the image the shell's file dialog is picking.
+    pub picking_image: Option<ImageTarget>,
     pub action: Option<ActionForm>,
     pub image: Option<ImageForm>,
     pub page_format: Option<PageForm>,
@@ -673,21 +675,11 @@ fn open_page_format(app: &mut App, page: &str) {
 /// the workspace's image files (the browser on a server).
 pub fn pick_image(app: &mut App, target: ImageTarget) {
     let l = app.lang;
-    if let Some(pick) = &app.shell.pick_image {
-        match pick(l) {
-            None => {}
-            Some(Err(e)) => app.error = Some(format!("✕ {e}")),
-            Some(Ok((name, bytes))) => {
-                if bytes.len() > MAX_IMAGE_BYTES {
-                    app.error = Some(format!(
-                        "✕ {name}: {} ({} MB)",
-                        l.t("the image is larger than the limit", "l'image dépasse la limite"),
-                        MAX_IMAGE_BYTES >> 20
-                    ));
-                    return;
-                }
-                send_image(app, target, Some(base64(&bytes)), None, &name);
-            }
+    if app.shell.pick_image.is_some() {
+        // one dialog at a time
+        if !app.dialog_open() {
+            app.cmd.rich.picking_image = Some(target);
+            picked_image(app, true);
         }
         return;
     }
@@ -703,6 +695,35 @@ pub fn pick_image(app: &mut App, target: ImageTarget) {
                 "Pas de boîte de dialogue ici : une image s'insère depuis les fichiers d'un espace de travail.",
             )
             .into();
+    }
+}
+
+/// The image dialog's answer, started when `go` (every frame while it is open): the image
+/// goes to its target on the frame it is picked.
+fn picked_image(app: &mut App, go: bool) {
+    let Some(target) = app.cmd.rich.picking_image.clone() else {
+        return;
+    };
+    let key = egui::Id::unique("rich.image");
+    let got = app.pick_image_at(key, go);
+    if got.is_some() || !app.asking(key) {
+        app.cmd.rich.picking_image = None;
+    }
+    let l = app.lang;
+    match got {
+        None => {}
+        Some(Err(e)) => app.error = Some(format!("✕ {e}")),
+        Some(Ok((name, bytes))) => {
+            if bytes.len() > MAX_IMAGE_BYTES {
+                app.error = Some(format!(
+                    "✕ {name}: {} ({} MB)",
+                    l.t("the image is larger than the limit", "l'image dépasse la limite"),
+                    MAX_IMAGE_BYTES >> 20
+                ));
+                return;
+            }
+            send_image(app, target, Some(base64(&bytes)), None, &name);
+        }
     }
 }
 
@@ -1308,6 +1329,7 @@ fn toolbar(ui: &mut Ui, ed: &mut Editor, l: Lang, measures: &[String], done: &mu
 
 /// The windows of this module (once per frame).
 pub fn windows(app: &mut App, ctx: &egui::Context) {
+    picked_image(app, false);
     buttons_window(app, ctx);
     choose_image_window(app, ctx);
     image_window(app, ctx);

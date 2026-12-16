@@ -388,13 +388,13 @@ fn without_data(visuals: &[bicraft_render::VisualNote]) -> usize {
 }
 
 /// The drawn text runs (`text_dump`): string, font, px size, weight, colour and box in report
-/// pixels.
+/// pixels, and `clipped: true` on a run the edge of its box cuts (the key is absent otherwise).
 fn texts_json(runs: &[bicraft_render::TextRun]) -> Value {
     let r1 = |x: f32| (f64::from(x) * 100.0).round() / 100.0;
     Value::Array(
         runs.iter()
             .map(|t| {
-                json!({
+                let mut o = json!({
                     "t": t.text,
                     "font": t.family,
                     "size": r1(t.size),
@@ -407,7 +407,11 @@ fn texts_json(runs: &[bicraft_render::TextRun]) -> Value {
                     "y": r1(t.y),
                     "w": r1(t.w),
                     "h": r1(t.h),
-                })
+                });
+                if t.clipped {
+                    o["clipped"] = json!(true);
+                }
+                o
             })
             .collect(),
     )

@@ -35,7 +35,7 @@ fn sources(tag: &str) -> PathBuf {
 }
 
 /// An empty model, and `Prices` made by Enter data.
-fn session() -> Session {
+pub(super) fn session() -> Session {
     let mut s = Session::new();
     for (id, p) in [
         ("model.new", json!({"name": "Shop"})),
@@ -110,7 +110,7 @@ pub(super) fn last_sent(h: &Harness<'_, App>, id: &str) -> Option<Value> {
         .map(|c| c.params.clone())
 }
 
-fn count_sent(h: &Harness<'_, App>, id: &str) -> usize {
+pub(super) fn count_sent(h: &Harness<'_, App>, id: &str) -> usize {
     h.state().sent.iter().filter(|c| c.id == id).count()
 }
 
@@ -517,6 +517,54 @@ fn the_gallery_reads_a_sqlite_database_and_loads_a_table() {
     );
 }
 
+/// Get data › DuckDB database (issue #30): the file's tables listed through the ODBC query
+/// Desktop runs with DuckDB's driver, read by BIcraft without one, and a table loaded; a `.db`
+/// file is read as DuckDB when picked from this entry.
+#[test]
+fn the_gallery_reads_a_duckdb_database_and_loads_a_table() {
+    use std::io::Read;
+    let dir = sources("duckdb");
+    let db = dir.join("shop.db");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../duckdb/tests/fixtures/rowgroups.duckdb.gz");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(fixture).unwrap())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    std::fs::write(&db, bytes).unwrap();
+    let mut h = app("en-US");
+    click(&mut h, "Get data");
+    click(&mut h, "DuckDB database");
+    type_into(&mut h, "File path", &db.display().to_string());
+    click(&mut h, "Connect");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let sent = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(sent["kind"], "duckdb", "{sent}");
+    let n = h
+        .state()
+        .cmd
+        .get_data
+        .as_ref()
+        .and_then(|d| d.nav.clone())
+        .unwrap();
+    assert_eq!(n.items[0].name, "big");
+    assert!(n.items[0].error.is_none(), "{:?}", n.items[0]);
+    // drawn as a tree, a folder for the database then its schema
+    open_folders(&mut h, &["shop", "main"]);
+    tree_item(&h, "big  (table)").click();
+    steps(&mut h, 3);
+    until(&mut h, "the preview", previewed);
+    h.get_by_label("Load big").click();
+    steps(&mut h, 3);
+    click(&mut h, "Load");
+    let p = last_sent(&h, "source.load").expect("Load runs source.load");
+    assert!(
+        p["tables"][0]["m"]
+            .as_str()
+            .is_some_and(|m| m.contains("Odbc.DataSource(\"driver={DuckDB Driver};")),
+        "{p}"
+    );
+}
+
 #[test]
 fn the_dialogs_speak_french() {
     let mut h = app("fr-FR");
@@ -524,6 +572,7 @@ fn the_dialogs_speak_french() {
     h.get_by_label("Texte/CSV");
     h.get_by_label("Base de données Access");
     h.get_by_label("Base de données SQLite");
+    h.get_by_label("Base de données DuckDB");
     h.get_by_label("Se connecter");
     // the gallery's entry (the ribbon has a button of the same name)
     h.query_all_by_label("Entrer des données").last().unwrap().click();
@@ -538,7 +587,7 @@ fn the_dialogs_speak_french() {
 }
 
 /// The answers of the fake `Sales` database of the SQL Server tests.
-fn sql_answer(q: &str) -> Option<Vec<u8>> {
+pub(super) fn sql_answer(q: &str) -> Option<Vec<u8>> {
     use bicraft_sqlserver::fake::tok;
     let orders = |rows: &[(i32, i32)]| {
         let mut t = tok::columns(&[("id", tok::INT), ("qty", tok::INT)]);
@@ -713,7 +762,7 @@ fn the_sql_server_entry_speaks_french() {
 }
 
 /// The answers of the fake `shop` database of the PostgreSQL test.
-fn pg_answer(q: &str) -> bicraft_postgres::fake::Reply {
+pub(super) fn pg_answer(q: &str) -> bicraft_postgres::fake::Reply {
     use bicraft_postgres::fake::Reply;
     use bicraft_postgres::types::oid;
     // Amazon Redshift's listing gives the same rows (its `table_type` read as the kind)
@@ -802,7 +851,7 @@ fn get_data_postgresql_signs_in_lists_and_previews() {
 fn mysql_answer(q: &str) -> bicraft_mysql::fake::Reply {
     use bicraft_mysql::fake::{Col, Reply};
     use bicraft_mysql::types::field;
-    if q == bicraft_mysql::sql::OBJECTS {
+    if q == bicraft_mysql::sql::OBJECTS || q == bicraft_mysql::sql::OBJECTS_ONE {
         let c = |n: &str| Col::new(n, field::VAR_STRING);
         return Reply::rows(
             &[c("TABLE_SCHEMA"), c("TABLE_NAME"), c("TABLE_TYPE")],
@@ -882,7 +931,7 @@ fn get_data_mysql_signs_in_lists_and_previews() {
 }
 
 /// Rows the Navigator's preview shows.
-fn preview_rows(a: &App) -> usize {
+pub(super) fn preview_rows(a: &App) -> usize {
     a.cmd
         .get_data
         .as_ref()
@@ -893,7 +942,7 @@ fn preview_rows(a: &App) -> usize {
 }
 
 /// The `m` of the Navigator's item `name`.
-fn item_m(a: &App, name: &str) -> String {
+pub(super) fn item_m(a: &App, name: &str) -> String {
     a.cmd
         .get_data
         .as_ref()
@@ -942,7 +991,7 @@ fn the_azure_sql_entries_write_sql_database_and_read_rows() {
 }
 
 /// An app on `make`'s session, on the Home tab.
-fn app_on(make: fn() -> Session) -> Harness<'static, App> {
+pub(super) fn app_on(make: fn() -> Session) -> Harness<'static, App> {
     let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
     app.open_path(Path::new("shop.pbip"));
     let mut h = harness(app, (1400.0, 900.0));
@@ -1027,6 +1076,70 @@ fn the_azure_postgresql_entry_writes_its_function_and_loads_rows() {
             .all(|(u, d, tls)| u == "reader@pg-shop" && d == "shop" && *tls)
     );
     assert!(!seen.cleartext.is_empty() && seen.cleartext.iter().all(|p| *p == token));
+}
+
+/// Azure HorizonDB (G21): the entry signs in through the PostgreSQL connector with SCRAM-SHA-256
+/// inside TLS, writes `AzureHorizonDB.Database`, and loads the fake server's rows into the model;
+/// it offers no SQL statement.
+#[test]
+fn the_azure_horizondb_entry_writes_its_function_and_loads_rows() {
+    use bicraft_postgres::fake;
+    let srv = fake::start(fake::Script::new(
+        "reader",
+        "s3cret!",
+        std::sync::Arc::new(pg_answer),
+    ))
+    .unwrap();
+    let mut h = app_on(|| {
+        let mut s = session();
+        s.pg_settings = Some(bicraft_engine::PgSettings {
+            extra_roots: bicraft_postgres::tls::pem_certificates(bicraft_postgres::fake::CA_PEM).unwrap(),
+            ..bicraft_engine::PgSettings::default()
+        });
+        s
+    });
+    click(&mut h, "Get data");
+    click(&mut h, "Azure HorizonDB");
+    h.get_by_label("PostgreSQL user");
+    assert!(h.query_by_label("SQL statement").is_none());
+    type_into(&mut h, "Server", &srv.server());
+    type_into(&mut h, "Database", "shop");
+    type_into(&mut h, "User name", "reader");
+    type_into(&mut h, "Password", "s3cret!");
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the user");
+    assert_eq!(c["kind"], "postgresql", "{c}");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p["kind"], "azure_horizondb", "{p}");
+    let m = item_m(h.state(), "public.orders");
+    assert!(
+        m.contains(&format!(
+            "AzureHorizonDB.Database(\"{}\", \"shop\")",
+            srv.server()
+        )),
+        "{m}"
+    );
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("public.orders  (table)"))
+        .click();
+    steps(&mut h, 3);
+    until(&mut h, "the preview", previewed);
+    assert_eq!(preview_rows(h.state()), 2);
+    h.get_by_label("Load public.orders").click();
+    steps(&mut h, 3);
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| {
+        has_table(a, "public orders")
+    });
+    let seen = srv.seen();
+    assert!(
+        !seen.logins.is_empty()
+            && seen
+                .logins
+                .iter()
+                .all(|(u, d, tls)| u == "reader" && d == "shop" && *tls)
+    );
+    assert!(seen.auth.iter().all(|a| a == "ok Scram"), "{:?}", seen.auth);
 }
 
 /// Amazon Redshift (G21): the entry signs in through the PostgreSQL connector (TLS only),
@@ -1217,6 +1330,70 @@ fn the_mariadb_entry_lists_every_database_and_loads_rows() {
                 .logins
                 .iter()
                 .all(|(u, d, tls, _)| u == "reader" && d.is_empty() && *tls),
+        "{:?}",
+        seen.logins
+    );
+}
+
+/// SingleStore (G21): the entry signs in through the MySQL connector (credentials of kind
+/// `mysql`), writes `SingleStoreODBC.Contents(server, database)` then the table's `Name`/`Kind`
+/// step, and loads the fake server's rows into the model; it offers no SQL statement.
+#[test]
+fn the_singlestore_entry_writes_its_function_and_loads_rows() {
+    use bicraft_mysql::fake;
+    let srv = fake::start(fake::Script {
+        method: fake::Method::Native,
+        ..fake::Script::new("reader", "s3cret!", std::sync::Arc::new(mysql_answer))
+    })
+    .unwrap();
+    let mut h = app_on(|| {
+        let mut s = session();
+        s.mysql_settings = Some(bicraft_engine::MySqlSettings {
+            extra_roots: bicraft_mysql::tls::pem_certificates(bicraft_mysql::fake::CA_PEM).unwrap(),
+            ..bicraft_engine::MySqlSettings::default()
+        });
+        s
+    });
+    click(&mut h, "Get data");
+    click(&mut h, "SingleStore");
+    h.get_by_label("SingleStore user");
+    assert!(h.query_by_label("SQL statement").is_none());
+    type_into(&mut h, "Server", &srv.server());
+    type_into(&mut h, "Database", "shop");
+    type_into(&mut h, "User name", "reader");
+    type_into(&mut h, "Password", "s3cret!");
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the user");
+    assert_eq!(c["kind"], "mysql", "{c}");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p["kind"], "singlestore", "{p}");
+    let m = item_m(h.state(), "orders");
+    assert!(
+        m.contains(&format!(
+            "Source = SingleStoreODBC.Contents(\"{}\", \"shop\")",
+            srv.server()
+        )) && m.contains("orders_Table = Source{[Name=\"orders\",Kind=\"Table\"]}[Data]"),
+        "{m}"
+    );
+    h.get_by(|n| {
+        matches!(n.role(), Role::Button | Role::TreeItem) && n.label().as_deref() == Some("orders  (table)")
+    })
+    .click();
+    steps(&mut h, 3);
+    until(&mut h, "the preview", previewed);
+    assert_eq!(preview_rows(h.state()), 2);
+    h.get_by_label("Load orders").click();
+    steps(&mut h, 3);
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| has_table(a, "orders"));
+    let seen = srv.seen();
+    assert!(
+        !seen.logins.is_empty()
+            && seen
+                .logins
+                .iter()
+                .all(|(u, d, tls, _)| u == "reader" && d == "shop" && *tls),
         "{:?}",
         seen.logins
     );
@@ -1862,7 +2039,7 @@ pub(super) fn listed(a: &App, n: usize) -> bool {
         .is_some_and(|nav| nav.items.len() == n)
 }
 
-fn previewed(a: &App) -> bool {
+pub(super) fn previewed(a: &App) -> bool {
     a.cmd
         .get_data
         .as_ref()
@@ -2072,7 +2249,7 @@ fn the_bigquery_entry_speaks_french() {
 
 /// The answers of the fake Trino coordinator of the Starburst test: catalog `tpch`, its schema
 /// `sf1`, its table `orders` and view `recent`.
-fn starburst_answer(q: &str) -> bicraft_trino::fake::Reply {
+pub(super) fn starburst_answer(q: &str) -> bicraft_trino::fake::Reply {
     use bicraft_trino::fake::Reply;
     use serde_json::json;
     if q == bicraft_trino::sql::CATALOGS {

@@ -588,3 +588,77 @@ fn hive_metastore_listing_falls_back_to_show_tables() {
             .any(|s| s == "SHOW TABLES IN `main`.`comptes`")
     );
 }
+
+/// An ODBC connection string naming the Databricks driver (or the Simba Spark driver with a
+/// workspace host) runs through the connector: `Odbc.DataSource` is
+/// `DatabricksMultiCloud.Catalogs(host, httpPath)` navigated to the catalog and schema the string
+/// names, its tables folded as the connector's own; `Odbc.Query` runs the statement in that
+/// catalog and schema; a token in the string is refused, never shown, and a missing HTTP path is
+/// named.
+#[test]
+fn odbc_connection_strings_of_the_databricks_driver_run_through_the_connector() {
+    let server = FakeServer::start(warehouse());
+    let c = connector(&server, Some(TOKEN), settings());
+    let o = options(&c);
+    for driver in ["{Databricks ODBC Driver}", "Simba Spark ODBC Driver"] {
+        let cs = format!(
+            "Driver={driver};Host={HOST};Port=443;HTTPPath=/sql/1.0/warehouses/abc123;SSL=1;\
+             ThriftTransport=2;AuthMech=3;Catalog=main;Schema=comptes"
+        );
+        let t = load_m_with(
+            &format!("Table.RemoveColumns(Odbc.DataSource(\"{cs}\"), {{\"Data\"}})"),
+            &o,
+        )
+        .unwrap();
+        assert_eq!(
+            col(&t, "Name"),
+            [
+                CellValue::Text("dim_categories".into()),
+                CellValue::Text("v_transactions".into())
+            ]
+        );
+        let m = format!(
+            "let\n    Source = Odbc.DataSource(\"{cs}\"),\n    T = Source{{[Name=\"dim_categories\",Kind=\"Table\"]}}[Data],\n    \
+             R = Table.FirstN(Table.SelectColumns(T, {{\"nom\"}}), 1)\nin\n    R"
+        );
+        let t = load_m_with(&m, &o).unwrap();
+        assert_eq!(col(&t, "nom"), [CellValue::Text("Courses".into())]);
+        assert_eq!(
+            server.statements().last().unwrap(),
+            "SELECT `nom` FROM `main`.`comptes`.`dim_categories` LIMIT 1"
+        );
+        let t = load_m_with(
+            &format!("Odbc.Query(\"{cs}\", \"SELECT * FROM main.comptes.dim_categories\")"),
+            &o,
+        )
+        .unwrap();
+        assert_eq!(t.row_count(), 1);
+        let post = server
+            .requests()
+            .iter()
+            .rev()
+            .find(|r| r.method == "POST")
+            .unwrap()
+            .json();
+        assert_eq!(
+            (&post["catalog"], &post["schema"]),
+            (&json!("main"), &json!("comptes"))
+        );
+    }
+    let before = server.requests().len();
+    let cs = format!("Driver={{Databricks ODBC Driver}};Host={HOST};HTTPPath=/sql/1.0/warehouses/abc123");
+    let e = load_m_with(&format!("Odbc.DataSource(\"{cs};UID=token;PWD=Hunter2\")"), &o).unwrap_err();
+    assert!(
+        e.to_string().contains("credential") && !e.to_string().contains("Hunter2"),
+        "{e}"
+    );
+    let e = load_m_with(
+        &format!("Odbc.DataSource(\"Driver={{Databricks ODBC Driver}};Host={HOST}\")"),
+        &o,
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("httppath=…"), "{e}");
+    let e = load_m_with(&format!("Odbc.Query(\"{cs}\", \"SELECT 1\")"), &o).unwrap_err();
+    assert!(e.to_string().contains("names no catalog"), "{e}");
+    assert_eq!(server.requests().len(), before);
+}

@@ -47,12 +47,16 @@ impl Config {
     }
 }
 
-/// The API root of the page at `pathname`: the path up to the last `app/` segment
-/// (`/w/sales/view/app/` → `/w/sales/view/`, `/app/index.html` → `/`); `/` when there is none.
+/// The API root of the page at `pathname`: the path up to the last `app/` or `embed/` segment
+/// (`/w/sales/view/app/` → `/w/sales/view/`, `/w/sales/view/embed/` → `/w/sales/view/`,
+/// `/app/index.html` → `/`); `/` when there is none.
 pub fn api_root(pathname: &str) -> String {
-    let mut root = match pathname.rfind("/app/") {
+    let mut root = match pathname.rfind("/app/").or_else(|| pathname.rfind("/embed/")) {
         Some(i) => pathname.get(..=i).unwrap_or("/").to_string(),
-        None => match pathname.strip_suffix("/app") {
+        None => match pathname
+            .strip_suffix("/app")
+            .or_else(|| pathname.strip_suffix("/embed"))
+        {
             Some(p) => format!("{p}/"),
             None => "/".to_string(),
         },
@@ -61,6 +65,80 @@ pub fn api_root(pathname: &str) -> String {
         root.insert(0, '/');
     }
     root
+}
+
+/// Whether `pathname` is a server's embed page (`/w/<id>/view/embed/`, docs/embedding.md): the
+/// report alone, opened with the embed token of the page's URL fragment.
+pub fn is_embed(pathname: &str) -> bool {
+    workspace_of(pathname).is_some()
+        && pathname
+            .strip_prefix("/w/")
+            .and_then(|r| r.split_once('/'))
+            .is_some_and(|(_, tail)| tail == "view/embed" || tail.starts_with("view/embed/"))
+}
+
+/// Longest embed token the page accepts from its fragment.
+const MAX_EMBED_TOKEN: usize = 8192;
+
+/// The embed token of the page's URL fragment (`#token=bce_…`, other `&`-separated pairs
+/// ignored): `None` when there is none or it is not shaped like one (`bce_`, then base64url
+/// and one `.`). The fragment never reaches the server or its logs.
+pub fn embed_token(hash: &str) -> Option<String> {
+    let h = hash.strip_prefix('#').unwrap_or(hash);
+    h.split('&').take(16).find_map(|kv| {
+        let t = kv.strip_prefix("token=")?;
+        let body = t.strip_prefix("bce_")?;
+        (t.len() <= MAX_EMBED_TOKEN
+            && body.bytes().filter(|&b| b == b'.').count() == 1
+            && body
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+        .then(|| t.to_string())
+    })
+}
+
+/// Most bytes of an unfinished event the stream reader keeps (the events are small: an inline
+/// snapshot is never sent on the viewer's stream).
+const MAX_PENDING_EVENT: usize = 1 << 20;
+
+/// An event stream read as bytes (`text/event-stream` over `fetch`, for the embed page, whose
+/// token goes in a header `EventSource` cannot send): the events whole, by name and data.
+#[derive(Debug, Default)]
+pub struct EventReader {
+    buf: Vec<u8>,
+}
+
+impl EventReader {
+    /// Takes a chunk; answers the events it completed (`event:` name, `data:` lines joined
+    /// with newlines). Comments and unknown fields are skipped; an event larger than the cap is
+    /// dropped whole.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<(String, String)> {
+        self.buf.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        while let Some(end) = self.buf.windows(2).position(|w| w == b"\n\n") {
+            let block: Vec<u8> = self.buf.drain(..end.saturating_add(2)).collect();
+            let text = String::from_utf8_lossy(&block);
+            let mut name = String::from("message");
+            let mut data: Vec<&str> = Vec::new();
+            for line in text.lines() {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                let (field, value) = line.split_once(':').unwrap_or((line, ""));
+                let value = value.strip_prefix(' ').unwrap_or(value);
+                match field {
+                    "event" => name = value.to_string(),
+                    "data" => data.push(value),
+                    _ => {}
+                }
+            }
+            if !data.is_empty() {
+                out.push((name, data.join("\n")));
+            }
+        }
+        if self.buf.len() > MAX_PENDING_EVENT {
+            self.buf.clear();
+        }
+        out
+    }
 }
 
 /// Whether the page's query asks for the WebGL2 backend (`?webgl`, `?a=1&webgl`).
@@ -483,6 +561,33 @@ mod tests {
         let c = Config::from_meta(|n| (n == "bicraft-control-token").then(|| V.into()));
         assert_eq!(c.control_token.as_deref(), Some(V));
         assert_eq!(Config::from_meta(|_| Some(String::new())), Config::default());
+    }
+
+    #[test]
+    fn the_embed_page_reads_its_token_and_its_events() {
+        assert_eq!(api_root("/w/sales/view/embed/"), "/w/sales/view/");
+        assert_eq!(api_root("/w/sales/view/embed"), "/w/sales/view/");
+        assert!(is_embed("/w/sales/view/embed/"));
+        assert!(!is_embed("/w/sales/view/app/"));
+        assert!(!is_embed("/w/embed/view/app/"));
+        let t = "bce_eyJ2IjoxfQ.c2ln-_";
+        assert_eq!(embed_token(&format!("#token={t}")).as_deref(), Some(t));
+        assert_eq!(embed_token(&format!("#a=1&token={t}")).as_deref(), Some(t));
+        for bad in [
+            "",
+            "#token=",
+            "#token=abc.def",
+            "#token=bce_a.b.c",
+            "#token=bce_a b.c",
+            "#x=bce_a.b",
+        ] {
+            assert_eq!(embed_token(bad), None, "{bad}");
+        }
+        let mut r = EventReader::default();
+        assert!(r.push(b"retry: 1000\n\n: keepalive\n\nevent: snap").is_empty());
+        let got = r.push(b"shot\ndata: {\"a\":1}\n\nevent: snapshot\ndata: x\n");
+        assert_eq!(got, vec![("snapshot".to_string(), "{\"a\":1}".to_string())]);
+        assert_eq!(r.push(b"\n").len(), 1);
     }
 
     #[test]

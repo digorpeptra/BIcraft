@@ -56,6 +56,9 @@
 //!                                                           # graceful drain on SIGTERM / Ctrl+C
 //! bicraft-cli serve token create --name NAME [--role R]... [--group G]...  # a new API token (hash entry)
 //! bicraft-cli serve token hash                             # hash entry of a token read on stdin
+//! bicraft-cli serve token embed --secret-file F --workspace W --file PATH [--ttl SECS] [--role R]... [--user U]
+//!                                                           # an embed token (docs/embedding.md)
+//! bicraft-cli serve token embed-secret                     # a new embed secret
 //! bicraft-cli controller --config F [--listen ADDR] [--kube-api URL] [--namespace NS] [--admin SUBJECT]...
 //!                    [--interval SECS] [--shutdown-grace SECS] [auth flags of serve]
 //!                                                           # Kubernetes workspace controller + gateway
@@ -188,6 +191,7 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
                          [--api-tokens FILE] [--trusted-proxy CIDR]... [--proxy-user-header H]
                          [--proxy-email-header H] [--proxy-groups-header H] [--proxy-cert-header H]
                          [--require-bound-tokens] [--grant SUBJECT=WORKSPACES]... [--reader-grant SUBJECT=WORKSPACES]...
+                         [--embed-origin ORIGIN]... [--embed-secret-file FILE]
                          [--tls-cert FILE --tls-key FILE [--tls-client-ca FILE [--tls-client-crl FILE]... [--tls-client-ocsp off|prefer|require] [--tls-require-client-cert]] [--metrics-tls]]
                          [--max-upload-bytes N] [--shutdown-grace SECS] [--idle-timeout SECS]
                          [--ready-memory-percent P] [--drain-on-stdin-close]
@@ -205,6 +209,9 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
                          docs/web-deployment.md)
        bicraft-cli serve token create --name NAME [--role ROLE]... [--group GROUP]...
        bicraft-cli serve token hash   (reads a token on stdin, prints its tokens-file entry)
+       bicraft-cli serve token embed --secret-file FILE --workspace ID --file PATH [--ttl SECS] [--role ROLE]... [--user NAME]
+                         (a short-lived embed token for one report, reader access: docs/embedding.md)
+       bicraft-cli serve token embed-secret   (a new random secret for --embed-secret-file)
        bicraft-cli controller --config FILE [--listen 127.0.0.1:7979] [--kube-api URL] [--namespace NS]
                          [--admin SUBJECT]... [--interval SECS] [--shutdown-grace SECS] [auth flags of serve]
                          (the Kubernetes workspace controller: reconciles BicraftWorkspace resources, gateway

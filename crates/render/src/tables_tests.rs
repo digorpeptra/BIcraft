@@ -1339,3 +1339,150 @@ fn a_field_value_icon_is_drawn_before_a_text_cell() {
         "a matrix value took the icon"
     );
 }
+
+/// A table in the Fluent 2 base theme takes the geometry Power BI Desktop 2.160.1233.0 drew
+/// (tests/desktop/fluent2_parts.json): the action band and its Filter button over the grid,
+/// a regular-weight header with a rule under it, 27 px rows without rules, a bold total one pixel
+/// taller under a rule.
+#[test]
+fn a_fluent2_table_takes_desktops_rows_header_and_total() {
+    let rec: Value = serde_json::from_str(include_str!("../tests/desktop/fluent2_parts.json")).unwrap();
+    let t = &rec["table"];
+    let num = |v: &Value| v.as_f64().unwrap() as f32;
+    let rows: Vec<Value> = ["East", "North", "South"]
+        .iter()
+        .map(|r| json!([r, 10.0]))
+        .collect();
+    let v = json!({"name": "t", "type": "tableEx", "x": 0, "y": 0, "width": 400, "height": 240, "title": "",
+        "format": {"title": {"show": false}, "table": {"font_size": 10.5, "header": {"bold": false}}},
+        "data": {"status": "ok", "rows": rows, "totals": [null, 30.0], "columns": [
+            {"name": "Region", "role": "Values", "kind": "column", "data_type": "string"},
+            {"name": "Sum", "role": "Values", "kind": "measure", "data_type": "double"}]}});
+    let mut theme = theme();
+    theme["fluent2"] = json!(true);
+    let (pm, runs) = render(v, theme);
+    let at = |s: &str| {
+        runs.iter()
+            .find(|r| r.text == s)
+            .unwrap_or_else(|| panic!("{s}: {runs:?}"))
+    };
+    let (head, first, second, last, total) =
+        (at("Region"), at("East"), at("North"), at("South"), at("Total"));
+    // the band's Filter button above the grid, at the visual's right
+    let filter = at("Filter (0)");
+    assert!(filter.y < head.y && filter.x > 200.0, "{filter:?} {head:?}");
+    assert!(head.y > num(&t["action_band"]["height"]), "{head:?}");
+    // rows at Desktop's pitch, the total one pixel lower, header regular and total bold
+    let row = num(&t["row"]["height"]);
+    assert!((second.y - first.y - row).abs() < 0.6, "{first:?} {second:?}");
+    let total_gap = num(&t["total"]["height"]);
+    assert!((total.y - last.y - total_gap).abs() < 0.6, "{last:?} {total:?}");
+    assert_eq!(
+        u32::from(head.weight),
+        t["header"]["weight"].as_u64().unwrap() as u32
+    );
+    assert_eq!(
+        u32::from(total.weight),
+        t["total"]["weight"].as_u64().unwrap() as u32
+    );
+    // a dark rule between the header and the first row, none between two rows
+    let x = (head.x + 2.0) as u32;
+    let dark = |y0: f32, y1: f32| {
+        ((y0 as u32)..(y1 as u32)).any(|y| pm.pixel(x, y).is_some_and(|p| p.red() < 90 && p.alpha() > 200))
+    };
+    assert!(dark(head.y + head.h, first.y), "no rule under the header");
+    assert!(!dark(first.y + first.h, second.y), "a rule between rows");
+}
+
+/// The action band of a Fluent 2 table and matrix as Power BI Desktop 2.161.732.0 drew it
+/// (tests/desktop/fluent2_parts.json, `action_buttons`): Filter counts the visual's own filters
+/// that hold a condition, Sort (tables only, left of Filter) the fields it is sorted by; a matrix
+/// has the band too; a title shares the band's line and the grid stays where it was.
+#[test]
+fn a_fluent2_band_counts_the_visuals_filters_and_sorts() {
+    use crate::canvas::TextRun;
+    let rec: Value = serde_json::from_str(include_str!("../tests/desktop/fluent2_parts.json")).unwrap();
+    let ab = &rec["action_buttons"];
+    let mut theme = theme();
+    theme["fluent2"] = json!(true);
+    let columns = json!([
+        {"name": "Region", "role": "Values", "kind": "column", "data_type": "string"},
+        {"name": "Sum", "role": "Values", "kind": "measure", "data_type": "double"}]);
+    // the padding the Fluent 2 base theme gives every visual (crates/engine/src/theme_fluent2.rs)
+    let padding = json!({"top": 14, "bottom": 16, "left": 16, "right": 16});
+    let visual = |ty: &str, title: Value, filters: Value, sort: Value| {
+        json!({"name": "t", "type": ty, "x": 0, "y": 0, "width": 400, "height": 240, "title": "",
+            "format": {"title": title, "padding": padding,
+                "table": {"font_size": 10.5, "header": {"bold": false}}},
+            "filters": filters, "sort": sort,
+            "data": {"status": "ok", "rows": [["East", 10.0], ["North", 20.0]], "columns": columns}})
+    };
+    let card = |ty: &str| json!({"field": "Reg[Region]", "type": ty});
+    let filters = json!([card("basic"), card("advanced"), card("none")]);
+    let sort = json!([{"field": "Reg[Region]", "descending": false}]);
+    let shown = |case: &str| -> u64 {
+        let list = ab["filter_count"].as_array().unwrap().iter();
+        let e = list
+            .chain(ab["sort_count"].as_array().unwrap())
+            .find(|e| e["case"] == case)
+            .unwrap();
+        e["shown"].as_u64().unwrap()
+    };
+    let (_, runs) = render(
+        visual("tableEx", json!({"show": false}), filters.clone(), sort.clone()),
+        theme.clone(),
+    );
+    let at = |runs: &[TextRun], s: &str| -> TextRun {
+        runs.iter()
+            .find(|r| r.text == s)
+            .cloned()
+            .unwrap_or_else(|| panic!("{s}: {runs:?}"))
+    };
+    let filter = at(
+        &runs,
+        &format!("Filter ({})", shown("visual-level filters on two fields")),
+    );
+    let sorted = at(
+        &runs,
+        &format!("Sort ({})", shown("after sorting by one column header")),
+    );
+    assert!(
+        sorted.x + sorted.w < filter.x && (sorted.y - filter.y).abs() < 0.5,
+        "{sorted:?} {filter:?}"
+    );
+    assert_eq!(ab["table"], json!(["filter", "sort"]));
+    let head = at(&runs, "Region");
+
+    // a matrix: the band with the Filter button alone
+    let mut mv = visual("pivotTable", json!({"show": false}), json!([]), json!([]));
+    mv["data"]["columns"][0]["role"] = json!("Rows");
+    let (_, mruns) = render(mv, theme.clone());
+    assert_eq!(ab["matrix"], json!(["filter"]));
+    at(&mruns, &format!("Filter ({})", shown("no filter")));
+    assert!(!mruns.iter().any(|r| r.text.starts_with("Sort")), "{mruns:?}");
+    assert!(
+        at(&mruns, "Region").y > filter.y + 20.0,
+        "the matrix grid under the band"
+    );
+
+    // a title on the band's line, the grid in its place
+    let mut titled = visual("tableEx", json!({"show": true}), json!([]), json!([]));
+    titled["title"] = json!("Titled table");
+    let (_, truns) = render(titled, theme);
+    let (title, button) = (
+        at(&truns, "Titled table"),
+        at(&truns, &format!("Filter ({})", shown("no filter"))),
+    );
+    let centre = |r: &TextRun| r.y + r.h / 2.0;
+    let want = ab["title_centre_px"].as_f64().unwrap() as f32;
+    assert!((centre(&title) - want).abs() < 2.0, "{title:?}");
+    assert!(
+        (centre(&title) - centre(&button)).abs() < 2.0,
+        "{title:?} {button:?}"
+    );
+    assert!(title.x + title.w < button.x, "{title:?} {button:?}");
+    assert!(
+        (at(&truns, "Region").y - head.y).abs() < 0.5,
+        "the grid moved under a title"
+    );
+}

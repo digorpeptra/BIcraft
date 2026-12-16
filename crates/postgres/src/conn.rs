@@ -57,7 +57,8 @@ impl Vertica {
     }
 }
 
-enum Inner {
+/// The connection's stream, plain or inside TLS (Netezza's connection uses it too).
+pub(crate) enum Inner {
     Plain(Timed<TcpStream>),
     Tls(Box<StreamOwned<ClientConnection, Timed<TcpStream>>>),
 }
@@ -73,7 +74,7 @@ impl Read for Inner {
 
 impl Inner {
     /// The socket under the connection.
-    fn tcp(&self) -> &TcpStream {
+    pub(crate) fn tcp(&self) -> &TcpStream {
         match self {
             Inner::Plain(s) => s.get_ref(),
             Inner::Tls(s) => s.sock.get_ref(),
@@ -81,7 +82,7 @@ impl Inner {
     }
 
     /// The socket's statement clock.
-    fn timed(&mut self) -> &mut Timed<TcpStream> {
+    pub(crate) fn timed(&mut self) -> &mut Timed<TcpStream> {
         match self {
             Inner::Plain(s) => s,
             Inner::Tls(s) => &mut s.sock,

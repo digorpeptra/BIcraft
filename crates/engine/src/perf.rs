@@ -269,7 +269,7 @@ pub(crate) fn perf_refresh(s: &mut Session, p: &Value) -> Result<Value, String> 
         return Err("the session has no report".into());
     };
     // the visuals as the viewer evaluates them: under its slicer selections and cross-filters
-    let effective = s.interactions.effective(base);
+    let effective = crate::interact::effective_shown(s, &s.interactions, base);
     let report = effective.as_ref().map_or(base, |e| &e.data);
     let pg = match page {
         Some(name) => report

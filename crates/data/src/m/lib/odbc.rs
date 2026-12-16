@@ -1,7 +1,12 @@
-//! `Odbc.DataSource` and `Odbc.Query` over a SQLite database file: when the connection string
-//! names a SQLite ODBC driver (`sources::SQLITE_DRIVERS`), BIcraft reads the file itself with
-//! `bicraft-sqlite`, no driver needed (docs/formats/sqlite.md, *As a data source*). Any other
-//! ODBC connection reads a database BIcraft never opens: it raises the external-source error.
+//! `Odbc.DataSource` and `Odbc.Query`: over a SQLite database file when the connection string
+//! names a SQLite ODBC driver (`sources::SQLITE_DRIVERS`), which BIcraft reads itself with
+//! `bicraft-sqlite`, no driver needed (docs/formats/sqlite.md, *As a data source*); over a
+//! DuckDB database file when it names DuckDB's driver, read by [`super::duckdb`]; through
+//! BIcraft's own SQL Server, PostgreSQL, MySQL, MariaDB, Snowflake, ClickHouse, Databricks,
+//! Spark, Db2, Impala, Hive LLAP, Informix, Exasol, Vertica or SAP HANA connector when it names
+//! one of their drivers (`odbc_drivers`,
+//! docs/formats/odbc.md). Any other ODBC connection reads a database BIcraft
+//! never opens: it raises the external-source error, naming the DSN or driver.
 //!
 //! Role: load sqlite connector
 //!
@@ -14,11 +19,12 @@ use std::rc::Rc;
 
 use bicraft_sqlite::{Affinity, ColumnInfo, Database, Error as SqlError};
 
-use super::files::{external_error, file_contents, file_to_stream};
+use super::files::{file_contents, file_to_stream};
 use super::misc::binary;
 use super::table::{col, make};
 use super::{Builtin, arg, b, conv_err};
-use crate::m::sources::{connection_pairs, is_sqlite_driver, sqlite_file_of};
+use crate::m::odbc_drivers::{self, Family, Param, Reach, Statement, Target};
+use crate::m::sources::{duckdb_file_of, is_duckdb_driver, is_sqlite_driver, sqlite_file_of};
 use crate::m::value::{Facet, Flow, Kind, LazyTable, MType, Num, Res, Table, Value, err, fatal, unsupported};
 
 pub(crate) static FUNCS: &[Builtin] = &[
@@ -26,42 +32,180 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Odbc.Query", 2, 3, odbc_query),
 ];
 
-/// The `key=value` pairs of a connection string, or of a connection record (text values).
+/// The `key=value` pairs of a connection string, or of a connection record (text or number
+/// values, as Learn documents the record form).
 fn pairs_of(v: &Value) -> Res<Vec<(String, String)>> {
     match v {
-        Value::Text(t) => Ok(connection_pairs(t)),
-        Value::Record(r) => {
-            let mut out = Vec::with_capacity(r.values.len());
-            for (name, value) in r.names.iter().zip(&r.values) {
-                match value {
-                    Value::Text(t) => out.push((name.to_string(), t.to_string())),
-                    other => return conv_err(other, "Text"),
-                }
-            }
-            Ok(out)
-        }
+        Value::Text(t) => match odbc_drivers::parse(t) {
+            Ok(p) => Ok(p),
+            Err(e) => err("DataSource.Error", format!("{e}.")),
+        },
+        Value::Record(r) => record_pairs(r),
         other => conv_err(other, "Text"),
     }
 }
 
-/// The SQLite file the connection names; any other driver is an external source.
-fn sqlite_path(function: &str, connection: &Value) -> Res<String> {
-    let pairs = pairs_of(connection)?;
-    if let Some(path) = sqlite_file_of(&pairs) {
-        return Ok(path);
+/// The properties of a connection record: its fields, text or numbers (the record form Learn
+/// documents for `Odbc.DataSource` and `OleDb.DataSource`).
+pub(super) fn record_pairs(r: &crate::m::value::Record) -> Res<Vec<(String, String)>> {
+    let mut out = Vec::with_capacity(r.values.len());
+    for (name, value) in r.names.iter().zip(&r.values) {
+        match value {
+            Value::Text(t) => out.push((name.to_string(), t.to_string())),
+            Value::Number(n) => out.push((name.to_string(), n.f().to_string())),
+            other => return conv_err(other, "Text"),
+        }
     }
-    let sqlite = pairs
-        .iter()
-        .rev()
-        .find(|(k, _)| k.eq_ignore_ascii_case("driver"))
-        .is_some_and(|(_, d)| is_sqlite_driver(d));
-    if sqlite {
+    Ok(out)
+}
+
+/// What a connection string reaches.
+enum Conn {
+    /// A SQLite database file.
+    Sqlite(String),
+    /// A DuckDB database file.
+    Duckdb(String),
+    /// A database of a driver BIcraft stands in for.
+    Mapped(Target),
+}
+
+/// The SQLite file or the connector call the connection names; a DSN or any other driver is an
+/// external source, refused with its name.
+fn connection(function: &str, pairs: Vec<(String, String)>) -> Res<Conn> {
+    if let Some(path) = sqlite_file_of(&pairs) {
+        return Ok(Conn::Sqlite(path));
+    }
+    if odbc_drivers::get(&pairs, "driver").is_some_and(is_sqlite_driver) {
         return err(
             "DataSource.Error",
             "The SQLite connection string names no database file (database=…).",
         );
     }
-    fatal(external_error(function, "a database or analytical server"))
+    if let Some(path) = duckdb_file_of(&pairs) {
+        return Ok(Conn::Duckdb(path));
+    }
+    if odbc_drivers::get(&pairs, "driver").is_some_and(is_duckdb_driver) {
+        return err(
+            "DataSource.Error",
+            "The DuckDB connection string names no database file (database=…; BIcraft reads no \
+             in-memory database).",
+        );
+    }
+    match odbc_drivers::reach(&pairs) {
+        Ok(Reach::Mapped(t)) => Ok(Conn::Mapped(t)),
+        Ok(Reach::External(why)) => fatal(crate::Error::ExternalSource(format!(
+            "`{function}`: {why} (the query is kept as written)"
+        ))),
+        Err(why) => unsupported(format!("`{function}`: {why}")),
+    }
+}
+
+/// The options of an ODBC (or OLE DB) call over a mapped driver forwarded to its connector's
+/// function (`ConnectionTimeout`, `CommandTimeout`, and `HierarchicalNavigation` for SQL Server);
+/// those that change nothing here
+/// (`CreateNavigationProperties`; `SqlCompatibleWindowsAuth`, which shapes a Windows sign-in
+/// BIcraft does not make) are dropped, any other is refused.
+fn mapped_options(function: &str, v: &Value, t: &Target) -> Res<Vec<(Rc<str>, Value)>> {
+    let r = match v {
+        Value::Null => return Ok(Vec::new()),
+        Value::Record(r) => r,
+        other => return conv_err(other, "Record"),
+    };
+    let navigation = function.ends_with(".DataSource");
+    let mut out = Vec::new();
+    for (name, value) in r.names.iter().zip(&r.values) {
+        let value = value.clone().check()?;
+        match &**name {
+            "ConnectionTimeout" | "CommandTimeout" if t.takes_options => out.push((Rc::clone(name), value)),
+            "SqlCompatibleWindowsAuth" => {}
+            "CreateNavigationProperties" if navigation => {}
+            "HierarchicalNavigation" if navigation && t.family == Family::SqlServer => {
+                out.push((Rc::clone(name), value));
+            }
+            "HierarchicalNavigation"
+                if navigation && matches!(value, Value::Logical(false) | Value::Null) => {}
+            n => {
+                return unsupported(format!(
+                    "`{function}` option `{n}` over BIcraft's {} connector",
+                    t.kind
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The node the connector call a mapped driver stands for reaches: the navigation root of
+/// `Sql.Database`, `PostgreSQL.Database`, `Snowflake.Databases`, … with the arguments the
+/// connection string names, under that connector's credentials and privacy level, then the
+/// database and schema the string names ([`Target::path`]). `query` is the statement of
+/// `Odbc.Query` when it runs as the function's `Query` option. Without the connector allowed,
+/// the database is an external source, as the function's own call would be.
+fn open_mapped(
+    interp: &mut crate::m::eval::Interp,
+    function: &str,
+    t: &Target,
+    mut options: Vec<(Rc<str>, Value)>,
+    query: Option<&str>,
+) -> Res<Value> {
+    if interp.connector(t.function).is_none() {
+        return fatal(crate::Error::ExternalSource(format!(
+            "`{function}` reaches its database through BIcraft's {} connector, which this \
+             evaluation does not allow (allow_connectors: [\"{}\"]); the query is kept as written",
+            t.kind, t.kind
+        )));
+    }
+    let mut args = vec![Value::text(t.server.as_str())];
+    for p in &t.args {
+        args.push(match p {
+            Param::Text(s) => Value::text(s.as_str()),
+            Param::Number(n) => Value::Number(Num::int(i128::from(*n))),
+            Param::Null => Value::Null,
+        });
+    }
+    for (name, value) in &t.options {
+        options.push((Rc::from(*name), Value::text(value.as_str())));
+    }
+    if let Some(q) = query {
+        options.push((Rc::from("Query"), Value::text(q)));
+    }
+    if !options.is_empty() {
+        if !t.takes_options {
+            return unsupported(format!(
+                "`{function}` options with the {} ODBC driver ({} takes none)",
+                t.kind, t.function
+            ));
+        }
+        args.push(Value::Record(Rc::new(crate::m::value::Record::new(options))));
+    }
+    let mut node = crate::m::remote::open(interp, t.function, &args)?;
+    for (name, kind) in &t.path {
+        let Value::Remote(r) = &node else {
+            return conv_err(&node, "Table");
+        };
+        let key = crate::m::value::Record::new(vec![
+            (Rc::from("Name"), Value::text(name.as_str())),
+            (Rc::from("Kind"), Value::text(*kind)),
+        ]);
+        let data = crate::m::remote::lookup(interp, r, &key)?.and_then(|row| match row {
+            Value::Record(row) => row.get("Data").cloned(),
+            _ => None,
+        });
+        node = match data {
+            Some(d) => d,
+            None => {
+                return err(
+                    "DataSource.Error",
+                    format!(
+                        "The {} ODBC connection string names the {} `{name}`, which the server does not list.",
+                        t.kind,
+                        kind.to_ascii_lowercase()
+                    ),
+                );
+            }
+        };
+    }
+    Ok(node)
 }
 
 /// Accepts the options record when it holds only `allowed` options with logical values.
@@ -271,22 +415,35 @@ fn sql_tokens(sql: &str) -> Option<Vec<(bool, String)>> {
 /// The table of `SELECT * FROM <table>` (the name may be quoted and prefixed by `main.`; one
 /// trailing `;`), from the tokens of a statement.
 fn select_star(t: &[(bool, String)]) -> Option<String> {
+    match select_star_in(t)? {
+        (Some(schema), _) if !schema.eq_ignore_ascii_case("main") => None,
+        (_, name) => Some(name),
+    }
+}
+
+/// The schema (when named) and table of `SELECT * FROM [<schema>.]<table>` (names may be
+/// quoted; one trailing `;`), from the tokens of a statement.
+fn select_star_in(t: &[(bool, String)]) -> Option<(Option<String>, String)> {
     let kw = |i: usize, w: &str| t.get(i).is_some_and(|(q, s)| !q && s.eq_ignore_ascii_case(w));
     if !(kw(0, "SELECT") && kw(1, "*") && kw(2, "FROM")) {
         return None;
     }
+    let is_name =
+        |quoted: bool, name: &str| quoted || name.starts_with(|c: char| c.is_alphanumeric() || c == '_');
     let mut rest = t.get(3..)?;
-    if let [(_, schema), (false, dot), tail @ ..] = rest
+    let mut schema = None;
+    if let [(quoted, s), (false, dot), tail @ ..] = rest
         && dot == "."
-        && schema.eq_ignore_ascii_case("main")
+        && is_name(*quoted, s)
     {
+        schema = Some(s.clone());
         rest = tail;
     }
     let ((quoted, name), tail) = rest.split_first()?;
-    let is_name = *quoted || name.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+    let is_name = is_name(*quoted, name);
     match tail {
-        [] if is_name => Some(name.clone()),
-        [(false, semi)] if is_name && semi == ";" => Some(name.clone()),
+        [] if is_name => Some((schema, name.clone())),
+        [(false, semi)] if is_name && semi == ";" => Some((schema, name.clone())),
         _ => None,
     }
 }
@@ -322,10 +479,26 @@ fn view_error(name: &str) -> Value {
 /// writes it, `Source{[Name=…,Kind="Table"]}[Data]`. Each `Data` is read the first time it is
 /// used. SQLite's own tables (`sqlite_…`) are left out.
 fn odbc_data_source(interp: &mut crate::m::eval::Interp, a: &[Value]) -> Res<Value> {
-    let path = sqlite_path("Odbc.DataSource", arg(a, 0))?;
+    let pairs = pairs_of(arg(a, 0))?;
+    run_source(interp, "Odbc.DataSource", pairs, arg(a, 1))
+}
+
+/// The navigation table of an ODBC connection's attributes, for `function` (`Odbc.DataSource`,
+/// or `OleDb.DataSource` through the provider for ODBC).
+pub(super) fn run_source(
+    interp: &mut crate::m::eval::Interp,
+    function: &str,
+    pairs: Vec<(String, String)>,
+    options: &Value,
+) -> Res<Value> {
+    let path = match connection(function, pairs)? {
+        Conn::Sqlite(path) => path,
+        Conn::Duckdb(path) => return super::duckdb::source(interp, function, &path, options),
+        Conn::Mapped(t) => return mapped_source(interp, function, &t, options),
+    };
     check_options(
-        "Odbc.DataSource",
-        arg(a, 1),
+        function,
+        options,
         &["HierarchicalNavigation", "CreateNavigationProperties"],
     )?;
     let db = Rc::new(open(interp, &path)?);
@@ -363,6 +536,25 @@ fn odbc_data_source(interp: &mut crate::m::eval::Interp, a: &[Value]) -> Res<Val
     )
 }
 
+/// The navigation root of a mapped connector call, for `function`; `OleDb.DataSource` over SQL
+/// Server navigates hierarchically unless its options say otherwise (Learn documents
+/// `HierarchicalNavigation` true by default for it, false for `Odbc.DataSource`).
+pub(super) fn mapped_source(
+    interp: &mut crate::m::eval::Interp,
+    function: &str,
+    t: &Target,
+    options: &Value,
+) -> Res<Value> {
+    let mut options = mapped_options(function, options, t)?;
+    if function == "OleDb.DataSource"
+        && t.family == Family::SqlServer
+        && !options.iter().any(|(n, _)| &**n == "HierarchicalNavigation")
+    {
+        options.push((Rc::from("HierarchicalNavigation"), Value::Logical(true)));
+    }
+    open_mapped(interp, function, t, options, None)
+}
+
 fn lazy(db: &Rc<Database>, table: String) -> Value {
     let db = Rc::clone(db);
     Value::Lazy(Rc::new(LazyTable::new(Box::new(move |interp| {
@@ -373,20 +565,64 @@ fn lazy(db: &Rc<Database>, table: String) -> Value {
 /// `Odbc.Query(connectionString, query, options)` with a SQLite driver: runs only
 /// `SELECT * FROM <table>` (BIcraft has no SQL engine); any other query is refused.
 fn odbc_query(interp: &mut crate::m::eval::Interp, a: &[Value]) -> Res<Value> {
-    let path = sqlite_path("Odbc.Query", arg(a, 0))?;
-    let query = match arg(a, 1) {
+    let pairs = pairs_of(arg(a, 0))?;
+    run_query(interp, "Odbc.Query", pairs, arg(a, 1), arg(a, 2))
+}
+
+/// A statement over an ODBC connection's attributes, for `function` (`Odbc.Query`, or the OLE DB
+/// functions through the provider for ODBC).
+pub(super) fn run_query(
+    interp: &mut crate::m::eval::Interp,
+    function: &str,
+    pairs: Vec<(String, String)>,
+    query: &Value,
+    options: &Value,
+) -> Res<Value> {
+    let conn = connection(function, pairs)?;
+    let query = match query {
         Value::Text(q) => q.to_string(),
         other => return conv_err(other, "Text"),
     };
-    check_options("Odbc.Query", arg(a, 2), &[])?;
+    let path = match conn {
+        Conn::Sqlite(path) => path,
+        Conn::Duckdb(path) => {
+            let table = sql_tokens(&query).and_then(|t| select_star_in(&t));
+            return super::duckdb::query(interp, function, &path, table, options);
+        }
+        Conn::Mapped(t) => return mapped_query(interp, function, &t, &query, options),
+    };
+    check_options(function, options, &[])?;
     let Some(table) = sql_tokens(&query).and_then(|t| select_star(&t)) else {
-        return unsupported(
-            "`Odbc.Query` over a SQLite file runs only `SELECT * FROM <table>` (BIcraft has no SQL \
-             engine); load the table with Odbc.DataSource and shape it in Power Query",
-        );
+        return unsupported(format!(
+            "`{function}` over a SQLite file runs only `SELECT * FROM <table>` (BIcraft has no SQL \
+             engine); load the table with Odbc.DataSource and shape it in Power Query"
+        ));
     };
     let db = open(interp, &path)?;
     Ok(Value::Table(read_table(interp, &db, &table)?))
+}
+
+/// A statement over a mapped connector call, for `function`: as `Value.NativeQuery` over its
+/// node, or as its function's `Query` option, or refused with the reason.
+pub(super) fn mapped_query(
+    interp: &mut crate::m::eval::Interp,
+    function: &str,
+    t: &Target,
+    query: &str,
+    options: &Value,
+) -> Res<Value> {
+    let options = mapped_options(function, options, t)?;
+    match &t.statement {
+        Statement::Refused(why) => unsupported(format!("`{function}`: {why}")),
+        Statement::QueryOption => open_mapped(interp, function, t, options, Some(query)),
+        Statement::Native => {
+            let node = open_mapped(interp, function, t, options, None)?;
+            let Value::Remote(r) = &node else {
+                return conv_err(&node, "Table");
+            };
+            crate::m::remote::native_query(interp, r, &[node.clone(), Value::text(query)])
+        }
+    }
 }
 
 #[cfg(test)]

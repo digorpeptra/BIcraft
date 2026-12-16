@@ -1,0 +1,1369 @@
+[
+ {
+  "page": 0,
+  "page_name": "Columns and bars",
+  "type": "Clustered column, Total by Region",
+  "name": "fbf659a23734e8d35bd1",
+  "visual_type": "clusteredColumnChart",
+  "x": 20,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 0,
+  "page_name": "Columns and bars",
+  "type": "Stacked column, Total by Region and Category",
+  "name": "7d5aae57ce406cac188d",
+  "visual_type": "columnChart",
+  "x": 440,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "Bikes"
+  ]
+ },
+ {
+  "page": 0,
+  "page_name": "Columns and bars",
+  "type": "100% stacked column, Total by Region and Category",
+  "name": "ee4bcc317e168b08f4c9",
+  "visual_type": "hundredPercentStackedColumnChart",
+  "x": 860,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "Bikes"
+  ]
+ },
+ {
+  "page": 0,
+  "page_name": "Columns and bars",
+  "type": "Clustered bar, Total and Cost Total by Region",
+  "name": "7eae6bf35bb1460c8a41",
+  "visual_type": "clusteredBarChart",
+  "x": 20,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 0,
+  "page_name": "Columns and bars",
+  "type": "Stacked bar, Total by Region and Category",
+  "name": "a0932c52178190a20762",
+  "visual_type": "barChart",
+  "x": 440,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "Bikes"
+  ]
+ },
+ {
+  "page": 0,
+  "page_name": "Columns and bars",
+  "type": "100% stacked bar, Total by Region and Category",
+  "name": "3b97e42e1d407dae37ae",
+  "visual_type": "hundredPercentStackedBarChart",
+  "x": 860,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "Bikes"
+  ]
+ },
+ {
+  "page": 1,
+  "page_name": "Lines and areas",
+  "type": "Line, Total and Cost Total by Date",
+  "name": "d78e754838f6761a1e58",
+  "visual_type": "lineChart",
+  "x": 20,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "Total"
+  ]
+ },
+ {
+  "page": 1,
+  "page_name": "Lines and areas",
+  "type": "Area, Total by Date",
+  "name": "cb0d30743337ef24bac7",
+  "visual_type": "areaChart",
+  "x": 440,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "Total"
+  ]
+ },
+ {
+  "page": 1,
+  "page_name": "Lines and areas",
+  "type": "Stacked area, Total by Date and Category",
+  "name": "1fb2ea1ab67ab5d94643",
+  "visual_type": "stackedAreaChart",
+  "x": 860,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 1,
+  "page_name": "Lines and areas",
+  "type": "100% stacked area, Total by Date and Category",
+  "name": "a735fac5ae1b080756d1",
+  "visual_type": "hundredPercentStackedAreaChart",
+  "x": 20,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 1,
+  "page_name": "Lines and areas",
+  "type": "Line and clustered column, Total and Margin % by Region",
+  "name": "744e7b2ebef637254ea7",
+  "visual_type": "lineClusteredColumnComboChart",
+  "x": 440,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 1,
+  "page_name": "Lines and areas",
+  "type": "Line and stacked column, Total by Category and Units",
+  "name": "4f26d5824c1181cf5e9f",
+  "visual_type": "lineStackedColumnComboChart",
+  "x": 860,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 2,
+  "page_name": "Ribbon waterfall funnel scatter",
+  "type": "Ribbon, Total by Region and Category",
+  "name": "ae4050d27be2e02d19ae",
+  "visual_type": "ribbonChart",
+  "x": 20,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "Bikes"
+  ]
+ },
+ {
+  "page": 2,
+  "page_name": "Ribbon waterfall funnel scatter",
+  "type": "Waterfall, Total by Region",
+  "name": "def73546a0757ae302d7",
+  "visual_type": "waterfallChart",
+  "x": 440,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "Total"
+  ]
+ },
+ {
+  "page": 2,
+  "page_name": "Ribbon waterfall funnel scatter",
+  "type": "Waterfall with breakdown, Total by Region and Category",
+  "name": "a2ab6b03e4b2ffc59cf2",
+  "visual_type": "waterfallChart",
+  "x": 860,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East"
+  ]
+ },
+ {
+  "page": 2,
+  "page_name": "Ribbon waterfall funnel scatter",
+  "type": "Funnel, Total by Region",
+  "name": "6c431758f8a1ae909c1b",
+  "visual_type": "funnel",
+  "x": 20,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 2,
+  "page_name": "Ribbon waterfall funnel scatter",
+  "type": "Scatter, Units and Total by Region",
+  "name": "011d182e31aeb29011d1",
+  "visual_type": "scatterChart",
+  "x": 440,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "Units"
+  ]
+ },
+ {
+  "page": 2,
+  "page_name": "Ribbon waterfall funnel scatter",
+  "type": "Scatter with size, Units, Total and Margin % by Region",
+  "name": "599f22c4b2190f5897c1",
+  "visual_type": "scatterChart",
+  "x": 860,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "Units"
+  ]
+ },
+ {
+  "page": 3,
+  "page_name": "Pie donut treemap",
+  "type": "Pie, Total by Region",
+  "name": "bb3f1dfb556f3761cf6d",
+  "visual_type": "pieChart",
+  "x": 20,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East"
+  ]
+ },
+ {
+  "page": 3,
+  "page_name": "Pie donut treemap",
+  "type": "Donut, Total by Category",
+  "name": "9bdbfc604cac2886657c",
+  "visual_type": "donutChart",
+  "x": 440,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 3,
+  "page_name": "Pie donut treemap",
+  "type": "Treemap, Total by Region",
+  "name": "1428044b7e8308d641ca",
+  "visual_type": "treemap",
+  "x": 860,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "North"
+  ]
+ },
+ {
+  "page": 3,
+  "page_name": "Pie donut treemap",
+  "type": "Treemap with details, Total by Category and Product",
+  "name": "773b38691295e9c54979",
+  "visual_type": "treemap",
+  "x": 20,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 3,
+  "page_name": "Pie donut treemap",
+  "type": "Pie with labels, Total by Category",
+  "name": "7971e0ac95f4100eaffb",
+  "visual_type": "pieChart",
+  "x": 440,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 3,
+  "page_name": "Pie donut treemap",
+  "type": "Donut with legend at the right, Total by Region",
+  "name": "bf08745ae1e8f1ecfe07",
+  "visual_type": "donutChart",
+  "x": 860,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East"
+  ]
+ },
+ {
+  "page": 4,
+  "page_name": "Cards KPI gauge",
+  "type": "Card, Total",
+  "name": "6383948658c02f472894",
+  "visual_type": "card",
+  "x": 20,
+  "y": 20,
+  "width": 300,
+  "height": 160,
+  "expect": [
+   "Total"
+  ]
+ },
+ {
+  "page": 4,
+  "page_name": "Cards KPI gauge",
+  "type": "New card, Total, Units and Margin %",
+  "name": "928c5ff1b0eb1f425d43",
+  "visual_type": "cardVisual",
+  "x": 340,
+  "y": 20,
+  "width": 600,
+  "height": 160,
+  "expect": [
+   "Units"
+  ]
+ },
+ {
+  "page": 4,
+  "page_name": "Cards KPI gauge",
+  "type": "Multi-row card, Region, Total and Units",
+  "name": "5297ddf06303242675ed",
+  "visual_type": "multiRowCard",
+  "x": 960,
+  "y": 20,
+  "width": 300,
+  "height": 330,
+  "expect": [
+   "North"
+  ]
+ },
+ {
+  "page": 4,
+  "page_name": "Cards KPI gauge",
+  "type": "KPI, Total against Goal by Date",
+  "name": "4682d999bfe1f88b6a8c",
+  "visual_type": "kpi",
+  "x": 20,
+  "y": 200,
+  "width": 440,
+  "height": 250,
+  "expect": [
+   "Goal"
+  ]
+ },
+ {
+  "page": 4,
+  "page_name": "Cards KPI gauge",
+  "type": "Gauge, Margin %",
+  "name": "2843feae8bcba2c5388b",
+  "visual_type": "gauge",
+  "x": 480,
+  "y": 200,
+  "width": 460,
+  "height": 250,
+  "expect": [
+   "Margin"
+  ]
+ },
+ {
+  "page": 4,
+  "page_name": "Cards KPI gauge",
+  "type": "Gauge with target, Total and Goal",
+  "name": "d47b0cbecadab6f0472c",
+  "visual_type": "gauge",
+  "x": 20,
+  "y": 470,
+  "width": 440,
+  "height": 230,
+  "expect": [
+   "Total"
+  ]
+ },
+ {
+  "page": 5,
+  "page_name": "Tables and matrices",
+  "type": "Table, Region, Total, Units and Margin %",
+  "name": "5e7bcfee695359335353",
+  "visual_type": "tableEx",
+  "x": 20,
+  "y": 20,
+  "width": 600,
+  "height": 330,
+  "expect": [
+   "Region",
+   "North",
+   "Total"
+  ]
+ },
+ {
+  "page": 5,
+  "page_name": "Tables and matrices",
+  "type": "Matrix, Total by Region and Category",
+  "name": "838a3ca5ad85887ab6c5",
+  "visual_type": "pivotTable",
+  "x": 640,
+  "y": 20,
+  "width": 620,
+  "height": 330,
+  "expect": [
+   "North",
+   "Bikes"
+  ]
+ },
+ {
+  "page": 5,
+  "page_name": "Tables and matrices",
+  "type": "Matrix on the Products hierarchy, expanded, Total and Units",
+  "name": "c8d8b81f08893fc5dd1c",
+  "visual_type": "pivotTable",
+  "x": 20,
+  "y": 370,
+  "width": 600,
+  "height": 330,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 5,
+  "page_name": "Tables and matrices",
+  "type": "Table with totals off, Category and Total",
+  "name": "fd6b146216d8d6188429",
+  "visual_type": "tableEx",
+  "x": 640,
+  "y": 370,
+  "width": 620,
+  "height": 330,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 6,
+  "page_name": "Slicers",
+  "type": "Slicer list, Region",
+  "name": "c03884b2ff032d146729",
+  "visual_type": "slicer",
+  "x": 20,
+  "y": 20,
+  "width": 240,
+  "height": 250,
+  "expect": [
+   "North"
+  ]
+ },
+ {
+  "page": 6,
+  "page_name": "Slicers",
+  "type": "Slicer list with Select all, Category",
+  "name": "b0b8cb3eb5c0eff6f525",
+  "visual_type": "slicer",
+  "x": 280,
+  "y": 20,
+  "width": 240,
+  "height": 200,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 6,
+  "page_name": "Slicers",
+  "type": "Slicer single select, Category",
+  "name": "8e8916cef1c38c780406",
+  "visual_type": "slicer",
+  "x": 540,
+  "y": 20,
+  "width": 240,
+  "height": 200,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 6,
+  "page_name": "Slicers",
+  "type": "Slicer dropdown, Region",
+  "name": "6416615c7a4d09595d41",
+  "visual_type": "slicer",
+  "x": 800,
+  "y": 20,
+  "width": 240,
+  "height": 70,
+  "expect": [
+   "Region"
+  ]
+ },
+ {
+  "page": 6,
+  "page_name": "Slicers",
+  "type": "Slicer between, Qty",
+  "name": "f057629c18e7bb5b9609",
+  "visual_type": "slicer",
+  "x": 800,
+  "y": 110,
+  "width": 300,
+  "height": 120,
+  "expect": [
+   "Qty"
+  ]
+ },
+ {
+  "page": 6,
+  "page_name": "Slicers",
+  "type": "Slicer tiles horizontal, Category",
+  "name": "0cbaec6fe74fbc132079",
+  "visual_type": "slicer",
+  "x": 20,
+  "y": 300,
+  "width": 600,
+  "height": 80,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 6,
+  "page_name": "Slicers",
+  "type": "Slicer between dates, Date",
+  "name": "f40a4423c81d35e581b8",
+  "visual_type": "slicer",
+  "x": 640,
+  "y": 300,
+  "width": 400,
+  "height": 120,
+  "expect": [
+   "Date"
+  ]
+ },
+ {
+  "page": 6,
+  "page_name": "Slicers",
+  "type": "Button slicer, Category",
+  "name": "6aa9ca283c80339dab2b",
+  "visual_type": "advancedSlicerVisual",
+  "x": 20,
+  "y": 420,
+  "width": 600,
+  "height": 160,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 6,
+  "page_name": "Slicers",
+  "type": "List slicer, Region",
+  "name": "0327999c3465996698e1",
+  "visual_type": "listSlicer",
+  "x": 640,
+  "y": 440,
+  "width": 280,
+  "height": 260,
+  "expect": [
+   "North"
+  ]
+ },
+ {
+  "page": 6,
+  "page_name": "Slicers",
+  "type": "Text slicer, Product",
+  "name": "36cefc1f064cd4a7f0e9",
+  "visual_type": "textSlicer",
+  "x": 940,
+  "y": 440,
+  "width": 320,
+  "height": 120,
+  "expect": []
+ },
+ {
+  "page": 7,
+  "page_name": "Text shapes buttons",
+  "type": "Text box, two paragraphs",
+  "name": "6385a29e254607b4fe73",
+  "visual_type": "textbox",
+  "x": 20,
+  "y": 20,
+  "width": 400,
+  "height": 140,
+  "expect": [
+   "Render test report"
+  ]
+ },
+ {
+  "page": 7,
+  "page_name": "Text shapes buttons",
+  "type": "Shape, rectangle",
+  "name": "33162d3805f0095ee591",
+  "visual_type": "shape",
+  "x": 440,
+  "y": 20,
+  "width": 200,
+  "height": 120,
+  "expect": []
+ },
+ {
+  "page": 7,
+  "page_name": "Text shapes buttons",
+  "type": "Shape, oval",
+  "name": "cf0436f87663b5c7f637",
+  "visual_type": "shape",
+  "x": 660,
+  "y": 20,
+  "width": 200,
+  "height": 120,
+  "expect": []
+ },
+ {
+  "page": 7,
+  "page_name": "Text shapes buttons",
+  "type": "Shape, arrow",
+  "name": "418c1f102a118c99593c",
+  "visual_type": "shape",
+  "x": 880,
+  "y": 20,
+  "width": 200,
+  "height": 120,
+  "expect": []
+ },
+ {
+  "page": 7,
+  "page_name": "Text shapes buttons",
+  "type": "Button, right arrow",
+  "name": "c1266c89980e8ba2a0f5",
+  "visual_type": "actionButton",
+  "x": 20,
+  "y": 200,
+  "width": 120,
+  "height": 50,
+  "expect": []
+ },
+ {
+  "page": 7,
+  "page_name": "Text shapes buttons",
+  "type": "Button, back",
+  "name": "476ee2b08fb7079aa653",
+  "visual_type": "actionButton",
+  "x": 160,
+  "y": 200,
+  "width": 120,
+  "height": 50,
+  "expect": []
+ },
+ {
+  "page": 7,
+  "page_name": "Text shapes buttons",
+  "type": "Button, blank with text",
+  "name": "46898cbebdb9c3e18862",
+  "visual_type": "actionButton",
+  "x": 300,
+  "y": 200,
+  "width": 200,
+  "height": 50,
+  "expect": [
+   "Next page"
+  ]
+ },
+ {
+  "page": 7,
+  "page_name": "Text shapes buttons",
+  "type": "Page navigator",
+  "name": "ea6cef7118af8ba900df",
+  "visual_type": "pageNavigator",
+  "x": 20,
+  "y": 300,
+  "width": 1240,
+  "height": 60,
+  "expect": []
+ },
+ {
+  "page": 8,
+  "page_name": "Maps",
+  "type": "Map, Total by Country",
+  "name": "8cca6e98b3519c86acb0",
+  "visual_type": "map",
+  "x": 20,
+  "y": 20,
+  "width": 610,
+  "height": 400,
+  "expect": []
+ },
+ {
+  "page": 8,
+  "page_name": "Maps",
+  "type": "Filled map, Country by Region",
+  "name": "f3f713e3821d070f239b",
+  "visual_type": "filledMap",
+  "x": 650,
+  "y": 20,
+  "width": 610,
+  "height": 400,
+  "expect": []
+ },
+ {
+  "page": 9,
+  "page_name": "Decomposition and influencers",
+  "type": "Decomposition tree, Total by Region and Category",
+  "name": "75110dfe8b65ac94ffa8",
+  "visual_type": "decompositionTreeVisual",
+  "x": 20,
+  "y": 20,
+  "width": 800,
+  "height": 400,
+  "expect": [
+   "Total"
+  ]
+ },
+ {
+  "page": 9,
+  "page_name": "Decomposition and influencers",
+  "type": "Key influencers, Qty by Region and Category",
+  "name": "d02906b3f386d2132151",
+  "visual_type": "keyDriversVisual",
+  "x": 20,
+  "y": 440,
+  "width": 1240,
+  "height": 260,
+  "expect": []
+ },
+ {
+  "page": 10,
+  "page_name": "Titles",
+  "type": "Title automatic",
+  "name": "3fd6d3d6de3a7f86a9d2",
+  "visual_type": "clusteredColumnChart",
+  "x": 20,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 10,
+  "page_name": "Titles",
+  "type": "Title off",
+  "name": "a8b41e80fbb8b4ef87bb",
+  "visual_type": "clusteredColumnChart",
+  "x": 440,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 10,
+  "page_name": "Titles",
+  "type": "Title custom centred bold",
+  "name": "6b9c433ba12ec80ce5b6",
+  "visual_type": "clusteredColumnChart",
+  "x": 860,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "Custom centred title"
+  ]
+ },
+ {
+  "page": 10,
+  "page_name": "Titles",
+  "type": "Title with subtitle",
+  "name": "7a13bd245cd089c084f6",
+  "visual_type": "clusteredColumnChart",
+  "x": 20,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "A subtitle"
+  ]
+ },
+ {
+  "page": 10,
+  "page_name": "Titles",
+  "type": "Title with subtitle and divider",
+  "name": "a382dde81f811b506924",
+  "visual_type": "clusteredColumnChart",
+  "x": 440,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "A subtitle"
+  ]
+ },
+ {
+  "page": 10,
+  "page_name": "Titles",
+  "type": "Title off with subtitle and divider on",
+  "name": "93bbf1f994b7429109d4",
+  "visual_type": "clusteredColumnChart",
+  "x": 860,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 11,
+  "page_name": "Data labels",
+  "type": "Labels inside end, Total and Cost Total by Region",
+  "name": "396146641cafe5d1e650",
+  "visual_type": "clusteredColumnChart",
+  "x": 20,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 11,
+  "page_name": "Data labels",
+  "type": "Labels outside end, Total by Region",
+  "name": "936cb52dbda952418d9d",
+  "visual_type": "clusteredColumnChart",
+  "x": 440,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 11,
+  "page_name": "Data labels",
+  "type": "Labels inside centre, Total by Region",
+  "name": "0cb655979e823bb0324d",
+  "visual_type": "clusteredColumnChart",
+  "x": 860,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 11,
+  "page_name": "Data labels",
+  "type": "Labels inside base, Total by Region",
+  "name": "3b9e1cdbeaa2829ae0b8",
+  "visual_type": "clusteredColumnChart",
+  "x": 20,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 11,
+  "page_name": "Data labels",
+  "type": "Labels on stacked bar, Total by Region and Category",
+  "name": "7f69646b2e79b7cd6935",
+  "visual_type": "barChart",
+  "x": 440,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 11,
+  "page_name": "Data labels",
+  "type": "Labels on line, Total by Date",
+  "name": "56904c5a89dbb09d076a",
+  "visual_type": "lineChart",
+  "x": 860,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "Total"
+  ]
+ },
+ {
+  "page": 12,
+  "page_name": "Axes and gridlines",
+  "type": "Axes default",
+  "name": "a98e7645bc685872bbf9",
+  "visual_type": "clusteredColumnChart",
+  "x": 20,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 12,
+  "page_name": "Axes and gridlines",
+  "type": "X axis off",
+  "name": "c6358256f9c710312292",
+  "visual_type": "clusteredColumnChart",
+  "x": 440,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": []
+ },
+ {
+  "page": 12,
+  "page_name": "Axes and gridlines",
+  "type": "Y axis off",
+  "name": "0e1084cfce6ca36409f5",
+  "visual_type": "clusteredColumnChart",
+  "x": 860,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 12,
+  "page_name": "Axes and gridlines",
+  "type": "Axis titles off, gridlines off",
+  "name": "c4ab955daf51e7d6d42e",
+  "visual_type": "clusteredColumnChart",
+  "x": 20,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 12,
+  "page_name": "Axes and gridlines",
+  "type": "Gridlines dashed, display units thousands",
+  "name": "f11e8af50f7404c0e290",
+  "visual_type": "clusteredColumnChart",
+  "x": 440,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 12,
+  "page_name": "Axes and gridlines",
+  "type": "Y axis from 1000 to 30000, log scale",
+  "name": "f2b322ceca8403de340c",
+  "visual_type": "clusteredColumnChart",
+  "x": 860,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 13,
+  "page_name": "Legends",
+  "type": "Legend top",
+  "name": "56a40c3d55f46f887985",
+  "visual_type": "columnChart",
+  "x": 20,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 13,
+  "page_name": "Legends",
+  "type": "Legend bottom",
+  "name": "6f6842e94e160bf8a421",
+  "visual_type": "columnChart",
+  "x": 440,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 13,
+  "page_name": "Legends",
+  "type": "Legend left",
+  "name": "151e31845c0ac608e4f0",
+  "visual_type": "columnChart",
+  "x": 860,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 13,
+  "page_name": "Legends",
+  "type": "Legend right",
+  "name": "f510a7a51c9811ae7c72",
+  "visual_type": "columnChart",
+  "x": 20,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 13,
+  "page_name": "Legends",
+  "type": "Legend top centre",
+  "name": "96e5cf21dff9e99a377f",
+  "visual_type": "lineChart",
+  "x": 440,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 13,
+  "page_name": "Legends",
+  "type": "Legend off",
+  "name": "a3404c96e932421de249",
+  "visual_type": "columnChart",
+  "x": 860,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 14,
+  "page_name": "Conditional formatting",
+  "type": "Table, background gradient on Total",
+  "name": "8027f6d0cc6d193ab8a5",
+  "visual_type": "tableEx",
+  "x": 20,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "North"
+  ]
+ },
+ {
+  "page": 14,
+  "page_name": "Conditional formatting",
+  "type": "Table, font colour rules on Units",
+  "name": "bbd2bebdc0700457ba24",
+  "visual_type": "tableEx",
+  "x": 440,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "North"
+  ]
+ },
+ {
+  "page": 14,
+  "page_name": "Conditional formatting",
+  "type": "Table, data bars on Total",
+  "name": "8ac3cea73d2fb99ba8bd",
+  "visual_type": "tableEx",
+  "x": 860,
+  "y": 20,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "North"
+  ]
+ },
+ {
+  "page": 14,
+  "page_name": "Conditional formatting",
+  "type": "Table, icons on Margin %",
+  "name": "52f701c8acee5335d8de",
+  "visual_type": "tableEx",
+  "x": 20,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "North"
+  ]
+ },
+ {
+  "page": 14,
+  "page_name": "Conditional formatting",
+  "type": "Column, data colour gradient on Total",
+  "name": "ca159670118a27ec492d",
+  "visual_type": "clusteredColumnChart",
+  "x": 440,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 14,
+  "page_name": "Conditional formatting",
+  "type": "Matrix, background rules on Total",
+  "name": "e0928d9dfdebbf632355",
+  "visual_type": "pivotTable",
+  "x": 860,
+  "y": 370,
+  "width": 400,
+  "height": 330,
+  "expect": [
+   "North"
+  ]
+ },
+ {
+  "page": 15,
+  "page_name": "Small multiples",
+  "type": "Small multiples column, Total by Region per Category",
+  "name": "6a3d684c6b93c839213b",
+  "visual_type": "clusteredColumnChart",
+  "x": 20,
+  "y": 20,
+  "width": 610,
+  "height": 330,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 15,
+  "page_name": "Small multiples",
+  "type": "Small multiples line, Total by Date per Category",
+  "name": "e3634f817f9c2dad9013",
+  "visual_type": "lineChart",
+  "x": 650,
+  "y": 20,
+  "width": 610,
+  "height": 330,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 15,
+  "page_name": "Small multiples",
+  "type": "Small multiples bar, Total by Region per Category, 2 by 2",
+  "name": "00a5b46f19ac15a03ac6",
+  "visual_type": "clusteredBarChart",
+  "x": 20,
+  "y": 370,
+  "width": 1240,
+  "height": 330,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 16,
+  "page_name": "Page 4 by 3",
+  "type": "4:3 page, column Total by Region",
+  "name": "55e47d9a6afd01867956",
+  "visual_type": "clusteredColumnChart",
+  "x": 20,
+  "y": 20,
+  "width": 450,
+  "height": 330,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 16,
+  "page_name": "Page 4 by 3",
+  "type": "4:3 page, table Region and Total",
+  "name": "99cef51a95dd77f7cd13",
+  "visual_type": "tableEx",
+  "x": 490,
+  "y": 20,
+  "width": 450,
+  "height": 330,
+  "expect": [
+   "North"
+  ]
+ },
+ {
+  "page": 16,
+  "page_name": "Page 4 by 3",
+  "type": "4:3 page, line Total by Date",
+  "name": "8b342aa36c67dbce4e3a",
+  "visual_type": "lineChart",
+  "x": 20,
+  "y": 370,
+  "width": 920,
+  "height": 330,
+  "expect": [
+   "Total"
+  ]
+ },
+ {
+  "page": 17,
+  "page_name": "Page letter",
+  "type": "Letter page, bar Total by Region",
+  "name": "045fb96f9516d3d4c6dc",
+  "visual_type": "clusteredBarChart",
+  "x": 20,
+  "y": 20,
+  "width": 776,
+  "height": 400,
+  "expect": [
+   "East",
+   "West"
+  ]
+ },
+ {
+  "page": 17,
+  "page_name": "Page letter",
+  "type": "Letter page, matrix Total by Region and Category",
+  "name": "19088f88f96c49578d62",
+  "visual_type": "pivotTable",
+  "x": 20,
+  "y": 440,
+  "width": 776,
+  "height": 400,
+  "expect": [
+   "North"
+  ]
+ },
+ {
+  "page": 17,
+  "page_name": "Page letter",
+  "type": "Letter page, card Total",
+  "name": "cf762e6f1463732e1133",
+  "visual_type": "card",
+  "x": 20,
+  "y": 860,
+  "width": 776,
+  "height": 176,
+  "expect": [
+   "Total"
+  ]
+ },
+ {
+  "page": 18,
+  "page_name": "Page custom tall",
+  "type": "Tall page, column Total by Category",
+  "name": "81fcfdceb3141d4e0357",
+  "visual_type": "clusteredColumnChart",
+  "x": 20,
+  "y": 20,
+  "width": 560,
+  "height": 420,
+  "expect": [
+   "Bikes"
+  ]
+ },
+ {
+  "page": 18,
+  "page_name": "Page custom tall",
+  "type": "Tall page, donut Total by Region",
+  "name": "4216c9f1fe4d8c0b3e0a",
+  "visual_type": "donutChart",
+  "x": 20,
+  "y": 460,
+  "width": 560,
+  "height": 420,
+  "expect": [
+   "East"
+  ]
+ }
+]

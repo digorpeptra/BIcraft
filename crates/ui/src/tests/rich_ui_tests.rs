@@ -265,7 +265,9 @@ fn insert_a_text_box_type_bold_and_a_value() {
 fn insert_an_image_through_the_dialog_and_the_workspace() {
     // the desktop: the shell's dialog gives the bytes (a stub here)
     let mut h = open_with(Caps::DESKTOP, |app| {
-        app.shell.pick_image = Some(Box::new(|_| Some(Ok(("logo.png".to_string(), PNG.to_vec())))));
+        app.shell.pick_image = Some(Box::new(|_, slot| {
+            *slot.borrow_mut() = Some(Some(Ok(("logo.png".to_string(), PNG.to_vec()))));
+        }));
     });
     tab(&mut h, "Insert");
     h.get_by_label("Image").click();
@@ -286,8 +288,8 @@ fn insert_an_image_through_the_dialog_and_the_workspace() {
     );
     // a file past the cap is refused before anything is sent
     let n = h.state().sent.len();
-    h.state_mut().shell.pick_image = Some(Box::new(|_| {
-        Some(Ok(("big.png".to_string(), vec![0u8; (16 << 20) + 1])))
+    h.state_mut().shell.pick_image = Some(Box::new(|_, slot| {
+        *slot.borrow_mut() = Some(Some(Ok(("big.png".to_string(), vec![0u8; (16 << 20) + 1]))));
     }));
     crate::rich::pick_image(h.state_mut(), crate::rich::ImageTarget::Insert);
     assert_eq!(h.state().sent.len(), n);
@@ -456,7 +458,9 @@ fn page_background_and_size() {
         })
     });
     // its background image through the dialog
-    h.state_mut().shell.pick_image = Some(Box::new(|_| Some(Ok(("bg.png".to_string(), PNG.to_vec())))));
+    h.state_mut().shell.pick_image = Some(Box::new(|_, slot| {
+        *slot.borrow_mut() = Some(Some(Ok(("bg.png".to_string(), PNG.to_vec()))));
+    }));
     let page = h.state().page_names()[0].0.clone();
     crate::rich::pick_image(
         h.state_mut(),

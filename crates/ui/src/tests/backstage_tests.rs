@@ -149,6 +149,19 @@ pub(super) fn steps(h: &mut Harness<'_, App>, n: usize) {
     }
 }
 
+/// Steps frames until `done` holds, at most about six seconds; the engine answers off the frame.
+pub(super) fn wait(h: &mut Harness<'_, App>, what: &str, done: impl Fn(&Harness<'_, App>) -> bool) {
+    for _ in 0..1500 {
+        if done(h) {
+            steps(h, 2);
+            return;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    panic!("never: {what}");
+}
+
 #[test]
 fn the_file_view_pages() {
     let mut h = engine_app(2, (1280.0, 800.0));
@@ -228,7 +241,9 @@ fn export_runs_the_commands_and_shows_their_output() {
     let png = dir.join("page.png");
     let target = Rc::new(RefCell::new(png.clone()));
     let t2 = Rc::clone(&target);
-    shell.pick_save = Some(Box::new(move |_, _, _, _| Some(t2.borrow().clone())));
+    shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
+        *slot.borrow_mut() = Some(Some(t2.borrow().clone()));
+    }));
     let mut app = App::new("en-US", shell);
     app.open_path(&saved);
     let mut h = harness(app, (1280.0, 800.0));
@@ -850,7 +865,9 @@ fn open_a_pbids_file_gives_a_new_model() {
     .unwrap();
     let mut shell = opening_shell();
     let p2 = pbids.clone();
-    shell.pick_file = Some(Box::new(move |_| Some(p2.clone())));
+    shell.pick_file = Some(Box::new(move |_, slot| {
+        *slot.borrow_mut() = Some(Some(p2.clone()))
+    }));
     let mut h = harness(App::new("en-US", shell), (1280.0, 800.0));
     steps(&mut h, 2);
     // what the Open button and Ctrl+O run once the picker returns
@@ -900,7 +917,9 @@ fn open_a_pbids_file_shows_the_navigator_of_its_file() {
     .unwrap();
     let mut shell = opening_shell();
     let p2 = pbids.clone();
-    shell.pick_file = Some(Box::new(move |_| Some(p2.clone())));
+    shell.pick_file = Some(Box::new(move |_, slot| {
+        *slot.borrow_mut() = Some(Some(p2.clone()))
+    }));
     let mut h = harness(App::new("en-US", shell), (1280.0, 800.0));
     steps(&mut h, 2);
     h.state_mut().pick_and_open();
@@ -948,7 +967,9 @@ fn redact_a_copy_runs_file_redact() {
     let out = dir.join("red").join("Shop (redacted).pbip");
     std::fs::create_dir_all(out.parent().unwrap()).unwrap();
     let o2 = out.clone();
-    shell.pick_save = Some(Box::new(move |_, _, _, _| Some(o2.clone())));
+    shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
+        *slot.borrow_mut() = Some(Some(o2.clone()))
+    }));
     let mut app = App::new("en-US", shell);
     app.open_path(&saved);
     let mut h = harness(app, (1280.0, 800.0));
@@ -991,7 +1012,9 @@ fn document_the_model_runs_model_document() {
     });
     let out = dir.join("Shop (documentation).xlsx");
     let o2 = out.clone();
-    shell.pick_save = Some(Box::new(move |_, _, _, _| Some(o2.clone())));
+    shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
+        *slot.borrow_mut() = Some(Some(o2.clone()))
+    }));
     let mut app = App::new("en-US", shell);
     app.open_path(Path::new("r.pbip"));
     let mut h = harness(app, (1280.0, 900.0));

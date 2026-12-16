@@ -1892,6 +1892,55 @@ pub(crate) fn visual_data(s: &Session, page: &str, v: &Visual) -> Value {
     }
 }
 
+/// The first item slicer `v` of page `page` of `report` shows, in its own order, under its
+/// filters (every one but its own selection): single select's automatic item
+/// (`interact::effective_shown`). `None` when it shows no item or its items cannot be evaluated.
+/// Cached like a visual's data.
+pub(crate) fn slicer_first_item(
+    s: &Session,
+    report: &Report,
+    page: &bicraft_report::Page,
+    v: &Visual,
+) -> Option<Value> {
+    let now = filters::clock(s);
+    let defaults = crate::SnapshotLimits::default();
+    let limits = PreviewLimits {
+        rows_per_visual: defaults.data_rows_per_visual,
+        top_rows: false,
+        table_rows: STORAGE_TABLE_ROWS,
+        fallback_rows: defaults.data_table_rows,
+        budget: Duration::from_millis(defaults.data_budget_ms),
+        now,
+        utc_offset: filters::utc_offset(s),
+    };
+    let applied = filters::collect(report, page, v, now);
+    let drilled = at_drill_level(v);
+    let v = drilled.as_ref().unwrap_or(v);
+    let mut st = s.preview.acquire(s);
+    let key = hash_of(&[
+        b"slicer-first-item",
+        &st.generation.to_le_bytes(),
+        &st.model_hash(s).to_le_bytes(),
+        &visual_hash(v).to_le_bytes(),
+        &applied.hash.to_le_bytes(),
+        &clock_key(s, &limits).to_le_bytes(),
+        &[evaluator_key()],
+    ]);
+    let d = match st.results.get(&key) {
+        Some(d) => d.clone(),
+        None => {
+            let d = catch_unwind(AssertUnwindSafe(|| compute(s, &mut st, v, &applied, &limits)))
+                .unwrap_or_else(|_| status("error", "internal error while computing the preview"));
+            st.results.insert(key, d.clone());
+            d
+        }
+    };
+    if d.get("status").and_then(Value::as_str) != Some("ok") {
+        return None;
+    }
+    d.get("rows")?.as_array()?.first()?.as_array()?.first().cloned()
+}
+
 /// One grouped query for `visual.analyze` (`visual_analyze.rs`): a flat table of `groups` then
 /// `values`, under the filters of visual `v` of page `page` of `report`, at most `rows` rows (the
 /// answer's `rows`, `truncated`, or its `status` and `reason`).
@@ -3068,7 +3117,9 @@ impl Ctx<'_> {
         let rows: Vec<u32> = (0..n).filter_map(|r| u32::try_from(r).ok()).collect();
         let values = general::rows_calc::calc_rows(self, table, expression, &rows, COMPUTED_BUDGET)
             .map_err(|e| Miss::Unavailable(format!("calculated column '{table}'[{column}]: {e}")))?;
-        ColData::from_stored(general::rows_calc::as_declared(values, ty))
+        // stored as the engine stores a column: equal texts take the first spelling
+        let values = general::rows_calc::as_declared(values, ty);
+        ColData::from_stored(crate::datasrc::stored_values(self.model, false, &values))
     }
 
     /// A stored column read segment by segment under the budget `b` (lot 3): it keeps its values,
@@ -4272,23 +4323,27 @@ fn out_json(o: &Out) -> Value {
     }
 }
 
-/// Total order for sorting: blank first, then numbers, then text (case-insensitive), then bools.
+/// Total order for sorting: blank first, then numbers, then text (in the order Desktop sorts text,
+/// case-insensitive: `bicraft_locale::collation`), then bools.
 fn compare(a: &Out, b: &Out) -> std::cmp::Ordering {
     compare_keys(&sort_key(a), &sort_key(b))
 }
 
 /// What [`compare`] compares a cell by.
-fn sort_key(o: &Out) -> (u8, f64, String) {
+fn sort_key(o: &Out) -> SortKey {
     match o {
-        Out::Blank | Out::Cell(CellValue::Null) => (0, 0.0, String::new()),
-        Out::Num(x) => (1, *x, String::new()),
-        Out::Cell(CellValue::Text(s)) => (2, 0.0, s.to_lowercase()),
-        Out::Cell(CellValue::Bool(b)) => (3, f64::from(u8::from(*b)), String::new()),
-        Out::Cell(v) => (1, as_num(v).unwrap_or(0.0), String::new()),
+        Out::Blank | Out::Cell(CellValue::Null) => (0, 0.0, Vec::new()),
+        Out::Num(x) => (1, *x, Vec::new()),
+        Out::Cell(CellValue::Text(s)) => (2, 0.0, bicraft_locale::collation::sort_key_without_case(s)),
+        Out::Cell(CellValue::Bool(b)) => (3, f64::from(u8::from(*b)), Vec::new()),
+        Out::Cell(v) => (1, as_num(v).unwrap_or(0.0), Vec::new()),
     }
 }
 
-fn compare_keys(ra: &(u8, f64, String), rb: &(u8, f64, String)) -> std::cmp::Ordering {
+/// A cell's [`sort_key`]: its type's rank, its number, its text's collation key.
+type SortKey = (u8, f64, Vec<u32>);
+
+fn compare_keys(ra: &SortKey, rb: &SortKey) -> std::cmp::Ordering {
     ra.0.cmp(&rb.0)
         .then_with(|| ra.1.partial_cmp(&rb.1).unwrap_or(std::cmp::Ordering::Equal))
         .then_with(|| ra.2.cmp(&rb.2))
@@ -5731,7 +5786,7 @@ fn rank_classes(
             })
             .collect();
         let by = sort_by_map(ctx, t, c);
-        let keys: Vec<(u8, f64, String)> = outs
+        let keys: Vec<SortKey> = outs
             .iter()
             .map(|o| match &by {
                 Some(map) => sort_key(
@@ -5742,7 +5797,7 @@ fn rank_classes(
                 None => sort_key(o),
             })
             .collect();
-        let blank = (0, 0.0, String::new());
+        let blank: SortKey = (0, 0.0, Vec::new());
         let key_of = |code: u32| keys.get(code as usize).unwrap_or(&blank);
         let mut codes: Vec<u32> = (0..card32).collect();
         codes.sort_by(|a, b| compare_keys(key_of(*a), key_of(*b)));

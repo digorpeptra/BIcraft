@@ -1,12 +1,16 @@
 //! L3: the Starburst (Trino) connector of bicraft's Power Query evaluator.
 //!
 //! Registered in [`bicraft_data::SourceOptions::connectors`] only when the caller explicitly
-//! allows it (`allow_connectors: ["starburst"]`), it runs the M function Power BI Desktop
+//! allows it (`allow_connectors: ["starburst"]`), it runs the M functions Power BI Desktop
 //! writes for Starburst Enterprise, `StarburstPresto.Contents(Host, Port, options?)` (Microsoft
-//! Learn, *Starburst* connector; options `Catalog`, `Role`, `UseSystemProxy`,
-//! `ExtraConnectionString`), over Trino's HTTP client protocol ([`client`]), HTTPS unless the
-//! caller turns encryption off, signing in with a user name and password (basic
-//! authentication) or a user name alone:
+//! Learn, *Starburst* connector) and `StarburstAad.Contents(Host, Port, options?)` (*Starburst
+//! secured by Entra ID*; options `Catalog`, `Role`, `UseSystemProxy`, `ExtraConnectionString`
+//! for both), over Trino's HTTP client protocol ([`client`]), HTTPS unless the caller turns
+//! encryption off, signing in with a user name and password (basic authentication) or a user
+//! name alone, and for `StarburstAad.Contents` with a Microsoft Entra access token or other JWT
+//! (`Authorization: Bearer`) when the caller has one for the host ([`TokenProvider`]). `Role`
+//! runs `SET ROLE` first and sends back the role the coordinator names (`X-Trino-Set-Role`) as
+//! `X-Trino-Role`:
 //!
 //! - navigation: the catalogs (`Kind = "Database"`), their schemas (`"Schema"`), then their
 //!   tables and views (`"Table"`, `"View"`), by `Name` and `Kind`; with a `Catalog` option, that
@@ -61,7 +65,45 @@ pub const ENCRYPT_ENV: &str = "BICRAFT_STARBURST_ENCRYPT";
 
 /// The M function this connector runs.
 pub const FUNCTION: &str = "StarburstPresto.Contents";
+/// The M function of *Starburst secured by Entra ID* (Microsoft Learn), which also takes an
+/// access token.
+pub const AAD_FUNCTION: &str = "StarburstAad.Contents";
 
+/// Longest access token accepted (bytes).
+const MAX_TOKEN: usize = 16 * 1024;
+
+/// An access token (a Microsoft Entra token or another JWT the coordinator accepts). Its `Debug`
+/// output hides it; it has no `Display`.
+#[derive(Clone)]
+pub struct Token(Arc<str>);
+
+impl Token {
+    /// A token: 1 to 16 KiB of visible ASCII (it travels in an HTTP header).
+    pub fn new(text: &str) -> Result<Self, String> {
+        let t = text.trim();
+        if t.is_empty() || t.len() > MAX_TOKEN || !t.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(format!(
+                "a Starburst access token is 1 to {MAX_TOKEN} visible ASCII characters"
+            ));
+        }
+        Ok(Self(t.into()))
+    }
+
+    fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token(***)")
+    }
+}
+
+/// The access token of a host for `StarburstAad.Contents`, asked with the host when the first
+/// statement runs: `None` when the caller has none (the user name and password are used),
+/// `Some(Err)` when it has one it cannot give (an expired sign-in), shown to the user.
+pub type TokenProvider = Arc<dyn Fn(&str) -> Option<Result<Token, String>> + Send + Sync>;
 /// A password. Its `Debug` output hides it; it has no `Display`.
 #[derive(Clone)]
 pub struct Password(Arc<str>);
@@ -187,11 +229,11 @@ pub fn host_port(text: &str, default_port: u16) -> Result<(String, u16), String>
 }
 
 /// The port argument: a whole number from 1 to 65535.
-fn port(v: Option<&Arg>) -> Result<u16, ConnectError> {
+fn port(function: &str, v: Option<&Arg>) -> Result<u16, ConnectError> {
     match v {
         Some(Arg::Number(n)) if n.fract() == 0.0 && (1.0..=65535.0).contains(n) => Ok(*n as u16),
         _ => Err(unsupported(format!(
-            "{FUNCTION}: the port must be a whole number from 1 to 65535 (443 for HTTPS)"
+            "{function}: the port must be a whole number from 1 to 65535 (443 for HTTPS)"
         ))),
     }
 }
@@ -204,26 +246,30 @@ fn unsupported(message: impl Into<String>) -> ConnectError {
 #[derive(Default)]
 struct Options {
     catalog: Option<String>,
+    role: Option<String>,
     tls: Option<bool>,
     trust: Option<bool>,
 }
 
+/// Longest role name accepted (characters).
+const MAX_ROLE: usize = 255;
+
 /// A text option, `null` read as empty.
-fn text_option<'a>(name: &str, v: &'a Arg) -> Result<&'a str, ConnectError> {
+fn text_option<'a>(function: &str, name: &str, v: &'a Arg) -> Result<&'a str, ConnectError> {
     match v {
         Arg::Text(t) => Ok(t.trim()),
         Arg::Null => Ok(""),
-        _ => Err(unsupported(format!("{FUNCTION}: {name} must be text"))),
+        _ => Err(unsupported(format!("{function}: {name} must be text"))),
     }
 }
 
 /// One `Key=Value` pair of `ExtraConnectionString` (the Starburst ODBC driver's properties).
-fn extra(key: &str, value: &str, o: &mut Options) -> Result<(), ConnectError> {
+fn extra(function: &str, key: &str, value: &str, o: &mut Options) -> Result<(), ConnectError> {
     let flag = |v: &str| match v.trim() {
         "1" => Ok(true),
         "0" => Ok(false),
         _ => Err(unsupported(format!(
-            "{FUNCTION}: {key} in ExtraConnectionString must be 0 or 1"
+            "{function}: {key} in ExtraConnectionString must be 0 or 1"
         ))),
     };
     match key.trim().to_ascii_lowercase().as_str() {
@@ -234,14 +280,15 @@ fn extra(key: &str, value: &str, o: &mut Options) -> Result<(), ConnectError> {
             "1.0" | "1.1" | "1.2" => {}
             other => {
                 return Err(unsupported(format!(
-                    "{FUNCTION}: Min_TLS={other} is not supported by bicraft (1.0, 1.1 or 1.2)"
+                    "{function}: Min_TLS={other} is not supported by bicraft (1.0, 1.1 or 1.2)"
                 )));
             }
         },
-        other => {
+        _ => {
             return Err(unsupported(format!(
-                "{FUNCTION}: `{other}` in ExtraConnectionString is not supported by bicraft \
-                 (AllowSelfSignedServerCert, SSL, Min_TLS)"
+                "{function}: `{}` in ExtraConnectionString is not supported by bicraft \
+                 (AllowSelfSignedServerCert, SSL, Min_TLS)",
+                key.trim()
             )));
         }
     }
@@ -249,44 +296,50 @@ fn extra(key: &str, value: &str, o: &mut Options) -> Result<(), ConnectError> {
 }
 
 /// One field of the options record.
-fn option(name: &str, v: &Arg, o: &mut Options) -> Result<(), ConnectError> {
+fn option(function: &str, name: &str, v: &Arg, o: &mut Options) -> Result<(), ConnectError> {
     match name.to_ascii_lowercase().as_str() {
         "catalog" => {
-            let c = text_option(name, v)?;
+            let c = text_option(function, name, v)?;
             o.catalog = (!c.is_empty()).then(|| c.to_string());
         }
+        // Learn: "Enter the system role", set with `SET ROLE` before the first statement
         "role" => {
-            if !text_option(name, v)?.is_empty() {
+            let r = text_option(function, name, v)?;
+            if r.chars().count() > MAX_ROLE || r.chars().any(char::is_control) {
                 return Err(unsupported(format!(
-                    "{FUNCTION}: the Role option is not supported by bicraft yet (leave it empty)"
+                    "{function}: the Role is a role name of at most {MAX_ROLE} characters"
                 )));
             }
+            o.role = (!r.is_empty()).then(|| r.to_string());
         }
         "usesystemproxy" => {
             let on = match v {
                 Arg::Logical(b) => *b,
-                _ => text_option(name, v)?.eq_ignore_ascii_case("yes"),
+                _ => text_option(function, name, v)?.eq_ignore_ascii_case("yes"),
             };
             if on {
                 return Err(unsupported(format!(
-                    "{FUNCTION}: UseSystemProxy is not supported by bicraft (it connects directly)"
+                    "{function}: UseSystemProxy is not supported by bicraft (it connects directly)"
                 )));
             }
         }
         "extraconnectionstring" => {
-            for pair in text_option(name, v)?.split(';').filter(|p| !p.trim().is_empty()) {
+            for pair in text_option(function, name, v)?
+                .split(';')
+                .filter(|p| !p.trim().is_empty())
+            {
                 let (k, val) = pair.split_once('=').ok_or_else(|| {
                     unsupported(format!(
-                        "{FUNCTION}: `{}` in ExtraConnectionString has no value",
+                        "{function}: `{}` in ExtraConnectionString has no value",
                         pair.trim()
                     ))
                 })?;
-                extra(k, val, o)?;
+                extra(function, k, val, o)?;
             }
         }
         _ => {
             return Err(unsupported(format!(
-                "{FUNCTION}: option `{name}` is not supported by bicraft (Catalog, Role, \
+                "{function}: option `{name}` is not supported by bicraft (Catalog, Role, \
                  UseSystemProxy, ExtraConnectionString)"
             )));
         }
@@ -297,6 +350,7 @@ fn option(name: &str, v: &Arg, o: &mut Options) -> Result<(), ConnectError> {
 /// The Starburst connector ([`Connector`] named `starburst`).
 pub struct StarburstConnector {
     credentials: CredentialProvider,
+    tokens: Option<TokenProvider>,
     settings: Settings,
 }
 
@@ -304,8 +358,16 @@ impl StarburstConnector {
     pub fn new(credentials: CredentialProvider, settings: Settings) -> Self {
         Self {
             credentials,
+            tokens: None,
             settings,
         }
+    }
+
+    /// The access tokens `StarburstAad.Contents` signs in with (none: user names and passwords
+    /// only).
+    pub fn with_tokens(mut self, tokens: TokenProvider) -> Self {
+        self.tokens = Some(tokens);
+        self
     }
 }
 
@@ -315,7 +377,7 @@ impl Connector for StarburstConnector {
     }
 
     fn handles(&self, function: &str) -> bool {
-        function == FUNCTION
+        function == FUNCTION || function == AAD_FUNCTION
     }
 
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
@@ -323,7 +385,7 @@ impl Connector for StarburstConnector {
             Some(Arg::Text(t)) => host(t).map_err(unsupported)?,
             _ => return Err(unsupported(format!("{function}: the host must be text"))),
         };
-        let port = port(args.get(1))?;
+        let port = port(function, args.get(1))?;
         if args.len() > 3 {
             return Err(unsupported(format!("{function} takes at most 3 arguments")));
         }
@@ -332,7 +394,7 @@ impl Connector for StarburstConnector {
             None | Some(Arg::Null) => {}
             Some(Arg::Record(fields)) => {
                 for (name, v) in fields {
-                    option(name, v, &mut o)?;
+                    option(function, name, v, &mut o)?;
                 }
             }
             Some(_) => {
@@ -345,11 +407,19 @@ impl Connector for StarburstConnector {
         }
         let tls = o.tls.unwrap_or(settings.encrypt);
         let client = client::Client::new(&host, port, tls, o.catalog.clone(), &settings)?;
+        let tokens = if function == AAD_FUNCTION {
+            self.tokens.clone()
+        } else {
+            None
+        };
         Ok(Box::new(TrinoSource {
             client: Arc::new(client),
             host,
             catalog: o.catalog,
+            role: o.role,
+            role_header: None,
             credentials: Arc::clone(&self.credentials),
+            tokens,
             credential: None,
             listings: HashMap::new(),
             tables: HashMap::new(),
@@ -363,8 +433,15 @@ struct TrinoSource {
     host: String,
     /// The `Catalog` option: navigation shows it alone.
     catalog: Option<String>,
+    /// The `Role` option, set with `SET ROLE` before the first statement.
+    role: Option<String>,
+    /// What the coordinator answered to `SET ROLE` (`X-Trino-Set-Role`), sent back with every
+    /// later statement as `X-Trino-Role`.
+    role_header: Option<String>,
     credentials: CredentialProvider,
-    credential: Option<Credential>,
+    /// `StarburstAad.Contents`' access tokens (none for `StarburstPresto.Contents`).
+    tokens: Option<TokenProvider>,
+    credential: Option<client::Auth>,
     listings: HashMap<Vec<String>, Vec<NavEntry>>,
     /// Columns of a table by its quoted name.
     tables: HashMap<String, Vec<RemoteColumn>>,
@@ -390,12 +467,36 @@ fn entry(name: String, kind: &str, leaf: bool) -> NavEntry {
 }
 
 impl TrinoSource {
-    fn credential(&mut self) -> Result<Credential, ConnectError> {
+    /// How the statements sign in: an access token when the caller has one for the host
+    /// (`StarburstAad.Contents` only), else the user name and password. With the `Role` option,
+    /// `SET ROLE` runs first, once.
+    fn credential(&mut self) -> Result<client::Auth, ConnectError> {
         if let Some(c) = &self.credential {
             return Ok(c.clone());
         }
-        let c = (self.credentials)(&self.host)
-            .map_err(|e| ConnectError::new(ConnectErrorKind::Credentials, e))?;
+        let token = match &self.tokens {
+            Some(t) => t(&self.host)
+                .transpose()
+                .map_err(|e| ConnectError::new(ConnectErrorKind::Credentials, e))?,
+            None => None,
+        };
+        let c = match token {
+            Some(t) => client::Auth::Bearer(t),
+            None => client::Auth::Basic(
+                (self.credentials)(&self.host)
+                    .map_err(|e| ConnectError::new(ConnectErrorKind::Credentials, e))?,
+            ),
+        };
+        if let Some(role) = &self.role {
+            let statement = format!("SET ROLE {}", sql::ident(role));
+            let (_, set) = self.client.run(&c, None, &statement, 0, &mut |_, _| Ok(()))?;
+            self.role_header = Some(set.ok_or_else(|| {
+                ConnectError::new(
+                    ConnectErrorKind::DataSource,
+                    "Starburst: the coordinator did not name the role it set (X-Trino-Set-Role)",
+                )
+            })?);
+        }
         self.credential = Some(c.clone());
         Ok(c)
     }
@@ -404,10 +505,16 @@ impl TrinoSource {
     fn run(&mut self, statement: &str, max_rows: usize) -> Result<RemoteRows, ConnectError> {
         let c = self.credential()?;
         let mut rows = Vec::new();
-        let columns = self.client.run(&c, statement, max_rows, &mut |_, r| {
-            rows.push(r);
-            Ok(())
-        })?;
+        let (columns, _) = self.client.run(
+            &c,
+            self.role_header.as_deref(),
+            statement,
+            max_rows,
+            &mut |_, r| {
+                rows.push(r);
+                Ok(())
+            },
+        )?;
         Ok(RemoteRows { columns, rows })
     }
 
@@ -540,10 +647,14 @@ impl Source for TrinoSource {
         let text = self.select(q)?;
         let c = self.credential()?;
         let mut chunks = Chunks::new(chunk);
-        let r = self
-            .client
-            .run(&c, &text, max_rows, &mut |cols, row| chunks.row(cols, row));
-        chunks.finish(r?)
+        let r = self.client.run(
+            &c,
+            self.role_header.as_deref(),
+            &text,
+            max_rows,
+            &mut |cols, row| chunks.row(cols, row),
+        );
+        chunks.finish(r?.0)
     }
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
@@ -603,7 +714,7 @@ mod tests {
             vec![t("sb"), n(70000.0)],
             vec![t("a b"), n(443.0)],
             vec![t("sb"), n(443.0), t("Catalog=x")],
-            vec![t("sb"), n(443.0), rec(vec![("Role", t("admin"))])],
+            vec![t("sb"), n(443.0), rec(vec![("Role", t("bad\u{0}role"))])],
             vec![t("sb"), n(443.0), rec(vec![("UseSystemProxy", t("Yes"))])],
             vec![t("sb"), n(443.0), rec(vec![("Bogus", t("1"))])],
             vec![t("sb"), n(443.0), rec(vec![("Catalog", n(1.0))])],
@@ -622,7 +733,9 @@ mod tests {
         ] {
             assert!(open(bad.clone()).is_err(), "{bad:?}");
         }
-        assert!(c.handles(FUNCTION) && !c.handles("StarburstAad.Contents"));
+        assert!(c.handles(FUNCTION) && c.handles(AAD_FUNCTION) && !c.handles("Starburst.Contents"));
+        assert!(Token::new("a b").is_err() && Token::new("").is_err());
+        assert_eq!(format!("{:?}", Token::new("eyJhbGciOi").unwrap()), "Token(***)");
         assert_eq!(key(" HTTPS://SB.example.com:443/ "), "sb.example.com");
         assert_eq!(format!("{:?}", Password::new("secret")), "Password(***)");
     }

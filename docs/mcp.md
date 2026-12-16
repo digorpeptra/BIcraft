@@ -252,7 +252,7 @@ Other editing commands, through `run_command` or `batch`:
 | `report.remove_reference` | `{field, place, page?, visual?, bookmark?}`: removes what names `field` (it may be missing from the model) at one place. `place: "drillthrough"` with `page`: the page's drillthrough (or tooltip) filter cards on the field and the `pageBinding` parameters bound to them or naming it; `"formatting"` with `page` and `visual`, `page`, or neither (the report): each formatted property naming the field in `objects` / `visualContainerObjects` (an entry whose selector names it goes whole; an entry, object or formatting key left empty goes); `"bookmark"` with `bookmark`: each entry of the bookmark's lists (filters, sorts, formatting) naming it. Refused, changing nothing, when nothing there names the field or a reference would remain. Returns `{field, place, at, removed}` |
 | `visual.fix_query_refs` | `{page, visual}`: each projection whose `queryRef` names another field (`REPORT_STALE_QUERYREF`) takes the field's own (`Sales.Total`, `Sum(Sales.Amount)`), unless another projection of the visual already has it; selectors, expansion states, the visual's state in bookmarks and its phone layout follow. Refused when there is none to rename. Returns `{renamed: [{role, field, from, to}], kept, references_updated}` |
 | `report.extract` | `{page?}`: read-only; the report as a spec that `report.apply` accepts with no change |
-| `report.render` | `{page?, out?, scale?, format?: "png", font_dirs?, system_fonts?, badges?, ui_language?, culture?, format_culture?, as_of?, text_dump?, lcd_text?, high_contrast?, fail_on_empty?, key_influencers?}`: read-only; pages to PNG without Power BI Desktop (every page without `page`; `out` a `.png` for one page, a folder or `name.png` → `name-<n>.png` for several; without `out` the PNGs come back as base64, which the MCP tools turn into image blocks). Fonts: the system's (Segoe UI…), `font_dirs`, `BICRAFT_FONT_DIRS`, then the bundled Selawik. `ui_language` (e.g. `fr-FR`) sets the language of the generated text for this call only (see `view.set_language`); `format_culture` the culture of numbers and dates (default the model's); `culture` only the model translation whose captions name fields (a culture without translations, or the model's own, draws the stored names and adds `warnings`; only a malformed name is refused); `as_of` the date `TODAY()`/`NOW()` return. `text_dump: true` also lists every drawn text run (string, font, px size, weight, colour, box in report pixels; with `out`, a `.json` beside each PNG) for the render oracle's text check. `lcd_text: true` draws upright text with subpixel (ClearType-like) antialiasing, as the app draws its pages on screens under 175 % (default grayscale; [render.md](render.md) "Subpixel text"). `high_contrast: true` draws the pages with the app's high-contrast palette (View › High-contrast colours: black page, white text, bright series colours; [render.md](render.md) "High contrast"); the file does not change. Result: `pages[]` with `visuals[]` = `{name, type, status, note, data, rows?, value_cells?, blank_cells?}` (`status` = what was drawn; `data` = what the evaluated dataset holds: `ok`, `no_rows`, `blank_values`, `partial_blank`, `not_bound`, `not_evaluated`; counts only with a dataset) and `visuals_without_data` (visuals whose `data` is `no_rows`, `blank_values` or `not_evaluated`); `fail_on_empty: true` returns an error naming them instead (see [render.md](render.md) "Data states"). `key_influencers: "estimate"` draws key influencers visuals from BIcraft's own estimate, badged, instead of the placeholder ([key-influencers.md](key-influencers.md)). Also `bicraft-cli render FILE [--page P] [--out F] [--lang TAG] [--culture NAME] [--format-culture NAME] [--as-of DATE] [--text-json] [--lcd-text] [--high-contrast] [--fail-on-empty] [--key-influencers estimate]` (exit 1 when a visual has no data, after writing). See [render.md](render.md) |
+| `report.render` | `{page?, out?, scale?, format?: "png", font_dirs?, system_fonts?, badges?, ui_language?, culture?, format_culture?, as_of?, text_dump?, lcd_text?, high_contrast?, fail_on_empty?, key_influencers?}`: read-only; pages to PNG without Power BI Desktop (every page without `page`; `out` a `.png` for one page, a folder or `name.png` → `name-<n>.png` for several; without `out` the PNGs come back as base64, which the MCP tools turn into image blocks). Fonts: the system's (Segoe UI…), `font_dirs`, `BICRAFT_FONT_DIRS`, then the bundled Selawik. `ui_language` (e.g. `fr-FR`) sets the language of the generated text for this call only (see `view.set_language`); `format_culture` the culture of numbers and dates (default the model's); `culture` only the model translation whose captions name fields (a culture without translations, or the model's own, draws the stored names and adds `warnings`; only a malformed name is refused); `as_of` the date `TODAY()`/`NOW()` return. `text_dump: true` also lists every drawn text run (string, font, px size, weight, colour, box in report pixels, `clipped: true` when the edge of the box it is drawn in cuts it; with `out`, a `.json` beside each PNG) for the render oracle's text check. `lcd_text: true` draws upright text with subpixel (ClearType-like) antialiasing, as the app draws its pages on screens under 175 % (default grayscale; [render.md](render.md) "Subpixel text"). `high_contrast: true` draws the pages with the app's high-contrast palette (View › High-contrast colours: black page, white text, bright series colours; [render.md](render.md) "High contrast"); the file does not change. Result: `pages[]` with `visuals[]` = `{name, type, status, note, data, rows?, value_cells?, blank_cells?}` (`status` = what was drawn; `data` = what the evaluated dataset holds: `ok`, `no_rows`, `blank_values`, `partial_blank`, `not_bound`, `not_evaluated`; counts only with a dataset) and `visuals_without_data` (visuals whose `data` is `no_rows`, `blank_values` or `not_evaluated`); `fail_on_empty: true` returns an error naming them instead (see [render.md](render.md) "Data states"). `key_influencers: "estimate"` draws key influencers visuals from BIcraft's own estimate, badged, instead of the placeholder ([key-influencers.md](key-influencers.md)). Also `bicraft-cli render FILE [--page P] [--out F] [--lang TAG] [--culture NAME] [--format-culture NAME] [--as-of DATE] [--text-json] [--lcd-text] [--high-contrast] [--fail-on-empty] [--key-influencers estimate]` (exit 1 when a visual has no data, after writing). See [render.md](render.md) |
 | `report.export_pdf` | `{out, pages?: "all"\|"current"\|"2-4"\|name\|index\|[…], hidden?, title?, scale?, font_dirs?, system_fonts?, ui_language?, format_culture?, as_of?, pdf_ua?, pdf_a?, high_contrast?}`: report pages to one PDF file, as Desktop's Export to PDF: one PDF page per report page at its size (0.75 pt per report pixel), drawn as `report.render` draws it, shapes as vector paths, text as real text with embedded font subsets and a ToUnicode map (selectable, searchable), a bookmark per page and a tagged structure (a section per page and visual in reading order, paragraphs, a figure with the visual's alt text or a chart's title, table visuals as tables of header and data cells); `pdf_ua` (default true) identifies the file as PDF/UA-1 in its XMP metadata, `pdf_a` (default false) as PDF/A-2b with an sRGB output intent; a CFF face (`.otf`) is embedded whole; a face whose licence (`fsType`) forbids embedding is drawn as outlines with invisible searchable text. Every page not hidden by default; `hidden: true` adds hidden ones to `"all"` and ranges; pages named one by one are exported even when hidden. `out` is required and never empty (server mode: a workspace path). Result: `{path, bytes, title, pages: [{index, page, display_name, width_pt, height_pt, visuals, raster_parts}], fonts: [{name, embedded, glyphs}], conformance: {pdf_ua, pdf_a: "2b"\|null}, skipped_hidden, warnings?}`. Writes a file only: no revision, no undo step. Also `bicraft-cli export-pdf FILE [--out F.pdf] [--pages P] [--hidden]`, and the viewer page's Export to PDF ([view-snapshot.md](view-snapshot.md) "Exports"). A matrix is tagged as a table with spanning column headers and row headers per level. See [render.md](render.md) "PDF" `high_contrast: true` draws the pages with the high-contrast palette, as `report.render {high_contrast}` (black page, white text, bright series colours; the file does not change; `bicraft-cli export-pdf --high-contrast`). |
 | `report.print` | `{pages?, hidden?, title?, out?, dry_run?, ui_language?}`: the pages as `report.export_pdf` writes them, to `out` (default `bicraft-print/<title>.pdf` in the temporary folder; required in server mode), then handed to the OS's default application for `.pdf` files to print (`explorer.exe`, `open` or `xdg-open`, no shell); nothing is opened in server mode or with `dry_run: true`. Result: `report.export_pdf`'s and `{opened}`. See [render.md](render.md) "Print" |
 | `visual.export_data` | `{visual, page?, out, format?: "csv"\|"xlsx", kind?: "summarized"\|"underlying"\|"current_layout", format_culture?}`: a visual's data to a file, as its More options › Export data. Summarized (default): the visual's fields in their order, aggregated as the visual aggregates them, every hierarchy level, under its filters, slicers and cross-filters. Underlying: aggregated columns grouped instead, then flattened as Microsoft Learn describes the underlying export (BIcraft's reading): the other visible columns of each table that holds an aggregated column or a measure of the visual, and the visible measures of each table that holds one of its measures, a row per distinct combination, measures on each row; only when the report allows it. Current layout (XLSX only): the summarized data in the visual's shape, a matrix with column fields as a cross table (a header row per column field, each label merged over its values, then the row fields' and values' names, a row per row key), other visuals as the summarized table; at most 150,000 cells of values, no subtotals. At most 30,000 rows to CSV and 150,000 to XLSX (Power BI's limits; past them the first rows, `truncated: true` and a warning). A visual of columns only (no measure or aggregation, no measure filter, visual calculation or "Show value as") is read for its first rows in its order while the rows stream by, without grouping the others, at any table size; `total_rows` is then null past 2,000,000 distinct rows, which are not counted further. A visual with measures or aggregations that the row-by-row evaluator computes, all over one table (sums, counts, averages and the like of columns, iterators over the table such as `SUMX(Ventes, Ventes[Quantite] * Ventes[Montant])` or `SUMX(FILTER(Ventes, a predicate on its columns), …)`, `COUNTROWS` of that table or of a `FILTER`ed one, `CALCULATE` with filter arguments on the table's own columns — a constant comparison, an `IN` list, `KEEPFILTERS` — `RELATED` of a many-to-one related table's column in an iterator's expression, `IF`, `SWITCH`, `COALESCE`, `ISBLANK` and comparisons of numbers over a group's aggregated values, and arithmetic on those), past the 20,000 combinations the general evaluator takes, is read the same way when its order is that of its columns: its groups in that order, aggregated only until the first rows are made, at any table size, `total_rows` null when rows are left out; such values over several tables (a fact and its dimension, grouped by columns all of them reach) are read that way too, each table's rows streamed in turn. In an order of a measure, every group of values over one table is aggregated keeping only its key and accumulators (up to 8,000,000 groups) and the first rows are kept, `total_rows` counted. A value that is not blank where its aggregations are (`COALESCE(SUM(…), 0)`) is read this way only when its table holds every grouping column and no relationship ends on it; otherwise the general evaluator answers. Other measures (time intelligence, a `CALCULATE` filter on a grouping column, `IF` inside an iterator, text results…), past the 20,000 combinations, when the order is that of the grouping columns: each table's groups are found in that order while its rows stream by, a batch at a time, crossed table by table, and only those are evaluated by the general evaluator until the first rows are made (`total_rows` null when rows are left out); values that sort as equal (a sort-by column with repeated keys) keep the order the visual shows. An order that comes back to a table after another table's column (`Ventes[Date]`, `Produit[Produit]`, then `Ventes[ClientKey]`) walks that table's later columns within the values its earlier ones picked, when no grouping column's values tie. Sorted by a value the row-by-row evaluator computes, then by the grouping columns, that evaluator gives every group's value and only the first groups are evaluated in full, the groups whose value is blank first (ascending) or last (descending); ascending, with up to 2,000,000 groups that have a value, only the groups whose value is blank are evaluated to find them, and `total_rows` is counted. The groups evaluated are known before they are, so the storage engine's grouped scans keep only theirs (30,000 customers of 1,000,000 rather than every one). The export stops evaluating at its time budget (120 s) and writes the rows made, `truncated: true` and a warning. Past the 20,000 combinations, such measures in an order that interleaves several tables' columns whose values tie, or sorted by a value the row-by-row evaluator cannot compute or by a second value, are refused (an order of a value needs every group's value). CSV, as Power BI Desktop 2.160 writes it ([formats/export-data.md](formats/export-data.md)): UTF-8 with a BOM, CRLF, RFC 4180 quoting, a `'` before text starting with `=`, `+`, `-`, `@`, `true`/`false`, dates and date-times as `yyyy-mm-dd hh:mm:ss` whatever their format string, a number with a format string formatted by it without group separators in `format_culture` (default the model's culture; Desktop uses its display culture), one without as its exact text with a `.`. XLSX: one sheet `Data`, numbers as numbers, dates as dates, and a first row `Applied filters: …` naming the filters, slicers and selection that apply to the visual, in BIcraft's words (none when nothing applies; CSV files have no such row). Refused when the report's `exportDataMode` forbids it. Result: `{path, bytes, format, kind, page, visual, columns, rows, total_rows, limit, truncated, export_data_mode, applied_filters, warnings?}`. The viewer page of `bicraft-cli view` runs it from a visual's More options (⋯) ([view-snapshot.md](view-snapshot.md) "Exports") |
@@ -462,6 +462,16 @@ way for both; where the rows go differs (*On a PBIX* below):
   (`Name`), its folded queries in Redshift's SQL; `source.navigate {kind: "amazon_redshift"}`
   lists its tables and views. Tested against the fake PostgreSQL server only
   ([formats/data-sources.md](formats/data-sources.md), *Amazon Redshift*).
+- **SingleStore.** The MySQL connector also runs `SingleStoreODBC.Contents(server, database)`
+  (`allow_connectors: ["mysql"]`, the same credentials; SingleStore speaks MySQL's protocol),
+  navigated by `Name` and `Kind`; a DSN or connection string and any option are refused;
+  `source.navigate {kind: "singlestore"}` lists the database's tables and views. Tested against
+  the fake MySQL server only ([formats/mysql.md](formats/mysql.md), *SingleStore*).
+- **Azure HorizonDB.** The PostgreSQL connector also runs `AzureHorizonDB.Database(server,
+  database [, [CommandTimeout = …]])` (`allow_connectors: ["postgresql"]`, the same credentials),
+  over TLS only, navigated as `PostgreSQL.Database`; any other option is refused;
+  `source.navigate {kind: "azure_horizondb"}` lists its tables and views. Tested against the fake
+  PostgreSQL server only ([formats/data-sources.md](formats/data-sources.md), *Azure HorizonDB*).
 - **IBM Db2.** `allow_connectors: ["db2"]` runs `DB2.Database(server, database [, [Query = …,
   PackageCollection = …]])` over DRDA, always inside TLS (the server's TLS port, 50000 by
   default), with the user id and password `source.credentials {kind: "db2"}` holds for the
@@ -504,6 +514,41 @@ way for both; where the rows go differs (*On a PBIX* below):
   source `GoogleBigQuery`. `BICRAFT_BIGQUERY_API_ROOT` replaces Google's API root, for tests and
   private endpoints. Tested against a fake REST server only, never real BigQuery
   ([formats/bigquery.md](formats/bigquery.md)).
+- **Google Sheets.** `allow_connectors: ["googlesheets"]` runs `GoogleSheets.Contents(url)`: the
+  spreadsheet (`https://docs.google.com/spreadsheets/d/<id>…`, other URLs refused) exported as a
+  workbook through the Google Drive API v3 (at most 10 MB) and read as `Excel.Workbook` reads one,
+  with the access token `source.credentials {kind: "googlesheets", token}` holds (one per session;
+  `clear: true` drops it) or, without one, `BICRAFT_GOOGLE_SHEETS_TOKEN`; `source.navigate {kind:
+  "googlesheets", url}` lists the sheets. Privacy levels and Data source settings name each
+  spreadsheet by its URL (kind `googlesheets`). `BICRAFT_GOOGLE_SHEETS_API_ROOT` replaces Google's
+  API root, for tests and private endpoints. Tested against a fake Drive API only, never a real
+  Google account ([formats/google-sheets.md](formats/google-sheets.md)).
+- **Google Analytics.** `allow_connectors: ["googleanalytics"]` runs
+  `GoogleAnalytics.Accounts([Implementation = "2.0"])` (Google Analytics 4; `"1.0"`, Universal
+  Analytics, refused): the accounts and properties through Google's Analytics Admin API, and a
+  property's report through the Analytics Data API, folded from `Cube.Transform`,
+  `Cube.AddAndExpandDimensionColumn`, `Cube.AddMeasureColumn`, `Cube.CollapseAndRemoveColumns`
+  and `Table.FirstN` (other cube functions refused), with the access token
+  `source.credentials {kind: "googleanalytics", token}` holds (`analytics.readonly` scope; one per
+  session; `clear: true` drops it) or, without one, `BICRAFT_GOOGLE_ANALYTICS_TOKEN`. An exhausted
+  quota is a catchable `DataSource.Error`. Privacy levels and Data source settings name the one
+  source `GoogleAnalytics`. `BICRAFT_GOOGLE_ANALYTICS_ADMIN_ROOT` and
+  `BICRAFT_GOOGLE_ANALYTICS_DATA_ROOT` replace Google's API roots, for tests. Tested against a
+  fake API only, never a real Google account
+  ([formats/google-analytics.md](formats/google-analytics.md)).
+- **Salesforce.** `allow_connectors: ["salesforce"]` runs `Salesforce.Data([loginUrl, options])`
+  (Salesforce Objects) and `Salesforce.Reports([loginUrl, options])` (Salesforce Reports) over
+  Salesforce's REST API, with an OAuth access token: the one `source.credentials {kind:
+  "salesforce", url?, token}` holds for the login URL (production's `https://login.salesforce.com`
+  without `url`; `clear: true` drops it), else the org's sign-in (`source.sign_in {kind:
+  "salesforce", url?, client_id, redirect_port?}`: the browser flow with PKCE and the consumer key
+  of the user's connected app, or `BICRAFT_SALESFORCE_CLIENT_ID`; renewed), else
+  `BICRAFT_SALESFORCE_TOKEN`; `source.navigate {kind: "salesforce", url?, reports?, api_version?}`
+  lists the org's objects by API name, or with `reports: true` its reports by name. Objects fold
+  their columns and first rows into SOQL; reports read the detail rows of tabular reports (at most
+  2,000, Salesforce's limit); `CreateNavigationProperties=true` and other options not documented
+  are refused. A login URL must be `https://` on `salesforce.com` or `cloudforce.com`. Tested
+  against a fake server only, never a real org ([formats/salesforce.md](formats/salesforce.md)).
 - **Starburst (Trino).** `allow_connectors: ["starburst"]` runs `StarburstPresto.Contents(host,
   port [, options])` over Trino's HTTP client protocol (HTTPS unless `SSL=0` in
   `ExtraConnectionString` or `BICRAFT_STARBURST_ENCRYPT=0`; the Get data entry's default port 443),
@@ -524,6 +569,16 @@ way for both; where the rows go differs (*On a PBIX* below):
   are written in KQL; a query argument runs as given; `Value.NativeQuery` and
   `AzureDataExplorer.KqlDatabase` are refused. Tested against a fake REST server only, never a real
   cluster ([formats/kusto.md](formats/kusto.md)).
+- **Analysis Services.** `allow_connectors: ["analysisservices"]` runs
+  `AnalysisServices.Database(server, database, [Query = "…"])` (a DAX or MDX statement's rowset)
+  and `AnalysisServices.Databases(server)` over XML for Analysis, to the URL of `msmdpump.dll`
+  (`https://<server>/olap/msmdpump.dll`); `asazure://`, `powerbi://` and bare server names, and a
+  database without `Query` (its cubes), are refused with the reason. The credential is the one
+  `source.credentials {kind: "analysisservices", server, authentication?: basic | token | anonymous,
+  user?, password?, token?}` holds (HTTPS only), else the endpoint's sign-in (`source.sign_in {kind:
+  "analysisservices", server}`), else `BICRAFT_ANALYSISSERVICES_USER` and `_PASSWORD`, else
+  `BICRAFT_ANALYSISSERVICES_TOKEN`. Tested against a fake endpoint only, never a real server
+  ([formats/xmla.md](formats/xmla.md)).
 - **Dataverse.** `allow_connectors: ["sqlserver"]` also runs `CommonDataService.Database(server [,
   [CreateNavigationProperties]])` over the environment's TDS endpoint, signed in with Microsoft
   Entra ID only (`source.sign_in {kind: "sqlserver", server}`, scope `https://<environment
@@ -532,7 +587,7 @@ way for both; where the rows go differs (*On a PBIX* below):
   runs a `SELECT` in Dataverse's read-only SQL and refuses writes and the other statements Learn
   lists as unsupported before sending them. Tested against the fake TDS server only, never a real
   environment ([formats/tds.md](formats/tds.md), *Dataverse*).
-- **Azure Blob Storage and Azure Data Lake Storage Gen2.** `allow_connectors: ["azurestorage"]` runs
+- **Azure Blob Storage, Data Lake Storage Gen2, Table Storage and HDInsight (HDFS).** `allow_connectors: ["azurestorage"]` runs
   `AzureStorage.Blobs(account [, options])` (the containers, `Name` and `Data`; each container's
   blobs a files table), `AzureStorage.DataLake(url [, options])` (the files under a Data Lake
   folder, flat or with `HierarchicalNavigation = true`), `AzureStorage.BlobContents(url)` and
@@ -548,8 +603,120 @@ way for both; where the rows go differs (*On a PBIX* below):
   files as a folder's: the file list and its CSV files appended (Get data's Azure Blob Storage and
   Azure Data Lake Storage Gen2 entries). A file's `Content` is read
   when used, so `Csv.Document`, `Excel.Workbook` and the other file functions combine blobs.
+  `AzureStorage.Tables(account [, [Timeout]])` (Azure Table Storage, the account key or a token
+  only) gives the tables (`Name`, `Data`), each table's entities as `PartitionKey`, `RowKey`,
+  `Timestamp` and a `Content` record of the other properties; `source.navigate {kind:
+  "azurestorage", account, service: "table"}` lists them. `HdInsight.Containers(account)`,
+  `HdInsight.Contents(account)` and `HdInsight.Files(account, container)` (Azure HDInsight
+  (HDFS), the account key or anonymous access) list a cluster's storage account as
+  `AzureStorage.Blobs` does (`service: "hdinsight"`).
   Tested against a fake storage server only, never a real account
   ([formats/azure-storage.md](formats/azure-storage.md)).
+- **Azure Cosmos DB.** `allow_connectors: ["cosmosdb"]` runs `DocumentDB.Contents(url [, database,
+  collection])` (Desktop's Azure Cosmos DB v1 connector) over the REST API of the SQL API (HTTPS
+  unless `BICRAFT_COSMOSDB_ENCRYPT=0`): the databases (`id`, `Collections`), a database's
+  collections (`db_id`, `id`, `Documents`), a collection's documents (`Document`, one record each,
+  arrays as lists), paged by continuation. Requests are signed with the account key that
+  `source.credentials {kind: "cosmosdb", url, key}` holds (master-key token), else
+  `BICRAFT_COSMOSDB_KEY`; options are refused (Learn documents none). `source.navigate {kind:
+  "cosmosdb", url, database?}` lists the collections, each `m`
+  `DocumentDB.Contents(url, database, collection)`. Tested against a fake server only, never a
+  real account; the column names are not compared with Desktop
+  ([formats/cosmosdb.md](formats/cosmosdb.md)).
+- **Azure Resource Graph.** `allow_connectors: ["resourcegraph"]` runs
+  `AzureResourceGraph.Query(query [, scope, subscription, managementGroup, options])` over
+  Resource Graph's REST API on Azure Resource Manager (HTTPS unless
+  `BICRAFT_RESOURCE_GRAPH_ENCRYPT=0`): the scope `Tenant`, `Subscription` or `Management group`
+  with comma-separated ids, `[resultTruncated = false]` for every page (else the first 1000
+  records), the columns typed from the answer. Requests carry the token of `source.sign_in
+  {kind: "resourcegraph"}` or `source.credentials {kind: "resourcegraph", token}`, else
+  `BICRAFT_RESOURCE_GRAPH_TOKEN`; other options are refused. `source.navigate {kind:
+  "resourcegraph", query, scope?, subscriptions?, management_groups?, result_truncated?}` runs
+  the query once and gives one item whose `m` is the call. Tested against a fake server only,
+  never a real tenant ([formats/resource-graph.md](formats/resource-graph.md)).
+- **Active Directory.** `allow_connectors: ["activedirectory"]` runs
+  `ActiveDirectory.Domains(forestRootDomainName)` over LDAP v3, LDAPS by default
+  (`BICRAFT_ACTIVEDIRECTORY_SECURITY=starttls` for StartTLS): the forest's domains (`Name`,
+  `Data`, `Kind`), each domain's object categories, each category's objects
+  (`distinguishedName`, `objectClass`, an `Attributes` record). It signs in with a simple bind of
+  the user name and password of `source.credentials {kind: "activedirectory", domain, user,
+  password}`, else `BICRAFT_ACTIVEDIRECTORY_USER` / `_PASSWORD`, sent only over TLS; Windows
+  sign-in as the current user is refused. `source.navigate {kind: "activedirectory", domain}`
+  lists `domain.category` items. Tested against a fake server only, never a real domain; the
+  shape is BIcraft's own ([formats/active-directory.md](formats/active-directory.md)).
+- **Amazon S3.** `allow_connectors: ["amazons3"]` runs `AmazonS3.Storage([url, roleArn, options])`
+  over S3's REST API (HTTPS unless `BICRAFT_AMAZON_S3_ENCRYPT=0`), each request signed with AWS
+  Signature Version 4 (`crates/sigv4`): without a URL, the access key's buckets (`Name`, `Data`, each
+  reached in its own region); with a bucket or folder URL (virtual-hosted or path style, the region
+  read from the host), one folder level, its folders first (`Content`, `Name`, `Extension`, the
+  dates, `Attributes`, `Folder Path`), paged by continuation tokens, a file's bytes read when its
+  `Content` is used. The key is the one `source.credentials {kind: "amazons3", url?,
+  access_key_id, secret_access_key, session_token?}` holds, else `BICRAFT_AMAZON_S3_ACCESS_KEY_ID`,
+  `BICRAFT_AMAZON_S3_SECRET_ACCESS_KEY` and `BICRAFT_AMAZON_S3_SESSION_TOKEN`; `roleArn`
+  (Microsoft Entra ID) and options are refused. `source.navigate {kind: "amazons3", url?}` lists the
+  buckets, or gives the folder as one item whose `m` is the call. Tested against a fake server
+  only, never a real bucket; the folder shape is not compared with Power BI
+  ([formats/amazon-s3.md](formats/amazon-s3.md)).
+- **Amazon Athena.** `allow_connectors: ["amazonathena"]` runs `AmazonAthena.Databases(DSN, role
+  [, options])` over Athena's public API (HTTPS unless `BICRAFT_AMAZON_ATHENA_ENCRYPT=0`), each
+  request signed with AWS Signature Version 4. The DSN's settings come from the registry's
+  `ODBC.INI` keys on Windows or `odbc.ini` files elsewhere (`BICRAFT_AMAZON_ATHENA_ODBC_INI`
+  names one file instead); no ODBC driver is loaded. It lists catalogs, databases, then tables and
+  views, and reads a table with a `SELECT` (its columns, filters, sorts and row limit folded)
+  started, polled and read page by page. The key is the one `source.credentials {kind:
+  "amazonathena", dsn, access_key_id, secret_access_key, session_token?}` holds, else
+  `BICRAFT_AMAZON_ATHENA_ACCESS_KEY_ID`, `BICRAFT_AMAZON_ATHENA_SECRET_ACCESS_KEY` and
+  `BICRAFT_AMAZON_ATHENA_SESSION_TOKEN`, else the DSN's own (`AuthenticationType=IAM
+  Credentials`); `role` (Microsoft Entra ID) and options are refused. `source.navigate {kind:
+  "amazonathena", dsn}` lists the tables. Tested against a fake server only, never real Athena
+  ([formats/amazon-athena.md](formats/amazon-athena.md)).
+- **Delta Sharing.** `allow_connectors: ["deltasharing"]` runs `DeltaSharing.Contents(host,
+  [rowLimitHint])` over the open Delta Sharing REST protocol (HTTPS unless
+  `BICRAFT_DELTA_SHARING_ENCRYPT=0`): the server's shares, then schemas, then tables (kinds
+  `Share`, `Schema`, `Table`), each listing paged; a table is read by its query (`limitHint`, the
+  row limit, 1,000,000 by default) and the pre-signed Parquet files it names, fetched without the
+  token, partition values added as columns. The bearer token is the one
+  `source.credentials {kind: "deltasharing", url, token}` holds, else
+  `BICRAFT_DELTA_SHARING_TOKEN`, else the profile file `BICRAFT_DELTA_SHARING_PROFILE` names when
+  its endpoint is the host; OIDC, the change data feed, deletion vectors and Delta-format answers,
+  predicate hints and other options are refused by name. `source.navigate {kind: "deltasharing",
+  url, share?}` gives the tables, each with its `m`. Tested against a fake server only, never a
+  real sharing server; the navigation kinds are not compared with Power BI
+  ([formats/delta-sharing.md](formats/delta-sharing.md)).
+- **OpenSearch Project and Amazon OpenSearch Service.** `allow_connectors: ["opensearch"]` runs
+  `OpenSearchProject.Contents(Server, Port, UseSSL)` and `AmazonOpenSearchService.Contents(Server,
+  Port, UseSSL)` over the SQL plugin's REST API (`POST /_plugins/_sql`, JDBC answers read page by
+  page with the cursor): the indexes (`Name`, `Data`, `Kind` `"Table"`), each index's columns
+  from `DESCRIBE TABLES`, types BIcraft does not read refused by name; only null tests and the
+  row count fold. Sign-in is the one `source.credentials {kind: "opensearch", server,
+  authentication?: "anonymous" | "basic" | "aws_sigv4", user?, password?, access_key_id?,
+  secret_access_key?, session_token?, region?}` holds for the host, else
+  `BICRAFT_OPENSEARCH_USER` / `_PASSWORD` (Basic) or `BICRAFT_OPENSEARCH_ACCESS_KEY_ID` /
+  `_SECRET_ACCESS_KEY` / `_SESSION_TOKEN` / `_REGION` (AWS Signature Version 4, service `es`),
+  else anonymous; a password or key is never sent over plain HTTP. `source.navigate {kind:
+  "opensearch" | "amazon_opensearch", server, port?, use_ssl?}` lists the indexes. Tested against
+  a fake cluster only, never a real one ([formats/opensearch.md](formats/opensearch.md)).
+- **FHIR.** `allow_connectors: ["fhir"]` runs `Fhir.Contents(url, searchQuery)` over the HL7 FHIR
+  R4 RESTful API (HTTPS unless `BICRAFT_FHIR_ENCRYPT=0`): the resource types the server's
+  CapabilityStatement says it searches (`Name`, `Data`, `Kind` `"Table"`), or the type of the
+  search query (`"Patient?gender=female"`, relative to the URL); a type's table reads every page of
+  its search through the Bundles' `next` links (on the server's URL only), each resource a row,
+  its top-level elements as columns (records, lists, arrays of elements as nested tables) and
+  `<referenceId>`. Sign-in is the organizational account's access token `source.credentials
+  {kind: "fhir", url, authentication?: "organizational" | "anonymous", token?}` holds for the
+  server, else anonymous; other kinds are refused by name. `source.navigate {kind: "fhir", url,
+  search_query?}` lists the types, each with its `m`. Nothing folds into the search. Tested
+  against a fake server only, never a real one ([formats/fhir.md](formats/fhir.md)).
+- **Elasticsearch.** `allow_connectors: ["elasticsearch"]` runs `ElasticSearch.Database(url)`
+  over Elasticsearch's SQL REST API (`POST /_sql?format=json`, read page by page with the cursor,
+  closed with `POST /_sql/close` when a read stops early): the indexes (`Name`, `Data`, `Kind`
+  `"Table"`), each index's columns from `SHOW COLUMNS`, `nested` and other types BIcraft does not
+  read refused by name; a non-empty `keyColumnName` is refused. Sign-in is the one
+  `source.credentials {kind: "elasticsearch", url, authentication?: "anonymous" | "basic", user?,
+  password?}` holds for the URL's host, else `BICRAFT_ELASTICSEARCH_USER` / `_PASSWORD`, else
+  anonymous; a password is never sent over plain HTTP. `source.navigate {kind: "elasticsearch",
+  url}` lists the indexes. Tested against a fake cluster only
+  ([formats/opensearch.md](formats/opensearch.md#elasticsearch)).
 - **Common Data Service (legacy) and Business Central.** `allow_connectors: ["odata"]` also runs
   `Cds.Entities(url [, options])` (a Dataverse environment's Web API) and
   `Dynamics365BusinessCentral.ApiContentsWithOptions(environment, company, apiRoute [, options])`
@@ -557,7 +724,20 @@ way for both; where the rows go differs (*On a PBIX* below):
   url}`: the environment's URL, or `https://api.businesscentral.dynamics.com/`; any other
   credential is refused before a request); `source.navigate {kind: "dataverse_legacy", url}` lists
   the entity sets, `{kind: "business_central", environment, company?}` each company's standard API
-  entity sets. Tested against fake OData services only ([formats/dynamics.md](formats/dynamics.md)).
+  entity sets. `DynamicsNav.Contents(url, company)` (Dynamics NAV and Business Central on premises)
+  reads a server instance's OData web services with a Basic credential only (`source.credentials
+  {kind: "web", url, authentication: "basic", user, password}`: a user name and a password or web
+  service access key); `source.navigate {kind: "dynamics_nav", url, company}` lists the company's
+  web services. Tested against fake OData services only ([formats/dynamics.md](formats/dynamics.md)).
+- **Intune Data Warehouse (v2).** `allow_connectors: ["odata"]` also runs
+  `IntuneV2.Contents(dataWarehouseAsuUri [, [maxHistoryDays = n]])` over the OData client: the
+  feed URL's query options (`api-version`, added as `v1.0` when absent) and `maxhistorydays` go
+  with every request, `$metadata` included; Microsoft Entra ID only (`source.sign_in {kind:
+  "odata", url}`, whose default scope for a `*.manage.microsoft.com` URL is
+  `https://api.manage.microsoft.com/.default`, or a pasted token through `source.credentials
+  {kind: "web", url, authentication: "bearer", token}`); `source.navigate {kind: "intune", url,
+  max_history_days?}` lists the entity collections. Tested against a fake warehouse only
+  ([formats/intune.md](formats/intune.md)).
 - **IBM Informix.** `allow_connectors: ["informix"]` runs `Informix.Database(server, database [,
   [Query = …]])` over the Db2 connector's DRDA client, inside TLS on the server's DRDA port (the
   server text must name it), with the user id and password `source.credentials {kind:
@@ -583,6 +763,21 @@ way for both; where the rows go differs (*On a PBIX* below):
   the schemas, then each schema's tables and views; the password is never written, logged or
   returned. Tested against a fake server only, never a real Exasol server
   ([formats/exasol.md](formats/exasol.md)).
+- **IBM Netezza.** `allow_connectors: ["netezza"]` runs `Netezza.Database(server, database
+  [, options])` over Netezza's own protocol (port 5480 by default; TLS unless
+  `BICRAFT_POSTGRESQL_ENCRYPT=0`), signing in with the user and password
+  `source.credentials {kind: "netezza"}` holds for the session or, without one,
+  `BICRAFT_NETEZZA_USER` and `BICRAFT_NETEZZA_PASSWORD` (MD5 or SHA-256);
+  `source.navigate {kind: "netezza", server, database}` lists the tables and views, flat; the
+  password is never written, logged or returned. Tested against a fake server only, never a
+  real Netezza server ([formats/netezza.md](formats/netezza.md)).
+- **Oracle Database.** `allow_connectors: ["oracle"]` runs `Oracle.Database(server [, options])`
+  over Oracle Net (port 1521 by default; TLS for a `tcps://` server; Easy Connect names only),
+  signing in with O5LOGON and the user and password `source.credentials {kind: "oracle"}` holds
+  for the session or, without one, `BICRAFT_ORACLE_USER` and `BICRAFT_ORACLE_PASSWORD`;
+  `source.navigate {kind: "oracle", server}` (no database) lists the tables and views outside
+  Oracle-maintained schemas; the password is never written, logged or returned. Tested against a
+  fake server only, never a real Oracle server ([formats/oracle.md](formats/oracle.md)).
 - **Spark and Impala.** `allow_connectors: ["spark"]` runs `ApacheSpark.Tables(server, protocol
   [, options])` and `["impala"]` runs `Impala.Database(server [, options])` over HiveServer2's
   Thrift protocol: on TCP inside TLS with SASL `PLAIN` (Spark port 10000, Impala 21050), or for
@@ -1752,12 +1947,14 @@ What Home › Get data and Home › Enter data do in the app, as commands (`run_
 
 - **`source.navigate {path, kind?, delimiter?, data_root?, detect_types?}`** (read): lists the
   items of a local Excel workbook, text/CSV file, JSON file, XML file, Parquet file, Access
-  database, SQLite database or folder (`kind`: `excel`, `csv`, `json`, `xml`, `parquet`,
-  `access`, `sqlite`, `folder`, else from the extension; `access` lists the tables and saved
+  database, SQLite database, DuckDB database or folder (`kind`: `excel`, `csv`, `json`, `xml`,
+  `parquet`, `access`, `sqlite`, `duckdb`, `folder`, else from the extension; `access` lists the tables and saved
   queries of a `.accdb` or `.mdb` file, [formats/access.md](formats/access.md) "Get data";
   `sqlite` the tables and views of a `.db`, `.sqlite`, `.sqlite3` or `.db3` file through
   `Odbc.DataSource` with a SQLite driver, [formats/sqlite.md](formats/sqlite.md) "As a data
-  source") with the M query of each:
+  source"; `duckdb` each schema's tables and views of a `.duckdb` or `.ddb` file (or another
+  extension with the kind) through `Odbc.DataSource` with DuckDB's driver,
+  [formats/duckdb.md](formats/duckdb.md) "As a data source") with the M query of each:
   `{kind, path, data_root, items: [{name, kind, m, hidden, error?}], truncated}`. The query
   reads files only under `data_root`: the one given, else the session's root when the path is
   under it, else the file's folder (the folder itself for `folder`). In server mode the paths
@@ -1787,6 +1984,21 @@ What Home › Get data and Home › Enter data do in the app, as commands (`run_
   a folder (`Hdfs.Files(url)`, `Combine` and `Load` items); the answer's `allow_connectors` is
   `["hdfs"]`. Anonymous, or the credential `source.credentials {kind: "web"}` stored for the URL;
   no Kerberos; needs network access. [formats/hdfs.md](formats/hdfs.md).
+- **`source.navigate {kind: "googlesheets", url}`** (refused to readers): the sheets of a Google
+  Sheets spreadsheet, exported as a workbook and listed as an Excel workbook's (kind `Sheet`, each
+  `GoogleSheets.Contents(url){[Item=…,Kind="Sheet"]}[Data]` with headers promoted and types
+  detected); the answer's `allow_connectors` is `["googlesheets"]`. Needs the token
+  `source.credentials {kind: "googlesheets"}` holds (else `BICRAFT_GOOGLE_SHEETS_TOKEN`) and
+  network access. [formats/google-sheets.md](formats/google-sheets.md).
+- **`source.navigate {kind: "googleanalytics", property?, dimensions?, measures?}`** (refused to
+  readers): without `property`, every property of the accounts the token reaches (`Account ›
+  Property`, kind `Cube`, with `account`, `property` and an `error` saying a property needs its
+  fields); with `property`, its `fields` (dimensions and measures: `id`, `name`, `folder`, `kind`,
+  `type`) and one item per field; with `dimensions` and `measures` (API names, at most 64 each),
+  one `Table` item, the report's `Cube.Transform`. The answer's `allow_connectors` is
+  `["googleanalytics"]`. Needs the token `source.credentials {kind: "googleanalytics"}` holds (else
+  `BICRAFT_GOOGLE_ANALYTICS_TOKEN`) and network access.
+  [formats/google-analytics.md](formats/google-analytics.md).
 - **`source.navigate {path: "….pbids", connection?}`** (read): the Navigator of a Power BI data
   source file's connection (1-based, default 1), as Desktop opens one: a local file or folder is
   listed as above (with `pbids: {path, connection, connections, protocol}`); a database or a URL

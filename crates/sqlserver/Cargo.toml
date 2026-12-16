@@ -25,6 +25,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # winapi's secur32, so the workspace keeps `unsafe_code = "forbid"`), and an NTLMv2 client in Rust
 # for a domain account's name and password on any OS. MIT/Apache-2.0; THIRD_PARTY_NOTICES.md.
 winauth = "0.0.5"
+# Microsoft Fabric's REST API (workspace and item listing, `fabric.rs`): the same blocking HTTP(S)
+# client as crates/kusto and crates/salesforce (rustls with ring, webpki-roots), no async runtime.
+# Licences in THIRD_PARTY_NOTICES.md.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+serde_json.workspace = true
 
 [dev-dependencies]
 bicraft-sqlserver = { path = ".", features = ["fake-server"] }

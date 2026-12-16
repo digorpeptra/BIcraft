@@ -422,6 +422,10 @@ pub struct TextRun {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// The edge of a canvas composited into this one cuts the run: an upright run whose box, less
+    /// the line gaps above and below the letters (a fifth of its height each), crosses that
+    /// canvas's edge by more than half a pixel.
+    pub clipped: bool,
 }
 
 /// Most text runs a canvas records.
@@ -1090,6 +1094,7 @@ impl Canvas {
             y: y0,
             w: (x1 - x0).max(0.0),
             h: (y1 - y0).max(0.0),
+            clipped: false,
         });
     }
 
@@ -1306,9 +1311,15 @@ impl Canvas {
                 let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
                 (0.0..=other.w).contains(&cx) && (0.0..=other.h).contains(&cy)
             });
+            let (cw, ch) = (other.w, other.h);
+            let cut = |r: &TextRun| {
+                let (y0, y1) = (r.y + 0.2 * r.h, r.y + 0.8 * r.h);
+                r.rotate == 0.0 && (r.x < -0.5 || r.x + r.w > cw + 0.5 || y0 < -0.5 || y1 > ch + 0.5)
+            };
             self.texts.extend(shown.take(room).map(|r| TextRun {
                 x: r.x + ox,
                 y: r.y + oy,
+                clipped: r.clipped || cut(r),
                 alpha: r.alpha * opacity.min(1.0),
                 ..r.clone()
             }));
@@ -1732,6 +1743,26 @@ mod tests {
         let _ = page.text(&fonts, &t.clone().rotate(-90.0), 200.0, 200.0);
         let v = page.texts.last().expect("run");
         assert!(v.h > v.w && (v.h - w).abs() < 0.01, "{v:?}");
+    }
+
+    /// A run the edge of a composited canvas cuts is marked `clipped` (the render checks report
+    /// it), however deep the canvas; a run inside it is not.
+    #[test]
+    fn runs_cut_by_a_composited_canvas_are_marked() {
+        let fonts = FontBook::bundled_only();
+        let t =
+            Text::new("Region", Font::new("Segoe UI", 13.3), Rgb(0x24, 0x24, 0x24)).base(Base::Alphabetic);
+        let mut body = Canvas::new(200.0, 60.0, 1.0).expect("canvas");
+        let (asc, _) = fonts.metrics(&t.font);
+        let _ = body.text(&fonts, &t, 2.0, asc + 10.0); // whole
+        let _ = body.text(&fonts, &t, 2.0, 8.3); // the letters' top above the body
+        let _ = body.text(&fonts, &t, 170.0, 40.0); // past the right edge
+        let mut visual = Canvas::new(300.0, 200.0, 1.0).expect("canvas");
+        visual.draw(&body, 10.0, 20.0, 1.0);
+        let mut page = Canvas::new(400.0, 300.0, 1.0).expect("canvas");
+        page.draw(&visual, 5.0, 5.0, 1.0);
+        let cut: Vec<bool> = page.texts.iter().map(|r| r.clipped).collect();
+        assert_eq!(cut, vec![false, true, true], "{:?}", page.texts);
     }
 
     /// Lines of report-sized text (8 to 14 px, regular and semibold, dark on white) drawn at

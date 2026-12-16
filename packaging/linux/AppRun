@@ -1,0 +1,15 @@
+#!/bin/sh
+# AppRun of BIcraft's AppImage (`cargo xtask dist`, docs/desktop.md): starts the desktop app
+# `bicraft`, or the CLI `bicraft-cli` when the AppImage is called by that name (a link named
+# bicraft-cli) or with `cli` as its first argument (`BIcraft.AppImage cli mcp`).
+# The AppImage runtime sets APPDIR (the mounted or extracted image) and ARGV0 (the name it was
+# called by); without them, the folder of this script and its own name.
+here=${APPDIR:-$(dirname "$(readlink -f "$0")")}
+case ${ARGV0:-$0} in
+*/bicraft-cli | bicraft-cli) exec "$here/usr/bin/bicraft-cli" "$@" ;;
+esac
+if [ "$1" = cli ]; then
+    shift
+    exec "$here/usr/bin/bicraft-cli" "$@"
+fi
+exec "$here/usr/bin/bicraft" "$@"

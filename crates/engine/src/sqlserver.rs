@@ -80,6 +80,30 @@ fn credential(
     if let Some(token) = sign_ins.access_token("sqlserver", &key(server)) {
         return token.map(|t| Credential::AccessToken(Password::new(t.expose())));
     }
+    // a Fabric SQL endpoint without a credential of its own: the one of every Fabric SQL endpoint,
+    // kept under the domain (one sign-in for all the warehouses and lakehouses)
+    let fabric =
+        bicraft_sqlserver::server::parse(server).is_ok_and(|s| bicraft_sqlserver::server::is_fabric(&s.host));
+    if fabric && key(server) != bicraft_sqlserver::fabric::API_HOST {
+        if let Some(c) = store.get(bicraft_sqlserver::fabric::DOMAIN) {
+            return Ok(c);
+        }
+        if let Some(token) = sign_ins.access_token("sqlserver", bicraft_sqlserver::fabric::DOMAIN) {
+            return token.map(|t| Credential::AccessToken(Password::new(t.expose())));
+        }
+    }
+    if fabric {
+        let to = if key(server) == bicraft_sqlserver::fabric::API_HOST {
+            bicraft_sqlserver::fabric::API_HOST
+        } else {
+            bicraft_sqlserver::fabric::DOMAIN
+        };
+        return Err(format!(
+            "no Microsoft Entra sign-in for Microsoft Fabric's `{server}`: sign in to {to} in Data \
+             source settings (source.sign_in {{kind: sqlserver, server: {to}}}); Fabric takes no SQL \
+             Server or Windows login"
+        ));
+    }
     // a Dataverse environment signs in with Microsoft Entra ID only: no login to fall back on
     if bicraft_sqlserver::server::parse(server)
         .is_ok_and(|s| bicraft_sqlserver::server::is_dataverse(&s.host))
@@ -129,6 +153,22 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<SqlServerConnector>, String> 
 
 /// `source.credentials`: the credentials of a SQL Server for this session.
 pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, String> {
+    // without a kind, the `dsn` only Amazon Athena takes
+    if opt_str(p, "kind")?.is_none() && p.get("dsn").is_some() {
+        return crate::amazonathena::source_credentials(s, p);
+    }
+    // without a kind, a parameter only Amazon S3's access key takes
+    if opt_str(p, "kind")?.is_none()
+        && ["access_key_id", "secret_access_key", "session_token"]
+            .iter()
+            .any(|n| p.get(*n).is_some())
+    {
+        return crate::amazons3::source_credentials(s, p);
+    }
+    // without a kind, the parameter only OpenSearch's AWS sign-in takes
+    if opt_str(p, "kind")?.is_none() && p.get("region").is_some() {
+        return crate::opensearch::source_credentials(s, p);
+    }
     // a web source's credential: its kind, or without a kind a parameter only web sources take
     let web = match opt_str(p, "kind")? {
         Some(k) => ["web", "odata", "sharepoint"]
@@ -143,6 +183,9 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
     };
     if web {
         return crate::source_settings::web_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("odbc")) {
+        return crate::get_data::odbc_credentials(s, p);
     }
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("postgresql")) {
         return crate::postgres::source_credentials(s, p, crate::postgres::Flavor::Postgres);
@@ -168,6 +211,12 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("kusto")) {
         return crate::kusto::source_credentials(s, p);
     }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("analysisservices")) {
+        return crate::xmla::source_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("salesforce")) {
+        return crate::salesforce::source_credentials(s, p);
+    }
     // an Azure Storage credential: its kind, or without a kind the `account` only it takes
     let azure_storage = match opt_str(p, "kind")? {
         Some(k) => k.eq_ignore_ascii_case("azurestorage"),
@@ -176,17 +225,61 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
     if azure_storage {
         return crate::azstorage::source_credentials(s, p);
     }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("cosmosdb")) {
+        return crate::cosmosdb::source_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("resourcegraph")) {
+        return crate::resourcegraph::source_credentials(s, p);
+    }
+    // an Active Directory credential: its kind, or without a kind the `domain` only it takes
+    let active_directory = match opt_str(p, "kind")? {
+        Some(k) => k.eq_ignore_ascii_case("activedirectory"),
+        None => p.get("domain").is_some(),
+    };
+    if active_directory {
+        return crate::activedirectory::source_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("amazons3")) {
+        return crate::amazons3::source_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("amazonathena")) {
+        return crate::amazonathena::source_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("deltasharing")) {
+        return crate::deltasharing::source_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("fhir")) {
+        return crate::fhir::source_credentials(s, p);
+    }
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("saphana")) {
         return crate::hana::source_credentials(s, p);
     }
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("exasol")) {
         return crate::exasol::source_credentials(s, p);
     }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("netezza")) {
+        return crate::netezza::source_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("oracle")) {
+        return crate::oracle::source_credentials(s, p);
+    }
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("bigquery")) {
         return crate::bigquery::source_credentials(s, p);
     }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("googlesheets")) {
+        return crate::google_sheets::source_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("googleanalytics")) {
+        return crate::google_analytics::source_credentials(s, p);
+    }
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("starburst")) {
         return crate::starburst::source_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("opensearch")) {
+        return crate::opensearch::source_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("elasticsearch")) {
+        return crate::opensearch::elastic_source_credentials(s, p);
     }
     if let Some(flavor) = opt_str(p, "kind")?
         .map(str::to_ascii_lowercase)
@@ -208,7 +301,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         k if k.eq_ignore_ascii_case("sqlserver") => {}
         k => {
             return Err(format!(
-                "unknown `kind` `{k}` (expected sqlserver, postgresql, mysql, mariadb, vertica, db2, informix, saphana, clickhouse, kusto, azurestorage, exasol, bigquery, starburst, spark, impala, hivellap, azurehivellap, snowflake, databricks, web, odata or sharepoint)"
+                "unknown `kind` `{k}` (expected sqlserver, odbc, postgresql, mysql, mariadb, vertica, db2, informix, saphana, clickhouse, kusto, analysisservices, azurestorage, cosmosdb, resourcegraph, activedirectory, amazons3, amazonathena, deltasharing, fhir, exasol, netezza, oracle, bigquery, googlesheets, googleanalytics, salesforce, starburst, opensearch, elasticsearch, spark, impala, hivellap, azurehivellap, snowflake, databricks, web, odata or sharepoint)"
             ));
         }
     }
@@ -317,5 +410,29 @@ mod tests {
         assert!(!format!("{c:?}").contains("hunter2"));
         assert!(c.clear("srv"));
         assert!(c.get("srv").is_none());
+    }
+
+    /// Every Fabric SQL endpoint takes the one credential kept under `fabric.microsoft.com`; the
+    /// REST API does not, and neither falls back to a SQL Server login.
+    #[test]
+    fn fabric_endpoints_share_the_domain_credential() {
+        let store = SqlCredentials::default();
+        let sign_ins =
+            crate::signin::SignIns::with_store(Arc::new(bicraft_auth::signin_store::MemoryStore::default()));
+        let endpoint = "abc-123.datawarehouse.fabric.microsoft.com";
+        let api = bicraft_sqlserver::fabric::API_HOST;
+        for server in [endpoint, api] {
+            let e = credential(&store, &sign_ins, server).unwrap_err();
+            assert!(e.contains("Microsoft Entra") && e.contains("Fabric"), "{e}");
+        }
+        store.set(
+            bicraft_sqlserver::fabric::DOMAIN,
+            Credential::AccessToken(Password::new("eyJ.sql")),
+        );
+        assert!(matches!(
+            credential(&store, &sign_ins, endpoint),
+            Ok(Credential::AccessToken(_))
+        ));
+        assert!(credential(&store, &sign_ins, api).is_err());
     }
 }

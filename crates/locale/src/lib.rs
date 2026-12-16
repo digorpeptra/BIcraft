@@ -26,6 +26,7 @@
 //! `en-US` (see [`Locale::get`]).
 
 pub mod calendar;
+pub mod collation;
 mod data;
 pub mod datefmt;
 pub mod display;

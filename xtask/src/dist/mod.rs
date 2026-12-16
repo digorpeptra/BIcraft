@@ -7,6 +7,7 @@
 //! macOS binaries on a Mac only: release.yml runs it on GitHub's macOS runners). Nothing is
 //! uploaded. See docs/releasing.md.
 
+pub(crate) mod appimage;
 mod archive;
 pub mod notices;
 mod sha256;
@@ -457,9 +458,19 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
     std::fs::write(&tmp, &bytes).map_err(|e| format!("dist: {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("dist: {}: {e}", path.display()))?;
     eprintln!("dist: wrote {} ({} bytes)", path.display(), bytes.len());
+    // the same files as an AppImage, next to the archive (docs/desktop.md)
+    let appimage = match t {
+        Target::Linux => Some(appimage::write(
+            &entries,
+            version,
+            out,
+            &target_dir.join("appimage"),
+        )?),
+        Target::Windows | Target::MacArm64 | Target::MacX64 => None,
+    };
 
     if opts.smoke {
-        smoke::run(t, &path, out, &top, version)?;
+        smoke::run(t, &path, appimage.as_deref(), out, &top, version)?;
     }
     Ok(())
 }
@@ -768,7 +779,7 @@ fn write_sums(out: &Path, version: &str) -> Result<Vec<(String, String, usize)>,
         .map_err(|e| format!("dist: {}: {e}", out.display()))?
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with(&prefix) && (n.ends_with(".zip") || n.ends_with(".tar.gz")))
+        .filter(|n| n.starts_with(&prefix) && [".zip", ".tar.gz", ".AppImage"].iter().any(|x| n.ends_with(x)))
         .collect();
     names.sort();
     let mut rows = Vec::new();
@@ -1073,16 +1084,19 @@ Icon={APP_ID}
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("bicraft-1.0.0-linux-x64.tar.gz"), b"abc").unwrap();
         std::fs::write(dir.join("bicraft-1.0.0-windows-x64.zip"), b"").unwrap();
+        std::fs::write(dir.join("bicraft-1.0.0-x86_64.AppImage"), b"a").unwrap();
+        std::fs::write(dir.join("bicraft-1.0.0-x86_64.AppImage.part"), b"x").unwrap();
         std::fs::write(dir.join("bicraft-0.9.0-linux-x64.tar.gz"), b"old").unwrap();
         std::fs::write(dir.join("notes.txt"), b"x").unwrap();
         let rows = write_sums(&dir, "1.0.0").unwrap();
         let text = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!(
             text,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  bicraft-1.0.0-linux-x64.tar.gz\n\
-             e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  bicraft-1.0.0-windows-x64.zip\n"
+             e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  bicraft-1.0.0-windows-x64.zip\n\
+             ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb  bicraft-1.0.0-x86_64.AppImage\n"
         );
     }
 }

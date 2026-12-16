@@ -413,3 +413,39 @@ fn hostile_answers_are_bounded() {
         started.elapsed()
     );
 }
+
+/// `AzureDataExplorer.KqlDatabase(queryUri, database)`, a Fabric KQL database: the database's
+/// tables, then a table read with the database's name on every query.
+#[test]
+fn kql_database_reads_a_fabric_kql_database_by_its_query_uri() {
+    let srv = server();
+    let c = connector(TOKEN, plain());
+    // the evaluator hands the call to the connector that claims it
+    assert!(c.handles(bicraft_kusto::KQL_DATABASE));
+    let mut db = open(
+        &c,
+        &srv,
+        bicraft_kusto::KQL_DATABASE,
+        vec![Arg::Text("Shop".into())],
+    );
+    let tables = db.list(&[]).unwrap();
+    assert_eq!(
+        tables.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        ["Orders", "Big Table"]
+    );
+    let rows = db
+        .fetch(
+            &RemoteQuery {
+                table: vec!["Orders".into()],
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(rows.rows.len(), 2);
+    let seen = srv.seen();
+    assert!(
+        seen.requests.iter().all(|r| r.authorized && r.db == "Shop"),
+        "{seen:?}"
+    );
+}

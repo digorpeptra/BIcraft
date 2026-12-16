@@ -591,3 +591,127 @@ fn live_account_reads_the_sample_nation_table() {
         log.iter().map(|e| &e.sql).collect::<Vec<_>>()
     );
 }
+
+/// An ODBC connection string naming Snowflake's driver runs through the connector:
+/// `Odbc.DataSource` is `Snowflake.Databases(server, warehouse, [Role])` navigated to the
+/// database and schema the string names, its tables folded as the connector's own; `Odbc.Query`
+/// runs the statement in that database and schema; a token in the string is refused, never
+/// shown, and a missing warehouse is named.
+#[test]
+fn odbc_connection_strings_of_the_snowflake_driver_run_through_the_connector() {
+    let server = FakeServer::start(account());
+    let c = connector(&server, Some(TOKEN), settings());
+    let o = options(&c);
+    let cs = format!(
+        "Driver={{Snowflake ODBC}};Server={HOST};Warehouse=COMPUTE_WH;Role=ANALYST;Database=SALES;Schema=PUBLIC;tracing=0"
+    );
+    let t = load_m_with(
+        &format!("Table.RemoveColumns(Odbc.DataSource(\"{cs}\"), {{\"Data\"}})"),
+        &o,
+    )
+    .unwrap();
+    assert_eq!(
+        col(&t, "Name"),
+        [
+            CellValue::Text("ORDERS".into()),
+            CellValue::Text("V_STATUS".into())
+        ]
+    );
+    let m = format!(
+        "let\n    Source = Odbc.DataSource(\"{cs}\"),\n    T = Source{{[Name=\"ORDERS\",Kind=\"Table\"]}}[Data],\n    \
+         R = Table.FirstN(Table.SelectColumns(T, {{\"ID\"}}), 2)\nin\n    R"
+    );
+    let t = load_m_with(&m, &o).unwrap();
+    assert_eq!(col(&t, "ID"), [CellValue::Int(1), CellValue::Int(2)]);
+    assert_eq!(
+        server.statements().last().unwrap(),
+        "SELECT \"ID\" FROM \"SALES\".\"PUBLIC\".\"ORDERS\" LIMIT 2"
+    );
+    let t = load_m_with(
+        &format!("Odbc.Query(\"{cs}\", \"SELECT * FROM SALES.PUBLIC.ORDERS\")"),
+        &o,
+    )
+    .unwrap();
+    assert_eq!(t.row_count(), 3);
+    let post = server
+        .requests()
+        .iter()
+        .rev()
+        .find(|r| r.method == "POST")
+        .unwrap()
+        .json();
+    assert_eq!(
+        (
+            &post["database"],
+            &post["schema"],
+            &post["warehouse"],
+            &post["role"]
+        ),
+        (
+            &json!("SALES"),
+            &json!("PUBLIC"),
+            &json!("COMPUTE_WH"),
+            &json!("ANALYST")
+        )
+    );
+    let before = server.requests().len();
+    let e = load_m_with(&format!("Odbc.DataSource(\"{cs};token=Hunter2\")"), &o).unwrap_err();
+    assert!(
+        e.to_string().contains("credential") && !e.to_string().contains("Hunter2"),
+        "{e}"
+    );
+    let e = load_m_with(
+        &format!("Odbc.DataSource(\"Driver=SnowflakeDSIIDriver;Server={HOST}\")"),
+        &o,
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("warehouse=…"), "{e}");
+    assert_eq!(server.requests().len(), before);
+}
+
+/// Get data's ODBC listing of Snowflake's driver: without a database, every database's schemas'
+/// tables, named `database.schema.table`, each `m` a `{[Name, Kind]}[Data]` step per level over
+/// `Odbc.DataSource` that loads; with the database and schema, that schema's tables alone.
+#[test]
+fn odbc_get_data_lists_the_snowflake_tree() {
+    let server = FakeServer::start(account());
+    let c = connector(&server, Some(TOKEN), settings());
+    let o = options(&c);
+    let cs = format!("Driver={{Snowflake ODBC}};Server={HOST};Warehouse=COMPUTE_WH");
+    let target = bicraft_data::m::odbc_drivers::target_of(&cs).unwrap();
+    let bicraft_data::m::odbc_drivers::Listing::Tree(levels) = target.listing else {
+        panic!("{target:?}");
+    };
+    let (items, truncated) = bicraft_data::m::navigate::odbc_tree(&cs, levels, &o).unwrap();
+    assert!(!truncated);
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "SALES.PUBLIC.ORDERS",
+            "SALES.PUBLIC.V_STATUS",
+            "SALES.STAGING.RAW"
+        ]
+    );
+    let orders = &items[0];
+    assert!(
+        orders.m.contains("Odbc.DataSource(")
+            && orders
+                .m
+                .contains(r#"Source{[Name="SALES",Kind="Database"]}[Data]"#)
+            && orders.m.contains(r#"{[Name="PUBLIC",Kind="Schema"]}[Data]"#),
+        "{}",
+        orders.m
+    );
+    let t = load_m_with(&format!("Table.FirstN({}, 2)", orders.m), &o).unwrap();
+    assert_eq!(col(&t, "ID"), [CellValue::Int(1), CellValue::Int(2)]);
+    // the string's database and schema: that schema's tables, by name
+    let cs = format!("{cs};Database=SALES;Schema=STAGING");
+    let target = bicraft_data::m::odbc_drivers::target_of(&cs).unwrap();
+    let bicraft_data::m::odbc_drivers::Listing::Tree(levels) = target.listing else {
+        panic!("{target:?}");
+    };
+    let (items, _) = bicraft_data::m::navigate::odbc_tree(&cs, levels, &o).unwrap();
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, ["RAW"]);
+}

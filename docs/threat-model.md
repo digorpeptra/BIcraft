@@ -176,6 +176,11 @@ mandatory in server mode (the Helm chart sets one).
   workspace and identity and re-checked against the ACL, CSRF checks (`X-Bicraft-Token`,
   `Origin`, `Sec-Fetch-Site`) on every `POST`; the cookie never reaches the MCP endpoint or the
   upload and delete routes.
+- Framing: every page sends `frame-ancestors 'none'` except the embed page, which only the
+  operator's `--embed-origin` origins may frame. Embed tokens are HMAC-signed with the server's
+  secret, short-lived, for one file of one workspace with reader access, and reach that view's
+  API only, never the MCP endpoint or the file routes; the embed page uses no cookie
+  ([embedding.md](embedding.md)).
 - Two workspaces never share a session or a folder; the Kubernetes packaging runs non-root with a
   read-only root file system, all capabilities dropped and `NetworkPolicy` objects
   ([kubernetes.md](kubernetes.md)).
@@ -247,3 +252,4 @@ it locally.
 | 2026-12-02 | First version: assets, eight adversaries, out of scope; claims checked against `main` at bf47078e. |
 | 2026-12-02 | The M evaluator and the Snowflake and Databricks answer readers are fuzzed (`m_evaluate`, `snowflake_answers`, `databricks_answers`; gap G134 closed). |
 | 2026-12-02 | Privacy levels are kept per user, not in the file; a source with no level blocks combining; a file's option to ignore the levels needs the user's confirmation. |
+| 2026-12-16 | Embedding a report in another site (G162): framing allowed per origin on the embed page only, signed short-lived embed tokens reaching one view's API. |

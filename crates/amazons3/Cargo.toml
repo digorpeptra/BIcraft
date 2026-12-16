@@ -1,0 +1,37 @@
+[package]
+name = "bicraft-amazons3"
+description = "Amazon S3 connector of BIcraft's Power Query evaluator (AmazonS3.Storage over S3's REST API, AWS Signature Version 4 with access keys), run only when explicitly allowed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+
+[features]
+# A scripted S3 server on 127.0.0.1 for the tests of this crate and the engine (src/fake.rs).
+fake-server = []
+
+[dependencies]
+bicraft-data.workspace = true
+bicraft-env.workspace = true
+bicraft-sigv4.workspace = true
+# x-amz-date (ISO 8601 basic) and the listings' dates (ISO 8601), as crates/azstorage reads dates.
+jiff.workspace = true
+# The fake server's own signature check (HMAC-SHA256, SHA-256), from the ring rustls already uses.
+ring = "0.17"
+# The XML listings and errors of S3, read-only, no DTD (as crates/azstorage reads the Blob
+# service's).
+roxmltree = "0.21"
+# The same blocking HTTP(S) client as crates/azstorage and crates/cosmosdb (rustls with ring,
+# webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+bicraft-amazons3 = { path = ".", features = ["fake-server"] }
+# the replay and iteration variables of the fuzz smoke test (tests/fuzz_smoke.rs)
+bicraft-env.workspace = true
+
+[lints]
+workspace = true

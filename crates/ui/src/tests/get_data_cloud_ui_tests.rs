@@ -1,5 +1,5 @@
-//! Get data › Snowflake, Databricks and Google BigQuery (G58, G21) through the accessibility tree, on an engine session
-//! whose connectors talk to the fakes of `testsupport/` and `bicraft-bigquery` (never a real
+//! Get data › Snowflake, Databricks, Google BigQuery, Google Sheets, Google Analytics and Salesforce (G58, G21) through the accessibility tree, on an engine session
+//! whose connectors talk to the fakes of `testsupport/`, `bicraft-bigquery` and `bicraft-salesforce` and `bicraft-webdata` (never a real
 //! account): the gallery shows the entries, Connect runs `source.credentials` with the token typed (kept out of the history),
 //! then `source.navigate`; an item previews with the connector allowed; Data source settings lists
 //! the host with its token, sends a new one on OK and clears it.
@@ -294,5 +294,208 @@ fn get_data_bigquery_stores_the_token_lists_previews_and_loads() {
         !rows(a)
             .iter()
             .any(|r| r.kind == "bigquery" && r.credential.is_some())
+    });
+}
+
+const GS_TOKEN: &str = "ui-google-sheets-token-0000";
+
+/// Get data › Google Sheets (G21, G58): the spreadsheet's URL and a token; Connect stores the
+/// token (kept out of the history), lists the sheets through `source.navigate {kind:
+/// googlesheets, url}`, previews and loads with the `googlesheets` connector; Data source
+/// settings lists the spreadsheet with its token and clears it.
+#[test]
+fn get_data_google_sheets_stores_the_token_lists_previews_and_loads() {
+    use bicraft_webdata::fake;
+    let book = fake::workbook(&[("Orders", &[&["id", "qty"], &["1", "3"], &["2", "5"]])]).unwrap();
+    let srv = fake::start_google_drive(book, GS_TOKEN).unwrap();
+    let root = srv.url("/drive/v3/");
+    let mut h = cloud_app(move |s| s.google_sheets_api_root = Some(root.clone()));
+    let url = format!(
+        "https://docs.google.com/spreadsheets/d/{}/edit",
+        fake::GOOGLE_SHEET_ID
+    );
+    click(&mut h, "Get data");
+    click(&mut h, "Google Sheets");
+    type_into(&mut h, "Spreadsheet URL", &url);
+    type_into(&mut h, "Access token", GS_TOKEN);
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the token");
+    assert_eq!(c["kind"], "googlesheets", "{c}");
+    assert_eq!(c["token"], Value::Null, "the history keeps no token: {c}");
+    until(&mut h, "the items", |a| listed(a, 1));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p, json!({"kind": "googlesheets", "url": url}));
+    h.get_by_label("Orders  (sheet)").click();
+    steps(&mut h, 3);
+    let p = last_sent(&h, "query.preview").unwrap();
+    assert_eq!(p["allow_connectors"], json!(["googlesheets"]), "{p}");
+    until(&mut h, "the preview", previewed);
+    h.get_by_label("qty");
+    h.get_by_label("Load Orders");
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| has_table(a, "Orders"));
+    assert!(!token_kept(&h, GS_TOKEN));
+    assert!(srv.seen().iter().all(|r| !r.target.contains(GS_TOKEN)));
+    // Data source settings: the spreadsheet with its token; Clear Permissions
+    click(&mut h, "Data source settings");
+    until(&mut h, "the list", |a| {
+        rows(a).iter().any(|r| r.kind == "googlesheets")
+    });
+    let r = rows(h.state());
+    let row = r.iter().find(|r| r.kind == "googlesheets").unwrap();
+    assert_eq!(row.credential.as_deref(), Some("token"));
+    // the row's label ends with an ellipsis when the URL does not fit
+    h.get_by_label_contains(&format!("Google Sheets · {}", &row.source[..40]))
+        .click();
+    steps(&mut h, 3);
+    click(&mut h, "Clear Permissions");
+    let p = last_sent(&h, "source.credentials").unwrap();
+    assert_eq!(p["kind"], "googlesheets", "{p}");
+    assert_eq!(p["clear"], true, "{p}");
+    until(&mut h, "the token is cleared", |a| {
+        !rows(a)
+            .iter()
+            .any(|r| r.kind == "googlesheets" && r.credential.is_some())
+    });
+}
+
+const GA_TOKEN: &str = "ui-google-analytics-token-0000";
+
+/// Get data › Google Analytics (G21, G58): Connect with a token and no property lists the
+/// accounts' properties (cubes, not loadable as such); a property, a dimension and a measure give
+/// one report table through `source.navigate {kind: googleanalytics, property, dimensions,
+/// measures}`, previewed and loaded with the `googleanalytics` connector; Data source settings
+/// lists the source with its token and clears it.
+#[test]
+fn get_data_google_analytics_lists_properties_then_loads_a_report() {
+    use bicraft_webdata::fake::google_analytics::{ADMIN_PATH, DATA_PATH, start_google_analytics};
+    let srv = start_google_analytics(GA_TOKEN).unwrap();
+    let roots = (srv.url(ADMIN_PATH), srv.url(DATA_PATH));
+    let mut h = cloud_app(move |s| s.google_analytics_roots = Some(roots.clone()));
+    click(&mut h, "Get data");
+    click(&mut h, "Google Analytics");
+    type_into(&mut h, "Access token", GA_TOKEN);
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the token");
+    assert_eq!(c["kind"], "googleanalytics", "{c}");
+    assert_eq!(c["token"], Value::Null, "the history keeps no token: {c}");
+    until(&mut h, "the properties", |a| listed(a, 4));
+    assert_eq!(
+        last_sent(&h, "source.navigate").unwrap(),
+        json!({"kind": "googleanalytics"})
+    );
+    h.get_by_label("Shop › Shop - GA4  (cube)");
+    // a property's report: its id, a dimension and a measure
+    click(&mut h, "Back");
+    type_into(&mut h, "Property", "2001");
+    type_into(&mut h, "Dimensions", "country");
+    type_into(&mut h, "Measures", "activeUsers");
+    click(&mut h, "Connect");
+    until(&mut h, "the report", |a| listed(a, 1));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(
+        p,
+        json!({"kind": "googleanalytics", "property": "2001", "dimensions": ["country"], "measures": ["activeUsers"]})
+    );
+    h.get_by_label("Shop - GA4  (table)").click();
+    steps(&mut h, 3);
+    let p = last_sent(&h, "query.preview").unwrap();
+    assert_eq!(p["allow_connectors"], json!(["googleanalytics"]), "{p}");
+    until(&mut h, "the preview", previewed);
+    h.get_by_label("Active users");
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| {
+        has_table(a, "Shop - GA4")
+    });
+    assert!(!token_kept(&h, GA_TOKEN));
+    assert!(srv.seen().iter().all(|r| !r.target.contains(GA_TOKEN)));
+    // Data source settings: the source with its token; Clear Permissions
+    click(&mut h, "Data source settings");
+    until(&mut h, "the list", |a| {
+        rows(a).iter().any(|r| r.kind == "googleanalytics")
+    });
+    let r = rows(h.state());
+    let row = r.iter().find(|r| r.kind == "googleanalytics").unwrap();
+    assert_eq!(row.credential.as_deref(), Some("token"));
+    h.get_by_label_contains("Google Analytics · ").click();
+    steps(&mut h, 3);
+    click(&mut h, "Clear Permissions");
+    let p = last_sent(&h, "source.credentials").unwrap();
+    assert_eq!(p["kind"], "googleanalytics", "{p}");
+    assert_eq!(p["clear"], true, "{p}");
+    until(&mut h, "the token is cleared", |a| {
+        !rows(a)
+            .iter()
+            .any(|r| r.kind == "googleanalytics" && r.credential.is_some())
+    });
+}
+
+const SFDC_TOKEN: &str = "00Dfake!ui-salesforce-token";
+
+#[test]
+fn get_data_salesforce_stores_the_token_lists_previews_and_loads() {
+    use bicraft_salesforce::fake;
+    let account = fake::Object::new(
+        "Account",
+        &[("Id", "id"), ("Name", "string"), ("NumberOfEmployees", "int")],
+        vec![json!({"Id": "001A00000000001", "Name": "Acme", "NumberOfEmployees": 120})],
+    );
+    let srv = fake::start(fake::Script::new(SFDC_TOKEN, vec![account], vec![])).unwrap();
+    let login = srv.login_url();
+    let mut h = cloud_app(|_| {});
+    click(&mut h, "Get data");
+    click(&mut h, "Salesforce objects");
+    type_into(&mut h, "Login URL", &login);
+    type_into(&mut h, "API version", "48.0");
+    type_into(&mut h, "Access token", SFDC_TOKEN);
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the token");
+    assert_eq!(
+        (c["kind"].as_str(), c["url"].as_str()),
+        (Some("salesforce"), Some(login.as_str())),
+        "{c}"
+    );
+    assert_eq!(c["token"], Value::Null, "the history keeps no token: {c}");
+    until(&mut h, "the items", |a| listed(a, 1));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(
+        p,
+        json!({"kind": "salesforce", "url": login, "reports": false, "api_version": "48.0"})
+    );
+    // the one object comes checked and previewed (a flat list, no tree)
+    until(&mut h, "the preview", previewed);
+    let p = last_sent(&h, "query.preview").unwrap();
+    assert_eq!(p["allow_connectors"], json!(["salesforce"]), "{p}");
+    h.get_by_label("NumberOfEmployees");
+    h.get_by_label("Load Account");
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| has_table(a, "Account"));
+    let seen = srv.seen();
+    assert!(
+        !seen.requests.is_empty() && seen.signed.iter().all(|ok| *ok),
+        "{:?}",
+        seen.requests
+    );
+    assert!(!token_kept(&h, SFDC_TOKEN));
+    // Data source settings: the org's login URL with its token; Clear Permissions
+    click(&mut h, "Data source settings");
+    until(&mut h, "the list", |a| {
+        rows(a).iter().any(|r| r.kind == "salesforce")
+    });
+    let r = rows(h.state());
+    let row = r.iter().find(|r| r.kind == "salesforce").unwrap();
+    assert_eq!(row.credential.as_deref(), Some("token"));
+    click(&mut h, &format!("Salesforce · {}", row.source));
+    click(&mut h, "Clear Permissions");
+    let p = last_sent(&h, "source.credentials").unwrap();
+    assert_eq!(
+        (p["kind"].as_str(), p["clear"].as_bool()),
+        (Some("salesforce"), Some(true)),
+        "{p}"
+    );
+    until(&mut h, "the token is cleared", |a| {
+        !rows(a)
+            .iter()
+            .any(|r| r.kind == "salesforce" && r.credential.is_some())
     });
 }

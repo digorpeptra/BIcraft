@@ -9,7 +9,7 @@ use bicraft_data::connect::{
     Arg, CmpOp, ConnectErrorKind, Connector, Literal, Pred, RemoteQuery, RemoteType, RemoteValue, Source,
 };
 use bicraft_trino::fake::{self, FakeServer, Reply, Script};
-use bicraft_trino::{Credential, FUNCTION, Password, Settings, StarburstConnector};
+use bicraft_trino::{AAD_FUNCTION, Credential, FUNCTION, Password, Settings, StarburstConnector, Token};
 use serde_json::{Value, json};
 
 const USER: &str = "reader";
@@ -353,6 +353,141 @@ fn sign_in_and_query_errors() {
             .all(|r| r.user.is_empty() && r.authorization.is_none()),
         "{:#?}",
         seen.requests
+    );
+}
+
+/// A throwaway access token the fake accepts (never shown: tests check it stays out of errors).
+const TOKEN: &str = "eyJ0eXAiOiJKV1QifQ.e30.fake-entra";
+
+/// A connector whose token provider gives `token` for the fake's host.
+fn with_token(token: &'static str) -> StarburstConnector {
+    connector("not-the-password", plain()).with_tokens(Arc::new(move |host: &str| {
+        (host == "127.0.0.1").then(|| Token::new(token))
+    }))
+}
+
+fn open_aad(c: &StarburstConnector, srv: &FakeServer, options: Option<Arg>) -> Box<dyn Source> {
+    let mut args = vec![Arg::Text("127.0.0.1".into()), Arg::Number(f64::from(srv.port()))];
+    args.extend(options);
+    c.open(AAD_FUNCTION, &args).unwrap()
+}
+
+#[test]
+fn starburst_aad_signs_in_with_the_token_and_sets_the_role() {
+    let mut script = Script::new(USER, PASSWORD, Arc::new(answer));
+    script.token = Some(TOKEN.into());
+    let srv = fake::start(script).unwrap();
+    let c = with_token(TOKEN);
+    let options = Arg::Record(vec![
+        ("Catalog".into(), Arg::Text("tpch".into())),
+        ("Role".into(), Arg::Text("analyst".into())),
+    ]);
+    let mut root = open_aad(&c, &srv, Some(options));
+    // lists (the catalog alone), previews and loads
+    assert_eq!(root.list(&[]).unwrap().len(), 1);
+    assert_eq!(root.list(&["tpch".into(), "sf1".into()]).unwrap().len(), 2);
+    assert_eq!(root.columns(&table("orders").table).unwrap().len(), 12);
+    assert_eq!(root.fetch(&table("orders"), 10).unwrap().rows.len(), 5);
+
+    let seen = srv.seen();
+    // the token alone signs in: no user name, no password
+    assert!(
+        seen.requests
+            .iter()
+            .all(|r| r.bearer && r.authorization == Some(true) && r.user.is_empty()),
+        "{:#?}",
+        seen.requests
+    );
+    // SET ROLE first, then the role the coordinator named on every later statement
+    assert_eq!(
+        seen.queries.first().map(String::as_str),
+        Some("SET ROLE \"analyst\"")
+    );
+    let posts: Vec<_> = seen.requests.iter().filter(|r| r.method == "POST").collect();
+    assert!(posts.len() > 2, "{posts:#?}");
+    assert_eq!(posts.first().and_then(|r| r.role.as_deref()), None);
+    assert!(
+        posts
+            .iter()
+            .skip(1)
+            .all(|r| r.role.as_deref() == Some("system=ROLE{analyst}")),
+        "{posts:#?}"
+    );
+    assert_eq!(
+        seen.queries.iter().filter(|q| q.starts_with("SET ROLE")).count(),
+        1
+    );
+
+    // without a token for the host, the user name and password sign in
+    let none = connector(PASSWORD, plain()).with_tokens(Arc::new(|_: &str| None));
+    let before = srv.seen().requests.len();
+    open_aad(&none, &srv, None).list(&[]).unwrap();
+    let seen = srv.seen();
+    let later = seen.requests.get(before..).unwrap_or_default();
+    assert!(!later.is_empty() && later.iter().all(|r| !r.bearer && r.user == USER));
+    // StarburstPresto.Contents never sends a token
+    let before = seen.requests.len();
+    open(&c, &srv, None).list(&[]).unwrap_err();
+    let seen = srv.seen();
+    assert!(
+        seen.requests
+            .get(before..)
+            .unwrap_or_default()
+            .iter()
+            .all(|r| !r.bearer)
+    );
+}
+
+#[test]
+fn starburst_aad_errors_never_show_the_token() {
+    let mut script = Script::new(USER, PASSWORD, Arc::new(answer));
+    script.token = Some(TOKEN.into());
+    let srv = fake::start(script).unwrap();
+    // a token the coordinator refuses
+    let wrong = with_token("eyJ0eXAiOiJKV1QifQ.e30.wrong-token");
+    let e = open_aad(&wrong, &srv, None).list(&[]).unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Credentials, "{e}");
+    assert!(
+        e.message.contains("401") && !e.message.contains("wrong-token"),
+        "{e}"
+    );
+    // a sign-in the caller cannot give (expired): its reason, nothing sent
+    let expired = connector(PASSWORD, plain()).with_tokens(Arc::new(|_: &str| {
+        Some(Err("the Entra sign-in has expired".into()))
+    }));
+    let before = srv.seen().requests.len();
+    let e = open_aad(&expired, &srv, None).list(&[]).unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Credentials, "{e}");
+    assert!(e.message.contains("expired"), "{e}");
+    assert_eq!(srv.seen().requests.len(), before);
+    // a token over plain HTTP is refused before anything is sent
+    let clear = StarburstConnector::new(
+        Arc::new(|_: &str| Err("no password".into())),
+        Settings {
+            encrypt: false,
+            ..Settings::default()
+        },
+    )
+    .with_tokens(Arc::new(|_: &str| Some(Token::new(TOKEN))));
+    let e = open_aad(&clear, &srv, None).list(&[]).unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Credentials, "{e}");
+    assert!(e.message.contains("HTTPS") && !e.message.contains(TOKEN), "{e}");
+    assert_eq!(srv.seen().requests.len(), before);
+    // undocumented ExtraConnectionString keys are refused by name
+    let extra = Arg::Record(vec![(
+        "ExtraConnectionString".into(),
+        Arg::Text("AllowSelfSignedServerCert=1;KrbServiceName=trino".into()),
+    )]);
+    let args = [
+        Arg::Text("127.0.0.1".into()),
+        Arg::Number(f64::from(srv.port())),
+        extra,
+    ];
+    let e = wrong.open(AAD_FUNCTION, &args).err().unwrap();
+    assert_eq!(e.kind, ConnectErrorKind::Unsupported, "{e}");
+    assert!(
+        e.message.contains("KrbServiceName") && e.message.contains(AAD_FUNCTION),
+        "{e}"
     );
 }
 

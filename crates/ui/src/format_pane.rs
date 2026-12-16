@@ -4133,7 +4133,7 @@ pub fn edit_answer(app: &mut App, page: &str, visual: &str, r: Result<Value, Str
 /// The ribbon's Format visual button (and the palette's Enter) without values: opens the Build
 /// pane on its Format tab, as Desktop's Format button does. True when it did.
 pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
-    if id != "visual.format" || app.access.as_deref() == Some("reader") {
+    if id != "visual.format" || app.reads_only() {
         return false;
     }
     let values = params
@@ -4159,7 +4159,7 @@ pub fn open_format(app: &mut App) {
 /// the tab shown. A reader gets the Build visual tab only.
 pub fn tabs(app: &mut App, ui: &mut Ui) -> Tab {
     let l = app.lang;
-    let reader = app.access.as_deref() == Some("reader");
+    let reader = app.reads_only();
     if reader {
         app.panes.format.tab = Tab::Build;
     }

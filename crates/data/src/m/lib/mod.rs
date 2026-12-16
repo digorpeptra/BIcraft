@@ -15,6 +15,7 @@ pub(crate) mod binfmt;
 pub(crate) mod clock;
 pub(crate) mod cube;
 pub(crate) mod datetime;
+pub(crate) mod duckdb;
 pub(crate) mod exprtree;
 pub(crate) mod extra;
 pub(crate) mod files;
@@ -28,6 +29,7 @@ pub(crate) mod misc_more;
 pub(crate) mod native_query;
 pub(crate) mod number;
 pub(crate) mod odbc;
+pub(crate) mod oledb;
 pub(crate) mod parquet;
 pub(crate) mod parquet_meta;
 pub(crate) mod partition;
@@ -112,6 +114,7 @@ pub(crate) fn table() -> HashMap<&'static str, &'static Builtin> {
         pdf_tables::FUNCS,
         access::FUNCS,
         odbc::FUNCS,
+        oledb::FUNCS,
         rdata::FUNCS,
     ] {
         for f in group {

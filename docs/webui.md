@@ -111,6 +111,7 @@ POST {root}api/interact[?v=VIEW]       view.interact, X-Bicraft-Token from the p
 | app page | `/app/` (`/app` → 308) | `/w/<id>/view/app/` (new private view, as `…/view/`) |
 | files | `/app/boot.js`, `/app/bicraft_web.js`, `/app/bicraft_web_bg.wasm` | same under `/w/<id>/view/app/` |
 | default UI | `/` (HTML) unless `--ui egui` | `/w/<id>/view/` (HTML) |
+| embed page | none | `/w/<id>/view/embed/`, with `--embed-origin` or `--embed-secret-file` only: the app with no credentials of its own, framed by the allowed origins (docs/embedding.md) |
 
 - `bicraft-cli view FILE --ui egui` prints (and with `--open` opens) the `/app/` URL. The HTML page
   stays at `/`.
@@ -122,6 +123,12 @@ POST {root}api/interact[?v=VIEW]       view.interact, X-Bicraft-Token from the p
   the client accepts it (stored compressed in the binary, inflated for clients that do not),
   `ETag` + `Cache-Control: no-cache` (a reload costs a 304), `Cross-Origin-Resource-Policy:
   same-origin`, `nosniff`.
+- **Reading views** (G162, docs/embedding.md). The app's query picks the report-only view:
+  `?embed=1` (implied on the embed page), `page=<name or display name>`, `tabs=0` to hide the page
+  tabs. Readers, and every caller of a `--read-only` server, get the viewer (the report, its page
+  tabs and a toolbar of the reader's tools); an editor switches with View › Reading view and
+  View › Report only. Both are view state of the window (`crates/ui/src/reading.rs`), not engine
+  commands.
 
 ## Building and embedding
 

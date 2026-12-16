@@ -41,7 +41,8 @@ the visual.
 
 **Bodies.** Cards (classic, new, multi-row), KPI, gauge, clustered / stacked / 100 % bar and
 column, ribbon (ranked columns joined by ribbons), line, area (stacked, 100 %), line-and-column combos (secondary
-axis), pie, donut, treemap (squarified), funnel, waterfall, scatter (bubble size, legend
+axis), pie, donut, treemap (squarified), funnel, waterfall (a breakdown splits each step into its
+items' changes, the five largest first and the rest as "Other"), scatter (bubble size, legend
 colours, trend line), table and matrix (column widths from content, totals, subtotals of a
 two-level matrix, data bars, background and font colours, icons, web-URL underlines, column
 styles), slicers (`slicers.rs`: the classic slicer as a list with check boxes, "Select all",
@@ -315,8 +316,9 @@ strokes the outline three times up to twice `glow_blur` (5) px wide in `glow` (t
 `glow_transparency` (50 %). These defaults and the blur drawn as strokes are BIcraft's, inner
 shadows are drawn outer; neither is drawn under high contrast. Not drawn: disabled state,
 rotation, text alignment and margins; theme `visualStyles` for navigators are not read.
-Desktop's own defaults (the look of a freshly inserted navigator) are not known from a public
-source and are not reproduced; not compared with Desktop pixel for pixel.
+Desktop's own defaults for a page navigator under a Fluent 2 base theme were observed on 2026-12-16
+(*Desktop capture of the render test report* below) and are drawn; the bookmark navigator's and the
+classic look's are not known and are not reproduced; not compared with Desktop pixel for pixel.
 
 **High contrast** (2026-11-19). `RenderOptions::high_contrast` (the app's View › High-contrast
 colours; `report.render {high_contrast: true}` and `bicraft-cli render --high-contrast` since
@@ -750,17 +752,118 @@ theme tokens; a report without a theme stays classic. On a chart whose title is 
 whose subtitle is shown without text, the renderer puts the values in the title and the "by"
 part in the subtitle, as Desktop did (the producer's title is split at its first "by" word in
 any language BIcraft writes, since it follows Desktop's UI language, not the model culture).
+The subtitle belongs to the title: a visual whose title is off draws no subtitle (and so no
+divider), even under this theme's shown subtitles, so a sparkline with its title off keeps its
+height for the line (2026-12-15; Power BI Desktop 2.161.732.0 drew no subtitle and no divider on a
+line chart, a card and a 120 × 50 chart whose title is off, below).
 
 `cargo xtask render-compare` on that page, BIcraft's drawing against Desktop's capture
 (measured, 2026-12-14): mean similarity 0.952 before (the modern defaults), 0.977 after; the
 charts' texts all match in size and colour (text score 0.71 to 1.00 for the column charts, 0.82
 to 1.00 for the line chart).
 
+### Line shapes, tables and slicers (2026-12-15)
+
+Power BI Desktop 2.160.1233.0 (Store, French UI), 2026-12-15: a second synthetic report,
+`cargo xtask oracle-gen fluentparts` (line charts with `lineStyles.lineChartType` unset, `linear`,
+`smooth` and `step` over the same six points; tables; list slicers in multi select, single select
+and with "Select all", with and without a selection), on the same base theme, read with
+`geometry.mjs` (the paths' `d` attributes and the boxes of the page's elements) and `fonts.mjs`
+(each text element's computed font and the platform faces DevTools reports). The recorded values
+are in `crates/render/tests/desktop/fluent2_parts.json`.
+
+| Part | Desktop | BIcraft |
+|---|---|---|
+| Line, default | smooth, as `smooth` | the Fluent 2 theme sets `lineChartType` smooth |
+| Line, `smooth` | a cubic curve through every point: tangent 0 where the line turns (a peak or a trough), else Steffen's monotone tangent; at an end, the tangent that makes the first or last piece a parabola; control points a third of the way along x | the same curve (`axes::smooth_controls`, the controls equal Desktop's to 0.01 px), flattened to 16 points a piece |
+| Line, `step` | horizontal to half-way between two points, vertical, horizontal | the same |
+| Line width | 3 px (2.161.732.0, below) | 3 px |
+| Table | over the grid, a 40 px band with a "Filtrer (0)" button at the right (24 px high, 1 px #C7C7C7 outline, 4 px corners, a 16 px filter icon, 12 px text); the grid starts 16 px under the band | the band and the button, with its count (below) |
+| Table header | 37 px: 4 px above the text, 14 px below, regular weight, a 1 px rule in the text colour under it | the same |
+| Table rows | 27 px (4 px above and below 14 px text), no rule between rows, columns at their natural width, a vertical scroll bar when rows overflow | the same |
+| Table total | 28 px under a 1 px rule, bold | the same |
+| Slicer header | 16 px at x 8.4 | unchanged |
+| Slicer items | 38 px apart, the first item 18 px under the visual's top; a 16.8 px check box at x 8 inside the item, 10.7 px under its top, its outline #797775, filled with the text colour when selected; the text at x 32.8, centred on the box | the same |
+| Single select (`strictSingleSelect`) | radio buttons: a 14 px ring (#797775, the text colour when selected) and an 8.7 px dot; no "Select all" row; with nothing selected, the first item is selected, and it filters the page (below) | the radio buttons and no "Select all" row; with nothing selected, the first item is drawn selected and filters the page (below) |
+| Titles' face | `wf_standard-font`, a web font named StandardFont, about 12 % narrower than Segoe UI at 20 px; subtitles and axis labels in Segoe UI | Segoe UI (left: the face is not ours to ship) |
+
+The renderer draws tables and list slicers this way when the snapshot's theme has `fluent2: true`
+(the engine sets it for a `Fluent2-…` base theme), and keeps the classic and modern geometry
+otherwise.
+
+#### Titles, line width, action buttons and single select (2026-12-15, Desktop 2.161.732.0)
+
+The Store updated Desktop to 2.161.732.0 (Store, French UI) before this session. A third synthetic
+report, `cargo xtask oracle-gen fluentchecks` (pages Titles, Widths, Filters, Cross, PageF, Single,
+Radio), on the same base theme, read with the new `tools/render-oracle/checks.mjs` (per visual: its
+text nodes, thin lines, SVG paths with their stroke width and the page zoom, buttons and grid rows;
+it can resize the view and click points of the page) in editing view. The values are in
+`crates/render/tests/desktop/fluent2_parts.json` (`title_off`, `lines.width_px`,
+`action_buttons`).
+
+| Part | Desktop 2.161.732.0 | BIcraft |
+|---|---|---|
+| Title off, subtitle on (a text or automatic), divider on | no title area at all: the container is marked as having no title, and neither the subtitle nor the divider is drawn, on a 400 × 200 line chart, a 200 × 140 card and a 120 × 50 line chart | the same (since 2026-12-15) |
+| Title on, subtitle and divider on | title, subtitle, then the divider (a 1 px #616161 rule); a card, which has no automatic title, draws its subtitle and divider under an empty title | unchanged |
+| Line width | the line path's stroke width is 3 page pixels by default, the same at page zooms 0.31, 1.03 and 1.56 (the SVG is scaled with the page), on one series, two series and a linear line; a `strokeWidth` set to 4 or 1 is drawn as set. The 2.5 px of the 2.160 notes came from reading pixels | the Fluent 2 theme sets `lineStyles.strokeWidth` 3 |
+| Table action buttons | "Trier (n)" then "Filtrer (n)" at the band's right, 8 px apart (Sort is new in 2.161) | "Sort (n)" and "Filter (n)" (EN; "Trier", "Filtrer" FR) |
+| Matrix action buttons | "Filtrer (n)" alone, the grid at the table's place | the same band |
+| Filter count | the visual's own filters with a condition: 0 without, 1 with one visual-level filter (table and matrix), 2 with filters on two fields; a page filter, a slicer selection and a cross-filter from a column chart leave it at 0 | the visual's filter cards whose type is not `none` |
+| Sort count | 0 with no sort set, 1 after a click on one column header | the fields of the visual's `sort` |
+| A title (tables and matrices have no automatic one) | on the band's line, at the left, centred on the buttons (34.9 px from the visual's top); the grid does not move | the same when no subtitle or divider is drawn; else the stacked header |
+| Row selection | each row has a selection cell, visually hidden (accessibility text only); the grid's geometry is unchanged | not drawn (nothing visible) |
+| Single select, nothing selected | the first item (`A`, `G1`) is selected and the table and card on the page show only its rows | the same (since 2026-12-15): the first item the slicer lists, after its own filters, is selected in the snapshot, the drawing, the exports and the reader's view; a saved or clicked selection wins, an empty slicer filters nothing, and the item is not written to the file (`interact::effective_shown`) |
+
+Desktop has no reading view, so the buttons were seen in editing view only.
+
 Left: Desktop's titles and slicer header use its `wf_standard-font` face, which BIcraft does not
-ship (it draws Segoe UI at the same size and weight); the smooth line (the renderer draws
-straight segments); the table's taller rows, regular header over a dark rule and the "Filter"
-button Desktop shows over it; the slicer's larger check boxes and spacing; the text box's 14 px
-default text.
+ship (it draws Segoe UI at the same size and weight); the Sort and Filter buttons' menus;
+the line width of combos and area charts (not observed); the area under step and smooth lines and
+stacked areas (not observed); the text box's 14 px default text.
+
+## Theme colour classes (2026-12-16)
+
+Microsoft Learn's "Create custom report themes" (updated 2026-11-20) ties texts and grids to the
+theme's structural colour classes and text classes; a custom theme lays over the base theme, and
+a visual's own formatting comes first. BIcraft resolves a text or grid colour in this order:
+
+1. the visual's own formatting (its `objects`);
+2. the theme's `visualStyles` for the visual (custom theme over base theme file);
+3. the colour class or text class Learn ties to the element, when a theme file sets it;
+4. the look's own colour: Fluent 2's measured greys, the classic look's fixed greys, or colours
+   derived from `foreground` and `background`.
+
+`theme::resolve` (`crates/engine/src/theme.rs`) keeps the colour classes the base theme file and
+the custom theme set (`foreground`, `foregroundNeutralSecondary`, `foregroundNeutralTertiary`,
+`background`, `backgroundLight`, `backgroundNeutral`, `tableAccent`) and lists them in the
+snapshot as `theme.color_classes`. Only theme files count, not the look's built-in values. Two
+places apply step 3:
+
+- **Fluent 2 base theme without its file.** `theme_fluent2.rs` builds its measured styles from the
+  classes: titles take the `title` text class, else `foreground`; table, card and slicer text
+  take `foreground`; subtitles and axis and legend labels take `foregroundNeutralSecondary`; card
+  category labels take `foregroundNeutralTertiary`, else the secondary class; gridlines take
+  `backgroundLight`; table rows and headers take `background`. The measured values (#242424,
+  #616161, #F0F0F0, #FFFFFF) fill in for classes no file sets. The visual frame (white, #E6E6E6
+  border) and the page (#F7F7F7) stay as measured: Learn ties no class to them.
+- **Renderer.** `Ctx::classes` (`crates/render/src/data.rs`) reads `color_classes`. Axis labels
+  and other secondary text (`Ctx::muted`) take `foregroundNeutralSecondary`, and gridlines
+  (`Ctx::grid`) take `backgroundLight`. In the classic look, `Ctx::classic_ink` replaces Desktop's
+  fixed greys with the class that colours the element: `foreground` for titles (#C8C8C8), table
+  text (#333333), slicer headers and values (#000000) and the new list and button slicers
+  (#333333); `foregroundNeutralSecondary` for legend text and list slicer items (#666666);
+  `foregroundNeutralTertiary`, else the secondary class, for card and multi-row card category
+  labels (#666666, #A6A6A6). In every look, the text slicer's hint takes
+  `foregroundNeutralSecondary` (#666666 otherwise), and Fluent 2's table and matrix action
+  buttons (Filter, Sort) take the theme's `background` as their fill, as Learn ties button fills
+  (white in Fluent 2, so unchanged there).
+
+Two choices are BIcraft's, not Learn's: an unset tertiary class falls back to the secondary
+class, and Fluent 2's table rows take `background`. Learn names no class for table row fills.
+None of this was checked in Desktop.
+`rendertest_tests::every_page_draws_cleanly` shows the effect on the dark variants (see *Render
+test report*). The tests are `a_dark_theme_over_fluent2_colours_texts_and_grids_by_its_classes`
+(engine) and `a_dark_themes_colour_classes_replace_the_classic_greys` (render).
 
 ## Tests
 
@@ -771,7 +874,10 @@ default text.
   out of range).
 - `crates/render/src/slicers.rs`: each slicer mode draws its parts (boxes filled for the
   selection, partial "Select all", search rule, dropdown chevron, handles per range mode,
-  hierarchy parents only) and hostile slicer states never panic.
+  hierarchy parents only; Fluent 2 boxes and radio buttons at Desktop's places) and hostile
+  slicer states never panic.
+- `crates/render/src/axes.rs`, `tables_tests.rs`: the smooth and step lines and the Fluent 2
+  table against Desktop's recorded drawing (`tests/desktop/fluent2_parts.json`).
 - `crates/render/tests/golden.rs`: synthetic pages (charts; cards, gauge, table with data
   bars and icons, matrix, slicer, treemap, text box, placeholder; drilled visuals: an axis
   expanded down a level, an axis drilled into a member, a matrix with +/- icons and one member
@@ -781,6 +887,179 @@ default text.
 - `crates/engine/src/render.rs`: `report.render` on a session built with commands (inline base64,
   files, read-only, bad parameters); `crates/mcp/src/tests.rs`: `render_page` returns an image
   block.
+- `xtask/src/oracles/rendertest_tests.rs`: the render test report (below).
+
+## Render test report (2026-12-16)
+
+One stable synthetic report to verify and test the renderer, instead of a new report for each
+Desktop session. `cargo xtask oracle-gen rendertest` writes it with BIcraft's own commands over a
+small model (table `Sales`: dates of 2025, regions placed in countries, categories, products;
+measures Total, Cost Total, Margin %, Units, Goal; the hierarchy Products = Category → Product),
+on Desktop's new-report base theme (`Fluent2-…`, as `report.new` names it). Its 19 pages:
+
+| Pages | What they hold |
+|---|---|
+| Columns and bars; Lines and areas; Ribbon waterfall funnel scatter; Pie donut treemap | every cartesian and part-of-whole family: clustered, stacked and 100 % columns and bars, line, area, stacked and 100 % areas, both combos, ribbon, waterfall (with and without breakdown), funnel, scatter (with and without size), pie, donut, treemap (with and without details) |
+| Cards KPI gauge; Tables and matrices | card, new card, multi-row card, KPI, gauge (with and without target); tables (totals on and off) and matrices (columns, an expanded hierarchy) |
+| Slicers | list, Select all, single select, dropdown, between (numbers and dates), horizontal tiles; button, list and text slicers |
+| Text shapes buttons; Maps; Decomposition and influencers | text box, rectangle, oval and arrow shapes, icon and text buttons, page navigator; bubble and filled maps over country names (drawn offline); decomposition tree, key influencers |
+| Titles; Data labels; Axes and gridlines; Legends; Conditional formatting; Small multiples | the same chart with its title automatic, off, custom and centred, with a subtitle and a divider, off with a subtitle; labels in each position; axes off, titles off, gridlines off and dashed, display units, log scale; the legend at the top, bottom, left, right, top centre and off; table backgrounds, font colours, data bars and icons, a chart's gradient, matrix rules; small multiples on columns, lines and bars |
+| Page 4 by 3; Page letter; Page custom tall | the 4:3 and Letter page sizes and a 600 × 900 page |
+
+Each visual has a key that says what it shows ("Legend left", "Slicer between dates, Date"): its
+name in the files comes from that key, its alt text is the key, and `layout.json` lists every
+visual's page, rectangle, key, type and the texts it must draw, so a comparison names the feature
+that differs.
+
+```text
+cargo xtask oracle-gen rendertest DIR         -> DIR/cmds.json, DIR/layout.json
+bicraft-cli run --file DIR/cmds.json          -> DIR/RenderTest.pbip and its two folders
+cargo xtask oracle-gen rendertest DIR canon   -> the project's GUIDs numbered in order
+```
+
+The same bytes on every platform: pages and visuals are named from their keys, the data is an M
+literal, and `canon` numbers the random lineage tags and logical ids
+(`00000000-0000-4000-8000-…`, in order of first appearance). The committed copy is
+`testsupport/rendertest/` (with `SOURCE.txt`). The tests in
+`xtask/src/oracles/rendertest_tests.rs` (they open the project with the engine, which the
+renderer's own crate cannot):
+
+- `fixture_matches_the_generator` builds the report twice in-process and fails when the two runs
+  differ or when they differ from the committed copy; `BICRAFT_BLESS=1` rewrites it.
+- `every_page_draws_cleanly` renders every page with the bundled fonts only (Windows and Linux
+  alike) in four looks: the report's Fluent 2 base theme, the dusk theme over it, the classic look
+  (the report without its base theme) and dusk over that. Relations, not pixel values: every
+  visual's status is `drawn` (key influencers: BIcraft's badged estimate); every text run lies
+  inside the visual that holds its centre and inside the page; no edge of the box a text is
+  drawn in (a visual's body) cuts it (the text dump's `clipped`: the line box less a fifth above
+  and below crosses that edge by more than half a pixel); no two texts of a visual overlap
+  (the middle 60 % of each line box, so line gaps do not count); each visual draws the texts its
+  key promises ("East", "Bikes", a custom title); every pixel outside the visuals is the page
+  background; text reads at 4.5:1 against the colour under it (3:1 for large text, WCAG 2.1
+  1.4.3), except in the classic look, whose colours are Desktop's (#777777 axis labels are
+  4.48:1). What the checks find today is listed in `testsupport/rendertest/findings.txt`; a new
+  finding fails the test (a regression), and so does a listed one that is gone (a fix: take it
+  off the list); `BICRAFT_BLESS=1` rewrites the list. `BICRAFT_DESKTOP_SHOTS=DIR` keeps every
+  page's PNG and text runs under `DIR/rendertest/<look>/` for a human look.
+
+What the checks found on 2026-12-16 (each on [G146](gaps-open.md#g146-renderer-limits-from-the-report-templates-2026-12-03)):
+a dark theme over the Fluent 2 base theme kept Fluent 2's text colours (#242424 titles, #616161
+axis labels: about 1:1 on the dark page) and white table grids, and over the classic look kept
+the classic axis, legend, slicer and table text colours (#777777, #666666, #000000, #333333):
+fixed the same day (*Theme colour classes*), 169 findings taken off. Still listed in the dark
+looks: the report's own conditional formats (light gradient and rule fills, data bars, dark red
+font rules) under the theme's light text, as a visual's own formatting comes first; key
+influencers' fixed light panel and dark text. Also found: white data labels on light data
+colours (3.35:1 on #118DFF, 3.20:1 on #E66C37; lower on the dark theme's lighter colours) in
+column, bar, funnel and treemap labels; the KPI's green value on its green
+trend area (2.44:1); the scatter's last X axis label cut by the visual's edge, and the classic
+gauge's maximum (both fixed: *Desktop capture of the render test report* below).
+
+Fixed the same day (branch `fix/g146-render-layout`): the waterfall's legend drawn over its
+category labels (it now keeps its own band, as the other cartesian charts do); the waterfall's
+breakdown, drawn as a waterfall without one (see *Bodies*; `breakdown.maxBreakdowns` is not read
+yet, the order of a category's steps is BIcraft's reading of Learn); the list, button and text
+slicers' header cut at the top (its line box now starts at the body's top). The list slicer with
+Select all, the horizontal tiles and the button slicer showed one item because the page's
+single-select slicer took its first item, as Desktop 2.161.732.0 does, and filtered them: the
+report turns that slicer's interactions with the rest of its page off, and they show all their
+items.
+
+Capturing it in Desktop: `tools/render-oracle/capture.ps1` opens a PBIX, so save the project as
+one first (`bicraft-cli run` with `file.open` of `RenderTest.pbip` and `file.save_as` of
+`render-test.pbix`; for the dark look, `theme.set {"builtin": "dusk"}` then another `file.save_as`),
+then capture its pages (`capture.mjs PORT OUT 1280 PAGE…`; the page-size pages at their own
+width, 960, 816 and 600), render ours with `bicraft-cli render render-test.pbix --out ours
+--text-json` and compare with `cargo xtask render-compare DESKTOP OURS layout.json` (*Fidelity
+oracle* below).
+
+### Desktop capture of the render test report (2026-12-16)
+
+Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-16: the report as `oracle-gen
+rendertest` writes it, saved as a PBIX by `bicraft-cli`, opened as written (its Fluent 2 base
+theme) and with BIcraft's dusk theme set over it (the dark look of the render checks), every page
+captured with `tools/render-oracle/capture.mjs` and read with `checks.mjs` and `geometry.mjs` (text
+nodes, their colours, the SVG shapes' fills). The captures stay outside the repository; this
+section is our reading of them, and the values the tests use are in
+`crates/render/tests/desktop/rendertest.json`. The classic look (the report without its base
+theme) was not opened.
+
+What Desktop drew for the four questions the render checks raised:
+
+| Question | Desktop 2.161.732.0 | BIcraft |
+|---|---|---|
+| Data labels inside columns, bars, funnel stages and treemap tiles, colour automatic | the theme's background colour on every fill: white on #118DFF (3.35:1), #12239E and #E66C37 (3.20:1) under Fluent 2; #1E2130, the dusk theme's background, on its light fills (#7FB2FF, #FFB454) | the same (`axes::inside_color`, the funnel's and treemap's labels): white where the theme's background is white, as the 2026-12-08 notes found on 40 fills ([chart-labels.md](formats/chart-labels.md#inside-labels-are-white-unless-a-colour-is-set-2026-12-08)) |
+| A KPI that meets its goal | the value in the theme's `good` colour, the trend area that colour at 20 % opacity: #9FD89F over #ECF7EC under Fluent 2 (1.5:1), #5CD6B8 under dusk; the goal and the distance in the text colour (#242424, 16.8 px, regular) | the value and its area in the theme's `good`, else Desktop's default green as before; Fluent 2's `good` is #9FD89F and its `bad` #EEACB2 (`theme_fluent2.rs`) |
+| Page navigator, styles not set | no frame round the visual; one button per page filled with the theme's background, a 1 px #D1D1D1 outline and 14 px regular text in its foreground, the current page filled with the first data colour darkened by 40 % and its text in the background, no accent bar: white buttons, #242424 text and #0A5599 with white (7.6:1) under Fluent 2, #1E2130 buttons, #F0F2F7 text and #4C6B99 with #1E2130 (2.94:1) under dusk; labels wrapped onto two lines, then cut with "…" | the same colours and sizes, no frame (`bodies::fluent2_nav`, the theme's `pageNavigator` style); labels wrapped onto two lines, then cut (`bodies::nav_lines`) |
+| Subtitle of the filled map, gauges and KPI (subtitle shown by the theme, no text) | the KPI splits its title ("Total et Goal", "par Date"); the gauges ("Margin %", "Total et Goal") and the filled map ("Country et Region") draw their title alone, no subtitle | an automatic title without a "by" part draws no subtitle; the bubble map still splits "Total by Country" (below) |
+
+So white labels on the first data colours, the KPI's pale green and a dark theme's current page
+in a navigator are Desktop's own colours: the
+render checks accept those pairs (`DESKTOP_COLOURS` in `xtask/src/oracles/rendertest_tests.rs`,
+each with its reason) instead of listing them as findings. The waterfall draws Desktop's colours
+too: increases in the theme's `good`, decreases in its `bad` (#9FD89F and #EEACB2 under Fluent 2,
+#5CD6B8 and #FF8A8A under dusk; the breakdown's "Other" step #FDCFB4, not drawn by BIcraft).
+
+Page by page, BIcraft's drawing (`bicraft-cli render`, before this lot's changes) against
+Desktop's, on the report as written (Fluent 2). Sizes are page pixels; "matches" means the same
+structure, texts and colours at a look, not pixel equality:
+
+| Page | Visual | Matches | Differs in BIcraft |
+|---|---|---|---|
+| Columns and bars | all six | titles split, axes, legends, colours; the 1 px white gap between stacked segments (now drawn) | columns and bars about twice as thick |
+| Lines and areas | line | smooth 3 px lines, legend | none seen |
+| | area, stacked and 100 % areas, both combos | areas, legends, secondary axis; smooth 3 px lines (now drawn) | no vertical gridlines on the stacked areas |
+| Ribbon waterfall funnel scatter | ribbon | ribbons and order | no value axis or gridlines (Desktop draws both) |
+| | waterfall | steps and connectors | green #1AAB40 increases (Desktop: the theme's good, now drawn); the legend over the category labels |
+| | waterfall with breakdown | | drawn as a waterfall without breakdown (Desktop: a step per category within each region, rotated labels, a scroll bar, an "Other" step) |
+| | funnel | stages, labels, conversion rates | labels 12 px (Desktop: 14 px category and value labels) |
+| | scatter, scatter with size | points, axes | the title names the Y measure only ("Total"; Desktop: "Units et Total", "Units, Total et Margin %"); larger points |
+| Pie donut treemap | pie, donut | slices, colours; the legend shown, labels "value (percent)" (now drawn) | the legend in a row above the plot (Desktop: a column at the right); the donut's ring thicker, without the total in its centre |
+| | treemap, treemap with details | tiles, label colour | no legend (Desktop: under the tiles); labels bold (Desktop: regular 14 px); with details, a colour per product (Desktop: a colour per category, the product names at the tiles' bottom) |
+| Cards KPI gauge | card, multi-row card | values, labels | the multi-row card's region names grey and bold (Desktop: #118DFF, regular) |
+| | new card | values and labels | each value in its own outlined box (Desktop: no boxes) |
+| | KPI | trend area, goal, distance | the colours (now Desktop's); the value bold and the goal line bold 10.7 px (Desktop: regular 28 px and 16.8 px) |
+| | gauges | arc, labels | the subtitle repeated the title (now gone); the callout bold #242424 (Desktop: regular #616161) |
+| Tables and matrices | table | the band, header, rows, total | none seen beyond the face |
+| | matrices | values, totals | header bold (Desktop: regular, the total column bold); banded rows (Desktop: none); the expanded hierarchy matrix shows no +/- icons (Desktop: collapsed, with + boxes) |
+| Slicers | all | items, header, selection | range handles are bars (Desktop: 20 px circles); the dropdown's box without its outline; the list slicer with Select all, the tiles and the button slicer show one item in Desktop too (so "Bikes not drawn" is Desktop's look as well) |
+| Text shapes buttons | text box | text | none seen |
+| | rectangle, oval, arrow | shape, fill; no frame, the shape filling the box, a #0D6ABF outline (now drawn) | none seen |
+| | buttons | icons, text; no frame, filled #0E71CC, white icon and text (now drawn) | none seen |
+| | page navigator | pages | tab style, current page #118DFF text on white, labels on one line (now Desktop's buttons and two-line labels) |
+| Maps | both | | map visuals are turned off in this Desktop's security options: both showed their title over a notice, so only the titles were compared (the bubble map's "Total par Country" unsplit, the filled map's "Country et Region" without subtitle; BIcraft's auto title of a map without measures joins the fields with ", ") |
+| Decomposition and influencers | decomposition tree | the root bar and its value | the root's name bold (Desktop: regular #242424, value #616161) |
+| | key influencers | tabs, question | BIcraft's placeholder (Desktop ran the analysis and found no influencer) |
+| Titles | all six | split, custom, centred, off | the divider inside the padding, light grey (Desktop: the visual's full width, darker); with the title off Desktop draws larger axis labels |
+| Data labels | all six | positions, colours (now) | labels that do not fit are cut by Desktop at the column's edge ("0,30M" over a 40 px column); BIcraft writes "0…" |
+| Axes and gridlines | log scale 1,000 to 30,000 | log ticks | the axis runs to 100K (Desktop: ends at the 30,000 set) |
+| | Y axis off | | gridlines drawn (Desktop: none with the Y axis off) |
+| Legends | left, right | | the legend in a row above the plot (Desktop: a column at the plot's left or right) |
+| Conditional formatting | icons | | coloured dots (Desktop drew a broken image for each: the icon our generator writes is not one it knows) |
+| | column gradient | the colours | no gradient legend (Desktop: "0,07M ▭ 0,3M" under the plot) |
+| Small multiples | all three | panels, titles | each panel its own value axis (Desktop: one shared axis, panels separated by rules, category labels rotated); the 2 by 2 bars show one region a panel (Desktop: two, with a scroll bar) |
+| Page 4 by 3, letter, custom tall | all | page sizes, visuals | as the pages above |
+
+Under dusk (BIcraft's dark theme written as a custom theme), Desktop drew the titles in the theme's
+foreground (#F0F2F7), axis labels and subtitles in its `foregroundNeutralSecondary` (#C3C8D6) and
+the page and visuals in its background: the dark-theme colour resolution BIcraft does not do yet
+(another lot's).
+
+Drawn since (branch `fix/g146-render-desktop-diffs`), from this comparison alone: under the
+Fluent 2 base theme, stacked columns and bars leave a 1 px gap in the visual's background colour
+between two segments (`charts::STACK_GAP`); the areas' and combos' lines are smooth and 3 px,
+pies and donuts show their legend (position right) with "value (percent)" labels, shapes and
+action buttons have no frame and fill the visual's box, a button filled #0E71CC with white text
+and icon (`theme_fluent2::doc`); a shape's outline is its fill darkened by a quarter (#0D6ABF
+round #118DFF, `shapes::shape_body`); the page navigator wraps a label onto two lines and cuts
+the second with "…" (`bodies::nav_lines`). In every look, a scatter's plot ends half its last X
+label's width before the visual's edge when that is more than the usual margin, and a gauge
+whose minimum and maximum sit beside its ends keeps their width beside it, so "1,020" and
+"100.0%" are no longer cut. The recorded values are in `rendertest.json` (`fluent2_marks`).
+Not fixed, for want of an observation: the bar thickness (Desktop's bar width or category gap in
+page pixels for the six visuals is needed; "about twice as thick" is not enough to set
+`innerPadding`), the legend as a column at the right (the left and right legends' layout, a
+separate lot), and the donut's total (its text, size and colour were not recorded).
 
 ## Fidelity oracle (Power BI Desktop)
 

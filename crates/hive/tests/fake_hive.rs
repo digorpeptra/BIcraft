@@ -732,3 +732,199 @@ fn an_impala_database_is_still_found_by_kind_database() {
     let t = load_m_with(&m, &desktop_options(Flavor::Impala)).unwrap();
     assert_eq!(t.row_count(), 3);
 }
+
+/// An ODBC connection string naming the Simba Spark driver with a host other than a Databricks
+/// workspace's runs through the Spark connector: `Odbc.DataSource` is
+/// `ApacheSpark.Tables(host:port, SparkProtocol.Standard)`'s flat navigation table, its tables
+/// folded as the connector's own; `Odbc.Query` runs the statement at its root; a password in the
+/// string is refused, never shown, and the HTTP transport (Databricks only) refused.
+#[test]
+fn odbc_connection_strings_of_the_spark_driver_run_through_the_connector() {
+    let srv = start(Mode::Sasl, false);
+    let c = connector(Flavor::Spark, false, credential(USER, PASSWORD));
+    let mut connectors = bicraft_data::connect::Connectors::new();
+    connectors.push(c);
+    let opts = SourceOptions {
+        connectors,
+        ..SourceOptions::default()
+    };
+    let server = srv.server();
+    let (host, port) = server.rsplit_once(':').unwrap();
+    let cs =
+        format!("Driver={{Simba Spark ODBC Driver}};Host={host};Port={port};ThriftTransport=1;AuthMech=3");
+    let m = format!(
+        "let\n    Source = Odbc.DataSource(\"{cs}\"),\n    sales = Source{{[Schema=\"shop\",Item=\"sales\"]}}[Data],\n    \
+         kept = Table.SelectRows(sales, each [id] >= 3)\nin\n    kept"
+    );
+    let t = load_m_with(&m, &opts).unwrap();
+    assert_eq!(
+        t.column("id").unwrap().values,
+        [CellValue::Int(3), CellValue::Int(4), CellValue::Int(5)]
+    );
+    assert!(
+        srv.seen()
+            .statements
+            .iter()
+            .any(|q| q.ends_with("FROM `shop`.`sales` WHERE `id` >= 3")),
+        "{:?}",
+        srv.seen().statements
+    );
+    let t = load_m_with(
+        &format!("Odbc.Query(\"{cs}\", \"SELECT * FROM `shop`.`sales`\")"),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(t.row_count(), 5);
+    let before = srv.seen().statements.len();
+    let e = load_m_with(&format!("Odbc.DataSource(\"{cs};UID=u;PWD=Hunter2\")"), &opts).unwrap_err();
+    assert!(
+        e.to_string().contains("credential") && !e.to_string().contains("Hunter2"),
+        "{e}"
+    );
+    let e = load_m_with(
+        &format!("Odbc.DataSource(\"Driver={{Simba Spark ODBC Driver}};Host={host};ThriftTransport=2;HTTPPath=/cliservice\")"),
+        &opts,
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("Databricks"), "{e}");
+    assert_eq!(srv.seen().statements.len(), before);
+}
+
+fn odbc_options(c: Arc<HiveConnector>) -> SourceOptions {
+    let mut connectors = bicraft_data::connect::Connectors::new();
+    connectors.push(c);
+    SourceOptions {
+        connectors,
+        ..SourceOptions::default()
+    }
+}
+
+/// An ODBC connection string naming Cloudera's Impala driver runs through the Impala connector:
+/// `Odbc.DataSource` is `Impala.Database(host:port)`'s tree of databases, Get data's listing names
+/// each table `database.table`; `Odbc.Query` runs the statement at its root; a password in the
+/// string is refused and never shown, the `Schema` keyword (a session default `Impala.Database`
+/// does not take) and a missing host named.
+#[test]
+fn odbc_connection_strings_of_the_impala_driver_run_through_the_connector() {
+    let srv = start(Mode::NoSasl, false);
+    let opts = odbc_options(connector(Flavor::Impala, false, None));
+    let server = srv.server();
+    let (host, port) = server.rsplit_once(':').unwrap();
+    let cs = format!("Driver={{Cloudera ODBC Driver for Impala}};Host={host};Port={port};AuthMech=0");
+    let m = format!(
+        "let\n    Source = Odbc.DataSource(\"{cs}\"),\n    shop = Source{{[Name=\"shop\",Kind=\"Schema\"]}}[Data],\n    \
+         sales = shop{{[Name=\"sales\",Kind=\"Table\"]}}[Data],\n    \
+         kept = Table.SelectRows(sales, each [id] >= 3)\nin\n    kept"
+    );
+    let t = load_m_with(&m, &opts).unwrap();
+    assert_eq!(
+        t.column("id").unwrap().values,
+        [CellValue::Int(3), CellValue::Int(4), CellValue::Int(5)]
+    );
+    let target = bicraft_data::m::odbc_drivers::target_of(&cs).unwrap();
+    let bicraft_data::m::odbc_drivers::Listing::Tree(levels) = target.listing else {
+        panic!("{target:?}");
+    };
+    let (items, _) = bicraft_data::m::navigate::odbc_tree(&cs, levels, &opts).unwrap();
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["default.notes", "shop.sales", "shop.recent", "stock.items"]
+    );
+    assert_eq!(load_m_with(&items[1].m, &opts).unwrap().row_count(), 5);
+    let t = load_m_with(
+        &format!("Odbc.Query(\"{cs}\", \"SELECT * FROM `shop`.`sales`\")"),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(t.row_count(), 5);
+    let before = srv.seen().statements.len();
+    for (bad, says) in [
+        (format!("{cs};UID=u;PWD=Hunter2"), "credential"),
+        (format!("{cs};Schema=shop"), "`schema`"),
+        (
+            "Driver={Simba Impala ODBC Driver 64-bit};Port=21050".to_string(),
+            "server (host=…)",
+        ),
+        // Kerberos (the first AuthMech wins, so a string of its own)
+        (
+            format!("Driver={{Cloudera ODBC Driver for Impala}};Host={host};AuthMech=1"),
+            "AuthMech",
+        ),
+    ] {
+        let e = load_m_with(&format!("Odbc.DataSource(\"{bad}\")"), &opts).unwrap_err();
+        let e = e.to_string();
+        assert!(e.contains(says) && !e.contains("Hunter2"), "{bad}: {e}");
+    }
+    assert_eq!(srv.seen().statements.len(), before);
+}
+
+/// An ODBC connection string naming Cloudera's Hive driver runs through the Hive LLAP connector on
+/// both transports: `Odbc.DataSource` is `ApacheHiveLLAP.Database(host:port, schema, transport)`'s
+/// tables of the database `Schema` names (the session opened in it), Get data lists them by
+/// name; `Odbc.Query` runs the statement there; a client key password in the string is refused
+/// and never shown, and the HTTP transport without its path named.
+#[test]
+fn odbc_connection_strings_of_the_hive_driver_run_through_the_connector() {
+    for (mode, transport) in [(Mode::Sasl, 1), (Mode::Http, 2)] {
+        let srv = start(mode, false);
+        let opts = odbc_options(connector(Flavor::HiveLlap, false, credential(USER, PASSWORD)));
+        let server = srv.server();
+        let authority = server
+            .trim_start_matches("http://")
+            .trim_end_matches("/cliservice");
+        let (host, port) = authority.rsplit_once(':').unwrap();
+        let mut cs = format!(
+            "Driver={{Cloudera ODBC Driver for Apache Hive}};Host={host};Port={port};Schema=shop;\
+             HiveServerType=2;ThriftTransport={transport};AuthMech=3"
+        );
+        if transport == 2 {
+            cs.push_str(";HTTPPath=cliservice");
+        }
+        let t = load_m_with(
+            &format!("Odbc.DataSource(\"{cs}\"){{[Name=\"sales\",Kind=\"Table\"]}}[Data]"),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(t.row_count(), 5, "{mode:?}");
+        let target = bicraft_data::m::odbc_drivers::target_of(&cs).unwrap();
+        let bicraft_data::m::odbc_drivers::Listing::Tree(levels) = target.listing else {
+            panic!("{target:?}");
+        };
+        let (items, _) = bicraft_data::m::navigate::odbc_tree(&cs, levels, &opts).unwrap();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["sales", "recent"], "{mode:?}");
+        let t = load_m_with(
+            &format!("Odbc.Query(\"{cs}\", \"SELECT * FROM `shop`.`sales`\")"),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(t.row_count(), 5, "{mode:?}");
+        let seen = srv.seen();
+        assert_eq!(seen.logins.first().map(String::as_str), Some(USER), "{mode:?}");
+        assert!(
+            seen.configuration
+                .contains(&("use:database".into(), "shop".into())),
+            "{mode:?}: {:?}",
+            seen.configuration
+        );
+        let before = seen.statements.len();
+        let e = load_m_with(
+            &format!("Odbc.DataSource(\"{cs};ClientPrivateKeyPassword={{Hunter2}}\")"),
+            &opts,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("credential") && !e.contains("Hunter2"), "{e}");
+        let e = load_m_with(
+            &format!(
+                "Odbc.DataSource(\"Driver={{Cloudera ODBC Driver for Apache Hive}};Host={host};ThriftTransport=2\")"
+            ),
+            &opts,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("httppath=…"), "{e}");
+        assert_eq!(srv.seen().statements.len(), before);
+    }
+}

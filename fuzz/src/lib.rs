@@ -168,6 +168,75 @@ pub fn sqlite_database(data: &[u8]) {
 }
 
 // ------------------------------------------------------------------------------------------------
+// DuckDB
+
+/// DuckDB's checksum: 5381, XOR each little-endian 64-bit word times a constant.
+fn duckdb_checksum(data: &[u8]) -> u64 {
+    data.as_chunks::<8>()
+        .0
+        .iter()
+        .fold(5381u64, |h, w| h ^ u64::from_le_bytes(*w).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+}
+
+/// The input with every header and block checksum made right again, so that mutations reach
+/// the catalog and the column decoders.
+fn duckdb_with_checksums(data: &[u8]) -> Vec<u8> {
+    let mut d = data.to_vec();
+    if d.len() < 3 * 4096 {
+        return d;
+    }
+    for at in [0, 4096, 8192] {
+        let sum = duckdb_checksum(&d[at + 8..at + 4096]);
+        d[at..at + 8].copy_from_slice(&sum.to_le_bytes());
+    }
+    let mut alloc = [0u8; 8];
+    alloc.copy_from_slice(&d[4096 + 40..4096 + 48]);
+    let alloc = u64::from_le_bytes(alloc);
+    let alloc = if (16384..=262_144).contains(&alloc) && alloc.is_power_of_two() {
+        alloc as usize
+    } else {
+        262_144
+    };
+    let mut start = 3 * 4096;
+    while start + alloc <= d.len() {
+        let sum = duckdb_checksum(&d[start + 8..start + alloc]);
+        d[start..start + 8].copy_from_slice(&sum.to_le_bytes());
+        start += alloc;
+    }
+    d
+}
+
+fn duckdb_read_all(data: &[u8]) {
+    let Ok(db) = bicraft_duckdb::Database::open(data.to_vec()) else {
+        return;
+    };
+    let _ = db.header();
+    let _ = db.schemas();
+    for view in db.views() {
+        let _ = db.view_table(view);
+    }
+    for table in db.tables() {
+        let columns: Vec<usize> = (0..table.columns.len())
+            .filter(|&i| table.columns[i].unsupported.is_none())
+            .collect();
+        if let Ok(rows) = db.rows(table, &columns) {
+            for row in rows {
+                if row.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// A DuckDB file, as it is and with its checksums made right: the catalog, every view's table
+/// and every readable column of every table.
+pub fn duckdb_database(data: &[u8]) {
+    duckdb_read_all(data);
+    duckdb_read_all(&duckdb_with_checksums(data));
+}
+
+// ------------------------------------------------------------------------------------------------
 // VertiPaq
 
 use bicraft_vertipaq::{ColumnEncoding, Limits, LogicalType, StorageType};
@@ -815,10 +884,12 @@ pub fn exasol_replies(data: &[u8]) {
 }
 
 /// The OData readers over one input: `$metadata` (CSDL), the URL checks, the value readers, an
-/// entity-set page against a column of every type; a WebHDFS listing and folder URL.
+/// entity-set page against a column of every type; a WebHDFS listing and folder URL; a Google
+/// Drive error answer and spreadsheet URL; the Google Analytics account list,
+/// metadata, report page and error answer.
 pub fn odata_payloads(data: &[u8]) {
     use bicraft_data::html;
-    use bicraft_webdata::{csdl, hdfs, http, legacy, odata};
+    use bicraft_webdata::{csdl, google_analytics, google_sheets, hdfs, http, legacy, odata};
     let columns: Vec<csdl::Property> = [
         ("s", "Edm.String"),
         ("b", "Edm.Boolean"),
@@ -846,8 +917,14 @@ pub fn odata_payloads(data: &[u8]) {
     .collect();
     let _ = legacy::from_atom(data, "http://h/s/X");
     let _ = hdfs::statuses(data);
+    let _ = google_sheets::answer_error("x", 403, data);
+    let _ = google_analytics::answer_error("x", 429, data);
+    let _ = google_analytics::parse_accounts(data);
+    let _ = google_analytics::parse_metadata(data);
+    let _ = google_analytics::parse_report(data, &["date", "country"], &["activeUsers", "purchaseRevenue"]);
     if let Ok(text) = std::str::from_utf8(data) {
         let _ = hdfs::options("Hdfs.Files", &[bicraft_data::connect::Arg::Text(text.to_string())]);
+        let _ = google_sheets::spreadsheet_id(text);
         let _ = csdl::parse(text);
         let limits = html::Limits {
             max_nodes: 100_000,
@@ -918,6 +995,15 @@ pub fn bigquery_answers(data: &[u8]) {
     let _ = bicraft_bigquery::read_answer(&frames(data, 3), 10_000);
 }
 
+/// Salesforce REST answers: three frames, an object's `describe` then two `query` pages read in
+/// order (`nextRecordsUrl` checks, every field against its type), at most 10 000 rows; then the
+/// first frame as a report run (tabular detail rows, columns by label).
+pub fn salesforce_answers(data: &[u8]) {
+    let frames = frames(data, 3);
+    let _ = bicraft_salesforce::read_answer(&frames, 10_000);
+    let _ = bicraft_salesforce::read_report(frames.first().copied().unwrap_or_default(), 10_000);
+}
+
 /// A ClickHouse HTTP answer in `JSONCompactEachRowWithNamesAndTypes` (names, types, then one JSON
 /// array per row, an exception text possibly in place of a row), at most 10 000 rows.
 pub fn clickhouse_answers(data: &[u8]) {
@@ -938,14 +1024,126 @@ pub fn kusto_answers(data: &[u8]) {
     let _ = bicraft_kusto::read_v1(data, 10_000);
 }
 
+/// An Analysis Services answer (XML for Analysis over SOAP: a rowset with its inline schema, a SOAP
+/// fault, an exception inside the result), at most 10 000 rows.
+pub fn xmla_answers(data: &[u8]) {
+    let _ = bicraft_xmla::read_answer(data, 10_000);
+}
+
 /// An Azure Storage answer, read as each answer the connector reads: a Blob listing of
-/// containers and of blobs (XML, `NextMarker`), a Data Lake path listing (JSON) and an error
-/// body (XML or JSON), at most 10 000 items.
+/// containers and of blobs (XML, `NextMarker`), a Data Lake path listing (JSON), a Table service
+/// listing of tables and of entities (JSON) and an error body (XML or JSON), at most 10 000
+/// items.
 pub fn azstorage_answers(data: &[u8]) {
     let _ = bicraft_azstorage::read_containers(data, 10_000);
     let _ = bicraft_azstorage::read_blobs(data, 10_000);
     let _ = bicraft_azstorage::read_paths(data, 10_000);
+    let _ = bicraft_azstorage::read_tables(data, 10_000);
+    let _ = bicraft_azstorage::read_entities(data, 10_000);
     let _ = bicraft_azstorage::read_error(data);
+}
+
+/// An Amazon S3 answer, read as each answer the connector reads: a ListBuckets page, a
+/// ListObjectsV2 page (objects and common prefixes) and an error body, at most 10 000 items.
+pub fn amazons3_answers(data: &[u8]) {
+    let _ = bicraft_amazons3::read_buckets(data, 10_000);
+    let _ = bicraft_amazons3::read_objects(data, 10_000);
+    let _ = bicraft_amazons3::read_error(data);
+}
+
+/// An Amazon Athena answer, read as each answer the connector reads: a page of catalogs,
+/// databases or tables, a query's status, a page of results (each cell read as every column type
+/// the connector maps) and an error body, at most 1 000 items.
+pub fn athena_answers(data: &[u8]) {
+    use bicraft_data::connect::RemoteType;
+    let _ = bicraft_athena::read_catalogs(data, 1000);
+    let _ = bicraft_athena::read_databases(data, 1000);
+    let _ = bicraft_athena::read_tables(data, 1000);
+    let _ = bicraft_athena::read_status(data);
+    let _ = bicraft_athena::answer::read_started(data);
+    let _ = bicraft_athena::read_error(data);
+    if let Ok(r) = bicraft_athena::read_results(data, 1000) {
+        for (name, ty) in &r.columns {
+            let _ = bicraft_athena::types::column(name, ty);
+        }
+        for cell in r.rows.iter().flatten().take(1000) {
+            for ty in [
+                RemoteType::Logical,
+                RemoteType::Int64,
+                RemoteType::Double,
+                RemoteType::Decimal,
+                RemoteType::Date,
+                RemoteType::DateTime,
+                RemoteType::Text,
+            ] {
+                let _ = bicraft_athena::types::value(cell.as_deref(), ty);
+            }
+        }
+    }
+}
+
+/// A Delta Sharing answer, read as each answer the connector reads: the newline-delimited JSON of a
+/// table query (protocol, metadata with its Delta schema, files), a listing page, an error body,
+/// a profile file and a Delta schema, at most 10 000 items and files, lines of at most 1 MiB.
+pub fn deltasharing_answers(data: &[u8]) {
+    let caps = bicraft_deltasharing::AnswerCaps {
+        max_line: 1 << 20,
+        max_files: 10_000,
+    };
+    let _ = bicraft_deltasharing::read_answer(data, &caps);
+    let _ = bicraft_deltasharing::read_list(data, 10_000);
+    let _ = bicraft_deltasharing::read_error(data);
+    let _ = bicraft_deltasharing::read_profile(data);
+    let _ = bicraft_deltasharing::read_schema(&String::from_utf8_lossy(data));
+}
+
+/// An Azure Cosmos DB answer, read as each answer the connector reads: a page of databases or
+/// collections (their ids), a page of documents (each converted to an M value) and an error
+/// body, at most 10 000 items.
+pub fn cosmosdb_answers(data: &[u8]) {
+    let _ = bicraft_cosmosdb::read_ids(data, "Databases", 10_000);
+    let _ = bicraft_cosmosdb::read_ids(data, "DocumentCollections", 10_000);
+    if let Ok(p) = bicraft_cosmosdb::read_page(data, "Documents", 10_000) {
+        for d in p.items {
+            let _ = bicraft_cosmosdb::answer::value(d);
+        }
+    }
+    let _ = bicraft_cosmosdb::read_error(data);
+}
+
+/// An Azure Resource Graph answer, read as the connector reads it: one page (the table or
+/// object-array format), every cell converted to its column's M type, and an error body, at most
+/// 10 000 rows.
+pub fn resourcegraph_answers(data: &[u8]) {
+    if let Ok(p) = bicraft_resourcegraph::read_page(data, 10_000) {
+        let types: Vec<_> = p
+            .columns
+            .iter()
+            .map(|c| bicraft_resourcegraph::answer::remote_type(&c.ty))
+            .collect();
+        for row in p.rows {
+            for (v, ty) in row.into_iter().zip(&types) {
+                let _ = bicraft_resourcegraph::answer::cell(v, *ty);
+            }
+        }
+    }
+    let _ = bicraft_resourcegraph::read_error(data);
+}
+
+/// LDAP messages: an answer the Active Directory client reads (its entries converted to rows) and
+/// a request the test server reads, under small size caps.
+pub fn ldap_messages(data: &[u8]) {
+    use bicraft_ldap::message::{self, Limits, Response};
+    let limits = Limits {
+        max_message: 1 << 20,
+        max_attributes: 1000,
+        max_values: 10_000,
+    };
+    let _ = bicraft_ldap::ber::element_len(data, limits.max_message);
+    if let Ok((_, Response::Entry(e))) = message::read_response(data, &limits) {
+        let _ = bicraft_ldap::entry_row(e);
+    }
+    let _ = message::read_request(data, &limits);
 }
 
 // ------------------------------------------------------------------------------------------------

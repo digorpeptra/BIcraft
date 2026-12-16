@@ -32,7 +32,8 @@ web-sys = { version = "0.3", features = [
     "Request", "RequestInit", "RequestCache", "RequestCredentials", "Headers", "Response",
     "EventSource", "MessageEvent", "Event", "EventTarget", "KeyboardEvent", "Storage", "Clipboard",
     "HtmlElement", "HtmlAnchorElement", "HtmlIFrameElement", "Blob", "BlobPropertyBag", "Url",
-    "MediaQueryList", "HtmlInputElement", "File", "FileList", "PageTransitionEvent",
+    "MediaQueryList", "HtmlInputElement", "File", "FileList", "PageTransitionEvent", "History",
+    "AbortController", "AbortSignal", "ReadableStream", "ReadableStreamDefaultReader",
 ] }
 
 [lints]

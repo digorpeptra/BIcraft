@@ -10,8 +10,8 @@ by `bicraft-render`, the pure-Rust port of the viewer's drawing that `bicraft-cl
 
 The UI itself lives in `crates/ui` (`bicraft-ui`), shared with the browser app
 ([webui.md](webui.md)); `bicraft` is its native shell: the worker-thread sources (an
-engine session for local files, the blocking HTTPS client for servers), the Open dialog, the
-settings file, `--register` and the icon.
+engine session for local files, the blocking HTTPS client for servers), the file dialogs
+([without a modal loop](#file-dialogs)), the settings file, `--register` and the icon.
 
 Clicks on a page change the reader state only (`view.interact`). The page tabs and the File view
 edit and save through engine commands (`page.*`, `file.save`, `file.save_as`, `file.convert`,
@@ -941,6 +941,24 @@ design, as is the drag and drop below).
 
 Tests: `crates/ui/src/tests/pq_editor_ui_tests.rs`, `pq_tabs_ui_tests.rs`, `pq_folding_ui_tests.rs`.
 
+## File dialogs
+
+Every native dialog of the desktop (Open, Save As and the export targets, Get data's file and
+folder, the New project folder, Insert › Image, Import a visual from a file, a form's Browse…)
+is rfd's asynchronous dialog (`apps/bicraft-desktop/src/dialogs.rs`): on macOS a sheet on the
+window, on Windows and Linux a dialog rfd runs on a thread of its own. The window's thread
+starts it and polls it at each frame (the dialog wakes the window when it answers); the answer
+goes to a slot the UI looks at each frame, the shape the browser's file input already had
+(`bicraft_ui::shell::Slot`). The code that asked takes the answer on the frame it arrives, under
+the key it asked with (`crates/ui/src/dialogs.rs`).
+
+Why: a blocking dialog runs its own modal loop, and the UI's frame runs inside winit's event
+handler. On macOS that loop sent the trackpad's events back into winit while the frame was still
+running, and winit aborted the app ("tried to handle event while another event is currently
+being handled"; public issue #29, winit's own issue #3992). With no modal loop inside the frame,
+the window keeps drawing while a dialog is up. One dialog at a time: Open, Browse… or Choose
+where… pressed again while one is up starts nothing, and a cancelled dialog changes nothing.
+
 ## Live reload
 
 A local file or project is watched as `bicraft-cli view` watches it (`bicraft_engine::watch`: the
@@ -1475,6 +1493,33 @@ absolute path), the icon in the hicolor theme at 16 to 256 px and as SVG, the fi
 the app's icon and name for its window. As on Windows, `install.sh` sets no default application
 for a type (no `xdg-mime default`). The app has been built and its offscreen render checked in
 WSL Ubuntu, but not yet run in a full Linux desktop session.
+
+### The AppImage
+
+`cargo xtask dist` also writes `bicraft-<version>-x86_64.AppImage` next to the Linux archive
+(`xtask/src/dist/appimage.rs`), from the same binaries and the same `packaging/linux/` files: an
+AppDir with `AppRun`, the menu entry and the 256 px icon at its top (and as `.DirIcon`), the
+archive's `bin/` and `share/` under `usr/` (`usr/share/metainfo` included), packed as a SquashFS
+image (gzip) behind AppImage's type 2 runtime. It bundles no library beyond the archive's: the GPU,
+X11 and Wayland libraries stay the system's, and the glibc floor is the archive's.
+
+- `AppRun` (`packaging/linux/AppRun`) starts the desktop app. It runs `bicraft-cli` instead when
+  the AppImage is called by that name (a link `bicraft-cli` to it, on `PATH`, for MCP clients
+  and scripts) or with `cli` as its first argument (`BIcraft.AppImage cli mcp`, nothing to set
+  up). Both work because a link needs a writable folder on `PATH` and `cli` needs none; the
+  runtime gives the name it was called by in `ARGV0`.
+- It mounts itself with FUSE; without FUSE (containers, CI runners), `--appimage-extract-and-run`
+  as the first argument extracts it to a temporary folder and runs from there.
+- The image is reproducible: fixed times (1980-01-01), owner root, sorted entries, no threads, so
+  the same files give the same bytes. The runtime is release `20251108` of
+  github.com/AppImage/type2-runtime, downloaded once by `curl` into
+  `<target>/appimage/` and checked against its pinned SHA-256 (THIRD_PARTY_NOTICES.md); BIcraft
+  itself never downloads anything.
+- The smoke test runs the AppImage with `--appimage-extract-and-run`: the app's `--version` and
+  offscreen render, `cli --version`, and `validate-model` through a link named `bicraft-cli`.
+- Not done yet ([gaps.md](gaps.md) G163): no update information (zsync) nor signature, and
+  `--register` does not exist on Linux, so the menu entry comes from an AppImage integration tool
+  (or from the archive's `install.sh`).
 
 ## Building and distribution
 

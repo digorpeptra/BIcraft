@@ -698,12 +698,14 @@ pub(crate) struct Label {
     pub px: f32,
 }
 
-/// An inside label's colour: the series' or the visual's colour as set, else white, whatever
-/// the bar's fill. Power BI Desktop 2.160.1233.0 (2026-12-08) drew automatic inside labels of
-/// stacked bars and columns white on 40 fills from #FFFFFF and #FFFF00 to black, and a visual's
-/// `#333333` on black (docs/formats/chart-labels.md).
-pub(crate) fn inside_color(st: &LabelStyle) -> Rgb {
-    st.color.unwrap_or(Rgb::WHITE)
+/// An inside label's colour: the series' or the visual's colour as set, else the theme's
+/// background colour `bg` (white in the default and Fluent 2 themes), whatever the bar's fill.
+/// Power BI Desktop 2.160.1233.0 (2026-12-08) drew automatic inside labels of stacked bars and
+/// columns white on 40 fills from #FFFFFF and #FFFF00 to black, and a visual's `#333333` on black;
+/// 2.161.732.0 (2026-12-16) drew them in a dark theme's background colour (#1E2130) over its
+/// light fills (docs/formats/chart-labels.md).
+pub(crate) fn inside_color(st: &LabelStyle, bg: Rgb) -> Rgb {
+    st.color.unwrap_or(bg)
 }
 
 pub(crate) fn draw_labels(cv: &mut Canvas, ctx: &Ctx<'_>, labels: &[Label]) {
@@ -756,6 +758,18 @@ pub(crate) struct LineStyle {
     pub marker: Option<f32>,
     pub marker_color: Option<Rgb>,
     pub show: bool,
+    /// The line's shape between its points (`lineChartType`).
+    pub curve: Curve,
+}
+
+/// How a line joins its points (`lineStyles.lineChartType`): `linear` straight segments,
+/// `smooth` a monotone cubic curve, `step` steps at the middle between two points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Curve {
+    #[default]
+    Linear,
+    Smooth,
+    Step,
 }
 
 /// `own_marker`: whether the entry's `show_marker` counts (not for a series' entry when the
@@ -781,6 +795,15 @@ fn merge_line(st: &mut LineStyle, l: &Value, style: &mut String, own_marker: boo
     if let Some(b) = get(l, "show").as_bool() {
         st.show = b;
     }
+    match sk(l, "chart_type").to_ascii_lowercase().as_str() {
+        "smooth" => st.curve = Curve::Smooth,
+        "step" => st.curve = Curve::Step,
+        "linear" => st.curve = Curve::Linear,
+        _ => {}
+    }
+    if get(l, "stepped").as_bool() == Some(true) {
+        st.curve = Curve::Step;
+    }
 }
 
 /// The line style of every series. A series' own `show_marker` counts only when the visual has
@@ -799,6 +822,7 @@ pub(crate) fn line_styles(f: &Fmt, ser: &[&Series], lines: &[Option<usize>]) -> 
         marker: None,
         marker_color: None,
         show: true,
+        curve: Curve::Linear,
     };
     let mut style = String::new();
     merge_line(&mut base, get(&f.raw, "lines"), &mut style, true);
@@ -826,9 +850,180 @@ pub(crate) fn line_styles(f: &Fmt, ser: &[&Series], lines: &[Option<usize>]) -> 
         .collect()
 }
 
+/// The tangents of a monotone cubic through `pts` (x increasing): at an inner point, 0 where
+/// the line turns, else the smallest of the two secants and half their weighted mean (Steffen's
+/// method, 1990); at an end, the one making the first or last piece a parabola, (3s − t) / 2. As
+/// Power BI Desktop 2.160.1233.0 drew `lineChartType` smooth (docs/render.md, "Line shapes").
+pub(crate) fn monotone_tangents(pts: &[(f32, f32)]) -> Vec<f32> {
+    let n = pts.len();
+    let secant = |i: usize| -> (f32, f32) {
+        match (pts.get(i), pts.get(i + 1)) {
+            (Some(a), Some(b)) => {
+                let h = b.0 - a.0;
+                (
+                    h,
+                    if h.abs() > f32::EPSILON {
+                        (b.1 - a.1) / h
+                    } else {
+                        0.0
+                    },
+                )
+            }
+            _ => (0.0, 0.0),
+        }
+    };
+    let mut t = vec![0.0f32; n];
+    if n < 3 {
+        let (_, s) = secant(0);
+        return vec![s; n];
+    }
+    for i in 1..n - 1 {
+        let ((h0, s0), (h1, s1)) = (secant(i - 1), secant(i));
+        let p = if (h0 + h1).abs() > f32::EPSILON {
+            (s0 * h1 + s1 * h0) / (h0 + h1)
+        } else {
+            0.0
+        };
+        let v = (s0.signum() + s1.signum()) * s0.abs().min(s1.abs()).min(0.5 * p.abs());
+        if let Some(x) = t.get_mut(i) {
+            *x = if s0 == 0.0 || s1 == 0.0 || v.is_nan() {
+                0.0
+            } else {
+                v
+            };
+        }
+    }
+    let (_, s_first) = secant(0);
+    let (_, s_last) = secant(n - 2);
+    let t1 = t.get(1).copied().unwrap_or(0.0);
+    let tl = t.get(n - 2).copied().unwrap_or(0.0);
+    if let Some(x) = t.first_mut() {
+        *x = (3.0 * s_first - t1) / 2.0;
+    }
+    if let Some(x) = t.last_mut() {
+        *x = (3.0 * s_last - tl) / 2.0;
+    }
+    t
+}
+
+/// The cubic Bezier pieces of a smooth line through `pts`: for each pair of neighbours, the
+/// two control points a third of the way along x, on their tangents ([`monotone_tangents`]).
+pub(crate) fn smooth_controls(pts: &[(f32, f32)]) -> Vec<((f32, f32), (f32, f32))> {
+    let t = monotone_tangents(pts);
+    pts.windows(2)
+        .zip(t.windows(2))
+        .map(|(p, tt)| match (p, tt) {
+            ([a, b], [ta, tb]) => {
+                let h = (b.0 - a.0) / 3.0;
+                ((a.0 + h, a.1 + ta * h), (b.0 - h, b.1 - tb * h))
+            }
+            _ => ((0.0, 0.0), (0.0, 0.0)),
+        })
+        .collect()
+}
+
+/// The points to draw a line through `pts` with `curve`: the points themselves (linear), the
+/// smooth curve flattened to 16 points a piece, or the steps (a horizontal half-way to the next
+/// point, a vertical, a horizontal), so an area under the line follows the same shape.
+pub(crate) fn curve_points(pts: &[(f32, f32)], curve: Curve) -> Vec<(f32, f32)> {
+    if pts.len() < 2 {
+        return pts.to_vec();
+    }
+    match curve {
+        Curve::Linear => pts.to_vec(),
+        Curve::Step => {
+            let mut out = Vec::with_capacity(pts.len().saturating_mul(3));
+            for w in pts.windows(2) {
+                if let [a, b] = w {
+                    let mid = (a.0 + b.0) / 2.0;
+                    out.extend([*a, (mid, a.1), (mid, b.1)]);
+                }
+            }
+            out.extend(pts.last().copied());
+            out
+        }
+        Curve::Smooth => {
+            const STEPS: usize = 16;
+            let mut out = Vec::with_capacity(pts.len().saturating_mul(STEPS));
+            for (w, (c1, c2)) in pts.windows(2).zip(smooth_controls(pts)) {
+                if let [a, b] = w {
+                    for k in 0..STEPS {
+                        let u = k as f32 / STEPS as f32;
+                        let v = 1.0 - u;
+                        let (k0, k1, k2, k3) = (v * v * v, 3.0 * v * v * u, 3.0 * v * u * u, u * u * u);
+                        out.push((
+                            k0 * a.0 + k1 * c1.0 + k2 * c2.0 + k3 * b.0,
+                            k0 * a.1 + k1 * c1.1 + k2 * c2.1 + k3 * b.1,
+                        ));
+                    }
+                }
+            }
+            out.extend(pts.last().copied());
+            out
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vertices of an SVG path of `M`, `L` and `C` commands, as (x, y) pairs.
+    fn pairs(d: &str) -> Vec<(f32, f32)> {
+        let n: Vec<f32> = d
+            .split(|c: char| c.is_ascii_alphabetic() || c == ',')
+            .filter(|x| !x.is_empty())
+            .map(|x| x.parse().unwrap())
+            .collect();
+        n.chunks(2).map(|c| (c[0], c[1])).collect()
+    }
+
+    fn close(a: &[(f32, f32)], b: &[(f32, f32)]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(p, q)| (p.0 - q.0).abs() < 0.01 && (p.1 - q.1).abs() < 0.01)
+    }
+
+    /// Power BI Desktop 2.160.1233.0's smooth line through six points
+    /// (tests/desktop/fluent2_parts.json): a monotone cubic, flat where the line turns.
+    #[test]
+    fn a_smooth_line_bends_where_desktop_drew_it() {
+        let rec: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/desktop/fluent2_parts.json")).unwrap();
+        let pts = pairs(rec["lines"]["linear"].as_str().unwrap());
+        let drawn = pairs(rec["lines"]["smooth"].as_str().unwrap());
+        let mut ours = vec![pts[0]];
+        for (p, (c1, c2)) in pts.iter().skip(1).zip(smooth_controls(&pts)) {
+            ours.extend([c1, c2, *p]);
+        }
+        assert!(close(&ours, &drawn), "{ours:?}\n{drawn:?}");
+    }
+
+    /// Desktop's step line (tests/desktop/fluent2_parts.json) turns half-way between two points.
+    #[test]
+    fn a_step_line_turns_half_way_as_desktop_drew_it() {
+        let rec: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/desktop/fluent2_parts.json")).unwrap();
+        let pts = pairs(rec["lines"]["linear"].as_str().unwrap());
+        let drawn = pairs(rec["lines"]["step"].as_str().unwrap());
+        // our steps keep each data point, on the horizontal Desktop draws through it
+        let all = curve_points(&pts, Curve::Step);
+        let ours: Vec<(f32, f32)> = all
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                let (a, b) = (i.checked_sub(1).and_then(|j| all.get(j)), all.get(i + 1));
+                !matches!((a, b), (Some(a), Some(b)) if a.1 == p.1 && b.1 == p.1)
+            })
+            .map(|(_, p)| *p)
+            .collect();
+        assert!(close(&ours, &drawn), "{ours:?}\n{drawn:?}");
+        // repeated, NaN and infinite coordinates do not panic
+        let odd = [(0.0, 0.0), (0.0, 5.0), (f32::NAN, 1.0), (3.0, f32::INFINITY)];
+        let _ = curve_points(&odd, Curve::Smooth);
+        assert_eq!(curve_points(&odd[..1], Curve::Smooth).len(), 1);
+    }
 
     #[test]
     fn d3_steps_follow_one_two_five() {

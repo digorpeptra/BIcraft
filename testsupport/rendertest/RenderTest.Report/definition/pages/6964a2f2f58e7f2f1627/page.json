@@ -1,0 +1,8 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/page/2.1.0/schema.json",
+  "name": "6964a2f2f58e7f2f1627",
+  "displayName": "Legends",
+  "displayOption": "FitToPage",
+  "height": 720,
+  "width": 1280
+}

@@ -1,0 +1,8 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/page/2.1.0/schema.json",
+  "name": "8222eb5e47be1f9e4db4",
+  "displayName": "Titles",
+  "displayOption": "FitToPage",
+  "height": 720,
+  "width": 1280
+}

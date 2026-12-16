@@ -270,21 +270,24 @@ fn body(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang, close: &mut bo
             app.export_view("visual.export_data", action, OUTPUT);
             st.ran = true;
         }
-    } else if let Some(pick) = &app.shell.pick_save {
+    } else if app.shell.pick_save.is_some() {
+        let mut ask = false;
         ui.horizontal(|ui| {
-            if widgets::primary(ui, l.t("Export…", "Exporter…"), can, "").clicked() {
-                go = pick(
-                    l,
-                    l.t("Export data", "Exporter les données"),
-                    &default,
-                    &[st.format],
-                )
-                .map(|p| p.display().to_string());
-            }
+            ask = widgets::primary(ui, l.t("Export…", "Exporter…"), can, "").clicked();
             if ui.button(l.t("Cancel", "Annuler")).clicked() {
                 *close = true;
             }
         });
+        // the Save dialog answers on this frame or a later one (the window is drawn every frame)
+        go = app
+            .pick_save_at(
+                egui::Id::unique("export_dialog.data"),
+                ask,
+                l.t("Export data", "Exporter les données"),
+                &default,
+                &[st.format],
+            )
+            .map(|p| p.display().to_string());
     } else {
         if st.target.is_empty() || !st.target.ends_with(&format!(".{}", st.format)) {
             st.target = default;

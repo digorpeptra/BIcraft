@@ -173,3 +173,22 @@ fn script_arguments_and_failures() {
     assert!(m.contains("only when you allow script execution"), "{m}");
     assert!(echo.seen.lock().unwrap().is_empty());
 }
+
+/// Get data's Navigator of a script (`navigate::script`): an item per data frame the script
+/// leaves, each `Source{[Name=…]}[Value]` over the script's call, which loads the frame.
+#[test]
+fn the_navigator_lists_a_scripts_frames_and_each_loads() {
+    let echo = Arc::new(Echo::default());
+    let o = opts(&echo);
+    let items = super::navigate::script("Python.Execute", "df = \"#1\"", &o).unwrap();
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, ["extra"]);
+    let m = &items[0].m;
+    assert!(
+        m.contains("Python.Execute(\"df = \"\"#(#)1\"\"\")") && m.contains("Source{[Name=\"extra\"]}[Value]"),
+        "{m}"
+    );
+    assert_eq!(first(&o, m), Ok(vec![CellValue::Text("df = \"#1\"".into())]));
+    let e = super::navigate::script("Python.Execute", "fail", &o).unwrap_err();
+    assert!(e.to_string().contains("boom"), "{e}");
+}

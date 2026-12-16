@@ -52,7 +52,28 @@ pub fn start() {
             .unwrap_or_else(|| "en-US".into());
         let location = window.location();
         let pathname = location.pathname().unwrap_or_default();
+        // the embed page (docs/embedding.md): its token from the URL fragment, which is then
+        // taken off the address so it is not kept in the history or copied with the link
+        let embed = protocol::is_embed(&pathname);
+        let search = location.search().unwrap_or_default();
+        if embed {
+            let token = protocol::embed_token(&location.hash().unwrap_or_default());
+            if let Ok(h) = window.history() {
+                let _ = h.replace_state_with_url(&JsValue::NULL, "", Some(&format!("{pathname}{search}")));
+            }
+            EMBED.with(|e| *e.borrow_mut() = token);
+        }
         let mut app = App::new(&lang, shell());
+        // `?embed=1` (and every embed page): the report alone (`tabs`, `page`)
+        let query = if embed {
+            format!("embed=1&{}", search.trim_start_matches('?'))
+        } else {
+            search.clone()
+        };
+        if let Some((chrome, page)) = bicraft_ui::reading::from_query(&query) {
+            app.chrome = chrome;
+            app.start_page = page;
+        }
         // the UI control channel, when the server relays one (`bicraft-cli view --control`)
         let control = Relay::start(&mut app, &pathname);
         app.open_server(Server {
@@ -275,6 +296,8 @@ struct State {
     connected: bool,
     stopped: bool,
     events: Option<web_sys::EventSource>,
+    /// The embed page's event stream, read with `fetch` (cancelled with it).
+    abort: Option<web_sys::AbortController>,
     /// The event stream's listeners, kept alive with it.
     listeners: Vec<Closure<dyn FnMut(web_sys::Event)>>,
     failures: u32,
@@ -377,7 +400,10 @@ fn shell() -> Shell {
         // view's export, downloaded or printed (readers too)
         s.view_exports = true;
         // the status bar's Sign out: the server ends the page's browser login
-        s.sign_out = Some(Box::new(sign_out));
+        // (an embed page has no login to end)
+        if !embedded() {
+            s.sign_out = Some(Box::new(sign_out));
+        }
     }
     // Import a visual from a file: the browser's file input, the file read in the page
     s.upload = Some(Box::new(upload));
@@ -513,6 +539,7 @@ async fn fetch_with(
     for (k, v) in headers {
         request.headers().set(k, v).map_err(net)?;
     }
+    with_bearer(&request.headers()).map_err(net)?;
     let resp: web_sys::Response = JsFuture::from(window.fetch_with_request(&request))
         .await
         .map_err(net)?
@@ -541,6 +568,8 @@ fn start_source(origin: Origin, link: Link) -> Box<dyn Driver> {
     let host = location.as_ref().and_then(|l| l.host().ok()).unwrap_or_default();
     let file = match origin {
         Origin::Workspace { file, .. } => Some(file),
+        // the embed page's own tab: the document view of its token's file (named by the token)
+        _ if protocol::is_embed(&pathname) => Some(String::new()),
         _ => None,
     };
     let b = Rc::new(Browser {
@@ -588,6 +617,7 @@ async fn fetch(url: &str, post: Option<(&str, &str)>, limit: u64) -> Result<(u16
             h.set(TOKEN_HEADER, token).map_err(net)?;
         }
     }
+    with_bearer(&request.headers()).map_err(net)?;
     let resp: web_sys::Response = JsFuture::from(window.fetch_with_request(&request))
         .await
         .map_err(net)?
@@ -615,16 +645,27 @@ impl Browser {
     async fn open_doc(self: Rc<Self>, file: String) {
         // the page's own view names the page that holds this document view (the control channel)
         let url = protocol::session_url(&self.root, Config::from_meta(meta).view.as_deref());
-        let body = protocol::session_body(&file);
-        let r = match fetch_with(
-            &url,
-            "POST",
-            &[("Content-Type", "application/json")],
-            Some(&body),
-            1 << 20,
-        )
-        .await
-        {
+        let answer = if file.is_empty() {
+            // the embed page's view: its token names the file
+            if !embedded() {
+                self.link.send(Update::Error(
+                    "this embed page has no embed token: open it with #token=… in its address".into(),
+                ));
+                return;
+            }
+            fetch_with(&url, "POST", &[], None, 1 << 20).await
+        } else {
+            let body = protocol::session_body(&file);
+            fetch_with(
+                &url,
+                "POST",
+                &[("Content-Type", "application/json")],
+                Some(&body),
+                1 << 20,
+            )
+            .await
+        };
+        let r = match answer {
             Ok((status, bytes)) => protocol::read_session(status, &bytes),
             Err(e) => Err(protocol::Refusal::Error(protocol::wording(&e))),
         };
@@ -874,6 +915,10 @@ impl Browser {
         if b.st.borrow().stopped {
             return;
         }
+        if embedded() {
+            Browser::stream(b);
+            return;
+        }
         let Ok(es) = web_sys::EventSource::new(&b.url(&Route::Events)) else {
             Browser::retry(b);
             return;
@@ -913,6 +958,74 @@ impl Browser {
         st.listeners = vec![on_snapshot, on_open, on_error];
     }
 
+    /// The embed page's event stream: `EventSource` sends no `Authorization` header, so the
+    /// stream is read with `fetch` (the token in its header, never in the URL) and parsed by
+    /// [`protocol::EventReader`]; its end or an error retries as [`Browser::connect`] does.
+    fn stream(b: &Rc<Self>) {
+        let Ok(abort) = web_sys::AbortController::new() else {
+            Browser::retry(b);
+            return;
+        };
+        let signal = abort.signal();
+        b.st.borrow_mut().abort = Some(abort);
+        let url = b.url(&Route::Events);
+        let w = Rc::downgrade(b);
+        spawn_local(async move {
+            let read = Browser::read_stream(&w, &url, &signal).await;
+            if let Some(b) = w.upgrade()
+                && !signal.aborted()
+            {
+                if read.is_some() {
+                    b.st.borrow_mut().failures = 0;
+                }
+                Browser::retry(&b);
+            }
+        });
+    }
+
+    /// Reads the stream at `url` until it ends; `Some` when it was opened.
+    async fn read_stream(w: &std::rc::Weak<Self>, url: &str, signal: &web_sys::AbortSignal) -> Option<()> {
+        let window = web_sys::window()?;
+        let init = web_sys::RequestInit::new();
+        init.set_cache(web_sys::RequestCache::NoStore);
+        init.set_credentials(web_sys::RequestCredentials::SameOrigin);
+        init.set_signal(Some(signal));
+        let request = web_sys::Request::new_with_str_and_init(url, &init).ok()?;
+        request.headers().set("Accept", "text/event-stream").ok()?;
+        with_bearer(&request.headers()).ok()?;
+        let resp: web_sys::Response = JsFuture::from(window.fetch_with_request(&request))
+            .await
+            .ok()?
+            .dyn_into()
+            .ok()?;
+        if resp.status() != 200 {
+            return None;
+        }
+        let reader: web_sys::ReadableStreamDefaultReader = resp.body()?.get_reader().dyn_into().ok()?;
+        let mut events = protocol::EventReader::default();
+        loop {
+            let chunk = JsFuture::from(reader.read()).await.ok()?;
+            let done = js_sys::Reflect::get(&chunk, &JsValue::from_str("done"))
+                .ok()
+                .and_then(|d| d.as_bool())
+                .unwrap_or(true);
+            if done {
+                return Some(());
+            }
+            let Ok(value) = js_sys::Reflect::get(&chunk, &JsValue::from_str("value")) else {
+                return Some(());
+            };
+            let bytes = js_sys::Uint8Array::new(&value).to_vec();
+            let b = w.upgrade()?;
+            b.st.borrow_mut().failures = 0;
+            for (name, data) in events.push(&bytes) {
+                if name == "snapshot" {
+                    b.changed(protocol::inline_snapshot(&data));
+                }
+            }
+        }
+    }
+
     /// Closes the stream and opens it again later (0.5 s doubling to 15 s); the snapshot is
     /// fetched again on reconnection, since events may have been missed.
     fn retry(b: &Rc<Self>) {
@@ -920,6 +1033,9 @@ impl Browser {
             let mut st = b.st.borrow_mut();
             if let Some(es) = st.events.take() {
                 es.close();
+            }
+            if let Some(a) = st.abort.take() {
+                a.abort();
             }
             // the listeners stay alive until the next connect replaces them (one may be running)
             let wait = protocol::backoff_ms(st.failures);
@@ -951,6 +1067,9 @@ impl Browser {
             if let Some(es) = st.events.take() {
                 es.close();
             }
+            if let Some(a) = st.abort.take() {
+                a.abort();
+            }
             st.listeners.clear();
         }
         // a closed tab's document view goes on the server (its session with it)
@@ -961,6 +1080,25 @@ impl Browser {
             }
         }
     }
+}
+
+thread_local! {
+    /// The embed page's token (`#token=` of its address, docs/embedding.md), sent as
+    /// `Authorization: Bearer` on every request of the page; `None` on other pages.
+    static EMBED: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Whether this page is an embed page with its token.
+fn embedded() -> bool {
+    EMBED.with(|e| e.borrow().is_some())
+}
+
+/// Adds the embed token, when the page has one, to a request's headers.
+fn with_bearer(h: &web_sys::Headers) -> Result<(), JsValue> {
+    EMBED.with(|e| match e.borrow().as_deref() {
+        Some(t) => h.set("Authorization", &format!("Bearer {t}")),
+        None => Ok(()),
+    })
 }
 
 thread_local! {
@@ -984,6 +1122,9 @@ fn close_now(url: &str, token: &str) {
         return;
     };
     if request.headers().set(TOKEN_HEADER, token).is_err() {
+        return;
+    }
+    if with_bearer(&request.headers()).is_err() {
         return;
     }
     let sent = JsFuture::from(window.fetch_with_request(&request));

@@ -26,6 +26,7 @@ bicraft-opc.workspace = true
 bicraft-access.workspace = true
 # `Odbc.DataSource` / `Odbc.Query` over SQLite files (`m::lib::odbc`)
 bicraft-sqlite.workspace = true
+bicraft-duckdb.workspace = true
 # `RData.FromBinary` (`m::lib::rdata`)
 bicraft-rdata.workspace = true
 # `Parquet.Document` (`m::lib::parquet`)

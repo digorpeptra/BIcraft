@@ -82,7 +82,7 @@ pub fn search_enabled(app: &App) -> bool {
 /// Whether the window is a reader's and the report hides the Filters pane from readers: then the
 /// pane and its rail icon are not shown.
 pub fn hidden_from_reader(app: &App) -> bool {
-    app.access.as_deref() == Some("reader") && !visible_to_readers(app)
+    app.reads_only() && !visible_to_readers(app)
 }
 
 /// Most values a basic card draws.
@@ -962,7 +962,7 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
             )
             .clicked();
             // Desktop's eye next to Filters: whether readers see the pane (a report setting)
-            if app.access.as_deref() != Some("reader") {
+            if !app.reads_only() {
                 let shown = visible_to_readers(app);
                 let can = ribbon::state(app, "report.settings").is_ok();
                 let (icon, tip) = if shown {
@@ -1099,7 +1099,7 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
     };
     let payload = DragAndDrop::payload::<Drag>(ui.ctx()).map(|d| (*d).clone());
     // the snapshot's model says which columns are dates; a reader does not see hidden cards
-    let reader = app.access.as_deref() == Some("reader");
+    let reader = app.reads_only();
     let types = snap
         .pointer("/report/settings/allow_change_filter_types")
         .and_then(Value::as_bool)

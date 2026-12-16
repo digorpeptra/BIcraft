@@ -146,6 +146,74 @@ fn credentials_then_navigator_preview_load_and_refresh() {
     assert!(srv.seen().logins.iter().all(|(u, d)| u == USER && d == "Sales"));
 }
 
+/// Get data through an OLE DB connection string naming a SQL Server provider: the Navigator
+/// lists the database's schemas then their tables (`OleDb.DataSource`'s hierarchical default)
+/// through the SQL Server connector, with its credentials; the item previews and loads, and Data
+/// source settings list the server under SQL Server with the OLE DB function. A password in the
+/// string, another provider and an Access file are refused.
+#[test]
+fn oledb_get_data_runs_through_the_sql_server_connector() {
+    let srv = fake_server();
+    let mut s = session();
+    credentials(&mut s, &srv);
+    let cs = format!(
+        "Provider=MSOLEDBSQL;Data Source={};Initial Catalog=Sales;Persist Security Info=False",
+        srv.server()
+    );
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"kind": "oledb", "connection_string": cs}),
+    );
+    assert_eq!(
+        nav["credentials"],
+        json!({"kind": "sqlserver", "server": srv.server()}),
+        "{nav}"
+    );
+    assert_eq!(nav["allow_connectors"], json!(["sqlserver"]));
+    let items = nav["items"].as_array().unwrap();
+    let names: Vec<&str> = items.iter().filter_map(|i| i["name"].as_str()).collect();
+    assert_eq!(names, ["dbo.Orders", "dbo.Recent"]);
+    let m = items[0]["m"].as_str().unwrap().to_string();
+    assert!(
+        m.contains("OleDb.DataSource(") && m.contains(r#"{[Name="dbo",Kind="Schema"]}[Data]"#),
+        "{m}"
+    );
+    let preview = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "allow_connectors": ["sqlserver"]}),
+    );
+    assert_eq!(preview["rows"], json!([[1, 3], [2, 5]]), "{preview}");
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Orders", "m": m}], "allow_connectors": ["sqlserver"]}),
+    );
+    let settings = run(&mut s, "source.settings", json!({}));
+    let sql = settings["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "sqlserver")
+        .cloned()
+        .unwrap_or_else(|| panic!("{settings}"));
+    assert!(sql.to_string().contains("OleDb.DataSource"), "{sql}");
+    let refused = |s: &mut Session, cs: &str| {
+        s.execute(
+            "source.navigate",
+            &json!({"kind": "oledb", "connection_string": cs}),
+        )
+        .unwrap_err()
+    };
+    let e = refused(&mut s, &format!("{cs};Password=Hunter2"));
+    assert!(e.contains("credential") && !e.contains("Hunter2"), "{e}");
+    let e = refused(&mut s, "Provider=OraOLEDB.Oracle;Data Source=orcl");
+    assert!(e.contains("OraOLEDB.Oracle"), "{e}");
+    let e = refused(&mut s, "Provider=Microsoft.ACE.OLEDB.16.0;Data Source=shop.accdb");
+    assert!(e.contains("kind access"), "{e}");
+}
+
 #[test]
 fn without_credentials_or_with_windows_auth_it_says_what_to_do() {
     let srv = fake_server();

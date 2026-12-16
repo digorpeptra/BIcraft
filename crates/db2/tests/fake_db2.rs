@@ -889,3 +889,104 @@ fn a_plain_fake_answers_a_rollback() {
     assert_eq!(srv.seen().rollbacks, 1);
     assert!(srv.seen().unsupported.is_empty());
 }
+
+/// An ODBC connection string naming IBM's Db2 driver runs through the connector:
+/// `Odbc.DataSource` is `DB2.Database(hostname:port, database)`'s navigation table, its tables
+/// folded as the connector's own; `Odbc.Query` runs the statement as the `Query` option does; a
+/// password in the string is refused, never shown, and a missing database named.
+#[test]
+fn odbc_connection_strings_of_the_db2_driver_run_through_the_connector() {
+    let srv = start();
+    let c = connector(USER, PASSWORD);
+    let o = options(&c);
+    let server = srv.server();
+    let (host, port) = server.rsplit_once(':').unwrap();
+    let cs = format!(
+        "DRIVER={{IBM DB2 ODBC DRIVER}};Hostname={host};Port={port};Database=sample;Protocol=TCPIP;Security=SSL"
+    );
+    let m = format!(
+        "let\n    Source = Odbc.DataSource(\"{cs}\"),\n    SHOP_ORDERS = Source{{[Schema=\"SHOP\",Item=\"ORDERS\"]}}[Data],\n    \
+         Rows = Table.SelectRows(SHOP_ORDERS, each [QTY] >= 2 and [DAY] >= #date(2026, 1, 1) and [ID] <> 5),\n    \
+         Cols = Table.SelectColumns(Rows, {{\"ID\", \"QTY\"}}),\n    \
+         Sorted = Table.Sort(Cols, {{{{\"ID\", Order.Ascending}}}}),\n    \
+         Resorted = Table.Sort(Sorted, {{\"QTY\", Order.Descending}}),\n    \
+         Top = Table.FirstN(Resorted, 2)\nin\n    Top"
+    );
+    let t = load_m_with(&m, &o).unwrap();
+    assert_eq!(col(&t, "ID"), [CellValue::Int(1)]);
+    assert_eq!(srv.seen().queries.last().unwrap(), FOLDED);
+    let t = load_m_with(&format!("Odbc.Query(\"{cs}\", \"{NATIVE}\")"), &o).unwrap();
+    assert_eq!(col(&t, "N"), [CellValue::Int(42)]);
+    assert_eq!(srv.seen().queries.last().unwrap(), NATIVE);
+    let before = srv.seen().queries.len();
+    let e = load_m_with(&format!("Odbc.DataSource(\"{cs};UID={USER};PWD=Hunter2\")"), &o).unwrap_err();
+    assert!(
+        e.to_string().contains("credential") && !e.to_string().contains("Hunter2"),
+        "{e}"
+    );
+    let e = load_m_with(
+        &format!("Odbc.DataSource(\"DRIVER={{IBM DB2 ODBC DRIVER}};Hostname={host};Port={port}\")"),
+        &o,
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("database=…"), "{e}");
+    assert_eq!(srv.seen().queries.len(), before);
+}
+
+/// An ODBC connection string naming IBM's Informix driver runs through the Informix connector:
+/// `Odbc.DataSource` is `Informix.Database(host:service, database)`'s navigation table, its tables
+/// read as the connector's own; `Odbc.Query` runs the statement as the `Query` option does; a
+/// password in the string is refused and never shown, a missing or named (not numbered) service
+/// and a missing database named.
+#[test]
+fn odbc_connection_strings_of_the_informix_driver_run_through_the_connector() {
+    let srv = fake::start(Script::informix(
+        USER,
+        PASSWORD,
+        IFX_DATABASE,
+        Arc::new(ifx_answer),
+    ))
+    .unwrap();
+    let o = options(&ifx_connector());
+    let server = srv.server();
+    let (host, port) = server.rsplit_once(':').unwrap();
+    let cs = format!(
+        "DRIVER={{IBM INFORMIX ODBC DRIVER}};HOST={host};SERVICE={port};SERVER=ol_stores;DATABASE={IFX_DATABASE}"
+    );
+    let t = load_m_with(
+        &format!("Odbc.DataSource(\"{cs}\"){{[Schema=\"shop\",Item=\"orders\"]}}[Data]"),
+        &o,
+    )
+    .unwrap();
+    assert_eq!(col(&t, "id"), [CellValue::Int(1), CellValue::Int(2)]);
+    let all = "SELECT id, sold, qty, amount, \"\"City Name\"\" FROM shop.orders";
+    let t = load_m_with(&format!("Odbc.Query(\"{cs}\", \"{all}\")"), &o).unwrap();
+    assert_eq!(col(&t, "City Name")[0], CellValue::Text("Lyon".into()));
+    assert_eq!(
+        srv.seen().queries.last().unwrap(),
+        "SELECT id, sold, qty, amount, \"City Name\" FROM shop.orders"
+    );
+    assert!(srv.seen().logins.iter().all(|(_, d)| d == IFX_DATABASE));
+    let before = srv.seen().queries.len();
+    for (bad, says) in [
+        (format!("{cs};UID={USER};PWD=Hunter2"), "credential"),
+        (
+            format!("DRIVER={{IBM INFORMIX ODBC DRIVER}};HOST={host};DATABASE={IFX_DATABASE}"),
+            "service=…",
+        ),
+        (
+            format!("DRIVER={{IBM INFORMIX ODBC DRIVER}};HOST={host};SERV=turbo;DB={IFX_DATABASE}"),
+            "port number",
+        ),
+        (
+            format!("DRIVER={{IBM INFORMIX ODBC DRIVER}};HOST={host};SERVICE={port}"),
+            "database=…",
+        ),
+    ] {
+        let e = load_m_with(&format!("Odbc.DataSource(\"{bad}\")"), &o)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(says) && !e.contains("Hunter2"), "{bad}: {e}");
+    }
+    assert_eq!(srv.seen().queries.len(), before);
+}

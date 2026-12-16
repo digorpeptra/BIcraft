@@ -878,15 +878,33 @@ pub fn check_origin(
     Ok(())
 }
 
-/// Writes a file only its owner may read (the UI control channel's token file): any old file at
-/// `path` is removed first and the new one is created, never opened through a link someone left
-/// there. On Unix its mode is 0600. On Windows the new, still empty file gets an explicit DACL
-/// before anything is written to it: inheritance removed and one entry, full control for the
-/// current user's SID ([`restrict_to_owner`]); the file is removed again when that fails.
+/// Writes a file only its owner may read (the UI control channel's token file). The file is
+/// written whole under a temporary name next to `path` and then renamed over it, so a reader that
+/// polls for it never finds it empty or half written; whatever was at `path`, a link included, is
+/// replaced, never written through. On Unix its mode is 0600. On Windows the new, still empty file
+/// gets an explicit DACL before anything is written to it: inheritance removed and one entry, full
+/// control for the current user's SID ([`restrict_to_owner`]). On any error the temporary file is
+/// removed.
 pub fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    let Some(name) = path.file_name() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no file name"));
+    };
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
+    let mut temp = name.to_os_string();
+    temp.push(format!(".{}.tmp", std::process::id()));
+    let temp = path.with_file_name(temp);
+    let written = write_new_owner_only(&temp, bytes).and_then(|()| std::fs::rename(&temp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
+}
+
+/// [`write_owner_only`]'s file under its temporary name: any old file there is removed first and
+/// the new one is created, never opened through a link someone left there.
+fn write_new_owner_only(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}

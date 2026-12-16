@@ -422,7 +422,7 @@ pub fn route(app: &mut App, action: &Value) -> bool {
         }
         _ => return false,
     }
-    if app.access.as_deref() == Some("reader") || crate::ribbon::state(app, id).is_err() {
+    if app.reads_only() || crate::ribbon::state(app, id).is_err() {
         return false;
     }
     app.last_action = Some(action.clone());

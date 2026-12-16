@@ -107,7 +107,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: ${{ env.CARGO_DENY }}
 
@@ -156,12 +156,21 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: ${{ env.NEXTEST }}
 
       - name: cargo xtask ci test
         run: cargo xtask ci test
+
+      # Public issue #29: the desktop app in a real window with the native Open dialog up, the
+      # event loop woken for 10 s (docs/ci.md "The desktop app in a real window"). Exit 0 passes;
+      # an abort or a signal fails the step. A runner with no GPU surface says so.
+      - name: macOS window test (issue 29)
+        if: runner.os == 'macOS'
+        env:
+          BICRAFT_MACOS_GUI_TEST: "1"
+        run: cargo test -p bicraft-desktop --test macos_dialog
 
       - name: Test report
         if: always()
@@ -233,7 +242,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: ${{ env.NEXTEST }}
 

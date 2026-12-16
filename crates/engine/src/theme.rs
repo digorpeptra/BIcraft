@@ -44,15 +44,32 @@ pub(crate) struct Theme {
     named: Map<String, Value>,
     /// `textClasses` of the base then the custom theme, merged per property.
     text_classes: Map<String, Value>,
+    /// The structural colour classes ([`COLOR_CLASSES`]) the base theme file and the custom
+    /// theme set (theme key → colour, the custom theme's winning): what Desktop colours its texts
+    /// and grids with before a look's own defaults (docs/render.md, "Theme colour classes").
+    classes: Map<String, Value>,
     /// `visualStyles` of the base then the custom theme (later entries win).
     styles: Vec<Value>,
     /// A custom theme without a base theme: Desktop keeps the classic look under it (light grey
     /// regular titles; Power BI Desktop 2.159.1231.0, 2026-11-24).
     classic: bool,
+    /// A Fluent 2 base theme (`Fluent2-…`): the renderer draws the parts no theme property sets
+    /// (table rows and rules, list slicer items) as Desktop drew that theme.
+    fluent2: bool,
 }
 
 /// The named colours [`Theme`] keeps (theme keys).
 const NAMED_COLORS: [&str; 6] = ["good", "neutral", "bad", "maximum", "center", "minimum"];
+/// The structural colour classes [`Theme::classes`] keeps: theme key → snapshot key.
+const COLOR_CLASSES: [(&str, &str); 7] = [
+    ("foreground", "foreground"),
+    ("foregroundNeutralSecondary", "foreground_neutral_secondary"),
+    ("foregroundNeutralTertiary", "foreground_neutral_tertiary"),
+    ("background", "background"),
+    ("backgroundLight", "background_light"),
+    ("backgroundNeutral", "background_neutral"),
+    ("tableAccent", "table_accent"),
+];
 /// Text classes the snapshot lists (those Customize theme edits).
 const SNAPSHOT_TEXT_CLASSES: [&str; 4] = ["label", "title", "callout", "header"];
 /// Text class properties the snapshot lists: theme key → snapshot key.
@@ -108,8 +125,10 @@ fn builtin(name: &str) -> Theme {
         font_size: 10.0,
         named: Map::new(),
         text_classes: Map::new(),
+        classes: Map::new(),
         styles: Vec::new(),
         classic: false,
+        fluent2: false,
     }
 }
 
@@ -277,24 +296,34 @@ pub(crate) fn resolve(r: &Report) -> Option<Theme> {
     if base.is_none() && custom.is_none() {
         return None;
     }
+    let base_doc = base
+        .and_then(|b| find_resource(r, b, "SharedResources"))
+        .and_then(|res| parse_theme(&res.bytes));
+    let custom_doc = custom
+        .and_then(|c| find_resource(r, c, "RegisteredResources"))
+        .and_then(|res| parse_theme(&res.bytes));
     let mut t = builtin(base.unwrap_or("default"));
     t.classic = base.is_none();
+    for doc in base_doc.iter().chain(&custom_doc) {
+        for (key, _) in COLOR_CLASSES {
+            if let Some(c) = color_text(doc.get(key)) {
+                t.classes.insert(key.into(), json!(c));
+            }
+        }
+    }
     // a Fluent 2 base theme without its file: BIcraft's measured look of it (theme_fluent2.rs),
-    // under the file when the report carries one
+    // its texts and grids in the colour classes the theme files set, under the files
     if base.is_some_and(fluent2::is_fluent2) {
-        overlay(&mut t, &fluent2::doc());
-    }
-    if let Some(doc) = base
-        .and_then(|b| find_resource(r, b, "SharedResources"))
-        .and_then(|res| parse_theme(&res.bytes))
-    {
+        let title = [&custom_doc, &base_doc]
+            .into_iter()
+            .flatten()
+            .find_map(|d| color_text(d.pointer("/textClasses/title/color")));
+        let doc = fluent2::doc(&t.classes, title.as_deref());
         overlay(&mut t, &doc);
+        t.fluent2 = true;
     }
-    if let Some(doc) = custom
-        .and_then(|c| find_resource(r, c, "RegisteredResources"))
-        .and_then(|res| parse_theme(&res.bytes))
-    {
-        overlay(&mut t, &doc);
+    for doc in base_doc.iter().chain(&custom_doc) {
+        overlay(&mut t, doc);
     }
     Some(t)
 }
@@ -314,11 +343,21 @@ pub(crate) fn theme_json(t: Option<&Theme>) -> Value {
     if t.classic {
         o.insert("classic".into(), Value::Bool(true));
     }
+    if t.fluent2 {
+        o.insert("fluent2".into(), Value::Bool(true));
+    }
     for (k, v) in &t.named {
         o.insert(k.clone(), v.clone());
     }
     if !t.text_classes.is_empty() {
         o.insert("text_classes".into(), Value::Object(t.text_classes.clone()));
+    }
+    let classes: Map<String, Value> = COLOR_CLASSES
+        .iter()
+        .filter_map(|(key, out)| Some(((*out).to_string(), t.classes.get(*key)?.clone())))
+        .collect();
+    if !classes.is_empty() {
+        o.insert("color_classes".into(), Value::Object(classes));
     }
     let styles = style_defaults(t);
     if !styles.is_empty() {

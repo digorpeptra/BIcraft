@@ -254,8 +254,13 @@ pub fn shape_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
     let fill_a = 1.0 - (num(sh, "fill_transparency").unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
     let show_fill = get(sh, "show_fill").as_bool().unwrap_or(true);
     let is_line = tile == "line";
+    // the outline: the fill darkened, by a quarter under a Fluent 2 base theme (Power BI Desktop
+    // 2.161.732.0 drew #0D6ABF round #118DFF, docs/render.md "Desktop capture of the render test
+    // report")
     let line_default = if is_line {
         base
+    } else if ctx.fluent2 && !ctx.classic {
+        base.mix(Rgb(0, 0, 0), 0.25)
     } else {
         base.mix(Rgb(0, 0, 0), 0.08)
     };

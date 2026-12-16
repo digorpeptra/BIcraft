@@ -311,6 +311,139 @@ fn native_query_and_databases_navigation() {
     assert_eq!(col(&t, "Kind")[1], CellValue::Text("View".into()));
 }
 
+/// An ODBC connection string naming Microsoft's SQL Server driver runs through the connector:
+/// `Odbc.DataSource` is the database's navigation table (navigated and folded as `Sql.Database`'s),
+/// without a database the server's databases, and `Odbc.Query` the statement as written.
+#[test]
+fn odbc_connection_strings_of_the_sql_server_driver_run_through_the_connector() {
+    let srv = server();
+    let c = connector(USER, PASSWORD, true);
+    let cs = format!(
+        "Driver={{ODBC Driver 18 for SQL Server}};Server=tcp:{};Database={{Sales}};Encrypt=yes;APP=x",
+        srv.server()
+    );
+    let m = format!("Table.RemoveColumns(Odbc.DataSource(\"{cs}\"), {{\"Data\"}})");
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    let names: Vec<&str> = t.columns().iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Name", "Schema", "Item", "Kind"]);
+    assert_eq!(col(&t, "Name")[0], CellValue::Text("Orders".into()));
+    // the steps fold into the one SELECT `Sql.Database` sends
+    let m = format!(
+        "let\n    Source = Odbc.DataSource(\"{cs}\", [HierarchicalNavigation=false]),\n    \
+         T = Source{{[Schema=\"dbo\",Item=\"Orders\"]}}[Data],\n    \
+         Rows = Table.SelectRows(T, each [qty] >= 2 and [day] >= #date(2026, 1, 1)),\n    \
+         Cols = Table.SelectColumns(Rows, {{\"id\", \"qty\"}}),\n    \
+         Sorted = Table.Sort(Cols, {{{{\"id\", Order.Ascending}}}}),\n    \
+         Resorted = Table.Sort(Sorted, {{\"qty\", Order.Descending}}),\n    \
+         Top = Table.FirstN(Resorted, 2)\nin\n    Top"
+    );
+    load_m_with(&m, &options(&c)).unwrap();
+    let odbc = srv.seen().batches.last().cloned().unwrap();
+    let native = m.replace(
+        &format!("Odbc.DataSource(\"{cs}\", [HierarchicalNavigation=false])"),
+        &format!("Sql.Database(\"{}\", \"Sales\")", srv.server()),
+    );
+    load_m_with(&native, &options(&c)).unwrap();
+    assert!(odbc.contains("WHERE"), "{odbc}");
+    assert_eq!(&odbc, srv.seen().batches.last().unwrap());
+    assert_eq!(
+        srv.seen().logins.last().unwrap(),
+        &(USER.to_string(), "Sales".to_string())
+    );
+    let all = format!("Driver={{SQL Server}};Server={}", srv.server());
+    let m = format!("Table.SelectColumns(Odbc.DataSource(\"{all}\"), {{\"Name\", \"Kind\"}})");
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "Kind")[0], CellValue::Text("Database".into()));
+    let m = format!("Odbc.Query(\"{cs}\", \"SELECT 42 AS n, N'é' AS t\")");
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "n"), [CellValue::Int(42)]);
+    assert_eq!(srv.seen().batches.last().unwrap(), "SELECT 42 AS n, N'é' AS t");
+    // a password in the connection string is refused, never shown; Windows sign-in too
+    let e = load_m_with(
+        &format!("Odbc.DataSource(\"{cs};UID=sa;PWD={{Hunter2;x}}\")"),
+        &options(&c),
+    )
+    .unwrap_err();
+    assert!(
+        e.to_string().contains("credential") && !e.to_string().contains("Hunter2"),
+        "{e}"
+    );
+    let e = load_m_with(
+        &format!("Odbc.DataSource(\"{cs};Trusted_Connection=yes\")"),
+        &options(&c),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("Windows"), "{e}");
+}
+
+/// An OLE DB connection string naming a SQL Server provider runs through the connector:
+/// `OleDb.DataSource` is the database's schemas then their tables (hierarchical navigation, its
+/// default), flat with `HierarchicalNavigation=false`, `OleDb.Query` the statement as written,
+/// and the provider for ODBC hands its attributes to the ODBC mapping. A password is refused,
+/// never shown; without the connector allowed the source is external.
+#[test]
+fn oledb_connection_strings_of_the_sql_server_providers_run_through_the_connector() {
+    let srv = server();
+    let c = connector(USER, PASSWORD, true);
+    let cs = format!(
+        "Provider=MSOLEDBSQL19;Data Source=tcp:{};Initial Catalog='Sales';Use Encryption for Data=Mandatory;\
+         Integrated Security=SSPI;Application Name=x",
+        srv.server()
+    );
+    let m = format!("Table.SelectColumns(OleDb.DataSource(\"{cs}\"), {{\"Name\", \"Kind\"}})");
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "Kind")[0], CellValue::Text("Schema".into()));
+    let m = format!(
+        "let\n    Source = OleDb.DataSource(\"{cs}\"),\n    \
+         dbo = Source{{[Name=\"dbo\",Kind=\"Schema\"]}}[Data],\n    \
+         Orders = dbo{{[Name=\"Orders\",Kind=\"Table\"]}}[Data]\nin\n    Orders"
+    );
+    assert_eq!(load_m_with(&m, &options(&c)).unwrap().row_count(), 3);
+    let oledb = srv.seen().batches.last().cloned().unwrap();
+    let native = m.replace(
+        &format!("OleDb.DataSource(\"{cs}\")"),
+        &format!(
+            "Sql.Database(\"{}\", \"Sales\", [HierarchicalNavigation=true])",
+            srv.server()
+        ),
+    );
+    load_m_with(&native, &options(&c)).unwrap();
+    assert!(oledb.contains("FROM [dbo].[Orders]"), "{oledb}");
+    assert_eq!(&oledb, srv.seen().batches.last().unwrap());
+    let flat = format!(
+        "OleDb.DataSource(\"{cs}\", [HierarchicalNavigation=false]){{[Schema=\"dbo\",Item=\"Orders\"]}}[Data]"
+    );
+    assert_eq!(load_m_with(&flat, &options(&c)).unwrap().row_count(), 3);
+    let m = format!("OleDb.Query(\"{cs}\", \"SELECT 42 AS n, N'é' AS t\")");
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "n"), [CellValue::Int(42)]);
+    assert_eq!(srv.seen().batches.last().unwrap(), "SELECT 42 AS n, N'é' AS t");
+    // the provider for ODBC: the SQL Server driver's attributes, through the same connector
+    let msdasql = format!(
+        "Provider=MSDASQL;Driver={{ODBC Driver 18 for SQL Server}};Server={};Database=Sales",
+        srv.server()
+    );
+    let m = format!("OleDb.Query(\"{msdasql}\", \"SELECT 42 AS n, N'é' AS t\")");
+    assert_eq!(
+        col(&load_m_with(&m, &options(&c)).unwrap(), "n"),
+        [CellValue::Int(42)]
+    );
+    let e = load_m_with(
+        &format!("OleDb.DataSource(\"{cs};User ID=sa;Password=\"\"Hunter2;x\"\"\")"),
+        &options(&c),
+    )
+    .unwrap_err();
+    assert!(
+        e.to_string().contains("credential") && !e.to_string().contains("Hunter2"),
+        "{e}"
+    );
+    let e = load_m_with(&format!("OleDb.DataSource(\"{cs}\")"), &SourceOptions::default()).unwrap_err();
+    assert!(
+        matches!(e, Error::ExternalSource(_)) && e.to_string().contains("allow_connectors"),
+        "{e}"
+    );
+}
+
 /// `Tables.GetRelationships` over a database's tables: the foreign keys among them, a
 /// multi-column key in key order and a key of a table to itself, as `Sql.Database`,
 /// `Sql.Databases` and hierarchical navigation name the tables; a key to a table outside the
@@ -866,4 +999,427 @@ fn dataverse_signs_in_with_entra_only_and_reads_its_tables() {
     ] {
         assert!(load_m_with(&bad, &options(&c)).is_err(), "{bad}");
     }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Microsoft Fabric: `Fabric.Warehouse` and `Lakehouse.Contents` over the fake Fabric REST server
+// (src/fake_fabric.rs) and the fake TDS server.
+
+const FABRIC_TOKEN: &str = "eyJ.token-for-fabric-api.sig";
+const FABRIC_SQL_TOKEN: &str = "eyJ.token-for-fabric-sql.sig";
+
+/// A TDS server taking the Fabric SQL token, and a Fabric REST server listing three workspaces
+/// (two per page) whose second holds three warehouses, two lakehouses and two SQL databases;
+/// `endpoint` gives the SQL connection string of every item.
+fn fabric(
+    endpoint: impl Fn(&FakeServer) -> String,
+) -> (FakeServer, bicraft_sqlserver::fake_fabric::FakeFabric) {
+    use bicraft_sqlserver::fake_fabric::{self, Item};
+    let srv = fake::start(Script {
+        token: Some(Arc::new(|t: &str| t == FABRIC_SQL_TOKEN)),
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    let e = endpoint(&srv);
+    let mut lake = Item::new("w-2", "Lakehouse", "lh-1", "Sales", &e);
+    let mut building = Item::new("w-2", "Lakehouse", "lh-2", "Staging", &e);
+    lake.status = "Success".into();
+    building.status = "InProgress".into();
+    let api = fake_fabric::start(fake_fabric::Script::new(
+        FABRIC_TOKEN,
+        &[("w-1", "Finance"), ("w-2", "Retail"), ("w-3", "Sandbox")],
+        vec![
+            Item::new("w-2", "Warehouse", "wh-1", "Archive", &e),
+            Item::new("w-2", "Warehouse", "wh-2", "Sales", &e),
+            Item::new("w-2", "Warehouse", "wh-3", "Ops", &e),
+            lake,
+            building,
+            Item::new("w-1", "Warehouse", "wh-9", "Budget", &e),
+            Item::new("w-2", "SQLDatabase", "sd-1", "Sales", &e),
+            Item::new("w-2", "SQLDatabase", "sd-2", "Ops", &e),
+        ],
+    ))
+    .unwrap();
+    (srv, api)
+}
+
+/// A connector whose REST token is `api` and SQL credential `sql`, against the fake API.
+fn fabric_connector(api_url: &str, api: Credential, sql: Credential) -> Arc<SqlServerConnector> {
+    Arc::new(SqlServerConnector::new(
+        Arc::new(move |server: &str| {
+            Ok(if server == bicraft_sqlserver::fabric::API_HOST {
+                api.clone()
+            } else {
+                sql.clone()
+            })
+        }),
+        Settings {
+            extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+            fabric_api: api_url.to_string(),
+            ..Settings::default()
+        },
+    ))
+}
+
+fn token(t: &str) -> Credential {
+    Credential::AccessToken(Password::new(t))
+}
+
+/// Desktop's navigation by ids: the workspaces and warehouses are listed page by page through
+/// the continuation tokens, the warehouse's endpoint resolved from its connection string, its
+/// database named after it, and the common steps fold into one `SELECT` there.
+#[test]
+fn fabric_warehouse_lists_across_pages_and_loads_a_folded_table() {
+    let (srv, api) = fabric(FakeServer::server);
+    let c = fabric_connector(&api.api(), token(FABRIC_TOKEN), token(FABRIC_SQL_TOKEN));
+    let t = load_m_with(
+        "Table.RemoveColumns(Fabric.Warehouse(null), {\"Data\"})",
+        &options(&c),
+    )
+    .unwrap();
+    assert_eq!(
+        col(&t, "workspaceId"),
+        ["w-1", "w-2", "w-3"].map(|w| CellValue::Text(w.into()))
+    );
+    assert_eq!(col(&t, "Kind")[0], CellValue::Text("Workspace".into()));
+    assert_eq!(
+        api.seen().requests,
+        ["/v1/workspaces", "/v1/workspaces?continuationToken=p2"]
+    );
+    assert!(api.seen().signed.iter().all(|s| *s));
+
+    let m = "let\n    Source = Fabric.Warehouse([]),\n    \
+             Navigation = Source{[workspaceId=\"w-2\"]}[Data],\n    \
+             Navigation1 = Navigation{[warehouseId=\"wh-2\"]}[Data],\n    \
+             dbo_Orders = Navigation1{[Schema=\"dbo\",Item=\"Orders\"]}[Data],\n    \
+             Rows = Table.SelectRows(dbo_Orders, each [qty] >= 2 and [day] >= #date(2026, 1, 1)),\n    \
+             Cols = Table.SelectColumns(Rows, {\"id\", \"qty\"}),\n    \
+             Sorted = Table.Sort(Cols, {{\"qty\", Order.Descending}, {\"id\", Order.Ascending}}),\n    \
+             Top = Table.FirstN(Sorted, 2)\nin\n    Top";
+    let t = load_m_with(m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "id"), [CellValue::Int(1)]);
+    let requests = api.seen().requests;
+    assert!(
+        requests.ends_with(&[
+            "/v1/workspaces/w-2/warehouses".to_string(),
+            "/v1/workspaces/w-2/warehouses?continuationToken=p2".to_string(),
+        ]),
+        "{requests:?}"
+    );
+    let seen = srv.seen();
+    // the endpoint's own token, to the warehouse's database
+    assert_eq!(seen.auth, ["token"]);
+    assert_eq!(seen.logins, [(String::new(), "Sales".to_string())]);
+    assert_eq!(
+        seen.batches.last().unwrap(),
+        "SELECT TOP (2) [id], [qty] FROM [dbo].[Orders] WHERE [qty] >= 2 AND [day] >= DATEFROMPARTS(2026, 1, 1) ORDER BY [qty] DESC, [id] ASC"
+    );
+}
+
+/// `Lakehouse.Contents` reads a lakehouse's SQL analytics endpoint, refuses one still being
+/// provisioned, and takes Learn's options (OutputMetadataRefresh only off).
+#[test]
+fn fabric_lakehouse_reads_its_sql_analytics_endpoint() {
+    let (srv, api) = fabric(FakeServer::server);
+    let c = fabric_connector(&api.api(), token(FABRIC_TOKEN), token(FABRIC_SQL_TOKEN));
+    let nav = |options: &str, lake: &str| {
+        format!(
+            "Lakehouse.Contents({options}){{[workspaceId=\"w-2\"]}}[Data]{{[lakehouseId=\"{lake}\"]}}[Data]"
+        )
+    };
+    let items = load_m_with(
+        "Table.RemoveColumns(Lakehouse.Contents(){[workspaceId=\"w-2\"]}[Data], {\"Data\"})",
+        &options(&c),
+    )
+    .unwrap();
+    assert_eq!(
+        col(&items, "lakehouseId"),
+        ["lh-1", "lh-2"].map(|w| CellValue::Text(w.into()))
+    );
+    let m = format!(
+        "{}{{[Schema=\"dbo\",Item=\"Orders\"]}}[Data]",
+        nav("[EnableVorder=true, OutputMetadataRefresh=false]", "lh-1")
+    );
+    assert_eq!(load_m_with(&m, &options(&c)).unwrap().row_count(), 3);
+    assert_eq!(srv.seen().logins, [(String::new(), "Sales".to_string())]);
+    let e = load_m_with(
+        &format!("{}{{[Name=\"Orders\"]}}[Data]", nav("null", "lh-2")),
+        &options(&c),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("not ready (InProgress)"), "{e}");
+    assert_eq!(srv.seen().logins.len(), 1);
+}
+
+/// The REST API and the endpoint take Microsoft Entra tokens only; a missing or refused sign-in
+/// is a credentials error that never shows the token; an option bicraft cannot honour is refused
+/// before any request; an endpoint outside Fabric's domain never gets a token; endless paging
+/// stops at the page bound.
+#[test]
+fn fabric_sign_in_options_and_bounds() {
+    use bicraft_sqlserver::fabric::{self, MAX_PAGES};
+    let (srv, api) = fabric(FakeServer::server);
+    let list = "Table.RemoveColumns(Fabric.Warehouse(), {\"Data\"})";
+    let sql_login = Credential::Sql {
+        user: USER.into(),
+        password: Password::new(PASSWORD),
+    };
+    // a SQL login for the API, then no sign-in at all: refused before any request
+    let c = fabric_connector(&api.api(), sql_login.clone(), token(FABRIC_SQL_TOKEN));
+    let e = load_m_with(list, &options(&c)).unwrap_err();
+    assert!(e.to_string().contains("Microsoft Entra ID"), "{e}");
+    let none = Arc::new(SqlServerConnector::new(
+        Arc::new(|_: &str| Err("no sign-in for api.fabric.microsoft.com".into())),
+        Settings {
+            fabric_api: api.api(),
+            ..Settings::default()
+        },
+    ));
+    let e = load_m_with(list, &options(&none)).unwrap_err();
+    assert!(e.to_string().contains("no sign-in"), "{e}");
+    assert!(api.seen().requests.is_empty());
+    // a token the API refuses: its error, not the token
+    let c = fabric_connector(&api.api(), token("expired-fabric-token"), token(FABRIC_SQL_TOKEN));
+    let text = load_m_with(list, &options(&c)).unwrap_err().to_string();
+    assert!(
+        text.contains("TokenExpired") && !text.contains("expired-fabric-token"),
+        "{text}"
+    );
+    // a SQL login for the endpoint is refused before the TDS server sees it
+    let c = fabric_connector(&api.api(), token(FABRIC_TOKEN), sql_login);
+    let m = "Fabric.Warehouse(){[workspaceId=\"w-2\"]}[Data]{[warehouseId=\"wh-2\"]}[Data]{[Name=\"Orders\"]}[Data]";
+    let e = load_m_with(m, &options(&c)).unwrap_err();
+    assert!(e.to_string().contains("Microsoft Entra ID"), "{e}");
+    assert!(srv.seen().logins.is_empty());
+
+    // options: refused with a reason, before any request
+    let sent = api.seen().requests.len();
+    let c = fabric_connector(&api.api(), token(FABRIC_TOKEN), token(FABRIC_SQL_TOKEN));
+    for (bad, why) in [
+        ("Fabric.Warehouse([Bogus=1])", "Bogus"),
+        ("Fabric.Warehouse([EnableVorder=true])", "EnableVorder"),
+        ("Lakehouse.Contents([OutputMetadataRefresh=true])", "synchronize"),
+        ("Fabric.Warehouse(\"w-2\")", "record"),
+        ("Fabric.Warehouse(null, null)", "at most 1"),
+    ] {
+        let e = load_m_with(&format!("Table.RowCount({bad})"), &options(&c)).unwrap_err();
+        assert!(e.to_string().contains(why), "{bad}: {e}");
+    }
+    assert_eq!(api.seen().requests.len(), sent);
+
+    // an endpoint outside fabric.microsoft.com gets no token
+    let (srv, api) = fabric(|_| "db.example.com".to_string());
+    let c = fabric_connector(&api.api(), token(FABRIC_TOKEN), token(FABRIC_SQL_TOKEN));
+    let e = load_m_with(m, &options(&c)).unwrap_err();
+    assert!(e.to_string().contains("not under fabric.microsoft.com"), "{e}");
+    assert!(srv.seen().logins.is_empty());
+
+    // a listing whose pages never end stops at the bound
+    let api = bicraft_sqlserver::fake_fabric::start(bicraft_sqlserver::fake_fabric::Script {
+        endless: true,
+        ..bicraft_sqlserver::fake_fabric::Script::new(FABRIC_TOKEN, &[("w-1", "Finance")], Vec::new())
+    })
+    .unwrap();
+    let c = fabric_connector(&api.api(), token(FABRIC_TOKEN), token(FABRIC_SQL_TOKEN));
+    let e = load_m_with(list, &options(&c)).unwrap_err();
+    assert!(e.to_string().contains("pages"), "{e}");
+    assert_eq!(api.seen().requests.len(), MAX_PAGES);
+    assert!(c.handles(fabric::WAREHOUSE) && c.handles(fabric::LAKEHOUSE));
+}
+
+/// `FabricSql.Contents` lists the workspaces, then a workspace's SQL databases (`List SQL
+/// Databases`), and reads one at its `serverFqdn` in its `databaseName` (not its display name),
+/// the common steps folded into one `SELECT`; a token the API refuses is named by its error only.
+#[test]
+fn fabric_sql_database_lists_its_items_and_loads_a_folded_table() {
+    use bicraft_sqlserver::fabric;
+    let (srv, api) = fabric(FakeServer::server);
+    let c = fabric_connector(&api.api(), token(FABRIC_TOKEN), token(FABRIC_SQL_TOKEN));
+    let items = load_m_with(
+        "Table.RemoveColumns(FabricSql.Contents([]){[workspaceId=\"w-2\"]}[Data], {\"Data\"})",
+        &options(&c),
+    )
+    .unwrap();
+    assert_eq!(
+        col(&items, "sqlDatabaseId"),
+        ["sd-1", "sd-2"].map(|w| CellValue::Text(w.into()))
+    );
+    assert_eq!(col(&items, "Kind")[0], CellValue::Text("SQLDatabase".into()));
+    assert!(
+        api.seen()
+            .requests
+            .ends_with(&["/v1/workspaces/w-2/sqlDatabases".to_string()]),
+        "{:?}",
+        api.seen().requests
+    );
+    let m = "let\n    Source = FabricSql.Contents(),\n    \
+             Navigation = Source{[workspaceId=\"w-2\"]}[Data],\n    \
+             Navigation1 = Navigation{[sqlDatabaseId=\"sd-1\"]}[Data],\n    \
+             dbo_Orders = Navigation1{[Schema=\"dbo\",Item=\"Orders\"]}[Data],\n    \
+             Rows = Table.SelectRows(dbo_Orders, each [qty] >= 2 and [day] >= #date(2026, 1, 1)),\n    \
+             Cols = Table.SelectColumns(Rows, {\"id\", \"qty\"}),\n    \
+             Sorted = Table.Sort(Cols, {{\"qty\", Order.Descending}, {\"id\", Order.Ascending}}),\n    \
+             Top = Table.FirstN(Sorted, 2)\nin\n    Top";
+    let t = load_m_with(m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "id"), [CellValue::Int(1)]);
+    let seen = srv.seen();
+    assert_eq!(seen.auth, ["token"]);
+    assert_eq!(seen.logins, [(String::new(), "Sales-sd-1".to_string())]);
+    assert_eq!(
+        seen.batches.last().unwrap(),
+        "SELECT TOP (2) [id], [qty] FROM [dbo].[Orders] WHERE [qty] >= 2 AND [day] >= DATEFROMPARTS(2026, 1, 1) ORDER BY [qty] DESC, [id] ASC"
+    );
+    // source.navigate's listing: the database's tables, each query loading through the connector
+    let nav = bicraft_data::m::navigate::fabric_sql("w-2", "sd-1", &options(&c)).unwrap();
+    let orders = nav.iter().find(|i| i.m.contains("Item=\"Orders\"")).unwrap();
+    assert!(
+        orders
+            .m
+            .contains("FabricSql.Contents(){[workspaceId=\"w-2\"]}[Data]{[sqlDatabaseId=\"sd-1\"]}[Data]"),
+        "{}",
+        orders.m
+    );
+    assert_eq!(load_m_with(&orders.m, &options(&c)).unwrap().row_count(), 3);
+    // options as the Warehouse entry's; a refused REST token is not shown
+    for (bad, why) in [
+        ("FabricSql.Contents([EnableVorder=true])", "EnableVorder"),
+        ("FabricSql.Contents(null, null)", "at most 1"),
+    ] {
+        let e = load_m_with(&format!("Table.RowCount({bad})"), &options(&c)).unwrap_err();
+        assert!(e.to_string().contains(why), "{bad}: {e}");
+    }
+    let c = fabric_connector(&api.api(), token("expired-fabric-token"), token(FABRIC_SQL_TOKEN));
+    let text = load_m_with("Table.RowCount(FabricSql.Contents())", &options(&c))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        text.contains("TokenExpired") && !text.contains("expired-fabric-token"),
+        "{text}"
+    );
+    assert!(c.handles(fabric::FABRIC_SQL) && c.handles(fabric::SQL_ANALYTICS));
+}
+
+/// `OneLake.SqlAnalytics(workspace, database, artifactType)` reads the named item's SQL analytics
+/// endpoint as `Sql.Database` reads a database (its tables at the top, the steps folded); an
+/// unknown workspace id or item is refused by name, an item type or option bicraft does not read
+/// before any request, and neither token ever shows in an error.
+#[test]
+fn onelake_sql_analytics_reads_the_named_items_endpoint() {
+    let (srv, api) = fabric(FakeServer::server);
+    let c = fabric_connector(&api.api(), token(FABRIC_TOKEN), token(FABRIC_SQL_TOKEN));
+    let m = "let\n    Source = OneLake.SqlAnalytics(\"w-2\", \"Sales\", \"Lakehouse\", [ConnectionTimeout = 0]),\n    \
+             dbo_Orders = Source{[Schema=\"dbo\",Item=\"Orders\"]}[Data],\n    \
+             Rows = Table.SelectRows(dbo_Orders, each [qty] >= 2 and [day] >= #date(2026, 1, 1)),\n    \
+             Cols = Table.SelectColumns(Rows, {\"id\", \"qty\"}),\n    \
+             Sorted = Table.Sort(Cols, {{\"qty\", Order.Descending}, {\"id\", Order.Ascending}}),\n    \
+             Top = Table.FirstN(Sorted, 2)\nin\n    Top";
+    assert_eq!(
+        col(&load_m_with(m, &options(&c)).unwrap(), "id"),
+        [CellValue::Int(1)]
+    );
+    let seen = srv.seen();
+    assert_eq!(seen.logins, [(String::new(), "Sales".to_string())]);
+    assert_eq!(
+        seen.batches.last().unwrap(),
+        "SELECT TOP (2) [id], [qty] FROM [dbo].[Orders] WHERE [qty] >= 2 AND [day] >= DATEFROMPARTS(2026, 1, 1) ORDER BY [qty] DESC, [id] ASC"
+    );
+    assert!(
+        api.seen()
+            .requests
+            .ends_with(&["/v1/workspaces/w-2/lakehouses".to_string()]),
+        "{:?}",
+        api.seen().requests
+    );
+    // a warehouse, its type in any case
+    let t = load_m_with(
+        "OneLake.SqlAnalytics(\"w-2\", \"Ops\", \"warehouse\"){[Schema=\"dbo\",Item=\"Orders\"]}[Data]",
+        &options(&c),
+    )
+    .unwrap();
+    assert_eq!(t.row_count(), 3);
+    assert_eq!(
+        srv.seen().logins.last().unwrap(),
+        &(String::new(), "Ops".to_string())
+    );
+    let nav =
+        bicraft_data::m::navigate::fabric_sql_analytics("w-2", "Sales", "Lakehouse", &options(&c)).unwrap();
+    let orders = nav.iter().find(|i| i.m.contains("Item=\"Orders\"")).unwrap();
+    assert!(
+        orders
+            .m
+            .contains("OneLake.SqlAnalytics(\"w-2\", \"Sales\", \"Lakehouse\")"),
+        "{}",
+        orders.m
+    );
+    assert_eq!(load_m_with(&orders.m, &options(&c)).unwrap().row_count(), 3);
+
+    for (call, why) in [
+        (
+            "OneLake.SqlAnalytics(\"w-9\", \"Sales\", \"Lakehouse\")",
+            "no workspace with id `w-9`",
+        ),
+        (
+            "OneLake.SqlAnalytics(\"w-2\", \"Nope\", \"Lakehouse\")",
+            "no lakehouse `Nope`",
+        ),
+        (
+            "OneLake.SqlAnalytics(\"w-2\", \"Staging\", \"Lakehouse\")",
+            "not ready (InProgress)",
+        ),
+    ] {
+        let e = load_m_with(
+            &format!("Table.RowCount({call}{{[Name=\"Orders\"]}}[Data])"),
+            &options(&c),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains(why), "{call}: {e}");
+    }
+    let sent = api.seen().requests.len();
+    for (bad, why) in [
+        (
+            "OneLake.SqlAnalytics(\"w-2\", \"Sales\", \"MirroredDatabase\")",
+            "MirroredDatabase",
+        ),
+        (
+            "OneLake.SqlAnalytics(\"../w-2\", \"Sales\", \"Lakehouse\")",
+            "workspace id",
+        ),
+        ("OneLake.SqlAnalytics(\"w-2\", \"\", \"Lakehouse\")", "1 to 128"),
+        (
+            "OneLake.SqlAnalytics(\"w-2\", \"Sales\")",
+            "item type must be text",
+        ),
+        (
+            "OneLake.SqlAnalytics(\"w-2\", \"Sales\", \"Lakehouse\", [Bogus=1])",
+            "Bogus",
+        ),
+        (
+            "OneLake.SqlAnalytics(\"w-2\", \"Sales\", \"Lakehouse\", [ConnectionTimeout=-5])",
+            "ConnectionTimeout",
+        ),
+    ] {
+        let e = load_m_with(&format!("Table.RowCount({bad})"), &options(&c)).unwrap_err();
+        assert!(e.to_string().contains(why), "{bad}: {e}");
+    }
+    assert_eq!(api.seen().requests.len(), sent);
+    // refused tokens: the API's error, the endpoint's refusal, never the token itself
+    let c = fabric_connector(&api.api(), token("expired-fabric-token"), token(FABRIC_SQL_TOKEN));
+    let text = load_m_with(
+        "Table.RowCount(OneLake.SqlAnalytics(\"w-2\", \"Sales\", \"Lakehouse\"){[Name=\"Orders\"]}[Data])",
+        &options(&c),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        text.contains("TokenExpired") && !text.contains("expired-fabric-token"),
+        "{text}"
+    );
+    let c = fabric_connector(&api.api(), token(FABRIC_TOKEN), token("wrong-sql-token"));
+    let text = load_m_with(
+        "Table.RowCount(OneLake.SqlAnalytics(\"w-2\", \"Sales\", \"Lakehouse\"){[Name=\"Orders\"]}[Data])",
+        &options(&c),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(!text.contains("wrong-sql-token"), "{text}");
 }

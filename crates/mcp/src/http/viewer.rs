@@ -7,6 +7,7 @@
 //! | `GET /w/<id>/view` | 308 to `/w/<id>/view/` |
 //! | `GET /w/<id>/view/` | the page, with a new private view (id and interaction token embedded) |
 //! | `GET /w/<id>/view/app/` | the browser app (docs/webui.md) with a new private view, as the page; its files under `app/` |
+//! | `GET /w/<id>/view/embed/` | the browser app for another site's frame: no credential, framed only by the `--embed-origin` origins; it signs in with an embed token (docs/embedding.md) |
 //! | `POST …/api/session` | bearer or proxy credentials only: a new private view for a native client, `{version, view, token, access}` |
 //! | `GET …/api/state?v=<view>` | the view's snapshot (JSON) |
 //! | `GET …/api/events?v=<view>` | SSE: an `event: snapshot` whenever the view should refetch |
@@ -43,6 +44,10 @@
 //! the public URL is `https`, or the server speaks TLS) naming a server-side login (12 h at most, 2 h idle; lost at a
 //! restart unless `--viewer-logins-dir` keeps them, [`super::logins`]), valid for that
 //! workspace's viewer and the `GET`/`HEAD` file routes only. `POST …/api/logout` ends it.
+//!
+//! **Embed tokens** (docs/embedding.md): `Authorization: Bearer bce_…` on the view API only
+//! ([`embed_caller`]): a reader of the token's one file, through its model roles; `api/session`
+//! opens that file's document view whatever the body asks.
 //!
 //! **CSRF.** `POST` routes need the page's interaction token in `X-Bicraft-Token`, and, when the
 //! browser sends them, `Origin` equal to the public origin and `Sec-Fetch-Site: same-origin`.
@@ -353,6 +358,9 @@ pub(super) struct Caller {
     pub(super) access: Access,
     /// The model roles the ACL gives this reader, and its user (docs/auth.md, "Model roles").
     pub(super) roles: Option<ServedRoles>,
+    /// The workspace file an embed token opens (docs/embedding.md): the caller reads that file
+    /// only, through the embed page's API.
+    pub(super) embed: Option<String>,
 }
 
 /// The model roles `identity` reads workspace `id` through (`None`: none, the data as stored).
@@ -438,6 +446,7 @@ pub(super) fn authenticate(
             key: "local".into(),
             access: state.served_access(Access::Editor),
             roles: None,
+            embed: None,
         });
     };
     let base = public_base(state, auth, host);
@@ -509,7 +518,263 @@ pub(super) fn authenticate(
     state.admit_identity(&key).map_err(Reject::for_files)?;
     let access = state.served_access(auth.access(&identity, id).ok_or_else(not_found)?);
     let roles = served_roles(auth, &identity, id);
-    Ok(Caller { key, access, roles })
+    Ok(Caller {
+        key,
+        access,
+        roles,
+        embed: None,
+    })
+}
+
+/// The viewer routes an embed token reaches (docs/embedding.md): its view's API, nothing else.
+fn embed_route(rest: &str) -> bool {
+    matches!(
+        rest,
+        "/api/session" | "/api/close" | "/api/state" | "/api/events" | "/api/interact"
+    ) || rest.starts_with(DOWNLOAD_ROUTE)
+        || rest.starts_with(bicraft_view::CONTRAST_ROUTE)
+        || rest.starts_with(bicraft_view::DRAWN_ROUTE)
+        || rest.starts_with("/api/asset/")
+}
+
+/// The caller of a request carrying an embed token (`Authorization: Bearer bce_…`) on a server
+/// with embed tokens on; `None` for any other request, which authenticates as usual. The token
+/// must be valid for workspace `id` (401 or 403 otherwise, with a coarse reason), and reaches
+/// only its view's API ([`embed_route`], 403 elsewhere). The caller is a reader of the token's
+/// file, through the token's model roles and user, keyed by the token (never by its value).
+fn embed_caller(
+    state: &State,
+    peer: IpAddr,
+    head: &Head,
+    id: &str,
+    rest: &str,
+) -> Option<Result<Caller, Reject>> {
+    let key = state.config.auth.as_ref()?.embed_key()?;
+    let mut values = head.headers_named("authorization");
+    let value = values.next()?;
+    if values.next().is_some() {
+        // two credentials: the usual authentication refuses them
+        return None;
+    }
+    let (scheme, token) = value.trim().split_once(' ')?;
+    let token = token.trim();
+    if !scheme.eq_ignore_ascii_case("bearer") || !bicraft_auth::embed::is_embed_token(token) {
+        return None;
+    }
+    super::reqlog::caller("embed");
+    Some((|| {
+        state.admit_peer(peer).map_err(Reject::for_files)?;
+        let grant = bicraft_auth::embed::verify(key, token, id).map_err(|d| {
+            state.auth_failed(peer);
+            let status = if d.status() == 403 {
+                Status::Forbidden
+            } else {
+                Status::Unauthorized
+            };
+            let mut r = Reject::plain(status, super::UNAUTHORIZED, d.describe());
+            if status == Status::Unauthorized {
+                r.extra
+                    .push(("WWW-Authenticate", "Bearer error=\"invalid_token\"".to_string()));
+            }
+            r
+        })?;
+        if !embed_route(rest) {
+            return Err(err(
+                Status::Forbidden,
+                "an embed token opens its report's view only",
+            ));
+        }
+        let caller_key = format!("embed:{}", bicraft_auth::embed::token_key(token));
+        state.admit_identity(&caller_key).map_err(Reject::for_files)?;
+        let roles = (!grant.roles.is_empty()).then(|| ServedRoles {
+            roles: grant.roles.clone(),
+            user: grant.user.clone().unwrap_or_default(),
+        });
+        Ok(Caller {
+            key: caller_key,
+            access: Access::Reader,
+            roles,
+            embed: Some(grant.file),
+        })
+    })())
+}
+
+/// Whether the server embeds reports (docs/embedding.md): embed tokens or framing origins are
+/// configured.
+fn embedding(state: &State) -> bool {
+    state
+        .config
+        .auth
+        .as_ref()
+        .is_some_and(|a| a.embed_key().is_some() || !a.embed_origins().is_empty())
+}
+
+/// `GET /w/<id>/view/embed/` and its files: the browser app, with no credential and no view
+/// (the page signs in with the embed token its URL fragment holds), framed only by the
+/// `--embed-origin` origins. The same answer for any well-formed workspace id: no existence
+/// oracle.
+fn embed_page(stream: &mut Conn, state: &State, head: &Head, id: &str, rest: &str) -> Result<Done, Reject> {
+    if !embedding(state) {
+        return Err(err(Status::NotFound, "embedding is not enabled on this server"));
+    }
+    if head.method != "GET" {
+        bicraft_http::respond_status(stream, Status::MethodNotAllowed, &[("Allow", "GET")]);
+        return Ok(Done::Answered);
+    }
+    super::reqlog::view("embed");
+    match rest {
+        "/embed" => {
+            let location = format!("/w/{id}/view/embed/");
+            bicraft_http::respond_status(
+                stream,
+                Status::PermanentRedirect,
+                &[("Location", location.as_str())],
+            );
+        }
+        "/embed/" | "/embed/index.html" => {
+            let origins = state
+                .config
+                .auth
+                .as_ref()
+                .map(|a| a.embed_origins().to_vec())
+                .unwrap_or_default();
+            let csp = bicraft_view::webui::embed_content_security_policy(&origins);
+            let html = bicraft_view::webui::app_page(None, None, None);
+            let _ = bicraft_view::webui::write_page_with_policy(stream, &html, &csp);
+        }
+        r => {
+            let name = r.trim_start_matches("/embed/");
+            match bicraft_view::webui::file(
+                name,
+                head.header("accept-encoding"),
+                head.header("if-none-match"),
+            ) {
+                Some(f) => {
+                    let _ = f.write(stream);
+                }
+                None if !bicraft_view::webui::available() => {
+                    let _ = bicraft_view::webui::write_not_bundled(stream);
+                }
+                None => return Err(err(Status::NotFound, "no such file of the browser app")),
+            }
+        }
+    }
+    Ok(Done::Answered)
+}
+
+/// The route an owner asks an embed token from.
+const EMBED_TOKEN_ROUTE: &str = "/embed-token";
+
+/// `POST /w/<id>/view/embed-token` (docs/embedding.md): an owner of the workspace, with a bearer
+/// credential or the proxy's headers (never the browser cookie), asks an embed token for one of
+/// its files: `{"file", "ttl_secs"?, "model_roles"?, "user"?}` answers `{"token", "expires_at",
+/// "expires_in"}`. 404 when the server has no embed secret, 403 for anyone but an owner.
+fn embed_token(
+    stream: &mut Conn,
+    state: &State,
+    caller: &Caller,
+    head: &Head,
+    rest: Vec<u8>,
+    host: &str,
+    id: &str,
+) -> Result<Done, Reject> {
+    let Some(key) = state.config.auth.as_ref().and_then(|a| a.embed_key()) else {
+        return Err(err(
+            Status::NotFound,
+            "embed tokens are not enabled on this server",
+        ));
+    };
+    if caller.access < Access::Owner {
+        return Err(err(
+            Status::Forbidden,
+            "only an owner of the workspace issues embed tokens",
+        ));
+    }
+    let json_type = head.header("content-type").is_some_and(|t| {
+        t.split(';')
+            .next()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
+    });
+    if !json_type {
+        return Err(err(Status::UnsupportedMedia, "the body must be application/json"));
+    }
+    let length = head.content_length.unwrap_or(0);
+    if length > MAX_SESSION_BODY {
+        return Err(err(Status::PayloadTooLarge, "the body is too large"));
+    }
+    origin_checks(state, head, host).map_err(|why| err(Status::Forbidden, why))?;
+    let body = bicraft_http::read_body(stream, rest, length, state.config.body_deadline)
+        .map_err(|status| err(status, status.line()))?;
+    let Ok(Value::Object(o)) = serde_json::from_slice::<Value>(&body) else {
+        return Err(err(Status::BadRequest, "the body must be a JSON object"));
+    };
+    if o.keys()
+        .any(|k| !matches!(k.as_str(), "file" | "ttl_secs" | "model_roles" | "user"))
+    {
+        return Err(err(
+            Status::BadRequest,
+            "unknown field: the body takes `file`, `ttl_secs`, `model_roles` and `user`",
+        ));
+    }
+    let Some(file) = o.get("file").and_then(Value::as_str) else {
+        return Err(err(Status::BadRequest, "`file` (a workspace file) is required"));
+    };
+    let ttl_secs = match o.get("ttl_secs") {
+        None | Some(Value::Null) => bicraft_auth::embed::DEFAULT_TTL_SECS,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| err(Status::BadRequest, "`ttl_secs` is a number of seconds"))?,
+    };
+    let roles = match o.get("model_roles") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|r| r.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| err(Status::BadRequest, "`model_roles` is a list of role names"))?,
+        Some(_) => return Err(err(Status::BadRequest, "`model_roles` is a list of role names")),
+    };
+    let user = match o.get("user") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(u)) => Some(u.clone()),
+        Some(_) => return Err(err(Status::BadRequest, "`user` is a name")),
+    };
+    let Some(dir) = state.workspace_dir(id) else {
+        return Err(err(Status::NotFound, "no such workspace"));
+    };
+    // the file must be one of the workspace's (its path is checked as a file.open's)
+    let cfg = bicraft_engine::ServerConfig::new(&dir).map_err(|e| err(Status::InternalError, &e))?;
+    let spec =
+        Reopen::from_open_params(&cfg, &json!({"path": file})).map_err(|e| err(Status::BadRequest, &e))?;
+    if !dir.join(spec.path()).exists() {
+        return Err(err(Status::NotFound, "no such file in the workspace"));
+    }
+    let request = bicraft_auth::embed::EmbedRequest {
+        workspace: id.to_string(),
+        file: file.to_string(),
+        roles,
+        user,
+        ttl_secs,
+    };
+    let (token, expires_at) =
+        bicraft_auth::embed::issue(key, &request).map_err(|e| err(Status::BadRequest, &e))?;
+    state.log(
+        "info",
+        "viewer",
+        &format!(
+            "an embed token for workspace {id} issued ({ttl_secs} s, {} model role(s))",
+            request.roles.len()
+        ),
+    );
+    let answer = json!({"token": token, "expires_at": expires_at, "expires_in": ttl_secs});
+    let _ = bicraft_http::write_response(
+        stream,
+        Status::Ok,
+        "application/json; charset=utf-8",
+        &[("Cache-Control", "no-store")],
+        answer.to_string().as_bytes(),
+    );
+    Ok(Done::Answered)
 }
 
 /// The origin the server's pages are served from: the public URL, else `http://<Host>`
@@ -558,16 +823,23 @@ pub(super) fn serve(
         super::reqlog::view("login");
         return redeem(stream, state, head, host, id, code);
     }
+    // the embed page and its files: no credential (docs/embedding.md)
+    if rest == "/embed" || rest.starts_with("/embed/") {
+        return embed_page(stream, state, head, id, rest);
+    }
     // a native client's view (`apps/bicraft-desktop`): bearer credentials or the proxy's headers
     // only, never the browser cookie, so a cross-site form cannot mint a view and its token
-    let caller = authenticate(
-        state,
-        peer,
-        head,
-        host,
-        id,
-        rest != "/api/session" && rest != CONTROL_ROUTE,
-    )?;
+    let caller = match embed_caller(state, peer, head, id, rest) {
+        Some(c) => c?,
+        None => authenticate(
+            state,
+            peer,
+            head,
+            host,
+            id,
+            rest != "/api/session" && rest != CONTROL_ROUTE && rest != EMBED_TOKEN_ROUTE,
+        )?,
+    };
     // a reader's model roles hold for every snapshot, interaction and export of this request
     let _served = bicraft_engine::served_roles(caller.roles.clone());
     let Some(dir) = state.workspace_dir(id) else {
@@ -655,7 +927,15 @@ pub(super) fn serve(
                 Access::Reader => "reader",
             };
             // with a body naming a file: a document view, a session of its own on that file
-            let open = doc_params(state, stream, head, body, host)?;
+            let mut open = doc_params(state, stream, head, body, host)?;
+            // an embed token opens its own file, and no other
+            if let Some(file) = &caller.embed {
+                let asked = open.as_ref().and_then(|p| p.get("path")).and_then(Value::as_str);
+                if asked.is_some_and(|a| a != file) {
+                    return Err(err(Status::Forbidden, "this embed token opens another file"));
+                }
+                open = Some(json!({"path": file}));
+            }
             let body = match open {
                 None => {
                     let (vid, token) = new_view(state, &views, &caller)?;
@@ -676,6 +956,13 @@ pub(super) fn serve(
                 body.to_string().as_bytes(),
             );
             Ok(Done::Answered)
+        }
+        EMBED_TOKEN_ROUTE => {
+            super::reqlog::view("embed-token");
+            if let Some(r) = only(stream, "POST") {
+                return r;
+            }
+            embed_token(stream, state, &caller, head, body, host, id)
         }
         "/api/close" => {
             super::reqlog::view("close");

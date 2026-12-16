@@ -1,0 +1,36 @@
+[package]
+name = "bicraft-opensearch"
+description = "OpenSearch Project and Amazon OpenSearch Service connector of BIcraft's Power Query evaluator (the SQL plugin's REST API, JDBC answers, cursor paging; anonymous, basic or AWS Signature Version 4), run only when explicitly allowed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+
+[features]
+# A scripted OpenSearch SQL endpoint on 127.0.0.1 for the tests of this crate and the engine
+# (src/fake.rs).
+fake-server = []
+
+[dependencies]
+bicraft-data.workspace = true
+bicraft-env.workspace = true
+bicraft-sigv4.workspace = true
+serde_json.workspace = true
+# basic authentication; already in the build (ureq, crates/trino)
+base64 = "0.22"
+# x-amz-date (ISO 8601 basic), as crates/amazons3 writes it
+jiff.workspace = true
+# The same blocking HTTP(S) client as crates/trino and crates/amazons3 (rustls with ring,
+# webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+bicraft-opensearch = { path = ".", features = ["fake-server"] }
+# the replay and iteration variables of the fuzz smoke test (tests/fuzz_smoke.rs)
+bicraft-env.workspace = true
+
+[lints]
+workspace = true

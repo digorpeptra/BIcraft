@@ -71,6 +71,20 @@ impl Role {
 /// Central online's API.
 pub const BUSINESS_CENTRAL: &str = "https://api.businesscentral.dynamics.com/";
 
+/// The login URL of a `Salesforce.Data` or `Salesforce.Reports` call that names none:
+/// production's (Microsoft Learn, *Salesforce.Data*).
+pub const SALESFORCE_LOGIN: &str = "https://login.salesforce.com";
+
+/// The source of a `Fabric.Warehouse`, `Lakehouse.Contents`, `FabricSql.Contents` or
+/// `OneLake.SqlAnalytics` call, which names no server: the Fabric REST API that lists the
+/// workspaces (Microsoft Learn, Fabric REST API).
+pub const FABRIC_API: &str = "api.fabric.microsoft.com";
+
+/// The source of an `OneLake.Contents` call, whose path names no server: OneLake's Data Lake
+/// Storage endpoint (Microsoft Learn, *OneLake access with APIs*), an Azure Storage source whose
+/// account is `onelake`.
+pub const ONELAKE: &str = "onelake.dfs.fabric.microsoft.com";
+
 /// The source functions and the roles of their leading arguments.
 const FUNCTIONS: &[(&str, &[Role])] = &[
     ("File.Contents", &[Role::Path]),
@@ -91,13 +105,24 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     ("Sql.Database", &[Role::Server, Role::Database]),
     ("Sql.Databases", &[Role::Server]),
     ("CommonDataService.Database", &[Role::Server]),
+    // no server: the workspaces of the signed-in account (FABRIC_API)
+    ("Fabric.Warehouse", &[]),
+    ("Lakehouse.Contents", &[]),
+    ("FabricSql.Contents", &[]),
+    // a workspace id, an item name and type: the endpoint comes from the REST API (FABRIC_API)
+    ("OneLake.SqlAnalytics", &[]),
+    // a path in OneLake (/workspace/item/…): the endpoint is OneLake's (ONELAKE)
+    ("OneLake.Contents", &[]),
     ("PostgreSQL.Database", &[Role::Server, Role::Database]),
     ("MySQL.Database", &[Role::Server, Role::Database]),
     ("AzurePostgreSQL.Database", &[Role::Server, Role::Database]),
+    ("AzureHorizonDB.Database", &[Role::Server, Role::Database]),
     ("AzureDatabaseForMySQL.Database", &[Role::Server, Role::Database]),
     ("MariaDB.Contents", &[Role::Server, Role::Database]),
+    ("SingleStoreODBC.Contents", &[Role::Server, Role::Database]),
     ("AmazonRedshift.Database", &[Role::Server, Role::Database]),
     ("Vertica.Database", &[Role::Server, Role::Database]),
+    ("Netezza.Database", &[Role::Server, Role::Database]),
     ("DB2.Database", &[Role::Server, Role::Database]),
     ("Informix.Database", &[Role::Server, Role::Database]),
     ("Oracle.Database", &[Role::Server]),
@@ -109,8 +134,16 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     ("AzureDataExplorer.Databases", &[Role::Server]),
     ("Kusto.Contents", &[Role::Server, Role::Database]),
     ("Kusto.Databases", &[Role::Server]),
+    // a Fabric KQL database: its Query URI and database
+    ("AzureDataExplorer.KqlDatabase", &[Role::Server, Role::Database]),
     ("Exasol.Database", &[Role::Server]),
     ("StarburstPresto.Contents", &[Role::Server]),
+    ("StarburstAad.Contents", &[Role::Server]),
+    // an OpenSearch cluster: its server (a host or URL; the port and UseSSL are arguments of their own)
+    ("OpenSearchProject.Contents", &[Role::Server]),
+    ("AmazonOpenSearchService.Contents", &[Role::Server]),
+    // an Elasticsearch cluster: its URL (Microsoft Learn, *Elasticsearch*)
+    ("ElasticSearch.Database", &[Role::Url]),
     ("ApacheSpark.Tables", &[Role::Server]),
     ("Impala.Database", &[Role::Server]),
     ("ApacheHiveLLAP.Database", &[Role::Server, Role::Database]),
@@ -129,6 +162,10 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     ("Cds.Entities", &[Role::Url]),
     // no URL: Business Central online's API, the engine names it by its root
     ("Dynamics365BusinessCentral.ApiContentsWithOptions", &[]),
+    ("DynamicsNav.Contents", &[Role::Url]),
+    ("Dynamics365BusinessCentralOnPremises.Contents", &[Role::Url]),
+    // the Intune Data Warehouse's OData feed URL
+    ("IntuneV2.Contents", &[Role::Url]),
     ("SharePoint.Files", &[Role::Url]),
     ("SharePoint.Contents", &[Role::Url]),
     ("SharePoint.Tables", &[Role::Url]),
@@ -137,8 +174,33 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     ("AzureStorage.DataLake", &[Role::Url]),
     ("AzureStorage.BlobContents", &[Role::Url]),
     ("AzureStorage.DataLakeContents", &[Role::Url]),
+    // the storage account of an HDInsight cluster
+    ("HdInsight.Containers", &[Role::Account]),
+    ("HdInsight.Contents", &[Role::Account]),
+    ("HdInsight.Files", &[Role::Account]),
+    ("DocumentDB.Contents", &[Role::Url, Role::Database]),
+    ("CosmosDB.Contents", &[Role::Url]),
+    // no server: one Azure Resource Graph source per session (the engine names it
+    // `AzureResourceGraph`); the first argument is the query
+    ("AzureResourceGraph.Query", &[]),
+    // the forest root domain (docs/formats/active-directory.md)
+    ("ActiveDirectory.Domains", &[Role::Server]),
+    // the bucket's (or folder's) URL; none: the access key's buckets, one source (`AmazonS3`)
+    ("AmazonS3.Storage", &[Role::Url]),
+    // the ODBC data source name (docs/formats/amazon-athena.md)
+    ("AmazonAthena.Databases", &[Role::Server]),
+    // the sharing server's URL (the endpoint of the provider's profile file)
+    ("DeltaSharing.Contents", &[Role::Url]),
+    // the FHIR server's base URL (the second argument is the search query)
+    ("Fhir.Contents", &[Role::Url]),
     ("Hdfs.Files", &[Role::Url]),
+    // the login URL; production's when the call names none (SALESFORCE_LOGIN)
+    ("Salesforce.Data", &[Role::Url]),
+    ("Salesforce.Reports", &[Role::Url]),
     ("Hdfs.Contents", &[Role::Url]),
+    ("GoogleSheets.Contents", &[Role::Url]),
+    // no account: one Google Analytics source per session (the engine names it `GoogleAnalytics`)
+    ("GoogleAnalytics.Accounts", &[]),
     ("Odbc.DataSource", &[Role::ConnectionString]),
     ("Odbc.Query", &[Role::ConnectionString]),
     ("OleDb.DataSource", &[Role::ConnectionString]),
@@ -673,56 +735,10 @@ pub const SQLITE_DRIVERS: &[&str] = &[
     "Devart ODBC Driver for SQLite",
 ];
 
-/// The `key=value` pairs of an ODBC connection string, keys trimmed; a value in braces keeps
-/// its `;` and `=` (`}}` is a literal `}`). A pair without `=` is skipped.
+/// The `key=value` pairs of an ODBC connection string ([`super::odbc_drivers::parse`]); none
+/// when it is malformed.
 pub fn connection_pairs(connection: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut rest = connection;
-    while !rest.is_empty() {
-        let Some(eq) = rest.find('=') else {
-            break;
-        };
-        let (key, after) = rest.split_at(eq);
-        let after = after.get(1..).unwrap_or_default();
-        let key = key.trim_start_matches(';').trim().to_string();
-        let value_text = after.trim_start();
-        let (value, next) = if let Some(inner) = value_text.strip_prefix('{') {
-            // a braced value: up to the first `}` not doubled
-            let mut v = String::new();
-            let mut chars = inner.char_indices().peekable();
-            let mut end = inner.len();
-            while let Some((i, c)) = chars.next() {
-                if c == '}' {
-                    if chars.peek().map(|&(_, c)| c) == Some('}') {
-                        v.push('}');
-                        chars.next();
-                        continue;
-                    }
-                    end = i + 1;
-                    break;
-                }
-                v.push(c);
-            }
-            let tail = inner.get(end..).unwrap_or_default();
-            let next = tail
-                .find(';')
-                .map_or("", |s| tail.get(s + 1..).unwrap_or_default());
-            (v, next)
-        } else {
-            match value_text.find(';') {
-                Some(s) => (
-                    value_text.get(..s).unwrap_or_default().trim().to_string(),
-                    value_text.get(s + 1..).unwrap_or_default(),
-                ),
-                None => (value_text.trim().to_string(), ""),
-            }
-        };
-        if !key.is_empty() {
-            out.push((key, value));
-        }
-        rest = next;
-    }
-    out
+    super::odbc_drivers::parse(connection).unwrap_or_default()
 }
 
 /// The database file of an ODBC connection string whose driver is one of [`SQLITE_DRIVERS`]
@@ -739,15 +755,63 @@ pub fn is_sqlite_driver(driver: &str) -> bool {
 
 /// [`sqlite_file`] over the pairs of a connection string (or of a connection record).
 pub fn sqlite_file_of(pairs: &[(String, String)]) -> Option<String> {
-    let get = |k: &str| {
-        pairs
-            .iter()
-            .rev()
-            .find(|(key, _)| key.eq_ignore_ascii_case(k))
-            .map(|(_, v)| v.trim())
-    };
+    // a repeated keyword: its first occurrence, as `SQLDriverConnect` reads it
+    let get = |k: &str| super::odbc_drivers::get(pairs, k);
     if !is_sqlite_driver(get("driver")?) {
         return None;
     }
     get("database").filter(|d| !d.is_empty()).map(str::to_string)
+}
+
+/// The ODBC driver for DuckDB whose connection strings BIcraft runs itself, reading the database
+/// file with `bicraft-duckdb` (no driver needed), compared without regard to case: the name
+/// DuckDB's own ODBC driver registers (docs/formats/duckdb.md, *As a data source*).
+pub const DUCKDB_DRIVERS: &[&str] = &["DuckDB Driver"];
+
+/// Whether `driver` (braces allowed) is one of [`DUCKDB_DRIVERS`].
+pub fn is_duckdb_driver(driver: &str) -> bool {
+    let driver = driver.trim().trim_start_matches('{').trim_end_matches('}').trim();
+    DUCKDB_DRIVERS.iter().any(|d| d.eq_ignore_ascii_case(driver))
+}
+
+/// The database file of an ODBC connection's pairs whose driver is one of [`DUCKDB_DRIVERS`]
+/// (`driver={DuckDB Driver};database=C:\data\shop.duckdb`), when it names one; `:memory:`, an
+/// in-memory database, names none.
+pub fn duckdb_file_of(pairs: &[(String, String)]) -> Option<String> {
+    let get = |k: &str| super::odbc_drivers::get(pairs, k);
+    if !is_duckdb_driver(get("driver")?) {
+        return None;
+    }
+    get("database")
+        .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case(":memory:"))
+        .map(str::to_string)
+}
+
+/// [`duckdb_file_of`] over a connection string.
+pub fn duckdb_file(connection: &str) -> Option<String> {
+    duckdb_file_of(&connection_pairs(connection))
+}
+
+/// A database file an ODBC connection reads through one of BIcraft's own readers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OdbcFile {
+    /// The `source.navigate` kind that lists it: `sqlite` or `duckdb`.
+    pub kind: &'static str,
+    /// The database's name in messages: `SQLite` or `DuckDB`.
+    pub name: &'static str,
+    pub path: String,
+}
+
+/// The database file an ODBC connection's pairs read through BIcraft's own readers, SQLite or
+/// DuckDB ([`sqlite_file_of`], [`duckdb_file_of`]).
+pub fn odbc_file_of(pairs: &[(String, String)]) -> Option<OdbcFile> {
+    let file = |kind, name, path| OdbcFile { kind, name, path };
+    sqlite_file_of(pairs)
+        .map(|p| file("sqlite", "SQLite", p))
+        .or_else(|| duckdb_file_of(pairs).map(|p| file("duckdb", "DuckDB", p)))
+}
+
+/// [`odbc_file_of`] over a connection string.
+pub fn odbc_file(connection: &str) -> Option<OdbcFile> {
+    odbc_file_of(&connection_pairs(connection))
 }

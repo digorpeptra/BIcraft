@@ -50,7 +50,9 @@ fn imported_workbook_screenshots() {
     ] {
         let mut app = crate::app(lang, None).with_sync_render();
         let picked = path.clone();
-        app.shell.pick_file = Some(Box::new(move |_| Some(picked.clone())));
+        app.shell.pick_file = Some(Box::new(move |_, slot| {
+            *slot.borrow_mut() = Some(Some(picked.clone()))
+        }));
         let mut h = Harness::builder()
             .with_size(egui::vec2(1400.0, 860.0))
             .wgpu()

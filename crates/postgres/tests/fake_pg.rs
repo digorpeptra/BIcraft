@@ -15,6 +15,9 @@ use bicraft_postgres::fake::{self, FakeServer, Method, Reply, Script};
 use bicraft_postgres::types::oid;
 use bicraft_postgres::{Credential, Password, Pool, PostgresConnector, Settings, sql, tls};
 
+#[path = "fake_pg/netezza.rs"]
+mod netezza;
+
 const USER: &str = "reader";
 const PASSWORD: &str = "s3cret!";
 
@@ -591,6 +594,72 @@ fn azure_servers_run_over_tls_only() {
         format!(
             "AzurePostgreSQL.Database(\"{}\", \"sales\", [Query=\"SELECT 1\"])",
             plain_srv.server()
+        ),
+    ] {
+        let e = load_m_with(&q, &options(&connector_with(USER, PASSWORD, plain.clone()))).unwrap_err();
+        assert!(e.to_string().contains("encrypted connections only"), "{q}: {e}");
+    }
+    assert!(plain_srv.seen().logins.is_empty() && plain_srv.seen().auth.is_empty());
+}
+
+/// Azure HorizonDB (G21): `AzureHorizonDB.Database` lists the database's tables and views as
+/// `PostgreSQL.Database` does and loads one through the Navigator's query, signing in with
+/// SCRAM-SHA-256 over TLS; its one documented option (`CommandTimeout`) passes, PostgreSQL's
+/// `Query` is refused, and a HorizonDB server (by its function or its `*.horizondb.azure.com`
+/// name) is never reached without TLS.
+#[test]
+fn azure_horizondb_runs_as_postgresql_over_tls_only() {
+    let srv = start(Method::Scram, true);
+    let c = connector(USER, PASSWORD);
+    let source = format!(
+        "AzureHorizonDB.Database(\"{}\", \"sales\", [CommandTimeout=#duration(0, 0, 5, 0)])",
+        srv.server()
+    );
+    let nav = load_m_with(
+        &format!("Table.RemoveColumns({source}, {{\"Data\"}})"),
+        &options(&c),
+    )
+    .unwrap();
+    assert_eq!(
+        col(&nav, "Name"),
+        [
+            CellValue::Text("public.orders".into()),
+            CellValue::Text("public.recent".into()),
+            CellValue::Text("sales.targets".into())
+        ]
+    );
+    let m = format!(
+        "let\n    Source = {source},\n    public_orders = Source{{[Schema=\"public\",Item=\"orders\"]}}[Data],\n    \
+         Kept = Table.RemoveColumns(public_orders, {{\"raw\"}})\nin\n    Kept"
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(t.row_count(), 2);
+    assert!(srv.seen().logins.iter().all(|(_, db, tls)| db == "sales" && *tls));
+    assert!(
+        srv.seen().auth.iter().all(|a| a == "ok Scram"),
+        "{:?}",
+        srv.seen().auth
+    );
+    let e = load_m_with(
+        &format!(
+            "AzureHorizonDB.Database(\"{}\", \"sales\", [Query=\"SELECT 1\"])",
+            srv.server()
+        ),
+        &options(&c),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("CommandTimeout only"), "{e}");
+    // TLS turned off in bicraft: refused before any connection, by function or by name
+    let plain_srv = start(Method::Md5, false);
+    let plain = Settings {
+        encrypt: false,
+        ..Settings::default()
+    };
+    let port = plain_srv.port;
+    for q in [
+        format!("AzureHorizonDB.Database(\"{}\", \"sales\")", plain_srv.server()),
+        format!(
+            "PostgreSQL.Database(\"shop.rw.abc123.westeurope.horizondb.azure.com:{port}\", \"sales\", [Query=\"SELECT 1\"])"
         ),
     ] {
         let e = load_m_with(&q, &options(&connector_with(USER, PASSWORD, plain.clone()))).unwrap_err();
@@ -1656,4 +1725,100 @@ fn vertica_hostile_answers_are_bounded() {
         "{e}"
     );
     assert!(start.elapsed() < Duration::from_secs(30));
+}
+
+/// An ODBC connection string naming psqlODBC's driver runs through the connector: `Odbc.DataSource`
+/// is the database's navigation table, navigated and folded as `PostgreSQL.Database`'s, and `Odbc.Query` runs
+/// the statement as `Value.NativeQuery` would.
+#[test]
+fn odbc_connection_strings_of_psqlodbc_run_through_the_connector() {
+    let srv = start(Method::Scram, true);
+    let c = connector(USER, PASSWORD);
+    let server = srv.server();
+    let (host, port) = server.rsplit_once(':').unwrap();
+    let cs = format!(
+        "Driver={{PostgreSQL Unicode(x64)}};Servername={host};Port={port};Database=sales;SSLMode=verify-full;Description=x"
+    );
+    let m = format!("Table.RemoveColumns(Odbc.DataSource(\"{cs}\"), {{\"Data\"}})");
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    let names: Vec<&str> = t.columns().iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Name", "Schema", "Item", "Kind"]);
+    assert_eq!(col(&t, "Name")[0], CellValue::Text("public.orders".into()));
+    let m = format!(
+        "let\n    Source = Odbc.DataSource(\"{cs}\"),\n    \
+         T = Source{{[Schema=\"public\",Item=\"orders\"]}}[Data],\n    \
+         Rows = Table.SelectRows(T, each [qty] >= 2 and [day] >= #date(2026, 1, 1) and [city] = \"Paris\"),\n    \
+         Cols = Table.SelectColumns(Rows, {{\"id\", \"qty\"}}),\n    \
+         Sorted = Table.Sort(Cols, {{{{\"id\", Order.Ascending}}}}),\n    \
+         Resorted = Table.Sort(Sorted, {{\"qty\", Order.Descending}}),\n    \
+         Top = Table.FirstN(Resorted, 2)\nin\n    Top"
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "id"), [CellValue::Int(1)]);
+    assert_eq!(srv.seen().prepared.last().unwrap(), FOLDED);
+    let q = "SELECT 42 AS n, 'é' AS t, now() AS ts";
+    let t = load_m_with(&format!("Odbc.Query(\"{cs}\", \"{q}\")"), &options(&c)).unwrap();
+    assert_eq!(col(&t, "n"), [CellValue::Int(42)]);
+    let native = load_m_with(
+        &format!("Value.NativeQuery(PostgreSQL.Database(\"{server}\", \"sales\"), \"{q}\")"),
+        &options(&c),
+    )
+    .unwrap();
+    assert_eq!(t.columns().len(), native.columns().len());
+    // a password in the connection string is refused, never shown
+    let e = load_m_with(&format!("Odbc.DataSource(\"{cs};PWD=Hunter2\")"), &options(&c)).unwrap_err();
+    assert!(
+        e.to_string().contains("credential") && !e.to_string().contains("Hunter2"),
+        "{e}"
+    );
+}
+
+/// An ODBC connection string naming Vertica's driver runs through the Vertica connector:
+/// `Odbc.DataSource` is `Vertica.Database(server:port, database)`'s schemas, navigated by `Name`
+/// and `Kind`, Get data's listing naming each table `schema.table`; `Odbc.Query` is refused (Learn
+/// documents no native query for Vertica), a password in the string refused and never shown, a
+/// missing database named.
+#[test]
+fn odbc_connection_strings_of_the_vertica_driver_run_through_the_connector() {
+    let srv = vertica_server(Method::Sha512, true);
+    let o = options(&vertica_connector(PASSWORD, trusted()));
+    let server = srv.server();
+    let (host, port) = server.rsplit_once(':').unwrap();
+    let cs = format!("Driver=Vertica;Servername={host};Port={port};Database=vdb;SSLMode=require");
+    let t = load_m_with(
+        &format!(
+            "Table.SelectColumns(Odbc.DataSource(\"{cs}\"){{[Name=\"public\",Kind=\"Schema\"]}}[Data]\
+             {{[Name=\"orders\",Kind=\"Table\"]}}[Data], {{\"id\"}})"
+        ),
+        &o,
+    )
+    .unwrap();
+    assert_eq!(col(&t, "id"), [CellValue::Int(1), CellValue::Int(2)]);
+    let target = bicraft_data::m::odbc_drivers::target_of(&cs).unwrap();
+    let bicraft_data::m::odbc_drivers::Listing::Tree(levels) = target.listing else {
+        panic!("{target:?}");
+    };
+    let (items, _) = bicraft_data::m::navigate::odbc_tree(&cs, levels, &o).unwrap();
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["public.orders", "public.recent", "public.endless", "store.items"]
+    );
+    assert!(srv.seen().logins.iter().all(|(u, d, _)| u == USER && d == "vdb"));
+    let before = srv.seen().queries.len();
+    for (bad, says) in [
+        (format!("Odbc.Query(\"{cs}\", \"SELECT 1\")"), "native query"),
+        (
+            format!("Odbc.DataSource(\"{cs};UID={USER};PWD=Hunter2\")"),
+            "credential",
+        ),
+        (
+            format!("Odbc.DataSource(\"Driver=Vertica;Servername={host};Port={port}\")"),
+            "database=…",
+        ),
+    ] {
+        let e = load_m_with(&bad, &o).unwrap_err().to_string();
+        assert!(e.contains(says) && !e.contains("Hunter2"), "{bad}: {e}");
+    }
+    assert_eq!(srv.seen().queries.len(), before);
 }

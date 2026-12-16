@@ -483,9 +483,16 @@ fn cancelled(cancel: &AtomicBool) -> bool {
 }
 
 impl BrowserFlow {
-    /// Binds the loopback port and builds the authorization URL (PKCE `S256`, `state`).
+    /// Binds a free loopback port and builds the authorization URL (PKCE `S256`, `state`).
     pub fn start(client: &Client) -> Result<Self, SignInError> {
-        let v4 = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        Self::start_on(client, 0)
+    }
+
+    /// [`BrowserFlow::start`] on loopback port `port` (0: any free port), for a provider that
+    /// matches the redirect URI exactly, port included (a Salesforce connected app's callback
+    /// URL `http://localhost:<port>/`).
+    pub fn start_on(client: &Client, port: u16) -> Result<Self, SignInError> {
+        let v4 = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
             .map_err(|e| SignInError::new(format!("cannot listen on a loopback port ({e})")))?;
         let port = v4
             .local_addr()

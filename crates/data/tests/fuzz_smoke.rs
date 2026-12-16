@@ -119,6 +119,114 @@ fn m_evaluate() {
     smoke::run("m_evaluate", &seeds, dict, 3000, exercise);
 }
 
+/// The ODBC connection-string parser and driver map over one input: `Ok` or `Err`, never a panic.
+fn odbc_exercise(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    if let Ok(pairs) = bicraft_data::m::odbc_drivers::parse(&text) {
+        assert!(pairs.len() <= bicraft_data::m::odbc_drivers::MAX_ATTRIBUTES);
+        let _ = bicraft_data::m::odbc_drivers::reach(&pairs);
+    }
+    let _ = bicraft_data::m::odbc_drivers::target_of(&text);
+}
+
+#[test]
+fn odbc_connection_string() {
+    let seeds: Vec<Vec<u8>> = [
+        "Driver={ODBC Driver 18 for SQL Server};Server=tcp:db,1433;Database={a;b=c}}d};Encrypt=yes",
+        "DRIVER={MySQL ODBC 8.0 Unicode Driver};SERVER=my;PORT=3306;DATABASE=shop;SSLMODE=REQUIRED",
+        "driver={PostgreSQL Unicode(x64)};servername=pg;port=5432;database=sales;uid=u;pwd={x;y}",
+        "dsn=Shop;driver={SQL Server}",
+        "driver={SQLite3 ODBC Driver};database=C:\\data\\shop.db",
+        "Driver={MariaDB ODBC 3.1 Driver};Server=m;Port=3307;DB=shop;ForceTLS=1",
+        "Driver={Snowflake ODBC};Server=a.snowflakecomputing.com;Warehouse=W;Database=D;Schema=S;Role=R",
+        "Driver={ClickHouse ODBC Driver (Unicode)};Host=ch;Port=8443;Database=shop;SSLMode=require",
+        "Driver={Simba Spark ODBC Driver};Host=h.cloud.databricks.com;HTTPPath=/p;SSL=1;Catalog=c;Schema=s",
+        "DRIVER={IBM DB2 ODBC DRIVER};Hostname=h;Port=50001;Database=SAMPLE;Security=SSL",
+        "Driver={Cloudera ODBC Driver for Impala};Host=i;Port=21050;AuthMech=3;SSL=1",
+        "Driver={Cloudera ODBC Driver for Apache Hive};Host=h;Schema=s;ThriftTransport=2;HTTPPath=cliservice",
+        "DRIVER={IBM INFORMIX ODBC DRIVER};HOST=i;SERVICE=9089;SERVER=ol;DATABASE=stores",
+        "DRIVER={Exasol Driver};EXAHOST=exa1..3/0a1b:8563;SSLCertificate=SSL_VERIFY_SERVER",
+        "Driver=Vertica;Servername=v;Port=5433;Database=d;SSLMode=require",
+        "driver={HDBODBC};serverNode={h1:30015,h2:30015};encrypt=TRUE",
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    for s in &seeds {
+        assert!(bicraft_data::m::odbc_drivers::parse(&String::from_utf8_lossy(s)).is_ok());
+    }
+    let dict: &[&[u8]] = &[
+        b";",
+        b"=",
+        b"{",
+        b"}",
+        b"}}",
+        b"driver=",
+        b"dsn=",
+        b"pwd=",
+        b"port=",
+        b" ",
+        b"host=",
+        b"database=",
+        b"schema=",
+        b"catalog=",
+        b"httppath=",
+        b"thrifttransport=2",
+        b"exahost=",
+        b"servernode=",
+        b"service=",
+        b"authmech=",
+        b"..",
+    ];
+    smoke::run("odbc_connection_string", &seeds, dict, 3000, odbc_exercise);
+}
+
+/// The OLE DB connection-string parser and provider map over one input: `Ok` or `Err`, never a
+/// panic.
+fn oledb_exercise(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    if let Ok(pairs) = bicraft_data::m::oledb_providers::parse(&text) {
+        assert!(pairs.len() <= bicraft_data::m::oledb_providers::MAX_PROPERTIES);
+        let _ = bicraft_data::m::oledb_providers::reach(&pairs);
+    }
+    let _ = bicraft_data::m::oledb_providers::source_of(&text);
+}
+
+#[test]
+fn oledb_connection_string() {
+    let seeds: Vec<Vec<u8>> = [
+        "Provider=MSOLEDBSQL19;Data Source=tcp:db,1433;Initial Catalog=\"a;b\";Use Encryption for Data=Mandatory",
+        "Provider=SQLOLEDB.1;Server=db;Database='it''s';Integrated Security=SSPI",
+        "Provider=Microsoft.ACE.OLEDB.12.0;Data Source=C:\\data\\shop.accdb;Mode=Read",
+        "Provider=MSOLAP.8;Data Source=https://h/olap/msmdpump.dll;Initial Catalog=Sales",
+        "Provider=MSDASQL;Driver={ODBC Driver 18 for SQL Server};Server=db;Database=x",
+        "Verification==Security=True;x=\"\"\"q\"\"\"",
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    for s in &seeds {
+        assert!(bicraft_data::m::oledb_providers::parse(&String::from_utf8_lossy(s)).is_ok());
+    }
+    let dict: &[&[u8]] = &[
+        b";",
+        b"=",
+        b"==",
+        b"\"",
+        b"'",
+        b"\"\"",
+        b"provider=",
+        b"data source=",
+        b"initial catalog=",
+        b"password=",
+        b"msdasql",
+        b"driver={",
+        b"}",
+        b" ",
+    ];
+    smoke::run("oledb_connection_string", &seeds, dict, 3000, oledb_exercise);
+}
+
 /// A PDF file of `objs` (object 1 first) with a classic cross-reference; `root` is the catalog.
 fn pdf_file(objs: &[Vec<u8>], root: usize) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();

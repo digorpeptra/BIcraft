@@ -191,12 +191,26 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let mut fold: Option<String> = None;
     let mut start_rename: Option<(String, String)> = None;
     let mut end_rename = false;
+    // the reading views (crate::reading): a reader views a bookmark on their own view, and nothing
+    // else of the pane's buttons is shown
+    let reading = app.reads_only();
+    let mut view: Option<String> = None;
 
     // The buttons sit at the pane's foot, in a bottom panel so a short window never clips them.
     egui::Panel::bottom("bicraft-bookmarks-actions")
         .frame(egui::Frame::NONE)
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
+                if reading {
+                    let one = primary_row.filter(|r| !r.group);
+                    let label = l.t("View bookmark", "Afficher le signet");
+                    if widgets::small_button(ui, Icon::Play, label, one.is_some(), false).clicked()
+                        && let Some(row) = one
+                    {
+                        view = Some(row.name.clone());
+                    }
+                    return;
+                }
                 if widgets::small_button(
                     ui,
                     Icon::Pin,
@@ -256,6 +270,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     act = Some(("bookmark.remove", json!({"bookmark": row.name})));
                 }
             });
+            if reading {
+                return;
+            }
             ui.horizontal_wrapped(|ui| {
                 let listed: Vec<String> = selection
                     .iter()
@@ -486,6 +503,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             names.push(name);
         }
         app.bookmarks.selected = names;
+    }
+    if let Some(b) = view {
+        app.interact(json!({"action": "bookmark", "bookmark": b}));
     }
     if let Some((id, params)) = act {
         exec(app, id, params);

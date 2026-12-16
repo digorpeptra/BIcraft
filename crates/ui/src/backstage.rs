@@ -1051,23 +1051,22 @@ fn home(app: &mut App, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcome) {
             bs.new_name = Some(l.t("Report", "Rapport").to_string());
         }
         // a template report (.pbit) needs the Open dialog to pick it
-        if caps.open_files
-            && app.shell.pick_file.is_some()
-            && new_tile(
+        if caps.open_files && app.shell.pick_file.is_some() {
+            let go = new_tile(
                 ui,
                 l.t("From a template (.pbit)…", "À partir d'un modèle (.pbit)…"),
                 true,
             )
-            .clicked()
-            && let Some(p) = app.pick_file()
-        {
-            let name = split_path(&p.display().to_string()).0;
-            let stem = name
-                .rsplit_once('.')
-                .map_or(name.as_str(), |(s, _)| s)
-                .to_string();
-            bs.template = Some(p);
-            bs.new_name = Some(stem);
+            .clicked();
+            if let Some(p) = app.pick_file_at(egui::Id::unique("backstage.template"), go) {
+                let name = split_path(&p.display().to_string()).0;
+                let stem = name
+                    .rsplit_once('.')
+                    .map_or(name.as_str(), |(s, _)| s)
+                    .to_string();
+                bs.template = Some(p);
+                bs.new_name = Some(stem);
+            }
         }
     });
     ui.add_space(14.0);
@@ -1579,13 +1578,13 @@ pub fn diagnostics_answer(app: &mut App, r: Result<Value, String>) {
 /// in the browser (`bs.target`).
 fn target(app: &App, bs: &mut Backstage, ui: &mut Ui, default: &str, exts: &[&str]) -> Option<String> {
     let l = app.lang;
-    if let Some(pick) = &app.shell.pick_save {
+    if app.shell.pick_save.is_some() {
         let go = widgets::primary(ui, l.t("Choose where…", "Choisir où…"), true, "").clicked();
-        return if go {
-            pick(l, l.t("Save as", "Enregistrer sous"), default, exts).map(|p| p.display().to_string())
-        } else {
-            None
-        };
+        // the dialog answers on this frame or a later one: the task, drawn every frame, takes it
+        let key = egui::Id::unique(("backstage.target", bs.task.id()));
+        return app
+            .pick_save_at(key, go, l.t("Save as", "Enregistrer sous"), default, exts)
+            .map(|p| p.display().to_string());
     }
     if bs.target.is_empty() {
         bs.target = default.to_string();
@@ -1752,11 +1751,9 @@ fn export(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
                     ));
                     ui.add_space(8.0);
                     let other = if app.shell.pick_file.is_some() {
-                        if widgets::primary(ui, l.t("Choose a file…", "Choisir un fichier…"), !path.is_empty(), "").clicked() {
-                            app.pick_file().map(|p| p.display().to_string())
-                        } else {
-                            None
-                        }
+                        let go = widgets::primary(ui, l.t("Choose a file…", "Choisir un fichier…"), !path.is_empty(), "").clicked();
+                        app.pick_file_at(egui::Id::unique("backstage.compare"), go)
+                            .map(|p| p.display().to_string())
                     } else {
                         target(app, bs, ui, "", &[])
                     };

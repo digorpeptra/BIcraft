@@ -32,6 +32,8 @@ const SLIDER_VALUES: usize = 1000;
 const HEADER_C: Rgb = Rgb(0, 0, 0);
 const ITEM_C: Rgb = Rgb(0x66, 0x66, 0x66);
 const BOX_ON_C: Rgb = Rgb(0x21, 0x21, 0x21);
+/// A Fluent 2 slicer's unselected box or ring (Desktop 2.160.1233.0, docs/render.md).
+const FLUENT_BOX_C: Rgb = Rgb(0x79, 0x77, 0x75);
 const PARTIAL_C: Rgb = Rgb(0xc8, 0xc8, 0xc8);
 const INPUT_BORDER_C: Rgb = Rgb(0xea, 0xea, 0xea);
 const DISABLED_C: Rgb = Rgb(0xb2, 0xb2, 0xb2);
@@ -91,6 +93,8 @@ fn words(ctx: &Ctx<'_>) -> Words {
 struct Pal {
     header: Rgb,
     item: Rgb,
+    /// An unselected check box's outline (the item colour, Fluent 2's grey).
+    item_box: Rgb,
     on: Rgb,
     value: Rgb,
     /// The items' and the header's text size (px) and background (`items`, `header`).
@@ -104,7 +108,15 @@ struct Pal {
 /// (`format.slicer_items`, `format.slicer_header`: color, background, font_size).
 fn pal(ctx: &Ctx<'_>, st: &State) -> Pal {
     let base = if ctx.classic {
-        (HEADER_C, ITEM_C, BOX_ON_C, HEADER_C)
+        // a theme's colour classes replace the greys: `foreground` the header and the values,
+        // `foregroundNeutralSecondary` the items (Microsoft Learn, structural colours)
+        let k = ctx.classes;
+        (
+            k.fg.unwrap_or(HEADER_C),
+            k.secondary.unwrap_or(ITEM_C),
+            k.fg.unwrap_or(BOX_ON_C),
+            k.fg.unwrap_or(HEADER_C),
+        )
     } else {
         (ctx.fg, ctx.fg, ctx.fg, ctx.fg)
     };
@@ -114,6 +126,7 @@ fn pal(ctx: &Ctx<'_>, st: &State) -> Pal {
     Pal {
         header: Rgb::from_value(get(hd, "color")).unwrap_or(base.0),
         item,
+        item_box: item,
         on: if get(it, "color").is_null() { base.2 } else { item },
         value: Rgb::from_value(get(it, "color")).unwrap_or(base.3),
         item_px: size(it, 10.0 * PT),
@@ -142,6 +155,8 @@ struct State {
     inverted: bool,
     search: String,
     single: Option<bool>,
+    /// Single select (`selection.strictSingleSelect`): one item, drawn with radio buttons.
+    strict: bool,
     select_all: bool,
     search_box: bool,
     header_show: Option<bool>,
@@ -175,6 +190,7 @@ fn state(v: &Value, default_mode: &str) -> State {
         inverted: get(sl, "inverted") == &Value::Bool(true),
         search: sk(sl, "search").chars().take(200).collect(),
         single: get(sl, "single_select").as_bool(),
+        strict: get(sl, "strict_single") == &Value::Bool(true),
         select_all: get(sl, "select_all") == &Value::Bool(true),
         search_box: get(sl, "search_box") == &Value::Bool(true),
         header_show: get(sl, "header_show").as_bool(),
@@ -236,8 +252,11 @@ pub fn slicer_v2(
         let top = if !f.titled && !hidden && !name.is_empty() {
             let hf = Font::new(&ctx.font, 10.0 * PT);
             let t = ctx.fonts.fit(&hf, name, b.w.max(0.0));
-            base_text(cv, ctx, &t, hf, f.title.color, 0.3, 8.3, Anchor::Start);
-            16.3
+            // the line box starts at the body's top, so the body's edge does not cut the
+            // letters (a baseline at 8.3 px cut the top of a 10 pt "Region")
+            let (asc, desc) = ctx.fonts.metrics(&hf);
+            base_text(cv, ctx, &t, hf, f.title.color, 0.3, asc, Anchor::Start);
+            (asc + desc).max(16.3)
         } else {
             0.0
         };
@@ -365,10 +384,25 @@ fn check_box(cv: &mut Canvas, x: f32, y: f32, s: f32, state: u8, p: Pal) {
             s - 1.0,
             0.0,
             None,
-            Some((p.item, 1.0, None)),
+            Some((p.item_box, 1.0, None)),
         ),
     }
 }
+
+/// A radio button centred on the box at (x, y) of size s: a ring, and a dot when selected.
+fn radio(cv: &mut Canvas, x: f32, y: f32, s: f32, on: bool, ring: Rgb, dot: Rgb) {
+    let (cx, cy) = (x + s / 2.0, y + s / 2.0);
+    let r = s * RADIO_RING / 2.0;
+    cv.circle(cx, cy, r - 0.5, None, Some((if on { dot } else { ring }, 1.0)));
+    if on {
+        cv.circle(cx, cy, s * RADIO_DOT / 2.0, Some((dot, 1.0)), None);
+    }
+}
+
+/// A Fluent 2 radio button's ring and dot, as fractions of the check box's size (14 and 8.7 px
+/// for a 16.8 px box in Desktop 2.160.1233.0).
+const RADIO_RING: f32 = 14.0 / 16.8;
+const RADIO_DOT: f32 = 8.7 / 16.8;
 
 fn search_glass(cv: &mut Canvas, x: f32, y: f32, size: f32, c: Rgb) {
     // a lens up right, the handle down left (Desktop's search icon)
@@ -409,12 +443,23 @@ fn list(
     let p = pal(ctx, st);
     let w = words(ctx);
     let fnt = Font::new(&ctx.font, p.item_px);
-    let (bx, bs, pitch) = (7.7f32, 13.3f32, 19.0f32);
+    // Fluent 2 (Desktop 2.160.1233.0): 16.8 px boxes at x 8, a 38 px pitch, the text at x 32.8
+    // centred on the box; classic: 13.3 px boxes at x 7.7, a 19 px pitch
+    let fluent = ctx.fluent2 && !ctx.classic;
+    let (bx, bs, pitch) = if fluent {
+        (8.0f32, 16.8f32, 38.0f32)
+    } else {
+        (7.7f32, 13.3f32, 19.0f32)
+    };
+    let mut p = p;
+    if fluent && Rgb::from_value(get(get(&st.look, "slicer_items"), "color")).is_none() {
+        p.item_box = FLUENT_BOX_C;
+    }
     if let Some(c) = p.item_bg {
         cv.rect(0.0, top, b.w, (b.h - top).max(0.0), c, 1.0);
     }
-    // with the header (17 px), the first box starts at 22.3
-    let mut y = top + 5.3;
+    // with the header (17 px), the first box starts at 22.3 (classic) or 28.7 (Fluent 2)
+    let mut y = top + if fluent { 11.7 } else { 5.3 };
     if st.search_box || !st.search.is_empty() {
         search_glass(cv, 7.7, y + 0.3, 13.3, ITEM_C);
         let (t, c) = if st.search.is_empty() {
@@ -427,16 +472,19 @@ fn list(
         cv.rect(0.3, y + 16.7, (b.w - 0.3).max(0.0), 0.7, RULE_C, 1.0);
         y += 20.7;
     }
+    let gap = if fluent { 24.8 } else { 22.7 };
     let (cx, tx) = if hierarchy {
-        (bx + 21.3, bx + 43.3)
+        (bx + 21.3, bx + 21.3 + gap)
     } else {
-        (bx, bx + 22.7)
+        (bx, bx + gap)
     };
+    // the text's baseline: 12.5 px under the classic box's top; centred on the Fluent 2 box
+    let base = if fluent { bs / 2.0 + p.item_px * 0.35 } else { 12.5 };
     let row = |cv: &mut Canvas, y: f32, s: &str, state: u8, act: HitAction| {
         cv.hit(ctx.ix.hit(
             HitShape::Rect {
                 x: 0.0,
-                y: y - 2.8,
+                y: y - (pitch - bs) / 2.0,
                 w: b.w,
                 h: pitch,
             },
@@ -446,11 +494,15 @@ fn list(
         if hierarchy {
             chevron_right(cv, 11.8, y + 1.8, 4.6, 9.6, EXPAND_C);
         }
-        check_box(cv, cx, y, bs, state, p);
+        if fluent && st.strict {
+            radio(cv, cx, y, bs, state == 1, p.item_box, p.on);
+        } else {
+            check_box(cv, cx, y, bs, state, p);
+        }
         let t = ctx.fonts.fit(&fnt, s, (b.w - tx - 2.0).max(0.0));
-        base_text(cv, ctx, &t, fnt.clone(), p.item, tx, y + 12.5, Anchor::Start);
+        base_text(cv, ctx, &t, fnt.clone(), p.item, tx, y + base, Anchor::Start);
     };
-    if st.select_all && st.single != Some(true) {
+    if st.select_all && st.single != Some(true) && !st.strict {
         if y + bs > b.h {
             return;
         }
@@ -976,7 +1028,7 @@ fn relative(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, fmt: &d
 
 fn new_list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, vals: &[Value], labels: &[String]) {
     let fnt = Font::new(&ctx.font, 8.0 * PT);
-    let text_c = if ctx.classic { NEW_TEXT_C } else { ctx.fg };
+    let text_c = ctx.classic_ink(ctx.classes.fg, NEW_TEXT_C, ctx.fg);
     // single select by default (radio buttons); multi select shows check boxes
     let radio = st.single != Some(false);
     let (pitch, d) = (34.0f32, 16.0f32);
@@ -1039,7 +1091,7 @@ fn new_list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, vals: &[Value], l
 
 fn buttons(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, vals: &[Value], labels: &[String]) {
     let fnt = Font::new(&ctx.font, 8.0 * PT).weight(600);
-    let text_c = if ctx.classic { NEW_TEXT_C } else { ctx.fg };
+    let text_c = ctx.classic_ink(ctx.classes.fg, NEW_TEXT_C, ctx.fg);
     let n = vals.len().max(1);
     let gap = 8.0f32;
     let cols = n.min(((b.w + gap) / 100.0).floor().max(1.0) as usize).max(1);
@@ -1145,7 +1197,11 @@ fn text_slicer(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, name: &str) {
     let (t, c) = if typed {
         (st.search.clone(), TILE_ON_C)
     } else {
-        (format!("{} {}", w.enter, name), ITEM_C)
+        // the hint: the theme's `foregroundNeutralSecondary` class when it sets one
+        (
+            format!("{} {}", w.enter, name),
+            ctx.classes.secondary.unwrap_or(ITEM_C),
+        )
     };
     let t = ctx.fonts.fit(&fnt, &t, (fr - fx - 30.0).max(0.0));
     base_text(cv, ctx, &t, fnt, c, fx + 7.0, y0 + 18.0, Anchor::Start);
@@ -1160,8 +1216,12 @@ mod tests {
     use serde_json::json;
 
     fn render(v: &Value, w: f32, h: f32) -> Canvas {
+        render_in(v, w, h, Value::Null)
+    }
+
+    fn render_in(v: &Value, w: f32, h: f32, theme: Value) -> Canvas {
         let fonts = FontBook::bundled_only();
-        let snap = json!({"report": {"theme": null, "pages": []}});
+        let snap = json!({"report": {"theme": theme, "pages": []}});
         let ctx = Ctx::new(&snap, &fonts, None);
         let kind = match sk(v, "type") {
             "listSlicer" => "list",
@@ -1207,6 +1267,27 @@ mod tests {
         d
     }
 
+    /// The list, button and text slicers draw their field name as a header when the container
+    /// has no title: its line box starts inside the slicer, so no edge cuts its letters.
+    #[test]
+    fn the_new_slicers_header_is_drawn_whole() {
+        for ty in ["listSlicer", "advancedSlicerVisual", "textSlicer"] {
+            let v = visual(ty, text_col(), regions(), Value::Null);
+            let cv = render(&v, 240.0, 160.0);
+            let head = cv.texts.iter().find(|r| r.text == "Region");
+            let head = head.unwrap_or_else(|| panic!("{ty}: no header in {:?}", cv.texts));
+            assert!(head.y >= -0.5 && head.y + head.h <= 160.0, "{ty}: {head:?}");
+            // the items start under it
+            let below = cv.texts.iter().filter(|r| r.text != "Region");
+            for r in below {
+                assert!(
+                    r.y + 0.2 * r.h >= head.y + 0.8 * head.h,
+                    "{ty}: {r:?} over {head:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn list_boxes_show_the_selection() {
         let v = visual(
@@ -1223,6 +1304,55 @@ mod tests {
             "row 1 box is empty inside"
         );
         assert!(darkest(&cv, 10.0, 44.0, 19.0, 52.0) < 60, "row 2 box is filled");
+    }
+
+    /// A list slicer in the Fluent 2 base theme takes the geometry Power BI Desktop 2.160.1233.0
+    /// drew (tests/desktop/fluent2_parts.json): 16.8 px boxes at x 8, 38 px apart, a grey outline
+    /// and a dark fill; single select draws round radio buttons and no "Select all" row.
+    #[test]
+    fn a_fluent2_list_slicer_takes_desktops_boxes_and_radio_buttons() {
+        let rec: Value = serde_json::from_str(include_str!("../tests/desktop/fluent2_parts.json")).unwrap();
+        let sl = &rec["slicer"];
+        let num = |v: &Value| v.as_f64().unwrap() as f32;
+        let (pitch, size, bx) = (
+            num(&sl["item_pitch"]),
+            num(&sl["box"]["size"]),
+            num(&sl["box"]["x"]),
+        );
+        // the first item's top (under the header), the box inside the item
+        let top0 = num(&sl["first_item_top"]) + num(&sl["box"]["top_in_item"]);
+        let theme = json!({"fluent2": true, "foreground": "#242424", "background": "#FFFFFF"});
+        for strict in [false, true] {
+            let v = visual(
+                "slicer",
+                text_col(),
+                regions(),
+                json!({"mode": "list", "selected": ["North"], "select_all": strict, "strict_single": strict}),
+            );
+            let cv = render_in(&v, 230.0, 190.0, theme.clone());
+            let (mut filled, mut empty) = (0, 0);
+            for k in 0..3 {
+                let y = top0 + pitch * k as f32;
+                let (cx, cy) = (bx + size / 2.0, y + size / 2.0);
+                let centre = darkest(&cv, cx - 1.5, cy - 1.5, cx + 1.5, cy + 1.5);
+                // the outline's left side: the box's edge, or the smaller ring's
+                let inset = if strict {
+                    (size - num(&sl["single_select"]["ring"])) / 2.0
+                } else {
+                    0.0
+                };
+                let edge = darkest(&cv, bx + inset - 0.5, cy - 1.5, bx + inset + 1.5, cy + 1.5);
+                let corner = darkest(&cv, bx + 0.2, y + 0.2, bx + 1.5, y + 1.5);
+                if centre < 60 {
+                    filled += 1;
+                } else if centre > 220 && (80..200).contains(&edge) {
+                    empty += 1;
+                }
+                // a box has its corner inked, a radio button's ring leaves it white
+                assert_eq!(corner > 230, strict, "item {k}, strict {strict}: corner {corner}");
+            }
+            assert_eq!((filled, empty), (1, 2), "strict {strict}");
+        }
     }
 
     #[test]

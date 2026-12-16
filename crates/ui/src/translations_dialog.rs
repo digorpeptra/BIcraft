@@ -327,21 +327,24 @@ fn export_body(app: &mut App, ui: &mut Ui, d: &mut Export, l: Lang, close: &mut 
     let can = !d.cultures.is_empty() || !d.extra.trim().is_empty();
     let default = format!("translations.{}", d.format);
     let mut go: Option<String> = None;
-    if let Some(pick) = &app.shell.pick_save {
+    if app.shell.pick_save.is_some() {
+        let mut ask = false;
         ui.horizontal(|ui| {
-            if widgets::primary(ui, l.t("Export…", "Exporter…"), can, "").clicked() && can {
-                go = pick(
-                    l,
-                    l.t("Export translations", "Exporter les traductions"),
-                    &default,
-                    &[d.format],
-                )
-                .map(|p| p.display().to_string());
-            }
+            ask = widgets::primary(ui, l.t("Export…", "Exporter…"), can, "").clicked() && can;
             if ui.button(l.t("Cancel", "Annuler")).clicked() {
                 *close = true;
             }
         });
+        // the Save dialog answers on this frame or a later one (the window is drawn every frame)
+        go = app
+            .pick_save_at(
+                egui::Id::unique("translations.export"),
+                ask,
+                l.t("Export translations", "Exporter les traductions"),
+                &default,
+                &[d.format],
+            )
+            .map(|p| p.display().to_string());
     } else {
         if d.target.is_empty() || !d.target.ends_with(&format!(".{}", d.format)) {
             d.target = default;
@@ -431,7 +434,12 @@ fn show_import(app: &mut App, ctx: &egui::Context) {
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
     }
-    if choose && let Some(up) = &app.shell.upload {
+    // one dialog at a time
+    if choose
+        && d.pending.is_none()
+        && !app.dialog_open()
+        && let Some(up) = &app.shell.upload
+    {
         let slot: UploadSlot = std::rc::Rc::new(std::cell::RefCell::new(None));
         up(
             l,

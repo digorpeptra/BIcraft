@@ -329,6 +329,15 @@ translated to safe Rust and adapted (guards against non-finite input, bounded lo
 | License | Apache-2.0. Copyright the vertica-python authors. |
 | Used in | `crates/postgres/src/proto.rs`, `auth.rs`, `conn.rs` and `types.rs` (docs/formats/vertica.md): the Vertica startup and its parameters, the authentication codes and the SHA-512 answer, the row description, the type ids, the binary escape format. Only these facts are used; no code is copied. |
 
+## python-oracledb, Oracle's Python driver (UPL-1.0 OR Apache-2.0, facts only)
+
+| | |
+|---|---|
+| Component | The thin-mode protocol sources under `src/oracledb/impl/thin/` (packets, capabilities, messages, the O5LOGON sign-in, the type encodings) and the `DATA_TYPES` table of `src/oracledb/impl/thin/messages/data_types.pyx`, at commit `91355e451d771dc6783a477256fe2a69be6dbd51` |
+| Upstream | <https://github.com/oracle/python-oracledb> |
+| License | UPL-1.0 OR Apache-2.0, used here under Apache-2.0. Copyright Oracle and/or its affiliates. |
+| Used in | `crates/oracle/src/proto.rs`, `auth.rs`, `conn.rs`, `types.rs` and `fake.rs` (docs/formats/oracle.md): the TNS packet layouts, the TTC message and function codes, the capability bytes, the field versions, the O5LOGON key derivations, the value encodings, and the data-types table as numbers. Only these facts are used; no code is copied. |
+
 ## Rust crates used by the renderer
 
 `bicraft-render` uses tiny-skia (BSD-3-Clause), skrifa and read-fonts (MIT OR Apache-2.0),
@@ -403,6 +412,16 @@ and a comment naming the icon and its licence. The French search words in
 | License | MIT. Copyright Exasol AG. |
 | Used in | `crates/exasol/src/proto.rs`, `rsa.rs`, `conn.rs` and `types.rs` (docs/formats/exasol.md): the command and field names, the sign-in sequence and its RSA password encryption, the result-set and error shapes, the session attributes and the fetch size cap. Only these facts are used; no text or code is copied. |
 
+## DuckDB's storage source code (MIT, facts only)
+
+| | |
+|---|---|
+| Component | The storage, serialization and compression sources of DuckDB (`src/storage/`, `src/common/serializer/`, `src/include/duckdb/storage/`) and its FSST library (`third_party/fsst`), read on 2026-12-16 as documentation of the file format |
+| Upstream | <https://github.com/duckdb/duckdb>, release `v1.5.6` |
+| Commit | `069cc9f9b5be802405797faecc284961b07c70ef` |
+| License | MIT. Copyright 2018-2025 Stichting DuckDB Foundation (the repository's `LICENSE`); FSST: MIT, Copyright (c) 2018-2020, CWI, TU Munich, FSU Jena. |
+| Used in | `crates/duckdb` (docs/formats/duckdb.md): the header, block and metadata layouts, the checksum, the field ids of the serialized catalog and table data, and the layouts of the Uncompressed, Constant, RLE, BitPacking, Dictionary, FSST, ALP and ALPRD segments (with ALP's exponent limits and the order of its decoding multiplications). Only these facts are used; no text or code is copied. The test fixtures were written by DuckDB's command-line shell from synthetic SQL (`crates/duckdb/tests/fixtures/SOURCE.txt`). |
+
 ## HTTPS client of the Databricks, Web and OData connectors, TLS of the SQL Server, PostgreSQL and MySQL connectors
 
 `crates/databricks`, `crates/webdata`, `crates/sqlserver`, `crates/postgres` and `crates/mysql` (which use
@@ -410,13 +429,14 @@ and a comment naming the icon and its licence. The French search words in
 also uses `ring` for SCRAM-SHA-256, `base64` and `md5` (MIT OR Apache-2.0) for its sign-in exchanges,
 `crates/mysql` `ring` for the SHA-1 and SHA-256 of its sign-in exchanges; `crates/exasol` `rustls`, `ring` and
 `webpki-roots` for its TLS and WebSocket key, `base64` and `num-bigint` (MIT OR Apache-2.0) for its RSA password
-encryption), and so the `bicraft-cli` binary, link these crates from
+encryption; `crates/oracle` `rustls` and `ring` for its TLS and sign-in hashes, `aes`, `cipher`, `inout` and `md5`
+(MIT OR Apache-2.0) for O5LOGON's AES and 11g session key), and so the `bicraft-cli` binary, link these crates from
 crates.io, under their own permissive licences (no source was copied); `crates/webdata` also
 reads OData `$metadata` with `roxmltree` (MIT OR Apache-2.0), already linked for SVG:
 
 | Crate | Licence |
 |---|---|
-| `ureq`, `ureq-proto`, `rustls-pki-types`, `utf8-zero`, `percent-encoding`, `base64`, `num-bigint`, `num-integer`, `num-traits` | MIT OR Apache-2.0 |
+| `ureq`, `ureq-proto`, `rustls-pki-types`, `utf8-zero`, `percent-encoding`, `base64`, `num-bigint`, `num-integer`, `num-traits`, `aes`, `cipher`, `inout` | MIT OR Apache-2.0 |
 | `rustls` | Apache-2.0 OR ISC OR MIT |
 | `ring` | Apache-2.0 AND ISC |
 | `rustls-webpki`, `untrusted` | ISC |
@@ -467,3 +487,21 @@ its own permissive licence (no source was copied); GZIP pages use `flate2`, alre
 | Crate | Licence |
 |---|---|
 | `ruzstd` | MIT |
+
+## AppImage type 2 runtime (MIT; the Linux AppImage only)
+
+| | |
+|---|---|
+| Component | `runtime-x86_64`, the executable at the start of every AppImage, which mounts or extracts the image and starts its `AppRun` |
+| Upstream | <https://github.com/AppImage/type2-runtime>, release `20251108` |
+| Commit | `dd6cebedcbddde9c82f89b011e8e1d40b6e43868` |
+| SHA-256 | `2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d` (checked by `cargo xtask dist`) |
+| License | MIT. Copyright (c) 2004-23 probonopd. The runtime links musl libc, libfuse, squashfuse, libzstd and zlib statically, under the terms its licence names |
+| Used in | `bicraft-VERSION-x86_64.AppImage` only, unmodified, with its licence in `usr/share/doc/bicraft/licenses/appimage-runtime/` (copy in [`licenses/appimage-runtime/`](licenses/appimage-runtime/)); no BIcraft program contains it |
+
+`cargo xtask dist` (xtask only, not shipped) writes the AppImage's SquashFS image with this crate
+from crates.io, under its own permissive licence (no source was copied):
+
+| Crate | Licence |
+|---|---|
+| `backhand` and the crates it pulls in (`deku`, `bitvec`, `xxhash-rust`, …) | MIT OR Apache-2.0, MIT or BSL-1.0 |

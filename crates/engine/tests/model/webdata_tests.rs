@@ -287,3 +287,158 @@ fn dataverse_legacy_navigator_needs_a_sign_in_then_lists_and_previews() {
     let settings = run(&mut s, "source.settings", json!({}));
     assert!(settings.to_string().contains("Cds.Entities"), "{settings}");
 }
+
+/// Business Central on premises through source.navigate (`kind: business_central_onprem`): refused
+/// before any request without a Basic credential, then the company's web services, a preview, a
+/// load and Data source settings, each query over its own function.
+#[test]
+fn business_central_onprem_navigator_needs_basic_then_lists_previews_and_loads() {
+    let srv = fake::start_dynamics().unwrap();
+    let mut s = session();
+    let url = srv.url("/nav/BC/ODataV4/");
+    let params = json!({"kind": "business_central_onprem", "url": url, "company": fake::NAV_COMPANY});
+    let e = s.execute("source.navigate", &params).unwrap_err();
+    assert!(e.contains("Basic only"), "{e}");
+    assert!(srv.seen().is_empty());
+    run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "web", "url": url, "authentication": "basic", "user": fake::NAV_USER, "password": fake::NAV_KEY}),
+    );
+    let nav = run(&mut s, "source.navigate", params);
+    assert_eq!(nav["kind"], "business_central_onprem");
+    assert_eq!(nav["allow_connectors"], json!(["odata"]));
+    let items = nav["items"].as_array().unwrap();
+    let names: Vec<&str> = items.iter().filter_map(|i| i["name"].as_str()).collect();
+    assert_eq!(names, ["Customer", "SalesTotals"]);
+    let m = items[0]["m"].as_str().unwrap().to_string();
+    assert!(
+        m.contains("Dynamics365BusinessCentralOnPremises.Contents("),
+        "{m}"
+    );
+    let preview = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "limit": 5, "allow_connectors": ["odata"]}),
+    );
+    assert!(preview.to_string().contains("Trey Research"), "{preview}");
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Customers", "m": m}], "allow_connectors": ["odata"]}),
+    );
+    let folding = run(&mut s, "query.folding", json!({"name": "Customers"}));
+    assert_eq!(folding["connectors"], json!(["odata"]));
+    let settings = run(&mut s, "source.settings", json!({})).to_string();
+    assert!(
+        settings.contains("Dynamics365BusinessCentralOnPremises.Contents"),
+        "{settings}"
+    );
+    assert!(!settings.contains(fake::NAV_KEY));
+}
+
+/// Get data › Dynamics NAV through source.navigate: refused before any request without a Basic
+/// credential, then the company's web services, a preview and Data source settings.
+#[test]
+fn dynamics_nav_navigator_needs_basic_then_lists_and_previews() {
+    let srv = fake::start_dynamics().unwrap();
+    let mut s = session();
+    let url = srv.url("/nav/BC/ODataV4/");
+    let params = json!({"kind": "dynamics_nav", "url": url, "company": fake::NAV_COMPANY});
+    let e = s.execute("source.navigate", &params).unwrap_err();
+    assert!(e.contains("Basic only"), "{e}");
+    assert!(srv.seen().is_empty());
+    run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "web", "url": url, "authentication": "basic", "user": fake::NAV_USER, "password": fake::NAV_KEY}),
+    );
+    let nav = run(&mut s, "source.navigate", params);
+    assert_eq!(nav["allow_connectors"], json!(["odata"]));
+    let items = nav["items"].as_array().unwrap();
+    let names: Vec<&str> = items.iter().filter_map(|i| i["name"].as_str()).collect();
+    assert_eq!(names, ["Customer", "SalesTotals"]);
+    let m = items[0]["m"].as_str().unwrap().to_string();
+    let preview = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "limit": 5, "allow_connectors": ["odata"]}),
+    );
+    assert!(preview.to_string().contains("Trey Research"), "{preview}");
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Customers", "m": m}], "allow_connectors": ["odata"]}),
+    );
+    // the loaded query names the connector it needs
+    let folding = run(&mut s, "query.folding", json!({"name": "Customers"}));
+    assert_eq!(folding["connectors"], json!(["odata"]));
+    let settings = run(&mut s, "source.settings", json!({}));
+    assert!(
+        settings.to_string().contains("DynamicsNav.Contents"),
+        "{settings}"
+    );
+    assert!(!settings.to_string().contains(fake::NAV_KEY));
+    // Business Central's own parameters reach its Navigator too (refused there for want of a
+    // sign-in, before any request)
+    let e = s
+        .execute(
+            "source.navigate",
+            &json!({"kind": "business_central", "environment": "Production", "company": "CRONUS"}),
+        )
+        .unwrap_err();
+    assert!(e.contains("Microsoft Entra"), "{e}");
+}
+
+/// The Intune Data Warehouse (v2) through source.navigate (`kind: intune`): refused before any
+/// request without a Microsoft Entra token, then the feed's entity collections, a preview read
+/// across pages, a load and Data source settings (the token never shown).
+#[test]
+fn intune_navigator_needs_a_sign_in_then_lists_previews_and_loads() {
+    let srv = fake::start_intune().unwrap();
+    let mut s = session();
+    let url = srv.url(&format!("{}?api-version=v1.0", fake::INTUNE_FEED));
+    let params = json!({"kind": "intune", "url": url, "max_history_days": 30});
+    let e = s.execute("source.navigate", &params).unwrap_err();
+    assert!(e.contains("Microsoft Entra"), "{e}");
+    let e = s
+        .execute(
+            "source.navigate",
+            &json!({"kind": "intune", "url": url, "max_history_days": 8}),
+        )
+        .unwrap_err();
+    assert!(e.contains("max_history_days"), "{e}");
+    assert!(srv.seen().is_empty());
+    run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "web", "url": srv.url(fake::INTUNE_FEED), "authentication": "organizational", "token": fake::INTUNE_TOKEN}),
+    );
+    let nav = run(&mut s, "source.navigate", params);
+    assert_eq!(nav["kind"], "intune");
+    assert_eq!(nav["allow_connectors"], json!(["odata"]));
+    let items = nav["items"].as_array().unwrap();
+    let names: Vec<&str> = items.iter().filter_map(|i| i["name"].as_str()).collect();
+    assert_eq!(names, ["dates", "devices"]);
+    let m = items[0]["m"].as_str().unwrap().to_string();
+    assert!(
+        m.contains("IntuneV2.Contents(") && m.contains("[maxHistoryDays = 30]"),
+        "{m}"
+    );
+    let preview = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "limit": 10, "allow_connectors": ["odata"]}),
+    );
+    assert!(preview.to_string().contains("20250105"), "{preview}");
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Dates", "m": m}], "allow_connectors": ["odata"]}),
+    );
+    let folding = run(&mut s, "query.folding", json!({"name": "Dates"}));
+    assert_eq!(folding["connectors"], json!(["odata"]));
+    let settings = run(&mut s, "source.settings", json!({})).to_string();
+    assert!(settings.contains("IntuneV2.Contents"), "{settings}");
+    assert!(!settings.contains(fake::INTUNE_TOKEN));
+}

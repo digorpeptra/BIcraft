@@ -202,7 +202,7 @@ pub fn state(app: &App, id: &str) -> Result<(), String> {
         Context {
             snap: app.loaded.as_ref().map(|l| l.snap.as_ref()),
             open: app.has_doc(),
-            reader: app.access.as_deref() == Some("reader"),
+            reader: app.reads_only(),
         },
     )
     .map_err(|why| registry::reason_text(&why, app.lang))
@@ -229,6 +229,7 @@ pub fn show(app: &mut App, ui: &mut Ui, tab: Tab) {
             }
             crate::mobile::view_group(app, ui);
             crate::canvas::view_group(app, ui);
+            crate::reading::view_group(app, ui);
             command_groups_where(app, ui, tab, |g| {
                 !VIEW_FIRST.contains(&g) && g != crate::mobile::GROUP
             });

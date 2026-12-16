@@ -9,22 +9,30 @@
 #[path = "../../../../testsupport/tempdir.rs"]
 mod tempdir;
 
+mod activedirectory_tests;
+mod amazons3_tests;
 mod analyze_tests;
 mod apply_define_tests;
+mod athena_tests;
 mod auto_date_tests;
 mod autodetect_tests;
 mod azstorage_tests;
 mod bigquery_tests;
 mod bulk_dax_tests;
 mod clickhouse_tests;
+mod cosmosdb_tests;
 mod data_view_tests;
 mod date_table_tests;
 mod dax_queries_tests;
 mod db2_tests;
+mod deltasharing_tests;
 mod edit_tests;
 mod editor_settings_tests;
 mod exasol_tests;
+mod fhir_tests;
 mod get_data_tests;
+mod google_analytics_tests;
+mod google_sheets_tests;
 mod groups_tests;
 mod hana_tests;
 mod history_tests;
@@ -37,6 +45,9 @@ mod manage_relationships_tests;
 mod manage_roles_tests;
 mod model_doc_tests;
 mod mysql_tests;
+mod netezza_tests;
+mod opensearch_tests;
+mod oracle_tests;
 mod parameters_tests;
 mod perspective_edit_tests;
 mod postgres_tests;
@@ -44,6 +55,8 @@ mod privacy_firewall_tests;
 mod query_folding_tests;
 mod quick_tests;
 mod refresh_policy_tests;
+mod resourcegraph_tests;
+mod salesforce_tests;
 mod scripts_tests;
 mod set_properties_tests;
 mod sharepoint_tests;
@@ -55,6 +68,7 @@ mod table_labels_tests;
 mod tmdl_view_tests;
 mod udf_tests;
 mod webdata_tests;
+mod xmla_tests;
 
 #[path = "."]
 mod commands {

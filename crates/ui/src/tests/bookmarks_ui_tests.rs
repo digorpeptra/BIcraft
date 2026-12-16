@@ -10,13 +10,13 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use serde_json::{Value, json};
 
-use super::backstage_tests::{engine_shell, steps};
+use super::backstage_tests::{engine_shell, steps, wait};
 use super::harness;
 use crate::App;
 use crate::shell::Caps;
 
 /// A report of two pages with a card on the first.
-fn bookmarks_session() -> Session {
+pub(super) fn bookmarks_session() -> Session {
     let mut s = Session::new();
     let sales = r#"#table({"Category", "Amount"}, {{"Wheels", 100}, {"Toys", 5}})"#;
     for (id, p) in [
@@ -99,7 +99,7 @@ fn press(h: &mut Harness<'_, App>, label: &str) {
 }
 
 /// A left click at `pos` with `mods` held (Ctrl+click adds to the selection).
-fn click_with(h: &mut Harness<'_, App>, pos: egui::Pos2, mods: Modifiers) {
+pub(super) fn click_with(h: &mut Harness<'_, App>, pos: egui::Pos2, mods: Modifiers) {
     h.hover_at(pos);
     h.step();
     for pressed in [true, false] {
@@ -118,7 +118,7 @@ fn click_with(h: &mut Harness<'_, App>, pos: egui::Pos2, mods: Modifiers) {
 }
 
 /// Captures the active page's name, for the View check.
-fn active_page(h: &Harness<'_, App>) -> String {
+pub(super) fn active_page(h: &Harness<'_, App>) -> String {
     h.state().loaded.as_ref().unwrap().snap["report"]["active_page"]
         .as_str()
         .unwrap_or_default()
@@ -216,7 +216,7 @@ fn the_bookmarks_pane_captures_views_renames_and_groups() {
 }
 
 /// The bookmarks session with a slicer on `Sales[Category]` beside the card.
-fn slicer_session() -> Session {
+pub(super) fn slicer_session() -> Session {
     let mut s = bookmarks_session();
     let first = s.report.as_ref().unwrap().pages[0].name.clone();
     s.execute(
@@ -230,8 +230,24 @@ fn slicer_session() -> Session {
     s
 }
 
+/// Whether the shown, placed page has a hit region for the slicer item `value`.
+pub(super) fn has_item(h: &Harness<'_, App>, value: &str) -> bool {
+    let app = h.state();
+    app.placed.is_some()
+        && app.shown.as_ref().is_some_and(|(_, img)| {
+            img.as_ref().is_ok_and(|img| {
+                img.hits.iter().any(|x| match &x.action {
+                    bicraft_render::hits::HitAction::Send { action, .. } => {
+                        action["action"] == json!("slicer_toggle") && action["value"] == json!(value)
+                    }
+                    _ => false,
+                })
+            })
+        })
+}
+
 /// The screen point of the shown page's slicer item `value` (its hit region).
-fn slicer_item(h: &Harness<'_, App>, value: &str) -> egui::Pos2 {
+pub(super) fn slicer_item(h: &Harness<'_, App>, value: &str) -> egui::Pos2 {
     let app = h.state();
     let (_, Ok(img)) = app.shown.as_ref().unwrap() else {
         panic!("the page is not drawn")
@@ -252,7 +268,7 @@ fn slicer_item(h: &Harness<'_, App>, value: &str) -> egui::Pos2 {
 }
 
 /// The snapshot's slicer selection and card value on the first page.
-fn slicer_and_card(h: &Harness<'_, App>) -> (Value, Value) {
+pub(super) fn slicer_and_card(h: &Harness<'_, App>) -> (Value, Value) {
     let snap = &h.state().loaded.as_ref().unwrap().snap;
     let visuals = snap["report"]["pages"][0]["visuals"].as_array().unwrap();
     let of = |ty: &str| visuals.iter().find(|v| v["type"] == json!(ty)).unwrap().clone();
@@ -277,28 +293,30 @@ fn a_bookmark_captures_and_restores_a_slicer_selection() {
     // wide enough that the page, beside four panes and the view rail, keeps the slicer's items
     // apart under the pointer
     let mut h = harness(app, (1600.0, 860.0));
-    steps(&mut h, 6);
-    for _ in 0..200 {
-        h.step();
-        if h.state().shown.is_some() && h.state().placed.is_some() {
-            break;
-        }
-    }
-    steps(&mut h, 2);
+    // the page is drawn off the frame: wait for the slicer's items, not a number of frames
+    wait(&mut h, "the slicer's items drawn", |h| has_item(h, "Toys"));
     let at = slicer_item(&h, "Toys");
     click_with(&mut h, at, Modifiers::NONE);
-    settle(&mut h);
-    assert_eq!(slicer_and_card(&h), (json!(["Toys"]), json!([[5]])));
+    let toys = (json!(["Toys"]), json!([[5]]));
+    wait(&mut h, "Toys selected", |h| slicer_and_card(h) == toys);
     press(&mut h, "Add bookmark");
-    settle(&mut h);
+    wait(&mut h, "the bookmark listed", |h| !listed(h).is_empty());
     assert_eq!(listed(&h), vec!["Bookmark 1".to_string()]);
+    wait(&mut h, "Wheels drawn", |h| has_item(h, "Wheels"));
     let at = slicer_item(&h, "Wheels");
     click_with(&mut h, at, Modifiers::NONE);
-    settle(&mut h);
-    assert_eq!(slicer_and_card(&h), (json!(["Wheels"]), json!([[100]])));
+    let wheels = (json!(["Wheels"]), json!([[100]]));
+    wait(&mut h, "Wheels selected", |h| slicer_and_card(h) == wheels);
     press(&mut h, "Bookmark 1");
     press(&mut h, "View bookmark");
     settle(&mut h);
+    for _ in 0..1500 {
+        if slicer_and_card(&h) == toys {
+            break;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
     assert_eq!(
         slicer_and_card(&h),
         (json!(["Toys"]), json!([[5]])),

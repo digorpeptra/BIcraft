@@ -596,3 +596,41 @@ fn hostile_entered_tables_are_errors() {
     let many = vec![vec![Cell::Null]; entered::MAX_CELLS + 1];
     assert!(entered::build(&[col("A")], &many, c, c).is_err());
 }
+
+/// A PDF file lists its pages, then the tables found in them, each `Source{[Id=…]}[Data]` over
+/// `Pdf.Tables`, a table's header row promoted and its columns typed.
+#[test]
+fn a_pdf_file_lists_its_pages_and_tables_with_typed_queries() {
+    use crate::pdf::testpdf::{simple, table_page, text};
+    let dir = std::env::temp_dir().join(format!("bicraft-nav-pdf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("fruit.pdf"),
+        simple(&[&table_page(), &text(72.0, 700.0, "Second page")]),
+    )
+    .unwrap();
+    let o = opts(&dir, "en-US");
+    let file = path(&dir, "fruit.pdf");
+    assert_eq!(NavKind::from_extension(&file), Some(NavKind::Pdf));
+    let items = navigate(NavKind::Pdf, &file, &o, &NavOptions::default()).unwrap();
+    let listed: Vec<(&str, &str)> = items.iter().map(|i| (i.name.as_str(), i.kind.as_str())).collect();
+    assert_eq!(
+        listed,
+        [("Page001", "Page"), ("Page002", "Page"), ("Table001", "Table")]
+    );
+    let table = &items[2];
+    assert!(table.error.is_none(), "{:?}", table.error);
+    assert!(
+        table.m.contains("Pdf.Tables(File.Contents(") && table.m.contains("Source{[Id=\"Table001\"]}[Data]"),
+        "{}",
+        table.m
+    );
+    assert_eq!(
+        types(&table.m, &o),
+        [
+            ("Name".to_string(), DataType::String),
+            ("Amount".to_string(), DataType::Int64)
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -3321,3 +3321,66 @@ fn a_csv_export_writes_values_as_desktop_does() {
          South,2025-03-10 00:00:00,\"0,13\",-0.5,\"($0,50)\",\"-5,00E-01\",\"-0,5\",-1,\"-500,0\",-1\r\n"
     );
 }
+
+/// The CSV Power BI Desktop 2.160.1233.0 wrote for a table visual sorted by a text column of
+/// mixed case, accents, digits, punctuation, an empty text, a blank and other scripts
+/// (tests/desktop/export_text_order.json, docs/formats/export-data.md "Text order"): the rows in
+/// Desktop's text order, the blank first and empty, the empty text next and quoted.
+#[test]
+fn a_csv_export_sorts_text_as_desktop_does() {
+    let doc: Value = serde_json::from_str(include_str!("../tests/desktop/export_text_order.json")).unwrap();
+    let rows: Vec<String> = doc["words"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(1..)
+        .map(|(w, n)| match w.as_str() {
+            Some(w) => format!("{{\"{}\", {n}}}", w.replace('"', "\"\"")),
+            None => format!("{{null, {n}}}"),
+        })
+        .collect();
+    let m = format!(
+        "#table(type table [Word = nullable text, N = Int64.Type], {{{}}})",
+        rows.join(", ")
+    );
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Export"}));
+    run(&mut s, "table.import", json!({"name": "Words", "m": m}));
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Words", "name": "WN", "expression": "SUM(Words[N])", "format_string": "0"}),
+    );
+    run(&mut s, "report.new", json!({}));
+    let v = run(
+        &mut s,
+        "visual.add",
+        json!({"page": "Page 1", "visual_type": "tableEx", "x": 0, "y": 0, "width": 500, "height": 680,
+               "fields": [{"role": "Values", "field": "Words[Word]"}, {"role": "Values", "field": "[WN]"}]}),
+    );
+    let v = v["visual"].as_str().unwrap().to_string();
+    run(
+        &mut s,
+        "visual.set_sort",
+        json!({"page": "Page 1", "visual": v, "field": "Words[Word]", "direction": "asc"}),
+    );
+    let out = tmp("desktop-text-order.csv");
+    run(
+        &mut s,
+        "visual.export_data",
+        json!({"visual": v, "out": out.display().to_string()}),
+    );
+    let ours = std::fs::read_to_string(&out).unwrap();
+    let ours: Vec<&str> = ours
+        .trim_start_matches('\u{feff}')
+        .split("\r\n")
+        .filter(|l| !l.is_empty())
+        .collect();
+    let desktop: Vec<&str> = doc["csv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    assert_eq!(ours, desktop);
+}

@@ -24,8 +24,9 @@
 //!   the only one selected; Ctrl+click adds or removes the item; "Select all" clears the
 //!   selection; a click on a synced slicer reaches every slicer of its group, on every page,
 //!   hidden ones too (6). Not in the oracle: single select (`selection.strictSingleSelect`)
-//!   always selects the one item; without "Multi-select with Ctrl" (`selection.singleSelect:
-//!   false`) a click toggles;
+//!   always selects the one item, and with nothing selected its first item
+//!   ([`effective_shown`], observed in Desktop 2.161.732.0); without "Multi-select with Ctrl"
+//!   (`selection.singleSelect: false`) a click toggles;
 //! - data points (12, 13): a click selects the point (the visual's grouping values: category,
 //!   legend, a table row), a plain click on one of several selected points keeps only that one, a
 //!   click on the only selected point clears it, Ctrl+click adds or removes points; one selection
@@ -2035,6 +2036,120 @@ fn selection_options(v: &Visual) -> (bool, bool) {
         flag("strictSingleSelect").unwrap_or(false),
         flag("singleSelect").unwrap_or(true),
     )
+}
+
+/// Most single-select slicers whose first item one call of [`effective_shown`] evaluates.
+const MAX_FIRST_ITEMS: usize = 256;
+
+/// [`Interactions::effective`] with single select's automatic item: in Power BI Desktop
+/// 2.161.732.0 a slicer set to single select (`selection.strictSingleSelect`) with nothing
+/// selected selects its first item, and the other visuals of the page show only that item's rows
+/// (docs/render.md, "Titles, line width, action buttons and single select"). Every path that
+/// evaluates or shows the report as the reader sees it goes through here, so they agree. A
+/// selection (saved, or clicked by the reader) wins; a slicer showing no item filters nothing.
+/// The item is a viewing state: it is written into the derived reports, never into the
+/// session's report or its files. `None` when nothing changes.
+pub(crate) fn effective_shown(s: &Session, view: &Interactions, r: &Report) -> Option<Effective> {
+    let effective = view.effective(r);
+    let wanted = effective
+        .as_ref()
+        .map_or(r, |e| &e.data)
+        .pages
+        .iter()
+        .any(|p| p.visuals.iter().any(wants_first_item));
+    if !wanted {
+        return effective;
+    }
+    let derived = effective.is_some();
+    let mut e = effective.unwrap_or_else(|| Effective {
+        data: r.clone(),
+        display: r.clone(),
+        highlight: None,
+        highlight_targets: Vec::new(),
+    });
+    let firsts = put_first_items(s, &mut e.data);
+    if firsts.is_empty() && !derived {
+        return None;
+    }
+    // the display report draws the slicer with its item; the highlight report filters by it
+    for (page, visual, st) in &firsts {
+        for rep in std::iter::once(&mut e.display).chain(e.highlight.as_mut()) {
+            if let Some(v) = rep
+                .pages
+                .iter_mut()
+                .find(|p| &p.name == page)
+                .and_then(|p| p.visuals.iter_mut().find(|v| &v.name == visual))
+                .filter(|v| filters::slicer_filter(v).is_none())
+            {
+                put_slicer(v, st);
+            }
+        }
+    }
+    Some(e)
+}
+
+/// A single-select slicer with nothing selected, over a column (it takes its first item).
+fn wants_first_item(v: &Visual) -> bool {
+    filters::is_slicer(v)
+        && !v
+            .visual_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("textSlicer"))
+        && selection_options(v).0
+        && filters::slicer_filter(v).is_none()
+        && slicer_field(v).is_some()
+}
+
+/// Selects the first item of every slicer of `r` that [`wants_first_item`], page by page in
+/// visual order (a later slicer's items are filtered by an earlier one's item); returns each
+/// (page, visual, selection) written.
+fn put_first_items(s: &Session, r: &mut Report) -> Vec<(String, String, SlicerState)> {
+    let model = s.model.as_ref();
+    let mut out = Vec::new();
+    let mut tried = 0usize;
+    for pi in 0..r.pages.len() {
+        let count = r.pages.get(pi).map_or(0, |p| p.visuals.len());
+        for vi in 0..count {
+            let Some(page) = r.pages.get(pi) else {
+                continue;
+            };
+            let Some(v) = page.visuals.get(vi).filter(|v| wants_first_item(v)) else {
+                continue;
+            };
+            let Some((table, column)) = slicer_field(v) else {
+                continue;
+            };
+            if tried >= MAX_FIRST_ITEMS {
+                return out;
+            }
+            tried += 1;
+            let Some(item) = crate::preview::slicer_first_item(s, r, page, v) else {
+                continue;
+            };
+            let ty = data_type(model, &table, &column);
+            let Ok(filter) = in_filter(
+                &table,
+                std::slice::from_ref(&column),
+                &[vec![item.clone()]],
+                &[ty],
+                false,
+            ) else {
+                continue;
+            };
+            let st = SlicerState {
+                filter: Some(filter),
+                data: Vec::new(),
+                values: vec![item],
+                inverted: false,
+            };
+            let (page_name, visual_name) = (page.name.clone(), v.name.clone());
+            if let Some(v) = r.pages.get_mut(pi).and_then(|p| p.visuals.get_mut(vi)) {
+                put_slicer(v, &st);
+            }
+            out.push((page_name, visual_name, st));
+        }
+    }
+    out
 }
 
 /// Value identity for toggling: numbers by value, text without case (as the filters compare).

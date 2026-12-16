@@ -1,12 +1,14 @@
 # Starburst connector (Trino's client protocol, `crates/trino`)
 
-Status: implemented 2026-12-14 (G21), **not yet tried against a real Starburst or Trino server**:
+Status: implemented 2026-12-14 (G21), `StarburstAad.Contents` 2026-12-15, **not yet tried against a real Starburst or Trino server**:
 none was available, so the protocol is implemented from the sources below and tested against the
 scripted coordinator of `crates/trino/src/fake.rs` only.
-`StarburstPresto.Contents(Host, Port [, options])` in BIcraft's Power Query evaluator, over Trino's
-HTTP client protocol (Starburst Enterprise is a Trino distribution), HTTPS unless the caller turns
-encryption off, signing in with a user name and password (basic authentication) or a user name
-alone. Opt-in like the other database connectors ([data-sources.md](data-sources.md),
+`StarburstPresto.Contents(Host, Port [, options])` and, since 2026-12-15,
+`StarburstAad.Contents(Host, Port [, options])` (Starburst secured by Microsoft Entra ID) in
+BIcraft's Power Query evaluator, over Trino's HTTP client protocol (Starburst Enterprise is a Trino
+distribution), HTTPS unless the caller turns encryption off, signing in with a user name and
+password (basic authentication) or a user name alone, and for `StarburstAad.Contents` with an
+access token (`Authorization: Bearer`). Opt-in like the other database connectors ([data-sources.md](data-sources.md),
 *Connectors*): it runs only for `allow_connectors: ["starburst"]` (CLI `--allow-connector
 starburst`).
 
@@ -17,7 +19,13 @@ Navigator to one catalog), `UseSystemProxy` (`No` by default) and `ExtraConnecti
 driver's non-credential properties, `AllowSelfSignedServerCert=1;Min_TLS=1.2` in its example);
 Import and DirectQuery; sign-in by password, access token, Kerberos or OAuth; the Navigator by
 catalog then table; no default port stated, no M example). Its sibling page
-`power-query/connectors/starburst` (`StarburstAad.Contents`, Microsoft Entra ID) is not run.
+`power-query/connectors/starburst` (*Starburst secured by Entra ID*, updated 2026-10-09, read on
+2026-12-15: data source kind `StarburstAad`; sign-in by access token (JWT), Microsoft Entra ID or
+password; the same `Host`, `Port` and options, `Role` described as the system role to enter;
+Entra single sign-on for DirectQuery only; no Kerberos or OAuth). Trino's `security/jwt` page (a
+JSON Web Token sent as `Authorization: Bearer`, the user taken from the token) and the client
+protocol's `X-Trino-Role` request and `X-Trino-Set-Role` response headers, whose value the protocol
+page does not spell out: BIcraft sends back what the coordinator answered to `SET ROLE`.
 Trino's public documentation (trino.io, Trino 484, read on 2026-12-14; Trino is Apache-2.0):
 `develop/client-protocol` (`POST /v1/statement` with the SQL as body; the `X-Trino-User`,
 `X-Trino-Source`, `X-Trino-Catalog` and `X-Trino-Schema` request headers, needed on the first
@@ -32,15 +40,15 @@ was read.
 
 ## The function
 
-`StarburstPresto.Contents(Host, Port [, options])` (two or three arguments, as the M signatures
-list). `Host` is a host name or address, an `http://` or `https://` prefix and a trailing `/`
+`StarburstPresto.Contents(Host, Port [, options])` and `StarburstAad.Contents(Host, Port [,
+options])` (two or three arguments, as the M signatures list; the same arguments and options). `Host` is a host name or address, an `http://` or `https://` prefix and a trailing `/`
 dropped; `Port` a whole number from 1 to 65535 (the Get data entry's default: 443, Learn's
 example; a `host:port` server text gives it too). `options` is a record:
 
 | Option | Effect |
 |---|---|
 | `Catalog` | the Navigator lists this catalog alone; sent as `X-Trino-Catalog` |
-| `Role` | empty only: a role is refused (not supported yet) |
+| `Role` | a role name (at most 255 characters, no control character): `SET ROLE "role"` runs before the first statement, and every later statement sends back the coordinator's `X-Trino-Set-Role` answer as `X-Trino-Role` (no answer: an error) |
 | `UseSystemProxy` | `No` (or empty, `false`) only: BIcraft connects directly, `Yes` is refused |
 | `ExtraConnectionString` | `Key=Value;…`: `AllowSelfSignedServerCert=0/1` (trust any certificate), `SSL=0/1` (plain HTTP or HTTPS), `Min_TLS=1.0/1.1/1.2` (rustls negotiates TLS 1.2 or 1.3; `1.3` is refused); any other property is refused by name |
 
@@ -75,10 +83,12 @@ exist, an error).
 
 Each statement is one `POST /v1/statement` (the SQL as UTF-8 text), then a `GET` on each page's
 `nextUri` until a page has none. Every request carries `X-Trino-User`, `X-Trino-Source: bicraft`
-and, with a password, `Authorization: Basic …`; the first also `X-Trino-Catalog` when the options
-name one. A password is sent over HTTPS only (Trino accepts passwords only over TLS); over plain
-HTTP (`BICRAFT_STARBURST_ENCRYPT=0`, `SSL=0`) a credential with a password is refused before
-anything is sent, and a user alone is sent. The tests set `Settings::password_over_http` to reach
+and, with a password, `Authorization: Basic …`; with an access token (`StarburstAad.Contents`),
+`Authorization: Bearer …` and no `X-Trino-User` (the token names the user). The first also
+carries `X-Trino-Catalog` when the options name one, and `X-Trino-Role` after a `Role`. A password
+or token is sent over HTTPS only (Trino accepts them only over TLS); over plain HTTP
+(`BICRAFT_STARBURST_ENCRYPT=0`, `SSL=0`) a credential with a password, or a token, is refused
+before anything is sent, and a user alone is sent. The tests set `Settings::password_over_http` to reach
 the plain-HTTP fake.
 
 Bounds: one deadline from the `POST` to the last byte of the last page (the command timeout, 10
@@ -91,7 +101,8 @@ server's is refused (neither followed nor cancelled): requests carry the credent
 the query names only. A coordinator behind a proxy that names itself otherwise in `nextUri` is
 therefore refused; Trino's forwarded-header setting fixes that on the server.
 
-Errors: `401` or `403` is a credentials error; a page's `error` (`errorName`, `message`) a catchable
+Errors: `401` or `403` is a credentials error (with a token: the token was refused or has expired;
+the token never appears in a message); a page's `error` (`errorName`, `message`) a catchable
 `DataSource.Error` (`Starburst: TABLE_NOT_FOUND: …`); another status a network error naming it.
 
 ## Types
@@ -144,8 +155,15 @@ with the rows' values on the fake's SQL evaluator (`crates/engine/src/direct_que
 for the host (any port), never in the file; without one, `BICRAFT_STARBURST_USER` (and
 `BICRAFT_STARBURST_PASSWORD`, optional). `BICRAFT_STARBURST_ENCRYPT=0` connects over plain HTTP,
 `BICRAFT_STARBURST_TRUST_SERVER_CERTIFICATE=1` accepts any certificate, `BICRAFT_STARBURST_CA_FILE`
-names PEM CA certificates. Access tokens, Kerberos, OAuth, roles and Microsoft Entra ID
-(`StarburstAad.Contents`) are not supported.
+names PEM CA certificates.
+
+`StarburstAad.Contents` first looks for an access token for the host: the one
+`source.credentials {kind: starburst, server, authentication: token, token}` kept in memory (used as
+given until it expires), else the access token of the host's Microsoft Entra sign-in
+(`source.sign_in {kind: starburst, server, scope}`, renewed with its refresh token; the scope is the
+coordinator's own Entra application's, so it has no default). Without either, it signs in with the
+user name and password, as `StarburstPresto.Contents`, which never sends a token. A sign-in
+replaces what `source.credentials` kept for the host. Kerberos and OAuth are not supported.
 
 ## Tested
 
@@ -154,13 +172,18 @@ authentication header on every request, `nextUri` paging over several pages, the
 statements, every type above, query errors, a `401`, a `503` retried, a `nextUri` on another host
 refused, a password over plain HTTP refused, and hostile answers: pages that never end (with rows:
 the row and byte caps; without: the deadline), a page sent a byte at a time (the deadline), a page
-larger than the byte cap, each followed by its `DELETE`. The engine test
-(`crates/engine/tests/model/starburst_tests.rs`) runs Get data to refresh, the UI test the Get data
-entry; `tests/fuzz_smoke.rs` and the cargo-fuzz target `trino_pages` mutate the pages.
+larger than the byte cap, each followed by its `DELETE`; for `StarburstAad.Contents`, the bearer
+token on every request without a user, `SET ROLE` once and `X-Trino-Role` after it, the user name
+and password when there is no token, a refused or expired token (never shown), a token over plain
+HTTP refused, and an undocumented `ExtraConnectionString` key refused by name. The engine tests
+(`crates/engine/tests/model/starburst_tests.rs`) run Get data to refresh for both functions (the
+token from `source.credentials`), the UI test the Get data entry; `tests/fuzz_smoke.rs` and the cargo-fuzz target `trino_pages` mutate the pages.
 
 ## Not done
 
-A real Starburst or Trino server; the `Role` option; access tokens, Kerberos, OAuth, Microsoft
-Entra ID; named time zones in `timestamp with time zone`; the spooling protocol
-(`X-Trino-Query-Data-Encoding`); session properties and the `X-Trino-Set-*` answer headers (no
-statement BIcraft sends changes the session); the Navigator's kinds and M compared with Desktop.
+A real Starburst or Trino server; a Get data entry and a Data source settings sign-in button for
+*Starburst secured by Entra ID* (`source.navigate {kind: starburst_entra}` and `source.sign_in {kind:
+starburst}` run, the panels do not offer them yet); DirectQuery single sign-on; Kerberos, OAuth;
+`Role` compared with a real coordinator; named time zones in `timestamp with time zone`; the spooling protocol
+(`X-Trino-Query-Data-Encoding`); session properties and the other `X-Trino-Set-*` answer headers
+(no other statement BIcraft sends changes the session); the Navigator's kinds and M compared with Desktop.

@@ -42,6 +42,7 @@ pub mod pdf;
 pub mod pool;
 pub mod privacy;
 pub mod remote_sql;
+pub mod retry;
 pub mod sql_params;
 pub mod sql_text;
 pub mod stamp;
@@ -391,11 +392,17 @@ fn source_name(c: &Column) -> &str {
 /// case-insensitive), and whether another of `columns` reads it too (then it is cloned).
 fn source_of(col: &Column, columns: &[Column], names: &[&str]) -> Option<(usize, bool)> {
     let wanted = source_name(col);
-    let idx = names.iter().position(|n| *n == wanted).or_else(|| {
-        names
-            .iter()
-            .position(|n| n.to_lowercase() == wanted.to_lowercase())
-    })?;
+    // a source column named with its brackets (`Orders[id]`, a DAX query's column) is read as is
+    let whole = col.source_column.as_deref().unwrap_or(&col.name).trim();
+    let idx = names
+        .iter()
+        .position(|n| *n == whole)
+        .or_else(|| names.iter().position(|n| *n == wanted))
+        .or_else(|| {
+            names
+                .iter()
+                .position(|n| n.to_lowercase() == wanted.to_lowercase())
+        })?;
     // Two model columns may read the same source column: clone in that case.
     let shared = columns
         .iter()
@@ -645,6 +652,19 @@ mod tests {
         ];
         let t = conform(data, &cols).unwrap();
         assert_eq!(t.columns()[1].values, vec![CellValue::Text("1900-01-01".into())]);
+    }
+
+    #[test]
+    fn conform_reads_a_source_column_named_with_brackets() {
+        // a DAX query's answer names its columns `Table[Column]` (Analysis Services)
+        let data = TableData::new(vec![
+            col("id", DataType::Int64, vec![CellValue::Int(9)]),
+            col("Orders[id]", DataType::Int64, vec![CellValue::Int(1)]),
+        ])
+        .unwrap();
+        let cols = [model_col("Orders[id]", DataType::Int64, Some("Orders[id]"), None)];
+        let t = conform(data, &cols).unwrap();
+        assert_eq!(t.columns()[0].values, vec![CellValue::Int(1)]);
     }
 
     #[test]

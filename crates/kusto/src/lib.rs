@@ -5,7 +5,9 @@
 //! for Azure Data Explorer (Microsoft Learn, *Azure Data Explorer (Kusto)* connector):
 //! `AzureDataExplorer.Contents(cluster, database?, tableOrQuery?, options?)` and
 //! `AzureDataExplorer.Databases(cluster, options?)`, and their older names `Kusto.Contents` and
-//! `Kusto.Databases`, over the Kusto REST API ([`client`]), HTTPS unless the caller turns
+//! `Kusto.Databases`, and `AzureDataExplorer.KqlDatabase(cluster, database?, tableOrQuery?,
+//! options?)` for a Microsoft Fabric KQL database (its cluster the database's Query URI, Learn,
+//! *KQL Database* connector), over the Kusto REST API ([`client`]), HTTPS unless the caller turns
 //! encryption off, with a Microsoft Entra access token the caller provides (this crate never
 //! signs in by itself):
 //!
@@ -62,12 +64,16 @@ pub const TRUST_ENV: &str = "BICRAFT_KUSTO_TRUST_SERVER_CERTIFICATE";
 pub const ENCRYPT_ENV: &str = "BICRAFT_KUSTO_ENCRYPT";
 
 /// The M functions this connector runs.
-pub const FUNCTIONS: [&str; 4] = [
+pub const FUNCTIONS: [&str; 5] = [
     "AzureDataExplorer.Contents",
     "AzureDataExplorer.Databases",
     "Kusto.Contents",
     "Kusto.Databases",
+    KQL_DATABASE,
 ];
+
+/// The M function of the KQL Database connector: a Fabric KQL database, named by its Query URI.
+pub const KQL_DATABASE: &str = "AzureDataExplorer.KqlDatabase";
 
 /// The HTTPS port, the cluster's default.
 pub const DEFAULT_PORT: u16 = 443;
@@ -360,6 +366,13 @@ impl Connector for KustoConnector {
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
         let text = match args.first() {
             Some(Arg::Text(t)) => t,
+            // Learn's discovery mode finds the KQL databases through Fabric, but not the name the
+            // database's Kusto endpoint takes
+            None | Some(Arg::Null) if function == KQL_DATABASE => {
+                return Err(unsupported(format!(
+                    "{function}: give the KQL database's Query URI and its database name; bicraft does                      not run the discovery mode that lists the KQL databases of your Fabric workspaces"
+                )));
+            }
             _ => return Err(unsupported(format!("{function}: the cluster must be text"))),
         };
         let (host, port) = cluster(text).map_err(unsupported)?;
@@ -704,7 +717,18 @@ mod tests {
         ] {
             assert!(open(f, bad.clone()).is_err(), "{f} {bad:?}");
         }
-        assert!(c.handles("Kusto.Databases") && !c.handles("AzureDataExplorer.KqlDatabase"));
+        assert!(c.handles("Kusto.Databases") && !c.handles("AzureDataExplorer.Tables"));
+        assert!(
+            open(
+                KQL_DATABASE,
+                vec![t("https://x.z0.kusto.fabric.microsoft.com"), t("Shop")]
+            )
+            .is_ok()
+        );
+        for bad in [vec![], vec![Arg::Null, t("Shop")]] {
+            let e = c.open(KQL_DATABASE, &bad).err().unwrap();
+            assert!(e.message.contains("Query URI"), "{}", e.message);
+        }
         assert_eq!(key(" HTTPS://Help.Kusto.Windows.Net/ "), "help.kusto.windows.net");
         assert_eq!(key("127.0.0.1:8080"), "127.0.0.1:8080");
         assert_eq!(format!("{:?}", Token::new("secret").unwrap()), "Token(***)");

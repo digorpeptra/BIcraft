@@ -3,8 +3,9 @@
 //! `fake-server`): the account key and the access token kept in memory only, the Navigator's
 //! containers and the M it writes, a CSV blob combined into a table with `Csv.Document`, a Data
 //! Lake folder's files, load and refresh with `allow_connectors: ["azurestorage"]`, privacy levels
-//! keyed by the account whether the query names it or its URL, Data source settings, and the
-//! refusals (no credential, another connector allowed).
+//! keyed by the account whether the query names it or its URL, Data source settings, the
+//! refusals (no credential, another connector allowed), and OneLake Files over the same
+//! connector.
 
 use serde_json::{Value, json};
 
@@ -285,5 +286,255 @@ fn data_lake_with_a_token() {
             .requests
             .iter()
             .all(|r| r.authorized && r.auth == "token")
+    );
+}
+
+/// OneLake Files: `source.navigate {kind: onelake, path}` lists the folder's files over
+/// `OneLake.Contents`, its CSV files combine and load through the Azure Storage connector with
+/// the token kept for the account `onelake`, a path outside OneLake's shape is refused before
+/// any request, and Data source settings list the OneLake source.
+#[test]
+fn onelake_files_with_a_token() {
+    let sc = Script::new(
+        "onelake",
+        &key(),
+        TOKEN,
+        vec![(
+            "ws-sales".into(),
+            vec![
+                Blob::new(
+                    "Orders.Lakehouse/Files/sales.csv",
+                    b"Region,Amount\r\nNorth,10\r\nSouth,32\r\n",
+                    "text/csv",
+                ),
+                Blob::new(
+                    "Orders.Lakehouse/Tables/t/part.parquet",
+                    b"PAR1",
+                    "application/octet-stream",
+                ),
+            ],
+        )],
+    );
+    let srv = fake::start(sc).unwrap();
+    let mut s = session();
+    s.azstorage_settings = Some(AzStorageSettings {
+        encrypt: false,
+        onelake_url: srv.account_url(),
+        ..AzStorageSettings::default()
+    });
+    let e = s
+        .execute(
+            "source.navigate",
+            &json!({"kind": "onelake", "path": "/ws-sales"}),
+        )
+        .unwrap_err();
+    assert!(e.contains("names no item"), "{e}");
+    run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "azurestorage", "account": srv.account_url(), "authentication": "token", "token": TOKEN}),
+    );
+    let path = "/ws-sales/Orders.Lakehouse/Files";
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"kind": "onelake", "path": path}),
+    );
+    assert_eq!(nav["allow_connectors"], json!(["azurestorage"]), "{nav}");
+    let m = nav["items"][0]["m"].as_str().unwrap().to_string();
+    assert!(m.contains(&format!("OneLake.Contents(\"{path}\")")), "{m}");
+    assert_eq!(nav["items"][1]["kind"], "Combined", "{nav}");
+    let combined = nav["items"][1]["m"].as_str().unwrap().to_string();
+    let p = |c: &str| json!({"expression": combined, "allow_connectors": [c]});
+    assert!(s.execute("query.preview", &p("kusto")).is_err());
+    let preview = run(&mut s, "query.preview", p("azurestorage"));
+    assert_eq!(preview["rows"].as_array().map(Vec::len), Some(2), "{preview}");
+    assert!(
+        srv.seen()
+            .requests
+            .iter()
+            .all(|r| r.authorized && r.auth == "token")
+    );
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Sales", "m": combined}], "allow_connectors": ["azurestorage"]}),
+    );
+    let settings = run(&mut s, "source.settings", json!({}));
+    let found: Vec<&Value> = settings["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["functions"] == json!(["OneLake.Contents"]))
+        .collect();
+    let [source] = found.as_slice() else {
+        panic!("{settings}")
+    };
+    assert_eq!(source["kind"], "azurestorage", "{source}");
+}
+
+/// Get data › Azure Table Storage: the Navigator lists the account's tables, an item previews as
+/// PartitionKey, RowKey, Timestamp and the Content record, and loads once Content is expanded;
+/// a shared access signature, which Learn does not list for this connector, is refused.
+#[test]
+fn tables_from_get_data_to_load() {
+    let mut sc = script();
+    sc.tables = vec![
+        (
+            "Customers".into(),
+            vec![
+                json!({"PartitionKey": "eu", "RowKey": "1", "Timestamp": "2026-12-14T09:30:05Z",
+                       "Name": "Contoso", "Orders@odata.type": "Edm.Int64", "Orders": "12"}),
+                json!({"PartitionKey": "us", "RowKey": "2", "Timestamp": "2026-12-14T09:30:06Z",
+                       "Name": "Fabrikam", "Orders@odata.type": "Edm.Int64", "Orders": "30"}),
+            ],
+        ),
+        ("Orders".into(), Vec::new()),
+    ];
+    let srv = fake::start(sc).unwrap();
+    let account = srv.account_url();
+    let mut s = session();
+    run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "azurestorage", "account": account, "key": key()}),
+    );
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"kind": "azurestorage", "account": account, "service": "table"}),
+    );
+    assert_eq!(nav["service"], "table", "{nav}");
+    let items = nav["items"].as_array().unwrap();
+    let names: Vec<(&str, &str)> = items
+        .iter()
+        .filter_map(|i| Some((i["name"].as_str()?, i["kind"].as_str()?)))
+        .collect();
+    assert_eq!(names, [("Customers", "Table"), ("Orders", "Table")], "{nav}");
+    let m = items[0]["m"].as_str().unwrap().to_string();
+    assert!(m.contains(&format!("AzureStorage.Tables(\"{account}\")")), "{m}");
+    assert!(m.contains("Source{[Name=\"Customers\"]}[Data]"), "{m}");
+    let preview = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "allow_connectors": ["azurestorage"]}),
+    );
+    let columns: Vec<&str> = preview["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str().or(c.as_str()))
+        .collect();
+    assert_eq!(
+        columns,
+        ["PartitionKey", "RowKey", "Timestamp", "Content"],
+        "{preview}"
+    );
+    // the Content record expanded, as a query written in Power Query's editor does
+    let expanded = format!(
+        "let\n    T = {},\n    Expanded = Table.ExpandRecordColumn(T, \"Content\", {{\"Name\", \"Orders\"}})\nin\n    Expanded",
+        m.replace('\n', "\n    ")
+    );
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Customers", "m": expanded}], "allow_connectors": ["azurestorage"]}),
+    );
+    let dir = TempDir::new("engine-aztables-save");
+    run(&mut s, "file.save_as", json!({"path": dir.join("shop.pbip")}));
+    run(
+        &mut s,
+        "model.refresh",
+        json!({"tables": ["Customers"], "allow_connectors": ["azurestorage"]}),
+    );
+    let rows = run(&mut s, "table.rows", json!({"table": "Customers"}));
+    assert_eq!(rows["rows"].as_array().map(Vec::len), Some(2), "{rows}");
+    assert!(rows.to_string().contains("Fabrikam"), "{rows}");
+    let settings = run(&mut s, "source.settings", json!({}));
+    let source = settings["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "azurestorage")
+        .cloned()
+        .unwrap();
+    assert_eq!(source["functions"], json!(["AzureStorage.Tables"]), "{source}");
+    assert_eq!(source["credential"], "key", "{source}");
+    assert!(
+        srv.seen()
+            .requests
+            .iter()
+            .all(|r| r.table && r.authorized && r.auth == "key"),
+        "{:?}",
+        srv.seen().requests
+    );
+
+    // a shared access signature is refused for Table Storage, before any request
+    let before = srv.seen().requests.len();
+    run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "azurestorage", "account": account, "authentication": "sas", "token": "sv=2021-12-02&sig=c2lnbmF0dXJl"}),
+    );
+    let e = s
+        .execute(
+            "source.navigate",
+            &json!({"kind": "azurestorage", "account": account, "service": "table"}),
+        )
+        .unwrap_err();
+    assert!(e.contains("Azure Table Storage"), "{e}");
+    assert_eq!(srv.seen().requests.len(), before);
+    for bad in [
+        json!({"kind": "azurestorage", "account": account, "service": "queue"}),
+        json!({"kind": "azurestorage", "account": account, "service": "table", "container": "raw"}),
+        json!({"kind": "azurestorage", "url": format!("{account}/raw"), "service": "hdinsight"}),
+        json!({"kind": "sqlserver", "server": "x", "service": "table"}),
+    ] {
+        assert!(s.execute("source.navigate", &bad).is_err(), "{bad}");
+    }
+}
+
+/// Get data › Azure HDInsight (HDFS) over the cluster's storage account: the containers through
+/// `HdInsight.Containers`, a container's files through `HdInsight.Files`, anonymously.
+#[test]
+fn hdinsight_lists_the_storage_account() {
+    let mut sc = script();
+    sc.public = true;
+    let srv = fake::start(sc).unwrap();
+    let account = srv.account_url();
+    let mut s = session();
+    run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "azurestorage", "account": account, "authentication": "anonymous"}),
+    );
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"kind": "azurestorage", "account": account, "service": "hdinsight"}),
+    );
+    let m = nav["items"][1]["m"].as_str().unwrap().to_string();
+    assert!(m.contains(&format!("HdInsight.Containers(\"{account}\")")), "{m}");
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"kind": "azurestorage", "account": account, "service": "hdinsight", "container": "raw"}),
+    );
+    let combined = nav["items"][1]["m"].as_str().unwrap().to_string();
+    assert!(
+        combined.contains(&format!("HdInsight.Files(\"{account}\", \"raw\")")),
+        "{combined}"
+    );
+    let preview = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": combined, "allow_connectors": ["azurestorage"]}),
+    );
+    assert_eq!(preview["rows"].as_array().map(Vec::len), Some(2), "{preview}");
+    assert!(
+        srv.seen()
+            .requests
+            .iter()
+            .all(|r| r.auth == "anonymous" && r.authorized)
     );
 }

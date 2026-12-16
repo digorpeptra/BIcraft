@@ -30,6 +30,36 @@ fn eq(opts: &SourceOptions, actual: &str, expected: &str) {
     assert_eq!(got, Ok(vec![CellValue::Bool(true)]), "{actual} = {expected}");
 }
 
+/// An OLE DB connection string naming the ACE or Jet provider reads the file `Data Source` names
+/// as `Access.Database(File.Contents(path))` does; a statement or a password is refused.
+#[test]
+fn oledb_access_providers_read_the_file() {
+    for (file, provider) in [
+        ("items.accdb", "Microsoft.ACE.OLEDB.12.0"),
+        ("items.mdb", "Microsoft.Jet.OLEDB.4.0"),
+    ] {
+        let (_dir, opts, p) = setup(file);
+        let cs = format!("Provider={provider};Data Source=\"\"{p}\"\";Mode=Read");
+        let oledb = format!("OleDb.DataSource(\"{cs}\")");
+        let access = format!("Access.Database(File.Contents(\"{p}\"))");
+        eq(&opts, &format!("{oledb}[Name]"), &format!("{access}[Name]"));
+        let items = "{[Schema = \"\", Item = \"Items\"]}[Data]";
+        eq(&opts, &format!("{oledb}{items}"), &format!("{access}{items}"));
+        let e = super::load_m_with(&format!("OleDb.Query(\"{cs}\", \"SELECT * FROM Items\")"), &opts)
+            .unwrap_err();
+        assert!(e.to_string().contains("no SQL statement"), "{e}");
+        let e = super::load_m_with(
+            &format!("OleDb.DataSource(\"{cs};Jet OLEDB:Database Password=Hunter2\")"),
+            &opts,
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string().contains("credential") && !e.to_string().contains("Hunter2"),
+            "{e}"
+        );
+    }
+}
+
 #[test]
 fn access_database_lists_tables_and_queries_with_typed_rows() {
     for file in ["items.accdb", "items.mdb"] {

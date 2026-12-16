@@ -1,7 +1,8 @@
 //! Fuzz smoke test: mutated backend message streams must give `Err` or messages, never a panic,
 //! a hang or an unbounded allocation, read as PostgreSQL's and as Vertica's (its row
 //! descriptions in both layouts). Mirrors the `pg_messages` cargo-fuzz target
-//! (docs/fuzzing.md).
+//! (docs/fuzzing.md). IBM Netezza's messages are read as its connection reads them
+//! (`netezza_messages`).
 
 use bicraft_postgres::auth::Scram;
 use bicraft_postgres::fake::{data_row, encode, error, row_description, vertica_row_description};
@@ -145,6 +146,154 @@ fn pg_messages() {
         b"\0\0\0\x0a",
     ];
     smoke::run("pg_messages", &seeds, dict, 20000, exercise);
+}
+
+/// Reads a stream of IBM Netezza's server messages as its connection does (tag, command number,
+/// length, body; a binary row's record length after the length): each row description, record
+/// description, binary record, text row and error is decoded, never panicking or hanging.
+fn exercise_netezza(data: &[u8]) {
+    use bicraft_postgres::nz_proto as nz;
+    let mut rd = data;
+    let mut fields = Vec::new();
+    let mut desc: Option<nz::DbosDesc> = None;
+    let take = |n: usize, rd: &mut &[u8]| -> Option<Vec<u8>> {
+        let head = rd.get(..n)?.to_vec();
+        *rd = rd.get(n..).unwrap_or_default();
+        Some(head)
+    };
+    for _ in 0..10_000 {
+        let Some(tag) = take(1, &mut rd) else { break };
+        let Some(head) = take(8, &mut rd) else { break };
+        let mut len = i32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+        if tag[0] == b'Y' {
+            let Some(r) = take(4, &mut rd) else { break };
+            len = i32::from_be_bytes([r[0], r[1], r[2], r[3]]);
+        }
+        let Ok(len) = usize::try_from(len) else { break };
+        if len > 1 << 20 {
+            break;
+        }
+        let Some(body) = take(len, &mut rd) else { break };
+        match tag[0] {
+            b'T' => fields = nz::row_description(&body).unwrap_or_default(),
+            b'X' => desc = nz::dbos_description(&body).ok(),
+            b'Y' => {
+                if let Some(d) = &desc {
+                    let _ = d.values(&body);
+                }
+            }
+            b'D' => {
+                let _ = nz::text_row(&body, fields.len(), &mut |v| {
+                    if let Some(b) = v {
+                        for f in &fields {
+                            let _ = types::decode(nz::pg_type(f.type_oid), 0, b);
+                        }
+                    }
+                });
+            }
+            _ => {
+                let _ = nz::message_text(&body);
+            }
+        }
+    }
+}
+
+/// Netezza answers written with the fake Netezza server's builders: a row description, a
+/// record description and records of every type it writes, text rows, an error.
+fn netezza_seeds() -> Vec<Vec<u8>> {
+    use bicraft_postgres::fake::netezza::{self as nzfake, Col};
+    let cols: Vec<(String, Col)> = [
+        ("a", Col::Int1),
+        ("b", Col::Int2),
+        ("c", Col::Int4),
+        ("d", Col::Int8),
+        ("e", Col::Float8),
+        ("f", Col::Bool),
+        ("g", Col::Date),
+        ("h", Col::Time),
+        ("i", Col::Timestamp),
+        ("j", Col::Numeric(9, 2)),
+        ("k", Col::Numeric(18, 4)),
+        ("l", Col::Numeric(38, 6)),
+        ("m", Col::Char(3)),
+        ("n", Col::Varchar),
+        ("o", Col::NVarchar),
+    ]
+    .into_iter()
+    .map(|(n, c)| (n.to_string(), c))
+    .collect();
+    let row: Vec<Option<String>> = [
+        "-7",
+        "300",
+        "42",
+        "-9000000000",
+        "0.5",
+        "t",
+        "2026-12-02",
+        "10:20:30",
+        "2026-12-02 10:20:30.5",
+        "-12.25",
+        "12345.6789",
+        "-1234567890123456789.123456",
+        "ab",
+        "héllo",
+        "日本",
+    ]
+    .iter()
+    .map(|t| Some(t.to_string()))
+    .collect();
+    let mut s = nzfake::frame(b'T', &nzfake::row_description(&cols));
+    s.extend(nzfake::frame(b'X', &nzfake::dbos_description(&cols)));
+    s.extend(nzfake::record_message(&nzfake::record(&cols, &row)));
+    s.extend(nzfake::record_message(&nzfake::record(
+        &cols,
+        &vec![None; cols.len()],
+    )));
+    s.extend(nzfake::frame(b'D', &nzfake::text_row(&row)));
+    s.extend(nzfake::frame(b'E', b"ERROR:  no\0"));
+    s.extend(nzfake::frame(b'Z', &[]));
+    vec![s]
+}
+
+#[test]
+fn netezza_seeds_decode() {
+    use bicraft_postgres::nz_proto as nz;
+    let s = &netezza_seeds()[0];
+    exercise_netezza(s);
+    // the seed reads cleanly: the record description fits the row's, every record decodes
+    let body = |at: usize| {
+        let len = i32::from_be_bytes([s[at + 5], s[at + 6], s[at + 7], s[at + 8]]) as usize;
+        (s[at + 9..at + 9 + len].to_vec(), at + 9 + len)
+    };
+    let (t, at) = body(0);
+    let fields = nz::row_description(&t).unwrap();
+    let (x, at) = body(at);
+    let d = nz::dbos_description(&x).unwrap();
+    assert_eq!(d.fields.len(), fields.len());
+    let reclen = i32::from_be_bytes([s[at + 9], s[at + 10], s[at + 11], s[at + 12]]) as usize;
+    let values = d.values(&s[at + 13..at + 13 + reclen]).unwrap();
+    assert!(
+        values
+            .iter()
+            .all(|v| *v != bicraft_data::connect::RemoteValue::Null)
+    );
+}
+
+#[test]
+fn netezza_messages() {
+    let seeds = netezza_seeds();
+    let dict: &[&[u8]] = &[
+        b"T",
+        b"X",
+        b"Y",
+        b"D",
+        b"\xFF\xFF\xFF\xFF",
+        b"\x7F\xFF\xFF\xFF",
+        b"\0\0\x0f\xa0",
+        b"\0\0\0\x10",
+        b"\xff\xff",
+    ];
+    smoke::run("netezza_messages", &seeds, dict, 20000, exercise_netezza);
 }
 
 // ------------------------------------------------------------------------------------------------

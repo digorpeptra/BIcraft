@@ -5232,9 +5232,10 @@ function buildRendered(v, kind, ctx, pk) {
       hy += th; top = hy;
     }
   }
-  // the subtitle, under the title; an empty one shows the automatic title on charts (Desktop)
+  // the subtitle, under the title (none when the title is off); an empty one shows the
+  // automatic title on charts (Desktop)
   const subText = F.sub.text || (CHARTS.has(kind) ? autoTitle(v) : '');
-  if (F.sub.show && subText) {
+  if (F.title.show && F.sub.show && subText) {
     const sh = Math.round(F.sub.size * 1.4 + 2);
     root.append(h('div', { class: 'rst', style: Object.assign({ top: hy + 'px', padding: hpad, fontSize: rd(F.sub.size) + 'px', color: F.sub.color, textAlign: F.sub.align, height: sh + 'px', lineHeight: sh + 'px' }, F.sub.font) }, clip(subText, 300)));
     hy += sh; top = hy;

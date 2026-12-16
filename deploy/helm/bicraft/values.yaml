@@ -171,6 +171,17 @@ viewer:
     enabled: false
     existingSecret: ""
     key: token
+  # Embedding the report in another site (docs/embedding.md): the embed page
+  # /w/<workspace.id>/view/embed/ may be framed by these origins only (BICRAFT_EMBED_ORIGINS,
+  # https://host[:port], never `*`); every other page stays unframeable. Embed tokens (short-lived,
+  # one file, reader access, signed with the secret below) are issued by an owner with
+  # POST /w/<id>/view/embed-token or `bicraft-cli serve token embed`. The secret (at least 32
+  # bytes; `bicraft-cli serve token embed-secret` makes one) comes from a Secret, mounted as a file
+  # (BICRAFT_EMBED_SECRET_FILE); a new secret invalidates every token issued with the old one.
+  embed:
+    origins: []
+    existingSecret: ""
+    key: secret
 
 # Auto-recovery (docs/recovery.md): `--recovery-dir` on a volume of its own, so the edits made since
 # the last save survive an expired browser view, a closed tab and a pod restart; the server keeps one

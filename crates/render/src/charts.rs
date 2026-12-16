@@ -43,6 +43,20 @@ const MIN_INSIDE_BAR: f32 = 12.3;
 /// The size of a 100 % stacked chart's data labels in Desktop 2.160.1151.0, whatever is set.
 const PCT_LABEL_PX: f32 = 10.8;
 
+/// The gap between two segments of a stacked column or bar under a Fluent 2 base theme, in the
+/// visual's background colour: Power BI Desktop 2.161.732.0 drew 1 px of white between them
+/// (docs/render.md, "Desktop capture of the render test report").
+const STACK_GAP: f32 = 1.0;
+
+/// The gap between stacked segments in this look ([`STACK_GAP`] under Fluent 2, else none).
+fn stack_gap(ctx: &Ctx<'_>) -> f32 {
+    if ctx.fluent2 && !ctx.classic {
+        STACK_GAP
+    } else {
+        0.0
+    }
+}
+
 pub fn font(ctx: &Ctx<'_>, px: f32) -> Font {
     Font::new(&ctx.font, px)
 }
@@ -476,13 +490,10 @@ pub fn place_legend(
     if bottom { (0.0, lh) } else { (lh, 0.0) }
 }
 
-/// Legend text: #666666 in Desktop's classic look (2.158), else the theme's colour.
+/// Legend text: #666666 in Desktop's classic look (2.158) unless the theme sets
+/// `foregroundNeutralSecondary`, else the theme's colour.
 fn legend_color(ctx: &Ctx<'_>, themed: Rgb) -> Rgb {
-    if ctx.classic {
-        Rgb(0x66, 0x66, 0x66)
-    } else {
-        themed
-    }
+    ctx.classic_ink(ctx.classes.secondary, Rgb(0x66, 0x66, 0x66), themed)
 }
 
 pub(crate) fn want_legend(f: &Fmt, cd: &ChartData) -> bool {
@@ -1356,7 +1367,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             let color = if let Some(c) = own {
                 c
             } else if inside && st.background.is_none() {
-                axes::inside_color(st)
+                axes::inside_color(st, ctx.bg)
             } else {
                 st.color.unwrap_or(ctx.muted)
             };
@@ -1370,6 +1381,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                 px: lp,
             });
         };
+        let gap = stack_gap(ctx);
         for i in 0..bands.n {
             let x0 = l + bands.x(i);
             let gw = bands.bar;
@@ -1411,6 +1423,11 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                         c,
                         part,
                     );
+                    if a != 0.0 && gap > 0.0 {
+                        // the segment's base, on the one under it
+                        let gy = if x >= 0.0 { ya - gap } else { ya };
+                        cv.rect(x0, gy, gw, gap.min((ya - yb).abs()), ctx.bg, 1.0);
+                    }
                     push(j, i, x0, gw, ya, yb);
                 }
             } else {
@@ -1694,7 +1711,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             let color = if let Some(c) = own {
                 c
             } else if inside && st.background.is_none() {
-                axes::inside_color(st)
+                axes::inside_color(st, ctx.bg)
             } else {
                 st.color.unwrap_or(ctx.muted)
             };
@@ -1708,6 +1725,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                 px: lp,
             });
         };
+        let gap = stack_gap(ctx);
         for i in 0..bands.n {
             let y0 = t0 + bands.x(i);
             let gh = bands.bar;
@@ -1749,6 +1767,11 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                         c,
                         part,
                     );
+                    if a != 0.0 && gap > 0.0 {
+                        // the segment's base, on the one beside it
+                        let gx = if v >= 0.0 { xa } else { xa - gap };
+                        cv.rect(gx, y0, gap.min((xa - xb).abs()), gh, ctx.bg, 1.0);
+                    }
                     push(j, i, y0, gh, xa, xb);
                 }
             } else {
@@ -2406,7 +2429,7 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
                         color: if let Some(c) = se.lpts.get(i).copied().flatten() {
                             c
                         } else if inside {
-                            axes::inside_color(st)
+                            axes::inside_color(st, ctx.bg)
                         } else {
                             st.color.unwrap_or(ctx.muted)
                         },
@@ -2453,6 +2476,7 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
                 marker: None,
                 marker_color: None,
                 show: true,
+                curve: axes::Curve::Linear,
             });
             let y = |x: f64| if dual { yr(x) } else { yl(x) };
             let base_y = if dual {
@@ -2515,6 +2539,8 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
             }
             for sg in &segs {
                 let pts: Vec<(f32, f32)> = sg.iter().map(|p| (p.0, p.1)).collect();
+                // the line's shape (`lineChartType`), its area following it
+                let pts = axes::curve_points(&pts, ls.curve);
                 if pass == 0 && o.area {
                     let mut poly_pts = pts.clone();
                     match &se.base {
@@ -2737,28 +2763,113 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
 
 // --- waterfall, scatter (pie, donut, gauge, KPI, funnel, treemap: parts.rs) -----------------------------------------------------
 
+/// Breakdown items a waterfall shows for each category before it sums the rest into one "Other"
+/// step: the five largest contributors (Learn's waterfall chart page; `breakdown.maxBreakdowns`
+/// is not read yet).
+const WATERFALL_BREAKDOWNS: usize = 5;
+/// Most distinct breakdown items read per category (the rest join "Other").
+const MAX_BREAKDOWN_ITEMS: usize = 1000;
+
+/// A waterfall's breakdown (its `Breakdown` well): for each category, the change of each
+/// breakdown item (the value column `vcol` summed over the category's rows of that item), the
+/// largest first by size, items without a change left out, and past `max` the rest summed into
+/// one "Other" step. Empty without a breakdown column.
+fn waterfall_breakdown(
+    ds: &Dataset,
+    cd: &ChartData,
+    vcol: Option<usize>,
+    ctx: &Ctx<'_>,
+    max: usize,
+) -> Vec<Vec<(String, f64)>> {
+    let bi = ds
+        .cols
+        .iter()
+        .position(|c| c.role.eq_ignore_ascii_case("breakdown"));
+    let (Some(bi), Some(ci), Some(vi)) = (bi, cd.ci, vcol) else {
+        return Vec::new();
+    };
+    if !cd.more.is_empty() {
+        return Vec::new();
+    }
+    let bcf = ds.cols.get(bi).map(|c| c.cf());
+    let at: std::collections::HashMap<String, usize> =
+        cd.raw.iter().enumerate().map(|(i, x)| (key_of(x), i)).collect();
+    // per category: (item key, label, change) and the change of the items past the cap
+    let mut per: Vec<(Vec<(String, String, f64)>, f64)> = vec![(Vec::new(), 0.0); cd.cats.len()];
+    for r in &ds.rows {
+        let Some(i) = r.get(ci).and_then(|x| at.get(&key_of(x))) else {
+            continue;
+        };
+        let Some(x) = r.get(vi).and_then(fin).map(|x| x.clamp(-1e15, 1e15)) else {
+            continue;
+        };
+        let Some((items, over)) = per.get_mut(*i) else {
+            continue;
+        };
+        let item = r.get(bi).cloned().unwrap_or(Value::Null);
+        let k = key_of(&item);
+        if let Some(e) = items.iter_mut().find(|e| e.0 == k) {
+            e.2 += x;
+        } else if items.len() < MAX_BREAKDOWN_ITEMS {
+            let t = fmt_cell(&item, bcf.as_ref(), &ctx.loc, false);
+            items.push((k, if t.is_empty() { ctx.blank() } else { t }, x));
+        } else {
+            *over += x;
+        }
+    }
+    per.into_iter()
+        .map(|(mut items, over)| {
+            items.retain(|e| e.2 != 0.0);
+            items.sort_by(|a, b| b.2.abs().total_cmp(&a.2.abs()));
+            let rest: f64 = items.iter().skip(max).map(|e| e.2).sum::<f64>() + over;
+            let many = items.len() > max || over != 0.0;
+            let mut out: Vec<(String, f64)> = items.into_iter().take(max).map(|e| (e.1, e.2)).collect();
+            if many {
+                out.push((ctx.t("other", "Other"), rest));
+            }
+            out
+        })
+        .collect()
+}
+
 pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     let cd = chart_data(ds, ctx, Some(f), false, 60);
     let Some(se) = cd.series.first().filter(|_| !cd.cats.is_empty()) else {
         return blank_visual(cv, ctx, b, ICON_BAR);
     };
-    let mut steps: Vec<(String, f64, f64, f64, bool)> = Vec::new();
+    let parts = waterfall_breakdown(ds, &cd, se.src, ctx, WATERFALL_BREAKDOWNS);
+    // the steps (label, start, end, change, total, category), and the axis groups: a category's
+    // label under its steps (one step, or one per breakdown item), (label, first, last step)
+    let mut steps: Vec<(String, f64, f64, f64, bool, usize)> = Vec::new();
+    let mut groups: Vec<(String, usize, usize)> = Vec::new();
     let (mut run, mut lo, mut hi) = (0.0f64, 0.0f64, 0.0f64);
     for (i, c) in cd.cats.iter().enumerate() {
         let x = se.vals.get(i).copied().flatten().unwrap_or(0.0);
-        steps.push((c.clone(), run, run + x, x, false));
-        run += x;
-        lo = lo.min(run);
-        hi = hi.max(run);
+        let first = steps.len();
+        let changes = match parts.get(i).filter(|p| !p.is_empty()) {
+            Some(p) => p.clone(),
+            None => vec![(c.clone(), x)],
+        };
+        for (name, d) in changes {
+            steps.push((name, run, run + d, d, false, i));
+            run += d;
+            lo = lo.min(run);
+            hi = hi.max(run);
+        }
+        groups.push((c.clone(), first, steps.len().saturating_sub(1)));
     }
-    steps.push((ctx.t("total", "Total"), 0.0, run, run, true));
+    let total = ctx.t("total", "Total");
+    steps.push((total.clone(), 0.0, run, run, true, cd.cats.len()));
+    let last = steps.len().saturating_sub(1);
+    groups.push((total, last, last));
+    let broken = !parts.is_empty();
     let px = ctx.chart_px;
     let n = steps.len();
     // Desktop's waterfall legend: increase, decrease, total
-    let (lt, _) = if f.legend_show != Some(false) {
+    let (lt, lb) = if f.legend_show != Some(false) {
         let items = [
             (ctx.t("increase", "Increase"), ctx.good()),
-            (ctx.t("decrease", "Decrease"), BAD),
+            (ctx.t("decrease", "Decrease"), ctx.bad(BAD)),
             (ctx.t("total", "Total"), ctx.color(0)),
         ];
         place_legend(cv, ctx, f, &items, "", b)
@@ -2768,11 +2879,37 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
     use crate::axes::{self, Bands, line_h};
     let vpx = f.y.px.unwrap_or(px);
     let cpx = f.x.px.unwrap_or(px);
-    let names: Vec<String> = steps.iter().map(|s| s.0.clone()).collect();
+    let names: Vec<String> = groups.iter().map(|g| g.0.clone()).collect();
+    // a category's label is centred under its steps, and has the room up to its neighbours'
+    // centres (one step each without a breakdown); the labels lie flat when each fits its own
+    // room, else they wrap or turn to fit the smallest
+    let centre = |bands: &Bands, g: &(String, usize, usize)| (bands.mid(g.1) + bands.mid(g.2)) / 2.0;
+    let group_w = |bands: &Bands| {
+        let cs: Vec<f32> = groups.iter().map(|g| centre(bands, g)).collect();
+        let rooms: Vec<f32> = (0..cs.len())
+            .map(|k| {
+                let c = cs.get(k).copied().unwrap_or(0.0);
+                let before = k.checked_sub(1).and_then(|j| cs.get(j)).map(|p| c - p);
+                let after = cs.get(k + 1).map(|q| q - c);
+                match (before, after) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) | (None, Some(a)) => a,
+                    (None, None) => bands.step,
+                }
+            })
+            .collect();
+        let fits = names
+            .iter()
+            .zip(&rooms)
+            .all(|(t, room)| tw(ctx, t, cpx) <= room - cpx * 0.4);
+        let pick = if fits { f32::max } else { f32::min };
+        rooms.into_iter().reduce(pick).unwrap_or(bands.step)
+    };
     let t0 = lt + if f.y.show { line_h(vpx) / 2.0 + 2.5 } else { 4.0 };
-    let ch = (b.h - lt).max(1.0);
+    // the legend keeps its own band, above or under the plot and its category labels
+    let ch = (b.h - lt - lb).max(1.0);
     let ip = axes::inner_pad(f);
-    let mut bb = b.h - 22.5;
+    let mut bb = b.h - lb - 22.5;
     let mut tk = axes::scale(lo, hi, bb - t0, true, vpx, Some(&f.y));
     let mut tl: Vec<String>;
     let mut l = 0.0f32;
@@ -2794,8 +2931,8 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         bands = Bands::new(n, r - l, ip, 0.0);
         let c =
             f.x.show
-                .then(|| axes::cat_labels(ctx, &names, bands.step, cpx, ch, f));
-        bb = b.h - c.as_ref().map_or(4.0, |c| c.h);
+                .then(|| axes::cat_labels(ctx, &names, group_w(&bands), cpx, ch, f));
+        bb = b.h - lb - c.as_ref().map_or(4.0, |c| c.h);
         cl = c;
         tk = axes::scale(lo, hi, bb - t0, true, vpx, Some(&f.y));
     }
@@ -2828,14 +2965,20 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         }
     }
     let gw = bands.bar;
-    for (i, (_, a, e, x, total)) in steps.iter().enumerate() {
+    let bname = ds
+        .cols
+        .iter()
+        .find(|c| c.role.eq_ignore_ascii_case("breakdown"))
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
+    for (i, (name, a, e, x, total, cat)) in steps.iter().enumerate() {
         let (ya, yb) = (y(*a), y(*e));
         let c = if *total {
             ctx.color(0)
         } else if *x >= 0.0 {
             ctx.good()
         } else {
-            BAD
+            ctx.bad(BAD)
         };
         let x0 = l + bands.x(i);
         let (top, hh) = (ya.min(yb), (ya - yb).abs().max(0.5));
@@ -2843,7 +2986,7 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         let pt = if *total {
             Vec::new()
         } else {
-            crate::hits::cd_point(&cd, Some(i), None)
+            crate::hits::cd_point(&cd, Some(*cat), None)
         };
         cv.rect(x0, top, gw, hh, c, ctx.ix.alpha(&pt));
         if !*total && ctx.ix.on() {
@@ -2853,10 +2996,20 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
                 w: gw,
                 h: hh,
             };
-            cv.hit(
-                ctx.ix
-                    .hit(shape, ctx.ix.select(&pt), crate::hits::cd_tip(&cd, i, 0, ctx)),
-            );
+            // a breakdown step's tip: its category, its item and its change
+            let tip = if broken {
+                vec![
+                    (
+                        cd.cat_name.clone(),
+                        cd.cats.get(*cat).cloned().unwrap_or_default(),
+                    ),
+                    (bname.clone(), name.clone()),
+                    (se.name.clone(), crate::hits::cell(&Value::from(*x), &se.col, ctx)),
+                ]
+            } else {
+                crate::hits::cd_tip(&cd, *cat, 0, ctx)
+            };
+            cv.hit(ctx.ix.hit(shape, ctx.ix.select(&pt), tip));
         }
         // connector from this bar's start to the next bar's end, at this bar's end
         if i + 1 < n {
@@ -2864,15 +3017,17 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         }
     }
     if let Some(cl) = &cl {
+        // each category's label centred under its steps
+        let mid = |g: usize| groups.get(g).map_or(0.0, |g| l + centre(&bands, g));
         axes::draw_cat_labels(
             cv,
             ctx,
             cl,
             &names,
-            n,
-            bands.step,
+            groups.len(),
+            group_w(&bands),
             f.x.color.unwrap_or(ctx.muted),
-            &|i| l + bands.mid(i),
+            &mid,
             bb,
         );
     }
@@ -2984,7 +3139,10 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     let tkx = crate::axes::scale(xlo, xhi, b.w - xpx - l, false, xpx, Some(&f.x));
     let xcol = cols.get(xi).map(|c| c.cf());
     let fx = crate::fmt::axis_fmt_units(tkx.lo, tkx.hi, tkx.step, xcol.as_ref(), &ctx.loc, f.x.units);
-    let r = b.w - xpx;
+    // the plot ends a label's size before the visual's right edge, or half the last X label's
+    // width when that is wider, so the label centred under the end stays whole
+    let last = tkx.ticks.last().map_or(0.0, |t| tw(ctx, &fx(*t), xpx));
+    let r = b.w - xpx.max(last / 2.0 + 1.0);
     if r - l < 8.0 || bb - t0 < 8.0 {
         return;
     }

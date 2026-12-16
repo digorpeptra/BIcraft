@@ -23,12 +23,22 @@
 //! connector), Redshift's catalog view, SQL dialect ([`sql::select_redshift`]) and text-format
 //! results, port 5439 by default, no foreign keys.
 //!
+//! Azure HorizonDB's `AzureHorizonDB.Database(server, database, [CommandTimeout])` (Microsoft
+//! Learn's Azure HorizonDB Database connector) runs as `PostgreSQL.Database` does, over TLS only
+//! and with no native query: HorizonDB is PostgreSQL-compatible and requires TLS 1.2 or later.
+//!
 //! [`PostgresConnector::vertica`] runs Vertica's `Vertica.Database(server, database, options)`
 //! (`allow_connectors: ["vertica"]`) over Vertica's derivative of the protocol: its own startup
 //! message, a SHA-512 or MD5 hashed password, its own row descriptions and type ids, simple
 //! queries only (values in text format), port 5433 by default. Navigation by schema then table
 //! or view (`Name`, `Kind`), Vertica's catalogue ([`sql::VERTICA_OBJECTS`]) and dialect
 //! ([`sql::select_vertica`]); no native query, no foreign keys, sorts not folded.
+//!
+//! [`netezza::NetezzaConnector`] runs IBM Netezza's `Netezza.Database(server, database, options)`
+//! (`allow_connectors: ["netezza"]`) over Netezza's own protocol ([`nz_proto`]): its handshake,
+//! TLS, an MD5 or SHA-256 hashed password, text rows and binary records; port 5480 by default.
+//! Navigation flat or by schema, Netezza's catalogue views and dialect ([`sql::select_netezza`]);
+//! columns, filters and row limits fold; no native query.
 //!
 //! Network access goes only to the server the query names. The credentials come from a
 //! [`CredentialProvider`] the caller supplies, asked when the first connection opens; they are
@@ -45,6 +55,9 @@
 
 pub mod auth;
 mod conn;
+pub mod netezza;
+mod nz_conn;
+pub mod nz_proto;
 pub mod proto;
 pub mod server;
 pub mod sql;
@@ -118,6 +131,9 @@ pub const AZURE_FUNCTION: &str = "AzurePostgreSQL.Database";
 /// The M function of Power Query's Amazon Redshift connector (Microsoft Learn, "Amazon
 /// Redshift"), run over the same protocol, encrypted only.
 pub const REDSHIFT_FUNCTION: &str = "AmazonRedshift.Database";
+/// The M function of Power Query's Azure HorizonDB Database connector (Microsoft Learn, "Azure
+/// HorizonDB Database"), run the same way over an encrypted connection only.
+pub const HORIZONDB_FUNCTION: &str = "AzureHorizonDB.Database";
 /// The M function of Power Query's Vertica connector (Microsoft Learn, "Vertica database"),
 /// run by [`PostgresConnector::vertica`].
 pub const VERTICA_FUNCTION: &str = "Vertica.Database";
@@ -341,7 +357,10 @@ impl Connector for PostgresConnector {
         if self.vertica {
             return function == VERTICA_FUNCTION;
         }
-        function == FUNCTION || function == AZURE_FUNCTION || function == REDSHIFT_FUNCTION
+        function == FUNCTION
+            || function == AZURE_FUNCTION
+            || function == REDSHIFT_FUNCTION
+            || function == HORIZONDB_FUNCTION
     }
 
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
@@ -366,6 +385,20 @@ impl Connector for PostgresConnector {
                 format!(
                     "PostgreSQL: `{}` is an Amazon Redshift server, which bicraft reaches over encrypted \
                      connections only; it does not connect to it without TLS (unset {ENCRYPT_ENV}=0)",
+                    server.host
+                ),
+            ));
+        }
+        // Azure HorizonDB requires TLS on every connection (Microsoft Learn, "TLS in Azure
+        // HorizonDB")
+        let horizondb = function == HORIZONDB_FUNCTION;
+        if !self.settings.encrypt && (horizondb || server::is_horizondb(&server.host)) {
+            return Err(ConnectError::new(
+                ConnectErrorKind::Network,
+                format!(
+                    "PostgreSQL: `{}` is an Azure HorizonDB server, which takes encrypted \
+                     connections only; bicraft does not connect to it without TLS (unset \
+                     {ENCRYPT_ENV}=0)",
                     server.host
                 ),
             ));
@@ -408,6 +441,17 @@ impl Connector for PostgresConnector {
                         (n, _) if redshift => {
                             return Err(unsupported(format!(
                                 "{function}: option `{n}` is not supported by bicraft"
+                            )));
+                        }
+                        // Azure HorizonDB's only option (Learn) is the command timeout: no native
+                        // query, no relationship columns
+                        ("CommandTimeout", v) if horizondb => {
+                            settings.command_timeout = bicraft_data::wire::duration(function, name, v)?
+                        }
+                        (n, _) if horizondb => {
+                            return Err(unsupported(format!(
+                                "{function}: option `{n}` is not supported (Azure HorizonDB \
+                                 Database takes CommandTimeout only)"
                             )));
                         }
                         ("Query", Arg::Text(q)) => query = Some(q.clone()),
@@ -1023,6 +1067,20 @@ mod tests {
             assert!(rs(vec![bad]).is_err());
         }
         assert!(c.handles(REDSHIFT_FUNCTION));
+        // Azure HorizonDB's one documented option, the command timeout, passes; PostgreSQL's
+        // native query and relationship options are refused
+        let hz = |o: Vec<(&str, Arg)>| {
+            c.open(HORIZONDB_FUNCTION, &[t("srv"), t("db"), rec(o)])
+                .map(|_| ())
+        };
+        assert!(hz(vec![("CommandTimeout", Arg::Duration(60_000))]).is_ok());
+        for bad in [
+            ("Query", t("select 1")),
+            ("CreateNavigationProperties", Arg::Logical(false)),
+        ] {
+            assert!(hz(vec![bad]).is_err());
+        }
+        assert!(c.handles(HORIZONDB_FUNCTION));
         assert_eq!(format!("{:?}", Password::new("secret")), "Password(***)");
     }
 }

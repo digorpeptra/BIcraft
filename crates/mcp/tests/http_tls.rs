@@ -447,15 +447,14 @@ fn a_replaced_certificate_serves_new_connections_without_a_restart() {
     until("a new connection sees the new certificate", &lines, &|| {
         connect_any(addr).1 == b
     });
-    assert!(
+    // the server logs the reload just after it swaps the certificate, so wait for the line too
+    until("the reload is logged", &lines, &|| {
         lines
             .lock()
             .unwrap()
             .iter()
-            .any(|l| l.contains("certificate files changed")),
-        "{:?}",
-        lines.lock().unwrap()
-    );
+            .any(|l| l.contains("certificate files changed"))
+    });
     // the connection opened before keeps its own session
     open.write_all(&list_bytes(&[])).unwrap();
     open.flush().unwrap();

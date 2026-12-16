@@ -209,7 +209,9 @@ fn an_image_file_becomes_a_data_url_and_is_saved_with_the_rule() {
         0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89,
     ];
     let mut h = app("en-US");
-    h.state_mut().shell.pick_image = Some(Box::new(|_| Some(Ok(("dot.png".into(), PNG.to_vec())))));
+    h.state_mut().shell.pick_image = Some(Box::new(|_, slot| {
+        *slot.borrow_mut() = Some(Some(Ok(("dot.png".into(), PNG.to_vec()))));
+    }));
     open(&mut h);
     h.get_by_label("Rule 1: image URL");
     h.get_by_label("Rule 1: choose an image file").click();

@@ -123,7 +123,9 @@ others show only their nodes' tables; `diagram.add`, `diagram.rename`, `diagram.
   `styles` (the `visualStyles` objects the Customize theme dialog edits: `*` `background`,
   `border`, `visualHeader`, `visualTooltip`; `page` `outspace`, `background`, `outspacePane`,
   `filterCard.Available`, `filterCard.Applied`; plain values, colours as `#RRGGBB`) only when
-  not empty.
+  not empty. `fluent2: true` when the base theme is Desktop's Fluent 2 theme (`Fluent2-…`): the
+  renderer then draws tables and list slicers with that theme's geometry
+  ([render.md](render.md#line-shapes-tables-and-slicers-2026-12-15)).
 - `sort` (a visual whose `query.sortDefinition` BIcraft reads; absent otherwise): its sort fields
   in order, `field` in `visual.set_sort`'s syntax (`"Table[Column]"`, `"[Measure]"`,
   `"Sum(Table[Column])"`), what the visual header's Sort axis menu checks
@@ -438,8 +440,8 @@ per row. `r` indexes `rows`, `c` `columns`.
   the parameter's `SELECTEDVALUE` default, [formats/parameters.md](formats/parameters.md)); `selected` / `inverted` / `range` from
   the selection (an `In`, a `Not(In)`, an `=` comparison, other comparisons); `search` and
   `match` from a `Contains` / `StartsWith` / `EndsWith` selection (a text slicer's typed text),
-  else from `objects.general.selfFilter` (the search box); `single_select`, `select_all` from
-  `objects.selection`. The displayed range: `objects.data` `numericStart`/`numericEnd` (numbers)
+  else from `objects.general.selfFilter` (the search box); `single_select`, `select_all` and
+  `strict_single` (single select, `strictSingleSelect`) from `objects.selection`. The displayed range: `objects.data` `numericStart`/`numericEnd` (numbers)
   or `startDate`/`endDate` (dates) win over the filter's bounds, as Desktop shows them (it shows
   the full domain for a filter-only range). A strict filter bound on a date becomes the last
   (first) included day — `< 2025-10-01` gives `to: "2025-09-30"` —; on a number it stays and
@@ -1340,7 +1342,10 @@ states agree too (171 / 171).
   do (text without case, numbers by value; `null` is the blank item). Literals follow the model
   column's type (`'text'`, `12L`, `2.5D`, `2.5M`, `datetime'...'`). Not in the corpus, kept from
   the format pane's names: single select (`objects.selection.strictSingleSelect: true`) always
-  selects the one item; "Multi-select with Ctrl" off (`objects.selection.singleSelect: false`)
+  selects the one item, and with nothing selected (nothing saved, nothing clicked, or cleared)
+  it selects the first item it lists, after its own filters, which filters the page as a click
+  would (Desktop 2.161.732.0, [render.md](render.md#titles-line-width-action-buttons-and-single-select-2026-12-15-desktop-21617320));
+  that item is a viewing state, never written to the report; "Multi-select with Ctrl" off (`objects.selection.singleSelect: false`)
   makes a plain click toggle.
 - *Synced slicers* (rule 6). A click on a slicer of a sync group (`visual.syncGroup.groupName`,
   unless `filterChanges` is off) gives the same selection to every slicer of the group, on every

@@ -1,15 +1,18 @@
 //! A scripted Azure Storage server on 127.0.0.1 for tests (feature `fake-server`), addressed in
 //! path style (`http://127.0.0.1:<port>/<account>`, as the storage emulator is): it answers the
-//! Blob service's *List Containers*, *List Blobs* and *Get Blob*, and the Data Lake service's
-//! *Path - List* (`resource=filesystem`) and file reads, from an in-memory account, in pages of
-//! the script's size. It checks each request's authorization as the service does: a Shared Key
-//! signature recomputed here from the request it received (its own canonicalization, so a bug
-//! of the client's signer is not repeated), a bearer token, the script's shared access signature
+//! Blob service's *List Containers*, *List Blobs* and *Get Blob*, the Data Lake service's
+//! *Path - List* (`resource=filesystem`, with `creationTime` as a Windows file time) and file
+//! reads, and the Table service's *Query Tables* and *Query Entities* (JSON, minimal metadata,
+//! continued by `x-ms-continuation-NextTableName` / `-NextPartitionKey` / `-NextRowKey`), from
+//! an in-memory account, in pages of the script's size. It checks each request's authorization
+//! as the service does: a Shared Key signature recomputed here from the request it received (its
+//! own canonicalization, the Table service's string for a Table request, so a bug of the
+//! client's signer is not repeated), a bearer token, the script's shared access signature
 //! (each of its parameters in the query string as given, no `Authorization` header), or none
 //! when the script allows anonymous reads; it answers HTTP 403 `AuthenticationFailed` otherwise. Hostile modes send a
 //! listing that never ends, a blob whose announced length is huge, a marker that never changes,
-//! or a body that is not XML. Written for these tests from Microsoft Learn's REST API pages; no
-//! real account is involved.
+//! a body that is not XML, or an error that echoes the request's credential. Written for these
+//! tests from Microsoft Learn's REST API pages; no real account is involved.
 //!
 //! Role: serve connector (test)
 
@@ -50,6 +53,8 @@ pub enum Hostile {
     SameMarker,
     /// Listings are not XML or JSON.
     Garbage,
+    /// Every request is answered HTTP 400 with its `Authorization` header in the message.
+    EchoAuth,
 }
 
 /// The server's account and how it answers.
@@ -65,6 +70,9 @@ pub struct Script {
     /// The shared access signature accepted (`sv=…&sig=…`); `None`: none is.
     pub sas: Option<String>,
     pub containers: Vec<(String, Vec<Blob>)>,
+    /// The Table service's tables: each a name and its entities as the service writes them in
+    /// JSON (annotations included), with `PartitionKey` and `RowKey`.
+    pub tables: Vec<(String, Vec<serde_json::Value>)>,
     /// Items per listing page.
     pub page_size: usize,
     pub hostile: Option<Hostile>,
@@ -79,6 +87,7 @@ impl Script {
             public: false,
             sas: None,
             containers,
+            tables: Vec::new(),
             page_size: 5000,
             hostile: None,
         }
@@ -95,6 +104,8 @@ pub struct Request {
     /// `key`, `token`, `sas` or `anonymous`: what the request carried.
     pub auth: String,
     pub authorized: bool,
+    /// A Table service request (it sent `DataServiceVersion`).
+    pub table: bool,
 }
 
 /// What the server saw.
@@ -181,6 +192,25 @@ fn expected_string(account: &str, raw_path: &str, raw_query: &str, headers: &[(S
     s
 }
 
+/// The Table service's Shared Key string to sign of a GET, from what was received: the verb, empty
+/// `Content-MD5` and `Content-Type`, the date (`x-ms-date`, else `Date`), the resource and only
+/// its `comp` parameter.
+fn expected_table_string(
+    account: &str,
+    raw_path: &str,
+    raw_query: &str,
+    headers: &[(String, String)],
+) -> String {
+    let header = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+    let date = header("x-ms-date").or_else(|| header("date")).unwrap_or("");
+    let comp = raw_query
+        .split('&')
+        .find_map(|p| p.strip_prefix("comp="))
+        .map(|c| format!("?comp={}", decode(c)))
+        .unwrap_or_default();
+    format!("GET\n\n\n{date}\n/{account}{raw_path}{comp}")
+}
+
 fn authorized(
     script: &Script,
     raw_path: &str,
@@ -215,7 +245,12 @@ fn authorized(
     let Ok(key) = base64::engine::general_purpose::STANDARD.decode(&script.key) else {
         return ("key".into(), false);
     };
-    let sts = expected_string(&script.account, raw_path, raw_query, headers);
+    let table = headers.iter().any(|(n, _)| n == "dataserviceversion");
+    let sts = if table {
+        expected_table_string(&script.account, raw_path, raw_query, headers)
+    } else {
+        expected_string(&script.account, raw_path, raw_query, headers)
+    };
     let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
     let want =
         base64::engine::general_purpose::STANDARD.encode(ring::hmac::sign(&k, sts.as_bytes()).as_ref());
@@ -255,18 +290,42 @@ fn serve(conn: TcpStream, script: &Script, seen: &Mutex<Seen>) -> std::io::Resul
                 (decode(n), decode(v))
             })
             .collect();
+        let table = headers.iter().any(|(n, _)| n == "dataserviceversion");
         let req = Request {
             path,
             query,
             auth,
             authorized: ok,
+            table,
         };
         match seen.lock() {
             Ok(mut s) => s.requests.push(req.clone()),
             Err(p) => p.into_inner().requests.push(req.clone()),
         }
-        let keep = if ok {
+        let keep = if script.hostile == Some(Hostile::EchoAuth) {
+            let echoed = headers
+                .iter()
+                .find(|(n, _)| n == "authorization")
+                .map_or("", |(_, v)| v.as_str());
+            let body = format!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><Error><Code>InvalidHeaderValue</Code>\
+                 <Message>Unexpected authorization {}</Message></Error>",
+                xml_escape(echoed)
+            );
+            send(&mut out, 400, "application/xml", body.as_bytes(), &[])?
+        } else if ok && table {
+            table_answer(&mut out, script, &req)?
+        } else if ok {
             answer(&mut out, script, &req)?
+        } else if table {
+            let body = r#"{"odata.error":{"code":"AuthenticationFailed","message":{"lang":"en-US","value":"Server failed to authenticate the request."}}}"#;
+            send(
+                &mut out,
+                403,
+                "application/json",
+                body.as_bytes(),
+                &[("x-ms-error-code", "AuthenticationFailed".into())],
+            )?
         } else {
             let body = "<?xml version=\"1.0\" encoding=\"utf-8\"?><Error><Code>AuthenticationFailed</Code>\
                         <Message>Server failed to authenticate the request.</Message></Error>";
@@ -320,6 +379,8 @@ fn xml_escape(t: &str) -> String {
 
 const MODIFIED: &str = "Mon, 14 Dec 2026 09:30:05 GMT";
 const CREATED: &str = "Sun, 13 Dec 2026 08:00:00 GMT";
+/// [`CREATED`] as a Windows file time (100-nanosecond intervals since 1601-01-01 UTC).
+const CREATED_FILE_TIME: &str = "134416224000000000";
 
 /// One page of `items` from the marker `marker` (an index): the page and the next marker.
 fn page<T: Clone>(items: &[T], marker: Option<&str>, size: usize) -> (Vec<T>, Option<String>) {
@@ -438,9 +499,9 @@ fn answer(out: &mut TcpStream, script: &Script, req: &Request) -> std::io::Resul
                 .iter()
                 .map(|(n, d, len)| {
                     if *d {
-                        json!({"name": n, "isDirectory": "true", "lastModified": MODIFIED, "contentLength": "0"})
+                        json!({"name": n, "isDirectory": "true", "lastModified": MODIFIED, "contentLength": "0", "creationTime": "0"})
                     } else {
-                        json!({"name": n, "lastModified": MODIFIED, "contentLength": len.to_string()})
+                        json!({"name": n, "lastModified": MODIFIED, "contentLength": len.to_string(), "creationTime": CREATED_FILE_TIME})
                     }
                 })
                 .collect();
@@ -478,4 +539,92 @@ fn answer(out: &mut TcpStream, script: &Script, req: &Request) -> std::io::Resul
             &[],
         ),
     }
+}
+
+/// The answer to an authorized Table service request: `/Tables` or `/<table>()`.
+fn table_answer(out: &mut TcpStream, script: &Script, req: &Request) -> std::io::Result<bool> {
+    let q = |n: &str| req.query.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+    match script.hostile {
+        Some(Hostile::Endless) => {
+            out.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")?;
+            out.write_all(b"{\"value\":[")?;
+            let block = "{\"TableName\":\"x\"},".repeat(256);
+            while out.write_all(block.as_bytes()).is_ok() {}
+            return Ok(false);
+        }
+        Some(Hostile::Garbage) => return send(out, 200, "application/json", b"\x00\x01 not json", &[]),
+        _ => {}
+    }
+    let same = script.hostile == Some(Hostile::SameMarker);
+    let ctype = "application/json;odata=minimalmetadata;streaming=true;charset=utf-8";
+    let not_found = |out: &mut TcpStream| {
+        let body = r#"{"odata.error":{"code":"TableNotFound","message":{"lang":"en-US","value":"The table specified does not exist."}}}"#;
+        send(
+            out,
+            404,
+            "application/json",
+            body.as_bytes(),
+            &[("x-ms-error-code", "TableNotFound".into())],
+        )
+    };
+    let path = req.path.trim_start_matches('/');
+    if path == "Tables" {
+        let names: Vec<&str> = script.tables.iter().map(|(n, _)| n.as_str()).collect();
+        let start = q("NextTableName")
+            .and_then(|n| names.iter().position(|t| *t == n))
+            .unwrap_or(0);
+        let end = start.saturating_add(script.page_size.max(1)).min(names.len());
+        let page: Vec<serde_json::Value> = names
+            .get(start..end)
+            .unwrap_or(&[])
+            .iter()
+            .map(|n| json!({"TableName": n}))
+            .collect();
+        let next = if same {
+            names.first().map(|n| n.to_string())
+        } else {
+            names.get(end).map(|n| n.to_string())
+        };
+        let body = json!({"odata.metadata": "http://127.0.0.1/$metadata#Tables", "value": page}).to_string();
+        let extra: Vec<(&str, String)> = next
+            .map(|n| ("x-ms-continuation-NextTableName", n))
+            .into_iter()
+            .collect();
+        return send(out, 200, ctype, body.as_bytes(), &extra);
+    }
+    let Some(name) = path.strip_suffix("()") else {
+        return not_found(out);
+    };
+    let Some((_, entities)) = script.tables.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) else {
+        return not_found(out);
+    };
+    let key =
+        |e: &serde_json::Value, k: &str| e.get(k).and_then(serde_json::Value::as_str).map(str::to_string);
+    let start = match (q("NextPartitionKey"), q("NextRowKey")) {
+        (Some(pk), rk) => entities
+            .iter()
+            .position(|e| {
+                key(e, "PartitionKey").as_deref() == Some(pk)
+                    && (rk.is_none() || key(e, "RowKey").as_deref() == rk)
+            })
+            .unwrap_or(entities.len()),
+        _ => 0,
+    };
+    let end = start.saturating_add(script.page_size.max(1)).min(entities.len());
+    let page = entities.get(start..end).unwrap_or(&[]).to_vec();
+    let following = if same { entities.first() } else { entities.get(end) };
+    let mut extra: Vec<(&str, String)> = Vec::new();
+    if let Some(e) = following {
+        extra.push((
+            "x-ms-continuation-NextPartitionKey",
+            key(e, "PartitionKey").unwrap_or_default(),
+        ));
+        extra.push((
+            "x-ms-continuation-NextRowKey",
+            key(e, "RowKey").unwrap_or_default(),
+        ));
+    }
+    let body =
+        json!({"odata.metadata": format!("http://127.0.0.1/$metadata#{name}"), "value": page}).to_string();
+    send(out, 200, ctype, body.as_bytes(), &extra)
 }

@@ -333,11 +333,11 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
             value,
             lpx: pt(lo, dl),
             vpx: pt(vo, dv),
-            lcolor: Rgb::from_value(get(lo, "color")).unwrap_or(if ctx.classic {
-                Rgb(0x66, 0x66, 0x66)
-            } else {
-                ctx.muted
-            }),
+            lcolor: Rgb::from_value(get(lo, "color")).unwrap_or(ctx.classic_ink(
+                ctx.classes.category(),
+                Rgb(0x66, 0x66, 0x66),
+                ctx.muted,
+            )),
             vcolor: Rgb::from_value(get(vo, "color")).unwrap_or(ctx.fg),
             vweight: if get(vo, "bold").as_bool() == Some(false) {
                 400
@@ -576,11 +576,7 @@ pub fn multi_row_body(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
     let card_h = head + (item_rows - 1) as f32 * 41.3 + 16.0 + 40.7;
     let first = if ti.is_some() { 13.3 } else { 11.0 };
     let total = rows.len().min(200) as f32 * card_h;
-    let label_c = if ctx.classic {
-        Rgb(0xa6, 0xa6, 0xa6)
-    } else {
-        ctx.muted
-    };
+    let label_c = ctx.classic_ink(ctx.classes.category(), Rgb(0xa6, 0xa6, 0xa6), ctx.muted);
     let bar_c = ctx.fg.mix(ctx.bg, 0.6);
     let overflow = total - 30.0 > b.h;
     let w_text = if overflow { b.w - 10.0 } else { b.w };
@@ -1287,6 +1283,7 @@ pub fn nav_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>, page_name: &st
         ctx,
         &items,
         Some(page_name),
+        ctx.fluent2 && !ctx.classic,
         crate::states::nav_item(v, ctx),
         |key| serde_json::json!({"action": "page", "page": key, "visual": visual}),
     );
@@ -1344,6 +1341,7 @@ pub fn bookmark_nav_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>, page_
         ctx,
         &items,
         selected,
+        false,
         crate::states::nav_item(v, ctx),
         |key| {
             if allow_deselect && current.as_deref() == Some(key) {
@@ -1361,10 +1359,26 @@ pub fn bookmark_nav_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>, page_
     );
 }
 
+/// A page navigator's buttons under a Fluent 2 base theme, where its styles set nothing, as Power
+/// BI Desktop 2.161.732.0 drew them in the Fluent 2 theme and in a dark theme over it: each page a
+/// button filled with the theme's background, a 1 px #D1D1D1 outline and 14 px regular text in
+/// the theme's foreground; the current page filled with the first data colour darkened by 40 %
+/// (#118DFF gives #0A5599) and its text in the theme's background; no accent bar (docs/render.md,
+/// "Desktop capture of the render test report"). (property, default state, selected state).
+fn fluent2_nav(ctx: &Ctx<'_>) -> [(&'static str, Rgb, Rgb); 3] {
+    let outline = Rgb(0xd1, 0xd1, 0xd1);
+    [
+        ("fill", ctx.bg, ctx.color(0).mix(Rgb(0, 0, 0), 0.4)),
+        ("outline", outline, outline),
+        ("font_color", ctx.fg, ctx.bg),
+    ]
+}
+
 /// The buttons of a navigator: in a row (`horizontal`), a column (`vertical`) or a grid of
 /// `columns` (`navigator.orientation`; not set: a column when the box is much taller than wide,
 /// else a row), `selected` highlighted, the one under the pointer (`hot`: its key, pressed) in
-/// its hover or press state, each a hit sending `action(key)`.
+/// its hover or press state, each a hit sending `action(key)`. `fluent`: a page navigator under a
+/// Fluent 2 base theme, whose buttons default to Desktop's look of it ([`fluent2_nav`]).
 #[allow(clippy::too_many_arguments)]
 fn nav_buttons(
     cv: &mut Canvas,
@@ -1373,6 +1387,7 @@ fn nav_buttons(
     ctx: &Ctx<'_>,
     items: &[(String, String)],
     selected: Option<&str>,
+    fluent: bool,
     hot: Option<(&str, bool)>,
     action: impl Fn(&str) -> Value,
 ) {
@@ -1415,7 +1430,19 @@ fn nav_buttons(
             }));
         }
         let on = selected == Some(key.as_str());
-        let st = NavStyle::of(styles, on, hot.filter(|(k, _)| *k == key).map(|(_, p)| p));
+        let mut st = NavStyle::of(styles, on, hot.filter(|(k, _)| *k == key).map(|(_, p)| p));
+        if fluent {
+            for (k, normal, picked) in fluent2_nav(ctx) {
+                let c = if on { picked } else { normal };
+                let hex = format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2);
+                st.m.entry(k).or_insert(hex.into());
+            }
+            st.m.entry("outline_weight").or_insert(1.into());
+            // 14 px
+            st.m.entry("font_size").or_insert(10.5.into());
+            st.m.entry("bold").or_insert(false.into());
+            st.m.entry("show_accent").or_insert(false.into());
+        }
         let show_outline = st.flag("show_outline").unwrap_or(st.has("outline"));
         let ow = if show_outline {
             clampf(st.num("outline_weight").unwrap_or(1.0), 0.0, 20.0)
@@ -1472,7 +1499,6 @@ fn nav_buttons(
         let f = font(ctx, size)
             .weight(if bold { 600 } else { 400 })
             .italic(st.flag("italic") == Some(true));
-        let t = ctx.fonts.fit(&f, label, bw - 12.0);
         let color = Rgb::from_value(st.get("font_color")).unwrap_or(if on { ctx.accent } else { ctx.fg });
         // the text's alignment in its button (`text.horizontalAlignment`), 6 px in
         let (tx, anchor) = match st.text("align") {
@@ -1480,8 +1506,34 @@ fn nav_buttons(
             "right" => (x + bw - 6.0, Anchor::End),
             _ => (x + bw / 2.0, Anchor::Middle),
         };
-        line_text(cv, ctx, &t, f, color, tx, y + bh / 2.0, anchor);
+        // a Fluent 2 page navigator wraps a long label onto two lines, then cuts it with "…"
+        // (Desktop 2.161.732.0, docs/render.md "Desktop capture of the render test report");
+        // otherwise one line, cut
+        let lines = if fluent {
+            nav_lines(ctx, &f, label, bw - 12.0, bh)
+        } else {
+            vec![ctx.fonts.fit(&f, label, bw - 12.0)]
+        };
+        let lh = crate::axes::line_h(size);
+        let top = y + bh / 2.0 - lh * (lines.len() as f32 - 1.0) / 2.0;
+        for (k, t) in lines.iter().enumerate() {
+            line_text(cv, ctx, t, f.clone(), color, tx, top + lh * k as f32, anchor);
+        }
     }
+}
+
+/// A navigator label in lines of at most `w` px: as many words as fit on the first, the rest
+/// on a second line cut with "…" when it is still too long; one line when the button is not
+/// two lines high.
+fn nav_lines(ctx: &Ctx<'_>, f: &Font, label: &str, w: f32, h: f32) -> Vec<String> {
+    let w = w.max(1.0);
+    let lines = crate::keyinf::wrap(ctx, f, label, w);
+    if lines.len() < 2 || crate::axes::line_h(f.size) * 2.0 > h {
+        return vec![ctx.fonts.fit(f, label, w)];
+    }
+    let first = ctx.fonts.fit(f, lines.first().map_or("", String::as_str), w);
+    let rest = lines.get(1..).unwrap_or_default().join(" ");
+    vec![first, ctx.fonts.fit(f, &rest, w)]
 }
 
 /// The outline of a navigator button at (`x`, `y`), `w` × `h`: its tile shape (`shape.tile`,

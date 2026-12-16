@@ -1,8 +1,11 @@
-//! Sign-in to data sources with an organizational account (G46, G68, G69): `source.sign_in` and
-//! `source.sign_out`, and the access tokens the SQL Server, Azure Data Explorer, Azure Storage,
-//! Web, OData and SharePoint connectors send. See docs/sign-in.md.
+//! Sign-in to data sources with an organizational account (G46, G68, G69) or a Salesforce account
+//! (G21): `source.sign_in` and `source.sign_out`, and the access tokens the SQL Server, Azure Data
+//! Explorer, Analysis Services, Azure Storage, Azure Resource Graph, Web, OData, SharePoint and
+//! Salesforce connectors send. See
+//! docs/sign-in.md.
 //!
-//! `source.sign_in` starts OAuth 2.0 with Microsoft Entra ID (`bicraft_auth::signin`): in the
+//! `source.sign_in` starts OAuth 2.0 with Microsoft Entra ID (`bicraft_auth::signin`), or with the
+//! login URL of a Salesforce org and the user's own connected app (browser only): in the
 //! system browser (authorization code with PKCE, a loopback redirect; the answer carries the
 //! page to open) or with a device code (the answer carries the code and the page to type it
 //! in). The flow finishes on a thread of its own; `source.settings` shows its state, and `wait`
@@ -35,6 +38,8 @@ pub const CLIENT_ID_ENV: &str = "BICRAFT_SIGNIN_CLIENT_ID";
 pub const TENANT_ENV: &str = "BICRAFT_SIGNIN_TENANT";
 /// The authority, when the command does not give one (default Entra's public cloud).
 pub const AUTHORITY_ENV: &str = "BICRAFT_SIGNIN_AUTHORITY";
+/// The consumer key of the user's Salesforce connected app, when the command does not give one.
+pub const SALESFORCE_CLIENT_ID_ENV: &str = "BICRAFT_SALESFORCE_CLIENT_ID";
 
 /// How long a browser or device sign-in may take.
 const FLOW_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -44,6 +49,12 @@ const RENEW_MARGIN: i64 = 120;
 const MAX_SIGN_INS: usize = 200;
 /// Longest `wait`.
 const MAX_WAIT_SECS: f64 = 600.0;
+/// The delegated scopes of the Fabric REST API listing workspaces and their warehouses and
+/// lakehouses (Microsoft Learn, Fabric REST API *Scopes*, *List Workspaces*, *List Items*).
+const FABRIC_API_SCOPES: &[&str] = &[
+    "https://api.fabric.microsoft.com/Workspace.Read.All",
+    "https://api.fabric.microsoft.com/Item.Read.All",
+];
 /// The access token scope of Azure Storage (Blob and Data Lake), for every account.
 const AZURE_STORAGE_SCOPE: &str = "https://storage.azure.com/.default";
 
@@ -78,7 +89,8 @@ struct Entry {
 
 #[derive(Default)]
 struct Inner {
-    /// By (kind `sqlserver` | `kusto` | `web`, normalized source).
+    /// By (kind `sqlserver` | `kusto` | `azurestorage` | `resourcegraph` | `salesforce` | `web`,
+    /// normalized source).
     entries: HashMap<(String, String), Entry>,
     /// Sources looked up in the store and not found there, so it is not read for every request.
     absent: HashSet<(String, String)>,
@@ -312,6 +324,7 @@ impl SignIns {
         key: (String, String),
         client: Client,
         device: bool,
+        port: u16,
         remember: bool,
     ) -> Result<(), String> {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -329,7 +342,7 @@ impl SignIns {
             };
             (Flow::Device(f), pending)
         } else {
-            let f = BrowserFlow::start(&client).map_err(|e| e.message)?;
+            let f = BrowserFlow::start_on(&client, port).map_err(|e| e.message)?;
             let pending = State::Pending {
                 authorize_url: Some(f.authorize_url.clone()),
                 user_code: None,
@@ -475,6 +488,15 @@ fn source_param(p: &Value) -> Result<(String, String, String), String> {
                 server.trim().to_string(),
             ));
         }
+        Some("analysisservices") => {
+            let server = str_param(p, "server")?;
+            bicraft_xmla::endpoint(server)?;
+            return Ok((
+                "analysisservices".into(),
+                bicraft_xmla::key(server),
+                server.trim().to_string(),
+            ));
+        }
         Some("azurestorage") => {
             let account = crate::azstorage::account_param(p)?;
             return Ok((
@@ -483,11 +505,41 @@ fn source_param(p: &Value) -> Result<(String, String, String), String> {
                 account.trim().to_string(),
             ));
         }
+        Some("salesforce") => {
+            let login = crate::salesforce::login_param(p)?;
+            return Ok(("salesforce".into(), login.clone(), login));
+        }
+        // Azure Resource Graph: one source per session, whatever the call
+        Some("resourcegraph") => {
+            for k in ["server", "account", "url"] {
+                if p.get(k).is_some_and(|v| !v.is_null()) {
+                    return Err(format!(
+                        "`{k}` does not apply to Azure Resource Graph (one source, {})",
+                        bicraft_resourcegraph::SOURCE
+                    ));
+                }
+            }
+            return Ok((
+                "resourcegraph".into(),
+                crate::resourcegraph::key(),
+                bicraft_resourcegraph::SOURCE.to_string(),
+            ));
+        }
+        // Starburst secured by Microsoft Entra ID (StarburstAad.Contents): by host, any port
+        Some("starburst") => {
+            let server = str_param(p, "server")?;
+            bicraft_trino::host(server)?;
+            return Ok((
+                "starburst".into(),
+                bicraft_trino::key(server),
+                server.trim().to_string(),
+            ));
+        }
         Some("web" | "odata" | "sharepoint") => true,
         None => p.get("url").is_some() && p.get("server").is_none(),
         Some(k) => {
             return Err(format!(
-                "unknown `kind` `{k}` (expected sqlserver, kusto, azurestorage, web, odata or sharepoint)"
+                "unknown `kind` `{k}` (expected sqlserver, kusto, analysisservices, azurestorage, resourcegraph, salesforce, starburst, web, odata or sharepoint)"
             ));
         }
     };
@@ -539,6 +591,7 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
             "tenant",
             "authority",
             "scope",
+            "redirect_port",
             "remember",
             "wait",
         ],
@@ -550,6 +603,17 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
         Some("device" | "device_code") => true,
         Some(f) => return Err(format!("unknown `flow` `{f}` (expected browser or device)")),
     };
+    let port = match p.get("redirect_port") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|n| *n >= 1024)
+            .ok_or("`redirect_port` must be a port number from 1024 to 65535")?,
+    };
+    if kind == "salesforce" {
+        return sign_in_salesforce(s, p, &source, device, port);
+    }
     let client_id = setting(p, "client_id", CLIENT_ID_ENV, None)?.ok_or_else(|| {
         format!(
             "no application (client) id to sign in with: register a public client application in your \
@@ -568,25 +632,40 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
             Ok(srv) if bicraft_sqlserver::server::is_dataverse(&srv.host) => {
                 vec![format!("https://{}/.default", srv.host)]
             }
+            // Fabric's REST API: reading the workspaces and their items (Learn, Fabric REST API
+            // scopes); its SQL endpoints take the Azure SQL scope below
+            Ok(srv) if srv.host == bicraft_sqlserver::fabric::API_HOST => {
+                FABRIC_API_SCOPES.iter().map(|s| (*s).to_string()).collect()
+            }
             _ => vec![signin::AZURE_SQL_SCOPE.to_string()],
         },
         // the cluster's own URL is the token's resource (Learn, Kusto REST API authentication)
         None if kind == "kusto" => vec![format!("https://{source}/.default")],
         // Azure Storage's resource, whatever the account (Learn, Authorize with Microsoft Entra ID)
         None if kind == "azurestorage" => vec![AZURE_STORAGE_SCOPE.to_string()],
+        // Azure Resource Manager's resource (Learn, Resource Graph REST API: user_impersonation)
+        None if kind == "resourcegraph" => vec![bicraft_resourcegraph::token_scope(
+            &crate::resourcegraph::settings(s)?.endpoint,
+        )?],
+        // the coordinator's own Entra application names its scope: there is no default
+        None if kind == "starburst" => {
+            return Err(
+                "give the `scope` of the Starburst coordinator's Microsoft Entra application \
+                        (as its administrator registered it, such as api://<application id>/.default)"
+                    .into(),
+            );
+        }
+        // the Intune Data Warehouse's tokens are for Intune's API, not the feed's host (Learn)
+        None if kind == "web" && bicraft_webdata::intune::token_scope(&given).is_some() => {
+            vec![bicraft_webdata::intune::TOKEN_SCOPE.to_string()]
+        }
         None => vec![signin::default_scope(&given).ok_or("give the `scope` of the source's access token")?],
     };
-    let wait = match p.get("wait") {
-        None | Some(Value::Null) => 0.0,
-        Some(v) => v
-            .as_f64()
-            .filter(|w| w.is_finite() && (0.0..=MAX_WAIT_SECS).contains(w))
-            .ok_or_else(|| format!("`wait` must be a number of seconds from 0 to {MAX_WAIT_SECS}"))?,
-    };
+    let wait = wait_param(p)?;
     let remember = opt_bool(p, "remember")?.unwrap_or(true);
     let client = Client::new(Endpoints::entra(&authority, &tenant)?, &client_id, scopes)?;
     let key = (kind.clone(), source.clone());
-    s.sign_ins.start(key.clone(), client, device, remember)?;
+    s.sign_ins.start(key.clone(), client, device, port, remember)?;
     // one credential per source: the sign-in replaces what source.credentials stored
     match kind.as_str() {
         "sqlserver" => {
@@ -595,8 +674,17 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
         "kusto" => {
             s.kusto_tokens.clear(&given);
         }
+        "analysisservices" => {
+            s.xmla_credentials.clear(&given);
+        }
         "azurestorage" => {
             s.azstorage_credentials.clear(&given);
+        }
+        "resourcegraph" => {
+            s.resourcegraph_tokens.clear();
+        }
+        "starburst" => {
+            s.starburst_credentials.clear(&given);
         }
         _ => {
             s.web_credentials.clear(&given);
@@ -608,6 +696,74 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
     let mut v = s.sign_ins.status(&kind, &source).unwrap_or_else(|| json!({}));
     v["kind"] = json!(kind);
     v["source"] = json!(source);
+    Ok(v)
+}
+
+/// `wait` of `source.sign_in`, in seconds.
+fn wait_param(p: &Value) -> Result<f64, String> {
+    match p.get("wait") {
+        None | Some(Value::Null) => Ok(0.0),
+        Some(v) => v
+            .as_f64()
+            .filter(|w| w.is_finite() && (0.0..=MAX_WAIT_SECS).contains(w))
+            .ok_or_else(|| format!("`wait` must be a number of seconds from 0 to {MAX_WAIT_SECS}")),
+    }
+}
+
+/// `source.sign_in {kind: salesforce, url?, client_id?, scope?, redirect_port?}`: Salesforce's
+/// OAuth 2.0 web server flow with PKCE at the login URL's `/services/oauth2/authorize` and
+/// `/services/oauth2/token`, for the user's own connected app (its consumer key as `client_id`,
+/// no secret; its callback URL `http://localhost:<redirect_port>/`), asking for the `api` scope
+/// (and a refresh token) unless `scope` names others.
+fn sign_in_salesforce(
+    s: &mut Session,
+    p: &Value,
+    login: &str,
+    device: bool,
+    port: u16,
+) -> Result<Value, String> {
+    if device {
+        return Err("Salesforce sign-in runs in the browser only (flow: browser)".into());
+    }
+    for k in ["tenant", "authority", "server", "account"] {
+        if p.get(k).is_some_and(|v| !v.is_null()) {
+            return Err(format!("`{k}` does not apply to a Salesforce sign-in"));
+        }
+    }
+    let client_id = setting(p, "client_id", SALESFORCE_CLIENT_ID_ENV, None)?.ok_or_else(|| {
+        format!(
+            "no consumer key to sign in to Salesforce with: create a connected app (or an external client app) \
+             in your org with OAuth enabled, the callback URL http://localhost:<port>/, PKCE required, no secret \
+             for the web server flow and the scopes api and refresh_token, then give its consumer key as \
+             `client_id` (or in {SALESFORCE_CLIENT_ID_ENV}) and the port as `redirect_port` (docs/sign-in.md)"
+        )
+    })?;
+    let scopes: Vec<String> = match opt_str(p, "scope")?.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(sc) => sc.split_whitespace().map(str::to_string).collect(),
+        None => vec!["api".to_string()],
+    };
+    let wait = wait_param(p)?;
+    let remember = opt_bool(p, "remember")?.unwrap_or(true);
+    let (authorize, token) = bicraft_salesforce::oauth_endpoints(login)?;
+    let endpoints = Endpoints {
+        authorize,
+        token,
+        device: None,
+    };
+    let client = Client::new(endpoints, &client_id, scopes)?;
+    let key = ("salesforce".to_string(), login.to_string());
+    s.sign_ins.start(key.clone(), client, false, port, remember)?;
+    // one credential per source: the sign-in replaces the token source.credentials stored
+    s.salesforce_tokens.clear(login);
+    if wait > 0.0 {
+        s.sign_ins.wait(&key, Duration::from_secs_f64(wait));
+    }
+    let mut v = s
+        .sign_ins
+        .status("salesforce", login)
+        .unwrap_or_else(|| json!({}));
+    v["kind"] = json!("salesforce");
+    v["source"] = json!(login);
     Ok(v)
 }
 

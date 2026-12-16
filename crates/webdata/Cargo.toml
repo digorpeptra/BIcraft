@@ -11,13 +11,15 @@ exclude.workspace = true
 
 [features]
 # A scripted HTTP server on 127.0.0.1 for the tests of this crate, the engine and the UI (src/fake.rs).
-fake-server = []
+fake-server = ["dep:bicraft-opc"]
 
 [dependencies]
 bicraft-data.workspace = true
 # the dates of WebHDFS listings (milliseconds since 1970) as calendar dates (`hdfs.rs`)
 bicraft-locale.workspace = true
 serde_json.workspace = true
+# the small workbooks the fake Google Drive exports (`fake::workbook`, feature `fake-server` only)
+bicraft-opc = { workspace = true, optional = true }
 # Blocking HTTP(S) client with rustls (ring) and the bundled Mozilla roots, the configuration
 # bicraft-databricks already uses: no async runtime, no OpenSSL. Licences: MIT/Apache-2.0 (ureq),
 # Apache-2.0/ISC/MIT (rustls), Apache-2.0 AND ISC (ring), CDLA-Permissive-2.0 (webpki-roots);

@@ -454,6 +454,9 @@ compared with Desktop.
 | Access databases, second lot (2026-12-13) | Each table of `Access.Database`'s navigation table is read the first time its `Data` is used (field and item access, library calls, `try`, comparisons read it), once; a table that does not read is an error there, never when the database is listed. Get data's *Access database* entry and `source.navigate {kind: access}` list the tables and saved queries (*Navigator* below); load and refresh run their queries. Saved queries' SQL is still not rebuilt ([access.md](access.md), *Left*) |
 | Access databases, third lot (2026-12-13) | A saved query's SQL is rebuilt from its rows in `MSysQueries`, and the simple select queries run over the reader: one table or saved query, or two joined once on equal columns (inner, left, right), a list of columns (aliases kept, typed as the columns they read), `WHERE` with comparisons, `IS NULL`, `LIKE` (Access's wildcards), `BETWEEN`, `AND`, `OR`, `NOT`, `ORDER BY` (nulls first when ascending), `DISTINCT`, `TOP n` (ties kept). Any other query's `Data` is an error saying why, with its rebuilt SQL. The rows are compared with those the Access database engine gave the fixture script for the same queries ([access.md](access.md), *Saved queries*); nothing was compared with Desktop |
 | SQLite database files (2026-12-14, issue #22) | `Odbc.DataSource(connectionString, options)` and `Odbc.Query(connectionString, query, options)` run when the connection string (text, or a record of text fields) names a SQLite ODBC driver (`driver=` one of `SQLite3 ODBC Driver`, `SQLite ODBC Driver`, `SQLite ODBC (UTF-8) Driver`, `Devart ODBC Driver for SQLite`, compared without regard to case, braces allowed) and a `database=` file: BIcraft reads the file itself with `bicraft-sqlite`, no driver needed, as `File.Contents` reads a file (under the file roots, a relative path from the first root, the byte cap, the refresh stamps, the privacy firewall as a `file` source). `Odbc.DataSource` gives a navigation table `Name`, `Data`, `Schema` (null), `Item`, `Kind` ("Table", then "View"; SQLite's own `sqlite_` tables left out), each `Data` read when first used; options `HierarchicalNavigation` and `CreateNavigationProperties` are accepted, others refused. `Odbc.Query` runs only `SELECT * FROM <table>`, anything else is refused as unsupported. Any other driver, or a `dsn=`, stays an external source, never run. Types and the reader's limits: [sqlite.md](sqlite.md), *As a data source*. Not compared with Desktop |
+| DuckDB database files (2026-12-16, issue #30) | `Odbc.DataSource(connectionString, options)` and `Odbc.Query(connectionString, query, options)` run when the connection string (text, or a record of text fields) names DuckDB's ODBC driver (`driver=DuckDB Driver`, compared without regard to case, braces allowed) and a `database=` file (not `:memory:`): BIcraft reads the file itself with `bicraft-duckdb`, no driver needed, as `File.Contents` reads a file (the file roots, the byte cap, the refresh stamps, the privacy firewall as a `file` source); a non-empty `.wal` beside it is refused, saying to run `CHECKPOINT`. With `HierarchicalNavigation=true` the navigation goes database (`Kind` "Database", the file's stem), schemas ("Schema"), then each schema's tables ("Table") and views ("View"); without it one table `Name`, `Data`, `Schema`, `Item`, `Kind`. A view that is `SELECT * FROM` one table loads it, another has the error saying BIcraft does not run SQL views. `Odbc.Query` runs only `SELECT * FROM [schema.]table`. Columns of types BIcraft does not read keep their place with error cells naming the type. Types, compressions and limits: [duckdb.md](duckdb.md). Not compared with Desktop |
+| OLE DB providers BIcraft stands in for (2026-12-15) | `OleDb.DataSource` and `OleDb.Query` whose connection string (OLE DB's grammar: quotes, `==`, the last of a repeated keyword) names a SQL Server provider (`MSOLEDBSQL`, `MSOLEDBSQL19`, `SQLOLEDB`, `SQLNCLI*`) run as `Sql.Database` (hierarchical navigation by default, as Learn documents), the ACE or Jet provider as `Access.Database(File.Contents(path))`, `MSOLAP` over HTTP(S) as `AnalysisServices.Database`, `MSDASQL` (or no provider) through the ODBC mapping; credentials and privacy of the mapped kind; user names, passwords and tokens refused by keyword, never with a value; other providers external sources named by provider ([oledb.md](oledb.md)). Fake servers and the Access fixtures only; not compared with Desktop |
+| ODBC drivers BIcraft stands in for (2026-12-15) | `Odbc.DataSource` and `Odbc.Query` whose connection string names Microsoft's ODBC driver for SQL Server (`ODBC Driver 18 for SQL Server`, 17, 13.1, 13, 11, SQL Server Native Client, `SQL Server`), psqlODBC (`PostgreSQL Unicode`, `PostgreSQL ANSI`, `(x64)`) or MySQL Connector/ODBC (`MySQL ODBC <version> Driver`, and `Unicode`/`ANSI` names) run as `Sql.Database` (`Sql.Databases` without a database), `PostgreSQL.Database` or `MySQL.Database` with the server, port and database the string names (and, also since 2026-12-15, MariaDB's, Snowflake's, ClickHouse's, the Databricks and Simba Spark drivers and IBM's Db2 driver as `MariaDB.Contents`, `Snowflake.Databases`, `ClickHouse.Database`, `DatabricksMultiCloud.Catalogs`, `ApacheSpark.Tables`, `DB2.Database`, navigated to the database and schema the string names): the same navigation table, folding, credentials (kind `sqlserver`, `postgresql`, `mysql`) and privacy level; `Odbc.Query` as `Value.NativeQuery` over that database. Attributes per `SQLDriverConnect` (braces, the first of a repeated keyword), capped; a user name or password in the string, Windows sign-in, `TrustServerCertificate=yes`, unencrypted SSL modes and unknown keywords refused by keyword, never with a value; a DSN or another driver stays an external source, its error naming it ([odbc.md](odbc.md)). Fake servers only; not compared with Desktop |
 | R data files (eleventh lot, 2026-12-13) | `RData.FromBinary(stream)` reads R workspaces (`.RData`, `.rda`) and `.rds` files in the XDR format, versions 2 and 3, plain or gzip-compressed, with `bicraft-rdata` ([rdata.md](rdata.md)): a record with a field per data frame, named as the object (a `.rds` file's is `Data`, BIcraft's reading), each a table typed from its columns (logical, `Int32.Type`, `Double.Type`, text, factors as their levels' text, `Date` as date, `POSIXct` as datetimezone at UTC), R's `NA` as null; objects that are not data frames are left out; list, complex, raw, matrix and `integer64` columns are errors in their cells; bzip2, xz and zstd compression and the ASCII and native formats are refused by name. Tested on files written by the MIT Python package `rdata`'s writer and on streams BIcraft's tests write; R itself was not run and nothing was compared with Desktop |
 | Scripts (2026-12-13) | `Python.Execute(script, arguments)` and `R.Execute(script, arguments)` (one or two arguments, as `#shared` counts them) run the script with the user's own Python (pandas) or R through the script connectors `bicraft-scripts` registers when the caller allows `python` or `r` ([scripts.md](scripts.md)): each table field of `arguments` becomes a data frame of that name, the result is a `Name`/`Value` navigation table of the data frames the script leaves (BIcraft's reading of the step Desktop writes, `Source{[Name = "dataset"]}[Value]`), typed as scripts.md's table says; another argument value is an `Expression.Error`, the script's failure a `DataSource.Error` with the interpreter's message. Learn has no reference page for either; nothing was compared with Desktop, and R was not run |
 | Web pages (G69, 2026-12-01) | `Web.Page(html)` and `Html.Table(html, columnNameSelectorPairs, options)` read a text or a binary value (UTF-8 unless a byte order mark says otherwise) with BIcraft's own tolerant HTML reader (`crates/data/src/html.rs`, written from the public HTML and CSS Selectors standards: not a conforming HTML5 parser). It closes what pages leave open (paragraphs, list items, table sections, rows and cells; a row straight in a table goes into an implied `tbody`, as browsers do), skips comments, `script` and `style` content, and decodes numeric character references and the common named ones (markup, spaces and punctuation, Latin-1; an unknown name stays as written). `Web.Page` gives one row per `table` element in page order (nested tables too), columns `Caption` (the `caption` text, null when none), `Source` (`Table`), `ClassName` and `Id` (the attributes, null when absent), `Data` (the table), then one row `Document` (`Caption` and `Source` both `Document`) whose `Data` is the page as a tree: rows `Kind`, `Name`, `Children`, `Text`, an element's attributes first (`Attribute`, its name, its value in `Text`), then its child elements (`Element`, the upper-case tag name, their own rows in `Children`) and texts (`Text`; text that is only white space left out). A table's rows are its header section, its bodies and loose rows, then its footer, as a page shows them; `rowspan` and `colspan` repeat the cell's text in every place it covers (a `rowspan` stops at the end of its section, `0` reaches it; `colspan` at most 1000); the header rows are the `thead`'s, else the leading rows made only of `th` cells; a column is named by its header texts joined with a space (repeats from spans once), `Column<n>` when none, `_1`, `_2`… added to a repeated name; a cell's text has its white space runs made one space and a `br` a line break; a row shorter than the table ends with nulls. `Html.Table`: a column per `{name, selector}` or `{name, selector, transform}`; a column's value is the matched element's text, or what `transform` gives for the record `[TextContent, Attributes]` (`Attributes` a record of the element's attributes). With the option `RowSelector`, a row per element it matches, each column taking its first match from that element up to the next row's start (so the public reference's example, a name in the row element and a title just after it, reads as the reference shows); without it, each column lists its matches in page order and shorter columns end with nulls. Selectors: type (case-insensitive), `*`, `#id`, `.class`, `[attr]`, `[attr=v]`, `~=`, `^=`, `$=`, `*=`, `|=`, `:nth-child()`, `:nth-last-child()`, `:nth-of-type()`, `:nth-last-of-type()` (`an+b`, `odd`, `even`), `:first-child`, `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, comma lists, and the descendant, `>`, `+`, `~` combinators; anything else is an `Expression.Error`. The reference's two examples are tests. Bounds of ours: 16 nodes per allowed row (at most 4 million), elements nested at most 256 deep (deeper ones kept flat), a table's grid at most 16 million cells and the evaluation's column cap, a cell's text cut at the cell size cap, and the work of texts, tables and selector matching counted against the evaluation's steps (a cap error beyond). `Web.BrowserContents` (a page run as a browser would, scripts included) is not provided |
@@ -635,17 +638,24 @@ follow Power Query's usual English names, not checked against a Desktop capture)
 | XML | the root element (named after it) and each element path whose cells hold tables (`root/child/…`), depth first; a path whose tables hold only nested tables is not listed | `Xml.Tables(File.Contents(p))`, then per path segment a step named after the element, `Table.Combine(List.Select(<previous>[<element>], each _ is table))` (each parent's tables appended), then `#"Removed Nested Tables" = Table.RemoveColumns(…)` when columns hold tables, so the item loads. BIcraft's own steps over its own `Xml.Tables` shape (*Added in G108* above), not Desktop's: Desktop's XML Navigator was not observed. A child element that is a single text element in one parent and a table in another keeps only its tables |
 | Access (`.accdb`, `.mdb`) | each table and saved query (`Table`, `View`), in the navigation table's order | `Access.Database(File.Contents(p), [CreateNavigationProperties=true])`, `_<item> = Source{[Schema="",Item=…]}[Data]`, no type step (the file types the columns); a simple saved query's item previews its rows, another has the error saying why with its SQL ([access.md](access.md), *Get data*, *Saved queries*) |
 | SQLite (`.db`, `.sqlite`, `.sqlite3`, `.db3`) | each table and view (`Table`, `View`), in schema order | `Odbc.DataSource("driver={SQLite3 ODBC Driver};database=p", [HierarchicalNavigation=true])`, `<name>_Table = Source{[Name=…,Kind="Table"]}[Data]` (`_View` for a view), no type step (the declared columns type it); a view that is not `SELECT * FROM` a table has the error saying BIcraft does not run SQL views. The shape of Desktop's ODBC Navigator with hierarchical navigation for a driver without catalogs or schemas, from Microsoft Learn's ODBC connector page; not compared with Desktop (no SQLite ODBC driver installed) ([sqlite.md](sqlite.md), *As a data source*) |
+| DuckDB (`.duckdb`, `.ddb`; kind `duckdb` for another extension) | each schema's tables then views (`Table`, `View`), schemas in catalog order; an item whose name another schema also has is named `schema.name` | `Odbc.DataSource("driver={DuckDB Driver};database=p", [HierarchicalNavigation=true])`, `<db>_Database = Source{[Name=…,Kind="Database"]}[Data]`, `<schema>_Schema = <db>_Database{[Name=…,Kind="Schema"]}[Data]`, `<name>_Table = <schema>_Schema{[Name=…,Kind="Table"]}[Data]` (`_View` for a view), no type step (the file types its columns); a view that is not `SELECT * FROM` a table has the error saying BIcraft does not run SQL views. The shape of Desktop's ODBC Navigator with hierarchical navigation for a driver with catalogs and schemas, from Microsoft Learn's ODBC connector page; not compared with Desktop (no DuckDB ODBC driver installed) ([duckdb.md](duckdb.md), *As a data source*) |
 | Folder | the file list, and `<folder> (combined)` when it holds CSV files | `Folder.Files(p)` then `Table.SelectColumns` (without `Content`); the combined item `Table.Combine` of the `.csv` files read as the first one |
 | SQL Server database (`server`, `database`, `query?`) | each user table and view, or the SQL statement's result | `Sql.Database(server, database)`, `Source{[Schema=…,Item=…]}[Data]`; with a statement `Sql.Database(server, database, [Query=…])` ([tds.md](tds.md)) |
 | PostgreSQL database (`server`, `database`, `query?`) | each table, view, materialized view and foreign table the user may read, or the SQL statement's result | `PostgreSQL.Database(server, database)`, `Source{[Schema=…,Item=…]}[Data]`; with a statement `PostgreSQL.Database(server, database, [Query=…])` (*PostgreSQL* below) |
+| OLE DB (`connection_string`, `query?`), a SQL Server provider (2026-12-15) | each table and view of the database by schema, or the SQL statement's result | `OleDb.DataSource(connection_string)`, `<schema>_Schema = Source{[Name=…,Kind="Schema"]}[Data]`, `<table>_Table = …{[Name=…,Kind="Table"]}[Data]`; through `MSDASQL` as ODBC's below; with a statement `OleDb.Query(connection_string, query)` ([oledb.md](oledb.md)); not compared with Desktop |
+| ODBC (`connection_string`, `query?`), a SQL Server, PostgreSQL, MySQL, Spark or Db2 driver (the MariaDB, Snowflake, ClickHouse and Databricks drivers with `query` only) | each table and view the mapped connector lists, or the SQL statement's result | `Odbc.DataSource(connection_string)`, `Source{[Schema=…,Item=…]}[Data]`; with a statement `Odbc.Query(connection_string, query)` ([odbc.md](odbc.md)); not compared with Desktop |
 | Azure Database for PostgreSQL (`server`, `database`) | as PostgreSQL's | `AzurePostgreSQL.Database(server, database)`, `Source{[Schema=…,Item=…]}[Data]` (*Azure Database for PostgreSQL* below) |
+| Azure HorizonDB (`server`, `database`) | as PostgreSQL's | `AzureHorizonDB.Database(server, database)`, `Source{[Schema=…,Item=…]}[Data]` (*Azure HorizonDB* below) |
 | Amazon Redshift (`server`, `database`) | each table and view of the database outside the system schemas, named `schema.table` | `AmazonRedshift.Database(server, database, [Implementation="2.0"])`, then `<schema> = Source{[Name=…]}[Data]` and `<table>1 = <schema>{[Name=…]}[Data]` (*Amazon Redshift* below) |
 | Azure Database for MySQL (`server`, `database`) | as MySQL's | `AzureDatabaseForMySQL.Database(server, database)`, `Source{[Schema=…,Item=…]}[Data]` ([mysql.md](mysql.md), *Azure Database for MySQL*) |
+| SingleStore (`server`, `database`) | each table and view of the database (`Kind` `Table`, `View`) | `SingleStoreODBC.Contents(server, database)`, `<table>_Table = Source{[Name=…,Kind="Table"]}[Data]` ([mysql.md](mysql.md), *SingleStore*) |
 | MySQL database (`server`, `database`, `query?`) | each table and view the user may read in every database but the system ones, or the SQL statement's result | `MySQL.Database(server, database)`, `Source{[Schema=…,Item=…]}[Data]`; with a statement `MySQL.Database(server, database, [Query=…])` ([mysql.md](mysql.md)) |
 | Web (`url`, Desktop's *From Web*, Basic) | as a JSON file (the content starts with `{` or `[`), as an HTML page (it starts with `<` and has an `html`, `head`, `body`, `table`, `meta` or `title` tag or an HTML doctype near its start: each table that has rows, named by its caption, else `Table <n>`, its position in `Web.Page`'s result; a page with none is refused), or as a text file (anything else); an XML document is refused | `Json.Document(Web.Contents(url))`, `Web.Page(Web.Contents(url))` then `Data<n> = Source{n}[Data]`, or `Csv.Document(Web.Contents(url),[…])`, the rest as for files; a JSON or text item is named after the URL's last path segment ([odata.md](odata.md), *Web.Contents*). Desktop's own web Navigator may write another shape (it has also used `Web.BrowserContents` and `Html.Table`); not compared |
 | OData feed (`url`) | each entity set of the service document (`Kind` `Table`); a feed URL that is an entity set: that table | `OData.Feed(url, null, [Implementation="2.0"])`, `Source{[Name=…,Signature="table"]}[Data]` in a step `<Name>_table` ([odata.md](odata.md)) |
 | SharePoint folder (`url`, a site) | the site's files as a folder: `Combine` and `Load` items, as for a local folder | `SharePoint.Files(url, [ApiVersion = 15])`, the rest as for a folder ([sharepoint.md](sharepoint.md)) |
 | Hadoop File (HDFS) (`url`, a name node's WebHDFS address and a folder) | the folder's files as a folder: `Combine` and `Load` items, as for a local folder | `Hdfs.Files(url)`, the rest as for a folder ([hdfs.md](hdfs.md)) |
+| Google Sheets (`url`, a spreadsheet) | each sheet of the spreadsheet exported as a workbook (`Kind` `Sheet`), as for an Excel workbook | `GoogleSheets.Contents(url)`, the rest as for a workbook ([google-sheets.md](google-sheets.md)) |
+| Google Analytics (`property?`, `dimensions?`, `measures?`) | without a property, each property of the accounts (`Kind` `Cube`, not loadable as such); with one, its dimensions and measures, one item each; with dimensions and measures, one report (`Kind` `Table`) | `GoogleAnalytics.Accounts([Implementation="2.0"])`, the account and property by `Id`, then `Cube.Transform` with `Cube.AddAndExpandDimensionColumn` and `Cube.AddMeasureColumn` ([google-analytics.md](google-analytics.md)) |
 | SharePoint list (`url`, a site) | each list of the site that is not hidden, named by its `Title` (`Kind` `Table`) | `SharePoint.Tables(url, [Implementation = "2.0", ViewMode = "All"])`, `Source{[Id="<id>"]}[Items]` in a step named after the list's id ([sharepoint.md](sharepoint.md)) |
 
 The delimiter is the one given, else tab for `.tsv`, else the most frequent of `,` `;` tab `|` in
@@ -887,7 +897,7 @@ detection) evaluates its table for its first rows only (`crates/data/src/m/eval/
 Connectors that reach a database or analytical server (`Sql.Database`, `Oracle.Database`,
 `Odbc.Query`, `AnalysisServices.Database`, `Snowflake.Databases`, …), a web service or online
 store (`Web.Contents`, `OData.Feed`, `SharePoint.Files`, `AzureStorage.Blobs`,
-`Salesforce.Objects`, `PowerPlatform.Dataflows`, …) or a script runtime (`Python.Execute`,
+`PowerPlatform.Dataflows`, …) or a script runtime (`Python.Execute`,
 `R.Execute`) are never run, unless the caller registered a connector for them (*Connectors*;
 scripts: [scripts.md](scripts.md), whose message names the family to allow). Naming one is
 `Error::ExternalSource` ("external source, not evaluated: `Sql.Database` reads a database or
@@ -1167,22 +1177,37 @@ with the web credentials and privacy levels), and **Snowflake** (`Snowflake.Data
 client, [mysql.md](mysql.md) *MariaDB*), and **Vertica** (`Vertica.Database`,
 2026-12-13: the PostgreSQL client's Vertica mode, [vertica.md](vertica.md)), and **ClickHouse** (`ClickHouse.Database`,
 2026-12-13: `crates/clickhouse`, [clickhouse.md](clickhouse.md)), and **Google BigQuery**
-(`GoogleBigQuery.Database`, 2026-12-14: `crates/bigquery`, [bigquery.md](bigquery.md)), and **Starburst** (`StarburstPresto.Contents`,
+(`GoogleBigQuery.Database`, 2026-12-14: `crates/bigquery`, [bigquery.md](bigquery.md)), and **Salesforce Objects** and
+**Salesforce Reports** (`Salesforce.Data`, `Salesforce.Reports`, 2026-12-15: `crates/salesforce`, Salesforce's REST
+API, [salesforce.md](salesforce.md)), and **Starburst** (`StarburstPresto.Contents`, and `StarburstAad.Contents` since 2026-12-15,
 2026-12-14: `crates/trino`, Trino's client protocol, [trino.md](trino.md)), and **Azure Data Explorer**
 (`AzureDataExplorer.Contents`, `AzureDataExplorer.Databases`, `Kusto.*`, 2026-12-14: `crates/kusto`,
-[kusto.md](kusto.md)), and **Azure Blob Storage** and **Azure Data Lake Storage Gen2**
+[kusto.md](kusto.md)), and **SQL Server Analysis Services** (`AnalysisServices.Database` with
+`Query`, `AnalysisServices.Databases`, 2026-12-15: `crates/xmla`, [xmla.md](xmla.md)), and **Azure
+Blob Storage** and **Azure Data Lake Storage Gen2**
 (`AzureStorage.Blobs`, `AzureStorage.DataLake` and their `…Contents`, 2026-12-14: `crates/azstorage`,
-[azure-storage.md](azure-storage.md)), and **HDFS** (`Hdfs.Files`, `Hdfs.Contents`, 2026-12-14: `crates/webdata`, the
-name node's WebHDFS REST API, [hdfs.md](hdfs.md)), and **Dataverse** (`CommonDataService.Database`, 2026-12-14: the SQL Server
+[azure-storage.md](azure-storage.md)), and **Azure Cosmos DB** (`DocumentDB.Contents` and the v2 connector's `CosmosDB.Contents`, 2026-12-15: `crates/cosmosdb`,
+[cosmosdb.md](cosmosdb.md)), and **Azure Resource Graph** (`AzureResourceGraph.Query`, 2026-12-15:
+`crates/resourcegraph`, [resource-graph.md](resource-graph.md)), and **Active Directory**
+(`ActiveDirectory.Domains`, 2026-12-15: `crates/ldap`, LDAP v3, [active-directory.md](active-directory.md)), and **Amazon S3** (`AmazonS3.Storage`, 2026-12-15: `crates/amazons3`,
+[amazon-s3.md](amazon-s3.md)), and **Amazon Athena** (`AmazonAthena.Databases`, 2026-12-16: `crates/athena`,
+[amazon-athena.md](amazon-athena.md)), and **Delta Sharing** (`DeltaSharing.Contents`, 2026-12-16: `crates/deltasharing`, [delta-sharing.md](delta-sharing.md)), and **OpenSearch Project** and **Amazon OpenSearch Service** (`OpenSearchProject.Contents`, `AmazonOpenSearchService.Contents`, 2026-12-16: `crates/opensearch`, the SQL plugin's REST API, [opensearch.md](opensearch.md)), and **FHIR** (`Fhir.Contents`, 2026-12-16: `crates/fhir`, the HL7 FHIR R4 RESTful API, [fhir.md](fhir.md)), and **Elasticsearch** (`ElasticSearch.Database`, 2026-12-16: `crates/opensearch`'s Elasticsearch dialect, the SQL REST API, [opensearch.md](opensearch.md#elasticsearch)), and **HDFS** (`Hdfs.Files`, `Hdfs.Contents`, 2026-12-14: `crates/webdata`, the
+name node's WebHDFS REST API, [hdfs.md](hdfs.md)), and **Google Sheets** (`GoogleSheets.Contents`, 2026-12-15:
+`crates/webdata`, a Drive API export read as a workbook, [google-sheets.md](google-sheets.md)), and **Google Analytics** (`GoogleAnalytics.Accounts`, 2026-12-15:
+`crates/webdata`, the Analytics Admin and Data APIs, a property's cube steps folded into one report, [google-analytics.md](google-analytics.md)), and **Dataverse** (`CommonDataService.Database`, 2026-12-14: the SQL Server
 connector over the environment's TDS endpoint, [tds.md](tds.md) *Dataverse*), and **Common Data Service (legacy)** and
 **Business Central** (`Cds.Entities`, `Dynamics365BusinessCentral.ApiContentsWithOptions`, 2026-12-14: the
-OData connector, [dynamics.md](dynamics.md)), and **IBM Db2** (`DB2.Database`, 2026-12-11: `crates/db2`,
+OData connector, [dynamics.md](dynamics.md)), and **Dynamics NAV** and **Business Central (on-premises)** (`DynamicsNav.Contents`, `Dynamics365BusinessCentralOnPremises.Contents`, 2026-12-15: the OData
+connector, [dynamics.md](dynamics.md)), and **Intune Data Warehouse (v2)** (`IntuneV2.Contents`, 2026-12-16: the OData
+connector, [intune.md](intune.md)), and **IBM Db2** (`DB2.Database`, 2026-12-11: `crates/db2`,
 [db2.md](db2.md)), and **IBM Informix** (`Informix.Database`, 2026-12-13: the same DRDA client,
 [db2.md](db2.md) *IBM Informix*), and **SAP HANA** (`SapHana.Database`, 2026-12-13: `crates/hana`,
 [hana.md](hana.md)), and **Spark**, **Impala** and **Hive LLAP** (`ApacheSpark.Tables`,
 `Impala.Database`, `ApacheHiveLLAP.Database`, `AzureHiveLLAP.Database`, 2026-12-13:
 `crates/hive`, [hiveserver2.md](hiveserver2.md)), and **Exasol** (`Exasol.Database`, 2026-12-13:
-`crates/exasol`, [exasol.md](exasol.md)). A connector function may return a binary value instead of a navigation
+`crates/exasol`, [exasol.md](exasol.md)), and **IBM Netezza** (`Netezza.Database`, 2026-12-15:
+`crates/postgres`, [netezza.md](netezza.md)), and **Oracle Database** (`Oracle.Database`, 2026-12-15: `crates/oracle`,
+[oracle.md](oracle.md)). A connector function may return a binary value instead of a navigation
 root (`Connector::returns_binary` and `contents`: `Web.Contents`), which the evaluator's own
 readers then read.
 
@@ -1210,9 +1235,9 @@ so only for `model.refresh {allow_connectors: ["databricks"]}` (CLI `bicraft-cli
   for the session ([model-objects.md](model-objects.md) "DirectQuery evaluation");
 - without registration a connector function is `Error::ExternalSource`;
 - registering one family does not enable another (`Sql.Database` needs `"sqlserver"`,
-  `Snowflake.Databases` needs `"snowflake"`, `PostgreSQL.Database` needs `"postgresql"`, `MySQL.Database` needs `"mysql"`, `DB2.Database` needs `"db2"`, `SapHana.Database` needs `"saphana"`, `ApacheSpark.Tables` needs `"spark"`, `Impala.Database` needs `"impala"`, `ApacheHiveLLAP.Database` needs `"hivellap"`, `AzureHiveLLAP.Database` needs `"azurehivellap"`, `Exasol.Database` needs `"exasol"`, `StarburstPresto.Contents` needs `"starburst"`).
+  `Snowflake.Databases` needs `"snowflake"`, `PostgreSQL.Database` needs `"postgresql"`, `MySQL.Database` needs `"mysql"`, `DB2.Database` needs `"db2"`, `SapHana.Database` needs `"saphana"`, `ApacheSpark.Tables` needs `"spark"`, `Impala.Database` needs `"impala"`, `ApacheHiveLLAP.Database` needs `"hivellap"`, `AzureHiveLLAP.Database` needs `"azurehivellap"`, `Exasol.Database` needs `"exasol"`, `Netezza.Database` needs `"netezza"`, `Oracle.Database` needs `"oracle"`, `StarburstPresto.Contents` needs `"starburst"`).
 
-`query.preview`, `source.navigate` (SQL Server, PostgreSQL, MySQL, Db2, SAP HANA, Exasol, Starburst, Spark, Impala, Hive LLAP, Web, OData), `source.load` and `table.import` take the same
+`query.preview`, `source.navigate` (SQL Server, PostgreSQL, MySQL, Db2, SAP HANA, Oracle, Exasol, IBM Netezza, Starburst, Spark, Impala, Hive LLAP, Web, OData), `source.load` and `table.import` take the same
 `allow_connectors` list since lot 11; `table.import` and `source.load` then read only the
 columns (`Table.FirstN(query, 0)`), the rows come with `model.refresh`.
 
@@ -1803,6 +1828,42 @@ no native-query option for it). **No real Azure server was tried**: tested again
 service principal sign-in and getting the Entra token (the user pastes one), Desktop's own Navigator
 for this connector not compared.
 
+#### Azure HorizonDB (2026-12-15, G21)
+
+Sources: Microsoft Learn, Power Query connector page "Azure HorizonDB Database"
+(`power-query/connectors/azure-horizondb`, read 2026-12-15): generally available for Power BI
+semantic models (Import only), data source kind `AzureHorizonDB`, the function
+`AzureHorizonDB.Database(server, database [, options])` with one documented option,
+`CommandTimeout` (a duration), and Basic, Microsoft Entra ID and service principal sign-in.
+Microsoft Learn's Azure HorizonDB documentation (`azure/horizondb/`: overview, "TLS in Azure
+HorizonDB", "SCRAM authentication", "Public access and private endpoints", "Microsoft Entra
+authentication"): a PostgreSQL-compatible service on TCP port 5432, endpoints named
+`<cluster>.rw.<cluster id>.<region>.horizondb.azure.com`, TLS 1.2 or 1.3 required on every
+connection, passwords checked with SCRAM-SHA-256, a Microsoft Entra access token taken in place of
+the password.
+
+BIcraft runs `AzureHorizonDB.Database` through the PostgreSQL connector as `PostgreSQL.Database`
+(same navigation, folding and type mapping; credentials and privacy kind `postgresql`,
+`allow_connectors: ["postgresql"]`), with these differences:
+
+- **TLS required**: a HorizonDB server, named by the function or by a host under
+  `.horizondb.azure.com` (even through `PostgreSQL.Database`), is refused before any connection
+  when `BICRAFT_POSTGRESQL_ENCRYPT=0` turned TLS off ("… takes encrypted connections only").
+- **Options**: `CommandTimeout` alone; any other option (PostgreSQL's `Query`,
+  `CreateNavigationProperties`) is an error naming it, since Learn documents none.
+- **Sign-in**: a user name and password (SCRAM-SHA-256 inside TLS), or an Entra user and an access
+  token as the password (up to 16,384 characters, as for Azure Database for PostgreSQL); service
+  principal sign-in and getting the token are not done (the user pastes one).
+
+Learn does not describe the Navigator; BIcraft writes PostgreSQL's
+(`Source{[Schema=…,Item=…]}[Data]`), the shape of Microsoft's other PostgreSQL connectors, not
+compared with Desktop. Get data's *Azure HorizonDB* entry writes it (`source.navigate {kind:
+azure_horizondb}`, no SQL statement). **No real HorizonDB cluster was tried**: tested against the
+fake PostgreSQL server only (`azure_horizondb_runs_as_postgresql_over_tls_only` in
+`crates/postgres/tests/fake_pg.rs`, `the_azure_horizondb_entry_writes_its_function_and_loads_rows`
+in `crates/ui`); the catalog, the folded SQL and the types are PostgreSQL's, unchecked against the
+service.
+
 #### Amazon Redshift (2026-12-12, G21)
 
 Sources: Microsoft Learn, Power Query connector page "Amazon Redshift"
@@ -1868,6 +1929,19 @@ Status: implemented 2026-12-02 (G21), `crates/mysql` (layer L3), allowed by
 `allow_connectors: ["mysql"]` (CLI `--allow-connector mysql`). `MySQL.Database(server, database
 [, options])` over MySQL's client/server protocol with TLS: its options, navigation, sign-in
 methods, type mapping, folding, credentials and tests are in [mysql.md](mysql.md).
+SingleStore's `SingleStoreODBC.Contents(server, database)` (2026-12-15) runs through the same
+connector: SingleStore documents its wire compatibility with MySQL ([mysql.md](mysql.md),
+*SingleStore*, with its sources).
+
+**Wire-compatible connectors not run (2026-12-15).** Of the Get data connectors whose database
+might speak a protocol BIcraft has a client for, these stay refused: Denodo (`Denodo.Contents`:
+Denodo's public pages say only that its ODBC driver "is based on the ODBC PostgreSQL driver"; its
+catalog queries, sign-in methods, port and SQL over that interface are not documented publicly,
+so a client over `crates/postgres` would guess them), Data Virtuality LDW
+(`DataVirtuality.Database`, now CData Virtuality: Learn and the vendor's pages name a proprietary
+ODBC driver on ports 35432 and 35433 and no PostgreSQL protocol), and CockroachDB, TiDB, YugabyteDB
+and the other PostgreSQL- or MySQL-compatible databases that have no connector of their own on
+Learn's connector list (read 2026-12-15): there is no function to add for them.
 
 **Connections.** BIcraft's own design (2026-12-08, `bicraft_data::pool`, the shape of
 PostgreSQL's above): the connectors of one session share up to 4 idle connections, each kept for
@@ -1928,6 +2002,18 @@ billing project and credentials of kind `bigquery` (one source, `GoogleBigQuery`
 server of `crates/bigquery/src/fake.rs` only; `BICRAFT_BIGQUERY_API_ROOT` points the client at it
 (or at a private endpoint).
 
+### Salesforce Objects and Salesforce Reports
+
+Status: implemented 2026-12-15 (G21), in `crates/salesforce`, allowed by `allow_connectors:
+["salesforce"]` (CLI `--allow-connector salesforce`). `Salesforce.Data([loginUrl, options])` lists
+an org's queryable objects by API name and reads each through SOQL, page by page;
+`Salesforce.Reports([loginUrl, options])` lists its reports by name and runs each (tabular reports,
+their detail rows); both over Salesforce's REST API with an OAuth access token entered, from
+`source.sign_in {kind: salesforce}` or `BICRAFT_SALESFORCE_TOKEN`. Credentials, privacy levels and
+Data source settings are keyed by the login URL (kind `salesforce`, production's
+`https://login.salesforce.com` when the call names none): [salesforce.md](salesforce.md). No real
+org has been reached: it is tested against the fake server of `crates/salesforce/src/fake.rs` only.
+
 ### Azure Data Explorer (Kusto)
 
 Status: implemented 2026-12-14 (G21), in `crates/kusto`, allowed by `allow_connectors: ["kusto"]`
@@ -1938,7 +2024,18 @@ folded and grouped queries and a Microsoft Entra access token (entered, from BIc
 or `BICRAFT_KUSTO_TOKEN`): [kusto.md](kusto.md). No real cluster has been reached: it is tested
 against the fake Kusto REST server of `crates/kusto/src/fake.rs` only.
 
-### Azure Blob Storage and Azure Data Lake Storage Gen2
+### SQL Server Analysis Services
+
+Status: implemented 2026-12-15 (G21), import mode with a statement only, in `crates/xmla`, allowed
+by `allow_connectors: ["analysisservices"]` (CLI `--allow-connector analysisservices`).
+`AnalysisServices.Database(server, database, [Query = "…"])` runs the DAX or MDX statement and
+`AnalysisServices.Databases(server)` lists the databases, over XML for Analysis ([MS-SSAS]) sent to
+the URL of `msmdpump.dll`, with Basic sign-in, an access token or anonymous access over HTTPS:
+[xmla.md](xmla.md). A database's cubes and the cube functions, Azure Analysis Services and
+Windows sign-in are not supported. No real server has been reached: it is tested against the fake
+endpoint of `crates/xmla/src/fake.rs` only.
+
+### Azure Blob Storage, Data Lake Storage Gen2, Table Storage and HDInsight (HDFS)
 
 Status: implemented 2026-12-14 (G21), in `crates/azstorage`, allowed by `allow_connectors:
 ["azurestorage"]` (CLI `--allow-connector azurestorage`). `AzureStorage.Blobs(account [, options])`
@@ -1949,8 +2046,121 @@ folder, flat or with `HierarchicalNavigation`; `AzureStorage.BlobContents` and
 `AzureStorage.DataLakeContents` one file's bytes. Requests carry a Shared Key signature (the
 account key), a Microsoft Entra access token (entered, or BIcraft's own sign-in), or nothing:
 [azure-storage.md](azure-storage.md). No real account has been reached: it is tested against the
-fake storage server of `crates/azstorage/src/fake.rs` only. `AzureStorage.Tables` is still
-refused.
+fake storage server of `crates/azstorage/src/fake.rs` only. Since 2026-12-15
+`AzureStorage.Tables(account [, options])` gives the account's tables (`Name`, `Data`), each
+table's entities as `PartitionKey`, `RowKey`, `Timestamp` and `Content` (a record of the other
+properties, typed by their `odata.type` annotations), with the account key or a token only; and
+`HdInsight.Containers`, `HdInsight.Contents` and `HdInsight.Files` list an HDInsight cluster's
+storage account as `AzureStorage.Blobs` does, with the account key or anonymously.
+
+### Azure Cosmos DB
+
+Status: implemented 2026-12-15 (G21), in `crates/cosmosdb`, allowed by `allow_connectors:
+["cosmosdb"]` (CLI `--allow-connector cosmosdb`). `DocumentDB.Contents(url [, database,
+collection, options])` (Desktop's Azure Cosmos DB v1 connector) gives the account's databases
+(`id`, `Collections`), a database's collections (`db_id`, `id`, `Documents`) and a collection's
+documents (`Document`, one record each) over the REST API of the SQL API, signed with the account
+key: [cosmosdb.md](cosmosdb.md). The column names are BIcraft's own, not compared with Desktop; no
+real account has been reached: it is tested against the fake server of
+`crates/cosmosdb/src/fake.rs` only. The v2 connector (`CosmosDB.Contents(host [, options])`, 2026-12-15)
+lists databases then containers and reads a container's scalar top-level properties as columns,
+inferred from its first 1000 documents, the same fake server only: [cosmosdb.md](cosmosdb.md).
+
+### Azure Resource Graph
+
+Status: implemented 2026-12-15 (G21), in `crates/resourcegraph`, allowed by `allow_connectors:
+["resourcegraph"]` (CLI `--allow-connector resourcegraph`). `AzureResourceGraph.Query(query [,
+scope, subscription, managementGroup, options])` runs a Resource Graph query over the tenant, the
+subscriptions or the management groups the call names, with a Microsoft Entra token for Azure
+Resource Manager; `resultTruncated = false` follows the skip tokens to the last page, otherwise the
+first 1000 records load: [resource-graph.md](resource-graph.md). The column types come from the
+answer and are not compared with Desktop; no real tenant has been reached: it is tested against
+the fake server of `crates/resourcegraph/src/fake.rs` only.
+
+### Active Directory
+
+Status: implemented 2026-12-15 (G21), in `crates/ldap`, allowed by `allow_connectors:
+["activedirectory"]` (CLI `--allow-connector activedirectory`). `ActiveDirectory.Domains(domain)`
+lists the forest's domains, each domain's object categories and each category's objects over LDAP
+v3 (LDAPS or StartTLS, a simple bind with a user name and password, paged searches):
+[active-directory.md](active-directory.md). The table shape is BIcraft's own, not compared with
+Desktop; no real domain controller has been reached: it is tested against the fake server of
+`crates/ldap/src/fake.rs` only.
+
+### Amazon S3
+
+Status: implemented 2026-12-15 (G21), in `crates/amazons3` (signatures by `crates/sigv4`), allowed by
+`allow_connectors: ["amazons3"]` (CLI `--allow-connector amazons3`). `AmazonS3.Storage([url,
+roleArn, options])` gives the buckets of the access key (`Name`, `Data`) when the URL is blank, or
+one folder level of a bucket (`Content`, `Name`, `Extension`, the dates, `Attributes`,
+`Folder Path`; folders first) over S3's REST API, each request signed with AWS Signature Version 4:
+[amazon-s3.md](amazon-s3.md). The folder shape is BIcraft's own, not compared with Power BI;
+`roleArn` (Microsoft Entra ID) is refused; no real bucket has been reached: it is tested against
+the fake server of `crates/amazons3/src/fake.rs` only.
+
+### Amazon Athena
+
+Status: implemented 2026-12-16 (G21), in `crates/athena` (signatures by `crates/sigv4`), allowed by
+`allow_connectors: ["amazonathena"]` (CLI `--allow-connector amazonathena`).
+`AmazonAthena.Databases(DSN, role [, options])` reads the DSN's settings (`odbc.ini` or the
+registry; no ODBC driver is loaded), lists catalogs, databases, then tables and views, and reads a
+table with a `SELECT` started, polled and read page by page over Athena's public API, each request
+signed with AWS Signature Version 4: [amazon-athena.md](amazon-athena.md). The navigation shape is
+BIcraft's own, not compared with Power BI; `role` (Microsoft Entra ID) is refused; real Athena has
+not been reached: it is tested against the fake server of `crates/athena/src/fake.rs` only.
+
+### Delta Sharing
+
+Status: implemented 2026-12-16 (G21), in `crates/deltasharing`, allowed by
+`allow_connectors: ["deltasharing"]` (CLI `--allow-connector deltasharing`).
+`DeltaSharing.Contents(host, [rowLimitHint])` gives the server's shares, then their schemas and
+tables (kinds `Share`, `Schema`, `Table`), over the open Delta Sharing REST protocol with a bearer
+token; a table is read by its query (`limitHint`, the row limit, 1,000,000 by default) and the
+pre-signed Parquet files it names, partition values added as columns:
+[delta-sharing.md](delta-sharing.md). OIDC, the change data feed, deletion vectors and
+Delta-format answers, predicate hints and table versions are refused by name. The navigation kinds
+are BIcraft's own, not compared with Power BI; no real sharing server has been reached: it is
+tested against the fake server of `crates/deltasharing/src/fake.rs` only.
+
+### OpenSearch Project and Amazon OpenSearch Service
+
+Status: implemented 2026-12-16 (G21), in `crates/opensearch` (Amazon's signatures by
+`crates/sigv4`), allowed by `allow_connectors: ["opensearch"]` (CLI `--allow-connector
+opensearch`). `OpenSearchProject.Contents(Server, Port, UseSSL)` and
+`AmazonOpenSearchService.Contents(Server, Port, UseSSL)` list the cluster's indexes and read one
+over the SQL plugin's REST API, page by page with its cursor: [opensearch.md](opensearch.md). Only
+null tests and the row count fold; no Get data entry yet; no real cluster has been reached: it is
+tested against the fake cluster of `crates/opensearch/src/fake.rs` only.
+
+### FHIR
+
+Status: implemented 2026-12-16 (G21), in `crates/fhir`, allowed by `allow_connectors: ["fhir"]`
+(CLI `--allow-connector fhir`). `Fhir.Contents(url, searchQuery)` lists the resource types the
+server's CapabilityStatement says it searches (or the type of the search query) and reads a type's
+search page by page through the Bundles' `next` links, each resource a row: [fhir.md](fhir.md).
+Anonymous or an organizational account's pasted token; nothing folds into the search; no Get
+data entry yet; no real FHIR server has been reached: it is tested against the fake server of
+`crates/fhir/src/fake.rs` only.
+
+### Elasticsearch
+
+Status: implemented 2026-12-16 (G21), as the Elasticsearch dialect of `crates/opensearch`
+(`elastic.rs`), allowed by `allow_connectors: ["elasticsearch"]` (CLI `--allow-connector
+elasticsearch`). `ElasticSearch.Database(url)` lists the cluster's indexes and reads one over the
+SQL REST API, page by page with its cursor: [opensearch.md](opensearch.md#elasticsearch). A
+non-empty `keyColumnName` is refused (no document identifiers through SQL). Anonymous or Basic
+sign-in; only null tests and the row count fold; no Get data entry yet; no real cluster has been
+reached: it is tested against the fake cluster's Elasticsearch mode only.
+
+### Intune Data Warehouse (v2)
+
+Status: implemented 2026-12-16 (G21), in `crates/webdata` (`intune.rs`) over the OData connector's
+feed, allowed by `allow_connectors: ["odata"]`. `IntuneV2.Contents(dataWarehouseAsuUri[,
+[maxHistoryDays]])` lists the warehouse's entity collections and reads one page by page through
+`@odata.nextLink`, the URL's query options (`api-version`, added as `v1.0` when absent) sent with
+every request: [intune.md](intune.md). Microsoft Entra ID only (a sign-in or a pasted token); no
+Get data entry yet; no real tenant has been reached: it is tested against the fake warehouse of
+`crates/webdata/src/fake.rs` only.
 
 ### IBM Informix
 
@@ -1973,7 +2183,8 @@ only.
 
 Status: implemented 2026-12-14 (G21), `crates/trino` (layer L3), allowed by
 `allow_connectors: ["starburst"]` (CLI `--allow-connector starburst`).
-`StarburstPresto.Contents(Host, Port [, options])` over Trino's HTTP client protocol (HTTPS by
+`StarburstPresto.Contents(Host, Port [, options])` and `StarburstAad.Contents(Host, Port [, options])`
+(an access token, 2026-12-15) over Trino's HTTP client protocol (HTTPS by
 default), navigated by catalog, schema, then table (`Name` and `Kind`), with Trino's SQL for folded
 and grouped queries and credentials of kind `starburst`: [trino.md](trino.md). No real Starburst or
 Trino server has been reached: it is tested against the fake coordinator of
@@ -1987,6 +2198,24 @@ encrypted)` over Exasol's JSON API on a WebSocket, inside TLS when `encrypted` i
 server text, navigation, connection steps, bounds, type mapping, SQL, credentials and tests are
 in [exasol.md](exasol.md). No real Exasol server has been reached yet: it is tested against a
 scripted server of our own only.
+
+### IBM Netezza
+
+Status: implemented 2026-12-15 (G21), in `crates/postgres` (`nz_proto.rs`, `nz_conn.rs`,
+`netezza.rs`), allowed by `allow_connectors: ["netezza"]` (CLI `--allow-connector netezza`).
+`Netezza.Database(server, database, [options])` over Netezza's own protocol, inside TLS unless
+`BICRAFT_POSTGRESQL_ENCRYPT=0`: the handshake, sign-in, options, navigation, type mapping, SQL,
+credentials and tests are in [netezza.md](netezza.md). No real Netezza server has been reached
+yet: it is tested against a scripted server of our own only.
+
+### Oracle Database
+
+Status: implemented 2026-12-15 (G21, part 1), `crates/oracle` (layer L3), allowed by
+`allow_connectors: ["oracle"]` (CLI `--allow-connector oracle`). `Oracle.Database(server [,
+options])` over Oracle Net and its two-task protocol on TCP, or TLS for a `tcps://` server,
+signing in with O5LOGON: the server text, navigation, connection steps, type mapping, SQL,
+credentials and tests are in [oracle.md](oracle.md). No real Oracle server has been reached
+yet: it is tested against a scripted server of our own only.
 
 ### Spark, Impala and Hive LLAP
 

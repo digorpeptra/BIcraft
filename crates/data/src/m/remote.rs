@@ -56,7 +56,7 @@ use std::rc::Rc;
 
 use super::ast::{BinOp, Expr, Handler, ListItem, TypeExpr, UnOp};
 use super::decimal::Dec;
-use super::eval::{Env, Interp, MS_PER_DAY, whole};
+use super::eval::{Env, Interp, MAX_DAY, MIN_DAY, MS_PER_DAY, whole};
 use super::firewall::Target;
 use super::folding::{Folding, Probe, SourceRequest};
 use super::value::{
@@ -64,9 +64,9 @@ use super::value::{
 };
 use crate::Error;
 use crate::connect::{
-    AggFn, Aggregate, Arg, CmpOp, ColumnChunks, ConnectError, ConnectErrorKind, Grouping, Handed, Join,
-    JoinKey, ListFn, Literal, MAX_ROW_NODES, NativeQuery, NavEntry, Pred, RemoteColumn, RemoteQuery,
-    RemoteRows, RemoteType, RemoteValue, RowCond, RowExpr, SortKey, Source,
+    AggFn, Aggregate, Arg, CmpOp, ColumnChunks, ConnectError, ConnectErrorKind, CubeColumn, CubeQuery,
+    Grouping, Handed, Join, JoinKey, ListFn, Literal, MAX_ROW_NODES, NativeQuery, NavEntry, Pred,
+    RemoteColumn, RemoteQuery, RemoteRows, RemoteType, RemoteValue, RowCond, RowExpr, SortKey, Source,
 };
 
 /// Largest whole number a folded comparison uses (exact in a double).
@@ -130,6 +130,8 @@ struct Plan {
     pending: Option<Rc<Pending>>,
     /// A native query: nothing folds.
     fixed: bool,
+    /// The view of a cube ([`Source::folds_cube`]): its columns, in order.
+    cube: Vec<CubeColumn>,
 }
 
 /// A folded `Table.NestedJoin`: the right table, the keys, the nested column's name and the
@@ -276,6 +278,9 @@ pub(crate) fn open(interp: &mut Interp, name: &str, args: &[Value]) -> Res<Value
                 interp.limits.max_bytes
             )));
         }
+        if connector.returns_workbook(name) {
+            return super::lib::source::workbook(interp, Value::bytes(bytes));
+        }
         return Ok(Value::bytes(bytes));
     }
     let source = connector.open(name, &checked).map_err(flow)?;
@@ -306,7 +311,7 @@ pub(crate) fn open(interp: &mut Interp, name: &str, args: &[Value]) -> Res<Value
 /// (`docs/formats/data-sources.md`, *Native queries*): a table of the same source whose rows are
 /// the query's answer. It folds nothing, unless `EnableFolding = true` and the connector writes
 /// the later steps as a query over it ([`Source::root_folds`]).
-fn native_query(interp: &mut Interp, r: &Remote, args: &[Value]) -> Res<Value> {
+pub(crate) fn native_query(interp: &mut Interp, r: &Remote, args: &[Value]) -> Res<Value> {
     if !matches!(r.node, Node::Nav) {
         return super::value::expr_err(
             "Value.NativeQuery: the target is a table; give the database (navigation node) to run the query in",
@@ -891,6 +896,14 @@ pub(crate) fn m_value(interp: &Interp, connector: &'static str, v: RemoteValue) 
                 values,
             }))
         }
+        RemoteValue::List(items) => {
+            interp.check_rows(items.len())?;
+            let mut values = Vec::with_capacity(items.len());
+            for v in items {
+                values.push(Value::store(m_value(interp, connector, v))?);
+            }
+            Value::list(values)
+        }
     })
 }
 
@@ -1141,7 +1154,17 @@ fn fetch_chunks(
             ConnectError::new(ConnectErrorKind::Limit, "the read was stopped")
         })
     };
-    let read = if by_column {
+    let cube = r.source.borrow().folds_cube();
+    let read = if cube {
+        let cq = CubeQuery {
+            table: r.path.clone(),
+            columns: plan.cube.clone(),
+            filter: plan.filter.clone(),
+            limit: plan.limit,
+        };
+        let rows = r.source.borrow_mut().fetch_cube(&cq, max_rows);
+        rows.and_then(|rows| handed(Handed::Rows(rows)))
+    } else if by_column {
         let mut out = ColumnChunks::new(max_text, &mut handed);
         r.source.borrow_mut().fetch_columns(&q, max_rows, &mut out)
     } else {
@@ -1201,6 +1224,10 @@ pub(crate) fn fold(interp: &mut Interp, name: &str, args: &[Value]) -> Res<Optio
     if plan.fixed || plan.group.is_some() || r.forced.borrow().is_some() || others {
         return Ok(None);
     }
+    if r.source.borrow().folds_cube() {
+        let carried = interp.fw_carried();
+        return Ok(fold_cube(interp, r, plan, name, args)?.map(|p| r.with_plan(p, carried)));
+    }
     if let Some(p) = &plan.pending {
         return Ok(match name {
             "Table.ExpandTableColumn" => {
@@ -1231,6 +1258,136 @@ pub(crate) fn fold(interp: &mut Interp, name: &str, args: &[Value]) -> Res<Optio
         carried |= right.carried;
     }
     Ok(next.map(|p| r.with_plan(p, carried)))
+}
+
+/// Most columns of a cube's view.
+const MAX_CUBE_COLUMNS: usize = 256;
+
+/// `name(args)` on a cube of a source that runs its own reports ([`Source::folds_cube`]): the
+/// cube functions that only choose the view's columns fold into the plan, `Table.FirstN` into its
+/// limit, a `Table.SelectRows` over the view's comparable columns (their clock tests too,
+/// [`clock_test`]) into its filter; the other cube functions are refused (the cube cannot be read
+/// whole), and any other function runs over the view's rows. No cube function folds after a filter or a limit.
+fn fold_cube(interp: &mut Interp, r: &Remote, plan: &Plan, name: &str, args: &[Value]) -> Res<Option<Plan>> {
+    let mut next = plan.clone();
+    let open = plan.limit.is_none() && plan.filter.is_empty();
+    match name {
+        "Table.FirstN" if !plan.cube.is_empty() => return Ok(fold_first(plan, args)),
+        "Table.SelectRows" if !plan.cube.is_empty() && plan.limit.is_none() => {
+            let pred = rows_pred(interp, r, args, true, || cube_columns(r, &plan.cube))?;
+            let Some(pred) = pred else {
+                return Ok(None);
+            };
+            next.filter.push(pred);
+        }
+        "Cube.Transform" if open => {
+            let steps = super::lib::items(args.get(1).unwrap_or(&Value::Null))?;
+            for step in steps {
+                let parts = super::lib::items(&step)?;
+                let Some((f, rest)) = parts.split_first() else {
+                    return super::value::expr_err(
+                        "Each cube transform must be a list starting with a function.",
+                    );
+                };
+                let step_name = match f {
+                    Value::Function(g) => match &**g {
+                        Func::Builtin(b) => b.name,
+                        _ => "a function of the query",
+                    },
+                    other => return super::lib::conv_err(other, "Function"),
+                };
+                cube_step(r, &mut next.cube, step_name, rest)?;
+            }
+        }
+        n if n.starts_with("Cube.") && open => {
+            cube_step(r, &mut next.cube, n, args.get(1..).unwrap_or_default())?;
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(next))
+}
+
+/// One cube function, its arguments after the cube, applied to the view's columns.
+fn cube_step(r: &Remote, cols: &mut Vec<CubeColumn>, name: &str, args: &[Value]) -> Res<()> {
+    let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null).check();
+    let texts =
+        |v: Value| -> Res<Vec<String>> { Ok(super::lib::names(&v)?.iter().map(|s| s.to_string()).collect()) };
+    match name {
+        "Cube.AddAndExpandDimensionColumn" => {
+            let dimension = match arg(0)? {
+                Value::Text(t) => t.to_string(),
+                other => {
+                    return fatal(Error::UnsupportedSource(format!(
+                        "Cube.AddAndExpandDimensionColumn: a {} cube's dimension is named by text, not a {}",
+                        r.connector,
+                        other.type_name()
+                    )));
+                }
+            };
+            let attributes = texts(arg(1)?)?;
+            let shown = match arg(2)? {
+                Value::Null => attributes.clone(),
+                v => texts(v)?,
+            };
+            if shown.len() != attributes.len() {
+                return super::value::expr_err(
+                    "The number of new column names doesn't match the number of attributes.",
+                );
+            }
+            for (attribute, name) in attributes.into_iter().zip(shown) {
+                cols.push(CubeColumn::Dimension {
+                    dimension: dimension.clone(),
+                    attribute,
+                    name,
+                });
+            }
+        }
+        "Cube.AddMeasureColumn" => {
+            let name = match arg(0)? {
+                Value::Text(t) => t.to_string(),
+                other => return super::lib::conv_err(&other, "Text"),
+            };
+            let measure = match arg(1)? {
+                Value::Text(t) => t.to_string(),
+                _ => {
+                    return fatal(Error::UnsupportedSource(format!(
+                        "Cube.AddMeasureColumn: a {} cube's measure is named by text; a measure function \
+                         would need the cube's facts, which the source does not give",
+                        r.connector
+                    )));
+                }
+            };
+            cols.push(CubeColumn::Measure { measure, name });
+        }
+        "Cube.CollapseAndRemoveColumns" => {
+            for n in texts(arg(0)?)? {
+                let before = cols.len();
+                cols.retain(|c| c.name() != n);
+                if cols.len() == before {
+                    return super::value::expr_err(format!("The column '{n}' of the table wasn't found."));
+                }
+            }
+        }
+        other => {
+            return fatal(Error::UnsupportedSource(format!(
+                "{other} is not supported on a {} cube: its views are reports the source runs, chosen with \
+                 Cube.AddAndExpandDimensionColumn, Cube.AddMeasureColumn and Cube.CollapseAndRemoveColumns \
+                 (or Cube.Transform of them)",
+                r.connector
+            )));
+        }
+    }
+    if cols.len() > MAX_CUBE_COLUMNS {
+        return fatal(Error::LimitExceeded(format!(
+            "a cube view of more than {MAX_CUBE_COLUMNS} columns"
+        )));
+    }
+    for (i, c) in cols.iter().enumerate() {
+        if cols.iter().take(i).any(|d| d.name() == c.name()) {
+            return super::value::expr_err(format!("The column '{}' already exists in the table.", c.name()));
+        }
+    }
+    Ok(())
 }
 
 /// A column list argument (text or list of texts), without duplicates.
@@ -1967,20 +2124,7 @@ fn fold_rows(interp: &mut Interp, r: &Remote, plan: &Plan, args: &[Value]) -> Re
     if plan.limit.is_some() {
         return Ok(None);
     }
-    let Some(Value::Function(f)) = args.get(1) else {
-        return Ok(None);
-    };
-    let Func::Closure { params, body, env } = &**f else {
-        return Ok(None);
-    };
-    let [param] = params.as_slice() else {
-        return Ok(None);
-    };
-    let columns = visible(r, plan)?;
-    let saved = std::mem::replace(&mut interp.text_order, r.source.borrow().folds_text_order());
-    let pred = predicate(interp, body, &param.name, env, &columns);
-    interp.text_order = saved;
-    let Some(pred) = pred else {
+    let Some(pred) = rows_pred(interp, r, args, false, || visible(r, plan))? else {
         return Ok(None);
     };
     let mut filter = plan.filter.clone();
@@ -1991,26 +2135,73 @@ fn fold_rows(interp: &mut Interp, r: &Remote, plan: &Plan, args: &[Value]) -> Re
     }))
 }
 
+/// The filter a `Table.SelectRows` (its arguments `args`) stands for over the `columns`, when it
+/// is an `each …` whose every part folds exactly (with `clock_tests`, also the library's clock
+/// tests of a date column, [`clock_test`]).
+fn rows_pred(
+    interp: &mut Interp,
+    r: &Remote,
+    args: &[Value],
+    clock_tests: bool,
+    columns: impl FnOnce() -> Res<Vec<RemoteColumn>>,
+) -> Res<Option<Pred>> {
+    let Some(Value::Function(f)) = args.get(1) else {
+        return Ok(None);
+    };
+    let Func::Closure { params, body, env } = &**f else {
+        return Ok(None);
+    };
+    let [param] = params.as_slice() else {
+        return Ok(None);
+    };
+    let columns = columns()?;
+    let saved = std::mem::replace(&mut interp.text_order, r.source.borrow().folds_text_order());
+    let pred = predicate(interp, body, &param.name, env, &columns, clock_tests);
+    interp.text_order = saved;
+    Ok(pred)
+}
+
+/// The columns of a cube's view, under their names in it, typed and compared as the source's
+/// columns of the same dimension or measure.
+fn cube_columns(r: &Remote, view: &[CubeColumn]) -> Res<Vec<RemoteColumn>> {
+    let all = r.source.borrow_mut().columns(&r.path).map_err(flow)?;
+    Ok(view
+        .iter()
+        .filter_map(|c| {
+            let source = match c {
+                CubeColumn::Dimension { dimension, .. } => dimension,
+                CubeColumn::Measure { measure, .. } => measure,
+            };
+            all.iter().find(|x| x.name == *source).map(|x| RemoteColumn {
+                name: c.name().to_string(),
+                ..x.clone()
+            })
+        })
+        .collect())
+}
+
 /// The filter `e` (the body of `each …`, row parameter `param`) stands for, when every part of it
-/// folds exactly.
+/// folds exactly (with `clock_tests`, also the library's clock tests of a date column,
+/// [`clock_test`]).
 fn predicate(
     interp: &mut Interp,
     e: &Expr,
     param: &str,
     env: &Env,
     columns: &[RemoteColumn],
+    clock_tests: bool,
 ) -> Option<Pred> {
     match e {
         Expr::Binary(BinOp::And, a, b) => {
-            let a = predicate(interp, a, param, env, columns)?;
-            let b = predicate(interp, b, param, env, columns)?;
+            let a = predicate(interp, a, param, env, columns, clock_tests)?;
+            let b = predicate(interp, b, param, env, columns, clock_tests)?;
             Some(Pred::And(vec![a, b]))
         }
         // `a or b`, for a caller that stores text as a model does (its runs of texts)
         Expr::Binary(BinOp::Or, a, b) if interp.stored_text => {
             let mut parts = Vec::new();
             for x in [a, b] {
-                match predicate(interp, x, param, env, columns)? {
+                match predicate(interp, x, param, env, columns, clock_tests)? {
                     Pred::Or(v) => parts.extend(v),
                     p => parts.push(p),
                 }
@@ -2033,6 +2224,9 @@ fn predicate(
         }
         // `List.Contains({…}, [column])`, the library function itself
         Expr::Call(callee, call_args) => {
+            if clock_tests && let Some(p) = clock_test(interp, callee, call_args, param, env, columns) {
+                return Some(p);
+            }
             let [list, field] = call_args.as_slice() else {
                 return None;
             };
@@ -2084,6 +2278,55 @@ fn predicate(
         }
         _ => None,
     }
+}
+
+/// `Date.IsInPreviousNDays([column], n)` and the library's other clock tests
+/// (`Date.IsInCurrentMonth([column])`, …) of a date column the source compares as M does: the
+/// days the test keeps under the evaluation's clock (`super::lib::clock::test_days`), as `>=` and
+/// `<=` comparisons (no day: two comparisons no date meets). Only for a source whose filter is
+/// read once, as the query runs (a report's dates): the days are the clock's of this evaluation.
+fn clock_test(
+    interp: &mut Interp,
+    callee: &Expr,
+    args: &[Expr],
+    param: &str,
+    env: &Env,
+    columns: &[RemoteColumn],
+) -> Option<Pred> {
+    let (field, count) = match args {
+        [field] => (field, None),
+        [field, count] => (field, Some(count)),
+        _ => return None,
+    };
+    let column = field_of(field, param)?;
+    let col = columns.iter().find(|c| c.name == column)?;
+    if col.ty != RemoteType::Date {
+        return None;
+    }
+    let name = builtin(interp, callee, param, env)?;
+    let count = match count {
+        None => None,
+        Some(e) if !mentions(e, param) => Some(interp.eval(e, env).and_then(Value::check).ok()?),
+        Some(_) => return None,
+    };
+    let (first, last) = super::lib::clock::test_days(interp, name, count.as_ref())?;
+    let bound = |op: CmpOp, day: i64| atom(col, op, &Value::Date(day), false, false);
+    let parts = if first > last {
+        vec![
+            bound(CmpOp::Ge, MIN_DAY.saturating_add(1))?,
+            bound(CmpOp::Le, MIN_DAY)?,
+        ]
+    } else {
+        let mut parts = Vec::with_capacity(2);
+        if first > MIN_DAY {
+            parts.push(bound(CmpOp::Ge, first)?);
+        }
+        if last < MAX_DAY {
+            parts.push(bound(CmpOp::Le, last)?);
+        }
+        parts
+    };
+    (!parts.is_empty()).then_some(Pred::And(parts))
 }
 
 fn cmp_op(op: BinOp) -> Option<CmpOp> {

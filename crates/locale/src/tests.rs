@@ -254,3 +254,76 @@ fn ungrouped_formats_keep_everything_but_the_group_separator() {
     let grouped = vb::format(vb::Value::Number(1_234_567.0), "#,0.0", fr).unwrap_or_default();
     assert!(grouped.chars().count() > "1234567,0".chars().count());
 }
+
+/// The text values of the CSV Power BI Desktop 2.160.1233.0 exported from a table visual sorted
+/// by a text column (crates/engine/tests/desktop/export_text_order.json): the first column of
+/// each row, unquoted, without the `'` Desktop puts before `=`, `-`, `+` and `@`.
+fn desktop_text_order() -> Vec<String> {
+    let doc: serde_json::Value =
+        serde_json::from_str(include_str!("../../engine/tests/desktop/export_text_order.json")).unwrap();
+    doc["csv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .skip(1)
+        .map(|l| {
+            let l = l.as_str().unwrap();
+            let cell = &l[..l.rfind(',').unwrap()];
+            let cell = match cell.strip_prefix('"').and_then(|c| c.strip_suffix('"')) {
+                Some(q) => q.replace("\"\"", "\""),
+                None => cell.to_string(),
+            };
+            match cell.strip_prefix('\'') {
+                Some(rest) if rest.starts_with(['=', '-', '+', '@']) => rest.to_string(),
+                _ => cell,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn text_sorts_in_the_order_desktop_exported() {
+    let order = desktop_text_order();
+    // the blank comes first (as an empty cell, outside text order), then the empty text
+    assert_eq!(order.first().map(String::as_str), Some(""));
+    let texts: Vec<String> = order.into_iter().skip(1).collect();
+    assert_eq!(texts.first().map(String::as_str), Some(""));
+    assert!(texts.len() > 80);
+    // from the order loaded, reversed and interleaved
+    let mut shuffled: Vec<String> = texts.iter().rev().step_by(2).cloned().collect();
+    shuffled.extend(texts.iter().step_by(2).cloned());
+    shuffled.extend(texts.iter().rev().skip(1).step_by(2).cloned());
+    shuffled.extend(texts.iter().skip(1).step_by(2).cloned());
+    shuffled.sort_by(|a, b| collation::compare(a, b));
+    shuffled.dedup();
+    assert_eq!(shuffled, texts);
+}
+
+#[test]
+fn hostile_text_keeps_a_total_order() {
+    let words = [
+        "",
+        "-",
+        "'",
+        "\u{301}",
+        "a\u{301}",
+        "\u{130}",
+        "\u{10FFFF}",
+        "\0",
+        "ẞ",
+        "Ǆ",
+        "ﬀ",
+    ];
+    for a in words {
+        assert_eq!(collation::compare(a, a), std::cmp::Ordering::Equal, "{a:?}");
+        for b in words {
+            assert_eq!(
+                collation::compare(a, b),
+                collation::compare(b, a).reverse(),
+                "{a:?} {b:?}"
+            );
+        }
+    }
+    let long = "é-'".repeat(10_000);
+    assert!(collation::sort_key(&long).len() < 200_000);
+}

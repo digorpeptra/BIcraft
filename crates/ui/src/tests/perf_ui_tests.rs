@@ -170,7 +170,9 @@ fn stop_clear_and_export_run_their_commands() {
     let _ = std::fs::remove_file(&out);
     let mut shell = engine_shell(Caps::DESKTOP, session);
     let o2 = out.clone();
-    shell.pick_save = Some(Box::new(move |_, _, _, _| Some(o2.clone())));
+    shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
+        *slot.borrow_mut() = Some(Some(o2.clone()))
+    }));
     let mut app = App::new("en-US", shell).with_sync_render();
     app.open_path(Path::new("r.pbip"));
     let mut h = harness(app, (1400.0, 900.0));

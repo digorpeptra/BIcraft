@@ -140,34 +140,40 @@ fn refresh(app: &mut App, mut params: Value) {
     send(app, "perf.refresh", params);
 }
 
-/// Export: the Save dialog's file, else a workspace file downloaded.
-fn export(app: &mut App) {
-    let l = app.lang;
-    app.cmd.perf.exported = None;
-    let call = |out: String| Call {
+/// `perf.export` to `out`.
+fn export_call(out: String) -> Call {
+    Call {
         id: "perf.export",
         params: json!({"out": out}),
-    };
-    if let Some(pick) = &app.shell.pick_save {
-        let Some(to) = pick(
-            l,
-            l.t(
-                "Export the Performance analyzer",
-                "Exporter l'Analyseur de performances",
-            ),
-            EXPORT_NAME,
-            &["json"],
-        ) else {
-            return;
-        };
-        app.run(call(to.display().to_string()), Then::Perf("perf.export"));
+    }
+}
+
+/// Export: the Save dialog's file, else a workspace file downloaded.
+fn export(app: &mut App) {
+    app.cmd.perf.exported = None;
+    if app.shell.pick_save.is_some() {
+        export_to(app, true);
     } else if app.shell.download.is_some() {
         app.run(
-            call(EXPORT_NAME.to_string()),
+            export_call(EXPORT_NAME.to_string()),
             Then::Download("perf.export", EXPORT_NAME.to_string()),
         );
     } else {
-        app.run(call(EXPORT_NAME.to_string()), Then::Perf("perf.export"));
+        app.run(export_call(EXPORT_NAME.to_string()), Then::Perf("perf.export"));
+    }
+}
+
+/// Export's Save dialog, started when `go`: the file chosen gets `perf.export` on the frame it
+/// is chosen (every frame while the pane is open).
+fn export_to(app: &mut App, go: bool) {
+    let l = app.lang;
+    let title = l.t(
+        "Export the Performance analyzer",
+        "Exporter l'Analyseur de performances",
+    );
+    let key = egui::Id::unique("perf.export");
+    if let Some(to) = app.pick_save_at(key, go, title, EXPORT_NAME, &["json"]) {
+        app.run(export_call(to.display().to_string()), Then::Perf("perf.export"));
     }
 }
 
@@ -437,6 +443,7 @@ fn pane(app: &mut App, ui: &mut Ui) {
         Some(id) => send(app, id, json!({})),
         None => {}
     }
+    export_to(app, false);
     // the state in words, not by colour alone
     let state = if recording {
         RichText::new(format!("● {}", l.t("Recording", "Enregistrement en cours"))).color(t.err_text)

@@ -257,6 +257,21 @@ fn truth(v: &V) -> Result<bool, Fail> {
     }
 }
 
+/// The texts of column `i` of `rows` as the engine stores a column: texts equal under `keys` (the
+/// model's culture; en-US: ASCII case only) take the first spelling met. Desktop 2.161.732.0 gave
+/// `{"apple", "Apple"}` back as `apple` twice (docs/formats/export-data.md).
+fn one_spelling(rows: &mut [Vec<V>], i: usize, keys: &bicraft_vertipaq::system::TextStorage) {
+    let mut first: HashMap<bicraft_vertipaq::system::EquivalenceKey, String> = HashMap::new();
+    for r in rows {
+        if let Some(V::Text(t)) = r.get_mut(i) {
+            let s = first.entry(keys.equivalence_key(t)).or_insert_with(|| t.clone());
+            if s != t {
+                t.clone_from(s);
+            }
+        }
+    }
+}
+
 /// A value as text, as DAX converts it (`&`, text functions): numbers with up to 15 significant
 /// digits, dates in the culture's general date format (`3/5/2024`, `3/5/2024 2:30:00 PM`,
 /// `2:30:00 PM` for a time alone), `TRUE`/`FALSE` (Desktop 2.159).
@@ -273,28 +288,22 @@ fn text_of(v: &V) -> String {
     }
 }
 
-/// Text order without case: the order of `a.to_lowercase()` and `b.to_lowercase()`, compared
-/// without building them. ASCII text compares byte by byte; other text compares the streams of
-/// `char::to_lowercase`, which is what `str::to_lowercase` produces except for a capital sigma
-/// (its lower case depends on the letters around it), so text with one keeps the allocating
-/// reference. Comparing chars by scalar value orders as comparing their UTF-8 bytes.
+/// Text order of DAX's `<` and `=`, as Power BI Desktop 2.161.732.0's engine compared 118 texts
+/// (docs/formats/export-data.md, "Text order"): `bicraft_locale::collation::compare_without_case`
+/// (case ignored in every script, accents kept, ligatures as their letters, `-` and `'` a last
+/// difference). ASCII text without `-` or `'` compares its characters' weights without building
+/// the keys: such texts have no accent and nothing passed over, so the weights decide alone.
 fn cmp_text(a: &str, b: &str) -> Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        // equal bytes have equal lower cases: skip the common prefix first
+    let plain = |s: &str| s.is_ascii() && !s.contains(['-', '\'']);
+    if plain(a) && plain(b) {
+        // equal bytes have equal weights: skip the common prefix first
         let (x, y) = (a.as_bytes(), b.as_bytes());
         let p = x.iter().zip(y).take_while(|(c, d)| c == d).count();
         let (x, y) = (x.get(p..).unwrap_or_default(), y.get(p..).unwrap_or_default());
-        return x
-            .iter()
-            .map(u8::to_ascii_lowercase)
-            .cmp(y.iter().map(u8::to_ascii_lowercase));
+        let w = |c: &u8| bicraft_locale::collation::ascii_weight(*c);
+        return x.iter().map(w).cmp(y.iter().map(w));
     }
-    if a.contains('\u{3a3}') || b.contains('\u{3a3}') {
-        return a.to_lowercase().cmp(&b.to_lowercase());
-    }
-    a.chars()
-        .flat_map(char::to_lowercase)
-        .cmp(b.chars().flat_map(char::to_lowercase))
+    bicraft_locale::collation::compare_without_case(a, b)
 }
 
 /// DAX `=` / `<` … comparison: blank is 0, "" or FALSE next to a value of that type.
@@ -4205,6 +4214,10 @@ impl<'c, 'a> Engine<'c, 'a> {
                     out.push(vals);
                 }
                 let cols = self.ctor_cols(rows, width.unwrap_or(1), 0);
+                let keys = bicraft_vertipaq::system::TextStorage::for_culture(
+                    self.model.culture.as_deref().unwrap_or("en-US"),
+                    false,
+                );
                 for (i, c) in cols.iter().enumerate() {
                     if c.ty == Some(DataType::String) {
                         for r in &mut out {
@@ -4214,6 +4227,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                                 *v = V::Text(text_of(v));
                             }
                         }
+                        one_spelling(&mut out, i, &keys);
                     }
                 }
                 Ok(Tab::tuples(cols, out))

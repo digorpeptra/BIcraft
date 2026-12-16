@@ -242,6 +242,109 @@ fn without_credentials_it_says_what_to_do_and_readers_are_refused() {
     assert_eq!(srv.seen().logins.len(), tried);
 }
 
+/// Get data › ODBC with psqlODBC's driver: the Navigator lists the database through the
+/// PostgreSQL connector with its credentials, each item an `Odbc.DataSource` query that previews
+/// and loads; Data source settings list the server as a PostgreSQL source; a password in the
+/// connection string, readers and server mode without network are refused.
+#[test]
+fn odbc_get_data_runs_through_the_postgresql_connector() {
+    let srv = fake_server();
+    let mut s = session();
+    credentials(&mut s, &srv);
+    let server = srv.server();
+    let (host, port) = server.rsplit_once(':').unwrap();
+    let cs = format!("driver={{PostgreSQL Unicode}};server={host};port={port};database=shop");
+    let p = json!({"kind": "odbc", "connection_string": cs});
+    let nav = run(&mut s, "source.navigate", p.clone());
+    assert_eq!(
+        nav["credentials"],
+        json!({"kind": "postgresql", "server": server}),
+        "{nav}"
+    );
+    assert_eq!(nav["allow_connectors"], json!(["postgresql"]));
+    let items = nav["items"].as_array().unwrap();
+    let names: Vec<&str> = items.iter().filter_map(|i| i["name"].as_str()).collect();
+    assert_eq!(names, ["public.orders", "public.recent"]);
+    let m = items[0]["m"].as_str().unwrap().to_string();
+    assert!(
+        m.contains("Odbc.DataSource(") && m.contains(r#"[Schema="public",Item="orders"]"#),
+        "{m}"
+    );
+    let preview = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "allow_connectors": ["postgresql"]}),
+    );
+    assert_eq!(preview["rows"], json!([[1, 3], [2, 5]]), "{preview}");
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Orders", "m": m}], "allow_connectors": ["postgresql"]}),
+    );
+    let settings = run(&mut s, "source.settings", json!({}));
+    let pg = settings["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "postgresql")
+        .cloned()
+        .unwrap_or_else(|| panic!("{settings}"));
+    assert!(pg.to_string().contains("Odbc.DataSource"), "{pg}");
+    // a password in the connection string: refused, never shown
+    let e = s
+        .execute(
+            "source.navigate",
+            &json!({"kind": "odbc", "connection_string": format!("{cs};pwd=Hunter2")}),
+        )
+        .unwrap_err();
+    assert!(e.contains("credential") && !e.contains("Hunter2"), "{e}");
+    let tried = srv.seen().logins.len();
+    assert!(s.reader_check("source.navigate", &p).is_err());
+    let dir = TempDir::new("engine-odbc-server");
+    let mut server_mode = Session::server(ServerConfig::new(dir.path()).unwrap());
+    run(&mut server_mode, "model.new", json!({"name": "M"}));
+    let e = server_mode.execute("source.navigate", &p).unwrap_err();
+    assert!(e.contains("network"), "{e}");
+    assert_eq!(srv.seen().logins.len(), tried);
+}
+
+/// Get data › ODBC's sign-in (`source.credentials {kind: odbc}`): the user name and password are
+/// kept as the PostgreSQL connector's for the server the connection string reaches, so the
+/// Navigator then lists through them; a driver BIcraft does not stand in for is refused.
+#[test]
+fn odbc_credentials_are_kept_for_the_server_the_string_reaches() {
+    let srv = fake_server();
+    let mut s = session();
+    let server = srv.server();
+    let (host, port) = server.rsplit_once(':').unwrap();
+    let cs = format!("driver={{PostgreSQL Unicode}};server={host};port={port};database=shop");
+    let c = run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "odbc", "connection_string": cs, "user": USER, "password": PASSWORD}),
+    );
+    assert_eq!(
+        (c["kind"].as_str(), c["stored"].as_bool()),
+        (Some("postgresql"), Some(true)),
+        "{c}"
+    );
+    assert!(!c.to_string().contains(PASSWORD));
+    assert!(s.pg_credentials.get(&server).is_some());
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"kind": "odbc", "connection_string": cs}),
+    );
+    assert_eq!(nav["items"].as_array().map(Vec::len), Some(2), "{nav}");
+    let e = s
+        .execute(
+            "source.credentials",
+            &json!({"kind": "odbc", "connection_string": "driver={Other Driver};server=x", "user": USER}),
+        )
+        .unwrap_err();
+    assert!(e.contains("Other Driver"), "{e}");
+}
+
 /// The fake server's answers in its Vertica mode: Vertica's catalog listing, then the same tables.
 fn vertica_answer(q: &str) -> Reply {
     if q == sql::VERTICA_OBJECTS {

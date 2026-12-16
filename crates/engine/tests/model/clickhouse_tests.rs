@@ -161,3 +161,52 @@ fn clickhouse_from_get_data_to_refresh() {
     assert_eq!(c["cleared"], true, "{c}");
     assert!(s.clickhouse_credentials.get("127.0.0.1").is_none());
 }
+
+/// Get data › ODBC with ClickHouse's driver and no database: the Navigator lists each database's
+/// tables through the ClickHouse connector, named `database.table`, each `m` a
+/// `{[Name, Kind]}[Data]` step per level over `Odbc.DataSource` that previews; a SQL statement is
+/// refused with the reason (the connector runs none), before any request.
+#[test]
+fn odbc_get_data_lists_the_clickhouse_databases() {
+    let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(answer))).unwrap();
+    let port = srv.port();
+    let mut s = session();
+    run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "clickhouse", "server": "127.0.0.1", "user": USER, "password": PASSWORD}),
+    );
+    let cs = format!("Driver={{ClickHouse ODBC Driver (Unicode)}};Host=127.0.0.1;Port={port}");
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"kind": "odbc", "connection_string": cs}),
+    );
+    assert_eq!(nav["allow_connectors"], json!(["clickhouse"]));
+    let items = nav["items"].as_array().unwrap();
+    let names: Vec<&str> = items.iter().filter_map(|i| i["name"].as_str()).collect();
+    assert_eq!(names, ["shop.orders", "shop.recent"], "{nav}");
+    let m = items[0]["m"].as_str().unwrap().to_string();
+    for want in [
+        "Source = Odbc.DataSource(",
+        "shop_Database = Source{[Name=\"shop\",Kind=\"Database\"]}[Data]",
+        "orders_Table = shop_Database{[Name=\"orders\",Kind=\"Table\"]}[Data]",
+    ] {
+        assert!(m.contains(want), "{want}\n{m}");
+    }
+    let preview = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "allow_connectors": ["clickhouse"]}),
+    );
+    assert_eq!(preview["rows"], json!([[1, 3], [2, 5]]), "{preview}");
+    let before = srv.seen().queries.len();
+    let e = s
+        .execute(
+            "source.navigate",
+            &json!({"kind": "odbc", "connection_string": cs, "query": "SELECT 1"}),
+        )
+        .unwrap_err();
+    assert!(e.contains("native SQL statement"), "{e}");
+    assert_eq!(srv.seen().queries.len(), before);
+}
