@@ -1,6 +1,6 @@
 //! The Navigator of Get data: what a local source holds (the sheets and tables of a workbook, a
 //! text file, the lists of a JSON file, the tables of an XML document, a Parquet file, the files of
-//! a folder, the tables and saved queries of an Access database) and the M query that loads each item, in the shapes Power BI Desktop writes for them (docs/formats/data-sources.md,
+//! a folder, the tables and saved queries of an Access database, the pages and tables of a PDF file) and the M query that loads each item, in the shapes Power BI Desktop writes for them (docs/formats/data-sources.md,
 //! *Navigator*).
 //!
 //! Each query reads the source with the file functions of the evaluator (so only under
@@ -45,10 +45,15 @@ pub enum NavKind {
     /// A SQLite database file (`.db`, `.sqlite`, `.sqlite3`, `.db3`): its tables and views
     /// through `Odbc.DataSource` with a SQLite driver, typed by the declared columns.
     Sqlite,
+    /// A DuckDB database file (`.duckdb`, `.ddb`): its schemas' tables and views through
+    /// `Odbc.DataSource` with DuckDB's driver, typed by the file.
+    DuckDb,
+    /// A PDF file: its pages and the tables found in them, as `Pdf.Tables` lists them.
+    Pdf,
 }
 
 impl NavKind {
-    pub const ALL: [NavKind; 8] = [
+    pub const ALL: [NavKind; 10] = [
         NavKind::Excel,
         NavKind::Csv,
         NavKind::Json,
@@ -57,10 +62,12 @@ impl NavKind {
         NavKind::Xml,
         NavKind::Access,
         NavKind::Sqlite,
+        NavKind::DuckDb,
+        NavKind::Pdf,
     ];
 
     /// The name in commands (`excel`, `csv`, `json`, `folder`, `parquet`, `xml`, `access`,
-    /// `sqlite`).
+    /// `sqlite`, `duckdb`, `pdf`).
     pub fn name(self) -> &'static str {
         match self {
             NavKind::Excel => "excel",
@@ -71,6 +78,8 @@ impl NavKind {
             NavKind::Xml => "xml",
             NavKind::Access => "access",
             NavKind::Sqlite => "sqlite",
+            NavKind::DuckDb => "duckdb",
+            NavKind::Pdf => "pdf",
         }
     }
 
@@ -84,6 +93,8 @@ impl NavKind {
             "xml" => NavKind::Xml,
             "access" | "accdb" | "mdb" => NavKind::Access,
             "sqlite" | "sqlite3" | "db3" => NavKind::Sqlite,
+            "duckdb" | "ddb" => NavKind::DuckDb,
+            "pdf" => NavKind::Pdf,
             _ => return None,
         })
     }
@@ -99,6 +110,8 @@ impl NavKind {
             "xml" => NavKind::Xml,
             "accdb" | "mdb" => NavKind::Access,
             "db" | "sqlite" | "sqlite3" | "db3" => NavKind::Sqlite,
+            "duckdb" | "ddb" => NavKind::DuckDb,
+            "pdf" => NavKind::Pdf,
             _ => return None,
         })
     }
@@ -159,6 +172,7 @@ fn run(kind: NavKind, path: &str, opts: &SourceOptions, nav: &NavOptions) -> Res
         NavKind::Json => json(path, opts)?,
         NavKind::Folder => folder(path, opts, nav)?,
         NavKind::Xml => xml(path, opts)?,
+        NavKind::Pdf => pdf(path, opts)?,
         NavKind::Access => {
             // the file types its columns: no detected-type step
             let typed = NavOptions {
@@ -178,6 +192,18 @@ fn run(kind: NavKind, path: &str, opts: &SourceOptions, nav: &NavOptions) -> Res
                 ..nav.clone()
             };
             return Ok(sqlite(path, opts)?
+                .into_iter()
+                .take(MAX_ITEMS)
+                .map(|d| finish(d, opts, &typed, culture))
+                .collect());
+        }
+        NavKind::DuckDb => {
+            // the file types its columns: no detected-type step
+            let typed = NavOptions {
+                no_types: true,
+                ..nav.clone()
+            };
+            return Ok(duckdb(path, opts)?
                 .into_iter()
                 .take(MAX_ITEMS)
                 .map(|d| finish(d, opts, &typed, culture))
@@ -327,7 +353,13 @@ fn step_name(item: &str, kind: &str) -> String {
 }
 
 fn excel(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
-    let source = format!("Excel.Workbook({}, null, true)", contents(path));
+    workbook_drafts(format!("Excel.Workbook({}, null, true)", contents(path)), opts)
+}
+
+/// The items of the workbook `source` (an M expression whose value is `Excel.Workbook`'s
+/// navigation table): its sheets, tables and named ranges, each `Source{[Item, Kind]}[Data]`, a
+/// sheet's first row promoted when it reads as headers.
+fn workbook_drafts(source: String, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
     // two rows of each sheet tell whether its first row holds headers: the rest is not read
     let (_, v) = value_with_hint(&source, opts, Some(2))?;
     let Value::Table(t) = v else {
@@ -389,6 +421,102 @@ fn excel(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
             kind,
             steps,
             hidden,
+        });
+    }
+    Ok(out)
+}
+
+/// The source call of a PDF file, as the Navigator writes it (docs/formats/pdf.md).
+pub fn pdf_source(path: &str) -> String {
+    format!("Pdf.Tables({}, [Implementation=\"1.3\"])", contents(path))
+}
+
+/// The pages (`Page`) and the tables found in them (`Table`) of a PDF file, each
+/// `Source{[Id=…]}[Data]` in a step named after its id, its first row promoted when it reads as
+/// headers (docs/formats/pdf.md).
+fn pdf(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
+    let source = pdf_source(path);
+    let (_, v) = value_with_hint(&source, opts, Some(2))?;
+    let listed = || Error::UnsupportedSource("the PDF file did not list its pages".into());
+    let Value::Table(t) = v else {
+        return Err(listed());
+    };
+    let (Some(ci), Some(ck), Some(cd)) = (t.index("Id"), t.index("Kind"), t.index("Data")) else {
+        return Err(listed());
+    };
+    let mut out = Vec::new();
+    for row in t.rows.iter().take(MAX_ITEMS) {
+        let (Some(id), Some(kind)) = (row.get(ci).and_then(text_of), row.get(ck).and_then(text_of)) else {
+            continue;
+        };
+        let kind: &'static str = match kind.as_str() {
+            "Page" => "Page",
+            "Table" => "Table",
+            _ => continue,
+        };
+        let step = m_field(&id);
+        let mut steps = vec![
+            ("Source".to_string(), source.clone()),
+            (step, format!("Source{{[Id={}]}}[Data]", m_literal(&id))),
+        ];
+        if let Some(Value::Table(data)) = row.get(cd)
+            && let Some(first) = data.rows.first()
+            && data.rows.len() > 1
+        {
+            let texts: Vec<Option<String>> = first
+                .iter()
+                .map(|v| match v {
+                    Value::Text(t) => Some(t.to_string()),
+                    Value::Null => Some(String::new()),
+                    _ => None,
+                })
+                .collect();
+            if header_row(texts.iter().map(Option::as_deref)) {
+                promoted(&mut steps);
+            }
+        }
+        out.push(Draft {
+            name: id,
+            kind,
+            steps,
+            hidden: false,
+        });
+    }
+    Ok(out)
+}
+
+/// The source call of a Python or R script: `Python.Execute(script)` or `R.Execute(script)`
+/// (docs/formats/scripts.md).
+pub fn script_source(function: &str, script: &str) -> String {
+    format!("{function}({})", m_literal(script))
+}
+
+/// The Navigator of a Python or R script (`function` `Python.Execute` or `R.Execute`,
+/// docs/formats/scripts.md): the data frames it leaves, each `Source{[Name=…]}[Value]` in a step
+/// named after it. The script runs once here, through the connector `opts.connectors` holds
+/// (callers allow it); each item's query runs it again when previewed or loaded.
+pub fn script(function: &str, script: &str, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
+    let source = script_source(function, script);
+    let t = super::load_m_with(&format!("Table.SelectColumns({source}, {{\"Name\"}})"), opts)?;
+    let mut out = Vec::new();
+    for i in 0..t.row_count().min(MAX_ITEMS) {
+        let Some(crate::CellValue::Text(name)) = t.column("Name").and_then(|c| c.values.get(i)) else {
+            continue;
+        };
+        let step = m_field(name);
+        let steps = vec![
+            ("Source".to_string(), source.clone()),
+            (
+                step.clone(),
+                format!("Source{{[Name={}]}}[Value]", m_literal(name)),
+            ),
+        ];
+        out.push(NavItem {
+            name: name.clone(),
+            kind: "Table".into(),
+            m: let_text(&steps, &step),
+            hidden: false,
+            error: None,
         });
     }
     Ok(out)
@@ -503,6 +631,117 @@ fn sqlite(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
         ];
         out.push(Draft {
             name,
+            kind,
+            steps,
+            hidden: false,
+        });
+    }
+    Ok(out)
+}
+
+/// The ODBC connection string of a DuckDB database file, as BIcraft's Get data writes it: the
+/// first of [`super::sources::DUCKDB_DRIVERS`] and the path (in braces when it holds `;`, `{` or
+/// `}`, a `}` doubled).
+pub fn duckdb_connection(path: &str) -> String {
+    let driver = super::sources::DUCKDB_DRIVERS
+        .first()
+        .copied()
+        .unwrap_or("DuckDB Driver");
+    let database = if path.contains([';', '{', '}']) || path != path.trim() {
+        format!("{{{}}}", path.replace('}', "}}"))
+    } else {
+        path.to_string()
+    };
+    format!("driver={{{driver}}};database={database}")
+}
+
+/// The source call of a DuckDB database file, as Desktop's ODBC Navigator writes it with
+/// hierarchical navigation.
+pub fn duckdb_source(path: &str) -> String {
+    format!(
+        "Odbc.DataSource({}, [HierarchicalNavigation=true])",
+        m_literal(&duckdb_connection(path))
+    )
+}
+
+/// The rows of a navigation table as (name, kind, data), for the levels of a hierarchical ODBC
+/// source.
+fn nav_levels(v: &Value) -> Option<Vec<(String, String, Value)>> {
+    let Value::Table(t) = v else {
+        return None;
+    };
+    let (cn, ck, cd) = (t.index("Name")?, t.index("Kind")?, t.index("Data")?);
+    Some(
+        t.rows
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    r.get(cn).and_then(text_of)?,
+                    r.get(ck).and_then(text_of)?,
+                    r.get(cd)?.clone(),
+                ))
+            })
+            .collect(),
+    )
+}
+
+/// The tables (`Table`) and views (`View`) of a DuckDB database, with one step per level of
+/// hierarchical navigation: `<database>_Database`, `<schema>_Schema`, then `<name>_Table` (or
+/// `_View`), each `<previous>{[Name=…,Kind=…]}[Data]`. An item whose name another schema also
+/// has is named `<schema>.<name>`. Only the catalog is read here; each item's preview reads its
+/// own rows, and a view BIcraft does not run has `error`.
+fn duckdb(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
+    let source = duckdb_source(path);
+    let (_, v) = value_of(&source, opts)?;
+    let listed = || Error::UnsupportedSource("the DuckDB database did not list its tables".into());
+    let step = |prev: &str, name: &str, kind: &str| {
+        format!("{prev}{{[Name={},Kind=\"{kind}\"]}}[Data]", m_literal(name))
+    };
+    let mut items = Vec::new();
+    for (db, db_kind, schemas) in nav_levels(&v).ok_or_else(listed)? {
+        if db_kind != "Database" {
+            continue;
+        }
+        for (schema, schema_kind, entries) in nav_levels(&schemas).ok_or_else(listed)? {
+            if schema_kind != "Schema" {
+                continue;
+            }
+            for (name, kind, _) in nav_levels(&entries).ok_or_else(listed)? {
+                let kind: &'static str = match kind.as_str() {
+                    "Table" => "Table",
+                    "View" => "View",
+                    _ => continue,
+                };
+                items.push((db.clone(), schema.clone(), name, kind));
+                if items.len() >= MAX_ITEMS {
+                    break;
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (db, schema, name, kind) in &items {
+        let shared = items
+            .iter()
+            .filter(|(_, _, n, _)| n.eq_ignore_ascii_case(name))
+            .count()
+            > 1;
+        let (db_step, schema_step) = (
+            m_field(&format!("{db}_Database")),
+            m_field(&format!("{schema}_Schema")),
+        );
+        let steps = vec![
+            ("Source".to_string(), source.clone()),
+            (db_step.clone(), step("Source", db, "Database")),
+            (schema_step.clone(), step(&db_step, schema, "Schema")),
+            (m_field(&format!("{name}_{kind}")), step(&schema_step, name, kind)),
+        ];
+        out.push(Draft {
+            name: if shared {
+                format!("{schema}.{name}")
+            } else {
+                name.clone()
+            },
             kind,
             steps,
             hidden: false,
@@ -1001,6 +1240,18 @@ pub fn azure_postgresql(server: &str, database: &str, opts: &SourceOptions) -> R
     database_items(source, false, opts)
 }
 
+/// The Navigator of an Azure HorizonDB database: as [`postgresql`]'s, over
+/// `AzureHorizonDB.Database(server, database)`, the function Power Query's Azure HorizonDB
+/// Database connector takes (Microsoft Learn); it takes no native query.
+pub fn azure_horizondb(server: &str, database: &str, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
+    let source = format!(
+        "AzureHorizonDB.Database({}, {})",
+        m_literal(server),
+        m_literal(database)
+    );
+    database_items(source, false, opts)
+}
+
 /// The Navigator of an Azure Database for MySQL server: as [`mysql`]'s, over
 /// `AzureDatabaseForMySQL.Database(server, database)`, the function Power Query's Azure Database
 /// for MySQL connector takes (Microsoft Learn); it takes no native query here.
@@ -1020,6 +1271,41 @@ pub fn azure_mysql(server: &str, database: &str, opts: &SourceOptions) -> Result
 /// here (`Value.NativeQuery` over the source runs one).
 pub fn dataverse(server: &str, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
     let source = format!("CommonDataService.Database({})", m_literal(server));
+    database_items(source, false, opts)
+}
+
+/// The source of a SQL database in Fabric (docs/formats/fabric.md): `FabricSql.Contents()`
+/// navigated to the workspace and the database by their REST API ids.
+pub fn fabric_sql_source(workspace: &str, database: &str) -> String {
+    format!(
+        "FabricSql.Contents(){{[workspaceId={}]}}[Data]{{[sqlDatabaseId={}]}}[Data]",
+        m_literal(workspace),
+        m_literal(database)
+    )
+}
+
+/// The Navigator of a SQL database in Fabric, as [`sql_server`]'s over [`fabric_sql_source`]. The
+/// listing runs through the connector `opts.connectors` holds (it must handle
+/// `FabricSql.Contents`).
+pub fn fabric_sql(workspace: &str, database: &str, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
+    database_items(fabric_sql_source(workspace, database), false, opts)
+}
+
+/// The Navigator of a Fabric item's SQL analytics endpoint, as [`sql_server`]'s over
+/// `OneLake.SqlAnalytics(workspace, database, artifactType)` (the workspace id, the item's name
+/// and type). The listing runs through the connector `opts.connectors` holds.
+pub fn fabric_sql_analytics(
+    workspace: &str,
+    database: &str,
+    artifact_type: &str,
+    opts: &SourceOptions,
+) -> Result<Vec<NavItem>, Error> {
+    let source = format!(
+        "OneLake.SqlAnalytics({}, {}, {})",
+        m_literal(workspace),
+        m_literal(database),
+        m_literal(artifact_type)
+    );
     database_items(source, false, opts)
 }
 
@@ -1185,6 +1471,22 @@ pub fn hana(server: &str, query: Option<&str>, opts: &SourceOptions) -> Result<V
     database_items(hana_source(server, query), query.is_some(), opts)
 }
 
+/// The source call of an Oracle server: `Oracle.Database(server)`, the function of Power Query's
+/// Oracle database connector (Microsoft Learn), with `[Query=…]` for a native statement.
+pub fn oracle_source(server: &str, query: Option<&str>) -> String {
+    match query {
+        Some(q) => format!("Oracle.Database({}, [Query={}])", m_literal(server), m_literal(q)),
+        None => format!("Oracle.Database({})", m_literal(server)),
+    }
+}
+
+/// The Navigator of an Oracle server (docs/formats/oracle.md): as [`hana`]'s, over
+/// `Oracle.Database`: the tables and views outside the schemas Oracle maintains. The listing runs
+/// through the connector `opts.connectors` holds (it must handle `Oracle.Database`).
+pub fn oracle(server: &str, query: Option<&str>, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
+    database_items(oracle_source(server, query), query.is_some(), opts)
+}
+
 /// The source call of a Spark server as Power BI Desktop's Get data writes it
 /// (docs/formats/desktop-connectors.md): `ApacheSpark.Tables(server, 0, [BatchSize=null,
 /// HierarchicalNavigation=null, Implementation=null])`, the protocol as its number (2 for Thrift
@@ -1294,6 +1596,46 @@ pub fn hive_llap(source: String, opts: &SourceOptions) -> Result<(Vec<NavItem>, 
     Ok((out, false))
 }
 
+/// The Navigator of a SingleStore database (docs/formats/mysql.md, *SingleStore*): its tables and
+/// views, each `m` `SingleStoreODBC.Contents(server, database)` (Microsoft Learn's SingleStore
+/// connector) then `<table>_<Kind> = Source{[Name, Kind]}[Data]`, the shape of
+/// `MariaDB.Contents` with a database (Learn does not describe SingleStore's Navigator). The
+/// listing runs through the connector `opts.connectors` holds; the flag says it stopped at
+/// [`MAX_ITEMS`] items.
+pub fn singlestore(
+    server: &str,
+    database: &str,
+    opts: &SourceOptions,
+) -> Result<(Vec<NavItem>, bool), Error> {
+    let source = format!(
+        "SingleStoreODBC.Contents({}, {})",
+        m_literal(server),
+        m_literal(database)
+    );
+    let mut out = Vec::new();
+    for (table, kind) in nav_rows(&source, opts)? {
+        if kind != "Table" && kind != "View" {
+            continue;
+        }
+        if out.len() >= MAX_ITEMS {
+            return Ok((out, true));
+        }
+        let step = m_field(&format!("{table}_{kind}"));
+        let steps = vec![
+            ("Source".to_string(), source.clone()),
+            (step.clone(), nav_step("Source", &table, &kind)),
+        ];
+        out.push(NavItem {
+            name: table,
+            kind,
+            m: let_text(&steps, &step),
+            hidden: false,
+            error: None,
+        });
+    }
+    Ok((out, false))
+}
+
 /// The source call of a MariaDB server: `MariaDB.Contents(server[, database])`, the function of
 /// Power Query's MariaDB connector (Microsoft Learn).
 pub fn mariadb_source(server: &str, database: Option<&str>) -> String {
@@ -1387,6 +1729,20 @@ pub fn vertica(server: &str, database: &str, opts: &SourceOptions) -> Result<(Ve
     schema_items(vertica_source(server, database), opts)
 }
 
+/// The source call of an IBM Netezza database: `Netezza.Database(server, database)`, the
+/// function of Power Query's IBM Netezza connector (Microsoft Learn).
+pub fn netezza_source(server: &str, database: &str) -> String {
+    format!("Netezza.Database({}, {})", m_literal(server), m_literal(database))
+}
+
+/// The Navigator of an IBM Netezza database (docs/formats/netezza.md), flat as the connector
+/// navigates by default: as [`postgresql`]'s, each table or view named `schema.table` and reached
+/// by `Schema` and `Item`. The listing runs through the connector `opts.connectors` holds (it
+/// must handle `Netezza.Database`).
+pub fn netezza(server: &str, database: &str, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
+    database_items(netezza_source(server, database), false, opts)
+}
+
 /// The source call of an Exasol cluster: `Exasol.Database(server, encrypted)`, the function of
 /// Power Query's Exasol connector (Microsoft Learn), `encrypted` `"Yes"` or `"No"`.
 pub fn exasol_source(server: &str, encrypted: bool) -> String {
@@ -1408,15 +1764,20 @@ pub fn exasol(server: &str, encrypted: bool, opts: &SourceOptions) -> Result<(Ve
 /// `View`), named `schema.table`, each with a `Source` step, a `<schema>_Schema` step and a
 /// `<table>_Table` or `_View` step; see [`vertica`].
 fn schema_items(source: String, opts: &SourceOptions) -> Result<(Vec<NavItem>, bool), Error> {
+    level_items(source, "Schema", opts)
+}
+
+/// As [`schema_items`], over a first level of `Kind` `level` (`Schema`, `Database`).
+fn level_items(source: String, level: &str, opts: &SourceOptions) -> Result<(Vec<NavItem>, bool), Error> {
     let schemas = nav_rows(&source, opts)?;
     let mut out = Vec::new();
-    for (i, (schema, _)) in schemas.iter().filter(|(_, k)| k == "Schema").enumerate() {
+    for (i, (schema, _)) in schemas.iter().filter(|(_, k)| k == level).enumerate() {
         // the schemas' listing was the first
         if i + 1 >= MAX_LISTINGS {
             return Ok((out, true));
         }
-        let schema_step = m_field(&format!("{schema}_Schema"));
-        for (table, kind) in nav_rows(&nav_step(&source, schema, "Schema"), opts)? {
+        let schema_step = m_field(&format!("{schema}_{level}"));
+        for (table, kind) in nav_rows(&nav_step(&source, schema, level), opts)? {
             if kind != "Table" && kind != "View" {
                 continue;
             }
@@ -1426,7 +1787,7 @@ fn schema_items(source: String, opts: &SourceOptions) -> Result<(Vec<NavItem>, b
             let table_step = m_field(&format!("{table}_{kind}"));
             let steps = vec![
                 ("Source".to_string(), source.clone()),
-                (schema_step.clone(), nav_step("Source", schema, "Schema")),
+                (schema_step.clone(), nav_step("Source", schema, level)),
                 (table_step.clone(), nav_step(&schema_step, &table, &kind)),
             ];
             out.push(NavItem {
@@ -1513,6 +1874,232 @@ pub fn kusto_source(cluster: &str, database: Option<&str>) -> String {
         ),
         None => format!("AzureDataExplorer.Databases({})", m_literal(cluster)),
     }
+}
+
+/// The source call of an Azure Resource Graph query (Learn's connector page):
+/// `AzureResourceGraph.Query(query, scope, subscription, managementGroup, options)`, the
+/// arguments after the query given as text (or `null`) up to the last one set, the options record
+/// `[resultTruncated = false]` only when all records are asked.
+pub fn resource_graph_source(
+    query: &str,
+    scope: Option<&str>,
+    subscriptions: Option<&str>,
+    groups: Option<&str>,
+    all_records: bool,
+) -> String {
+    let text = |v: Option<&str>| v.map_or_else(|| "null".to_string(), m_literal);
+    let mut args = vec![
+        m_literal(query),
+        text(scope),
+        text(subscriptions),
+        text(groups),
+        if all_records {
+            "[resultTruncated = false]".to_string()
+        } else {
+            "null".to_string()
+        },
+    ];
+    while args.len() > 1 && args.last().is_some_and(|a| a == "null") {
+        args.pop();
+    }
+    format!("AzureResourceGraph.Query({})", args.join(", "))
+}
+
+/// The Navigator of an Azure Resource Graph query (docs/formats/resource-graph.md): one item
+/// named `Query`, its `m` one `Source` step, the call `source`
+/// ([`resource_graph_source`]). The query runs once through the connector `opts.connectors`
+/// holds, so a refused query, scope or sign-in shows here; the item's column names are returned
+/// with it.
+pub fn resource_graph(source: &str, opts: &SourceOptions) -> Result<(NavItem, Vec<String>), Error> {
+    let table = super::load_m_with(source, opts)?;
+    let columns = table.columns().iter().map(|c| c.name.clone()).collect();
+    let steps = vec![("Source".to_string(), source.to_string())];
+    Ok((
+        NavItem {
+            name: "Query".into(),
+            kind: "Table".into(),
+            m: let_text(&steps, "Source"),
+            hidden: false,
+            error: None,
+        },
+        columns,
+    ))
+}
+
+/// The source call of an Azure Cosmos DB account (Power BI Desktop's Azure Cosmos DB v1
+/// connector): `DocumentDB.Contents(url)`, then the database and the collection when given.
+pub fn cosmosdb_source(url: &str, database: Option<&str>, collection: Option<&str>) -> String {
+    let mut args = vec![m_literal(url)];
+    args.extend(database.map(m_literal));
+    args.extend(collection.map(m_literal));
+    format!("DocumentDB.Contents({})", args.join(", "))
+}
+
+/// The `id` column of the table `expr` evaluates to.
+fn ids(expr: &str, opts: &SourceOptions) -> Result<Vec<String>, Error> {
+    let t = super::load_m_with(&format!("Table.SelectColumns({expr}, {{\"id\"}})"), opts)?;
+    Ok((0..t.row_count())
+        .filter_map(|i| match t.column("id").and_then(|c| c.values.get(i)) {
+            Some(crate::CellValue::Text(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .collect())
+}
+
+/// The Navigator of an Azure Cosmos DB account (docs/formats/cosmosdb.md): the collections of
+/// each database (of `database` alone when given), named `database.collection`, each item's `m`
+/// one `Source` step, `DocumentDB.Contents(url, database, collection)`: its `Document` records.
+/// The listings (the databases, then one per database, at most [`MAX_LISTINGS`]) run through the
+/// connector `opts.connectors` holds; the flag says the listing stopped at [`MAX_ITEMS`] items or
+/// [`MAX_LISTINGS`] listings.
+pub fn cosmosdb(
+    url: &str,
+    database: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<(Vec<NavItem>, bool), Error> {
+    let databases = match database {
+        Some(d) => vec![d.to_string()],
+        None => ids(&cosmosdb_source(url, None, None), opts)?,
+    };
+    let mut out = Vec::new();
+    for (i, db) in databases.iter().enumerate() {
+        if i + 1 >= MAX_LISTINGS {
+            return Ok((out, true));
+        }
+        for coll in ids(&cosmosdb_source(url, Some(db), None), opts)? {
+            if out.len() >= MAX_ITEMS {
+                return Ok((out, true));
+            }
+            let steps = vec![("Source".to_string(), cosmosdb_source(url, Some(db), Some(&coll)))];
+            out.push(NavItem {
+                name: format!("{db}.{coll}"),
+                kind: "Table".into(),
+                m: let_text(&steps, "Source"),
+                hidden: false,
+                error: None,
+            });
+        }
+    }
+    Ok((out, false))
+}
+
+/// The source call of an Active Directory forest: `ActiveDirectory.Domains(domain)`.
+pub fn active_directory_source(domain: &str) -> String {
+    format!("ActiveDirectory.Domains({})", m_literal(domain))
+}
+
+/// The Navigator of an Active Directory forest (docs/formats/active-directory.md): the object
+/// categories of each domain of the forest `domain` names, named `domain.category`, each with a
+/// `Source` step, a step per domain (`Source{[Name = domain]}[Data]`) and a step per category
+/// (`…{[Name = category]}[Data]`): its objects. The listings (the domains, then one per domain,
+/// at most [`MAX_LISTINGS`]) run through the connector `opts.connectors` holds; the flag says
+/// the listing stopped at [`MAX_ITEMS`] items or [`MAX_LISTINGS`] listings.
+pub fn active_directory(domain: &str, opts: &SourceOptions) -> Result<(Vec<NavItem>, bool), Error> {
+    let source = active_directory_source(domain);
+    let mut out = Vec::new();
+    for (i, (name, _)) in nav_rows(&source, opts)?.into_iter().enumerate() {
+        if i + 1 >= MAX_LISTINGS {
+            return Ok((out, true));
+        }
+        let domain_step = m_field(&name);
+        for (category, kind) in nav_rows(&name_step(&source, &name), opts)? {
+            if out.len() >= MAX_ITEMS {
+                return Ok((out, true));
+            }
+            let category_step = m_field(&category);
+            let steps = vec![
+                ("Source".to_string(), source.clone()),
+                (domain_step.clone(), name_step("Source", &name)),
+                (category_step.clone(), name_step(&domain_step, &category)),
+            ];
+            out.push(NavItem {
+                name: format!("{name}.{category}"),
+                kind,
+                m: let_text(&steps, &category_step),
+                hidden: false,
+                error: None,
+            });
+        }
+    }
+    Ok((out, false))
+}
+
+/// The source call of the Azure Cosmos DB v2 connector: `CosmosDB.Contents(host)`
+/// (docs/formats/cosmosdb.md).
+pub fn cosmosdb_v2_source(host: &str) -> String {
+    format!("CosmosDB.Contents({})", m_literal(host))
+}
+
+/// The Navigator of an Azure Cosmos DB account through the v2 connector
+/// (docs/formats/cosmosdb.md): the containers of each database, named `database.container`,
+/// navigated by `Name` and `Kind` (`Database`, then `Table`), each with a `Source` step, a
+/// `<database>_Database` step and a `<container>_Table` step. The listings run through the
+/// connector `opts.connectors` holds (it must handle `CosmosDB.Contents`); the flag says the
+/// listing stopped at [`MAX_ITEMS`] items or [`MAX_LISTINGS`] listings.
+pub fn cosmosdb_v2(host: &str, opts: &SourceOptions) -> Result<(Vec<NavItem>, bool), Error> {
+    level_items(cosmosdb_v2_source(host), "Database", opts)
+}
+
+/// The source call of the Delta Sharing connector: `DeltaSharing.Contents(host)`
+/// (docs/formats/delta-sharing.md).
+pub fn delta_sharing_source(host: &str) -> String {
+    format!("DeltaSharing.Contents({})", m_literal(host))
+}
+
+/// The Navigator of a Delta Sharing server (docs/formats/delta-sharing.md): the tables of each
+/// schema of each share (of `share` alone when given), named `share.schema.table`, navigated by
+/// `Name` and `Kind` (`Share`, `Schema`, then `Table`), each with a `Source` step, a
+/// `<share>_Share` step, a `<schema>_Schema` step and a `<table>_Table` step. The listings run
+/// through the connector `opts.connectors` holds (it must handle `DeltaSharing.Contents`); the
+/// flag says the listing stopped at [`MAX_ITEMS`] items or [`MAX_LISTINGS`] listings.
+pub fn delta_sharing(
+    host: &str,
+    share: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<(Vec<NavItem>, bool), Error> {
+    catalog_items(delta_sharing_source(host), share, Some("Share"), opts)
+}
+
+/// The source call of the FHIR connector: `Fhir.Contents(url, searchQuery)`, the search query
+/// `null` when none is given, as Learn's examples write it (docs/formats/fhir.md).
+pub fn fhir_source(url: &str, search_query: Option<&str>) -> String {
+    format!(
+        "Fhir.Contents({}, {})",
+        m_literal(url),
+        search_query.map_or_else(|| "null".to_string(), m_literal)
+    )
+}
+
+/// The Navigator of a FHIR server (docs/formats/fhir.md): its resource types (the searched type
+/// alone with a search query), each with a `Source` step and a `<Type>` step navigated by `Name`
+/// (Learn's `Source{[Name = "Patient"]}[Data]`). The listing runs through the connector
+/// `opts.connectors` holds (it must handle `Fhir.Contents`); the flag says it stopped at
+/// [`MAX_ITEMS`] items.
+pub fn fhir(
+    url: &str,
+    search_query: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<(Vec<NavItem>, bool), Error> {
+    let source = fhir_source(url, search_query);
+    let mut out = Vec::new();
+    for (ty, kind) in nav_rows(&source, opts)? {
+        if out.len() >= MAX_ITEMS {
+            return Ok((out, true));
+        }
+        let step = m_field(&ty);
+        let steps = vec![
+            ("Source".to_string(), source.clone()),
+            (step.clone(), name_step("Source", &ty)),
+        ];
+        out.push(NavItem {
+            name: ty,
+            kind,
+            m: let_text(&steps, &step),
+            hidden: false,
+            error: None,
+        });
+    }
+    Ok((out, false))
 }
 
 /// The key lookup `{[Name = name]}[Data]` on `of` (Learn's navigation by name).
@@ -1612,13 +2199,24 @@ pub fn databricks_source(host: &str, http_path: &str) -> String {
 /// [Catalog = …]])`, the function of Power Query's Starburst connector (Microsoft Learn), the
 /// options record only with a catalog.
 pub fn starburst_source(host: &str, port: u16, catalog: Option<&str>) -> String {
+    starburst_call("StarburstPresto.Contents", host, port, catalog)
+}
+
+/// The source call of a Starburst coordinator secured by Microsoft Entra ID:
+/// `StarburstAad.Contents(host, port[, [Catalog = …]])` (Microsoft Learn, *Starburst secured by
+/// Entra ID*), as [`starburst_source`].
+pub fn starburst_aad_source(host: &str, port: u16, catalog: Option<&str>) -> String {
+    starburst_call("StarburstAad.Contents", host, port, catalog)
+}
+
+fn starburst_call(function: &str, host: &str, port: u16, catalog: Option<&str>) -> String {
     match catalog {
         Some(c) => format!(
-            "StarburstPresto.Contents({}, {port}, [Catalog={}])",
+            "{function}({}, {port}, [Catalog={}])",
             m_literal(host),
             m_literal(c)
         ),
-        None => format!("StarburstPresto.Contents({}, {port})", m_literal(host)),
+        None => format!("{function}({}, {port})", m_literal(host)),
     }
 }
 
@@ -1638,6 +2236,66 @@ pub fn starburst(
         Some("Database"),
         opts,
     )
+}
+
+/// [`starburst`]'s Navigator over `StarburstAad.Contents` (the connector must handle it).
+pub fn starburst_aad(
+    host: &str,
+    port: u16,
+    catalog: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<(Vec<NavItem>, bool), Error> {
+    catalog_items(
+        starburst_aad_source(host, port, catalog),
+        catalog,
+        Some("Database"),
+        opts,
+    )
+}
+
+/// The source call of an Amazon Athena DSN: `AmazonAthena.Databases(dsn)`, the function of
+/// Power Query's Amazon Athena connector (Microsoft Learn), without a role.
+pub fn amazon_athena_source(dsn: &str) -> String {
+    format!("AmazonAthena.Databases({})", m_literal(dsn))
+}
+
+/// The Navigator of an Amazon Athena DSN (docs/formats/amazon-athena.md): as [`snowflake`]'s,
+/// over its data catalogs (`Kind = "Database"`), their databases (`"Schema"`) and their tables
+/// and views, named `catalog.database.table`. The listings run through the connector
+/// `opts.connectors` holds (it must handle `AmazonAthena.Databases`).
+pub fn amazon_athena(dsn: &str, opts: &SourceOptions) -> Result<(Vec<NavItem>, bool), Error> {
+    catalog_items(amazon_athena_source(dsn), None, Some("Database"), opts)
+}
+
+/// The source call of an OpenSearch cluster: `function(server, port, useSsl)`, the three
+/// parameters of Microsoft Learn's OpenSearch Project and Amazon OpenSearch Service pages
+/// (`function` is `OpenSearchProject.Contents` or `AmazonOpenSearchService.Contents`).
+pub fn opensearch_source(function: &str, server: &str, port: u16, use_ssl: bool) -> String {
+    format!("{function}({}, {port}, {use_ssl})", m_literal(server))
+}
+
+/// The Navigator of an OpenSearch cluster (docs/formats/opensearch.md), the source call
+/// [`opensearch_source`] writes: its indexes as one flat list, each with a `Source` step and a
+/// `<index>_Table` step navigated by `Name` and `Kind` (BIcraft's shape; Desktop's was not
+/// compared). The listing runs through the connector `opts.connectors` holds; the flag says it
+/// stopped at [`MAX_ITEMS`] items.
+pub fn opensearch(source: String, opts: &SourceOptions) -> Result<(Vec<NavItem>, bool), Error> {
+    hive_llap(source, opts)
+}
+
+/// The source call of an Elasticsearch cluster: `ElasticSearch.Database(url)`, Microsoft Learn's
+/// required parameter (the optional `keyColumnName` is left out: no document identifiers).
+pub fn elasticsearch_source(url: &str) -> String {
+    format!("ElasticSearch.Database({})", m_literal(url))
+}
+
+/// The Navigator of an Elasticsearch cluster (docs/formats/opensearch.md, *Elasticsearch*), the
+/// source call [`elasticsearch_source`] writes: its indexes as one flat list, each with a
+/// `Source` step and a `<index>_Table` step navigated by `Name` and `Kind` (BIcraft's shape; Learn
+/// shows none and Desktop's was not compared). The listing runs through the connector
+/// `opts.connectors` holds; the flag says it stopped at [`MAX_ITEMS`] items.
+pub fn elasticsearch(source: String, opts: &SourceOptions) -> Result<(Vec<NavItem>, bool), Error> {
+    hive_llap(source, opts)
 }
 
 /// Most listings (one statement each) a Snowflake or Databricks Navigator runs.
@@ -1704,6 +2362,68 @@ pub fn bigquery(
     opts: &SourceOptions,
 ) -> Result<(Vec<NavItem>, bool), Error> {
     catalog_items(bigquery_source(billing_project), project, None, opts)
+}
+
+/// The source call of Salesforce Objects (`Salesforce.Data`) or Salesforce Reports
+/// (`Salesforce.Reports`), Power Query's Salesforce connectors' functions (Microsoft Learn):
+/// the login URL, then `[ApiVersion=…]` when a version is given (digits, an optional `.` and
+/// digits; anything else is left out).
+pub fn salesforce_source(reports: bool, login: &str, api_version: Option<&str>) -> String {
+    let function = if reports {
+        "Salesforce.Reports"
+    } else {
+        "Salesforce.Data"
+    };
+    let version = api_version.map(str::trim).filter(|v| {
+        let (major, minor) = v.split_once('.').unwrap_or((v, "0"));
+        let digits = |s: &str| !s.is_empty() && s.len() <= 3 && s.bytes().all(|b| b.is_ascii_digit());
+        digits(major) && digits(minor)
+    });
+    match version {
+        Some(v) => format!(
+            "{function}({}, [ApiVersion={}])",
+            m_literal(login),
+            v.strip_suffix(".0").unwrap_or(v)
+        ),
+        None => format!("{function}({})", m_literal(login)),
+    }
+}
+
+/// The Navigator of Salesforce Objects or Salesforce Reports (docs/formats/salesforce.md): the
+/// org's queryable objects by API name, or its reports by name, each with a `Source` step and a
+/// step named after the item (`Source{[Name="Account"]}[Data]`). The listing runs through the
+/// connector `opts.connectors` holds (it must handle `Salesforce.Data` and
+/// `Salesforce.Reports`); the flag says it stopped at [`MAX_ITEMS`] items.
+pub fn salesforce(
+    reports: bool,
+    login: &str,
+    api_version: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<(Vec<NavItem>, bool), Error> {
+    let source = salesforce_source(reports, login, api_version);
+    let mut out = Vec::new();
+    for (name, kind) in nav_rows(&source, opts)? {
+        if out.len() >= MAX_ITEMS {
+            return Ok((out, true));
+        }
+        // a report named `Source` must not name its step after the source's
+        let step = m_field(if name == "Source" { "Source 1" } else { &name });
+        let steps = vec![
+            ("Source".to_string(), source.clone()),
+            (
+                step.clone(),
+                format!("Source{{[Name={}]}}[Data]", m_literal(&name)),
+            ),
+        ];
+        out.push(NavItem {
+            name,
+            kind,
+            m: let_text(&steps, &step),
+            hidden: false,
+            error: None,
+        });
+    }
+    Ok((out, false))
 }
 
 /// The `(Name, Kind)` rows of the navigation table `expr` evaluates to.
@@ -1857,6 +2577,83 @@ fn database_items(source: String, native: bool, opts: &SourceOptions) -> Result<
         });
     }
     Ok(out)
+}
+
+/// The source call of an ODBC connection: `Odbc.DataSource(connection)`, or with a SQL statement
+/// `Odbc.Query(connection, query)`.
+pub fn odbc_source(connection: &str, query: Option<&str>) -> String {
+    match query {
+        Some(q) => format!("Odbc.Query({}, {})", m_literal(connection), m_literal(q)),
+        None => format!("Odbc.DataSource({})", m_literal(connection)),
+    }
+}
+
+/// The Navigator of an ODBC connection to a database whose driver BIcraft stands in for
+/// (docs/formats/odbc.md): as [`sql_server`]'s, over `Odbc.DataSource(connection)` (the mapped
+/// connector's navigation table: `Name`, `Data`, `Schema`, `Item`, `Kind`); with a SQL
+/// statement, one item `Query1`, `Odbc.Query(connection, query)`. The listing runs through the
+/// connector `opts.connectors` holds.
+pub fn odbc(connection: &str, query: Option<&str>, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
+    database_items(odbc_source(connection, query), query.is_some(), opts)
+}
+
+/// The Navigator of an ODBC connection whose node is a tree navigated by `Name` and `Kind`
+/// (docs/formats/odbc.md, *Navigation and queries*): `levels` are the kinds of the levels under
+/// `Odbc.DataSource(connection)` above its tables and views (`["Database", "Schema"]` for a
+/// Snowflake account, `["Database"]` for a ClickHouse server, `["Schema"]` for an Exasol
+/// cluster, none for a node that lists its tables), each item named by its path
+/// (`database.schema.table`) with one step per level. The listings run through the connector
+/// `opts.connectors` holds; the flag says the listing stopped at [`MAX_ITEMS`] items or
+/// [`MAX_LISTINGS`] listings.
+pub fn odbc_tree(
+    connection: &str,
+    levels: &[&str],
+    opts: &SourceOptions,
+) -> Result<(Vec<NavItem>, bool), Error> {
+    tree_items(odbc_source(connection, None), levels, opts)
+}
+
+/// The source call of an OLE DB connection: `OleDb.DataSource(connection)`, or with a SQL
+/// statement `OleDb.Query(connection, query)`.
+pub fn oledb_source(connection: &str, query: Option<&str>) -> String {
+    match query {
+        Some(q) => format!("OleDb.Query({}, {})", m_literal(connection), m_literal(q)),
+        None => format!("OleDb.DataSource({})", m_literal(connection)),
+    }
+}
+
+/// The Navigator of an OLE DB connection whose provider BIcraft stands in for
+/// (docs/formats/oledb.md): over `OleDb.DataSource(connection)`, a flat list reached by `Schema`
+/// and `Item` when `levels` is `None`, else one `{[Name, Kind]}[Data]` step per level as
+/// [`odbc_tree`]'s (a SQL Server database: `["Schema"]`, `OleDb.DataSource`'s hierarchical
+/// default); with a SQL statement, one item `Query1`, `OleDb.Query(connection, query)`. The
+/// listings run through the connector `opts.connectors` holds.
+pub fn oledb(
+    connection: &str,
+    query: Option<&str>,
+    levels: Option<&[&str]>,
+    opts: &SourceOptions,
+) -> Result<(Vec<NavItem>, bool), Error> {
+    match (levels, query) {
+        (Some(levels), None) => tree_items(oledb_source(connection, None), levels, opts),
+        _ => database_items(oledb_source(connection, query), query.is_some(), opts).map(|items| {
+            let truncated = items.len() >= MAX_ITEMS;
+            (items, truncated)
+        }),
+    }
+}
+
+/// The items under `source` whose levels above the tables are of the kinds `levels`.
+fn tree_items(source: String, levels: &[&str], opts: &SourceOptions) -> Result<(Vec<NavItem>, bool), Error> {
+    match levels {
+        [] => hive_llap(source, opts),
+        [level] => level_items(source, level, opts),
+        [top, "Schema"] => catalog_items(source, None, Some(top), opts),
+        _ => Err(Error::UnsupportedSource(
+            "Get data lists an ODBC connection's tables at most two levels deep (a database, then a schema)"
+                .into(),
+        )),
+    }
 }
 
 /// The source call of a web resource: `Web.Contents(url)`.
@@ -2022,6 +2819,87 @@ pub fn hdfs_folder(url: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<
     super::on_eval_thread(move || {
         let culture = Culture::from_name(opts.culture.as_deref().unwrap_or("en-US"));
         let drafts = folder_drafts(hdfs_files_source(&url), url_stem(&url), &opts, &nav)?;
+        Ok(drafts
+            .into_iter()
+            .take(MAX_ITEMS)
+            .map(|d| finish(d, &opts, &nav, culture))
+            .collect())
+    })
+}
+
+/// The source call of a Google Sheets spreadsheet: `GoogleSheets.Contents(url)` (Microsoft Learn,
+/// *Google Sheets* connector; docs/formats/google-sheets.md).
+pub fn google_sheets_source(url: &str) -> String {
+    format!("GoogleSheets.Contents({})", m_literal(url))
+}
+
+/// The source call of Google Analytics 4: `GoogleAnalytics.Accounts([Implementation="2.0"])`
+/// (Microsoft Learn, *Google Analytics* connector; docs/formats/google-analytics.md).
+pub fn google_analytics_source() -> String {
+    "GoogleAnalytics.Accounts([Implementation=\"2.0\"])".to_string()
+}
+
+/// The query of a Google Analytics property's view: the account and property steps keyed by
+/// `Id`, then one `Cube.Transform` step adding each `dimensions` (API name, column name) with
+/// `Cube.AddAndExpandDimensionColumn` and each `measures` with `Cube.AddMeasureColumn`; with
+/// neither, the property itself (a cube whose view is still empty).
+pub fn google_analytics_query(
+    account: &str,
+    property: &str,
+    dimensions: &[(String, String)],
+    measures: &[(String, String)],
+) -> String {
+    // an account and a property may share a number: the property's step is then told apart
+    let account_step = m_field(account);
+    let property_step = m_field(if property == account { "Property" } else { property });
+    let mut steps = vec![
+        ("Source".to_string(), google_analytics_source()),
+        (
+            account_step.clone(),
+            format!("Source{{[Id={}]}}[Data]", m_literal(account)),
+        ),
+        (
+            property_step.clone(),
+            format!("{account_step}{{[Id={}]}}[Data]", m_literal(property)),
+        ),
+    ];
+    if dimensions.is_empty() && measures.is_empty() {
+        return let_text(&steps, &property_step);
+    }
+    let transforms: Vec<String> = dimensions
+        .iter()
+        .map(|(id, name)| {
+            format!(
+                "{{Cube.AddAndExpandDimensionColumn, {id}, {{{id}}}, {{{}}}}}",
+                m_literal(name),
+                id = m_literal(id)
+            )
+        })
+        .chain(measures.iter().map(|(id, name)| {
+            format!(
+                "{{Cube.AddMeasureColumn, {}, {}}}",
+                m_literal(name),
+                m_literal(id)
+            )
+        }))
+        .collect();
+    let last = m_field("Added Items");
+    steps.push((
+        last.clone(),
+        format!("Cube.Transform({property_step}, {{{}}})", transforms.join(", ")),
+    ));
+    let_text(&steps, &last)
+}
+
+/// The Navigator of a Google Sheets spreadsheet (Get data › Google Sheets): the spreadsheet
+/// exported as a workbook and listed as an Excel workbook is, each item
+/// `GoogleSheets.Contents(url){[Item, Kind]}[Data]` (headers promoted, types detected). The
+/// connector `opts.connectors` holds must handle `GoogleSheets.Contents`.
+pub fn google_sheets(url: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Vec<NavItem>, Error> {
+    let (url, opts, nav) = (url.to_string(), opts.clone(), nav.clone());
+    super::on_eval_thread(move || {
+        let culture = Culture::from_name(opts.culture.as_deref().unwrap_or("en-US"));
+        let drafts = workbook_drafts(google_sheets_source(&url), &opts)?;
         Ok(drafts
             .into_iter()
             .take(MAX_ITEMS)
@@ -2243,6 +3121,80 @@ pub fn business_central(
         }
     }
     Ok((out, false))
+}
+
+/// The source call of Dynamics NAV or Business Central on premises: `DynamicsNav.Contents(url,
+/// company)` (docs/formats/dynamics.md).
+pub fn dynamics_nav_source(url: &str, company: &str) -> String {
+    format!("DynamicsNav.Contents({}, {})", m_literal(url), m_literal(company))
+}
+
+/// The Navigator of a Dynamics NAV server instance (docs/formats/dynamics.md): the company's
+/// OData web services, each with the query `Source = DynamicsNav.Contents(url, company)` and a
+/// step named `<service>_table`, `Source{[Name=…,Signature="table"]}[Data]`. The listing runs
+/// through the connector `opts.connectors` holds (it must handle `DynamicsNav.Contents`).
+pub fn dynamics_nav(url: &str, company: &str, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
+    web_services(dynamics_nav_source(url, company), opts)
+}
+
+/// The source call of Business Central on premises' own connector:
+/// `Dynamics365BusinessCentralOnPremises.Contents(url, company)` (docs/formats/dynamics.md).
+pub fn bc_on_premises_source(url: &str, company: &str) -> String {
+    format!(
+        "Dynamics365BusinessCentralOnPremises.Contents({}, {})",
+        m_literal(url),
+        m_literal(company)
+    )
+}
+
+/// The Navigator of a Business Central on-premises server instance, as [`dynamics_nav`]'s over
+/// `Dynamics365BusinessCentralOnPremises.Contents(url, company)` (the connector must handle it).
+pub fn bc_on_premises(url: &str, company: &str, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
+    web_services(bc_on_premises_source(url, company), opts)
+}
+
+/// The source call of the Intune Data Warehouse (v2): `IntuneV2.Contents(url)`, with
+/// `[maxHistoryDays = n]` when given (docs/formats/intune.md).
+pub fn intune_source(url: &str, max_history_days: Option<u32>) -> String {
+    match max_history_days {
+        Some(n) => format!("IntuneV2.Contents({}, [maxHistoryDays = {n}])", m_literal(url)),
+        None => format!("IntuneV2.Contents({})", m_literal(url)),
+    }
+}
+
+/// The Navigator of the Intune Data Warehouse (v2) (docs/formats/intune.md): the feed's entity
+/// collections, each with the query `Source = IntuneV2.Contents(…)` and a step named
+/// `<collection>_table`, `Source{[Name=…,Signature="table"]}[Data]`. The listing runs through
+/// the connector `opts.connectors` holds (it must handle `IntuneV2.Contents`).
+pub fn intune(url: &str, max_history_days: Option<u32>, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
+    web_services(intune_source(url, max_history_days), opts)
+}
+
+/// The web services the navigation table `source` lists, each a `<service>_table` step.
+fn web_services(source: String, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
+    let t = super::load_m_with(&format!("Table.SelectColumns({source}, {{\"Name\"}})"), opts)?;
+    let mut out = Vec::new();
+    for i in 0..t.row_count().min(MAX_ITEMS) {
+        let Some(crate::CellValue::Text(name)) = t.column("Name").and_then(|c| c.values.get(i)) else {
+            continue;
+        };
+        let step = m_field(&format!("{name}_table"));
+        let steps = vec![
+            ("Source".to_string(), source.clone()),
+            (
+                step.clone(),
+                format!("Source{{[Name={},Signature=\"table\"]}}[Data]", m_literal(name)),
+            ),
+        ];
+        out.push(NavItem {
+            name: name.clone(),
+            kind: "Table".into(),
+            m: let_text(&steps, &step),
+            hidden: false,
+            error: None,
+        });
+    }
+    Ok(out)
 }
 
 /// `steps` as one expression: a `let` ending at the last step.

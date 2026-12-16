@@ -348,3 +348,95 @@ fn mariadb_from_get_data_to_refresh() {
     );
     assert_eq!(c["cleared"], true, "{c}");
 }
+
+/// SingleStore (G21): Get data's SingleStore entry runs `SingleStoreODBC.Contents` through the
+/// MySQL connector: no credentials refused before any connection, a missing database, a SQL
+/// statement and a hostile server refused, then credentials of kind `mysql`, the database's
+/// tables and views by `Name`/`Kind`, preview, load and refresh with `allow_connectors:
+/// ["mysql"]`, and the source listed in Data source settings under kind `mysql`.
+#[test]
+fn singlestore_from_get_data_to_refresh() {
+    let answer_one = |q: &str| {
+        if q == sql::OBJECTS_ONE {
+            answer(sql::OBJECTS)
+        } else {
+            answer(q)
+        }
+    };
+    let srv = fake::start(Script {
+        method: fake::Method::Native,
+        ..Script::new(USER, PASSWORD, Arc::new(answer_one))
+    })
+    .unwrap();
+    let server = srv.server();
+    let mut s = session();
+    let nav = json!({"kind": "singlestore", "server": server, "database": "shop"});
+    let e = s.execute("source.navigate", &nav).unwrap_err();
+    assert!(e.contains("MySQL") && e.contains("source.credentials"), "{e}");
+    for bad in [
+        json!({"kind": "singlestore", "server": server}),
+        json!({"kind": "singlestore", "server": server, "database": "shop", "query": "SELECT 1"}),
+        json!({"kind": "singlestore", "server": "DSN=shop", "database": "shop"}),
+        json!({"kind": "singlestore", "server": "a b", "database": "shop"}),
+        json!({"kind": "singlestore", "server": server, "database": "\u{0}"}),
+    ] {
+        assert!(s.execute("source.navigate", &bad).is_err(), "{bad}");
+    }
+    assert!(srv.seen().logins.is_empty());
+    run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "mysql", "server": server, "user": USER, "password": PASSWORD}),
+    );
+    let nav = run(&mut s, "source.navigate", nav);
+    assert_eq!(
+        (nav["kind"].as_str(), &nav["allow_connectors"]),
+        (Some("singlestore"), &json!(["mysql"])),
+        "{nav}"
+    );
+    let items = nav["items"].as_array().unwrap();
+    let names: Vec<&str> = items.iter().filter_map(|i| i["name"].as_str()).collect();
+    assert_eq!(names, ["orders", "recent"], "{nav}");
+    assert_eq!(items[1]["kind"], "View", "{nav}");
+    let m = items[0]["m"].as_str().unwrap().to_string();
+    assert!(
+        m.contains(&format!("SingleStoreODBC.Contents(\"{server}\", \"shop\")"))
+            && m.contains("orders_Table = Source{[Name=\"orders\",Kind=\"Table\"]}[Data]"),
+        "{m}"
+    );
+    let preview = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "allow_connectors": ["mysql"]}),
+    );
+    assert_eq!(preview["rows"], json!([[1, 3], [2, 5]]), "{preview}");
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Orders", "m": m}], "allow_connectors": ["mysql"]}),
+    );
+    let dir = TempDir::new("engine-singlestore-save");
+    run(&mut s, "file.save_as", json!({"path": dir.join("shop.pbip")}));
+    run(
+        &mut s,
+        "model.refresh",
+        json!({"tables": ["Orders"], "allow_connectors": ["mysql"]}),
+    );
+    let rows = run(&mut s, "table.rows", json!({"table": "Orders"}));
+    assert_eq!(rows["rows"].as_array().map(Vec::len), Some(2), "{rows}");
+    assert!(
+        srv.seen()
+            .logins
+            .iter()
+            .all(|(u, d, tls, _)| u == USER && d == "shop" && *tls)
+    );
+    let settings = run(&mut s, "source.settings", json!({}));
+    let source = settings["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "mysql")
+        .cloned()
+        .unwrap_or_else(|| panic!("{settings}"));
+    assert_eq!(source["credential"], "database", "{source}");
+}

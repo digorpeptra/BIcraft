@@ -11,6 +11,11 @@
 //! sorted and joined with commas). bicraft only sends GET requests without a body or
 //! conditional headers, so those lines are empty.
 //!
+//! The Table service signs a shorter string, the same for all its versions: the verb,
+//! `Content-MD5`, `Content-Type`, the date (the `x-ms-date` value when it is sent: the line is
+//! never empty), then the canonicalized resource `/<account><encoded path>` with only a `comp`
+//! parameter appended (`?comp=<value>`), no `x-ms-` header ([`table_string_to_sign`]).
+//!
 //! Role: authorize request
 
 use base64::Engine as _;
@@ -73,6 +78,29 @@ pub fn string_to_sign(
     out
 }
 
+/// The Table service's string to sign of a request without body: `verb`, empty `Content-MD5`
+/// and `Content-Type`, `date` (the `x-ms-date` sent), `/<account><encoded path>` and `?comp=`
+/// when the request has a `comp` parameter (no other query parameter is signed).
+pub fn table_string_to_sign(
+    verb: &str,
+    date: &str,
+    account: &str,
+    encoded_path: &str,
+    comp: Option<&str>,
+) -> String {
+    let mut out = format!("{verb}\n\n\n{date}\n/{account}");
+    out.push_str(if encoded_path.is_empty() {
+        "/"
+    } else {
+        encoded_path
+    });
+    if let Some(c) = comp {
+        out.push_str("?comp=");
+        out.push_str(c);
+    }
+    out
+}
+
 /// `Base64(HMAC-SHA256(key, string_to_sign))`.
 pub fn signature(key: &[u8], string_to_sign: &str) -> String {
     let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
@@ -105,6 +133,27 @@ mod tests {
         // repeated parameters: one line, values sorted; the service root is `/`
         let s = string_to_sign("GET", &[], "a", "", &[("Include", "b"), ("include", "a")]);
         assert!(s.ends_with("/a/\ninclude:a,b"), "{s}");
+    }
+
+    #[test]
+    fn table_layout_of_learn() {
+        // Learn's Table service layout: VERB, Content-MD5, Content-Type, Date (x-ms-date's value,
+        // never empty), then the resource; no x-ms- headers, no query parameter but comp
+        assert_eq!(
+            table_string_to_sign(
+                "GET",
+                "Sun, 11 Oct 2009 19:52:39 GMT",
+                "testaccount1",
+                "/Tables",
+                None
+            ),
+            "GET\n\n\nSun, 11 Oct 2009 19:52:39 GMT\n/testaccount1/Tables"
+        );
+        // the emulator's path style names the account twice
+        assert_eq!(
+            table_string_to_sign("GET", "d", "dev", "/dev/mytable()", Some("acl")),
+            "GET\n\n\nd\n/dev/dev/mytable()?comp=acl"
+        );
     }
 
     #[test]

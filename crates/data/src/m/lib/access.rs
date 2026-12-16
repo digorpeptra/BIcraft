@@ -161,7 +161,7 @@ fn read_table(
 /// catalog and a table that does not read fails only where it is used. A simple saved query's
 /// `Data` is its rows (`bicraft-access` runs it); another query's is an error saying why, with
 /// its SQL rebuilt from the file.
-fn access_database(interp: &mut crate::m::eval::Interp, a: &[Value]) -> Res<Value> {
+pub(super) fn access_database(interp: &mut crate::m::eval::Interp, a: &[Value]) -> Res<Value> {
     if !matches!(arg(a, 0), Value::Binary(_)) {
         return conv_err(arg(a, 0), "Binary");
     }

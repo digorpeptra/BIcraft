@@ -2328,8 +2328,9 @@ fn listed_on(statements: &[String], collated: &str) -> Option<usize> {
 
 /// The visuals of [`LONG_TEXTS`] take the grouped path with the rows' values; `Above` sends the
 /// `dropped` values it drops (18, or 17 where padding makes the empty text and two spaces one),
-/// `Before` the two runs of its dropped values in the source's order (`É` and `é` come after `N`
-/// in DAX's order; `on`: the column as the lists compare it and a text literal), and the
+/// `Before` the two runs of its dropped values in the source's order (`É` and `é` sort with `e`,
+/// before `N`, in DAX's order, so they are kept; `on`: the column as the lists compare it and a
+/// text literal), and the
 /// visuals of `scattered` (a session of [`SCATTERED`]) read the rows.
 fn long_texts_sent(
     s: &mut Session,
@@ -2344,7 +2345,7 @@ fn long_texts_sent(
     check(s, connector, visuals);
     let sent = statements();
     assert_eq!(listed_on(&sent, collated), Some(dropped), "{sent:#?}");
-    for (lo, hi) in [("NAAA", "Zzzz"), ("nAAA", "é")] {
+    for (lo, hi) in [("NAAA", "Zzzz"), ("nAAA", "zzzz")] {
         let range = format!("({collated} >= {} AND {collated} <= {})", lit(lo), lit(hi));
         assert!(sent.iter().any(|q| q.contains(&range)), "{range}\n{sent:#?}");
     }

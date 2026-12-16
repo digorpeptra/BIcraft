@@ -101,6 +101,26 @@ then one row per table found, in page order and top to bottom, `Id` and `Name` `
 a navigation step can select a row by `Id`; that column and the order of the rows have not been
 compared with Desktop.
 
+## Get data (2026-12-15)
+
+Get data's *PDF* entry, `source.navigate {kind: pdf, path}` (the kind a `.pdf` extension gives),
+lists the pages and then the tables found, each item named by its `Id` (kind `Page` or `Table`)
+with the query
+
+```m
+let
+    Source = Pdf.Tables(File.Contents("C:\data\fruit.pdf"), [Implementation="1.3"]),
+    Table001 = Source{[Id="Table001"]}[Data],
+    #"Promoted Headers" = Table.PromoteHeaders(Table001, [PromoteAllScalars=true]),
+    #"Changed Type" = Table.TransformColumnTypes(#"Promoted Headers",{{"Name", type text}, {"Amount", Int64.Type}})
+in
+    #"Changed Type"
+```
+
+the first row promoted when it reads as headers (text, no number) and the types detected, as the
+other file Navigators do (`crates/data/src/m/navigate.rs`). The step names and the promotion are
+BIcraft's choice: **not compared with Desktop's PDF Navigator**.
+
 ## Refused, with the reason
 
 - **Encrypted files** (a trailer `/Encrypt`), even with an empty password: the whole call is

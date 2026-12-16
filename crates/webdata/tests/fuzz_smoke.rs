@@ -6,7 +6,7 @@
 use bicraft_data::connect::Arg;
 use bicraft_data::html;
 use bicraft_webdata::csdl::{self, Property};
-use bicraft_webdata::{fake, hdfs, http, legacy, odata};
+use bicraft_webdata::{fake, google_analytics, google_sheets, hdfs, http, legacy, odata};
 
 /// A column of every M type the connector reads.
 fn columns() -> Vec<Property> {
@@ -39,12 +39,20 @@ fn columns() -> Vec<Property> {
 
 /// Every reader over one input (shared logic with the fuzz target): the `$metadata` parser, the
 /// URL checks, the value readers, an entity-set page in each format, an HTML page's tables and
-/// selectors, a WebHDFS listing and folder URL.
+/// selectors, a WebHDFS listing and folder URL, a Google Drive error answer and spreadsheet URL, and
+/// the Google Analytics account list, metadata, report page and error answer.
 fn exercise(data: &[u8]) {
     let _ = legacy::from_atom(data, "http://h/s/X");
     let _ = hdfs::statuses(data);
+    let _ = google_sheets::answer_error("x", 403, data);
+    let _ = google_analytics::answer_error("x", 429, data);
+    let _ = google_analytics::quota_wait(429, data);
+    let _ = google_analytics::parse_accounts(data);
+    let _ = google_analytics::parse_metadata(data);
+    let _ = google_analytics::parse_report(data, &["date", "country"], &["activeUsers", "purchaseRevenue"]);
     if let Ok(text) = std::str::from_utf8(data) {
         let _ = hdfs::options("Hdfs.Files", &[Arg::Text(text.to_string())]);
+        let _ = google_sheets::spreadsheet_id(text);
         let _ = csdl::parse(text);
         let limits = html::Limits {
             max_nodes: 100_000,
@@ -88,6 +96,12 @@ fn seeds() -> Vec<Vec<u8>> {
         b"TABLE > * > TR > :nth-child(2n+1), a[href^='x'] ~ span.k#i".to_vec(),
         br#"{"FileStatuses":{"FileStatus":[{"pathSuffix":"a.csv","type":"FILE","length":12,"modificationTime":1320171722771,"accessTime":0},{"pathSuffix":"sub","type":"DIRECTORY"}]}}"#.to_vec(),
         b"http://nn.example.com:9870/webhdfs/v1/data/sales%202024/".to_vec(),
+        br#"{"error":{"code":403,"message":"too large","errors":[{"reason":"exportSizeLimitExceeded"}]}}"#.to_vec(),
+        b"https://docs.google.com/spreadsheets/d/1Abc_-9/edit#gid=0".to_vec(),
+        br#"{"accountSummaries":[{"account":"accounts/1","displayName":"A","propertySummaries":[{"property":"properties/2","displayName":"P"}]}],"nextPageToken":"t"}"#.to_vec(),
+        br#"{"dimensions":[{"apiName":"date","uiName":"Date","category":"Time"}],"metrics":[{"apiName":"activeUsers","type":"TYPE_INTEGER"}]}"#.to_vec(),
+        br#"{"dimensionHeaders":[{"name":"date"},{"name":"country"}],"metricHeaders":[{"name":"activeUsers","type":"TYPE_INTEGER"},{"name":"purchaseRevenue","type":"TYPE_CURRENCY"}],"rows":[{"dimensionValues":[{"value":"20240229"},{"value":"(not set)"}],"metricValues":[{"value":"12"},{"value":"1.50"}]}],"rowCount":"1"}"#.to_vec(),
+        br#"{"error":{"code":429,"message":"Exhausted property tokens per hour.","status":"RESOURCE_EXHAUSTED"}}"#.to_vec(),
         br#"<edmx:Edmx><edmx:DataServices><Schema Namespace="N" Alias="a"><EntityType Name="T" BaseType="a.T"><Property Name="P" Type="a.T"/></EntityType><TypeDefinition Name="D" UnderlyingType="a.D"/><EntityContainer><EntitySet Name="S" EntityType="a.T"/></EntityContainer></Schema></edmx:DataServices></edmx:Edmx>"#.to_vec(),
     ]
 }

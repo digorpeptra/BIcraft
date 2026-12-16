@@ -22,6 +22,11 @@
 //! ["mariadb"]`), navigated by `Name` and `Kind`: a database's tables and views, or without a
 //! database the databases first (docs/formats/mysql.md, *MariaDB*).
 //!
+//! The MySQL connector also runs SingleStore's `SingleStoreODBC.Contents(server, database
+//! [, options])` (Microsoft Learn's SingleStore connector page; SingleStore documents its wire
+//! compatibility with MySQL): one database's tables and views, navigated by `Name` and `Kind` as
+//! `MariaDB.Contents` with a database (docs/formats/mysql.md, *SingleStore*).
+//!
 //! Network access goes only to the server the query names. The credentials come from a
 //! [`CredentialProvider`] the caller supplies, asked when the first connection opens; they are
 //! never logged, displayed or written. See `docs/formats/data-sources.md`, *MySQL*.
@@ -112,6 +117,10 @@ pub const AZURE_FUNCTION: &str = "AzureDatabaseForMySQL.Database";
 /// [`MySqlConnector::mariadb`] over the same protocol: `MariaDB.Contents(server[;database],
 /// database?, CreateNavigationProperties?)`.
 pub const MARIADB_FUNCTION: &str = "MariaDB.Contents";
+/// The M function of Power Query's SingleStore connector (Microsoft Learn, "SingleStore"):
+/// `SingleStoreODBC.Contents(ServerAddr, Database, options?)`, run by the MySQL connector over
+/// the same protocol, SingleStore being wire-compatible with MySQL (SingleStore's documentation).
+pub const SINGLESTORE_FUNCTION: &str = "SingleStoreODBC.Contents";
 /// The environment variables of a MariaDB server's user and password.
 pub const MARIADB_USER_ENV: &str = "BICRAFT_MARIADB_USER";
 pub const MARIADB_PASSWORD_ENV: &str = "BICRAFT_MARIADB_PASSWORD";
@@ -280,13 +289,16 @@ impl Connector for MySqlConnector {
         if self.mariadb {
             function == MARIADB_FUNCTION
         } else {
-            function == FUNCTION || function == AZURE_FUNCTION
+            function == FUNCTION || function == AZURE_FUNCTION || function == SINGLESTORE_FUNCTION
         }
     }
 
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
         if self.mariadb {
             return self.open_mariadb(args);
+        }
+        if function == SINGLESTORE_FUNCTION {
+            return self.open_singlestore(args);
         }
         let text = |i: usize, what: &str| match args.get(i) {
             Some(Arg::Text(t)) => Ok(t.clone()),
@@ -383,6 +395,7 @@ impl Connector for MySqlConnector {
             listing: None,
             tables: HashMap::new(),
             mariadb: false,
+            singlestore: false,
         }))
     }
 }
@@ -446,6 +459,70 @@ impl MySqlConnector {
             listing: None,
             tables: HashMap::new(),
             mariadb: true,
+            singlestore: false,
+        }))
+    }
+
+    /// `SingleStoreODBC.Contents(ServerAddr, Database, options?)` (Microsoft Learn's SingleStore
+    /// connector page: a server address such as `127.0.0.1:3306`, a database, an options record
+    /// with no documented field): the database's tables and views, navigated by `Name` and
+    /// `Kind` as `MariaDB.Contents` with a database. A DSN or an ODBC connection string is
+    /// refused: bicraft reads no ODBC data source.
+    fn open_singlestore(&self, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        let f = SINGLESTORE_FUNCTION;
+        if args.len() < 2 || args.len() > 3 {
+            return Err(unsupported(format!("{f} takes 2 or 3 arguments")));
+        }
+        let Some(Arg::Text(server_text)) = args.first() else {
+            return Err(unsupported(format!("{f}: the server must be text")));
+        };
+        if server_text.contains('=') {
+            return Err(unsupported(format!(
+                "{f}: the server is a host or host:port; bicraft reads no ODBC data source name or \
+                 connection string"
+            )));
+        }
+        let server = server::parse(server_text).map_err(unsupported)?;
+        let database = match args.get(1) {
+            Some(Arg::Text(d)) => d.trim().to_string(),
+            _ => return Err(unsupported(format!("{f}: the database must be text"))),
+        };
+        if database.is_empty() || database.chars().count() > 64 || database.contains('\0') {
+            return Err(unsupported(format!(
+                "{f}: the database name must be 1 to 64 characters"
+            )));
+        }
+        match args.get(2) {
+            None | Some(Arg::Null) => {}
+            Some(Arg::Record(fields)) => {
+                if let Some((name, _)) = fields.first() {
+                    return Err(unsupported(format!(
+                        "{f}: option `{name}` is not supported (Learn documents no option for \
+                         SingleStore)"
+                    )));
+                }
+            }
+            Some(_) => return Err(unsupported(format!("{f}: the options must be a record"))),
+        }
+        Ok(Box::new(MySqlSource {
+            server,
+            server_text: server_text.trim().to_string(),
+            single: true,
+            database,
+            query: None,
+            params: Vec::new(),
+            fold: false,
+            read: ReadOptions::default(),
+            settings: self.settings.clone(),
+            credentials: Arc::clone(&self.credentials),
+            tls: self.tls()?,
+            conn: None,
+            pool: self.pool.clone(),
+            key: None,
+            listing: None,
+            tables: HashMap::new(),
+            mariadb: true,
+            singlestore: true,
         }))
     }
 }
@@ -486,6 +563,9 @@ struct MySqlSource {
     /// `MariaDB.Contents`: navigated by `Name` and `Kind`, the databases first when the call
     /// names none (`database` empty).
     mariadb: bool,
+    /// `SingleStoreODBC.Contents` (navigated as `MariaDB.Contents` with a database): messages
+    /// name SingleStore.
+    singlestore: bool,
 }
 
 /// Most navigation entries listed.
@@ -504,7 +584,11 @@ fn text_at(row: &[RemoteValue], i: usize) -> Option<String> {
 impl MySqlSource {
     /// The product messages name.
     fn product(&self) -> &'static str {
-        if self.mariadb { "MariaDB" } else { "MySQL" }
+        match (self.singlestore, self.mariadb) {
+            (true, _) => "SingleStore",
+            (_, true) => "MariaDB",
+            _ => "MySQL",
+        }
     }
 
     /// A `MariaDB.Contents` call without a database: its navigation lists the databases first.
@@ -715,7 +799,12 @@ impl MySqlSource {
             }
             (true, [db]) => list.iter().filter(|o| o.schema == *db).map(table).collect(),
             (false, []) => list.iter().map(table).collect(),
-            _ => return Err(unsupported("this MariaDB navigation path has no children")),
+            _ => {
+                return Err(unsupported(format!(
+                    "this {} navigation path has no children",
+                    self.product()
+                )));
+            }
         })
     }
 }
@@ -891,7 +980,9 @@ impl Source for MySqlSource {
         native: &NativeQuery,
     ) -> Result<Option<Box<dyn Source>>, ConnectError> {
         if !path.is_empty() || self.query.is_some() || self.by_database() {
-            return Err(unsupported(if self.mariadb {
+            return Err(unsupported(if self.singlestore {
+                "Value.NativeQuery: give the SingleStore database (SingleStoreODBC.Contents)"
+            } else if self.mariadb {
                 "Value.NativeQuery: give the MariaDB database (MariaDB.Contents with a database)"
             } else {
                 "Value.NativeQuery: give the MySQL database (MySQL.Database)"
@@ -920,6 +1011,7 @@ impl Source for MySqlSource {
             listing: None,
             tables: HashMap::new(),
             mariadb: self.mariadb,
+            singlestore: self.singlestore,
         })))
     }
 }
@@ -1007,6 +1099,22 @@ mod tests {
         assert!(
             c.handles("MySQL.Database") && c.handles(AZURE_FUNCTION) && !c.handles("PostgreSQL.Database")
         );
+        // SingleStore: a server and a database, an empty options record; a DSN or connection
+        // string, a missing database or any option is refused
+        let ss = |args: Vec<Arg>| c.open(SINGLESTORE_FUNCTION, &args).map(|_| ());
+        assert!(c.handles(SINGLESTORE_FUNCTION));
+        assert!(ss(vec![t("127.0.0.1:3306"), t("shop")]).is_ok());
+        assert!(ss(vec![t("srv"), t("shop"), rec(vec![])]).is_ok());
+        for bad in [
+            vec![t("DSN=shop"), t("shop")],
+            vec![t("SERVER=srv;PORT=3306"), t("shop")],
+            vec![t("srv"), t(" ")],
+            vec![t("srv")],
+            vec![t("srv"), t("shop"), rec(vec![("Query", t("select 1"))])],
+            vec![t("srv"), t("shop"), Arg::Logical(true)],
+        ] {
+            assert!(ss(bad.clone()).is_err(), "{bad:?}");
+        }
         assert_eq!(format!("{:?}", Password::new("secret")), "Password(***)");
     }
 }

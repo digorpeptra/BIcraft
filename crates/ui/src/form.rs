@@ -1156,19 +1156,16 @@ fn browse(
         }
     };
     if app.shell.pick_file.is_some() {
-        if ui.button(l.t("Browse…", "Parcourir…")).clicked() {
-            let picked = match mode {
-                PathMode::Open => app.shell.pick_file.as_ref().and_then(|p| p(l)),
-                PathMode::Save => app
-                    .shell
-                    .pick_save
-                    .as_ref()
-                    .and_then(|p| p(l, l.t("Save as", "Enregistrer sous"), "", &[])),
-                PathMode::Folder => app.shell.pick_folder.as_ref().and_then(|p| p(l)),
-            };
-            if let Some(p) = picked {
-                put(p.display().to_string());
-            }
+        let go = ui.button(l.t("Browse…", "Parcourir…")).clicked();
+        // the dialog answers on this frame or a later one, under this field's key
+        let key = egui::Id::unique(("form.browse", salt));
+        let picked = match mode {
+            PathMode::Open => app.pick_file_at(key, go),
+            PathMode::Save => app.pick_save_at(key, go, l.t("Save as", "Enregistrer sous"), "", &[]),
+            PathMode::Folder => app.pick_folder_at(key, go),
+        };
+        if let Some(p) = picked {
+            put(p.display().to_string());
         }
         return;
     }

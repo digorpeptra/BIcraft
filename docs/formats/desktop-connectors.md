@@ -11,7 +11,7 @@ was read for anything else.
 
 ## Method
 
-`cargo xtask fake-serve KIND --port P [--cred FILE] [--plain] [--sqlam LEVEL]`
+`cargo xtask fake-serve KIND --port P [--cred FILE] [--plain] [--sqlam LEVEL] [--cert PEM --key PEM]`
 (`xtask/src/fake_serve.rs`) runs one of BIcraft's scripted servers (the `fake` modules of
 `crates/postgres`, also as Vertica, `crates/sqlserver`, `crates/hive`, `crates/db2`, as Db2 or
 Informix, `crates/mysql` and `crates/trino`, as Starburst) on a loopback port from 18000 to
@@ -141,7 +141,14 @@ Read from the scripted servers' logs, never from the drivers.
 - **Amazon Redshift**: its driver insists on TLS (`Cannot enable SSL … server has not enabled
   SSL` against a server without it) and rejects the fake's test certificate (`certificate verify
   failed`); trusting the test certificate would need a change to Windows' certificate store, not
-  made.
+  made. A second attempt on 2026-12-15 (maintainer's approval of 2026-12-14, for that run only):
+  `fake-serve redshift --cert PEM --key PEM` served a certificate for `127.0.0.1` and `localhost`
+  made for the run by a throwaway CA (OpenSSL's `s_client -starttls postgres` verified the
+  chain), and the CA alone was to go into the current user's trusted root store. Adding a root
+  there makes Windows ask the user to confirm; the prompt was raised twice and
+  not answered, so nothing was imported, Desktop was not started and the CA and
+  server keys were deleted. Still not observed; the next attempt needs someone at the machine to
+  accept the prompt.
 - **Hive LLAP**: no entry in this version's gallery.
 - **IBM Db2 and Informix** past the first statement (see above): the fake speaks DRDA's level-7
   layouts, and the public DRDA volumes at hand (The Open Group, 1998 editions) predate level 8,
@@ -154,7 +161,8 @@ Read from the scripted servers' logs, never from the drivers.
   nothing reached the fake's port; Desktop reported an empty ODBC error record (*field
   « OdbcErrors » not found*).
 - **Teradata, SAP HANA, Snowflake, ClickHouse, Exasol, MariaDB, Databricks**: not tried. BIcraft
-  has no Teradata or Snowflake fake; HANA, ClickHouse, Exasol and MariaDB need drivers this
+  has no Teradata or Snowflake fake (Snowflake's tests run a plain-HTTP stand-in of their own, not
+  a server `fake-serve` can start with TLS); HANA, ClickHouse, Exasol and MariaDB need drivers this
   machine does not have, as MySQL's and Vertica's; Databricks has no fake.
 - Options typed in the dialogs other than Spark's hierarchical view, native SQL statements,
   DirectQuery.

@@ -302,7 +302,7 @@ fn visual_menu(app: &mut App, ui: &mut Ui, visual: &str) {
 /// (`report.settings {hide_visual_header}`, `hideVisualContainerHeader`): then neither the header's
 /// buttons nor its drill icons are drawn; the right-click menu stays, as in the Power BI service.
 pub fn header_hidden(app: &App) -> bool {
-    app.access.as_deref() == Some("reader")
+    app.reads_only()
         && app
             .loaded
             .as_ref()

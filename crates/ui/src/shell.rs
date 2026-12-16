@@ -60,15 +60,26 @@ pub trait PrefsStore {
 /// Sets the window's title (the browser: `document.title`).
 pub type SetTitle = Box<dyn Fn(&egui::Context, &str)>;
 
+/// Where a shell puts a dialog's answer, at once or on a later frame: the app looks at it each
+/// frame. The desktop's native dialogs answer later, so no dialog's modal loop runs inside the
+/// window's event handler (docs/desktop.md, "Dialogs"); so does the browser's file input.
+pub type Slot<T> = std::rc::Rc<std::cell::RefCell<Option<T>>>;
+
+/// The answer of a path dialog: the path, `None` when the user cancelled.
+pub type PathSlot = Slot<Option<PathBuf>>;
+
 /// A file dialog.
-pub type PickFile = Box<dyn Fn(Lang) -> Option<PathBuf>>;
+pub type PickFile = Box<dyn Fn(Lang, PathSlot)>;
 
 /// A Save dialog: the title, the suggested file name and the extensions offered (`["pbix"]`).
-pub type PickSave = Box<dyn Fn(Lang, &str, &str, &[&str]) -> Option<PathBuf>>;
+pub type PickSave = Box<dyn Fn(Lang, &str, &str, &[&str], PathSlot)>;
 
-/// An image dialog (Insert › Image): the file's name and bytes, read by the shell (at most
+/// The answer of an image dialog: the file's name and bytes, read by the shell (at most
 /// `rich::MAX_IMAGE_BYTES`); `None` when cancelled, `Some(Err)` when the file cannot be read.
-pub type PickImage = Box<dyn Fn(Lang) -> Option<Result<(String, Vec<u8>), String>>>;
+pub type ImageSlot = Slot<Option<Result<(String, Vec<u8>), String>>>;
+
+/// An image dialog (Insert › Image).
+pub type PickImage = Box<dyn Fn(Lang, ImageSlot)>;
 
 /// What a file upload ([`Shell::upload`]) gave.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,19 +93,23 @@ pub enum Picked {
 }
 
 /// Where a file upload puts what it gave, now or later.
-pub type UploadSlot = std::rc::Rc<std::cell::RefCell<Option<Picked>>>;
+pub type UploadSlot = Slot<Picked>;
 
 /// A file upload (Visualizations pane › … › Import a visual from a file): the title, the
 /// extensions offered (`["pbiviz"]`) and the largest file accepted; the shell reads the file and
-/// puts it in the slot, now (the desktop's dialog) or once read (the browser's file input).
+/// puts it in the slot once the user picked it (the desktop's dialog, the browser's file input).
 pub type Upload = Box<dyn Fn(Lang, &str, &[&str], usize, UploadSlot)>;
 
 /// A data source dialog (Get data): the title, then the extensions of a file (`["csv"]`) or `None`
 /// for a folder.
-pub type PickData = Box<dyn Fn(Lang, &str, Option<&[&str]>) -> Option<PathBuf>>;
+pub type PickData = Box<dyn Fn(Lang, &str, Option<&[&str]>, PathSlot)>;
 
 /// A folder dialog (New project).
-pub type PickFolder = Box<dyn Fn(Lang) -> Option<PathBuf>>;
+pub type PickFolder = Box<dyn Fn(Lang, PathSlot)>;
+
+/// Called at the start of each frame: the shell puts the answers of its dialogs that arrived in
+/// their slots (the desktop polls its native dialogs and wakes the window when one answers).
+pub type PollDialogs = Box<dyn FnMut(&egui::Context)>;
 
 /// The clock: seconds since 1970 (Recent's "last opened").
 pub type Now = Box<dyn Fn() -> u64>;
@@ -142,6 +157,8 @@ pub struct Shell {
     /// The data file dialog (Get data): a file of the extensions given, or a folder for `None`;
     /// none: Get data takes a typed path or the workspace's files.
     pub pick_data: Option<PickData>,
+    /// Delivers the dialogs' answers each frame; none: the dialogs fill their slots themselves.
+    pub poll_dialogs: Option<PollDialogs>,
     /// The clock; none: dates are unknown (0).
     pub now: Option<Now>,
     /// The local time zone's offset, for the reader's today (a Gantt's today line); none: UTC.
@@ -217,6 +234,7 @@ impl Shell {
             pick_image: None,
             upload: None,
             pick_data: None,
+            poll_dialogs: None,
             now: None,
             local_offset: None,
             workspace: None,

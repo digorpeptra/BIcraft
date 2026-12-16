@@ -385,6 +385,111 @@ fn a_custom_theme_without_a_base_theme_draws_classic_titles() {
     );
 }
 
+/// A dark custom theme over the classic look: the colour classes it sets (`foreground`,
+/// `foregroundNeutralSecondary`, `backgroundLight`) replace the classic look's fixed greys in
+/// titles, axis labels, legends, slicers, tables and cards (Microsoft Learn, "Create custom
+/// report themes": structural colours), so every text reads on the theme's background; without
+/// the classes the classic greys stay.
+#[test]
+fn a_dark_themes_colour_classes_replace_the_classic_greys() {
+    let (bg, fg, secondary, light) = (
+        Rgb(0x1e, 0x21, 0x30),
+        Rgb(0xf0, 0xf2, 0xf7),
+        Rgb(0xc3, 0xc8, 0xd6),
+        Rgb(0x3a, 0x3f, 0x52),
+    );
+    let theme = json!({"classic": true, "foreground": "#F0F2F7", "background": "#1E2130",
+                       "color_classes": {"foreground": "#F0F2F7", "foreground_neutral_secondary": "#C3C8D6",
+                                         "background_light": "#3A3F52"}});
+    let series = data(
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Category", "role": "Series", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Y", "kind": "measure"}]),
+        json!([
+            ["North", "Bikes", 120.0],
+            ["North", "Parts", 40.0],
+            ["South", "Bikes", 80.0],
+            ["South", "Parts", 30.0]
+        ]),
+    );
+    let slicer_data = data(
+        json!([{"name": "Region", "role": "Values", "kind": "column", "data_type": "string"}]),
+        json!([["North"], ["South"]]),
+    );
+    let mut slicer = vis("s", "slicer", 10.0, 140.0, slicer_data);
+    slicer["slicer"] = json!({"mode": "list"});
+    slicer["format"] = json!({"slicer_header": {"show": true}});
+    let mut chart = vis("c", "clusteredColumnChart", 160.0, 300.0, series);
+    chart["auto_title"] = json!("Total by Region and Category");
+    let card = json!({"name": "k", "type": "multiRowCard", "x": 10, "y": 220, "width": 300, "height": 130,
+        "data": data(json!([{"name": "Region", "role": "Values", "kind": "column"}, {"name": "Total", "role": "Values", "kind": "measure"}]),
+                     json!([["North", 160.0], ["South", 110.0]]))});
+    let text_slicer = json!({"name": "x", "type": "textSlicer", "x": 320, "y": 220, "width": 300, "height": 60,
+        "fields": [{"role": "Field", "kind": "column", "table": "Sales", "name": "Region"}],
+        "data": data(json!([{"name": "Region", "role": "Field", "kind": "column", "data_type": "string"}]), json!([["North"]]))});
+    let page = json!([
+        slicer,
+        chart,
+        vis("t", "tableEx", 470.0, 160.0, cat_val()),
+        card,
+        text_slicer
+    ]);
+    let mut s = snap(page);
+    s["report"]["theme"] = theme;
+    let ratio = |a: Rgb, b: Rgb| {
+        let (x, y) = (a.lum(), b.lum());
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    };
+    let runs = texts(&s);
+    for want in ["Total by Region and Category", "North", "Bikes", "Region"] {
+        assert!(runs.iter().any(|r| r.text == want), "{want} drawn");
+    }
+    let low: Vec<String> = runs
+        .iter()
+        .filter(|r| !r.text.trim().is_empty() && ratio(r.color, bg) < 4.5)
+        .map(|r| format!("{} {:?}", r.text, r.color))
+        .collect();
+    assert!(low.is_empty(), "under 4.5:1 on the theme's background: {low:?}");
+    // the classes themselves: the secondary class for axis labels, the light one for gridlines
+    let fonts = FontBook::bundled_only();
+    let ctx = data::Ctx::new(&s, &fonts, None);
+    assert_eq!((ctx.muted, ctx.grid), (secondary, light));
+    assert!(runs.iter().any(|r| r.color == fg) && runs.iter().any(|r| r.color == secondary));
+    // without the classes, the classic greys come back
+    s["report"]["theme"] = json!({"classic": true, "foreground": "#F0F2F7", "background": "#1E2130"});
+    assert!(
+        texts(&s).iter().any(|r| ratio(r.color, bg) < 4.5),
+        "the classic look keeps its own greys"
+    );
+    // Fluent 2: a table's action buttons take the theme's background (Learn: button fill), so
+    // their labels in the foreground read on a dark theme
+    let mut s = snap(json!([vis("t", "tableEx", 10.0, 400.0, cat_val())]));
+    s["report"]["theme"] = json!({"fluent2": true, "foreground": "#F0F2F7", "background": "#1E2130"});
+    let o = RenderOptions {
+        text_dump: true,
+        ..opts()
+    };
+    let img = render_page(&s, 0, &HashMap::<String, Vec<u8>>::new(), &fonts, &o).unwrap();
+    let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+    let filter = img.texts.iter().find(|r| r.text.starts_with("Filter")).unwrap();
+    // the colour most pixels of the label's box have: the button's fill
+    let mut n: HashMap<(u8, u8, u8), usize> = HashMap::new();
+    for y in filter.y as u32..(filter.y + filter.h) as u32 {
+        for x in filter.x as u32..(filter.x + filter.w) as u32 {
+            if let Some(p) = pm.pixel(x, y) {
+                *n.entry((p.red(), p.green(), p.blue())).or_default() += 1;
+            }
+        }
+    }
+    let (under, _) = n.into_iter().max_by_key(|(_, k)| *k).unwrap();
+    let under = Rgb(under.0, under.1, under.2);
+    assert!(
+        ratio(filter.color, under) >= 4.5,
+        "{:?} on {under:?}",
+        filter.color
+    );
+}
+
 /// Power BI Desktop 2.160.1233.0 (Fluent 2 base theme, 2026-12-14, docs/render.md): a chart
 /// with an automatic title and a subtitle shown without text puts the values in the title and
 /// "by Region" in the subtitle; a subtitle with its own text keeps the whole automatic title.
@@ -403,6 +508,55 @@ fn an_empty_subtitle_takes_the_by_part_of_the_automatic_title() {
     let own = runs(chart(json!({"show": true, "text": "Mine"})));
     assert!(own.contains(&"Total by Region".to_string()), "{own:?}");
     assert!(own.contains(&"Mine".to_string()), "{own:?}");
+}
+
+/// A subtitle belongs to its title: a sparkline whose title is off draws no subtitle even when the
+/// theme shows subtitles (the Fluent 2 base theme does), and keeps its height for the line (the
+/// SaaS metrics template's KPI cards lost their trend lines to "MRR by Month…").
+#[test]
+fn a_hidden_title_hides_the_subtitle() {
+    let spark = |sub: bool| {
+        let v = json!({"name": "s", "type": "lineChart", "x": 0, "y": 0, "width": 92, "height": 40,
+                       "auto_title": "Total by Region", "data": cat_val(),
+                       "format": {"title": {"show": false}, "subtitle": {"show": sub}}});
+        snap(json!([v]))
+    };
+    let runs: Vec<String> = texts(&spark(true)).into_iter().map(|r| r.text).collect();
+    assert!(runs.iter().all(|t| !t.starts_with("Total")), "{runs:?}");
+    assert!(render(&spark(true)).png == render(&spark(false)).png);
+}
+
+/// Power BI Desktop 2.161.732.0 draws neither the subtitle nor the divider of a visual whose
+/// title is off, on a line chart, a card and a sparkline-sized chart, with a subtitle text or an
+/// automatic one (tests/desktop/fluent2_parts.json, `title_off`).
+#[test]
+fn a_hidden_title_hides_the_subtitle_and_divider_as_desktop_does() {
+    let rec: Value = serde_json::from_str(include_str!("../tests/desktop/fluent2_parts.json")).unwrap();
+    let off = &rec["title_off"];
+    assert_eq!(off["subtitle_drawn"], false);
+    assert_eq!(off["divider_drawn"], false);
+    for case in off["cases"].as_array().unwrap() {
+        let visual = |on: bool| {
+            let v = json!({"name": "s", "type": case["type"], "x": 0, "y": 0,
+                "width": case["width"], "height": case["height"],
+                "auto_title": "Total by Region", "data": cat_val(),
+                "format": {"title": {"show": false},
+                           "subtitle": {"show": on, "text": case["subtitle"]},
+                           "divider": {"show": on, "color": "#616161", "width": 1}}});
+            snap(json!([v]))
+        };
+        let runs: Vec<String> = texts(&visual(true)).into_iter().map(|r| r.text).collect();
+        let sub = case["subtitle"].as_str().unwrap();
+        assert!(
+            runs.iter()
+                .all(|t| !t.starts_with("Total by") && (sub.is_empty() || t != sub)),
+            "{case}: {runs:?}"
+        );
+        assert!(
+            render(&visual(true)).png == render(&visual(false)).png,
+            "{case}: a divider or subtitle drawn"
+        );
+    }
 }
 
 fn snap_with(visuals: Value) -> Value {
@@ -2661,6 +2815,113 @@ fn scatter_waterfall_and_matrix_points_select_and_fade() {
     assert_eq!(cell(&img, kept.clone()), cell(&plain, kept));
 }
 
+/// A waterfall's legend keeps its own band: at the bottom, under the category labels, not over
+/// them (the render test report found "Decrease" drawn over "Central").
+#[test]
+fn a_waterfall_legend_at_the_bottom_stays_under_the_category_labels() {
+    for pos in ["Bottom", "Top"] {
+        let mut wf = vis("wf", "waterfallChart", 10.0, 400.0, cat_val());
+        wf["format"] = json!({"legend": {"show": true, "position": pos}});
+        let runs = texts(&snap(json!([wf])));
+        let run = |t: &str| {
+            runs.iter()
+                .find(|r| r.text == t)
+                .unwrap_or_else(|| panic!("{t} not drawn: {runs:?}"))
+                .clone()
+        };
+        let legend = run("Increase");
+        for cat in ["North", "South", "East", "West"] {
+            let c = run(cat);
+            let apart = if pos == "Bottom" {
+                legend.y + 0.2 * legend.h >= c.y + 0.8 * c.h
+            } else {
+                legend.y + 0.8 * legend.h <= c.y + 0.2 * c.h
+            };
+            assert!(apart, "{pos}: {legend:?} and {c:?} overlap");
+        }
+    }
+}
+
+/// A waterfall with a breakdown splits each category's step into the change of each breakdown
+/// item, the largest first, the five largest shown and the rest summed into "Other"; the
+/// category's label stays under its steps and each step selects its category.
+#[test]
+fn a_waterfall_breakdown_splits_each_step_by_item() {
+    let d = data(
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Item", "role": "Breakdown", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Y", "kind": "measure"}]),
+        json!([
+            ["North", "a", 1.0],
+            ["North", "b", 2.0],
+            ["North", "c", 3.0],
+            ["North", "d", 4.0],
+            ["North", "e", 5.0],
+            ["North", "f", 6.0],
+            ["North", "g", 7.0],
+            ["South", "x", 5.0],
+            ["South", "y", -2.0],
+            ["South", "z", 0.0]
+        ]),
+    );
+    let mut wf = vis("wf", "waterfallChart", 10.0, 600.0, d);
+    wf["fields"] = json!([{"role": "Category", "kind": "column", "table": "Sales", "name": "Region"},
+                          {"role": "Breakdown", "kind": "column", "table": "Sales", "name": "Item"},
+                          {"role": "Y", "kind": "measure", "table": "Sales", "name": "Total"}]);
+    let s = snap(json!([wf]));
+    let img = render_hits(&s);
+    let steps = selects(&img, "wf");
+    let item = |h: &hits::Hit| {
+        h.tip
+            .iter()
+            .find(|(k, _)| k == "Item")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    let items: Vec<String> = steps.iter().map(|(h, _)| item(h)).collect();
+    // North: g f e d c, then a + b as Other; South: x then y (z changes nothing)
+    assert_eq!(items, ["g", "f", "e", "d", "c", "Other", "x", "y"], "{steps:?}");
+    let other = steps
+        .iter()
+        .find(|(h, _)| item(h) == "Other")
+        .map(|(h, a)| (h.tip.clone(), a["point"].clone()));
+    let (tip, point) = other.unwrap_or_default();
+    assert!(tip.contains(&("Total".to_string(), "3".to_string())), "{tip:?}");
+    assert_eq!(point, json!([{"c": 0, "v": "North"}]));
+    // each step's height follows its change: g (7) is the tallest, y the shortest
+    let h = |k: usize| steps.get(k).map_or(0.0, |(h, _)| h.shape.bounds().3);
+    assert!(h(0) > h(1) && h(1) > h(4) && h(7) < h(6), "{steps:?}");
+    // the category labels, each centred under its steps, and the total's
+    let runs = texts(&s);
+    let row = runs.iter().find(|r| r.text == "North").map_or(0.0, |r| r.y);
+    // on the category labels' row (the legend also says "Total")
+    let x_of = |t: &str| {
+        runs.iter()
+            .find(|r| r.text == t && (r.y - row).abs() < 1.0)
+            .map(|r| r.x + r.w / 2.0)
+    };
+    let (north, south, total) = (x_of("North"), x_of("South"), x_of("Total"));
+    let (Some(north), Some(south), Some(total)) = (north, south, total) else {
+        panic!("labels: {runs:?}");
+    };
+    let mid = |a: usize, b: usize| {
+        let (x0, _, _, _) = steps[a].0.shape.bounds();
+        let (x1, _, w1, _) = steps[b].0.shape.bounds();
+        (x0 + x1 + w1) / 2.0
+    };
+    assert!(
+        (north - mid(0, 5)).abs() < 2.0,
+        "North at {north}, its steps at {}",
+        mid(0, 5)
+    );
+    assert!(
+        (south - mid(6, 7)).abs() < 2.0,
+        "South at {south}, its steps at {}",
+        mid(6, 7)
+    );
+    assert!(north < south && south < total);
+}
+
 #[test]
 fn multi_row_and_categorized_new_cards_select_and_fade() {
     // G29: a multi-row card's card is a point (its grouping columns); a new card's category row
@@ -4005,4 +4266,373 @@ fn a_visual_in_error_draws_its_error_state_not_its_data() {
         "format": {"title": {"show": false}}, "data": cat_val()}]);
     let pm = tiny_skia::Pixmap::decode_png(&render(&snap(v)).png).unwrap();
     assert!(pm.pixels().iter().any(|p| is_bar(*p)));
+}
+
+/// What Power BI Desktop 2.161.732.0 drew of the render test report (docs/render.md, "Desktop
+/// capture of the render test report").
+fn rendertest_rec() -> Value {
+    serde_json::from_str(include_str!("../tests/desktop/rendertest.json")).unwrap()
+}
+
+fn rec_color(v: &Value) -> Rgb {
+    Rgb::from_value(v).unwrap()
+}
+
+/// A snapshot of `visuals` under one of the recorded themes (its background, foreground, data
+/// colours and sentiment colours).
+fn under_theme(th: &Value, visuals: Value) -> Value {
+    let mut s = snap(visuals);
+    s["report"]["theme"] = json!({"background": th["background"],
+        "foreground": th.get("foreground").cloned().unwrap_or(json!("#242424")),
+        "data_colors": th["fills"], "good": th["good"], "bad": th["bad"]});
+    s
+}
+
+/// Automatic data labels inside bars, columns, funnel stages and treemap tiles take the theme's
+/// background colour on every fill, as Desktop drew them: white on the Fluent 2 theme's fills
+/// (3.35:1 on #118DFF), #1E2130 over a dark theme's light fills.
+#[test]
+fn inside_labels_take_the_themes_background_as_desktop_does() {
+    let rec = rendertest_rec();
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"},
+                      {"name": "Cost", "role": "Y", "kind": "measure"}]);
+    let rows = json!([["a", 323, 411], ["b", 407, 353]]);
+    let one = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                     {"name": "Total", "role": "Y", "kind": "measure"}]);
+    let one_rows = json!([["a", 323], ["b", 407]]);
+    for th in rec["themes"].as_array().unwrap() {
+        let want = rec_color(&th["inside_label"]);
+        let name = &th["name"];
+        for ty in ["stackedBarChart", "columnChart", "clusteredColumnChart"] {
+            let s = under_theme(
+                th,
+                json!([{"name": "s", "type": ty, "x": 0, "y": 0, "width": 600, "height": 330,
+                    "data": data(cols.clone(), rows.clone()),
+                    "format": {"labels": {"show": true, "position": "insideCenter"}}}]),
+            );
+            let runs = texts(&s);
+            for v in ["323", "411"] {
+                let got: Vec<Rgb> = runs.iter().filter(|r| r.text == v).map(|r| r.color).collect();
+                assert_eq!(got, vec![want], "{name} {ty} {v}");
+            }
+        }
+        let funnel = under_theme(
+            th,
+            json!([{"name": "f", "type": "funnel", "x": 0, "y": 0, "width": 600, "height": 330,
+                "data": data(one.clone(), one_rows.clone())}]),
+        );
+        let values: Vec<Rgb> = texts(&funnel)
+            .iter()
+            .filter(|r| r.text == "323" || r.text == "407")
+            .map(|r| r.color)
+            .collect();
+        assert_eq!(values, vec![want, want], "{name} funnel");
+        let treemap = under_theme(
+            th,
+            json!([{"name": "t", "type": "treemap", "x": 0, "y": 0, "width": 600, "height": 330,
+                "data": data(one.clone(), one_rows.clone())}]),
+        );
+        let tiles: Vec<Rgb> = texts(&treemap)
+            .iter()
+            .filter(|r| r.text == "a" || r.text == "b")
+            .map(|r| r.color)
+            .collect();
+        assert_eq!(tiles, vec![want, want], "{name} treemap");
+    }
+}
+
+/// A met KPI's value and its trend area, and a waterfall's increases and decreases, take the
+/// theme's `good` and `bad` colours, as Desktop drew them in the Fluent 2 theme (#9FD89F over a
+/// #ECF7EC area: under 4.5:1, Desktop's own colours) and in a dark theme.
+#[test]
+fn kpis_and_waterfalls_take_the_themes_sentiment_colours() {
+    let rec = rendertest_rec();
+    let kpi = json!([{"name": "k", "type": "kpi", "x": 0, "y": 0, "width": 400, "height": 300,
+        "fields": [{"role": "Indicator", "kind": "measure", "table": "Sales", "name": "Total"},
+                   {"role": "TrendLine", "kind": "column", "table": "Sales", "name": "Month"},
+                   {"role": "Goal", "kind": "measure", "table": "Sales", "name": "Goal"}],
+        "data": data(json!([{"name": "Month", "role": "TrendLine", "kind": "column", "data_type": "string"},
+                            {"name": "Total", "role": "Indicator", "kind": "measure"},
+                            {"name": "Goal", "role": "Goal", "kind": "measure"}]),
+                     json!([["a", 70000.0, 70000.0], ["b", 78273.69, 74360.0]]))}]);
+    let fall = json!([{"name": "w", "type": "waterfallChart", "x": 0, "y": 0, "width": 600, "height": 330,
+        "data": cat_val()}]);
+    for th in rec["themes"].as_array().unwrap() {
+        let name = &th["name"];
+        let s = under_theme(th, kpi.clone());
+        let value: Vec<Rgb> = texts(&s)
+            .iter()
+            .filter(|r| r.text.starts_with("78"))
+            .map(|r| r.color)
+            .collect();
+        assert_eq!(value, vec![rec_color(&th["kpi_value"])], "{name} KPI value");
+        if let Some(area) = th.get("kpi_area") {
+            assert!(
+                count_color(&render(&s), rec_color(area)) > 1000,
+                "{name} KPI area"
+            );
+        }
+        let img = render(&under_theme(th, fall.clone()));
+        for k in ["waterfall_increase", "waterfall_decrease"] {
+            assert!(count_color(&img, rec_color(&th[k])) > 200, "{name} {k}");
+        }
+    }
+}
+
+/// A page navigator under the Fluent 2 base theme, and with a dark theme over it, its styles not
+/// set: Desktop's buttons in the theme's background outlined #D1D1D1 with regular 14 px text in
+/// its foreground, the current page filled with the first data colour darkened (#0A5599 under
+/// Fluent 2) and its text in the background, no accent bar.
+#[test]
+fn a_fluent2_page_navigator_draws_desktops_buttons() {
+    let rec = rendertest_rec();
+    let n = &rec["page_navigator"];
+    let px = n["text_px"].as_f64().unwrap() as f32;
+    for nt in n["themes"].as_array().unwrap() {
+        let th = rec["themes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == nt["theme"])
+            .unwrap();
+        let name = &nt["theme"];
+        let mut s = under_theme(
+            th,
+            json!([{"name": "nv", "type": "pageNavigator", "x": 0, "y": 0, "width": 600, "height": 60}]),
+        );
+        s["report"]["pages"] = json!([
+            s["report"]["pages"][0].clone(),
+            {"name": "p2", "display_name": "Other", "width": 640, "height": 360, "visuals": []}
+        ]);
+        s["report"]["theme"]["fluent2"] = json!(true);
+        let runs = texts(&s);
+        let run = |t: &str| runs.iter().find(|r| r.text == t).unwrap();
+        for (t, color) in [("Page 1", &nt["selected_text"]), ("Other", &nt["text"])] {
+            assert_eq!(run(t).color, rec_color(color), "{name} {t}");
+            assert_eq!(run(t).weight, 400, "{name} {t}");
+            assert!((run(t).size - px).abs() < 0.5, "{name} {t}: {}", run(t).size);
+        }
+        let img = render(&s);
+        for k in ["selected_fill", "fill"] {
+            assert!(count_color(&img, rec_color(&nt[k])) > 1000, "{name} {k}");
+        }
+        assert!(
+            count_color(&img, rec_color(&nt["outline"])) > 100,
+            "{name} outline"
+        );
+    }
+}
+
+/// Under the Fluent 2 base theme's shown subtitle, an automatic title with a "by" part is split
+/// (the KPI's "Total and Goal" / "by Date"); one without (a gauge's "Margin %", a filled map's
+/// "Country and Region") is drawn once, with no subtitle, as Desktop drew them.
+#[test]
+fn an_automatic_title_without_a_by_part_draws_no_subtitle() {
+    let rec = rendertest_rec();
+    for case in rec["subtitles"]["cases"].as_array().unwrap() {
+        let v = json!({"name": "c", "type": case["type"], "x": 0, "y": 0, "width": 440, "height": 250,
+            "auto_title": case["auto_title"], "data": cat_val(),
+            "format": {"title": {"show": true}, "subtitle": {"show": true}}});
+        let runs: Vec<String> = texts(&snap(json!([v]))).into_iter().map(|r| r.text).collect();
+        let title = case["title"].as_str().unwrap();
+        assert_eq!(runs.iter().filter(|t| *t == title).count(), 1, "{case}: {runs:?}");
+        if let Some(sub) = case["subtitle"].as_str() {
+            assert!(runs.iter().any(|t| t == sub), "{case}: {runs:?}");
+        }
+    }
+}
+
+/// The recorded marks of Desktop's Fluent 2 look (tests/desktop/rendertest.json `fluent2_marks`)
+/// and the Fluent 2 theme they were drawn in.
+fn fluent2_rec() -> (Value, Value) {
+    let rec = rendertest_rec();
+    let th = rec["themes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "fluent2")
+        .unwrap()
+        .clone();
+    (rec["fluent2_marks"].clone(), th)
+}
+
+/// `visuals` under the Fluent 2 base theme (`fluent2`), or under the same theme without it.
+fn fluent2_snap(th: &Value, visuals: Value, fluent2: bool) -> Value {
+    let mut s = under_theme(th, visuals);
+    s["report"]["theme"]["fluent2"] = json!(fluent2);
+    s
+}
+
+/// Where a segment of one data colour meets one of another along a line of pixels (a pixel
+/// column or row of `img`, `upright`): for each meeting, the lightest relative luminance of the
+/// at most 3 pixels between them (0 when they touch).
+fn segment_meetings(img: &PageImage, fills: &[Rgb], upright: bool) -> Vec<f32> {
+    let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+    let (w, h) = (pm.width(), pm.height());
+    let at = |a: u32, b: u32| {
+        let p = if upright { pm.pixel(a, b) } else { pm.pixel(b, a) }.unwrap();
+        Rgb(p.red(), p.green(), p.blue())
+    };
+    let fill_of = |c: Rgb| {
+        fills
+            .iter()
+            .position(|f| c.0.abs_diff(f.0) < 12 && c.1.abs_diff(f.1) < 12 && c.2.abs_diff(f.2) < 12)
+    };
+    let (lines, len) = if upright { (w, h) } else { (h, w) };
+    let mut out = Vec::new();
+    for a in 0..lines {
+        let mut last: Option<(usize, u32)> = None;
+        for b in 0..len {
+            let Some(k) = fill_of(at(a, b)) else { continue };
+            if let Some((j, e)) = last
+                && j != k
+                && b - e <= 4
+            {
+                out.push((e + 1..b).map(|t| at(a, t).lum()).fold(0.0f32, f32::max));
+            }
+            last = Some((k, b));
+        }
+    }
+    out
+}
+
+/// Stacked columns and bars under the Fluent 2 base theme leave Desktop's 1 px white gap
+/// between two segments; without the base theme the segments touch.
+#[test]
+fn fluent2_stacked_segments_are_parted_by_desktops_gap() {
+    let (marks, mut th) = fluent2_rec();
+    assert_eq!(rec_color(&marks["stack_gap"]), rec_color(&th["background"]));
+    // dark fills, so that a gap partly covering a pixel still reads lighter than both, and
+    // unlike each other's edges against the background (black and dark red)
+    th["fills"] = json!(["#000000", "#660000"]);
+    let fills: Vec<Rgb> = th["fills"].as_array().unwrap().iter().map(rec_color).collect();
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"},
+                      {"name": "Cost", "role": "Y", "kind": "measure"}]);
+    let rows = json!([["a", 323, 411], ["b", 407, 353]]);
+    for (ty, upright) in [
+        ("columnChart", true),
+        ("barChart", false),
+        ("hundredPercentStackedColumnChart", true),
+    ] {
+        for fluent2 in [true, false] {
+            let s = fluent2_snap(
+                &th,
+                json!([{"name": "s", "type": ty, "x": 0, "y": 0, "width": 600, "height": 330,
+                    "format": {"title": {"show": false}}, "data": data(cols.clone(), rows.clone())}]),
+                fluent2,
+            );
+            let meet = segment_meetings(&render(&s), &fills, upright);
+            assert!(meet.len() > 20, "{ty}: {meet:?}");
+            // a gap: a pixel half white or more between them (relative luminance over 0.2);
+            // touching: at most the anti-aliased seam, a quarter white (0.07)
+            let parted = meet.iter().filter(|l| **l > 0.1).count();
+            if fluent2 {
+                assert_eq!(parted, meet.len(), "{ty} fluent2: {meet:?}");
+            } else {
+                assert_eq!(parted, 0, "{ty}: {meet:?}");
+            }
+        }
+    }
+}
+
+/// A Fluent 2 shape is outlined in its fill darkened, as Desktop drew #0D6ABF round #118DFF.
+#[test]
+fn a_fluent2_shape_takes_desktops_outline() {
+    let (marks, th) = fluent2_rec();
+    let outline = rec_color(&marks["shape_outline"]);
+    let fill = rec_color(&marks["shape_fill"]);
+    for fluent2 in [true, false] {
+        let s = fluent2_snap(
+            &th,
+            json!([{"name": "sh", "type": "shape", "x": 0, "y": 0, "width": 200, "height": 120,
+                "shape": {"tile": "rectangle", "line_weight": 3}}]),
+            fluent2,
+        );
+        let img = render(&s);
+        assert!(count_color(&img, fill) > 10_000, "fill, fluent2 {fluent2}");
+        assert_eq!(
+            count_color(&img, outline) > 500,
+            fluent2,
+            "outline, fluent2 {fluent2}"
+        );
+    }
+}
+
+/// A Fluent 2 page navigator wraps a label too long for its button onto two lines, the second
+/// cut with "…", each inside the button, as Desktop drew the render test report's 19 pages.
+#[test]
+fn a_fluent2_page_navigator_wraps_its_labels_on_two_lines() {
+    let (marks, th) = fluent2_rec();
+    let lines = marks["navigator_label_lines"].as_u64().unwrap() as usize;
+    let long = "Ribbon waterfall funnel scatter and more words";
+    for fluent2 in [true, false] {
+        let mut s = fluent2_snap(
+            &th,
+            json!([{"name": "nv", "type": "pageNavigator", "x": 0, "y": 0, "width": 240, "height": 60}]),
+            fluent2,
+        );
+        s["report"]["pages"] = json!([
+            s["report"]["pages"][0].clone(),
+            {"name": "p2", "display_name": long, "width": 640, "height": 360, "visuals": []}
+        ]);
+        let runs = texts(&s);
+        let parts: Vec<&canvas::TextRun> = runs.iter().filter(|r| r.x >= 100.0).collect();
+        let n = if fluent2 { lines } else { 1 };
+        assert_eq!(parts.len(), n, "fluent2 {fluent2}: {runs:?}");
+        let joined: Vec<&str> = parts.iter().map(|r| r.text.as_str()).collect();
+        assert!(
+            joined
+                .first()
+                .is_some_and(|t| long.starts_with(t.trim_end_matches('…'))),
+            "{joined:?}"
+        );
+        assert!(joined.last().is_some_and(|t| t.ends_with('…')), "{joined:?}");
+        for r in &parts {
+            assert!(r.y >= 0.0 && r.y + r.h <= 60.5 && !r.clipped, "{r:?}");
+        }
+        if fluent2 {
+            assert!(
+                parts[0].y + parts[0].h <= parts[1].y + 1.0,
+                "the lines overlap: {parts:?}"
+            );
+        }
+    }
+}
+
+/// A scatter's last X axis label, centred under the plot's end, stays inside the visual (the
+/// render test report's "1,020" was cut by the visual's right edge).
+#[test]
+fn a_scatters_last_x_label_stays_whole() {
+    let s = snap(
+        json!([{"name": "s", "type": "scatterChart", "x": 0, "y": 0, "width": 400, "height": 250,
+        "format": {"title": {"show": false}},
+        "data": data(
+            json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                   {"name": "Units", "role": "X", "kind": "measure", "format_string": "#,0"},
+                   {"name": "Total", "role": "Y", "kind": "measure"}]),
+            json!([["North", 940, 5], ["South", 1012, 9], ["East", 965, 20]]))}]),
+    );
+    let runs = texts(&s);
+    let last = runs
+        .iter()
+        .filter(|r| r.text.contains(','))
+        .max_by(|a, b| a.x.total_cmp(&b.x))
+        .unwrap();
+    assert!(last.x + last.w <= 400.0 && !last.clipped, "{last:?} in {runs:?}");
+}
+
+/// A gauge whose minimum and maximum sit beside its ends keeps room for them: the classic
+/// look's "100.0%" was cut by the visual's right edge.
+#[test]
+fn a_gauges_maximum_beside_its_end_stays_whole() {
+    let s = snap(
+        json!([{"name": "g", "type": "gauge", "x": 0, "y": 0, "width": 460, "height": 250,
+        "data": data(json!([{"name": "Margin %", "role": "Y", "kind": "measure", "format_string": "0.0%"}]),
+                     json!([[0.42]]))}]),
+    );
+    let runs = texts(&s);
+    let max = runs.iter().find(|r| r.text == "100.0%").unwrap();
+    assert!(max.x + max.w <= 460.0 && !max.clipped, "{max:?}");
 }

@@ -32,9 +32,20 @@ bicraft-db2.workspace = true
 bicraft-bigquery.workspace = true
 bicraft-clickhouse.workspace = true
 bicraft-kusto.workspace = true
+bicraft-xmla.workspace = true
+bicraft-salesforce.workspace = true
 bicraft-azstorage.workspace = true
+bicraft-cosmosdb.workspace = true
+bicraft-ldap.workspace = true
+bicraft-resourcegraph.workspace = true
+bicraft-amazons3.workspace = true
+bicraft-athena.workspace = true
+bicraft-deltasharing.workspace = true
+bicraft-fhir.workspace = true
+bicraft-opensearch.workspace = true
 bicraft-hana.workspace = true
 bicraft-exasol.workspace = true
+bicraft-oracle.workspace = true
 bicraft-trino.workspace = true
 bicraft-hive.workspace = true
 bicraft-sqlserver.workspace = true
@@ -99,12 +110,36 @@ bicraft-bigquery = { workspace = true, features = ["fake-server"] }
 bicraft-clickhouse = { workspace = true, features = ["fake-server"] }
 # the scripted Kusto REST server of the Azure Data Explorer connector tests
 bicraft-kusto = { workspace = true, features = ["fake-server"] }
+# the scripted XML for Analysis endpoint of the Analysis Services connector tests
+bicraft-xmla = { workspace = true, features = ["fake-server"] }
+# the scripted Salesforce REST server of the Salesforce connector tests
+bicraft-salesforce = { workspace = true, features = ["fake-server"] }
 # the scripted Azure Storage server of the Azure Blob Storage and Data Lake connector tests
 bicraft-azstorage = { workspace = true, features = ["fake-server"] }
+# the scripted Azure Cosmos DB server of the Azure Cosmos DB connector tests
+bicraft-cosmosdb = { workspace = true, features = ["fake-server"] }
+# the scripted LDAP server of the Active Directory connector tests
+bicraft-ldap = { workspace = true, features = ["fake-server"] }
+# the scripted Resource Graph endpoint of the Azure Resource Graph connector tests
+bicraft-resourcegraph = { workspace = true, features = ["fake-server"] }
+# the scripted S3 server of the Amazon S3 connector tests
+bicraft-amazons3 = { workspace = true, features = ["fake-server"] }
+# the scripted Athena endpoint of the Amazon Athena connector tests
+bicraft-athena = { workspace = true, features = ["fake-server"] }
+# the scripted sharing server of the Delta Sharing connector tests
+bicraft-deltasharing = { workspace = true, features = ["fake-server"] }
+# the scripted FHIR server of the FHIR connector tests
+bicraft-fhir = { workspace = true, features = ["fake-server"] }
+# the Parquet files of that server's tables
+bicraft-parquet.workspace = true
+# the scripted OpenSearch SQL endpoint of the OpenSearch connector tests
+bicraft-opensearch = { workspace = true, features = ["fake-server"] }
 # the scripted SAP HANA server of the SAP HANA connector tests
 bicraft-hana = { workspace = true, features = ["fake-server"] }
 # the scripted Exasol server of the Exasol connector tests
 bicraft-exasol = { workspace = true, features = ["fake-server"] }
+# the scripted Oracle server of the Oracle connector tests
+bicraft-oracle = { workspace = true, features = ["fake-server"] }
 # the scripted Trino coordinator of the Starburst connector tests
 bicraft-trino = { workspace = true, features = ["fake-server"] }
 # the scripted HiveServer2 server of the Spark and Impala connector tests

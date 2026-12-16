@@ -577,3 +577,35 @@ fn the_first_rows_are_refused_as_the_whole_query_is() {
         }
     }
 }
+
+/// The Fabric entries name no server: each one's source is the Fabric REST API that lists the
+/// workspaces, never the workspace id `OneLake.SqlAnalytics` takes as its first argument.
+#[test]
+fn the_fabric_entries_are_the_fabric_apis_source() {
+    let api = ("sqlserver".to_string(), sources::FABRIC_API.to_string());
+    for (function, first) in [
+        ("Fabric.Warehouse", None),
+        ("FabricSql.Contents", None),
+        ("OneLake.SqlAnalytics", Some("w-2")),
+    ] {
+        assert_eq!(
+            firewall::connector_source("sqlserver", function, first),
+            api,
+            "{function}"
+        );
+    }
+}
+
+/// `OneLake.Contents` names a path, not a server: its source is OneLake's Data Lake Storage
+/// endpoint, an Azure Storage source normalized as the `onelake` account its credential is kept
+/// under, whatever the path.
+#[test]
+fn onelake_files_is_onelakes_storage_source() {
+    let (kind, name) = firewall::connector_source(
+        "azurestorage",
+        "OneLake.Contents",
+        Some("/ws-sales/Orders.Lakehouse/Files"),
+    );
+    assert_eq!((kind.as_str(), name.as_str()), ("azurestorage", sources::ONELAKE));
+    assert_eq!(normalize(&kind, &name), "onelake");
+}

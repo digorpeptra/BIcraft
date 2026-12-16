@@ -61,6 +61,13 @@ impl AzStorageCredentials {
     pub fn get(&self, account: &str) -> Option<Credential> {
         self.map().get(&bicraft_azstorage::key(account)).cloned()
     }
+
+    /// The accounts a credential is kept for (their keys, `bicraft_azstorage::key`), sorted.
+    pub fn accounts(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.map().keys().cloned().collect();
+        v.sort();
+        v
+    }
 }
 
 /// The credential of the account `key`: the session's, else its sign-in's access token, else

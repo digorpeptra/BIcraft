@@ -352,6 +352,8 @@ several processes can serve the same folder at once (read replicas, docs/web-dep
   session holding edits. The startup log has a line saying so, and the viewer's snapshot says it
   too (`view.role` `reader`, `view.read_only` with the reason, `view.limits.read_only: true`);
   `POST …/view/api/session` answers `"access": "reader"`;
+- the browser app shows those callers the viewer, not the editing app (the report, its page tabs
+  and the reader's tools; [embedding.md](embedding.md), "The viewer for readers");
 - a model edit, a save or any other command a reader may not run is refused before anything runs,
   with a message that starts `this server is read-only (bicraft-cli serve --read-only)`; the file
   routes answer 403 to `PUT`, `POST` and `DELETE` with the same reason;

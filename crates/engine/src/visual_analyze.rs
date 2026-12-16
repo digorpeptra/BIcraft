@@ -684,7 +684,7 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
         },
     };
     let base = s.report.as_ref().ok_or("no report is open")?;
-    let effective = s.interactions.effective(base);
+    let effective = crate::interact::effective_shown(s, &s.interactions, base);
     let report = effective.as_ref().map_or(base, |e| &e.data);
     let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
     let (page, v) = crate::interact::find_visual(report, p)?;
@@ -1145,7 +1145,7 @@ pub(crate) fn visual_explain_anomaly(s: &Session, p: &Value) -> Result<Value, St
         },
     };
     let base = s.report.as_ref().ok_or("no report is open")?;
-    let effective = s.interactions.effective(base);
+    let effective = crate::interact::effective_shown(s, &s.interactions, base);
     let report = effective.as_ref().map_or(base, |e| &e.data);
     let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
     let (page, v) = crate::interact::find_visual(report, p)?;

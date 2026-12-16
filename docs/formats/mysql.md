@@ -278,6 +278,47 @@ shapes, `server;database`, folding, the sign-in without a database), the engine 
 `mariadb_iterators_and_text_conditions_are_sent_in_the_group_by` and the Get data UI test
 `the_mariadb_entry_lists_every_database_and_loads_rows`. **No real MariaDB server was tried.**
 
+## SingleStore (2026-12-15, G21)
+
+Sources: Microsoft Learn, Power Query connector page "SingleStore"
+(`power-query/connectors/singlestore`, updated 2026-12-02: the connector is owned by SingleStore,
+its data source kind `SingleStoreODBC`, the entry function `SingleStoreODBC.Contents(ServerAddr,
+Database [, options])` with a server such as `127.0.0.1:3306`, a required database and an options
+record with no documented field; Windows (Kerberos) and Basic sign-in, Basic only for
+SingleStore's cloud service; Import and DirectQuery; an optional native query). SingleStore's
+documentation (`docs.singlestore.com`, *Connect with MySQL*, *Connect to SingleStore Helios using
+TLS/SSL*, *Connect Power BI Desktop to SingleStore*): "SingleStore is wire-compatible with MySQL",
+port 3306, TLS with a server certificate (a user may be made to `REQUIRE SSL`),
+`mysql_native_password` in its client example; Desktop's connector needs SingleStore's ODBC driver
+installed.
+
+**The function.** BIcraft runs `SingleStoreODBC.Contents(server, database [, options])` through
+the MySQL connector (`allow_connectors: ["mysql"]`, credentials and privacy kind `mysql`,
+`BICRAFT_MYSQL_USER` / `_PASSWORD`, the MySQL TLS settings): SingleStore's ODBC driver speaks the
+MySQL protocol, which BIcraft's client speaks itself, so no driver is needed. The server is the
+MySQL server text (`host[:port]`, port 3306); a server text holding `=` (an ODBC data source name
+or connection string) is refused, as BIcraft reads no ODBC data source. The database is required.
+An options record with any field is refused (Learn documents none), and so are
+`SingleStoreODBC.Query`, `.Database` and `.DataSource`, whose signatures Learn does not give.
+Windows (Kerberos) sign-in is not supported.
+
+**Navigation.** Learn does not describe the Navigator; BIcraft lists the database's tables and
+views (`information_schema.TABLES` of that database, as `MySQL.Database` with
+`ReturnSingleDatabase`) by `Name` and `Kind` (`Table`, `View`), the shape of `MariaDB.Contents`
+with a database, so a table's query is `SingleStoreODBC.Contents(server, database)` then
+`<table>_Table = Source{[Name=…,Kind="Table"]}[Data]`. Not compared with Desktop.
+
+**Folding.** As `MySQL.Database`'s: one `SELECT` in MySQL's SQL, which SingleStore accepts as a
+MySQL-compatible server; DirectQuery's grouped query too. A SQL statement runs through
+`Value.NativeQuery` on the database (Get data offers none).
+
+**Tested** against the fake MySQL server only: `singlestore_contents_runs_over_the_mysql_client`
+(`tests/fake_mysql.rs`: navigation, a folded load, a DSN and an option refused, a missing
+credential refused before any connection), the option checks of `options_are_checked`, and the
+Get data UI test `the_singlestore_entry_writes_its_function_and_loads_rows`. **No real SingleStore
+server was tried**: its catalog, collations, types and SQL dialect are MySQL's as BIcraft reads
+them, unchecked against SingleStore.
+
 ## Tested
 
 Unit tests (framing and split packets, length-encoded integers, error packets, both scrambles

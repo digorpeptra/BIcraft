@@ -11,6 +11,8 @@
 crates/bpa/rules/BPARules.json -text
 # fuzz seeds are raw inputs (HTTP heads end lines with CRLF): stored byte for byte
 fuzz/corpus/** -text
+# the render test report is compared byte for byte with what its generator writes (TMDL has CRLF)
+testsupport/rendertest/** -text
 *.der binary
 *.rda binary
 *.rds binary

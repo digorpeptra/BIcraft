@@ -1,0 +1,55 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/page/2.1.0/schema.json",
+  "name": "852260e303b0d0f37216",
+  "displayName": "Slicers",
+  "displayOption": "FitToPage",
+  "height": 720,
+  "width": 1280,
+  "visualInteractions": [
+    {
+      "source": "8e8916cef1c38c780406",
+      "target": "c03884b2ff032d146729",
+      "type": "NoFilter"
+    },
+    {
+      "source": "8e8916cef1c38c780406",
+      "target": "b0b8cb3eb5c0eff6f525",
+      "type": "NoFilter"
+    },
+    {
+      "source": "8e8916cef1c38c780406",
+      "target": "6416615c7a4d09595d41",
+      "type": "NoFilter"
+    },
+    {
+      "source": "8e8916cef1c38c780406",
+      "target": "f057629c18e7bb5b9609",
+      "type": "NoFilter"
+    },
+    {
+      "source": "8e8916cef1c38c780406",
+      "target": "0cbaec6fe74fbc132079",
+      "type": "NoFilter"
+    },
+    {
+      "source": "8e8916cef1c38c780406",
+      "target": "f40a4423c81d35e581b8",
+      "type": "NoFilter"
+    },
+    {
+      "source": "8e8916cef1c38c780406",
+      "target": "6aa9ca283c80339dab2b",
+      "type": "NoFilter"
+    },
+    {
+      "source": "8e8916cef1c38c780406",
+      "target": "0327999c3465996698e1",
+      "type": "NoFilter"
+    },
+    {
+      "source": "8e8916cef1c38c780406",
+      "target": "36cefc1f064cd4a7f0e9",
+      "type": "NoFilter"
+    }
+  ]
+}

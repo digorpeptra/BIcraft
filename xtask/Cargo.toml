@@ -24,6 +24,12 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "pn
 # The Linux archive's hicolor icons, drawn from assets/logo/bicraft-icon.svg by `cargo xtask dist`
 # (already in the tree through the desktop app's build script; Apache-2.0 OR MIT).
 resvg = { version = "0.48", default-features = false }
+# The SquashFS image of the Linux AppImage (`cargo xtask dist`, dist/appimage.rs): MIT OR
+# Apache-2.0, no compressor of its own (`any-gzip`: the zlib streams come from the workspace's
+# flate2, dist/appimage.rs), no C, no threads, so the image is the same bytes. Its `gzip` feature
+# would turn on flate2's zlib-rs backend for every crate built with xtask and change the deflate
+# bytes they write (crates/opc/tests/golden_bytes.rs).
+backhand = { version = "0.25", default-features = false, features = ["any-gzip"] }
 # Rust source parsing of `cargo xtask map` (the code map and its `--dupes` report): already in
 # the tree through the workspace's proc macros; MIT OR Apache-2.0.
 # `span-locations` gives the line numbers of functions and statements.

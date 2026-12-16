@@ -7,9 +7,13 @@
 //!   container's URL with a trailing `/`. Directories of an account with a hierarchical namespace
 //!   are left out.
 //! - Data Lake: the files under the URL's folder, recursively, paged by `x-ms-continuation`
-//!   (*Path - List*): `Name` is the file's name, `Folder Path` its folder's URL; with
-//!   `HierarchicalNavigation = true`, one folder level whose folders' `Content` is the next
-//!   level's table.
+//!   (*Path - List*): `Name` is the file's name, `Folder Path` its folder's URL, `Date created`
+//!   its `creationTime`; with `HierarchicalNavigation = true`, one folder level whose folders'
+//!   `Content` is the next level's table.
+//! - HDInsight: `HdInsight.Containers` and `HdInsight.Contents` list the containers as
+//!   `AzureStorage.Blobs` does, `HdInsight.Files` one container's blobs.
+//! - OneLake: `OneLake.Contents` lists the files under its path as `AzureStorage.DataLake` does
+//!   (flat), the path's workspace as the filesystem.
 //!
 //! A file's `Content` is read with one GET when it is used, at most the evaluator's byte cap.
 //!
@@ -26,16 +30,60 @@ use crate::answer::{self, Blob, Container, DataLakePath};
 use crate::client::{self, Answer, Client, PRODUCT};
 use crate::{Credential, CredentialProvider, Endpoint, Settings};
 
+/// The credentials a connector accepts (Microsoft Learn's connector pages, *Authentication
+/// types supported*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Accepts {
+    /// Azure Blob Storage and Data Lake Storage Gen2: every kind.
+    Any,
+    /// Azure Table Storage: the account key; a Microsoft Entra token (the connector page's
+    /// limitations speak of Microsoft Entra authentication).
+    Tables,
+    /// Azure HDInsight (HDFS): anonymous access and the account key.
+    HdInsight,
+    /// OneLake Files: a Microsoft Entra token only.
+    OneLake,
+}
+
+impl Accepts {
+    /// Why `c` is refused, if it is.
+    fn refuses(self, c: &Credential) -> Option<&'static str> {
+        match (self, c) {
+            (Accepts::Tables, Credential::Sas(_)) => Some(
+                "Azure Table Storage: Microsoft Learn lists the account key for this connector; a shared access \
+                 signature is not read by bicraft's (enter the account key, or sign in with an organizational account)",
+            ),
+            (Accepts::Tables, Credential::Anonymous) => Some(
+                "Azure Table Storage: the Table service has no anonymous access; enter the account key \
+                 (source.credentials {kind: azurestorage, account, key})",
+            ),
+            (Accepts::HdInsight, Credential::Sas(_) | Credential::Token(_)) => Some(
+                "Azure HDInsight (HDFS): Microsoft Learn lists anonymous access and the account key for this \
+                 connector; enter the storage account's key, or choose anonymous access (source.credentials {kind: \
+                 azurestorage, account, authentication: key | anonymous})",
+            ),
+            (Accepts::OneLake, Credential::Key(_) | Credential::Sas(_) | Credential::Anonymous) => Some(
+                "OneLake Files: Microsoft Learn lists Microsoft Entra ID only for this connector; sign in with an \
+                 organizational account (source.sign_in {kind: azurestorage, account: onelake}) or enter an access \
+                 token for Azure Storage (source.credentials {kind: azurestorage, account: onelake, authentication: \
+                 token})",
+            ),
+            _ => None,
+        }
+    }
+}
+
 /// One account a call reads, shared by its lazy values.
 pub(crate) struct Account {
     pub(crate) endpoint: Endpoint,
-    client: Client,
+    pub(crate) client: Client,
+    accepts: Accepts,
     provider: CredentialProvider,
     /// The account as credentials are keyed ([`crate::key`]).
     key: String,
     credential: OnceLock<Result<Credential, String>>,
-    max_pages: usize,
-    max_page_bytes: u64,
+    pub(crate) max_pages: usize,
+    pub(crate) max_page_bytes: u64,
 }
 
 impl std::fmt::Debug for Account {
@@ -44,7 +92,7 @@ impl std::fmt::Debug for Account {
     }
 }
 
-fn limit_rows(max: usize) -> ConnectError {
+pub(crate) fn limit_rows(max: usize) -> ConnectError {
     client::limit(format!("{PRODUCT}: more than {max} rows"))
 }
 
@@ -54,10 +102,13 @@ impl Account {
         settings: &Settings,
         provider: CredentialProvider,
         text: &str,
+        table: bool,
+        accepts: Accepts,
     ) -> Result<Self, ConnectError> {
         Ok(Self {
-            client: Client::new(&endpoint, settings),
+            client: Client::new(&endpoint, settings, table),
             endpoint,
+            accepts,
             provider,
             key: crate::key(text),
             credential: OnceLock::new(),
@@ -66,12 +117,17 @@ impl Account {
         })
     }
 
-    /// The account's credential, asked once.
-    fn credential(&self) -> Result<&Credential, ConnectError> {
-        self.credential
+    /// The account's credential, asked once, if this connector accepts its kind.
+    pub(crate) fn credential(&self) -> Result<&Credential, ConnectError> {
+        let c = self
+            .credential
             .get_or_init(|| (self.provider)(&self.key))
             .as_ref()
-            .map_err(|m| ConnectError::new(ConnectErrorKind::Credentials, m.clone()))
+            .map_err(|m| ConnectError::new(ConnectErrorKind::Credentials, m.clone()))?;
+        match self.accepts.refuses(c) {
+            Some(why) => Err(ConnectError::new(ConnectErrorKind::Credentials, why)),
+            None => Ok(c),
+        }
     }
 
     fn get(&self, segments: &[&str], query: &[(&str, &str)], max_bytes: u64) -> Result<Answer, ConnectError> {
@@ -383,7 +439,7 @@ fn path_row(
         size: p.size,
         content_type: None,
         modified: p.modified.as_deref(),
-        created: None,
+        created: p.created.as_deref(),
         folder_path: folder_url(account, filesystem, folder),
     }
     .values()
@@ -450,50 +506,73 @@ impl LazyRows for FolderRows {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Kind {
     Blobs,
-    DataLake { hierarchical: bool },
+    /// One container's blobs (`HdInsight.Files`).
+    Container(String),
+    DataLake {
+        hierarchical: bool,
+    },
 }
 
-/// One `AzureStorage.Blobs` or `AzureStorage.DataLake` call: a table (nothing folds into it).
+/// One `AzureStorage.Blobs`, `AzureStorage.DataLake`, `HdInsight.*` or `OneLake.Contents` call:
+/// a table (nothing folds into it).
 pub(crate) struct Call {
     account: Arc<Account>,
+    function: &'static str,
     kind: Kind,
     rows: Option<RemoteRows>,
 }
 
 impl Call {
-    pub(crate) fn blobs(account: Account) -> Self {
+    /// The containers (`AzureStorage.Blobs`, `HdInsight.Containers`, `HdInsight.Contents`).
+    pub(crate) fn blobs(account: Account, function: &'static str) -> Self {
         Self {
             account: Arc::new(account),
+            function,
             kind: Kind::Blobs,
             rows: None,
         }
     }
 
-    pub(crate) fn data_lake(account: Account, hierarchical: bool) -> Self {
+    /// One container's blobs (`HdInsight.Files`).
+    pub(crate) fn container(account: Account, function: &'static str, container: String) -> Self {
         Self {
             account: Arc::new(account),
+            function,
+            kind: Kind::Container(container),
+            rows: None,
+        }
+    }
+
+    /// The files under a Data Lake folder (`AzureStorage.DataLake`, `OneLake.Contents`).
+    pub(crate) fn data_lake(account: Account, function: &'static str, hierarchical: bool) -> Self {
+        Self {
+            account: Arc::new(account),
+            function,
             kind: Kind::DataLake { hierarchical },
             rows: None,
         }
     }
 
     fn function(&self) -> &'static str {
-        match self.kind {
-            Kind::Blobs => "AzureStorage.Blobs",
-            Kind::DataLake { .. } => "AzureStorage.DataLake",
-        }
+        self.function
     }
 
     fn read(&mut self, max_rows: usize) -> Result<RemoteRows, ConnectError> {
         if let Some(r) = &self.rows {
             return Ok(r.clone());
         }
-        let r = match self.kind {
+        let r = match &self.kind {
             Kind::Blobs => containers(&self.account, max_rows)?,
+            Kind::Container(c) => ContainerRows {
+                account: Arc::clone(&self.account),
+                container: c.clone(),
+            }
+            .rows(max_rows)?,
             Kind::DataLake { hierarchical } => {
+                let hierarchical = *hierarchical;
                 let segments = &self.account.endpoint.segments;
                 let filesystem = segments.first().cloned().unwrap_or_default();
                 let folder = segments.get(1..).unwrap_or(&[]).join("/");
@@ -530,6 +609,7 @@ impl Source for Call {
     fn columns(&mut self, _: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         Ok(match self.kind {
             Kind::Blobs => container_columns(),
+            Kind::Container(_) => file_columns(RemoteType::Binary),
             Kind::DataLake { hierarchical: false } => file_columns(RemoteType::Binary),
             Kind::DataLake { hierarchical: true } => file_columns(RemoteType::Any),
         })

@@ -9,6 +9,9 @@
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
 
+#[path = "http_viewer/embed.rs"]
+mod embed;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};

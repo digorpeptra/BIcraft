@@ -105,6 +105,47 @@ fn tds_tokens() {
     smoke::run("tds_tokens", &seeds, dict, 20000, exercise);
 }
 
+/// Mutated Fabric REST answers (a listing page, its workspaces and items, an error body) give an
+/// error or values, never a panic.
+fn exercise_fabric(data: &[u8]) {
+    use bicraft_sqlserver::fabric::{ItemKind, api_error, item, page, workspace};
+    let _ = api_error(401, data);
+    if let Ok(p) = page(data) {
+        for v in &p.values {
+            let _ = workspace(v);
+            let _ = item(ItemKind::Warehouse, v);
+            let _ = item(ItemKind::Lakehouse, v);
+        }
+    }
+}
+
+#[test]
+fn fabric_answers() {
+    let seeds: Vec<Vec<u8>> = [
+        r#"{"value":[{"id":"6f2c-11","displayName":"Retail","type":"Workspace"}],"continuationToken":"p2","continuationUri":"https://api.fabric.microsoft.com/v1/workspaces?continuationToken=p2"}"#,
+        r#"{"value":[{"id":"wh-1","type":"Warehouse","displayName":"Sales","workspaceId":"w","properties":{"connectionString":"x.datawarehouse.fabric.microsoft.com","collationType":"Latin1_General_100_BIN2_UTF8"}}]}"#,
+        r#"{"value":[{"id":"lh-1","type":"Lakehouse","displayName":"Lake","properties":{"sqlEndpointProperties":{"connectionString":"y.datawarehouse.fabric.microsoft.com","id":"s","provisioningStatus":"Success"}}}],"continuationToken":null}"#,
+        r#"{"requestId":"r","errorCode":"TokenExpired","message":"Access token has expired"}"#,
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    for s in &seeds[..3] {
+        assert!(!bicraft_sqlserver::fabric::page(s).unwrap().values.is_empty());
+    }
+    let dict: &[&[u8]] = &[
+        b"\"value\"",
+        b"\"continuationToken\"",
+        b"\"properties\"",
+        b"\"sqlEndpointProperties\"",
+        b"null",
+        b"[]",
+        b"{}",
+        b"\\u0000",
+    ];
+    smoke::run("fabric_answers", &seeds, dict, 20000, exercise_fabric);
+}
+
 // ------------------------------------------------------------------------------------------------
 // Deterministic mutation engine. The same block is copied into every crate's `tests/fuzz_smoke.rs`
 // (crates cannot share test code without a new crate); keep the copies identical. See

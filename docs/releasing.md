@@ -36,8 +36,8 @@ What it does:
 | Step | Windows archive | Linux archive |
 |---|---|---|
 | Build | `cargo build --profile dist --locked -p bicraft-cli --bin bicraft-cli -p bicraft-desktop --bin bicraft --target x86_64-pc-windows-msvc`, C runtime linked statically (`-C target-feature=+crt-static` for that target only), icon and version resources required (`BICRAFT_REQUIRE_WINRES=1`) | the same two binaries for `x86_64-unknown-linux-gnu`, inside WSL Ubuntu: xtask runs `cargo xtask dist --only linux` there through the `xtask wsl` mechanism, with the Linux-side target dir `~/target/bicraft` (or `$BICRAFT_WSL_TARGET_DIR`, read on the Windows side; `~/` means the WSL home) |
-| Package | `bicraft-<version>-windows-x64.zip` | `bicraft-<version>-linux-x64.tar.gz` |
-| Smoke test | extracted with Windows' own `tar.exe` | extracted with `tar` in WSL |
+| Package | `bicraft-<version>-windows-x64.zip` | `bicraft-<version>-linux-x64.tar.gz` and `bicraft-<version>-x86_64.AppImage` (below) |
+| Smoke test | extracted with Windows' own `tar.exe` | extracted with `tar` in WSL; the AppImage run with `--appimage-extract-and-run` |
 
 On Linux, `cargo xtask dist` builds the Linux archive only (the Windows binaries need MSVC). On a
 Mac it builds the macOS archive of that Mac's architecture (`--only macos`: `aarch64-apple-darwin`
@@ -102,6 +102,15 @@ github.com/digorpeptra/BIcraft. The desktop app gives its window the same id (th
 and the X11 class, `DESKTOP_ID` in `apps/bicraft-desktop/src/register.rs`), so the desktop
 matches the window with its menu entry and icon; on Windows the window keeps the
 AppUserModelID `BIcraft.Desktop` of its Start menu shortcut.
+
+**Linux AppImage** (`bicraft-<version>-x86_64.AppImage`): the Linux archive's `bin/` and `share/`
+under `usr/` of an AppDir, without `install.sh`, with `AppRun` (`packaging/linux/AppRun`), the menu
+entry and the 256 px icon at its top (also as `.DirIcon`) and the AppImage runtime's licence in
+`usr/share/doc/bicraft/licenses/appimage-runtime/`; a gzip SquashFS image behind AppImage's type 2
+runtime (release `20251108`, downloaded once by `curl` into `<target-dir>/appimage/`, SHA-256
+checked). The same files give the same bytes. It is listed in `SHA256SUMS` and the runtime is a
+component of the bill of materials. How `AppRun` picks the program and the FUSE fallback:
+[desktop.md](desktop.md#the-appimage).
 
 **macOS** (`bicraft-<version>-macos-arm64.tar.gz`, `bicraft-<version>-macos-x64.tar.gz`): the
 Linux layout without the freedesktop files: `bin/bicraft`, `bin/bicraft-cli`, `share/doc/bicraft/`
@@ -185,8 +194,9 @@ and a local release build, package and smoke-test the same archives:
 Each job installs the stable toolchain with the target and `wasm32-unknown-unknown`, then the
 wasm-bindgen CLI of Cargo.lock's version, which `dist` finds through `BICRAFT_WEBUI_TOOLS`, and
 checks that the archive carries the tag's version; the Windows job also writes the portable
-archive. The release job collects the five archives,
-writes `SHA256SUMS` and creates a **draft** release for the tag; a maintainer publishes it.
+archive, and the Linux job uploads the AppImage `dist` writes next to its archive. The release job
+collects the five archives and the AppImage, writes the bill of materials and `SHA256SUMS` and
+creates a **draft** release for the tag; a maintainer publishes it.
 
 ## crates.io
 

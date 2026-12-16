@@ -655,6 +655,8 @@ that does not fit is refused by the memory limit and the reader is told to retry
 | `viewer.documentViews.perWorkspace` | `--max-views N` | 0 (32) | document views open on the workspace; an editor's is a model in memory: size `model.memoryLimitMiB` for them |
 | `viewer.documentViews.idleSeconds` | `--view-idle SECS` | 0 (1800) | an unused document view closes (four times as long with unsaved edits, then kept in the recovery journal) |
 | `viewer.control.enabled`, `.existingSecret`, `.key` | `--viewer-control` | off | the UI control channel relayed to editors' app pages (docs/web-deployment.md, "UI control channel"), its token from the Secret as `BICRAFT_VIEWER_CONTROL_TOKEN`; the chart refuses it without the Secret or without the viewer |
+| `viewer.embed.origins` | `BICRAFT_EMBED_ORIGINS` | `[]` | the origins allowed to frame the embed page `/w/<id>/view/embed/` (`https://host[:port]`, never `*`); every other page stays unframeable (docs/embedding.md) |
+| `viewer.embed.existingSecret`, `.key` | `BICRAFT_EMBED_SECRET_FILE` | `""`, `secret` | embed tokens on: the signing secret (at least 32 bytes) from this Secret, mounted read-only at `/etc/bicraft/embed/secret` |
 
 **Browsers.** Put people behind the auth proxy (the trusted-header mode, `auth.trustedProxy`):
 oauth2-proxy in front of the ingress logs them in and sets the identity headers on every request,

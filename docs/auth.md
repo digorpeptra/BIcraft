@@ -650,6 +650,15 @@ download of the saved file instead (`../files/<path>` through the file route: a 
 or `.bim`; a project is a folder and is listed there). An editor's unsaved edits are not in the
 downloaded file, and the link says so.
 
+**Embedding in another site** (G162, 2026-12-16). An owner issues short-lived embed tokens
+(`POST /w/<id>/view/embed-token`, or `bicraft-cli serve token embed`): HMAC-signed with the
+server's embed secret (`--embed-secret-file`), for one file of one workspace, reader access only,
+carrying the model roles and the user the report is filtered with. The embed page
+(`/w/<id>/view/embed/`, framed only by the `--embed-origin` origins) reads the token from its
+address's fragment and sends it as `Authorization: Bearer`; it reaches that view's API only, never
+the MCP endpoint or the file routes, and uses no cookie. Details, the security model and the
+limits: [embedding.md](embedding.md).
+
 ## Configuration
 
 Settings come from a JSON file (`--auth-config FILE` or `BICRAFT_AUTH_CONFIG`), then the

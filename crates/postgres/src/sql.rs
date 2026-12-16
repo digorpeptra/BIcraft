@@ -17,6 +17,10 @@
 //! `COLLATE` are PostgreSQL's), and compares text as it is: Vertica has no `COLLATE` clause, and
 //! its default locale (`en_US@collation=binary`) compares strings byte by byte. Its tables and
 //! views come from its own catalogue ([`VERTICA_OBJECTS`]).
+//!
+//! IBM Netezza ([`select_netezza`]) writes dates and backslashes as Vertica does and compares
+//! text as it is; it folds columns, filters and row limits only (no sort, no grouping, no join),
+//! its tables and views from its catalogue views ([`NETEZZA_OBJECTS`]).
 
 use bicraft_data::connect::{
     AggFn, Arg, Grouping, ListFn, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
@@ -184,6 +188,28 @@ impl Dialect for Vertica {
     }
 }
 
+/// IBM Netezza's dialect of [`sql_text`].
+struct Netezza;
+
+impl Dialect for Netezza {
+    fn ident(&self, name: &str) -> String {
+        ident(name)
+    }
+
+    fn literal(&mut self, v: &Literal) -> Result<String, String> {
+        Ok(match v {
+            Literal::Text(t) => chr_text(t, "Netezza")?,
+            Literal::Date { year, month, day } => format!("CAST('{year:04}-{month:02}-{day:02}' AS DATE)"),
+            other => literal(other)?,
+        })
+    }
+
+    /// Text compared as it is.
+    fn operand(&self, column: &str, _value: &Literal) -> String {
+        ident(column)
+    }
+}
+
 /// The texts of a grouping's row expressions in each dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Texts {
@@ -245,6 +271,24 @@ pub fn select_vertica(
         joined,
         ("ASC NULLS FIRST", "DESC NULLS LAST"),
         |_, g, from, all| grouped(&mut Vertica, Texts::Vertica, q, g, from, all),
+    )
+}
+
+/// [`select`] in IBM Netezza's dialect (the module's notes): no grouping.
+pub fn select_netezza(
+    q: &RemoteQuery,
+    table: &str,
+    columns: &[RemoteColumn],
+    joined: &[(String, Vec<RemoteColumn>)],
+) -> Result<String, String> {
+    sql_text::select_limit(
+        &mut Netezza,
+        q,
+        table,
+        columns,
+        joined,
+        ("ASC NULLS FIRST", "DESC NULLS LAST"),
+        |_, _, _, _| Err("Netezza: a grouping does not fold".to_string()),
     )
 }
 
@@ -370,6 +414,11 @@ pub const VERTICA_OBJECTS: &str = "SELECT table_schema, table_name, 'TABLE' FROM
      WHERE NOT is_system_table AND NOT is_temp_table \
      UNION ALL SELECT table_schema, table_name, 'VIEW' FROM v_catalog.views WHERE NOT is_system_view \
      ORDER BY 1, 2";
+
+/// IBM Netezza's tables and views of the current database (its catalogue views `_V_TABLE` and
+/// `_V_VIEW`): schema, name, `TABLE` or `VIEW`.
+pub const NETEZZA_OBJECTS: &str = "SELECT SCHEMA, TABLENAME, 'TABLE' FROM _V_TABLE WHERE OBJTYPE = 'TABLE' \
+     UNION ALL SELECT SCHEMA, VIEWNAME, 'VIEW' FROM _V_VIEW WHERE OBJTYPE = 'VIEW' ORDER BY 1, 2";
 
 /// Every foreign key of the database, a row per key column in key order: its name, the
 /// holding table's schema and name, the column, the referenced table's schema and name and the

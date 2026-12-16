@@ -746,10 +746,14 @@ fn a_custom_theme_without_base_sets_the_axis_label_sizes() {
 /// A report naming Desktop's Fluent 2 base theme without its file (as `report.new` writes it)
 /// takes the look Power BI Desktop 2.160.1233.0 drew for it (tests/desktop/fluent2_drawn.json):
 /// frames, title and subtitle, axis and legend colours, card, table and slicer text, page
-/// background; a report without a theme stays classic (theme null).
+/// background, and (tests/desktop/fluent2_parts.json in bicraft-render) smooth 3 px lines (Desktop
+/// 2.161.732.0), a table header of regular weight and the `fluent2` flag the renderer draws tables
+/// and slicers by; a report without a theme stays classic (theme null).
 #[test]
 fn a_fluent2_base_theme_named_without_its_file_takes_desktops_drawn_values() {
     let drawn: Value = serde_json::from_str(include_str!("../desktop/fluent2_drawn.json")).unwrap();
+    let parts: Value =
+        serde_json::from_str(include_str!("../../../render/tests/desktop/fluent2_parts.json")).unwrap();
     let pt = |px: &Value| (px.as_f64().unwrap() * 0.75 * 100.0).round() / 100.0;
     let num = |v: &Value| (v.as_f64().unwrap() * 100.0).round() / 100.0;
     let upper = |v: &Value| v.as_str().unwrap_or_default().to_ascii_uppercase();
@@ -763,6 +767,7 @@ fn a_fluent2_base_theme_named_without_its_file_takes_desktops_drawn_values() {
         ("tableEx", "Values"),
         ("slicer", "Values"),
         ("textbox", ""),
+        ("lineChart", "Y"),
     ] {
         let fields = if role.is_empty() {
             json!([])
@@ -860,10 +865,90 @@ fn a_fluent2_base_theme_named_without_its_file_takes_desktops_drawn_values() {
     );
     let text = format(&names[4]);
     assert_eq!(text["background"]["show"], drawn["textbox"]["frame"], "{text}");
+    let line = format(&names[5]);
+    assert_eq!(line["lines"]["chart_type"], parts["lines"]["default"], "{line}");
+    assert_eq!(line["lines"]["width"], parts["lines"]["width_px"], "{line}");
+    let table = format(&names[2]);
+    let bold = table["table"]["header"]["bold"].as_bool().unwrap_or(true);
+    assert_eq!(bold, parts["table"]["header"]["weight"] == 700, "{table}");
+    assert_eq!(snap["report"]["theme"]["fluent2"], true);
 
     // no theme collection: still the classic look
     s.report.as_mut().unwrap().theme_collection = Some(json!({}));
     assert_eq!(s.snapshot()["report"]["theme"], Value::Null);
+}
+
+/// A dark theme over the Fluent 2 base theme: the texts and grids Microsoft Learn ties to the
+/// structural colour classes take the theme's (`foreground`, `foregroundNeutralSecondary`, the
+/// `title` text class, `background`) instead of Fluent 2's measured greys and white table rows,
+/// and the snapshot lists the classes the theme set for the renderer.
+#[test]
+fn a_dark_theme_over_fluent2_colours_texts_and_grids_by_its_classes() {
+    let mut s = model_session();
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let mut names = Vec::new();
+    for (ty, role, field) in [
+        ("clusteredColumnChart", "Y", "[Total]"),
+        ("card", "Values", "[Total]"),
+        ("tableEx", "Values", "[Total]"),
+        ("slicer", "Values", "Product[Product]"),
+    ] {
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": page, "visual_type": ty, "x": 0, "y": 0, "width": 300, "height": 200,
+                   "fields": [{"role": role, "field": field}]}),
+        );
+        names.push(v["visual"].clone());
+    }
+    let light = s.snapshot();
+    run(&mut s, "theme.set", json!({"builtin": "dusk"}));
+    let snap = s.snapshot();
+    let theme = &snap["report"]["theme"];
+    let class = |k: &str| theme["color_classes"][k].as_str().unwrap().to_ascii_uppercase();
+    let (fg, secondary, back) = (
+        class("foreground"),
+        class("foreground_neutral_secondary"),
+        class("background"),
+    );
+    assert_ne!(fg, secondary);
+    let format = |snap: &Value, name: &Value| {
+        snap["report"]["pages"][0]["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == *name)
+            .unwrap()["format"]
+            .clone()
+    };
+    let upper = |v: &Value| v.as_str().unwrap_or_default().to_ascii_uppercase();
+    let chart = format(&snap, &names[0]);
+    let title = upper(&theme["text_classes"]["title"]["color"]);
+    assert_eq!(upper(&chart["title"]["color"]), title, "{chart}");
+    assert_ne!(
+        upper(&chart["title"]["color"]),
+        upper(&format(&light, &names[0])["title"]["color"]),
+        "the title changes with the theme"
+    );
+    assert_eq!(upper(&chart["subtitle"]["color"]), secondary);
+    for axis in ["x_axis", "y_axis"] {
+        assert_eq!(upper(&chart[axis]["labels_color"]), secondary, "{axis}");
+    }
+    assert_eq!(upper(&chart["legend"]["labels_color"]), secondary);
+    let card = format(&snap, &names[1]);
+    assert_eq!(upper(&card["labels"]["color"]), fg, "{card}");
+    assert_eq!(upper(&card["category_labels"]["color"]), secondary);
+    // the table's text in the foreground on the theme's background, never on white rows
+    let table = format(&snap, &names[2]);
+    let cells = table["table"].to_string().to_ascii_uppercase();
+    assert!(cells.contains(&fg) && cells.contains(&back), "{table}");
+    assert!(!cells.contains("#FFFFFF"), "{table}");
+    let slicer = format(&snap, &names[3]);
+    assert_eq!(upper(&slicer["slicer_items"]["color"]), fg, "{slicer}");
+    assert_eq!(upper(&slicer["slicer_header"]["color"]), fg);
+    // without a theme file, no class is listed: the renderer keeps the look's own colours
+    assert!(light["report"]["theme"].get("color_classes").is_none());
 }
 
 #[test]
@@ -1064,4 +1149,116 @@ fn the_snapshot_names_the_objects_the_forms_pick() {
         m["relationships"][0]["name"].is_string(),
         "relationships carry their names"
     );
+}
+
+/// The render test report's capture (Power BI Desktop 2.161.732.0, bicraft-render's
+/// tests/desktop/rendertest.json): under the Fluent 2 base theme a page navigator has no frame
+/// and its buttons start at the visual's edge, and the theme's good and bad colours (a met KPI,
+/// a waterfall's increases and decreases) are the ones Desktop drew.
+#[test]
+fn a_fluent2_base_theme_gives_desktops_navigator_frame_and_sentiment_colours() {
+    let rec: Value =
+        serde_json::from_str(include_str!("../../../render/tests/desktop/rendertest.json")).unwrap();
+    let fluent = rec["themes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "fluent2")
+        .unwrap();
+    let upper = |v: &Value| v.as_str().unwrap_or_default().to_ascii_uppercase();
+    let mut s = model_session();
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let v = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "pageNavigator", "x": 0, "y": 0, "width": 600, "height": 60}),
+    );
+    let snap = s.snapshot();
+    let theme = &snap["report"]["theme"];
+    assert_eq!(upper(&theme["good"]), fluent["good"], "{theme}");
+    assert_eq!(upper(&theme["bad"]), fluent["bad"], "{theme}");
+    let nav = snap["report"]["pages"][0]["visuals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == v["visual"])
+        .unwrap()["format"]
+        .clone();
+    assert_eq!(nav["background"]["show"], false, "{nav}");
+    assert_eq!(nav["border"]["show"], false, "{nav}");
+    for side in ["top", "bottom", "left", "right"] {
+        assert_eq!(nav["padding"][side].as_f64(), Some(0.0), "{side}: {nav}");
+    }
+}
+
+/// The render test report's capture (Power BI Desktop 2.161.732.0, bicraft-render's
+/// tests/desktop/rendertest.json `fluent2_marks`): under the Fluent 2 base theme the areas' and
+/// the combos' lines are smooth and 3 px, pies and donuts show their legend at the right with
+/// "value (percent)" labels, and shapes and buttons have no frame, a button filled #0E71CC with
+/// white text.
+#[test]
+fn a_fluent2_base_theme_gives_desktops_area_pie_shape_and_button_defaults() {
+    let rec: Value =
+        serde_json::from_str(include_str!("../../../render/tests/desktop/rendertest.json")).unwrap();
+    let marks = &rec["fluent2_marks"];
+    let upper = |v: &Value| v.as_str().unwrap_or_default().to_ascii_uppercase();
+    let mut s = model_session();
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let types = [
+        "areaChart",
+        "stackedAreaChart",
+        "hundredPercentStackedAreaChart",
+        "lineClusteredColumnComboChart",
+        "lineStackedColumnComboChart",
+        "pieChart",
+        "donutChart",
+        "shape",
+        "actionButton",
+    ];
+    let mut names = Vec::new();
+    for t in types {
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": page, "visual_type": t, "x": 0, "y": 0, "width": 300, "height": 200}),
+        );
+        names.push((t, v["visual"].clone()));
+    }
+    let snap = s.snapshot();
+    let visuals = snap["report"]["pages"][0]["visuals"].as_array().unwrap().clone();
+    let format = |name: &Value| visuals.iter().find(|x| x["name"] == *name).unwrap()["format"].clone();
+    for (t, name) in &names {
+        let f = format(name);
+        match *t {
+            "pieChart" | "donutChart" => {
+                assert_eq!(f["legend"]["show"], true, "{t}: {f}");
+                assert_eq!(f["legend"]["position"], marks["pie_legend"], "{t}: {f}");
+                assert_eq!(
+                    f["labels"]["label_style"], "Data value, percent of total",
+                    "{t}: {f}"
+                );
+            }
+            "shape" | "actionButton" => {
+                assert_eq!(f["background"]["show"], false, "{t}: {f}");
+                assert_eq!(f["border"]["show"], false, "{t}: {f}");
+                for side in ["top", "bottom", "left", "right"] {
+                    assert_eq!(f["padding"][side].as_f64(), Some(0.0), "{t} {side}: {f}");
+                }
+                if *t == "actionButton" {
+                    assert_eq!(upper(&f["button_fill"]["color"]), marks["button_fill"], "{f}");
+                    assert_eq!(upper(&f["button_text"]["color"]), marks["button_text"], "{f}");
+                }
+            }
+            _ => {
+                assert_eq!(f["lines"]["chart_type"], "smooth", "{t}: {f}");
+                assert_eq!(
+                    f["lines"]["width"].as_f64(),
+                    marks["line_px"].as_f64(),
+                    "{t}: {f}"
+                );
+            }
+        }
+    }
 }

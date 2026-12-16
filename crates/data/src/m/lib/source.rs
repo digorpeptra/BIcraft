@@ -761,6 +761,12 @@ pub(crate) fn check_other_items(
 /// `eval::prefix`), each sheet's and table's `Data` holds its first rows only (and a sheet's
 /// header row when `useHeaders`), with the columns of the full read. A workbook file not read
 /// yet keeps its worksheets in the file: each is inflated only as far as it is read.
+/// `Excel.Workbook(bytes, null, true)`: a connector's exported workbook
+/// ([`crate::connect::Connector::returns_workbook`]).
+pub(crate) fn workbook(interp: &mut Interp, bytes: Value) -> Res<Value> {
+    excel_workbook(interp, &[bytes, Value::Null, Value::Logical(true)])
+}
+
 fn excel_workbook(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let first = interp.row_hint.take();
     let peek = std::mem::take(&mut interp.peek_rows);

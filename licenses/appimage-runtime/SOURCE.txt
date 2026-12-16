@@ -1,0 +1,7 @@
+The AppImage type 2 runtime at the start of BIcraft's Linux AppImage (bicraft-VERSION-x86_64.AppImage)
+is the file runtime-x86_64 of release 20251108 of https://github.com/AppImage/type2-runtime
+(commit dd6cebedcbddde9c82f89b011e8e1d40b6e43868), unmodified (SHA-256
+2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d), under the MIT License in LICENSE,
+which also names the libraries linked into it statically and their terms: musl libc, libfuse,
+squashfuse, libzstd and zlib. `cargo xtask dist` downloads it at packaging time and checks that hash
+(xtask/src/dist/appimage.rs); it is in no other BIcraft file.

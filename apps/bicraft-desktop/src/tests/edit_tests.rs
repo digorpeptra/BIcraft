@@ -34,7 +34,9 @@ fn a_new_project_opens_in_a_new_tab() {
     let folder = dir.path().join("made");
     std::fs::create_dir_all(&folder).unwrap();
     let f = folder.clone();
-    h.state_mut().shell.pick_folder = Some(Box::new(move |_| Some(f.clone())));
+    h.state_mut().shell.pick_folder = Some(Box::new(move |_, slot| {
+        *slot.borrow_mut() = Some(Some(f.clone()))
+    }));
     assert!(h.state_mut().new_project("Fresh", None));
     wait(&mut h, "the new project", |a| {
         ready(a) && a.window_title().contains("Fresh")

@@ -79,38 +79,64 @@ pub(crate) fn forget_confirmation(s: &mut Session) {
     s.privacy.ignore_confirmed = false;
 }
 
+/// The kinds a privacy level is kept under (`source.privacy`'s `kind`): every kind a data
+/// source's level can be set for. `odata` and `sharepoint` are `web`, `folder` is `file`.
+pub const PRIVACY_KINDS: [&str; 37] = [
+    "web",
+    "sqlserver",
+    "postgresql",
+    "mysql",
+    "mariadb",
+    "vertica",
+    "db2",
+    "informix",
+    "saphana",
+    "clickhouse",
+    "kusto",
+    "analysisservices",
+    "azurestorage",
+    "cosmosdb",
+    "resourcegraph",
+    "activedirectory",
+    "amazons3",
+    "amazonathena",
+    "deltasharing",
+    "fhir",
+    "exasol",
+    "netezza",
+    "oracle",
+    "bigquery",
+    "googlesheets",
+    "googleanalytics",
+    "salesforce",
+    "starburst",
+    "opensearch",
+    "elasticsearch",
+    "spark",
+    "impala",
+    "hivellap",
+    "azurehivellap",
+    "snowflake",
+    "databricks",
+    "file",
+];
+
 fn kind_param(p: &Value) -> Result<&'static str, String> {
-    Ok(
-        match opt_str(p, "kind")?.map(str::to_ascii_lowercase).as_deref() {
-            None | Some("web") | Some("odata") | Some("sharepoint") => "web",
-            Some("sqlserver") => "sqlserver",
-            Some("postgresql") => "postgresql",
-            Some("mysql") => "mysql",
-            Some("mariadb") => "mariadb",
-            Some("vertica") => "vertica",
-            Some("db2") => "db2",
-            Some("informix") => "informix",
-            Some("saphana") => "saphana",
-            Some("clickhouse") => "clickhouse",
-            Some("kusto") => "kusto",
-            Some("azurestorage") => "azurestorage",
-            Some("exasol") => "exasol",
-            Some("bigquery") => "bigquery",
-            Some("starburst") => "starburst",
-            Some("spark") => "spark",
-            Some("impala") => "impala",
-            Some("hivellap") => "hivellap",
-            Some("azurehivellap") => "azurehivellap",
-            Some("snowflake") => "snowflake",
-            Some("databricks") => "databricks",
-            Some("file") | Some("folder") => "file",
-            Some(k) => {
-                return Err(format!(
-                    "unknown `kind` `{k}` (expected web, sqlserver, postgresql, mysql, mariadb, vertica, db2, informix, saphana, clickhouse, kusto, azurestorage, exasol, bigquery, starburst, spark, impala, hivellap, azurehivellap, snowflake, databricks or file)"
-                ));
-            }
-        },
-    )
+    let Some(kind) = opt_str(p, "kind")? else {
+        return Ok("web");
+    };
+    let kind = kind.to_ascii_lowercase();
+    match kind.as_str() {
+        "odata" | "sharepoint" => return Ok("web"),
+        "folder" => return Ok("file"),
+        _ => {}
+    }
+    PRIVACY_KINDS.iter().copied().find(|k| *k == kind).ok_or_else(|| {
+        format!(
+            "unknown `kind` `{kind}` (expected one of {})",
+            PRIVACY_KINDS.join(", ")
+        )
+    })
 }
 
 fn secret<'a>(p: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -245,6 +271,9 @@ pub(crate) fn source_privacy(s: &mut Session, p: &Value) -> Result<Value, String
     if kind == "web" {
         bicraft_webdata::http::check_url(source.trim()).map_err(|e| e.message)?;
     }
+    if kind == "googlesheets" {
+        bicraft_webdata::google_sheets::spreadsheet_id(source).map_err(|e| e.message)?;
+    }
     let key = normalize(kind, source);
     let clear = opt_bool(p, "clear")?.unwrap_or(false);
     let level = if clear {
@@ -334,6 +363,25 @@ fn source_of(function: &str, role: &str, value: &str) -> Option<(&'static str, S
         "url" | "account" if bicraft_azstorage::FUNCTIONS.contains(&function) => {
             Some(("azurestorage", value.to_string()))
         }
+        // a spreadsheet is its own source, as its URL names it (Microsoft Learn, *Google Sheets*)
+        "url" if function == bicraft_webdata::google_sheets::FUNCTION => {
+            Some(("googlesheets", value.to_string()))
+        }
+        // Amazon S3: the bucket's (or folder's) URL
+        "url" if function == bicraft_amazons3::FUNCTION => Some(("amazons3", value.to_string())),
+        // Delta Sharing: the sharing server's URL
+        "url" if function == bicraft_opensearch::elastic::FUNCTION => {
+            Some(("elasticsearch", value.to_string()))
+        }
+        "url" if function == bicraft_deltasharing::FUNCTION => Some(("deltasharing", value.to_string())),
+        // FHIR: the server's base URL
+        "url" if function == bicraft_fhir::FUNCTION => Some(("fhir", value.to_string())),
+        // Azure Cosmos DB: the account's endpoint
+        "url" if function == "DocumentDB.Contents" || function == "CosmosDB.Contents" => {
+            Some(("cosmosdb", value.to_string()))
+        }
+        // a Salesforce org: its login URL
+        "url" if function.starts_with("Salesforce.") => Some(("salesforce", value.to_string())),
         "url" => Some(("web", value.to_string())),
         "server" if function.starts_with("Sql.") || function == "CommonDataService.Database" => {
             Some(("sqlserver", value.to_string()))
@@ -341,11 +389,16 @@ fn source_of(function: &str, role: &str, value: &str) -> Option<(&'static str, S
         "server"
             if function.starts_with("PostgreSQL.")
                 || function == "AzurePostgreSQL.Database"
-                || function == "AmazonRedshift.Database" =>
+                || function == "AmazonRedshift.Database"
+                || function == "AzureHorizonDB.Database" =>
         {
             Some(("postgresql", value.to_string()))
         }
-        "server" if function.starts_with("MySQL.") || function == "AzureDatabaseForMySQL.Database" => {
+        "server"
+            if function.starts_with("MySQL.")
+                || function == "AzureDatabaseForMySQL.Database"
+                || function == "SingleStoreODBC.Contents" =>
+        {
             Some(("mysql", value.to_string()))
         }
         "server" if function == "MariaDB.Contents" => Some(("mariadb", value.to_string())),
@@ -357,8 +410,26 @@ fn source_of(function: &str, role: &str, value: &str) -> Option<(&'static str, S
         "server" if function.starts_with("AzureDataExplorer.") || function.starts_with("Kusto.") => {
             Some(("kusto", value.to_string()))
         }
+        "server" if function.starts_with("AnalysisServices.") => {
+            Some(("analysisservices", value.to_string()))
+        }
         "server" if function == "Exasol.Database" => Some(("exasol", value.to_string())),
-        "server" if function == "StarburstPresto.Contents" => Some(("starburst", value.to_string())),
+        // an Active Directory forest: the domain the query names
+        "server" if function == bicraft_ldap::FUNCTION => Some(("activedirectory", value.to_string())),
+        "server" if function == "Netezza.Database" => Some(("netezza", value.to_string())),
+        "server" if function == "Oracle.Database" => Some(("oracle", value.to_string())),
+        // Amazon Athena: the ODBC data source name
+        "server" if function == bicraft_athena::FUNCTION => Some(("amazonathena", value.to_string())),
+        "server" if function == "StarburstPresto.Contents" || function == "StarburstAad.Contents" => {
+            Some(("starburst", value.to_string()))
+        }
+        // an OpenSearch cluster: its host (the port and UseSSL are arguments of their own)
+        "server"
+            if function == bicraft_opensearch::FUNCTION
+                || function == bicraft_opensearch::AMAZON_FUNCTION =>
+        {
+            Some(("opensearch", bicraft_opensearch::key(value)))
+        }
         "server" if function == "ApacheSpark.Tables" => Some(("spark", value.to_string())),
         "server" if function == "Impala.Database" => Some(("impala", value.to_string())),
         "server" if function == "ApacheHiveLLAP.Database" => Some(("hivellap", value.to_string())),
@@ -366,9 +437,19 @@ fn source_of(function: &str, role: &str, value: &str) -> Option<(&'static str, S
         "server" if function.starts_with("Snowflake.") => Some(("snowflake", value.to_string())),
         "host" if function.starts_with("Databricks") => Some(("databricks", value.to_string())),
         "path" | "folder" => Some(("file", value.to_string())),
-        // an ODBC connection to a SQLite file is that file (BIcraft reads it as one)
+        // an ODBC connection to a SQLite or DuckDB file is that file (BIcraft reads it as one); one whose
+        // driver BIcraft stands in for is the mapped connector's server, signed in to as that
+        // connector (docs/formats/odbc.md)
         "connection_string" if function.starts_with("Odbc.") => {
-            bicraft_data::m::sources::sqlite_file(value).map(|path| ("file", path))
+            match bicraft_data::m::sources::odbc_file(value) {
+                Some(f) => Some(("file", f.path)),
+                None => bicraft_data::m::odbc_drivers::target_of(value).map(|t| (t.kind, t.server)),
+            }
+        }
+        // an OLE DB connection is its provider's: the mapped connector's server, an Access file,
+        // an Analysis Services endpoint (docs/formats/oledb.md)
+        "connection_string" if function.starts_with("OleDb.") => {
+            bicraft_data::m::oledb_providers::source_of(value)
         }
         _ => None,
     }
@@ -410,6 +491,82 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
                     e.1.push(function.to_string());
                 }
             }
+            // `AzureResourceGraph.Query` names no server: the session's one Resource Graph source
+            if function == bicraft_resourcegraph::FUNCTION {
+                let shown = bicraft_resourcegraph::SOURCE.to_string();
+                let e = found
+                    .entry(("resourcegraph".to_string(), crate::resourcegraph::key()))
+                    .or_insert_with(|| (shown, Vec::new()));
+                if e.1.is_empty() {
+                    e.1.push(function.to_string());
+                }
+            }
+            // the Fabric entries name no server: the Fabric REST API lists the workspaces they
+            // reach
+            if [
+                bicraft_sqlserver::fabric::WAREHOUSE,
+                bicraft_sqlserver::fabric::LAKEHOUSE,
+                bicraft_sqlserver::fabric::FABRIC_SQL,
+                bicraft_sqlserver::fabric::SQL_ANALYTICS,
+            ]
+            .contains(&function)
+            {
+                let shown = bicraft_data::m::sources::FABRIC_API.to_string();
+                let e = found
+                    .entry(("sqlserver".to_string(), normalize("sqlserver", &shown)))
+                    .or_insert_with(|| (shown, Vec::new()));
+                if !e.1.iter().any(|f| f == function) {
+                    e.1.push(function.to_string());
+                }
+            }
+            // `OneLake.Contents` names a path: OneLake's Data Lake Storage endpoint, an Azure Storage
+            // source (the account `onelake`)
+            if function == bicraft_azstorage::ONELAKE_FUNCTION {
+                let shown = bicraft_data::m::sources::ONELAKE.to_string();
+                let e = found
+                    .entry(("azurestorage".to_string(), normalize("azurestorage", &shown)))
+                    .or_insert_with(|| (shown, Vec::new()));
+                if !e.1.iter().any(|f| f == function) {
+                    e.1.push(function.to_string());
+                }
+            }
+            // `GoogleAnalytics.Accounts` names no account: the session's one Google Analytics source
+            if function == bicraft_webdata::google_analytics::FUNCTION {
+                let shown = bicraft_webdata::google_analytics::SOURCE.to_string();
+                let e = found
+                    .entry((
+                        "googleanalytics".to_string(),
+                        normalize("googleanalytics", &shown),
+                    ))
+                    .or_insert_with(|| (shown, Vec::new()));
+                if e.1.is_empty() {
+                    e.1.push(function.to_string());
+                }
+            }
+            // a Salesforce call without a login URL reaches production's
+            let has_url = src.get("arguments").and_then(Value::as_array).is_some_and(|a| {
+                a.iter()
+                    .any(|x| x.get("role").and_then(Value::as_str) == Some("url"))
+            });
+            // `AmazonS3.Storage` without a URL: the buckets of the access key, one source
+            if function == bicraft_amazons3::FUNCTION && !has_url {
+                let shown = bicraft_amazons3::SOURCE.to_string();
+                let e = found
+                    .entry(("amazons3".to_string(), normalize("amazons3", &shown)))
+                    .or_insert_with(|| (shown, Vec::new()));
+                if e.1.is_empty() {
+                    e.1.push(function.to_string());
+                }
+            }
+            if function.starts_with("Salesforce.") && !has_url {
+                let shown = bicraft_salesforce::DEFAULT_LOGIN.to_string();
+                let e = found
+                    .entry(("salesforce".to_string(), normalize("salesforce", &shown)))
+                    .or_insert_with(|| (shown, Vec::new()));
+                if !e.1.iter().any(|f| f == function) {
+                    e.1.push(function.to_string());
+                }
+            }
             for a in src
                 .get("arguments")
                 .and_then(Value::as_array)
@@ -433,6 +590,49 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
             }
         }
     }
+    // an Azure Storage account's credential entered in Get data, its queries not loaded yet
+    for account in s.azstorage_credentials.accounts() {
+        found
+            .entry(("azurestorage".to_string(), normalize("azurestorage", &account)))
+            .or_insert_with(|| (account, Vec::new()));
+    }
+    // an Amazon S3 source's access key entered for the session, its queries not loaded yet
+    for source in s.amazons3_credentials.sources() {
+        found
+            .entry(("amazons3".to_string(), normalize("amazons3", &source)))
+            .or_insert_with(|| (source, Vec::new()));
+    }
+    // an Amazon Athena DSN's access key entered for the session, its queries not loaded yet
+    for source in s.amazonathena_credentials.sources() {
+        found
+            .entry(("amazonathena".to_string(), normalize("amazonathena", &source)))
+            .or_insert_with(|| (source, Vec::new()));
+    }
+    // a Delta Sharing server's token entered for the session, its queries not loaded yet
+    for source in s.deltasharing_tokens.sources() {
+        found
+            .entry(("deltasharing".to_string(), normalize("deltasharing", &source)))
+            .or_insert_with(|| (source, Vec::new()));
+    }
+    // a FHIR server's token entered for the session, its queries not loaded yet
+    for source in s.fhir_tokens.sources() {
+        found
+            .entry(("fhir".to_string(), normalize("fhir", &source)))
+            .or_insert_with(|| (source, Vec::new()));
+    }
+    // an OpenSearch cluster's credential entered for the session, its queries not loaded yet
+    for server in s.opensearch_credentials.servers() {
+        found
+            .entry(("opensearch".to_string(), normalize("opensearch", &server)))
+            .or_insert_with(|| (server, Vec::new()));
+    }
+    // an Elasticsearch cluster's credential entered for the session (by host), its queries not
+    // loaded yet
+    for server in s.elasticsearch_credentials.servers() {
+        found
+            .entry(("elasticsearch".to_string(), normalize("elasticsearch", &server)))
+            .or_insert_with(|| (server, Vec::new()));
+    }
     for (prefix, _) in s.web_credentials.list() {
         found
             .entry(("web".to_string(), auth::normalize(&prefix)))
@@ -447,6 +647,20 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
         let shown = bicraft_bigquery::SOURCE.to_string();
         found
             .entry(("bigquery".to_string(), normalize("bigquery", &shown)))
+            .or_insert_with(|| (shown, Vec::new()));
+    }
+    if s.resourcegraph_tokens.has() {
+        found
+            .entry(("resourcegraph".to_string(), crate::resourcegraph::key()))
+            .or_insert_with(|| (bicraft_resourcegraph::SOURCE.to_string(), Vec::new()));
+    }
+    if s.google_analytics_credentials.has() {
+        let shown = bicraft_webdata::google_analytics::SOURCE.to_string();
+        found
+            .entry((
+                "googleanalytics".to_string(),
+                normalize("googleanalytics", &shown),
+            ))
             .or_insert_with(|| (shown, Vec::new()));
     }
     for (kind, name) in s.sign_ins.sources() {
@@ -480,10 +694,34 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
                 "saphana" => s.hana_credentials.get(&shown).map(|_| "database"),
                 "clickhouse" => s.clickhouse_credentials.get(&shown).map(|_| "database"),
                 "kusto" => s.kusto_tokens.get(&shown).map(|_| "token"),
+                "analysisservices" => s.xmla_credentials.get(&shown).map(|c| c.kind()),
                 "azurestorage" => s.azstorage_credentials.get(&shown).map(|c| c.kind()),
+                "cosmosdb" => s.cosmosdb_credentials.get(&shown).map(|_| "key"),
+                "activedirectory" => s.activedirectory_credentials.get(&shown).map(|_| "alternate"),
+                "resourcegraph" => s.resourcegraph_tokens.has().then_some("token"),
+                "amazons3" => s
+                    .amazons3_credentials
+                    .get(&bicraft_amazons3::key(Some(&shown)))
+                    .map(|_| "key"),
+                "amazonathena" => s
+                    .amazonathena_credentials
+                    .get(&bicraft_athena::key(&shown))
+                    .map(|_| "key"),
+                "deltasharing" => s
+                    .deltasharing_tokens
+                    .get(&bicraft_deltasharing::key(&shown))
+                    .map(|_| "token"),
+                "fhir" => s.fhir_tokens.get(&bicraft_fhir::key(&shown)).map(|_| "token"),
                 "exasol" => s.exasol_credentials.get(&shown).map(|_| "database"),
+                "netezza" => s.netezza_credentials.get(&shown).map(|_| "database"),
+                "oracle" => s.oracle_credentials.get(&shown).map(|_| "database"),
                 "bigquery" => s.bigquery_credentials.has().then_some("token"),
-                "starburst" => s.starburst_credentials.get(&shown).map(|_| "database"),
+                "googlesheets" => s.google_sheets_credentials.has().then_some("token"),
+                "googleanalytics" => s.google_analytics_credentials.has().then_some("token"),
+                "salesforce" => s.salesforce_tokens.get(&shown).map(|_| "token"),
+                "starburst" => s.starburst_credentials.kind(&shown),
+                "opensearch" => s.opensearch_credentials.kind(&shown),
+                "elasticsearch" => s.elasticsearch_credentials.kind(&shown),
                 "spark" | "impala" | "hivellap" | "azurehivellap" => crate::hive::flavor(&kind)
                     .and_then(|f| s.hive_credentials.get(f, &shown))
                     .map(|c| if c.is_some() { "database" } else { "anonymous" }),
@@ -494,6 +732,14 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
             let sign_in = match kind.as_str() {
                 "web" | "sqlserver" if stored.is_none() => s.sign_ins.status(&kind, &key),
                 "kusto" if stored.is_none() => s.sign_ins.status(&kind, &bicraft_kusto::key(&shown)),
+                "analysisservices" if stored.is_none() => {
+                    s.sign_ins.status(&kind, &bicraft_xmla::key(&shown))
+                }
+                "salesforce" if stored.is_none() => {
+                    s.sign_ins.status(&kind, &bicraft_salesforce::key(&shown))
+                }
+                "resourcegraph" if stored.is_none() => s.sign_ins.status(&kind, &key),
+                "starburst" if stored.is_none() => s.sign_ins.status(&kind, &bicraft_trino::key(&shown)),
                 "azurestorage" if stored.is_none() => {
                     s.sign_ins.status(&kind, &bicraft_azstorage::key(&shown))
                 }
@@ -537,6 +783,18 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privacy_kinds_are_taken_as_named_and_others_refused() {
+        for kind in PRIVACY_KINDS {
+            assert_eq!(kind_param(&json!({"kind": kind})), Ok(kind));
+        }
+        assert_eq!(kind_param(&json!({"kind": "OData"})), Ok("web"));
+        assert_eq!(kind_param(&json!({"kind": "folder"})), Ok("file"));
+        assert_eq!(kind_param(&json!({})), Ok("web"));
+        let e = kind_param(&json!({"kind": "nope"})).unwrap_err();
+        assert!(e.contains("opensearch"), "{e}");
+    }
 
     #[test]
     fn credentials_privacy_and_listing() {

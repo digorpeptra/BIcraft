@@ -63,6 +63,8 @@ bicraft-hana = { workspace = true, features = ["fake-server"] }
 bicraft-clickhouse = { workspace = true, features = ["fake-server"] }
 # The scripted fake BigQuery REST server of the Google BigQuery source test (get_data_cloud_ui_tests.rs).
 bicraft-bigquery = { workspace = true, features = ["fake-server"] }
+# The scripted fake Salesforce REST server of the Salesforce source test (get_data_cloud_ui_tests.rs).
+bicraft-salesforce = { workspace = true, features = ["fake-server"] }
 # The scripted fake Kusto REST server of the Azure Data Explorer source test (get_data_ui_tests.rs).
 bicraft-kusto = { workspace = true, features = ["fake-server"] }
 # The scripted fake storage server of the Azure Blob Storage and Data Lake source tests
@@ -76,6 +78,23 @@ bicraft-trino = { workspace = true, features = ["fake-server"] }
 bicraft-hive = { workspace = true, features = ["fake-server"] }
 # The test HTTP server of the Web and OData source tests (get_data_ui_tests.rs).
 bicraft-webdata = { workspace = true, features = ["fake-server"] }
+# The scripted fake Cosmos DB and Resource Graph endpoints of the Azure Cosmos DB and Azure
+# Resource Graph source tests (get_data_azure_ui_tests.rs).
+bicraft-cosmosdb = { workspace = true, features = ["fake-server"] }
+bicraft-resourcegraph = { workspace = true, features = ["fake-server"] }
+# The scripted fake Oracle, LDAP and Amazon S3 servers of the Oracle, Active Directory and Amazon
+# S3 source tests (get_data_new_ui_tests.rs).
+bicraft-oracle = { workspace = true, features = ["fake-server"] }
+bicraft-ldap = { workspace = true, features = ["fake-server"] }
+bicraft-amazons3 = { workspace = true, features = ["fake-server"] }
+# The scripted fake Amazon Athena, Delta Sharing, OpenSearch (and Elasticsearch) and FHIR servers,
+# and the Parquet writer of the Delta Sharing files, of the Fabric, OneLake, Athena, Delta Sharing,
+# OpenSearch, Elasticsearch and FHIR source tests (get_data_service_ui_tests.rs).
+bicraft-athena = { workspace = true, features = ["fake-server"] }
+bicraft-deltasharing = { workspace = true, features = ["fake-server"] }
+bicraft-opensearch = { workspace = true, features = ["fake-server"] }
+bicraft-fhir = { workspace = true, features = ["fake-server"] }
+bicraft-parquet.workspace = true
 # Reads the cmaps of the app's fonts (every character of the UI has a glyph).
 skrifa = { version = "0.49", default-features = false, features = ["std"] }
 

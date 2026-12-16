@@ -24,6 +24,7 @@ bicraft-access = { path = "../crates/access" }
 bicraft-rdata = { path = "../crates/rdata" }
 bicraft-powerpivot = { path = "../crates/powerpivot" }
 bicraft-sqlite = { path = "../crates/sqlite" }
+bicraft-duckdb = { path = "../crates/duckdb" }
 bicraft-abf = { path = "../crates/abf" }
 bicraft-vertipaq = { path = "../crates/vertipaq" }
 bicraft-model = { path = "../crates/model" }
@@ -48,9 +49,17 @@ bicraft-engine = { path = "../crates/engine" }
 bicraft-snowflake = { path = "../crates/snowflake" }
 bicraft-databricks = { path = "../crates/databricks" }
 bicraft-bigquery = { path = "../crates/bigquery" }
+bicraft-salesforce = { path = "../crates/salesforce" }
 bicraft-clickhouse = { path = "../crates/clickhouse" }
 bicraft-kusto = { path = "../crates/kusto" }
+bicraft-xmla = { path = "../crates/xmla" }
 bicraft-azstorage = { path = "../crates/azstorage" }
+bicraft-cosmosdb = { path = "../crates/cosmosdb" }
+bicraft-resourcegraph = { path = "../crates/resourcegraph" }
+bicraft-ldap = { path = "../crates/ldap" }
+bicraft-amazons3 = { path = "../crates/amazons3" }
+bicraft-athena = { path = "../crates/athena" }
+bicraft-deltasharing = { path = "../crates/deltasharing" }
 bicraft-http = { path = "../crates/http" }
 
 [profile.release]
@@ -115,6 +124,13 @@ bench = false
 [[bin]]
 name = "sqlite_database"
 path = "fuzz_targets/sqlite_database.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "duckdb_database"
+path = "fuzz_targets/duckdb_database.rs"
 test = false
 doc = false
 bench = false
@@ -344,6 +360,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "salesforce_answers"
+path = "fuzz_targets/salesforce_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "clickhouse_answers"
 path = "fuzz_targets/clickhouse_answers.rs"
 test = false
@@ -365,6 +388,48 @@ doc = false
 bench = false
 
 [[bin]]
+name = "amazons3_answers"
+path = "fuzz_targets/amazons3_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "athena_answers"
+path = "fuzz_targets/athena_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deltasharing_answers"
+path = "fuzz_targets/deltasharing_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cosmosdb_answers"
+path = "fuzz_targets/cosmosdb_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "resourcegraph_answers"
+path = "fuzz_targets/resourcegraph_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ldap_messages"
+path = "fuzz_targets/ldap_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "http_request"
 path = "fuzz_targets/http_request.rs"
 test = false
@@ -381,6 +446,13 @@ bench = false
 [[bin]]
 name = "ocsp_answer"
 path = "fuzz_targets/ocsp_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xmla_answers"
+path = "fuzz_targets/xmla_answers.rs"
 test = false
 doc = false
 bench = false

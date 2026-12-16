@@ -92,6 +92,27 @@ steps). They only write `bicraft-cli run` command and layout JSON:
   page tab and writes, per visual container, the computed frame (background, border, corner
   radius, shadow, padding) of the container and of its descendants that draw one, with the page
   canvas's background. Read in docs/render.md, "Fluent 2 base theme".
+- `fluentparts DIR` (two runs, as `parts`): on the same base theme, line charts per
+  `lineStyles.lineChartType` (Lines), tables (Tables), list slicers in multi select, single
+  select and with "Select all" (Slicers), with a selection (Picked, Radio), and a table of 90
+  words sorted by the word (Sort; `fluent2_parts::WORDS`). Read the shapes with `geometry.mjs`,
+  the faces with `node fonts.mjs PORT OUT.json PAGE...` (each text element's computed font and
+  the platform faces DevTools reports), and export the Sort table with `node export.mjs PORT
+  Sort 0` (it opens the visual's More options menu and picks Export data; save the file from the
+  dialog). Read in docs/render.md, "Line shapes, tables and slicers", and
+  docs/formats/export-data.md, "Text order".
+- `fluentchecks DIR` (two runs, as `parts`; also writes `DIR\queries.json`): visuals whose title
+  is off with a subtitle and divider on (Titles), line widths (Widths), tables and matrices with
+  visual-level filters and titles (Filters), a slicer selection and a column chart to cross-filter
+  from (Cross), a page filter (PageF) and single-select slicers with nothing selected (Single,
+  Radio). Start Desktop with `xtask/interaction-oracle/launch.ps1` (it prints the engine's port and
+  opens the DevTools port), run the DAX text comparisons with `replay.ps1 -Port ENGINE -Queries
+  DIR\queries.json -Out dax.json`, and read each page with `node checks.mjs PORT OUT.json PAGE
+  [--click X,Y]... [--ctrl] [--viewport W,H] [--stay]`: per visual, its text nodes, thin lines,
+  SVG paths (stroke width and the page zoom), buttons and grid rows, after optional clicks (X,Y in
+  the page canvas's pixels) or at another view size (another page zoom). Read in docs/render.md,
+  "Titles, line width, action buttons and single select", and docs/formats/export-data.md, "DAX
+  comparisons of text".
 
 They write the same JSON as the Python scripts they replace (LF line ends), so the local sets
 below still match. All image and text comparison is Rust too.

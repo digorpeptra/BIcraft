@@ -20,6 +20,7 @@ use crate::model_view::ModelView;
 use crate::page_tabs::{self, PageTabs};
 use crate::pages::{Key, Pages, Rendered};
 use crate::prefs::{Prefs, Recent};
+use crate::reading::Chrome;
 use crate::shell::{Caps, Shell};
 use crate::source::{Loaded, Notify, Origin, Request, Server, Update, Worker, WsFile};
 use crate::theme::{self, Brightness, Tokens};
@@ -420,6 +421,12 @@ pub struct App {
     pub(crate) close_backstage_now: bool,
     /// The page tabs' state (renaming, dragging).
     pub page_tabs: PageTabs,
+    /// How much of the window shows around the report: the whole app, the viewer or the report
+    /// alone ([`crate::reading`]); pure view state.
+    pub chrome: crate::reading::Chrome,
+    /// The page the app URL named (`page=`), shown once the report is there
+    /// ([`crate::reading::apply_start_page`]).
+    pub start_page: Option<String>,
     /// A confirmation being asked.
     pub confirm: Option<Confirm>,
     pub tab: Tab,
@@ -496,6 +503,10 @@ pub struct App {
     /// ([`App::system_contrast_changed`]): restored when it goes off, and what the preferences
     /// keep meanwhile.
     pub(crate) before_system_contrast: Option<(Brightness, bool)>,
+    /// The shell dialog the window waits on ([`crate::dialogs`]).
+    pub(crate) asked: std::cell::RefCell<Option<crate::dialogs::Asked>>,
+    /// New project's name and template while its folder dialog is up.
+    new_project_folder: Option<(String, Option<PathBuf>)>,
 }
 
 impl App {
@@ -536,6 +547,8 @@ impl App {
             backstage: None,
             close_backstage_now: false,
             page_tabs: PageTabs::default(),
+            chrome: crate::reading::Chrome::Full,
+            start_page: None,
             confirm: None,
             tab: Tab::from_name(&prefs.tab),
             ribbon_tab: crate::ribbon::tab_of(Tab::from_name(&prefs.tab)),
@@ -576,6 +589,8 @@ impl App {
             mobile: crate::mobile::MobileUi::default(),
             keyboard: crate::keyboard::KeyboardUi::default(),
             before_system_contrast: None,
+            asked: std::cell::RefCell::new(None),
+            new_project_folder: None,
         }
     }
 
@@ -714,6 +729,13 @@ impl App {
     /// The index of the active document.
     pub fn active_doc(&self) -> usize {
         self.active
+    }
+
+    /// Whether the window acts as a reader's: a server's reader, or any caller in a reading view
+    /// ([`crate::reading`]); every command that changes the report is then refused, as for a
+    /// reader.
+    pub fn reads_only(&self) -> bool {
+        self.access.as_deref() == Some("reader") || self.chrome.reading()
     }
 
     /// A document is open (or opening).
@@ -883,7 +905,7 @@ impl App {
         let mut c = c;
         // a password, key or token goes to the session, never into this history
         if c.id == crate::get_data::CREDENTIALS {
-            for k in ["password", "key", "token"] {
+            for k in ["password", "key", "token", "secret_access_key", "session_token"] {
                 if let Some(pw) = c.params.get_mut(k) {
                     *pw = Value::Null;
                 }
@@ -986,27 +1008,44 @@ impl App {
     /// `.pbit`, when given); without a folder dialog (the browser), at the workspace's root in the
     /// open session. False when nothing was started.
     pub fn new_project(&mut self, name: &str, template: Option<PathBuf>) -> bool {
-        if let Some(pick) = &self.shell.pick_folder {
-            let Some(dir) = pick(self.lang) else {
+        if self.shell.pick_folder.is_some() {
+            if self.dialog_open() {
                 return false;
-            };
-            let now = self.now();
-            self.prefs.add_recent(&dir.join(format!("{name}.pbip")), now);
-            self.save_prefs();
-            self.open_origin(Origin::New {
-                dir,
-                name: name.to_string(),
-                template,
-                lang: self.ui_tag.clone(),
-            });
-            return true;
+            }
+            self.new_project_folder = Some((name.to_string(), template));
+            return self.new_project_picked(true);
         }
         self.run(actions::project_new(".", name), Then::Nothing)
     }
 
-    /// The shell's Open dialog.
-    pub fn pick_file(&self) -> Option<PathBuf> {
-        self.shell.pick_file.as_ref().and_then(|f| f(self.lang))
+    /// New project's folder dialog, every frame: once the folder is picked (on a later frame
+    /// with the desktop's dialogs), the project opens in a new tab and the File view closes;
+    /// cancelled, nothing happens. True when it opened.
+    fn new_project_picked(&mut self, go: bool) -> bool {
+        if self.new_project_folder.is_none() {
+            return false;
+        }
+        let key = egui::Id::unique("app.new_project");
+        let Some(dir) = self.pick_folder_at(key, go) else {
+            if !self.asking(key) {
+                self.new_project_folder = None;
+            }
+            return false;
+        };
+        let Some((name, template)) = self.new_project_folder.take() else {
+            return false;
+        };
+        let now = self.now();
+        self.prefs.add_recent(&dir.join(format!("{name}.pbip")), now);
+        self.save_prefs();
+        self.open_origin(Origin::New {
+            dir,
+            name,
+            template,
+            lang: self.ui_tag.clone(),
+        });
+        self.close_backstage_now = true;
+        true
     }
 
     /// Takes in one update of the active document's source.
@@ -1037,6 +1076,8 @@ impl App {
             Update::Connected { access } => {
                 self.access = Some(access);
                 self.error = None;
+                // a server's reader goes to the viewer (crate::reading)
+                crate::reading::on_access(self);
             }
             Update::Interacted(r) => {
                 self.answers = self.answers.saturating_add(1);
@@ -1463,6 +1504,9 @@ impl App {
 
     /// The window's chrome, its view and its dialogs.
     fn window_ui(&mut self, ui: &mut egui::Ui) {
+        self.poll_dialogs(ui.ctx());
+        self.open_picked(false);
+        self.new_project_picked(false);
         if let Some(on) = self.shell.system_contrast.as_mut().and_then(|next| next()) {
             self.system_contrast_changed(on);
         }
@@ -1477,10 +1521,31 @@ impl App {
             ui.ctx().request_repaint();
             return;
         }
-        self.shortcuts(ui);
+        // the reading views (crate::reading): the page the app URL named is shown once the report
+        // is there
+        crate::reading::apply_start_page(self);
+        let chrome = self.chrome;
+        if chrome.reading() && self.tab != Tab::Report {
+            self.show_tab(Tab::Report);
+        }
+        // the editing shortcuts are the full app's (the reading views' keys are their own)
+        if !chrome.reading() {
+            self.shortcuts(ui);
+        }
+        if let Chrome::Report { tabs, .. } = chrome {
+            crate::view_as::served_banner(self, ui);
+            crate::view_as::banner(self, ui);
+            if tabs && self.report_loaded() {
+                crate::reading::page_tabs(self, ui);
+            }
+            self.main_view(ui);
+            crate::reading::exit_control(self, ui);
+            self.dialogs(ui);
+            return;
+        }
         self.title_row(ui);
         let t = Tokens::of(self.prefs.theme);
-        if !self.docs.is_empty() {
+        if chrome == Chrome::Full && !self.docs.is_empty() {
             let r = egui::Panel::top("bicraft-doc-tabs")
                 .exact_size(DOC_TABS_H)
                 .frame(egui::Frame::NONE.fill(t.chrome))
@@ -1503,31 +1568,32 @@ impl App {
             crate::palette::show(self, ui.ctx());
             return;
         }
-        self.ribbon(ui);
+        if chrome == Chrome::Viewer {
+            crate::reading::toolbar(self, ui);
+        } else {
+            self.ribbon(ui);
+        }
         crate::view_as::served_banner(self, ui);
         crate::view_as::banner(self, ui);
-        crate::optimize_ui::banner(self, ui);
+        if chrome == Chrome::Full {
+            crate::optimize_ui::banner(self, ui);
+        }
         // the status bar spans the window; the view rail stands above it, left of the rest
         self.status_bar(ui);
-        crate::view_rail::show(self, ui);
-        // the DAX query and TMDL views have their own editor: no formula bar there
-        if !matches!(self.tab, Tab::Query | Tab::Tmdl) {
-            crate::formula::show(self, ui);
+        if chrome == Chrome::Full {
+            crate::view_rail::show(self, ui);
+            // the DAX query and TMDL views have their own editor: no formula bar there
+            if !matches!(self.tab, Tab::Query | Tab::Tmdl) {
+                crate::formula::show(self, ui);
+            }
         }
-        let report_shown = self.tab == Tab::Report
-            && self
-                .loaded
-                .as_ref()
-                .is_some_and(|l| l.snap.get("report").is_some_and(Value::is_object));
+        let report_shown = self.tab == Tab::Report && self.report_loaded();
         if report_shown {
             crate::panes::show(self, ui);
         }
-        if self.tab == Tab::Report
-            && self
-                .loaded
-                .as_ref()
-                .is_some_and(|l| l.snap.get("report").is_some_and(Value::is_object))
-        {
+        if report_shown && chrome == Chrome::Viewer {
+            crate::reading::page_tabs(self, ui);
+        } else if report_shown {
             let r = egui::Panel::bottom("bicraft-page-tabs")
                 .exact_size(page_tabs::TABS_H)
                 .frame(
@@ -1538,6 +1604,20 @@ impl App {
                 .show(ui, |ui| page_tabs::show(self, ui));
             crate::keyboard::section(self, ui, Section::PageTabs, r.response.rect);
         }
+        self.main_view(ui);
+        self.dialogs(ui);
+    }
+
+    /// Whether the active document's snapshot has a report.
+    fn report_loaded(&self) -> bool {
+        self.loaded
+            .as_ref()
+            .is_some_and(|l| l.snap.get("report").is_some_and(Value::is_object))
+    }
+
+    /// The view in the middle of the window.
+    fn main_view(&mut self, ui: &mut egui::Ui) {
+        let t = Tokens::of(self.prefs.theme);
         let main = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(t.canvas))
             .show(ui, |ui| {
@@ -1565,6 +1645,10 @@ impl App {
                 }
             });
         crate::keyboard::section(self, ui, Section::Main, main.response.rect);
+    }
+
+    /// The menus, windows and dialogs over the view.
+    fn dialogs(&mut self, ui: &mut egui::Ui) {
         crate::panes::finish(self, ui.ctx());
         self.popup_ui(ui.ctx());
         crate::rich::windows(self, ui.ctx());
@@ -1950,15 +2034,18 @@ impl App {
                         l.t("Not available here yet", "Pas encore disponible ici"),
                     );
                 }
-                let search = format!(
-                    "{} ({})",
-                    l.t("Search commands", "Rechercher une commande"),
-                    crate::chord_label::label("Ctrl+Shift+P", right.ctx().os())
-                );
-                if widgets::icon_toggle(&mut right, Icon::Search, &search, true, self.palette.is_some())
-                    .clicked()
-                {
-                    crate::palette::toggle(self);
+                // the command palette is the editor's (the reading views run no command)
+                if !self.chrome.reading() {
+                    let search = format!(
+                        "{} ({})",
+                        l.t("Search commands", "Rechercher une commande"),
+                        crate::chord_label::label("Ctrl+Shift+P", right.ctx().os())
+                    );
+                    if widgets::icon_toggle(&mut right, Icon::Search, &search, true, self.palette.is_some())
+                        .clicked()
+                    {
+                        crate::palette::toggle(self);
+                    }
                 }
                 let dark = self.prefs.theme != Brightness::Light;
                 let (icon, tip) = if dark {
@@ -2904,9 +2991,14 @@ impl App {
         }
     }
 
+    /// File › Open: the shell's Open dialog, the file opened once picked.
     pub(crate) fn pick_and_open(&mut self) {
-        let picked = self.shell.pick_file.as_ref().and_then(|f| f(self.lang));
-        if let Some(p) = picked {
+        self.open_picked(true);
+    }
+
+    /// The Open dialog under its key, every frame: its file opens on the frame it is picked.
+    fn open_picked(&mut self, go: bool) {
+        if let Some(p) = self.pick_file_at(egui::Id::unique("app.open"), go) {
             self.open_path(&p);
         }
     }

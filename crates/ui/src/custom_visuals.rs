@@ -36,6 +36,11 @@ pub struct CvUi {
 }
 
 impl CvUi {
+    /// Whether the shell is doing an upload (Import a visual from a file).
+    pub fn uploading(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// Whether the icon of asset `id` is decoded as a texture (the gallery drew it).
     pub fn has_icon(&self, id: &str) -> bool {
         self.icons.get(id).is_some_and(Option::is_some)
@@ -198,6 +203,10 @@ pub fn import(app: &mut App) {
         crate::form::open(app, IMPORT, json!({}));
         return;
     };
+    // one dialog at a time
+    if app.dialog_open() {
+        return;
+    }
     let slot: UploadSlot = std::rc::Rc::new(std::cell::RefCell::new(None));
     upload(
         l,

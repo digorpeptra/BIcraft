@@ -262,7 +262,14 @@ pub(crate) fn connector_source(
 ) -> (String, String) {
     let ns = function.split('.').next().unwrap_or(function);
     let kind = match ns {
-        "Web" | "OData" | "SharePoint" | "Cds" | "Dynamics365BusinessCentral" => "web",
+        "Web"
+        | "OData"
+        | "SharePoint"
+        | "Cds"
+        | "Dynamics365BusinessCentral"
+        | "DynamicsNav"
+        | "Dynamics365BusinessCentralOnPremises"
+        | "IntuneV2" => "web",
         "Sql" => "sqlserver",
         _ => connector,
     };
@@ -270,7 +277,21 @@ pub(crate) fn connector_source(
     // connection (Learn); Business Central's API is one service, whatever the environment
     let name = match ns {
         "GoogleBigQuery" => "GoogleBigQuery",
+        // `AmazonS3.Storage` without a URL lists the access key's buckets: one source
+        "AmazonS3" => first_text.unwrap_or("AmazonS3"),
+        // `AzureResourceGraph.Query` names no server either (its first argument is the query)
+        "AzureResourceGraph" => "AzureResourceGraph",
+        // `GoogleAnalytics.Accounts` names no account either: the accounts the credential reaches
+        "GoogleAnalytics" => "GoogleAnalytics",
         "Dynamics365BusinessCentral" => super::sources::BUSINESS_CENTRAL,
+        // a Salesforce call without a login URL reaches production's (Learn)
+        "Salesforce" => first_text.unwrap_or(super::sources::SALESFORCE_LOGIN),
+        // the Warehouse, Lakehouse, SQL database and SQL analytics endpoint entries reach the
+        // account's Fabric workspaces (the last one's first argument is a workspace id)
+        "Fabric" | "Lakehouse" | "FabricSql" => super::sources::FABRIC_API,
+        "OneLake" if function == "OneLake.SqlAnalytics" => super::sources::FABRIC_API,
+        // OneLake Files' path names no server: OneLake's Data Lake Storage endpoint
+        "OneLake" if function == "OneLake.Contents" => super::sources::ONELAKE,
         _ => first_text.unwrap_or(""),
     };
     (kind.to_string(), name.to_string())

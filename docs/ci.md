@@ -33,6 +33,49 @@ skipped without the tool ([webcheck.md](webcheck.md)). The corpus test (`bicraft
 `corpus`) runs in the gate but checks files only when `BICRAFT_CORPUS` names the pinned corpus
 folder; `cargo xtask corpus verify|fetch` checks or downloads it ([corpus.md](corpus.md)).
 
+### The desktop app in a real window (issue #29)
+
+The test suite and the release smoke test's offscreen render never open a window, so the
+0.8.0 abort of public issue #29 (the app ended while the native Open dialog was up: winit's
+"tried to handle event while another event is currently being handled", then a panic in a
+function that cannot unwind) passed every macOS check. Two macOS-only tests now start the real
+app in a real window; elsewhere each prints a note and passes:
+
+- **`macos_dialog`** (`apps/bicraft-desktop/tests/macos_dialog.rs`, `harness = false`: eframe
+  needs the main thread), run with `BICRAFT_MACOS_GUI_TEST=1`. The app, in the desktop's own
+  shell (no settings file, no recovery journal) with the Retail template open, gets Cmd+O as an
+  egui key event through eframe's `raw_input_hook` (in-process input, never OS-level input),
+  which takes the app's own path to the native Open dialog. While the dialog is up, a second
+  thread asks for a repaint every 5 ms for 10 s, then ends the process with exit 0 and prints
+  how many wake-ups it sent. It does not reproduce the abort: on GitHub's `macos-15-intel`
+  runner (2026-12-16) the 0.8.0 code passed it too (the dialog up, 531 wake-ups in 10 s, no
+  abort); the Apple silicon runner was not available that day. Wake-ups alone do not reach the
+  abort, which likely needs input events delivered to the window while the dialog is up (the
+  report's trackpad). So the test guards that the native Open dialog comes up and the app keeps
+  running, not the abort itself. Reproducing the abort would take a mouse event posted through
+  AppKit, which needs `unsafe` code and the maintainers' decision.
+- **The release smoke test's window check** (`xtask/src/dist/smoke.rs`, `window`), run by
+  `cargo xtask dist` on a macOS target with `BICRAFT_SMOKE_WINDOW=1`: the test cannot tell by
+  itself whether the session can show a window, so the workflow says so. It saves the synthetic
+  Retail template as a project, starts `bicraft --control 0` from the extracted archive with its
+  token file in the scratch folder, then through `bicraft-cli ui --control FILE`: `ui.inspect`,
+  `app.open`, `ui.wait`, `ui.screenshot` (a PNG), `ui.set` to the Model view and back to the
+  Report view, `ui.inspect`. Each request must be answered within 120 s, the app must still be
+  running at the end, and once stopped (SIGKILL) it must report that signal, not one of its own
+  (an abort's SIGABRT). On failure its stderr stays in `window/bicraft-stderr.txt` of the
+  scratch folder.
+
+Where they run: the `test (macos-latest)` job of `ci.yml` runs `macos_dialog` in a step of its
+own after the gate's tests (`BICRAFT_MACOS_GUI_TEST=1 cargo test -p bicraft-desktop --test
+macos_dialog`; the step fails on an abort or a signal), and `release.yml` sets
+`BICRAFT_SMOKE_WINDOW=1` on the `cargo xtask dist` step of its two macOS builds. In the gate's own
+test run (nextest, or `cargo test`) `macos_dialog` lists one test and prints its note.
+
+GitHub's macOS runners are virtual machines and may have no Metal device. When wgpu cannot
+create a surface, the app ends with eframe's `WGPU error: …`, and both tests say "no GPU surface
+on this runner" so it is not taken for a BIcraft bug. Neither test has run yet (2026-12-16): the
+first run is a manual workflow run on the public repository, and what it shows goes here.
+
 ## The gate
 
 ```text
@@ -199,6 +242,13 @@ its own (below), so a planning-docs failure shows as its own check, apart from t
 - **Pinned actions.** Every `uses:` names a commit SHA, with its tag in a comment
   (`actions/checkout@<sha> # v7.0.1`); a moved tag cannot change what runs. Dependabot
   (`.github/dependabot.yml`) proposes the new SHA and tag weekly, all actions in one pull request.
+
+`.github/workflows/release.yml`, on a `v*` tag, builds the release assets with `cargo xtask dist`
+([releasing.md](releasing.md#github-release-workflow)). Its Linux job (`ubuntu-22.04`) uploads the
+AppImage, `bicraft-<version>-x86_64.AppImage`, next to the Linux archive: `dist` downloads the pinned
+AppImage runtime with `curl` and smoke-tests the AppImage with `--appimage-extract-and-run`, since
+the runners have no FUSE. The release job lists it in `SHA256SUMS` and attaches it to the draft
+release with the other assets.
 
 ## Planning documents
 

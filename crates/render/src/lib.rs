@@ -1135,10 +1135,40 @@ fn draw_visual(
     // subtitle takes "by Region", as Power BI Desktop 2.160.1233.0 drew its Fluent 2 base theme's
     // charts (docs/render.md, "Fluent 2 base theme")
     let auto = f.title.text.is_empty() && sk(v, "title").is_empty();
-    let split = (f.title.show && auto && f.sub.show && f.sub.text.is_empty() && CHARTS.contains(&kname))
-        .then(|| data::auto_title_parts(v, &ctx.loc))
-        .filter(|(head, by)| !head.is_empty() && !by.is_empty());
-    if f.title.show {
+    let parts = (f.title.show && auto && f.sub.show && f.sub.text.is_empty() && CHARTS.contains(&kname))
+        .then(|| data::auto_title_parts(v, &ctx.loc));
+    // an automatic title without a "by" part ("Margin %", "Total and Goal" on a gauge) keeps no
+    // subtitle: Power BI Desktop 2.161.732.0 drew none on gauges and a filled map under its
+    // Fluent 2 base theme (docs/render.md, "Desktop capture of the render test report")
+    let bare = parts.as_ref().is_some_and(|(_, by)| by.is_empty());
+    let split = parts.filter(|(head, by)| !head.is_empty() && !by.is_empty());
+    // a Fluent 2 table or matrix: its title shares the line of the action buttons, which keep
+    // their place, and the grid does not move (Power BI Desktop 2.161.732.0, docs/render.md "Line
+    // shapes, tables and slicers"); a subtitle or divider keeps the usual stacked header
+    let band = ctx.fluent2 && !ctx.classic && matches!(kname, "table" | "matrix");
+    let band_title = band && (!f.sub.show || f.sub.text.is_empty()) && !f.divider.0;
+    if f.title.show && band_title {
+        let t = if f.title.text.is_empty() {
+            sk(v, "title").to_string()
+        } else {
+            f.title.text.clone()
+        };
+        if !t.is_empty() {
+            let th = (f.title.size * 1.42).round();
+            let buttons = tables::action_buttons_width(ctx, &f, kname == "table");
+            draw_header_line(
+                &mut cv,
+                ctx,
+                &f.title,
+                &data::clip(&t, 300),
+                pt + tables::ACTION_BUTTON_CENTRE - th / 2.0,
+                th,
+                pl,
+                (w - pr - buttons).max(pl),
+                600,
+            );
+        }
+    } else if f.title.show {
         // a title from a field (conditional formatting) comes first
         let t = if !f.title.text.is_empty() {
             f.title.text.clone()
@@ -1166,11 +1196,15 @@ fn draw_visual(
             top = hy;
         }
     }
-    if f.sub.show {
+    // the subtitle belongs to the title: with the title off, neither is drawn (a base theme that
+    // shows subtitles must not put "Total by Region" over a sparkline whose title is off)
+    if f.title.show && f.sub.show {
         // an empty subtitle shows the automatic title ("Sales by Region") on charts, as Desktop
         // does; tables, cards and slicers have none
         let text = if let Some((_, by)) = &split {
             by.clone()
+        } else if bare {
+            String::new()
         } else if f.sub.text.is_empty() && CHARTS.contains(&kname) {
             auto_title(v, &ctx.loc)
         } else if f.sub.text.is_empty() {

@@ -14,17 +14,27 @@
 //!   [`sharepoint`]): a site's files, folders and lists over its REST API;
 //! - `Hdfs.Files`, `Hdfs.Contents` ([`HdfsConnector`], [`hdfs`]): a Hadoop folder's files over the
 //!   name node's WebHDFS REST API;
+//! - `GoogleSheets.Contents` ([`GoogleSheetsConnector`], [`google_sheets`]): a spreadsheet
+//!   exported as a workbook through the Google Drive API;
+//! - `GoogleAnalytics.Accounts` ([`GoogleAnalyticsConnector`], [`google_analytics`]): Google
+//!   Analytics 4 accounts and properties, whose cube views run as Data API reports;
 //! - `Cds.Entities` and `Dynamics365BusinessCentral.ApiContentsWithOptions` ([`dynamics`], run
 //!   by [`ODataConnector`]): a Dataverse environment's Web API and Business Central online's API,
-//!   OData services read with a Microsoft Entra sign-in only.
+//!   OData services read with a Microsoft Entra sign-in only; `DynamicsNav.Contents` and
+//!   `Dynamics365BusinessCentralOnPremises.Contents` (also [`dynamics`]): the OData web services
+//!   of Dynamics NAV or Business Central on premises, read with a Basic credential only;
+//! - `IntuneV2.Contents` ([`intune`], run by [`ODataConnector`]): the Intune Data Warehouse's
+//!   OData feed, read with a Microsoft Entra sign-in only.
 //!
 //! Every response is read with a size cap, every request has a deadline, and a connector keeps
 //! the responses it already has (a query that reads a URL twice sends one request). Network
 //! access goes only to the URLs the query names (and, for OData, the `$metadata` and next pages
 //! on the feed's origin; for SharePoint, the site's `_api`; for HDFS, the data node the name node
-//! redirects a read to, on the same scheme). Credentials are the caller's
-//! ([`auth::Lookup`]), held in memory; a service that refuses the request is a credentials
-//! error. See docs/formats/odata.md, docs/formats/sharepoint.md, docs/formats/hdfs.md and
+//! redirects a read to, on the same scheme; for Google Sheets, the Drive API's export; for Google
+//! Analytics, the Admin and Data APIs).
+//! Credentials are the caller's ([`auth::Lookup`]; Google Sheets: a token provider), held in
+//! memory; a service that refuses the request is a credentials error. See docs/formats/odata.md,
+//! docs/formats/sharepoint.md, docs/formats/hdfs.md, docs/formats/google-sheets.md and
 //! docs/formats/data-sources.md, *Web*.
 
 #![deny(
@@ -39,8 +49,11 @@
 pub mod auth;
 pub mod csdl;
 pub mod dynamics;
+pub mod google_analytics;
+pub mod google_sheets;
 pub mod hdfs;
 pub mod http;
+pub mod intune;
 pub mod legacy;
 pub mod odata;
 pub mod sharepoint;
@@ -54,6 +67,9 @@ use std::time::Duration;
 
 use bicraft_data::connect::{Arg, ConnectError, Connector, Source};
 
+pub use google_analytics::GoogleAnalyticsConnector;
+pub use google_sheets::GoogleSheetsConnector;
+
 /// How the connectors reach the network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -66,6 +82,8 @@ pub struct Settings {
     pub max_pages: usize,
     /// Most redirects followed.
     pub max_redirects: u32,
+    /// How a connector that retries throttled requests (Google Analytics) retries them.
+    pub retry: bicraft_data::retry::Retry,
 }
 
 impl Default for Settings {
@@ -75,6 +93,7 @@ impl Default for Settings {
             max_response_bytes: 256 << 20,
             max_pages: 10_000,
             max_redirects: 10,
+            retry: bicraft_data::retry::Retry::default(),
         }
     }
 }
@@ -120,8 +139,9 @@ impl Connector for WebConnector {
     }
 }
 
-/// `OData.Feed`, `Cds.Entities` and `Dynamics365BusinessCentral.ApiContentsWithOptions`
-/// (`allow_connectors: ["odata"]`).
+/// `OData.Feed`, `Cds.Entities`, `Dynamics365BusinessCentral.ApiContentsWithOptions`,
+/// `DynamicsNav.Contents`, `Dynamics365BusinessCentralOnPremises.Contents` and
+/// `IntuneV2.Contents` (`allow_connectors: ["odata"]`).
 pub struct ODataConnector {
     client: Arc<http::Client>,
     /// Business Central's API root ([`dynamics::BUSINESS_CENTRAL_ROOT`]).
@@ -155,7 +175,7 @@ impl Connector for ODataConnector {
     }
 
     fn handles(&self, function: &str) -> bool {
-        function == "OData.Feed" || dynamics::handles(function)
+        function == "OData.Feed" || dynamics::handles(function) || function == intune::FUNCTION
     }
 
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
@@ -171,6 +191,19 @@ impl Connector for ODataConnector {
                     &self.business_central,
                     opts,
                 )))
+            }
+            dynamics::NAV | dynamics::BC_ON_PREMISES => {
+                let f = if function == dynamics::NAV {
+                    dynamics::NAV
+                } else {
+                    dynamics::BC_ON_PREMISES
+                };
+                let opts = dynamics::nav_options_for(f, args)?;
+                Ok(Box::new(dynamics::Nav::new(Arc::clone(&self.client), opts)))
+            }
+            intune::FUNCTION => {
+                let opts = intune::options(args)?;
+                Ok(Box::new(intune::open(Arc::clone(&self.client), opts)?))
             }
             _ => {
                 let opts = odata::options(args)?;

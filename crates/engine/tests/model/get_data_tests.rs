@@ -373,13 +373,109 @@ fn navigate_lists_a_sqlite_database_and_load_and_refresh_read_it() {
         "source.privacy",
         json!({"kind": "file", "source": file["source"], "level": "organizational"}),
     );
-    // another ODBC driver reads a database BIcraft never opens
+    // a data source name (DSN) is refused with its reason, never opened
     let e = fails(
         &mut s,
         "source.load",
         json!({"tables": [{"name": "Other", "m": "Odbc.DataSource(\"dsn=Shop\")"}], "data_root": nav["data_root"]}),
     );
-    assert!(e.contains("never connects"), "{e}");
+    assert!(e.contains("reads no ODBC data source names"), "{e}");
+}
+
+/// A DuckDB fixture of `crates/duckdb` (files DuckDB wrote from synthetic data), gunzipped.
+fn duckdb_fixture(name: &str) -> Vec<u8> {
+    use std::io::Read;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../duckdb/tests/fixtures")
+        .join(format!("{name}.duckdb.gz"));
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(p).unwrap())
+        .read_to_end(&mut out)
+        .unwrap();
+    out
+}
+
+/// A DuckDB database (issue #30): Get data lists its schemas' tables through `Odbc.DataSource`
+/// with DuckDB's driver, BIcraft reads the file without the driver, load and refresh read it
+/// again after it changes; Data source settings show it as a file; a pending write-ahead log is
+/// refused, saying to checkpoint.
+#[test]
+fn navigate_lists_a_duckdb_database_and_load_and_refresh_read_it() {
+    let dir = TempDir::new("engine-get-data-duckdb");
+    let db = dir.join("shop.duckdb");
+    // table main.c: 5000 rows of one value
+    std::fs::write(&db, duckdb_fixture("constant")).unwrap();
+    let mut s = model(None);
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"path": db.display().to_string()}),
+    );
+    assert_eq!(nav["kind"], "duckdb");
+    let item = &nav["items"][0];
+    assert_eq!((&item["name"], &item["kind"]), (&json!("c"), &json!("Table")));
+    assert!(item.get("error").is_none(), "{item}");
+    let m = item["m"].as_str().unwrap().to_string();
+    assert!(
+        m.contains("Odbc.DataSource(\"driver={DuckDB Driver};database="),
+        "{m}"
+    );
+    assert!(
+        m.contains(r#"c_Table = main_Schema{[Name="c",Kind="Table"]}[Data]"#),
+        "{m}"
+    );
+    let loaded = run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "C", "m": m}], "data_root": nav["data_root"]}),
+    );
+    assert_eq!(loaded["tables"][0]["rows"], 5000);
+    // the project keeps the query; its refresh reads the file again after it changes (the same
+    // columns, other values: n is 7 in every row before, the row number / 100 after)
+    run(&mut s, "file.save_as", json!({"path": dir.join("shop.pbip")}));
+    let first = |s: &mut Session| run(s, "table.rows", json!({"table": "C", "limit": 1}))["rows"][0].clone();
+    let before = first(&mut s);
+    std::fs::write(&db, duckdb_fixture("rle")).unwrap();
+    run(
+        &mut s,
+        "model.refresh",
+        json!({"tables": ["C"], "data_root": nav["data_root"]}),
+    );
+    let after = first(&mut s);
+    assert_ne!(before, after, "the refresh read the changed file");
+    // Data source settings: the database file, which takes a privacy level
+    let settings = run(&mut s, "source.settings", json!({}));
+    let file = settings["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "file" && x["functions"] == json!(["Odbc.DataSource"]))
+        .cloned()
+        .unwrap_or_else(|| panic!("{settings}"));
+    assert!(
+        file["source"].as_str().unwrap().ends_with("shop.duckdb"),
+        "{file}"
+    );
+    run(
+        &mut s,
+        "source.privacy",
+        json!({"kind": "file", "source": file["source"], "level": "organizational"}),
+    );
+    // changes still in the write-ahead log: refresh says to checkpoint
+    std::fs::write(dir.join("shop.duckdb.wal"), b"pending").unwrap();
+    let e = fails(
+        &mut s,
+        "model.refresh",
+        json!({"tables": ["C"], "data_root": nav["data_root"]}),
+    );
+    assert!(e.contains("CHECKPOINT"), "{e}");
+    // the ODBC kind sends a DuckDB connection string to kind duckdb
+    let e = fails(
+        &mut s,
+        "source.navigate",
+        json!({"kind": "odbc", "connection_string": format!("driver={{DuckDB Driver}};database={}", db.display())}),
+    );
+    assert!(e.contains("kind duckdb"), "{e}");
 }
 
 #[test]
@@ -623,4 +719,42 @@ fn server_mode_resolves_paths_under_the_workspace_and_readers_only_navigate() {
     );
     assert!(s.reader_check("source.load", &json!({"tables": []})).is_err());
     assert!(s.reader_check("table.enter_data", &json!({"name": "T"})).is_err());
+}
+
+/// Get data › Python script and R script (`source.navigate {kind: python | r}`): the script runs in
+/// the user's own interpreter, so it is refused without its family in `allow_connectors`, to
+/// readers, and in server mode even with the allowance.
+#[test]
+fn a_script_navigator_needs_the_callers_allowance_and_never_runs_on_a_server() {
+    let mut s = model(None);
+    for (kind, label) in [("python", "Python"), ("r", "R")] {
+        let p = json!({"kind": kind, "script": "df = 1"});
+        let e = fails(&mut s, "source.navigate", p.clone());
+        assert!(
+            e.contains(&format!("allow_connectors [\"{kind}\"]")) && e.contains(label),
+            "{e}"
+        );
+        let e = fails(
+            &mut s,
+            "source.navigate",
+            json!({"kind": kind, "script": "df = 1", "allow_connectors": ["web"]}),
+        );
+        assert!(e.contains("allow_connectors"), "{e}");
+        assert!(s.reader_check("source.navigate", &p).is_err());
+        let e = fails(
+            &mut s,
+            "source.navigate",
+            json!({"kind": kind, "script": " ", "allow_connectors": [kind]}),
+        );
+        assert!(e.contains("`script`"), "{e}");
+    }
+    let dir = samples();
+    let mut server = Session::server(ServerConfig::new(dir.path()).unwrap());
+    run(&mut server, "model.new", json!({"name": "M"}));
+    let e = fails(
+        &mut server,
+        "source.navigate",
+        json!({"kind": "python", "script": "df = 1", "allow_connectors": ["python"]}),
+    );
+    assert!(e.contains("server"), "{e}");
 }

@@ -10,6 +10,8 @@
 //! it asks for), signs users in with Vertica's SHA-512 or MD5 hash too, answers the protocol
 //! version it runs, and describes rows in Vertica's layout with Vertica's type ids, written from
 //! vertica-python's message formats (Apache-2.0). No real Vertica is involved either.
+//!
+//! [`netezza`] is a scripted IBM Netezza server, whose protocol is Netezza's own.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -21,6 +23,8 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use crate::auth::{md5_password, server as scram, sha512_password};
 use crate::proto::{SSL_REQUEST, VERTICA_HASH_MD5, VERTICA_HASH_SHA512, VERTICA_PROTOCOL};
 use crate::types::oid;
+
+pub mod netezza;
 
 /// The test CA that signed the fake server's certificate.
 pub const CA_PEM: &[u8] = include_bytes!("../testdata/ca.pem");
@@ -163,7 +167,14 @@ fn other(e: impl std::fmt::Display) -> io::Error {
 
 /// Starts a server with `script` on an ephemeral port of 127.0.0.1.
 pub fn start(script: Script) -> io::Result<FakeServer> {
-    let tls = bicraft_data::wire::fake::server_config(CERT_PEM, KEY_PEM, false)?;
+    start_with_cert(script, CERT_PEM, KEY_PEM)
+}
+
+/// Starts a server with `script` that answers TLS with the certificate chain `cert_pem` and its
+/// key `key_pem` instead of the test certificate (a certificate made for one run, which a client
+/// that checks its system's trust store is told to trust).
+pub fn start_with_cert(script: Script, cert_pem: &[u8], key_pem: &[u8]) -> io::Result<FakeServer> {
+    let tls = bicraft_data::wire::fake::server_config(cert_pem, key_pem, false)?;
     let l = bicraft_data::wire::fake::listen(script, tls, serve)?;
     Ok(FakeServer {
         port: l.port,

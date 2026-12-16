@@ -321,3 +321,55 @@ fn hostile_answers_are_bounded() {
         started.elapsed()
     );
 }
+
+/// An ODBC connection string naming ClickHouse's driver runs through the connector:
+/// `Odbc.DataSource` is `ClickHouse.Database(host, port, database)` navigated to the database the
+/// string names, its tables read as the connector's own; `Odbc.Query` is refused (the connector
+/// runs no native statement), a password in the string refused and never shown, and a missing
+/// port named.
+#[test]
+fn odbc_connection_strings_of_the_clickhouse_driver_run_through_the_connector() {
+    let srv = server();
+    let c = Arc::new(connector(PASSWORD, plain()));
+    let mut connectors = bicraft_data::connect::Connectors::new();
+    connectors.push(c);
+    let o = bicraft_data::SourceOptions {
+        connectors,
+        ..bicraft_data::SourceOptions::default()
+    };
+    let load = |m: &str| bicraft_data::m::load_m_with(m, &o);
+    let cs = format!(
+        "Driver={{ClickHouse ODBC Driver (Unicode)}};Host=127.0.0.1;Port={};Database=shop;Timeout=30",
+        srv.port()
+    );
+    let t = load(&format!(
+        "Table.RemoveColumns(Odbc.DataSource(\"{cs}\"), {{\"Data\"}})"
+    ))
+    .unwrap();
+    let names = &t.column("Name").unwrap().values;
+    assert_eq!(
+        names,
+        &[
+            bicraft_data::CellValue::Text("orders".into()),
+            bicraft_data::CellValue::Text("recent".into())
+        ]
+    );
+    let t = load(&format!(
+        "Odbc.DataSource(\"{cs}\"){{[Name=\"orders\",Kind=\"Table\"]}}[Data]"
+    ))
+    .unwrap();
+    assert_eq!(t.row_count(), 2);
+    assert!(srv.seen().targets.iter().all(|t| t.contains("database=shop")));
+    let before = srv.seen().targets.len();
+    let e = load(&format!("Odbc.Query(\"{cs}\", \"SELECT 1\")")).unwrap_err();
+    assert!(e.to_string().contains("native SQL statement"), "{e}");
+    let e = load(&format!("Odbc.DataSource(\"{cs};PWD=Hunter2\")")).unwrap_err();
+    assert!(
+        e.to_string().contains("credential") && !e.to_string().contains("Hunter2"),
+        "{e}"
+    );
+    let e =
+        load("Odbc.DataSource(\"Driver={ClickHouse ODBC Driver (Unicode)};Host=127.0.0.1\")").unwrap_err();
+    assert!(e.to_string().contains("port=…"), "{e}");
+    assert_eq!(srv.seen().targets.len(), before);
+}

@@ -28,6 +28,14 @@ pub fn is_dataverse(host: &str) -> bool {
         .is_some_and(|org| org.contains(".crm") && !org.starts_with('.'))
 }
 
+/// Whether `host` is Microsoft Fabric's: its REST API or a SQL endpoint, under
+/// `fabric.microsoft.com` (Microsoft Learn, *Warehouse connectivity*), which takes Microsoft Entra
+/// tokens only.
+pub fn is_fabric(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    h == crate::fabric::DOMAIN || h.ends_with(".fabric.microsoft.com")
+}
+
 fn bad(text: &str, why: &str) -> String {
     format!("`{text}` is not a SQL Server name ({why}); expected host, host,port or host\\instance")
 }

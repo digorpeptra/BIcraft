@@ -74,6 +74,20 @@ fn under(path: &Path, root: &Path) -> bool {
 
 /// `source.navigate`: the items of a local source and the query of each.
 pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
+    // kinds with parameters of their own, each checked by its function
+    match opt_str(p, "kind")?.map(str::to_ascii_lowercase).as_deref() {
+        Some("business_central") => return navigate_business_central(s, p),
+        Some("dynamics_nav") => return navigate_dynamics_nav(s, p, false),
+        Some("business_central_onprem") => return navigate_dynamics_nav(s, p, true),
+        Some("intune") => return navigate_intune(s, p),
+        Some("cosmosdb_v2") => return navigate_cosmosdb_v2(s, p),
+        Some("fabric_sql") => return navigate_fabric(s, p, false),
+        Some("fabric_sql_analytics") => return navigate_fabric(s, p, true),
+        Some("amazonathena") => return crate::amazonathena::navigate(s, p),
+        Some("onelake") => return navigate_onelake(s, p),
+        Some(family @ ("python" | "r")) => return navigate_script(s, p, family),
+        _ => {}
+    }
     allow(
         p,
         &[
@@ -93,21 +107,101 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
             "protocol",
             "port",
             "encrypted",
+            "use_ssl",
             "project",
             "billing_project",
             "catalog",
             "account",
             "container",
+            "service",
+            "reports",
+            "api_version",
+            "connection_string",
+            "scope",
+            "subscriptions",
+            "management_groups",
+            "result_truncated",
+            "property",
+            "dimensions",
+            "measures",
+            "script",
+            "allow_connectors",
+            "domain",
+            "dsn",
+            "share",
+            "search_query",
         ],
     )?;
     let kind = opt_str(p, "kind")?.map(str::to_ascii_lowercase);
+    for k in ["script", "allow_connectors"] {
+        if p.get(k).is_some() {
+            return Err(format!("`{k}` is taken by kind python or r"));
+        }
+    }
+    if kind.as_deref() == Some("activedirectory") {
+        return navigate_activedirectory(s, p);
+    }
+    if p.get("domain").is_some() {
+        return Err("`domain` is taken by kind activedirectory".into());
+    }
+    if p.get("dsn").is_some() {
+        return Err("`dsn` is taken by kind amazonathena".into());
+    }
+    if kind.as_deref() == Some("odbc") {
+        return navigate_odbc(s, p);
+    }
+    if kind.as_deref() == Some("oledb") {
+        return navigate_oledb(s, p);
+    }
+    if p.get("connection_string").is_some() {
+        return Err("`connection_string` is taken by kinds odbc and oledb".into());
+    }
     if kind.as_deref() == Some("bigquery") {
         return navigate_bigquery(s, p);
+    }
+    if kind.as_deref() == Some("googleanalytics") {
+        return crate::google_analytics::navigate(s, p);
+    }
+    for k in ["property", "dimensions", "measures"] {
+        if p.get(k).is_some() {
+            return Err(format!("`{k}` is taken by kind googleanalytics"));
+        }
     }
     if kind.as_deref() == Some("azurestorage") {
         return navigate_azstorage(s, p);
     }
-    for k in ["account", "container"] {
+    if kind.as_deref() == Some("amazons3") {
+        return navigate_amazons3(s, p);
+    }
+    if kind.as_deref() == Some("deltasharing") {
+        return navigate_deltasharing(s, p);
+    }
+    if p.get("share").is_some() {
+        return Err("`share` is taken by kind deltasharing".into());
+    }
+    if kind.as_deref() == Some("fhir") {
+        return navigate_fhir(s, p);
+    }
+    if p.get("search_query").is_some() {
+        return Err("`search_query` is taken by kind fhir".into());
+    }
+    if kind.as_deref() == Some("salesforce") {
+        return navigate_salesforce(s, p);
+    }
+    if kind.as_deref() == Some("resourcegraph") {
+        return crate::resourcegraph::navigate(s, p);
+    }
+    for k in ["scope", "subscriptions", "management_groups", "result_truncated"] {
+        if p.get(k).is_some() {
+            return Err(format!("`{k}` is taken by kind resourcegraph"));
+        }
+    }
+    for k in ["reports", "api_version"] {
+        if p.get(k).is_some() {
+            return Err(format!("`{k}` is taken by kind salesforce"));
+        }
+    }
+    for k in ["account", "container", "service"] {
         if p.get(k).is_some() {
             return Err(format!("`{k}` is taken by kind azurestorage"));
         }
@@ -123,8 +217,25 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
     if p.get("encrypted").is_some() && kind.as_deref() != Some("exasol") {
         return Err("`encrypted` is taken by kind exasol".into());
     }
-    if p.get("port").is_some() && !matches!(kind.as_deref(), Some("clickhouse" | "starburst")) {
-        return Err("`port` is taken by kind clickhouse or starburst".into());
+    if kind.as_deref() == Some("elasticsearch") {
+        return crate::opensearch::elastic_navigate(s, p);
+    }
+    if let Some(k @ ("opensearch" | "amazon_opensearch")) = kind.as_deref() {
+        return crate::opensearch::navigate(s, p, k == "amazon_opensearch");
+    }
+    if p.get("use_ssl").is_some() {
+        return Err("`use_ssl` is taken by kind opensearch or amazon_opensearch".into());
+    }
+    if p.get("port").is_some()
+        && !matches!(
+            kind.as_deref(),
+            Some("clickhouse" | "starburst" | "starburst_entra")
+        )
+    {
+        return Err(
+            "`port` is taken by kind clickhouse, starburst, starburst_entra, opensearch or amazon_opensearch"
+                .into(),
+        );
     }
     if p.get("catalog").is_some() && kind.as_deref() != Some("starburst") {
         return Err("`catalog` is taken by kind starburst".into());
@@ -181,6 +292,12 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
     if kind.as_deref() == Some("amazon_redshift") {
         return navigate_sql(s, p, "postgresql", Variant::Redshift);
     }
+    if kind.as_deref() == Some("singlestore") {
+        return navigate_sql(s, p, "mysql", Variant::SingleStore);
+    }
+    if kind.as_deref() == Some("azure_horizondb") {
+        return navigate_sql(s, p, "postgresql", Variant::HorizonDb);
+    }
     if kind.as_deref() == Some("db2") {
         return navigate_sql(s, p, "db2", Variant::Plain);
     }
@@ -193,23 +310,32 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
     if kind.as_deref() == Some("kusto") {
         return navigate_kusto(s, p);
     }
+    if kind.as_deref() == Some("cosmosdb") {
+        return navigate_cosmosdb(s, p);
+    }
     if kind.as_deref() == Some("dataverse") {
         return navigate_dataverse(s, p);
     }
     if kind.as_deref() == Some("dataverse_legacy") {
         return navigate_cds(s, p);
     }
-    if kind.as_deref() == Some("business_central") {
-        return navigate_business_central(s, p);
-    }
     if kind.as_deref() == Some("saphana") {
         return navigate_sql(s, p, "saphana", Variant::Plain);
+    }
+    if kind.as_deref() == Some("oracle") {
+        return navigate_sql(s, p, "oracle", Variant::Plain);
     }
     if kind.as_deref() == Some("exasol") {
         return crate::exasol::navigate(s, p);
     }
+    if kind.as_deref() == Some("netezza") {
+        return crate::netezza::navigate(s, p);
+    }
     if kind.as_deref() == Some("starburst") {
-        return crate::starburst::navigate(s, p);
+        return crate::starburst::navigate(s, p, false);
+    }
+    if kind.as_deref() == Some("starburst_entra") {
+        return crate::starburst::navigate(s, p, true);
     }
     if let Some(flavor) = kind.as_deref().and_then(crate::hive::flavor) {
         return crate::hive::source_navigate(s, p, flavor);
@@ -219,12 +345,12 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
         return navigate_sql(s, p, "sqlserver", Variant::Plain);
     }
     match kind.as_deref() {
-        Some(k @ ("web" | "odata" | "sharepoint_folder" | "sharepoint_list" | "hdfs")) => {
+        Some(k @ ("web" | "odata" | "sharepoint_folder" | "sharepoint_list" | "hdfs" | "googlesheets")) => {
             return navigate_url(s, p, k);
         }
         _ if p.get("url").is_some() => {
             return Err(
-                "a `url` is read with kind web, odata, sharepoint_folder, sharepoint_list or hdfs".into(),
+                "a `url` is read with kind web, odata, sharepoint_folder, sharepoint_list, hdfs or googlesheets".into(),
             );
         }
         _ => {}
@@ -237,12 +363,12 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
     let meta = std::fs::metadata(&path).map_err(|e| format!("path `{text}`: {e}"))?;
     let kind = match opt_str(p, "kind")? {
         Some(k) => NavKind::from_name(k).ok_or_else(|| {
-            format!("unknown `kind` `{k}` (expected excel, csv, json, xml, parquet, access, sqlite or folder)")
+            format!("unknown `kind` `{k}` (expected excel, csv, json, xml, parquet, access, sqlite, duckdb, pdf or folder)")
         })?,
         None if meta.is_dir() => NavKind::Folder,
         None => NavKind::from_extension(text).ok_or_else(|| {
             format!(
-                "`{text}`: pass `kind` (excel, csv, json, xml, parquet, access, sqlite or folder); the extension does not say"
+                "`{text}`: pass `kind` (excel, csv, json, xml, parquet, access, sqlite, duckdb, pdf or folder); the extension does not say"
             )
         })?,
     };
@@ -394,20 +520,27 @@ enum Variant {
     Azure,
     /// `AmazonRedshift.Database` (the PostgreSQL connector).
     Redshift,
+    /// `AzureHorizonDB.Database` (the PostgreSQL connector).
+    HorizonDb,
+    /// `SingleStoreODBC.Contents` (the MySQL connector).
+    SingleStore,
 }
 
-/// `source.navigate {kind: sqlserver | postgresql | mysql | db2 | informix | saphana | azure_postgresql |
-/// azure_mysql | amazon_redshift}`: the tables and views of a SQL Server, PostgreSQL, MySQL, IBM
-/// Db2, IBM Informix or Amazon Redshift database or an SAP HANA server (no `database`: the user's own) through
+/// `source.navigate {kind: sqlserver | postgresql | mysql | db2 | informix | saphana | oracle | azure_postgresql |
+/// azure_mysql | amazon_redshift | azure_horizondb | singlestore}`: the tables and views of a SQL Server, PostgreSQL, MySQL, IBM
+/// Db2, IBM Informix or Amazon Redshift database, or an SAP HANA or Oracle server (no `database`: the user's own) through
 /// its connector (network access to the server named;
 /// the credentials of the session's `source.credentials`, else of the environment). With
 /// [`Variant::Azure`], a PostgreSQL or MySQL server's items are written over the Azure
 /// connector's function (`AzurePostgreSQL.Database`, `AzureDatabaseForMySQL.Database`), with
-/// [`Variant::Redshift`] over `AmazonRedshift.Database`, run by the PostgreSQL or MySQL connector
-/// over TLS only.
+/// [`Variant::Redshift`] over `AmazonRedshift.Database`, with [`Variant::HorizonDb`] over
+/// `AzureHorizonDB.Database`, run by the PostgreSQL or MySQL connector over TLS only, and with
+/// [`Variant::SingleStore`] over `SingleStoreODBC.Contents`, run by the MySQL connector.
 fn navigate_sql(s: &Session, p: &Value, kind: &'static str, variant: Variant) -> Result<Value, String> {
     let what = match (kind, variant) {
         (_, Variant::Redshift) => "Amazon Redshift",
+        (_, Variant::HorizonDb) => "Azure HorizonDB",
+        (_, Variant::SingleStore) => "SingleStore",
         ("postgresql", Variant::Azure) => "Azure Database for PostgreSQL",
         ("mysql", Variant::Azure) => "Azure Database for MySQL",
         ("postgresql", _) => "PostgreSQL",
@@ -415,6 +548,7 @@ fn navigate_sql(s: &Session, p: &Value, kind: &'static str, variant: Variant) ->
         ("db2", _) => "Db2",
         ("informix", _) => "Informix",
         ("saphana", _) => "SAP HANA",
+        ("oracle", _) => "Oracle",
         _ => "SQL Server",
     };
     if p.get("path").is_some() || p.get("delimiter").is_some() {
@@ -423,7 +557,7 @@ fn navigate_sql(s: &Session, p: &Value, kind: &'static str, variant: Variant) ->
         ));
     }
     let server = str_param(p, "server")?.trim();
-    let database = if kind == "saphana" {
+    let database = if matches!(kind, "saphana" | "oracle") {
         if p.get("database").is_some() {
             return Err(format!(
                 "a {what} source takes `server` only: it reads the user's own database"
@@ -447,6 +581,16 @@ fn navigate_sql(s: &Session, p: &Value, kind: &'static str, variant: Variant) ->
             "{what} takes no SQL statement here; run one with Value.NativeQuery on AmazonRedshift.Database"
         ));
     }
+    if variant == Variant::SingleStore && query.is_some() {
+        return Err(format!(
+            "{what} takes no SQL statement here; run one with Value.NativeQuery on SingleStoreODBC.Contents"
+        ));
+    }
+    if variant == Variant::HorizonDb && query.is_some() {
+        return Err(format!(
+            "{what} takes no SQL statement: Learn's Azure HorizonDB Database connector has no native query"
+        ));
+    }
     if variant == Variant::Azure && query.is_some() {
         return Err(format!(
             "{what} takes no SQL statement here; use kind {kind} for a native query"
@@ -461,6 +605,10 @@ fn navigate_sql(s: &Session, p: &Value, kind: &'static str, variant: Variant) ->
     };
     let items = match (kind, variant) {
         (_, Variant::Redshift) => bicraft_data::m::navigate::amazon_redshift(server, database, &opts),
+        (_, Variant::HorizonDb) => {
+            bicraft_data::m::navigate::azure_horizondb(server, database, &opts).map(|i| (i, false))
+        }
+        (_, Variant::SingleStore) => bicraft_data::m::navigate::singlestore(server, database, &opts),
         ("postgresql", Variant::Azure) => {
             bicraft_data::m::navigate::azure_postgresql(server, database, &opts).map(|i| (i, false))
         }
@@ -476,6 +624,7 @@ fn navigate_sql(s: &Session, p: &Value, kind: &'static str, variant: Variant) ->
             bicraft_data::m::navigate::informix(server, database, query, &opts).map(|i| (i, false))
         }
         ("saphana", _) => bicraft_data::m::navigate::hana(server, query, &opts).map(|i| (i, false)),
+        ("oracle", _) => bicraft_data::m::navigate::oracle(server, query, &opts).map(|i| (i, false)),
         _ => bicraft_data::m::navigate::sql_server(server, database, query, &opts).map(|i| (i, false)),
     }
     .map_err(|e| crate::datasrc::describe(&e, None))?;
@@ -489,6 +638,8 @@ fn navigate_sql(s: &Session, p: &Value, kind: &'static str, variant: Variant) ->
         "kind": match variant {
             Variant::Azure => format!("azure_{kind}"),
             Variant::Redshift => "amazon_redshift".to_string(),
+            Variant::HorizonDb => "azure_horizondb".to_string(),
+            Variant::SingleStore => "singlestore".to_string(),
             Variant::Plain => kind.to_string(),
         },
         "server": server,
@@ -497,12 +648,269 @@ fn navigate_sql(s: &Session, p: &Value, kind: &'static str, variant: Variant) ->
         "truncated": truncated,
         "allow_connectors": [kind],
     });
-    if kind == "saphana"
+    if matches!(kind, "saphana" | "oracle")
         && let Some(o) = out.as_object_mut()
     {
         o.remove("database");
     }
     Ok(out)
+}
+
+/// `source.navigate {kind: fabric_sql, workspace, database}` (a SQL database in Fabric, the
+/// workspace and the database by their Fabric REST API ids) or `{kind: fabric_sql_analytics,
+/// workspace, database, artifact_type}` (an item's SQL analytics endpoint: the workspace id, the
+/// item's name and its type, as `OneLake.SqlAnalytics` takes them): the item's tables and views,
+/// each with its query, listed by the SQL Server connector (docs/formats/fabric.md).
+fn navigate_fabric(s: &Session, p: &Value, analytics: bool) -> Result<Value, String> {
+    let kind = if analytics {
+        allow(p, &["kind", "workspace", "database", "artifact_type"])?;
+        "fabric_sql_analytics"
+    } else {
+        allow(p, &["kind", "workspace", "database"])?;
+        "fabric_sql"
+    };
+    let workspace = str_param(p, "workspace")?.trim();
+    let database = str_param(p, "database")?.trim();
+    let artifact = if analytics {
+        Some(str_param(p, "artifact_type")?.trim())
+    } else {
+        None
+    };
+    if workspace.is_empty() || database.is_empty() || artifact.is_some_and(str::is_empty) {
+        return Err(if analytics {
+            "`workspace`, `database` and `artifact_type` must name a workspace id, an item and its type \
+             (Lakehouse or Warehouse)"
+                .into()
+        } else {
+            "`workspace` and `database` must name a workspace id and a SQL database id".into()
+        });
+    }
+    let (connectors, _) = crate::refresh::connectors(s, &["sqlserver".to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let items = match artifact {
+        Some(a) => bicraft_data::m::navigate::fabric_sql_analytics(workspace, database, a, &opts),
+        None => bicraft_data::m::navigate::fabric_sql(workspace, database, &opts),
+    }
+    .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    let mut out = json!({
+        "kind": kind,
+        "workspace": workspace,
+        "database": database,
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["sqlserver"],
+    });
+    if let (Some(a), Some(o)) = (artifact, out.as_object_mut()) {
+        o.insert("artifact_type".into(), json!(a));
+    }
+    Ok(out)
+}
+
+/// `source.navigate {kind: odbc, connection_string, query?}`: the tables and views of a database
+/// an ODBC connection string reaches through a driver BIcraft stands in for
+/// (docs/formats/odbc.md), listed by that connector, each item's `m` an
+/// `Odbc.DataSource(connection_string){[Schema, Item]}[Data]` query, or for a node navigated by
+/// `Name` and `Kind` (Snowflake, Databricks, ClickHouse, MariaDB, Exasol, …) one
+/// `{[Name, Kind]}[Data]` step per level (with `query`: one item Query1,
+/// `Odbc.Query(connection_string, query)`). A DSN, another driver, a credential in the string, a
+/// statement the driver's connector does not run or a SQLite or DuckDB file (kind sqlite, duckdb) is refused.
+fn navigate_odbc(s: &Session, p: &Value) -> Result<Value, String> {
+    for k in ["path", "server", "database", "delimiter", "url"] {
+        if p.get(k).is_some() {
+            return Err(format!(
+                "an ODBC source takes `connection_string` (and `query`), not `{k}`"
+            ));
+        }
+    }
+    let connection = str_param(p, "connection_string")?.trim();
+    let query = opt_str(p, "query")?.map(str::trim).filter(|q| !q.is_empty());
+    if query.is_some_and(|q| q.len() > MAX_NATIVE_QUERY) {
+        return Err(format!("the query is longer than {MAX_NATIVE_QUERY} bytes"));
+    }
+    let pairs = bicraft_data::m::odbc_drivers::parse(connection)?;
+    if let Some(f) = bicraft_data::m::sources::odbc_file_of(&pairs) {
+        return Err(format!(
+            "a {} ODBC connection reads a file: list it with kind {} and its path",
+            f.name, f.kind
+        ));
+    }
+    let target = match bicraft_data::m::odbc_drivers::reach(&pairs)? {
+        bicraft_data::m::odbc_drivers::Reach::Mapped(t) => t,
+        bicraft_data::m::odbc_drivers::Reach::External(why) => return Err(why),
+    };
+    use bicraft_data::m::odbc_drivers::{Listing, Statement};
+    if target.listing == Listing::Unlisted {
+        return Err("the ODBC connection string names no database (database=…) to list the tables of".into());
+    }
+    if let (Some(_), Statement::Refused(why)) = (query, &target.statement) {
+        return Err(format!("Odbc.Query: {why}"));
+    }
+    let database = target.database.clone();
+    let (connectors, _) = crate::refresh::connectors(s, &[target.kind.to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let (items, truncated) = match (target.listing, query) {
+        (Listing::Tree(levels), None) => bicraft_data::m::navigate::odbc_tree(connection, levels, &opts),
+        _ => bicraft_data::m::navigate::odbc(connection, query, &opts).map(|items| {
+            let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+            (items, truncated)
+        }),
+    }
+    .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    Ok(json!({
+        "kind": "odbc",
+        "connection_string": connection,
+        "credentials": {"kind": target.kind, "server": target.server},
+        "database": database,
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": [target.kind],
+    }))
+}
+
+/// `source.credentials {kind: odbc, connection_string, user, password?, clear?}`: the sign-in of
+/// the database an ODBC connection string reaches (docs/formats/odbc.md), stored as the mapped
+/// connector's credentials for its server, the `credentials` {kind, server} that
+/// `source.navigate {kind: odbc}` answers.
+pub(crate) fn odbc_credentials(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["kind", "connection_string", "user", "password", "clear"])?;
+    let pairs = bicraft_data::m::odbc_drivers::parse(str_param(p, "connection_string")?.trim())?;
+    if let Some(f) = bicraft_data::m::sources::odbc_file_of(&pairs) {
+        return Err(format!(
+            "a {} ODBC connection reads a file: it takes no credentials",
+            f.name
+        ));
+    }
+    let target = match bicraft_data::m::odbc_drivers::reach(&pairs)? {
+        bicraft_data::m::odbc_drivers::Reach::Mapped(t) => t,
+        bicraft_data::m::odbc_drivers::Reach::External(why) => return Err(why),
+    };
+    if matches!(target.kind, "snowflake" | "databricks") {
+        return Err(format!(
+            "the {} driver signs in with a token: store it with source.credentials {{kind: {}, server: {}, token}}",
+            target.kind, target.kind, target.server
+        ));
+    }
+    let mut mapped = json!({"kind": target.kind, "server": target.server});
+    for k in ["user", "password", "clear"] {
+        if let Some(v) = p.get(k) {
+            mapped[k] = v.clone();
+        }
+    }
+    crate::sqlserver::source_credentials(s, &mapped)
+}
+
+/// `source.navigate {kind: oledb, connection_string, query?}`: the tables and views of a database
+/// an OLE DB connection string reaches through a provider BIcraft stands in for
+/// (docs/formats/oledb.md): a SQL Server provider's database as its schemas then their tables
+/// (`OleDb.DataSource`'s hierarchical default), the provider for ODBC's as the ODBC mapping lists
+/// it (a SQL Server driver's hierarchically too), each item's `m` an
+/// `OleDb.DataSource(connection_string)` query with one step per level (with `query`: one item
+/// Query1, `OleDb.Query(connection_string, query)`). Another provider, a credential in the
+/// string, an Access file (kind access), an Analysis Services endpoint (no Navigator yet) or a
+/// SQLite or DuckDB file (kind sqlite, duckdb) is refused.
+fn navigate_oledb(s: &Session, p: &Value) -> Result<Value, String> {
+    use bicraft_data::m::odbc_drivers::{self as odbc, Family, Listing, Statement};
+    use bicraft_data::m::oledb_providers::{self as oledb, Reach};
+    for k in ["path", "server", "database", "delimiter", "url"] {
+        if p.get(k).is_some() {
+            return Err(format!(
+                "an OLE DB source takes `connection_string` (and `query`), not `{k}`"
+            ));
+        }
+    }
+    let connection = str_param(p, "connection_string")?.trim();
+    let query = opt_str(p, "query")?.map(str::trim).filter(|q| !q.is_empty());
+    if query.is_some_and(|q| q.len() > MAX_NATIVE_QUERY) {
+        return Err(format!("the query is longer than {MAX_NATIVE_QUERY} bytes"));
+    }
+    let target = match oledb::reach(&oledb::parse(connection)?)? {
+        Reach::SqlServer(t) => t,
+        Reach::Odbc(pairs) => {
+            if let Some(f) = bicraft_data::m::sources::odbc_file_of(&pairs) {
+                return Err(format!(
+                    "a {} ODBC connection reads a file: list it with kind {} and its path",
+                    f.name, f.kind
+                ));
+            }
+            match odbc::reach(&pairs)? {
+                odbc::Reach::Mapped(mut t) => {
+                    if t.family == Family::SqlServer && t.listing == Listing::Flat {
+                        // OleDb.DataSource navigates SQL Server hierarchically by default
+                        t.listing = Listing::Tree(&["Schema"]);
+                    }
+                    t
+                }
+                odbc::Reach::External(why) => return Err(why),
+            }
+        }
+        Reach::Access(_) => {
+            return Err(
+                "an Access OLE DB connection reads a file: list it with kind access and its path".into(),
+            );
+        }
+        Reach::AnalysisServices { .. } => {
+            return Err(
+                "Get data lists no Analysis Services endpoint yet: write OleDb.Query with a statement \
+                 and preview it with allow_connectors [\"analysisservices\"]"
+                    .into(),
+            );
+        }
+        Reach::External(why) => return Err(why),
+    };
+    if target.listing == Listing::Unlisted {
+        return Err(
+            "the OLE DB connection string names no database (Initial Catalog=…) to list the tables of".into(),
+        );
+    }
+    if let (Some(_), Statement::Refused(why)) = (query, &target.statement) {
+        return Err(format!("OleDb.Query: {why}"));
+    }
+    let database = target.database.clone();
+    let (connectors, _) = crate::refresh::connectors(s, &[target.kind.to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let levels = match target.listing {
+        Listing::Tree(levels) => Some(levels),
+        _ => None,
+    };
+    let (items, truncated) = bicraft_data::m::navigate::oledb(connection, query, levels, &opts)
+        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    Ok(json!({
+        "kind": "oledb",
+        "connection_string": connection,
+        "credentials": {"kind": target.kind, "server": target.server},
+        "database": database,
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": [target.kind],
+    }))
 }
 
 /// `source.navigate {kind: mariadb, server, database?}`: the tables and views of a MariaDB server
@@ -669,44 +1077,54 @@ fn navigate_dataverse(s: &Session, p: &Value) -> Result<Value, String> {
     }))
 }
 
-/// `source.navigate {kind: azurestorage, account, container?} | {kind: azurestorage, url}`: an
-/// account's containers (each item a container's files, their loadable columns), one container's
-/// files as a folder's (its file list and its CSV files appended, `navigate::file_list`), or a
-/// Data Lake folder's files the same way, through the Azure Storage connector.
+/// `source.navigate {kind: azurestorage, account, container?, service?: blob | hdinsight} |
+/// {kind: azurestorage, url} | {kind: azurestorage, account, service: table}`: an account's
+/// containers (each item a container's files, their loadable columns), one container's files as
+/// a folder's (its file list and its CSV files appended, `navigate::file_list`), a Data Lake
+/// folder's files the same way, or an account's tables (Azure Table Storage), through the Azure
+/// Storage connector. `service: hdinsight` writes the same items over `HdInsight.Containers` and
+/// `HdInsight.Files` (Azure HDInsight (HDFS)).
 fn navigate_azstorage(s: &Session, p: &Value) -> Result<Value, String> {
     use bicraft_data::connect::{Arg, RemoteQuery, RemoteValue};
     use bicraft_data::m::sources::text_literal;
     allow(
         p,
-        &["kind", "account", "url", "container", "delimiter", "detect_types"],
+        &[
+            "kind",
+            "account",
+            "url",
+            "container",
+            "service",
+            "delimiter",
+            "detect_types",
+        ],
     )?;
+    let service = opt_str(p, "service")?.map(str::to_ascii_lowercase);
+    let hdinsight = match service.as_deref() {
+        None | Some("blob") => false,
+        Some("hdinsight") => true,
+        Some("table") => {
+            if p.get("url").is_some() || p.get("container").is_some() {
+                return Err("service table takes `account` only (an account's tables)".into());
+            }
+            return navigate_az_tables(s, p);
+        }
+        Some(other) => {
+            return Err(format!(
+                "unknown `service` `{other}` for Azure Storage (expected blob, table or hdinsight)"
+            ));
+        }
+    };
     let nav = NavOptions {
         delimiter: delimiter(p)?,
         no_types: !opt_bool(p, "detect_types")?.unwrap_or(true),
     };
-    let files = |source: String, name: &str| -> Result<Vec<Value>, String> {
-        let (connectors, _) = crate::refresh::connectors(s, &["azurestorage".to_string()], false)?;
-        let opts = SourceOptions {
-            limits: Limits::default(),
-            culture: Some(culture_name(s)),
-            connectors,
-            ..SourceOptions::default()
-        };
-        let items = bicraft_data::m::navigate::file_list(&source, name, &opts, &nav)
-            .map_err(|e| crate::datasrc::describe(&e, None))?;
-        Ok(items
-            .into_iter()
-            .map(|i| {
-                let mut v = json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden});
-                if let Some(e) = i.error {
-                    v["error"] = json!(e);
-                }
-                v
-            })
-            .collect())
-    };
+    let files = |source: String, name: &str| storage_files(s, &source, name, &nav);
     // a Data Lake URL: its files, as a folder's
     if let Some(url) = opt_str(p, "url")?.map(str::trim) {
+        if hdinsight {
+            return Err("service hdinsight takes `account` (and `container`), not `url`".into());
+        }
         if p.get("account").is_some() || p.get("container").is_some() {
             return Err(
                 "give `account` (Azure Blob Storage, with an optional `container`) or `url` (Azure Data Lake \
@@ -736,14 +1154,23 @@ fn navigate_azstorage(s: &Session, p: &Value) -> Result<Value, String> {
         if container.is_empty() {
             return Err("`container` is empty: give a container's name, or leave it out to list them".into());
         }
-        let source = format!(
-            "AzureStorage.Blobs({}){{[Name={}]}}[Data]",
-            text_literal(account),
-            text_literal(container)
-        );
+        let source = if hdinsight {
+            format!(
+                "HdInsight.Files({}, {})",
+                text_literal(account),
+                text_literal(container)
+            )
+        } else {
+            format!(
+                "AzureStorage.Blobs({}){{[Name={}]}}[Data]",
+                text_literal(account),
+                text_literal(container)
+            )
+        };
         return Ok(json!({
             "kind": "azurestorage",
             "account": bicraft_azstorage::key(account),
+            "service": if hdinsight { "hdinsight" } else { "blob" },
             "container": container,
             "items": files(source, container)?,
             "truncated": false,
@@ -751,10 +1178,15 @@ fn navigate_azstorage(s: &Session, p: &Value) -> Result<Value, String> {
         }));
     }
     // an account: its containers, each item a container's files (the columns that load)
+    let function = if hdinsight {
+        "HdInsight.Containers"
+    } else {
+        "AzureStorage.Blobs"
+    };
     let connector = crate::azstorage::connector(s)?;
     let mut source = bicraft_data::connect::Connector::open(
         connector.as_ref(),
-        "AzureStorage.Blobs",
+        function,
         &[Arg::Text(account.to_string())],
     )
     .map_err(|e| e.message)?;
@@ -774,7 +1206,7 @@ fn navigate_azstorage(s: &Session, p: &Value) -> Result<Value, String> {
         .take(max)
         .map(|n| {
             let m = format!(
-                "let\n    Source = AzureStorage.Blobs({}),\n    Container = Source{{[Name={}]}}[Data],\n    \
+                "let\n    Source = {function}({}),\n    Container = Source{{[Name={}]}}[Data],\n    \
                  #\"Removed Other Columns\" = Table.SelectColumns(Container,{})\nin\n    #\"Removed Other Columns\"",
                 text_literal(account),
                 text_literal(n),
@@ -786,6 +1218,187 @@ fn navigate_azstorage(s: &Session, p: &Value) -> Result<Value, String> {
     Ok(json!({
         "kind": "azurestorage",
         "account": bicraft_azstorage::key(account),
+        "service": if hdinsight { "hdinsight" } else { "blob" },
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["azurestorage"],
+    }))
+}
+
+/// The items of a files table `source` of the Azure Storage connector, as a folder's: its file
+/// list and its CSV files appended (`navigate::file_list`).
+fn storage_files(s: &Session, source: &str, name: &str, nav: &NavOptions) -> Result<Vec<Value>, String> {
+    let (connectors, _) = crate::refresh::connectors(s, &["azurestorage".to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let items = bicraft_data::m::navigate::file_list(source, name, &opts, nav)
+        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    Ok(items
+        .into_iter()
+        .map(|i| {
+            let mut v = json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden});
+            if let Some(e) = i.error {
+                v["error"] = json!(e);
+            }
+            v
+        })
+        .collect())
+}
+
+/// `source.navigate {kind: onelake, path, delimiter?, detect_types?}`: the files under a OneLake
+/// folder (OneLake Files) as a folder's, over `OneLake.Contents(path)`, through the Azure Storage
+/// connector, whose credential for the account `onelake` is a Microsoft Entra token.
+fn navigate_onelake(s: &Session, p: &Value) -> Result<Value, String> {
+    use bicraft_data::m::sources::text_literal;
+    allow(p, &["kind", "path", "delimiter", "detect_types"])?;
+    let path = str_param(p, "path")?.trim();
+    let segments = bicraft_azstorage::onelake_path(path)?;
+    let name = segments
+        .last()
+        .ok_or("a OneLake `path` names a workspace and an item")?;
+    let nav = NavOptions {
+        delimiter: delimiter(p)?,
+        no_types: !opt_bool(p, "detect_types")?.unwrap_or(true),
+    };
+    let source = format!("{}({})", bicraft_azstorage::ONELAKE_FUNCTION, text_literal(path));
+    Ok(json!({
+        "kind": "onelake",
+        "path": path,
+        "items": storage_files(s, &source, name, &nav)?,
+        "truncated": false,
+        "allow_connectors": ["azurestorage"],
+    }))
+}
+
+/// `source.navigate {kind: amazons3, url?}`: through the Amazon S3 connector, without `url` the
+/// access key's buckets, each item a bucket's top folder,
+/// `AmazonS3.Storage(){[Name=…]}[Data]`; with a bucket or folder `url`, one item, that folder,
+/// `AmazonS3.Storage(url)`. Each item keeps the folder's loadable columns (its folders and files
+/// by name, dates and path; `Content` left out, as for an Azure Storage container).
+fn navigate_amazons3(s: &Session, p: &Value) -> Result<Value, String> {
+    use bicraft_data::connect::{RemoteQuery, RemoteValue};
+    use bicraft_data::m::sources::text_literal;
+    allow(p, &["kind", "url"])?;
+    let url = crate::amazons3::url_param(p)?;
+    let select = |of: &str| {
+        format!(
+            "Table.SelectColumns({of},{})",
+            bicraft_data::m::navigate::FOLDER_COLUMNS
+        )
+    };
+    if let Some(u) = url {
+        let l = bicraft_amazons3::location(u)?;
+        let Some(bucket) = l.bucket else {
+            return Err(
+                "this `url` names no bucket; leave `url` out to list the access key's buckets, or give a bucket's \
+                 https://<bucket>.s3.<region>.amazonaws.com[/folder/]"
+                    .into(),
+            );
+        };
+        let name = l
+            .prefix
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&bucket)
+            .to_string();
+        let m = format!(
+            "let\n    Source = {}({}),\n    #\"Removed Other Columns\" = {}\nin\n    #\"Removed Other Columns\"",
+            bicraft_amazons3::FUNCTION,
+            text_literal(u),
+            select("Source")
+        );
+        return Ok(json!({
+            "kind": "amazons3",
+            "url": bicraft_amazons3::key(Some(u)),
+            "items": [{"name": name, "kind": "Folder", "m": m, "hidden": false}],
+            "truncated": false,
+            "allow_connectors": ["amazons3"],
+        }));
+    }
+    let connector = crate::amazons3::connector(s)?;
+    let mut source =
+        bicraft_data::connect::Connector::open(connector.as_ref(), bicraft_amazons3::FUNCTION, &[])
+            .map_err(|e| e.message)?;
+    // the buckets past the Navigator's first MAX_ITEMS are counted, up to a bound
+    let max = bicraft_data::m::navigate::MAX_ITEMS;
+    let rows = source
+        .fetch(&RemoteQuery::default(), 100 * max)
+        .map_err(|e| e.message)?;
+    let truncated = rows.rows.len() > max;
+    let items: Vec<Value> = rows
+        .rows
+        .iter()
+        .filter_map(|r| match r.first() {
+            Some(RemoteValue::Text(n)) => Some(n.as_str()),
+            _ => None,
+        })
+        .take(max)
+        .map(|n| {
+            let m = format!(
+                "let\n    Source = {}(),\n    Bucket = Source{{[Name={}]}}[Data],\n    \
+                 #\"Removed Other Columns\" = {}\nin\n    #\"Removed Other Columns\"",
+                bicraft_amazons3::FUNCTION,
+                text_literal(n),
+                select("Bucket")
+            );
+            json!({"name": n, "kind": "Folder", "m": m, "hidden": false})
+        })
+        .collect();
+    Ok(json!({
+        "kind": "amazons3",
+        "url": bicraft_amazons3::SOURCE,
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["amazons3"],
+    }))
+}
+
+/// `source.navigate {kind: azurestorage, account, service: table}`: an account's tables (Azure
+/// Table Storage), each item its entities, `AzureStorage.Tables(account){[Name=…]}[Data]`
+/// (`PartitionKey`, `RowKey`, `Timestamp`, and `Content`, the record of the other properties).
+fn navigate_az_tables(s: &Session, p: &Value) -> Result<Value, String> {
+    use bicraft_data::connect::{Arg, RemoteQuery, RemoteValue};
+    use bicraft_data::m::sources::text_literal;
+    let account = crate::azstorage::account_param(p)?.trim();
+    let connector = crate::azstorage::connector(s)?;
+    let mut source = bicraft_data::connect::Connector::open(
+        connector.as_ref(),
+        "AzureStorage.Tables",
+        &[Arg::Text(account.to_string())],
+    )
+    .map_err(|e| e.message)?;
+    let max = bicraft_data::m::navigate::MAX_ITEMS;
+    let rows = source
+        .fetch(&RemoteQuery::default(), 100 * max)
+        .map_err(|e| e.message)?;
+    let truncated = rows.rows.len() > max;
+    let items: Vec<Value> = rows
+        .rows
+        .iter()
+        .filter_map(|r| match r.first() {
+            Some(RemoteValue::Text(n)) => Some(n.as_str()),
+            _ => None,
+        })
+        .take(max)
+        .map(|n| {
+            let m = format!(
+                "let\n    Source = AzureStorage.Tables({}),\n    Data = Source{{[Name={}]}}[Data]\nin\n    Data",
+                text_literal(account),
+                text_literal(n)
+            );
+            json!({"name": n, "kind": "Table", "m": m, "hidden": false})
+        })
+        .collect();
+    Ok(json!({
+        "kind": "azurestorage",
+        "account": bicraft_azstorage::key(account),
+        "service": "table",
         "items": items,
         "truncated": truncated,
         "allow_connectors": ["azurestorage"],
@@ -861,6 +1474,177 @@ fn navigate_business_central(s: &Session, p: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
+/// `source.navigate {kind: dynamics_nav, url, company}`: the OData web services a Dynamics NAV
+/// or Business Central on-premises server instance publishes for a company, through the OData
+/// connector (Basic credential only), each item's `m` the navigation query of
+/// `DynamicsNav.Contents(url, company)`; with `on_premises` (`kind: business_central_onprem`),
+/// of `Dynamics365BusinessCentralOnPremises.Contents(url, company)` (docs/formats/dynamics.md).
+fn navigate_dynamics_nav(s: &Session, p: &Value, on_premises: bool) -> Result<Value, String> {
+    allow(p, &["kind", "url", "company"])?;
+    let url = str_param(p, "url")?.trim();
+    let company = str_param(p, "company")?.trim();
+    bicraft_webdata::http::check_url(url).map_err(|e| e.message)?;
+    if url.len() > MAX_URL {
+        return Err(format!("`url` is longer than {MAX_URL} bytes"));
+    }
+    if company.is_empty() || company.len() > 1024 {
+        return Err("`company` must be 1 to 1024 bytes".into());
+    }
+    let opts = odata_listing(s)?;
+    let items = if on_premises {
+        bicraft_data::m::navigate::bc_on_premises(url, company, &opts)
+    } else {
+        bicraft_data::m::navigate::dynamics_nav(url, company, &opts)
+    }
+    .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    Ok(json!({
+        "kind": if on_premises { "business_central_onprem" } else { "dynamics_nav" },
+        "url": url,
+        "company": company,
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["odata"],
+    }))
+}
+
+/// `source.navigate {kind: intune, url, max_history_days?}`: the entity collections of the
+/// Intune Data Warehouse's OData feed through the OData connector (Microsoft Entra sign-in
+/// only), each item's `m` the navigation query of `IntuneV2.Contents(url[, [maxHistoryDays]])`
+/// (docs/formats/intune.md).
+fn navigate_intune(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["kind", "url", "max_history_days"])?;
+    let url = str_param(p, "url")?.trim();
+    bicraft_webdata::http::check_url(url).map_err(|e| e.message)?;
+    if url.len() > MAX_URL {
+        return Err(format!("`url` is longer than {MAX_URL} bytes"));
+    }
+    let days = match p.get("max_history_days") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| matches!(n, 1..=7 | 14 | 30))
+                .ok_or("`max_history_days` must be 1, 2, 3, 4, 5, 6, 7, 14 or 30")?,
+        ),
+    };
+    let items = bicraft_data::m::navigate::intune(url, days, &odata_listing(s)?)
+        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    let mut out = json!({
+        "kind": "intune",
+        "url": url,
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["odata"],
+    });
+    if let Some(d) = days {
+        out["max_history_days"] = json!(d);
+    }
+    Ok(out)
+}
+
+/// `source.navigate {kind: python | r, script, allow_connectors}`: the data frames a Python or R
+/// script leaves (docs/formats/scripts.md). The script runs in the user's own interpreter, so
+/// only when the caller names its family in `allow_connectors` (the connector refuses server
+/// mode).
+fn navigate_script(s: &Session, p: &Value, family: &str) -> Result<Value, String> {
+    allow(p, &["kind", "script", "allow_connectors"])?;
+    let (function, label) = if family == "python" {
+        ("Python.Execute", "Python")
+    } else {
+        ("R.Execute", "R")
+    };
+    let script = str_param(p, "script")?;
+    if script.trim().is_empty() || script.len() > MAX_QUERY {
+        return Err(format!("`script` must be 1 to {MAX_QUERY} bytes"));
+    }
+    let allowed = p
+        .get("allow_connectors")
+        .and_then(Value::as_array)
+        .is_some_and(|a| {
+            a.iter()
+                .any(|c| c.as_str().is_some_and(|c| c.eq_ignore_ascii_case(family)))
+        });
+    if !allowed {
+        return Err(format!(
+            "a {label} script runs in your own {label} interpreter: it runs only with allow_connectors [\"{family}\"]"
+        ));
+    }
+    let (connectors, _) = crate::refresh::connectors(s, &[family.to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let items = bicraft_data::m::navigate::script(function, script, &opts)
+        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    Ok(json!({
+        "kind": family,
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": [family],
+    }))
+}
+
+/// `source.navigate {kind: salesforce, url?, reports?, api_version?}`: a Salesforce org's
+/// queryable objects by API name (Salesforce Objects), or its reports by name (`reports`:
+/// Salesforce Reports), through the Salesforce connector, each item's `m` the navigation query of
+/// `Salesforce.Data` or `Salesforce.Reports` at the login URL (production's by default).
+fn navigate_salesforce(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["kind", "url", "reports", "api_version"])?;
+    let login = crate::salesforce::login_param(p)?;
+    let reports = opt_bool(p, "reports")?.unwrap_or(false);
+    let version = opt_str(p, "api_version")?
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if let Some(v) = version {
+        let (major, minor) = v.split_once('.').unwrap_or((v, "0"));
+        let digits = |t: &str| !t.is_empty() && t.len() <= 3 && t.bytes().all(|b| b.is_ascii_digit());
+        if !digits(major) || !digits(minor) {
+            return Err(format!(
+                "`api_version` must be a version number such as 48.0, not `{v}`"
+            ));
+        }
+    }
+    let (connectors, _) = crate::refresh::connectors(s, &["salesforce".to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let (items, stopped) = bicraft_data::m::navigate::salesforce(reports, &login, version, &opts)
+        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    Ok(json!({
+        "kind": "salesforce",
+        "url": login,
+        "reports": reports,
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["salesforce"],
+    }))
+}
+
 /// `source.navigate {kind: kusto, server, database?}`: the tables of each database of an Azure
 /// Data Explorer cluster (of `database` alone when given) through the Azure Data Explorer
 /// connector, each item's `m` the navigation query of `AzureDataExplorer.Contents` (one database)
@@ -899,6 +1683,177 @@ fn navigate_kusto(s: &Session, p: &Value) -> Result<Value, String> {
     });
     if let (Some(d), Some(o)) = (database, out.as_object_mut()) {
         o.insert("database".into(), json!(d));
+    }
+    Ok(out)
+}
+
+/// `source.navigate {kind: cosmosdb, url, database?}`: the collections of each database of an
+/// Azure Cosmos DB account (of `database` alone when given) through the Azure Cosmos DB
+/// connector, each item's `m` `DocumentDB.Contents(url, database, collection)`.
+fn navigate_cosmosdb(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["kind", "url", "server", "database"])?;
+    let url = crate::cosmosdb::url_param(p)?.trim();
+    let database = opt_str(p, "database")?.map(str::trim).filter(|d| !d.is_empty());
+    if database.is_some_and(|d| !bicraft_cosmosdb::valid_id(d)) {
+        return Err("`database` is an id of 1 to 255 characters without /, \\, ? or #".into());
+    }
+    let (connectors, _) = crate::refresh::connectors(s, &["cosmosdb".to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let (items, stopped) = bicraft_data::m::navigate::cosmosdb(url, database, &opts)
+        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    let mut out = json!({
+        "kind": "cosmosdb",
+        "url": bicraft_cosmosdb::key(url),
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["cosmosdb"],
+    });
+    if let (Some(d), Some(o)) = (database, out.as_object_mut()) {
+        o.insert("database".into(), json!(d));
+    }
+    Ok(out)
+}
+
+/// `source.navigate {kind: activedirectory, domain}`: the object categories of each domain of
+/// the Active Directory forest `domain` names, through the Active Directory connector, each
+/// item's `m` `ActiveDirectory.Domains(domain){[Name = d]}[Data]{[Name = category]}[Data]`.
+fn navigate_activedirectory(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["kind", "domain", "server"])?;
+    let domain = crate::activedirectory::domain_param(p)?.trim();
+    let (connectors, _) = crate::refresh::connectors(s, &["activedirectory".to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let (items, stopped) = bicraft_data::m::navigate::active_directory(domain, &opts)
+        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    Ok(json!({
+        "kind": "activedirectory",
+        "domain": bicraft_ldap::key(domain),
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["activedirectory"],
+    }))
+}
+
+/// `source.navigate {kind: cosmosdb_v2, url}`: the containers of each database of an Azure
+/// Cosmos DB account through the Azure Cosmos DB connector's v2 function, each item's `m` the
+/// navigation query of `CosmosDB.Contents(url)` (docs/formats/cosmosdb.md).
+fn navigate_cosmosdb_v2(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["kind", "url", "server"])?;
+    let url = crate::cosmosdb::url_param(p)?.trim();
+    let (connectors, _) = crate::refresh::connectors(s, &["cosmosdb".to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let (items, stopped) =
+        bicraft_data::m::navigate::cosmosdb_v2(url, &opts).map_err(|e| crate::datasrc::describe(&e, None))?;
+    let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    Ok(json!({
+        "kind": "cosmosdb_v2",
+        "url": bicraft_cosmosdb::key(url),
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["cosmosdb"],
+    }))
+}
+
+/// `source.navigate {kind: deltasharing, url, share?}`: the tables of each schema of each share
+/// of a Delta Sharing server (of `share` alone when given) through the Delta Sharing connector,
+/// each item's `m` the navigation query of `DeltaSharing.Contents(url)` (docs/formats/delta-sharing.md).
+fn navigate_deltasharing(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["kind", "url", "share"])?;
+    let url = crate::deltasharing::url_param(p)?;
+    let share = opt_str(p, "share")?.map(str::trim).filter(|d| !d.is_empty());
+    if share.is_some_and(|d| d.chars().count() > 255 || d.chars().any(char::is_control)) {
+        return Err("`share` must be a share name of at most 255 characters".into());
+    }
+    let (connectors, _) = crate::refresh::connectors(s, &["deltasharing".to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let (items, stopped) = bicraft_data::m::navigate::delta_sharing(url, share, &opts)
+        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    let mut out = json!({
+        "kind": "deltasharing",
+        "url": bicraft_deltasharing::key(url),
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["deltasharing"],
+    });
+    if let (Some(d), Some(o)) = (share, out.as_object_mut()) {
+        o.insert("share".into(), json!(d));
+    }
+    Ok(out)
+}
+
+/// `source.navigate {kind: fhir, url, search_query?}`: the resource types of a FHIR server (the
+/// searched type alone with a search query) through the FHIR connector, each item's `m` the
+/// navigation query of `Fhir.Contents(url, search_query)` (docs/formats/fhir.md).
+fn navigate_fhir(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["kind", "url", "search_query"])?;
+    let url = crate::fhir::url_param(p)?;
+    let search = opt_str(p, "search_query")?
+        .map(str::trim)
+        .filter(|q| !q.is_empty());
+    if let Some(q) = search {
+        bicraft_fhir::search_query(q).map_err(|m| format!("`search_query`: {m}"))?;
+    }
+    let (connectors, _) = crate::refresh::connectors(s, &["fhir".to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let (items, stopped) = bicraft_data::m::navigate::fhir(url, search, &opts)
+        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    let mut out = json!({
+        "kind": "fhir",
+        "url": bicraft_fhir::key(url),
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["fhir"],
+    });
+    if let (Some(q), Some(o)) = (search, out.as_object_mut()) {
+        o.insert("search_query".into(), json!(q));
     }
     Ok(out)
 }
@@ -1034,6 +1989,9 @@ fn navigate_url(s: &Session, p: &Value, kind: &str) -> Result<Value, String> {
             "`url` must be an http:// or https:// address of at most {MAX_URL} bytes"
         ));
     }
+    if kind == "googlesheets" {
+        bicraft_webdata::google_sheets::spreadsheet_id(url).map_err(|e| e.message)?;
+    }
     let family = if kind.starts_with("sharepoint") {
         "sharepoint"
     } else {
@@ -1058,6 +2016,8 @@ fn navigate_url(s: &Session, p: &Value, kind: &str) -> Result<Value, String> {
         bicraft_data::m::navigate::sharepoint_list(url, &opts)
     } else if kind == "hdfs" {
         bicraft_data::m::navigate::hdfs_folder(url, &opts, &nav)
+    } else if kind == "googlesheets" {
+        bicraft_data::m::navigate::google_sheets(url, &opts, &nav)
     } else {
         if p.get("delimiter").is_some() {
             return Err("an OData feed takes no `delimiter`".into());

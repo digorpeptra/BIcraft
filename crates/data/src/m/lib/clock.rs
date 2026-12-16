@@ -7,11 +7,13 @@
 //! next or the previous one, the next or previous N (which never include the current one), and the
 //! year to date (this year, on or before today). Weeks start on the culture's first day. A
 //! `datetimezone` is first moved to local time. See docs/formats/data-sources.md, "Added in G108".
+//! [`test_days`] gives the days a test keeps, from the same periods, for a source that filters
+//! dates itself (Google Analytics' report dates).
 
 use super::datetime::{clock, local_ms};
 use super::{Builtin, arg, b, conv_err, number};
 use crate::m::convert::{weekday, ymd};
-use crate::m::eval::{Interp, MS_PER_DAY, in_range};
+use crate::m::eval::{Interp, MAX_DAY, MIN_DAY, MS_PER_DAY, in_range};
 use crate::m::value::{Res, Value, expr_err};
 
 #[derive(Clone, Copy)]
@@ -46,6 +48,13 @@ macro_rules! tests {
             $(b($name, $max, $max, $f),)*
             b("DateTimeZone.ToLocal", 1, 1, to_local),
         ];
+        /// The unit and span of the clock test `name`.
+        fn test_of(name: &str) -> Option<(Unit, Span)> {
+            match name {
+                $($name => Some((Unit::$unit, Span::$span)),)*
+                _ => None,
+            }
+        }
     };
 }
 
@@ -133,18 +142,23 @@ fn period(ms: i64, unit: Unit, first_day: i64) -> i64 {
     }
 }
 
-fn is_in(interp: &mut Interp, a: &[Value], unit: Unit, span: Span) -> Res<Value> {
-    let n = match span {
+/// The count of a next or previous N test (its second argument): a whole number; a huge one
+/// reaches as far as the calendar does.
+fn count(span: Span, v: &Value) -> Res<i64> {
+    Ok(match span {
         Span::NextN | Span::PreviousN => {
-            // a whole count; a huge one reaches as far as the calendar does
-            let n = number(arg(a, 1))?;
+            let n = number(v)?;
             if n.fract() != 0.0 {
                 return expr_err(format!("The count {n} must be a whole number."));
             }
             n as i64
         }
         _ => 0,
-    };
+    })
+}
+
+fn is_in(interp: &mut Interp, a: &[Value], unit: Unit, span: Span) -> Res<Value> {
+    let n = count(span, arg(a, 1))?;
     let (Some(now), Some(offset)) = (local_ms(interp), local_offset(interp)) else {
         return clock(interp, a);
     };
@@ -166,6 +180,66 @@ fn is_in(interp: &mut Interp, a: &[Value], unit: Unit, span: Span) -> Res<Value>
     }))
 }
 
+/// The first and last days (OLE day numbers, inclusive; the first after the last: none) whose
+/// dates the clock test `name` keeps under the evaluation's clock, `count_arg` its second
+/// argument (the next and previous N only). The days are those whose period, as [`is_in`] numbers it, the test
+/// keeps, found by bisection over the date range (periods only grow with the day), so they agree
+/// with the test for every date. `None` when `name` is no clock test, the count is not a whole
+/// number (or is given to another test) or no clock was given: the test then runs, and says so.
+pub(crate) fn test_days(interp: &Interp, name: &str, count_arg: Option<&Value>) -> Option<(i64, i64)> {
+    let (unit, span) = test_of(name)?;
+    let n = match (span, count_arg) {
+        (Span::NextN | Span::PreviousN, Some(v)) => count(span, v).ok()?,
+        (Span::NextN | Span::PreviousN, None) | (_, Some(_)) => return None,
+        (_, None) => 0,
+    };
+    let (now, _) = (local_ms(interp)?, local_offset(interp)?);
+    let fd = i64::from(interp.culture.first_day);
+    let of = |unit: Unit| move |day: i64| period(day.saturating_mul(MS_PER_DAY), unit, fd);
+    let c = period(now, unit, fd);
+    let today = period(now, Unit::Day, fd);
+    // the periods kept, first and last, as `is_in` compares them
+    let (first, last) = match span {
+        Span::Current => (Some(c), Some(c)),
+        Span::Next => (c.checked_add(1), c.checked_add(1)),
+        Span::Previous => (c.checked_sub(1), c.checked_sub(1)),
+        Span::NextN => (c.checked_add(1), Some(c.saturating_add(n))),
+        Span::PreviousN => (Some(c.saturating_sub(n)), c.checked_sub(1)),
+        Span::YearToDate => {
+            let year = period(now, Unit::Year, fd);
+            let from = first_day_from(year, of(Unit::Year)).unwrap_or(MAX_DAY.saturating_add(1));
+            return Some((from, today));
+        }
+    };
+    let (Some(first), Some(last)) = (first, last) else {
+        return Some((MAX_DAY, MIN_DAY));
+    };
+    let from = first_day_from(first, of(unit)).unwrap_or(MAX_DAY.saturating_add(1));
+    let to = match last.checked_add(1) {
+        Some(after) => first_day_from(after, of(unit)).map_or(MAX_DAY, |d| d.saturating_sub(1)),
+        None => MAX_DAY,
+    };
+    Some((from, to))
+}
+
+/// The first day of the date range whose period (`of`, growing with the day) is at least
+/// `target`.
+fn first_day_from(target: i64, of: impl Fn(i64) -> i64) -> Option<i64> {
+    let (mut lo, mut hi) = (MIN_DAY, MAX_DAY);
+    if of(hi) < target {
+        return None;
+    }
+    while lo < hi {
+        let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+        if of(mid) >= target {
+            hi = mid;
+        } else {
+            lo = mid.saturating_add(1);
+        }
+    }
+    Some(lo)
+}
+
 /// `DateTimeZone.ToLocal`: the same instant in the local zone.
 fn to_local(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let Some(offset) = local_offset(interp) else {
@@ -179,5 +253,85 @@ fn to_local(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             in_range(Value::DateTimeZone(utc.saturating_add(shift), offset))
         }
         other => conv_err(other, "DateTimeZone"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SourceOptions;
+
+    /// The clock tests, with the counts a next or previous N test is given (none for the others).
+    fn date_tests() -> Vec<(&'static str, Option<f64>)> {
+        let mut out = Vec::new();
+        for b in FUNCS.iter().filter(|b| b.name.contains(".IsIn")) {
+            if b.max == 2 {
+                for n in [0.0, 1.0, 3.0, -2.0] {
+                    out.push((b.name, Some(n)));
+                }
+            } else {
+                out.push((b.name, None));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_days_of_a_test_are_the_dates_it_keeps() {
+        // local clocks around year, quarter and month ends and mid-week, at several offsets
+        let clocks: &[(i64, i32)] = &[
+            (45_427 * MS_PER_DAY + 37_800_000, 60),  // 2024-05-15 11:30 local
+            (45_291 * MS_PER_DAY + 84_600_000, 120), // 2023-12-31 23:30 UTC: 2024-01-01 local
+            (45_291 * MS_PER_DAY + 3_600_000, -300), // 2023-12-31 01:00 UTC: 2023-12-30 local
+            (45_382 * MS_PER_DAY, 0),                // 2024-03-31
+            (45_351 * MS_PER_DAY + 43_200_000, 0),   // 2024-02-29 noon
+        ];
+        for &(utc, offset) in clocks {
+            let opts = SourceOptions {
+                clock_utc_ms: Some(utc),
+                clock_local_offset_minutes: Some(offset),
+                ..SourceOptions::default()
+            };
+            let mut interp = Interp::new(&opts, Vec::new());
+            for first_day in [0, 1, 6] {
+                interp.culture.first_day = first_day;
+                let today = local_ms(&interp).unwrap().div_euclid(MS_PER_DAY);
+                for (name, n) in date_tests() {
+                    let count = n.map(|n| Value::Number(n.into()));
+                    let (first, last) = test_days(&interp, name, count.as_ref()).unwrap();
+                    let (unit, span) = test_of(name).unwrap();
+                    for day in today - 1500..=today + 1500 {
+                        let mut args = vec![Value::Date(day)];
+                        args.extend(count.clone());
+                        let kept = is_in(&mut interp, &args, unit, span).unwrap();
+                        let inside = first <= day && day <= last;
+                        assert!(
+                            matches!(kept, Value::Logical(k) if k == inside),
+                            "{name}({day}, {n:?}) at {utc}{offset:+}, first day {first_day}: days {first}..={last}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_test_without_a_clock_or_a_whole_count_has_no_days() {
+        let interp = Interp::new(&SourceOptions::default(), Vec::new());
+        assert_eq!(test_days(&interp, "Date.IsInCurrentDay", None), None);
+        let opts = SourceOptions {
+            clock_utc_ms: Some(45_427 * MS_PER_DAY),
+            clock_local_offset_minutes: Some(0),
+            ..SourceOptions::default()
+        };
+        let interp = Interp::new(&opts, Vec::new());
+        let n = |x: f64| Value::Number(x.into());
+        assert_eq!(test_days(&interp, "Date.IsInNextNDays", Some(&n(1.5))), None);
+        assert_eq!(test_days(&interp, "Date.IsInNextNDays", None), None);
+        assert_eq!(test_days(&interp, "Date.IsInCurrentDay", Some(&n(1.0))), None);
+        assert_eq!(test_days(&interp, "DateTimeZone.ToLocal", None), None);
+        // a huge count reaches the end of the date range
+        let (first, last) = test_days(&interp, "Date.IsInNextNYears", Some(&n(1e300))).unwrap();
+        assert_eq!((first, last), (45_658, MAX_DAY));
     }
 }

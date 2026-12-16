@@ -1142,3 +1142,271 @@ fn the_report_can_cross_filter_by_default() {
         assert!(s.execute("report.settings", &bad).is_err(), "{bad}");
     }
 }
+
+/// Sets `selection.strictSingleSelect` on visual `visual` (single select, as Desktop writes it).
+fn set_strict_single(s: &mut Session, visual: &str) {
+    let name = visual.to_string();
+    edit(s, |r| {
+        for p in &mut r.pages {
+            for v in &mut p.visuals {
+                if v.name == name {
+                    let o = v.visual_extra.entry("objects".to_string()).or_insert(json!({}));
+                    o["selection"] = json!([{"properties": {"strictSingleSelect": {"expr": {"Literal": {"Value": "true"}}}}}]);
+                }
+            }
+        }
+    });
+}
+
+/// Stores `Product[Category] = value` as visual `visual`'s selection (what Desktop saves).
+fn store_category(s: &mut Session, visual: &str, value: &str) {
+    let (name, value) = (visual.to_string(), value.to_string());
+    edit(s, |r| {
+        for p in &mut r.pages {
+            for v in &mut p.visuals {
+                if v.name == name {
+                    let f = json!({"Version": 2, "From": [{"Name": "p", "Entity": "Product", "Type": 0}],
+                        "Where": [{"Condition": {"In": {"Expressions": [{"Column": {"Expression": {"SourceRef": {"Source": "p"}}, "Property": "Category"}}],
+                                                         "Values": [[{"Literal": {"Value": format!("'{value}'")}}]]}}}]});
+                    let o = v.visual_extra.entry("objects".to_string()).or_insert(json!({}));
+                    o["general"] = json!([{"properties": {"filter": {"filter": f}}}]);
+                }
+            }
+        }
+    });
+}
+
+/// The number of rows `visual.export_data` writes for visual `visual`.
+fn exported_rows(s: &mut Session, visual: &str) -> u64 {
+    let r = run(
+        s,
+        "visual.export_data",
+        json!({"visual": visual, "format": "csv"}),
+    );
+    r["rows"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no row count in {r}"))
+}
+
+/// Desktop 2.161.732.0 (docs/render.md, "Titles, line width, action buttons and single select"):
+/// a single-select slicer with nothing selected selects its first item, and the page's other
+/// visuals show only that item's rows, in the snapshot and in the export alike. A multi-select
+/// slicer with nothing selected filters nothing; a reader's click replaces the item; the report
+/// is never written.
+#[test]
+fn single_select_with_nothing_selected_filters_the_page_by_its_first_item() {
+    let mut s = shop();
+    let main = page_name(&s, "Main");
+    let slicer = add_visual(
+        &mut s,
+        "Main",
+        "slicer",
+        json!([{"role": "Values", "field": "Product[Category]"}]),
+    );
+    let card = add_visual(
+        &mut s,
+        "Main",
+        "card",
+        json!([{"role": "Values", "field": "[Total]"}]),
+    );
+    let table = add_visual(
+        &mut s,
+        "Main",
+        "tableEx",
+        json!([{"role": "Values", "field": "Sales[Product]"}, {"role": "Values", "field": "[Total]"}]),
+    );
+    // multi select with nothing selected: nothing is filtered
+    let snap = s.snapshot();
+    assert_eq!(rows_of(&snap, &card), vec![json!([1162.5])]);
+    let all_rows = rows_of(&snap, &table).len();
+    let all_exported = exported_rows(&mut s, &table);
+    assert!(visual_json(&snap, &slicer)["slicer"]["selected"].is_null());
+
+    set_strict_single(&mut s, &slicer);
+    let stored = s.report.clone();
+    let snap = s.snapshot();
+    let items = rows_of(&snap, &slicer);
+    assert!(items.len() >= 2, "{items:?}");
+    let first = items[0][0].clone();
+    let second = items[1][0].clone();
+    // the slicer shows its first item selected, and still lists every item
+    assert_eq!(visual_json(&snap, &slicer)["slicer"]["selected"], json!([first]));
+    // the other visuals show only that item's rows
+    let total_v = rows_of(&snap, &card)[0][0].clone();
+    let total = total_v.as_f64().unwrap();
+    assert!(total < 1162.5, "{total}");
+    let shown = rows_of(&snap, &table).len();
+    assert!(shown < all_rows, "{shown} of {all_rows}");
+    // the export agrees with what the table shows
+    let exported = exported_rows(&mut s, &table);
+    assert!(exported < all_exported, "{exported} of {all_exported}");
+    // the same rows as a reader's click on that item
+    act(
+        &mut s,
+        json!({"action": "slicer_toggle", "page": main, "visual": slicer, "value": first}),
+    );
+    assert_eq!(rows(&s, &card), vec![json!([total_v])]);
+    // a click on another item replaces it
+    act(
+        &mut s,
+        json!({"action": "slicer_toggle", "page": main, "visual": slicer, "value": second}),
+    );
+    let snap = s.snapshot();
+    assert_eq!(visual_json(&snap, &slicer)["slicer"]["selected"], json!([second]));
+    assert_ne!(rows_of(&snap, &card), vec![json!([total_v])]);
+    // cleared, or after a reset and on every later snapshot, the first item comes back
+    act(
+        &mut s,
+        json!({"action": "slicer_clear", "page": main, "visual": slicer}),
+    );
+    assert_eq!(rows(&s, &card), vec![json!([total_v])]);
+    act(&mut s, json!({"action": "reset"}));
+    for _ in 0..2 {
+        let snap = s.snapshot();
+        assert_eq!(rows_of(&snap, &card), vec![json!([total_v])]);
+        assert_eq!(visual_json(&snap, &slicer)["slicer"]["selected"], json!([first]));
+    }
+    // a viewing state: the report is not written
+    assert_eq!(s.report, stored);
+}
+
+/// A selection saved in the file wins over single select's first item.
+#[test]
+fn a_saved_selection_wins_over_single_selects_first_item() {
+    let mut s = shop();
+    let slicer = add_visual(
+        &mut s,
+        "Main",
+        "slicer",
+        json!([{"role": "Values", "field": "Product[Category]"}]),
+    );
+    let card = add_visual(
+        &mut s,
+        "Main",
+        "card",
+        json!([{"role": "Values", "field": "[Total]"}]),
+    );
+    set_strict_single(&mut s, &slicer);
+    let items = rows(&s, &slicer);
+    let first_total = rows(&s, &card);
+    // the saved item is not the first one
+    let saved = items
+        .iter()
+        .filter_map(|r| r[0].as_str())
+        .find(|x| Some(*x) != items[0][0].as_str())
+        .unwrap()
+        .to_string();
+    store_category(&mut s, &slicer, &saved);
+    let snap = s.snapshot();
+    assert_eq!(visual_json(&snap, &slicer)["slicer"]["selected"], json!([saved]));
+    let want = if saved == "Wheels" { 1150.5 } else { 5.0 };
+    assert_eq!(rows_of(&snap, &card), vec![json!([want])]);
+    assert_ne!(rows_of(&snap, &card), first_total);
+}
+
+/// A single-select slicer that shows no item filters nothing.
+#[test]
+fn a_single_select_slicer_without_items_filters_nothing() {
+    let mut s = shop();
+    for (id, p) in [
+        (
+            "table.add",
+            json!({"name": "Empty", "partition": {"source_type": "m", "expression": r#"#table({"X"}, {})"#}}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Empty", "name": "X", "data_type": "string"}),
+        ),
+    ] {
+        run(&mut s, id, p);
+    }
+    let slicer = add_visual(
+        &mut s,
+        "Main",
+        "slicer",
+        json!([{"role": "Values", "field": "Empty[X]"}]),
+    );
+    let card = add_visual(
+        &mut s,
+        "Main",
+        "card",
+        json!([{"role": "Values", "field": "[Total]"}]),
+    );
+    set_strict_single(&mut s, &slicer);
+    let snap = s.snapshot();
+    assert_eq!(rows_of(&snap, &card), vec![json!([1162.5])]);
+    assert!(visual_json(&snap, &slicer)["slicer"]["selected"].is_null());
+}
+
+/// The renderer draws single select's first item selected, in the list, drop-down and tile
+/// styles: the page looks as it does when the file saves that item as the selection.
+#[test]
+fn single_selects_first_item_is_drawn_selected() {
+    use std::collections::HashMap;
+    let render = |s: &Session, page: usize| {
+        let fonts = bicraft_render::FontBook::bundled_only();
+        let o = bicraft_render::RenderOptions {
+            system_fonts: false,
+            ..bicraft_render::RenderOptions::default()
+        };
+        bicraft_render::render_page(
+            &s.snapshot(),
+            page,
+            &HashMap::<String, Vec<u8>>::new(),
+            &fonts,
+            &o,
+        )
+        .unwrap()
+        .png
+    };
+    let mut not_drawn = Vec::new();
+    for style in ["list", "dropdown", "tile"] {
+        let mut s = shop();
+        let main = page_name(&s, "Main");
+        let page = s
+            .report
+            .as_ref()
+            .unwrap()
+            .pages
+            .iter()
+            .position(|p| p.name == main)
+            .unwrap();
+        let visual_type = if style == "tile" {
+            "advancedSlicerVisual"
+        } else {
+            "slicer"
+        };
+        let slicer = add_visual(
+            &mut s,
+            "Main",
+            visual_type,
+            json!([{"role": "Values", "field": "Product[Category]"}]),
+        );
+        if style == "dropdown" {
+            let name = slicer.clone();
+            edit(&mut s, |r| {
+                for p in &mut r.pages {
+                    for v in &mut p.visuals {
+                        if v.name == name {
+                            let o = v.visual_extra.entry("objects".to_string()).or_insert(json!({}));
+                            o["data"] = json!([{"properties": {"mode": {"expr": {"Literal": {"Value": "'Dropdown'"}}}}}]);
+                        }
+                    }
+                }
+            });
+        }
+        set_strict_single(&mut s, &slicer);
+        assert_eq!(visual_json(&s.snapshot(), &slicer)["slicer"]["mode"], style);
+        let first = rows(&s, &slicer)[0][0].as_str().unwrap().to_string();
+        let automatic = render(&s, page);
+        store_category(&mut s, &slicer, &first);
+        let saved = render(&s, page);
+        if automatic != saved {
+            not_drawn.push(style);
+        }
+    }
+    assert!(
+        not_drawn.is_empty(),
+        "the first item is not drawn selected: {not_drawn:?}"
+    );
+}

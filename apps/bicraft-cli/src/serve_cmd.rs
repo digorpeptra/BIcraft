@@ -74,6 +74,11 @@ pub(crate) struct AuthFlags {
     pub reader_grants: Vec<String>,
     /// `--owner-grant`: editors who also manage the workspace's browser logins.
     pub owner_grants: Vec<String>,
+    /// `--embed-origin ORIGIN`, repeatable: the sites allowed to frame the embed page
+    /// (docs/embedding.md).
+    pub embed_origins: Vec<String>,
+    /// `--embed-secret-file FILE`: the secret embed tokens are signed with.
+    pub embed_secret_file: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -505,6 +510,8 @@ pub(crate) fn auth_flag<'a>(
         "--grant" => auth.grants.push(value(it, flag)?.to_string()),
         "--reader-grant" => auth.reader_grants.push(value(it, flag)?.to_string()),
         "--owner-grant" => auth.owner_grants.push(value(it, flag)?.to_string()),
+        "--embed-origin" => auth.embed_origins.push(value(it, flag)?.to_string()),
+        "--embed-secret-file" => auth.embed_secret_file = Some(PathBuf::from(value(it, flag)?)),
         _ => return Ok(false),
     }
     Ok(true)
@@ -622,6 +629,29 @@ pub(crate) fn auth_config(
         for g in grants {
             c.acl.grants.push(Grant::parse_text_as(&g, access)?);
         }
+    }
+    // embedding (docs/embedding.md): the framing origins and the embed tokens' secret
+    let mut origins = env_list(env, "BICRAFT_EMBED_ORIGINS");
+    origins.extend(flags.embed_origins.iter().cloned());
+    for o in origins {
+        let o = bicraft_auth::check_embed_origin(&o)?;
+        if !c.embed_origins.contains(&o) {
+            c.embed_origins.push(o);
+        }
+    }
+    let secret = flags.embed_secret_file.clone().or_else(|| {
+        env("BICRAFT_EMBED_SECRET_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(f) = secret {
+        c.embed_key = Some(bicraft_auth::embed::EmbedKey::from_file(&f)?);
+    }
+    if (!c.embed_origins.is_empty() || c.embed_key.is_some()) && !c.any_mode() {
+        return Err(
+            "--embed-origin and --embed-secret-file need an authentication mode (docs/embedding.md: an owner issues the embed tokens)"
+                .into(),
+        );
     }
     if !c.any_mode() && c.acl.grants.is_empty() && file.is_none() {
         if c.public_url.is_some() {
@@ -949,6 +979,21 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
              or autosave), so other read-only servers may serve the same folder",
         );
     }
+    if let Some(a) = &auth
+        && (a.embed_key().is_some() || !a.embed_origins().is_empty())
+    {
+        // counts only: never the secret
+        say(
+            format,
+            "info",
+            "start",
+            &format!(
+                "bicraft serve: embedding: the embed page /w/<id>/view/embed/ may be framed by {} origin(s); embed tokens {}",
+                a.embed_origins().len(),
+                if a.embed_key().is_some() { "on" } else { "off" }
+            ),
+        );
+    }
     if let Some(d) = &o.viewer_logins_dir {
         say(
             format,
@@ -1119,13 +1164,89 @@ fn drain_summary(r: &DrainReport) -> String {
     s
 }
 
+/// The arguments of `serve token embed --secret-file F --workspace W --file PATH [--ttl SECS]
+/// [--role R]... [--user U]`: the secret's file and the token's contents.
+fn embed_request(args: &[String]) -> Result<(PathBuf, bicraft_auth::embed::EmbedRequest), Failure> {
+    let (mut secret, mut workspace, mut file, mut ttl, mut user) = (None, None, None, None, None);
+    let mut roles = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let flag = a.as_str();
+        match flag {
+            "--secret-file" => secret = Some(PathBuf::from(value(&mut it, flag)?)),
+            "--workspace" => workspace = Some(value(&mut it, flag)?.to_string()),
+            "--file" => file = Some(value(&mut it, flag)?.to_string()),
+            "--ttl" => {
+                let v = value(&mut it, flag)?;
+                ttl = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| usage(format!("--ttl needs seconds, not `{v}`")))?,
+                );
+            }
+            "--role" => roles.push(value(&mut it, flag)?.to_string()),
+            "--user" => user = Some(value(&mut it, flag)?.to_string()),
+            other => return Err(usage(format!("serve token embed: unexpected argument `{other}`"))),
+        }
+    }
+    let need = |what: &str| usage(format!("serve token embed needs {what}"));
+    let request = bicraft_auth::embed::EmbedRequest {
+        workspace: workspace.ok_or_else(|| need("--workspace ID"))?,
+        file: file.ok_or_else(|| need("--file PATH (workspace-relative)"))?,
+        roles,
+        user,
+        ttl_secs: ttl.unwrap_or(bicraft_auth::embed::DEFAULT_TTL_SECS),
+    };
+    let secret = secret
+        .or_else(|| std::env::var_os("BICRAFT_EMBED_SECRET_FILE").map(PathBuf::from))
+        .ok_or_else(|| need("--secret-file FILE (or BICRAFT_EMBED_SECRET_FILE)"))?;
+    bicraft_auth::embed::check_request(&request).map_err(|e| usage(format!("serve token embed: {e}")))?;
+    Ok((secret, request))
+}
+
 /// `bicraft-cli serve token create --name N [--role R]... [--group G]...` and
 /// `bicraft-cli serve token hash --name N` (the token on stdin).
 fn token(args: &[String]) -> Result<u8, Failure> {
     let (sub, rest) = match args.split_first() {
         Some((s, r)) => (s.as_str(), r),
-        None => return Err(usage("serve token needs `create` or `hash`")),
+        None => {
+            return Err(usage(
+                "serve token needs `create`, `hash`, `embed` or `embed-secret`",
+            ));
+        }
     };
+    match sub {
+        "embed" => {
+            let (secret, request) = embed_request(rest)?;
+            let key = bicraft_auth::embed::EmbedKey::from_file(&secret)
+                .map_err(|e| (USAGE_ERROR, format!("serve token embed: {e}")))?;
+            let (token, expires) = bicraft_auth::embed::issue(&key, &request)
+                .map_err(|e| (USAGE_ERROR, format!("serve token embed: {e}")))?;
+            // printed once on stdout, stored nowhere
+            println!("{token}");
+            eprintln!(
+                "An embed token for {} in workspace {}, valid until {expires} (Unix time): put it in the \
+                 embed page's URL fragment (#token=…), never in its query (docs/embedding.md).",
+                request.file, request.workspace
+            );
+            return Ok(OK);
+        }
+        "embed-secret" => {
+            if let Some(other) = rest.first() {
+                return Err(usage(format!(
+                    "serve token embed-secret: unexpected argument `{other}`"
+                )));
+            }
+            let s = bicraft_auth::embed::EmbedKey::generate_secret()
+                .map_err(|e| (1, format!("serve token: {e}")))?;
+            println!("{s}");
+            eprintln!(
+                "Write it to a file readable by the server only and pass --embed-secret-file FILE; a new \
+                 secret ends every embed token signed with the old one."
+            );
+            return Ok(OK);
+        }
+        _ => {}
+    }
     let mut name = None;
     let (mut roles, mut groups) = (Vec::new(), Vec::new());
     let mut it = rest.iter();
@@ -1519,6 +1640,103 @@ mod tests {
             let e = auth_config(&o.auth, &none).unwrap_err();
             assert!(e.contains(why), "{e}");
         }
+    }
+
+    #[test]
+    fn embedding_settings_from_flags_and_environment() {
+        let dir = std::env::temp_dir().join(format!("bicraft-embed-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (good, short) = (dir.join("good.secret"), dir.join("short.secret"));
+        std::fs::write(&good, format!("{}\n", "ab".repeat(32))).unwrap();
+        std::fs::write(&short, "too short").unwrap();
+        let mode = ["--root", "r", "--trusted-proxy", "10.0.0.0/8"];
+        let with = |extra: &[&str]| {
+            let mut a = mode.to_vec();
+            a.extend(extra);
+            parse(&args(&a)).unwrap()
+        };
+        // origins from the flags and the variable, checked, lowercased and listed once; the
+        // secret from the variable
+        let o = with(&["--embed-origin", "https://Intranet.example.com/"]);
+        let vars = [
+            (
+                "BICRAFT_EMBED_ORIGINS",
+                "https://intranet.example.com, http://localhost:8080",
+            ),
+            ("BICRAFT_EMBED_SECRET_FILE", good.to_str().unwrap()),
+        ];
+        let env = env_of(&vars);
+        let c = auth_config(&o.auth, &env).unwrap().unwrap();
+        assert_eq!(
+            c.embed_origins,
+            ["https://intranet.example.com", "http://localhost:8080"]
+        );
+        assert!(c.embed_key.is_some());
+        // refused: a wildcard, a path, a secret too short, embedding without an authentication mode
+        let none = env_of(&[]);
+        for (extra, why) in [
+            (vec!["--embed-origin", "*"], "embed origin"),
+            (vec!["--embed-origin", "https://*.example.com"], "embed origin"),
+            (
+                vec!["--embed-origin", "https://a.example.com/app"],
+                "embed origin",
+            ),
+            (vec!["--embed-secret-file", short.to_str().unwrap()], "32"),
+        ] {
+            let e = auth_config(&with(&extra).auth, &none).unwrap_err();
+            assert!(e.contains(why), "{extra:?}: {e}");
+        }
+        let alone = parse(&args(&["--root", "r", "--embed-origin", "https://a.example.com"])).unwrap();
+        let e = auth_config(&alone.auth, &none).unwrap_err();
+        assert!(e.contains("authentication mode"), "{e}");
+        // `serve token embed`: the token's contents, checked before anything is signed
+        let secret = good.to_str().unwrap();
+        let (file, r) = embed_request(&args(&[
+            "--secret-file",
+            secret,
+            "--workspace",
+            "sales",
+            "--file",
+            "reports/sales.pbip",
+            "--role",
+            "East",
+            "--user",
+            "ana@example.com",
+        ]))
+        .unwrap();
+        assert_eq!(file, good);
+        assert_eq!(
+            (r.workspace.as_str(), r.file.as_str()),
+            ("sales", "reports/sales.pbip")
+        );
+        assert_eq!(r.ttl_secs, bicraft_auth::embed::DEFAULT_TTL_SECS);
+        for bad in [
+            vec!["--secret-file", secret, "--file", "a.pbip"],
+            vec![
+                "--secret-file",
+                secret,
+                "--workspace",
+                "w",
+                "--file",
+                "a.pbip",
+                "--ttl",
+                "999999",
+            ],
+            vec!["--secret-file", secret, "--workspace", "w", "--file", "../a.pbip"],
+            vec![
+                "--secret-file",
+                secret,
+                "--workspace",
+                "w",
+                "--file",
+                "a.pbip",
+                "--user",
+                "u",
+            ],
+        ] {
+            assert!(embed_request(&args(&bad)).is_err(), "{bad:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

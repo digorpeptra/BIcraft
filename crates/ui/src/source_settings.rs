@@ -3,9 +3,15 @@
 //! sources and those the session holds a setting for, each with its credential kind and privacy
 //! level, both as an icon and a word. Edit Permissions opens a source's credential (web sources:
 //! anonymous, basic, Web API key, bearer token; SQL Server: a login or Windows authentication; PostgreSQL: a user and password;
-//! Snowflake and Databricks: an access token) and privacy level; OK runs `source.credentials` and `source.privacy`, Clear Permissions runs
+//! Snowflake and Databricks: an access token; an Azure Storage account: its kind, shown, and an
+//! account key, an organizational account's token, a shared access signature or anonymous access;
+//! an Azure Cosmos DB account: its key; Azure Resource Graph: an access token; an Amazon Athena
+//! DSN: an AWS access key; a Delta Sharing server: a bearer token; an OpenSearch cluster:
+//! anonymous access, a user name and password or an AWS access key; an Elasticsearch cluster:
+//! anonymous access or a user name and password)
+//! and privacy level; OK runs `source.credentials` and `source.privacy`, Clear Permissions runs
 //! `source.credentials {clear}` (or `source.sign_out`) and `source.privacy {clear}`, then the list is
-//! read again. Sign in… signs a web or SQL Server source in with an organizational account
+//! read again. Sign in… signs a web, SQL Server, Azure Data Explorer, Azure Storage or Azure Resource Graph source in with an organizational account
 //! (`source.sign_in`: the browser opens on the answer's page, or the device code is shown), the
 //! list is read again every second while the sign-in is pending; Sign out runs `source.sign_out`.
 //! Secrets are emptied from the form once sent. Privacy levels are the user's, never saved with
@@ -18,7 +24,7 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::actions::Call;
 use crate::app::{Then, clip};
-use crate::get_data::{Secret, WebAuth, WebMethod};
+use crate::get_data::{SearchAuth, Secret, StorageAuth, WebAuth, WebMethod};
 use crate::i18n::Lang;
 use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens};
@@ -103,8 +109,17 @@ pub struct Edit {
     /// A SQL Server login, or a Windows account (DOMAIN\user).
     pub sql_user: String,
     pub sql_password: Secret,
-    /// A Snowflake or Databricks access token.
+    /// A Snowflake or Databricks access token; an Azure Storage account's key, token or shared
+    /// access signature.
     pub token: Secret,
+    /// How an Azure Storage account authenticates.
+    pub storage_auth: StorageAuth,
+    /// How an OpenSearch cluster signs in.
+    pub search_auth: SearchAuth,
+    /// An AWS session token (Amazon Athena, OpenSearch).
+    pub session_token: Secret,
+    /// The AWS region an OpenSearch key signs for; empty: the one the host names.
+    pub region: String,
     /// The level picked (`None`: not set).
     pub privacy: Option<&'static str>,
 }
@@ -121,6 +136,9 @@ pub struct SignInForm {
     pub tenant: String,
     /// The authority; empty: the environment's, else Microsoft Entra's public cloud.
     pub authority: String,
+    /// The loopback port of the redirect (a Salesforce connected app's callback URL); empty: any
+    /// free port.
+    pub redirect_port: String,
     pub remember: bool,
 }
 
@@ -270,6 +288,19 @@ pub fn credential_text(c: Option<&str>, l: Lang) -> &'static str {
     }
 }
 
+/// A row's credential kind in the window's language: an Azure Storage account's own kinds (its
+/// account key, its shared access signature), else [`credential_text`].
+pub fn row_credential_text(r: &Row, l: Lang) -> &'static str {
+    match (r.kind.as_str(), r.credential.as_deref()) {
+        ("azurestorage" | "cosmosdb", Some("key")) => StorageAuth::Key.text(l),
+        ("azurestorage", Some("sas")) => StorageAuth::Sas.text(l),
+        ("amazons3" | "amazonathena", Some("key")) | ("opensearch", Some("aws_sigv4")) => {
+            SearchAuth::Aws.text(l)
+        }
+        (_, c) => credential_text(c, l),
+    }
+}
+
 /// A privacy level in the window's language.
 pub fn privacy_text(p: Option<&str>, l: Lang) -> &'static str {
     match p {
@@ -292,11 +323,23 @@ fn kind_text(kind: &str, l: Lang) -> &'static str {
         "vertica" => "Vertica",
         "clickhouse" => "ClickHouse",
         "kusto" => "Azure Data Explorer",
+        "azurestorage" => "Azure Storage",
+        "cosmosdb" => "Azure Cosmos DB",
+        "resourcegraph" => "Azure Resource Graph",
+        "amazons3" => "Amazon S3",
+        "amazonathena" => "Amazon Athena",
+        "deltasharing" => "Delta Sharing",
+        "fhir" => "FHIR",
+        "analysisservices" => "Analysis Services",
         "db2" => "Db2",
         "informix" => "Informix",
         "saphana" => "SAP HANA",
         "exasol" => "Exasol",
+        "netezza" => "IBM Netezza",
+        "oracle" => "Oracle",
         "starburst" => "Starburst",
+        "opensearch" => "OpenSearch",
+        "elasticsearch" => "Elasticsearch",
         "spark" => "Spark",
         "impala" => "Impala",
         "hivellap" => "Hive LLAP",
@@ -304,6 +347,9 @@ fn kind_text(kind: &str, l: Lang) -> &'static str {
         "snowflake" => "Snowflake",
         "databricks" => "Databricks",
         "bigquery" => "Google BigQuery",
+        "googlesheets" => "Google Sheets",
+        "googleanalytics" => "Google Analytics",
+        "salesforce" => "Salesforce",
         _ => l.t("File", "Fichier"),
     }
 }
@@ -313,8 +359,11 @@ fn kind_icon(kind: &str) -> Icon {
         "web" => Icon::Language,
         "sqlserver" => Icon::Server,
         "postgresql" | "mysql" | "mariadb" | "vertica" | "db2" | "informix" | "saphana" | "clickhouse"
-        | "exasol" | "starburst" | "spark" | "impala" | "hivellap" | "azurehivellap" | "snowflake"
-        | "databricks" | "kusto" | "bigquery" => Icon::Server,
+        | "exasol" | "netezza" | "oracle" | "starburst" | "opensearch" | "elasticsearch" | "spark"
+        | "impala" | "hivellap" | "azurehivellap" | "snowflake" | "databricks" | "kusto"
+        | "analysisservices" | "bigquery" | "googlesheets" | "googleanalytics" | "salesforce"
+        | "cosmosdb" | "resourcegraph" | "amazonathena" | "deltasharing" | "fhir" => Icon::Server,
+        "azurestorage" | "amazons3" => Icon::Folder,
         _ => Icon::File,
     }
 }
@@ -329,9 +378,12 @@ enum Act {
     SignOut(usize),
 }
 
-/// Whether a row's source can sign in with an organizational account.
+/// Whether a row's source can sign in with an organizational account or a Salesforce account.
 fn can_sign_in(r: &Row) -> bool {
-    matches!(r.kind.as_str(), "web" | "sqlserver" | "kusto")
+    matches!(
+        r.kind.as_str(),
+        "web" | "sqlserver" | "kusto" | "azurestorage" | "salesforce" | "resourcegraph"
+    )
 }
 
 /// Whether a row's source has a sign-in to sign out of.
@@ -402,6 +454,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         client_id: last.as_ref().map(|f| f.client_id.clone()).unwrap_or_default(),
                         tenant: last.as_ref().map(|f| f.tenant.clone()).unwrap_or_default(),
                         authority: last.as_ref().map(|f| f.authority.clone()).unwrap_or_default(),
+                        redirect_port: last.as_ref().map(|f| f.redirect_port.clone()).unwrap_or_default(),
                         remember: last.as_ref().is_none_or(|f| f.remember),
                     });
                 }
@@ -417,6 +470,10 @@ fn source_params(r: &Row) -> Value {
     match r.kind.as_str() {
         "sqlserver" => json!({"kind": "sqlserver", "server": r.source}),
         "kusto" => json!({"kind": "kusto", "server": r.source}),
+        "azurestorage" => json!({"kind": "azurestorage", "account": r.source}),
+        "salesforce" => json!({"kind": "salesforce", "url": r.source}),
+        // one source per session: the call names none
+        "resourcegraph" => json!({"kind": "resourcegraph"}),
         _ => json!({"kind": "web", "url": r.source}),
     }
 }
@@ -431,16 +488,31 @@ fn sign_in(app: &mut App) {
         return;
     };
     let mut p = source_params(&r);
-    p["flow"] = json!(if f.device { "device" } else { "browser" });
+    let salesforce = r.kind == "salesforce";
+    p["flow"] = json!(if f.device && !salesforce {
+        "device"
+    } else {
+        "browser"
+    });
     p["remember"] = json!(f.remember);
-    for (k, v) in [
-        ("client_id", &f.client_id),
-        ("tenant", &f.tenant),
-        ("authority", &f.authority),
-    ] {
+    let entra: &[(&str, &String)] = if salesforce {
+        &[("client_id", &f.client_id)]
+    } else {
+        &[
+            ("client_id", &f.client_id),
+            ("tenant", &f.tenant),
+            ("authority", &f.authority),
+        ]
+    };
+    for (k, v) in entra {
         if !v.trim().is_empty() {
-            p[k] = json!(v.trim());
+            p[*k] = json!(v.trim());
         }
+    }
+    // a port that is not a number goes as typed: the command says why it is refused
+    if salesforce && !f.redirect_port.trim().is_empty() {
+        let port = f.redirect_port.trim();
+        p["redirect_port"] = port.parse::<u64>().map_or_else(|_| json!(port), |n| json!(n));
     }
     // the form closes; its settings stay for the next Sign in…
     d.last_sign_in = Some(f);
@@ -532,7 +604,7 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, acts: &mut Vec<Act>, c
                             if r.credential.is_some() {
                                 icons::paint(ui.painter(), rect, Icon::Lock, t.text, false);
                             }
-                            ui.label(credential_text(r.credential.as_deref(), l));
+                            ui.label(row_credential_text(r, l));
                         });
                         ui.label(privacy_text(r.privacy.as_deref(), l));
                         ui.end_row();
@@ -684,8 +756,70 @@ fn sign_in_status(ui: &mut Ui, s: &SignInRow, opened: Option<&str>, l: Lang, t: 
 }
 
 /// Sign in…: the flow, the application registered in the tenant, the tenant, remember.
+/// The sign-in form of a Salesforce org: the connected app's consumer key and its callback port.
+fn salesforce_sign_in_ui(ui: &mut Ui, f: &mut SignInForm, l: Lang, t: &Tokens) {
+    ui.label(RichText::new(l.t("Salesforce account", "Compte Salesforce")).font(theme::bold(13.0)));
+    for (label, hint, value) in [
+        (
+            l.t("Consumer key", "Clé du consommateur"),
+            l.t(
+                "Empty: BICRAFT_SALESFORCE_CLIENT_ID. The consumer key of the connected app your org created for BIcraft (OAuth, PKCE, no secret).",
+                "Vide : BICRAFT_SALESFORCE_CLIENT_ID. La clé du consommateur de l'application connectée que votre organisation a créée pour BIcraft (OAuth, PKCE, sans secret).",
+            ),
+            &mut f.client_id,
+        ),
+        (
+            l.t("Callback port", "Port de rappel"),
+            l.t(
+                "The port of the app's callback URL http://localhost:<port>/. Empty: any free port.",
+                "Le port de l'URL de rappel de l'application, http://localhost:<port>/. Vide : un port libre.",
+            ),
+            &mut f.redirect_port,
+        ),
+    ] {
+        ui.horizontal(|ui| {
+            let lb = ui.add_sized([110.0, 20.0], egui::Label::new(label));
+            ui.add(egui::TextEdit::singleline(value).char_limit(512).desired_width(330.0))
+                .labelled_by(lb.id)
+                .on_hover_text(hint);
+        });
+    }
+    ui.label(
+        RichText::new(l.t(
+            "The sign-in opens in the browser; BIcraft keeps the refresh token to renew the access token.",
+            "La connexion s'ouvre dans le navigateur ; BIcraft garde le jeton d'actualisation pour renouveler le jeton d'accès.",
+        ))
+        .color(t.text_dim),
+    );
+}
+
 fn sign_in_ui(ui: &mut Ui, f: &mut SignInForm, r: &Row, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     ui.label(RichText::new(clip(&r.source, 100)).font(theme::bold(14.0)));
+    if r.kind == "salesforce" {
+        salesforce_sign_in_ui(ui, f, l, t);
+    } else {
+        entra_sign_in_ui(ui, f, l);
+    }
+    ui.checkbox(
+        &mut f.remember,
+        l.t(
+            "Stay signed in (kept in this computer's credential store)",
+            "Rester connecté (gardé dans le magasin d'identifiants de cet ordinateur)",
+        ),
+    );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if widgets::primary(ui, l.t("Sign in", "Se connecter"), true, "").clicked() {
+            acts.push(Act::SignInGo);
+        }
+        if ui.button(l.t("Cancel", "Annuler")).clicked() {
+            acts.push(Act::Cancel);
+        }
+    });
+}
+
+/// The sign-in form of an organizational account (Microsoft Entra ID).
+fn entra_sign_in_ui(ui: &mut Ui, f: &mut SignInForm, l: Lang) {
     ui.label(RichText::new(l.t("Organizational account", "Compte professionnel")).font(theme::bold(13.0)));
     ui.horizontal(|ui| {
         ui.radio_value(&mut f.device, false, l.t("In the browser", "Dans le navigateur"));
@@ -728,23 +862,6 @@ fn sign_in_ui(ui: &mut Ui, f: &mut SignInForm, r: &Row, l: Lang, t: &Tokens, act
                 .on_hover_text(hint);
         });
     }
-    ui.checkbox(
-        &mut f.remember,
-        l.t(
-            "Stay signed in (kept in this computer's credential store)",
-            "Rester connecté (gardé dans le magasin d'identifiants de cet ordinateur)",
-        ),
-    );
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        if widgets::primary(ui, l.t("Sign in", "Se connecter"), true, "").clicked() {
-            acts.push(Act::SignInGo);
-        }
-        if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            acts.push(Act::Cancel);
-        }
-    });
-    let _ = t;
 }
 
 fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
@@ -821,7 +938,30 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
                 .color(t.text_dim),
             );
         }
-        "snowflake" | "databricks" | "bigquery" | "kusto" => {
+        "cosmosdb" => {
+            ui.horizontal(|ui| {
+                let lb = ui.add_sized(
+                    [110.0, 20.0],
+                    egui::Label::new(l.t("Account key", "Clé de compte")),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut e.token.0)
+                        .password(true)
+                        .char_limit(16 * 1024)
+                        .desired_width(330.0),
+                )
+                .labelled_by(lb.id);
+            });
+            ui.label(
+                RichText::new(l.t(
+                    "A primary or secondary key of the account. Empty: the credential stays as it is. The key held is never shown.",
+                    "Une clé primaire ou secondaire du compte. Vide : l'identifiant reste tel quel. La clé gardée n'est jamais affichée.",
+                ))
+                .color(t.text_dim),
+            );
+        }
+        "snowflake" | "databricks" | "bigquery" | "googlesheets" | "googleanalytics" | "kusto"
+        | "salesforce" | "resourcegraph" => {
             ui.horizontal(|ui| {
                 let lb = ui.add_sized(
                     [110.0, 20.0],
@@ -846,10 +986,30 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
                         "A Google Cloud OAuth access token. Empty: the credential stays as it is.",
                         "Un jeton d'accès OAuth Google Cloud. Vide : l'identifiant reste tel quel.",
                     )
+                } else if r.kind == "googlesheets" {
+                    l.t(
+                        "A Google OAuth access token with a Drive read scope, for every spreadsheet. Empty: the credential stays as it is.",
+                        "Un jeton d'accès OAuth Google avec un droit de lecture Drive, pour toutes les feuilles de calcul. Vide : l'identifiant reste tel quel.",
+                    )
+                } else if r.kind == "googleanalytics" {
+                    l.t(
+                        "A Google OAuth access token with the analytics.readonly scope, for every property. Empty: the credential stays as it is.",
+                        "Un jeton d'accès OAuth Google avec le droit analytics.readonly, pour toutes les propriétés. Vide : l'identifiant reste tel quel.",
+                    )
+                } else if r.kind == "salesforce" {
+                    l.t(
+                        "A Salesforce OAuth access token for the org, used as given until it expires. Empty: the credential stays as it is. Sign in… signs in and renews the token itself.",
+                        "Un jeton d'accès OAuth Salesforce pour l'organisation, utilisé tel quel jusqu'à son expiration. Vide : l'identifiant reste tel quel. Se connecter… ouvre la session et renouvelle le jeton lui-même.",
+                    )
                 } else if r.kind == "kusto" {
                     l.t(
                         "A Microsoft Entra access token for the cluster, used as given until it expires. Empty: the credential stays as it is. Sign in… signs in and renews the token itself.",
                         "Un jeton d'accès Microsoft Entra pour le cluster, utilisé tel quel jusqu'à son expiration. Vide : l'identifiant reste tel quel. Se connecter… ouvre la session et renouvelle le jeton lui-même.",
+                    )
+                } else if r.kind == "resourcegraph" {
+                    l.t(
+                        "A Microsoft Entra access token for Azure Resource Manager, for every Resource Graph query, used as given until it expires. Empty: the credential stays as it is. Sign in… signs in and renews the token itself.",
+                        "Un jeton d'accès Microsoft Entra pour Azure Resource Manager, pour toutes les requêtes Resource Graph, utilisé tel quel jusqu'à son expiration. Vide : l'identifiant reste tel quel. Se connecter… ouvre la session et renouvelle le jeton lui-même.",
                     )
                 } else {
                     l.t(
@@ -860,8 +1020,42 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
                 .color(t.text_dim),
             );
         }
+        "azurestorage" => storage_ui(ui, e, r, l, t),
+        "deltasharing" => {
+            secret_line(ui, l.t("Bearer token", "Jeton du porteur"), &mut e.token);
+            ui.label(
+                RichText::new(l.t(
+                    "The bearer token of the provider's profile file. Empty: the credential stays as it is. The token held is never shown.",
+                    "Le jeton du porteur du fichier de profil du fournisseur. Vide : l'identifiant reste tel quel. Le jeton gardé n'est jamais affiché.",
+                ))
+                .color(t.text_dim),
+            );
+        }
+        "fhir" => {
+            secret_line(ui, l.t("Access token", "Jeton d'accès"), &mut e.token);
+            ui.label(
+                RichText::new(l.t(
+                    "An organizational account's Microsoft Entra access token for the FHIR server, used as given until it expires. Empty: the credential stays as it is. Without a token, the server is read anonymously. The token held is never shown.",
+                    "Un jeton d'accès Microsoft Entra d'un compte professionnel pour le serveur FHIR, utilisé tel quel jusqu'à son expiration. Vide : l'identifiant reste tel quel. Sans jeton, le serveur est lu de façon anonyme. Le jeton gardé n'est jamais affiché.",
+                ))
+                .color(t.text_dim),
+            );
+        }
+        "amazonathena" => {
+            aws_key_ui(ui, e, l);
+            ui.label(
+                RichText::new(l.t(
+                    "An AWS access key that signs the DSN's requests in place of its own. Empty: the credential stays as it is. The secret held is never shown.",
+                    "Une clé d'accès AWS qui signe les requêtes du DSN à la place de la sienne. Vide : l'identifiant reste tel quel. Le secret gardé n'est jamais affiché.",
+                ))
+                .color(t.text_dim),
+            );
+        }
+        "opensearch" => opensearch_ui(ui, e, l, t, true),
+        "elasticsearch" => opensearch_ui(ui, e, l, t, false),
         "postgresql" | "mysql" | "mariadb" | "vertica" | "db2" | "informix" | "saphana" | "clickhouse"
-        | "exasol" | "starburst" | "spark" | "impala" | "hivellap" | "azurehivellap" => {
+        | "exasol" | "netezza" | "oracle" | "starburst" | "spark" | "impala" | "hivellap"
+        | "azurehivellap" => {
             let mariadb = r.kind == "mariadb";
             let vertica = r.kind == "vertica";
             let my = r.kind == "mysql" || mariadb;
@@ -871,6 +1065,8 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
             let clickhouse = r.kind == "clickhouse";
             let starburst = r.kind == "starburst";
             let exasol = r.kind == "exasol";
+            let netezza = r.kind == "netezza";
+            let oracle = r.kind == "oracle";
             let hive = matches!(r.kind.as_str(), "spark" | "impala" | "hivellap" | "azurehivellap");
             ui.horizontal(|ui| {
                 let lb = ui.add_sized(
@@ -881,7 +1077,7 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
                     egui::TextEdit::singleline(&mut e.sql_user)
                         .char_limit(if db2 || hana || hive || clickhouse || starburst {
                             255
-                        } else if vertica || exasol {
+                        } else if vertica || exasol || netezza || oracle {
                             128
                         } else if my {
                             80
@@ -922,6 +1118,16 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
                     l.t(
                         "An Exasol user and password. Empty: the credential stays as it is.",
                         "Un utilisateur et un mot de passe Exasol. Vide : l'identifiant reste tel quel.",
+                    )
+                } else if netezza {
+                    l.t(
+                        "An IBM Netezza user and password. Empty: the credential stays as it is.",
+                        "Un utilisateur et un mot de passe IBM Netezza. Vide : l'identifiant reste tel quel.",
+                    )
+                } else if oracle {
+                    l.t(
+                        "An Oracle user and password. Empty: the credential stays as it is.",
+                        "Un utilisateur et un mot de passe Oracle. Vide : l'identifiant reste tel quel.",
                     )
                 } else if hive {
                     l.t(
@@ -1005,6 +1211,155 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
     });
 }
 
+/// An Azure Storage account's credential: its kind (the one held, shown when the dialog opens)
+/// and, for an account key, a token or a shared access signature, the secret, never shown back.
+fn storage_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens) {
+    ui.horizontal(|ui| {
+        let lb = ui.add_sized(
+            [110.0, 20.0],
+            egui::Label::new(l.t("Authentication", "Authentification")),
+        );
+        egui::ComboBox::from_id_salt("bicraft-source-settings-storage-auth")
+            .selected_text(e.storage_auth.text(l))
+            .width(330.0)
+            .show_ui(ui, |ui| {
+                for a in StorageAuth::ALL {
+                    ui.selectable_value(&mut e.storage_auth, a, a.text(l));
+                }
+            })
+            .response
+            .labelled_by(lb.id);
+    });
+    let label = match e.storage_auth {
+        StorageAuth::Key => Some(l.t("Account key", "Clé de compte")),
+        StorageAuth::Organizational => Some(l.t("Access token", "Jeton d'accès")),
+        StorageAuth::Sas => Some(l.t("SAS token", "Jeton SAS")),
+        StorageAuth::Anonymous => None,
+    };
+    if let Some(label) = label {
+        ui.horizontal(|ui| {
+            let lb = ui.add_sized([110.0, 20.0], egui::Label::new(label));
+            ui.add(
+                egui::TextEdit::singleline(&mut e.token.0)
+                    .password(true)
+                    .char_limit(16 * 1024)
+                    .desired_width(330.0),
+            )
+            .labelled_by(lb.id);
+        });
+    }
+    let held = StorageAuth::from_listed(r.credential.as_deref());
+    let note = match e.storage_auth {
+        StorageAuth::Anonymous => l.t(
+            "Anonymous: requests carry no credential (public containers only; Azure Table Storage has no anonymous access).",
+            "Anonyme : les requêtes ne portent aucun identifiant (conteneurs publics seulement ; Azure Table Storage n'a pas d'accès anonyme).",
+        ),
+        StorageAuth::Organizational => l.t(
+            "A Microsoft Entra access token for Azure Storage, used as given until it expires. Empty: the credential stays as it is; Sign in… signs in and renews the token itself.",
+            "Un jeton d'accès Microsoft Entra pour Azure Storage, utilisé tel quel jusqu'à son expiration. Vide : l'identifiant reste tel quel ; Se connecter… ouvre la session et renouvelle le jeton lui-même.",
+        ),
+        _ if r.credential.is_some() && e.storage_auth == held => l.t(
+            "Empty: the credential stays as it is. The secret held is never shown.",
+            "Vide : l'identifiant reste tel quel. Le secret gardé n'est jamais affiché.",
+        ),
+        _ => l.t(
+            "Type it to change the credential; nothing changes while it is empty.",
+            "Saisissez-le pour changer l'identifiant ; rien ne change tant qu'il est vide.",
+        ),
+    };
+    ui.label(RichText::new(note).color(t.text_dim));
+}
+
+/// A labelled line of text.
+fn text_line(ui: &mut Ui, label: &str, value: &mut String, limit: usize) {
+    ui.horizontal(|ui| {
+        let lb = ui.add_sized([110.0, 20.0], egui::Label::new(label));
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .char_limit(limit)
+                .desired_width(330.0),
+        )
+        .labelled_by(lb.id);
+    });
+}
+
+/// A labelled secret, never shown.
+fn secret_line(ui: &mut Ui, label: &str, s: &mut Secret) {
+    ui.horizontal(|ui| {
+        let lb = ui.add_sized([110.0, 20.0], egui::Label::new(label));
+        ui.add(
+            egui::TextEdit::singleline(&mut s.0)
+                .password(true)
+                .char_limit(16 * 1024)
+                .desired_width(330.0),
+        )
+        .labelled_by(lb.id);
+    });
+}
+
+/// An AWS access key: its id, its secret and an optional session token.
+fn aws_key_ui(ui: &mut Ui, e: &mut Edit, l: Lang) {
+    text_line(
+        ui,
+        l.t("Access key ID", "ID de clé d'accès"),
+        &mut e.sql_user,
+        128,
+    );
+    secret_line(
+        ui,
+        l.t("Secret access key", "Clé d'accès secrète"),
+        &mut e.sql_password,
+    );
+    secret_line(ui, l.t("Session token", "Jeton de session"), &mut e.session_token);
+}
+
+/// An OpenSearch cluster's credential: anonymous, a user name and password, or (`aws`) an AWS
+/// access key and its region; an Elasticsearch cluster's: the first two.
+fn opensearch_ui(ui: &mut Ui, e: &mut Edit, l: Lang, t: &Tokens, aws: bool) {
+    ui.horizontal(|ui| {
+        let lb = ui.add_sized(
+            [110.0, 20.0],
+            egui::Label::new(l.t("Authentication", "Authentification")),
+        );
+        egui::ComboBox::from_id_salt("bicraft-source-settings-search-auth")
+            .selected_text(e.search_auth.text(l))
+            .width(330.0)
+            .show_ui(ui, |ui| {
+                for a in SearchAuth::ALL
+                    .into_iter()
+                    .filter(|a| aws || *a != SearchAuth::Aws)
+                {
+                    ui.selectable_value(&mut e.search_auth, a, a.text(l));
+                }
+            })
+            .response
+            .labelled_by(lb.id);
+    });
+    let note = match e.search_auth {
+        SearchAuth::Anonymous => l.t(
+            "Anonymous: requests carry no credential.",
+            "Anonyme : les requêtes ne portent aucun identifiant.",
+        ),
+        SearchAuth::Basic => {
+            text_line(ui, l.t("User name", "Nom d'utilisateur"), &mut e.sql_user, 255);
+            secret_line(ui, l.t("Password", "Mot de passe"), &mut e.sql_password);
+            l.t(
+                "Sent over HTTPS only. Empty: the credential stays as it is.",
+                "Envoyé en HTTPS seulement. Vide : l'identifiant reste tel quel.",
+            )
+        }
+        SearchAuth::Aws => {
+            aws_key_ui(ui, e, l);
+            text_line(ui, l.t("Region", "Région"), &mut e.region, 64);
+            l.t(
+                "Signs each request, over HTTPS only; the region empty: the one the host names. Empty key: the credential stays as it is.",
+                "Signe chaque requête, en HTTPS seulement ; région vide : celle que nomme l'hôte. Clé vide : l'identifiant reste tel quel.",
+            )
+        }
+    };
+    ui.label(RichText::new(note).color(t.text_dim));
+}
+
 fn start_edit(app: &mut App, i: usize) {
     let Some(d) = app.cmd.source_settings.as_mut() else {
         return;
@@ -1024,6 +1379,12 @@ fn start_edit(app: &mut App, i: usize) {
         } else {
             SqlAuth::Login
         },
+        storage_auth: StorageAuth::from_listed(r.credential.as_deref()),
+        search_auth: match r.credential.as_deref() {
+            Some("basic") => SearchAuth::Basic,
+            Some("aws_sigv4") => SearchAuth::Aws,
+            _ => SearchAuth::Anonymous,
+        },
         privacy: LEVELS.into_iter().find(|lv| r.privacy.as_deref() == Some(*lv)),
         ..Edit::default()
     });
@@ -1031,12 +1392,22 @@ fn start_edit(app: &mut App, i: usize) {
 }
 
 /// The `kind` the commands take for a row.
-fn command_kind(kind: &str) -> &str {
-    match kind {
-        "web" | "sqlserver" | "postgresql" | "mysql" | "mariadb" | "vertica" | "db2" | "informix"
-        | "saphana" | "clickhouse" | "exasol" | "starburst" | "spark" | "impala" | "hivellap"
-        | "azurehivellap" | "snowflake" | "databricks" | "bigquery" | "kusto" => kind,
-        _ => "file",
+pub(crate) fn command_kind(kind: &str) -> &'static str {
+    crate::prefs::PRIVACY_KINDS
+        .iter()
+        .copied()
+        .find(|k| *k == kind)
+        .unwrap_or("file")
+}
+
+/// An Azure Cosmos DB account's endpoint as `source.credentials` takes it: the list names the
+/// account by its host (`:port` when not 443), the key is held by that same host whatever the
+/// scheme.
+fn cosmos_url(source: &str) -> String {
+    if source.contains("://") {
+        source.to_string()
+    } else {
+        format!("https://{source}/")
     }
 }
 
@@ -1069,7 +1440,108 @@ fn save(app: &mut App) {
                 calls.push((CREDENTIALS, e.auth.take_params(&r.source)));
             }
         }
-        "snowflake" | "databricks" | "bigquery" | "kusto" if !e.token.is_empty() => {
+        // an account key, a token or a signature typed; anonymous access chosen anew
+        "azurestorage"
+            if !e.token.is_empty()
+                || (e.storage_auth == StorageAuth::Anonymous
+                    && r.credential.as_deref() != Some("anonymous")) =>
+        {
+            calls.push((
+                CREDENTIALS,
+                crate::get_data::storage_credentials(&r.source, e.storage_auth, &mut e.token),
+            ));
+        }
+        "salesforce" if !e.token.is_empty() => {
+            let token = std::mem::take(&mut e.token).0;
+            calls.push((
+                CREDENTIALS,
+                json!({"kind": "salesforce", "url": r.source, "token": token.trim()}),
+            ));
+        }
+        "cosmosdb" if !e.token.is_empty() => {
+            let key = std::mem::take(&mut e.token).0;
+            calls.push((
+                CREDENTIALS,
+                json!({"kind": "cosmosdb", "url": cosmos_url(&r.source), "key": key.trim()}),
+            ));
+        }
+        "deltasharing" if !e.token.is_empty() => {
+            let token = std::mem::take(&mut e.token).0;
+            calls.push((
+                CREDENTIALS,
+                json!({"kind": "deltasharing", "url": r.source, "token": token.trim()}),
+            ));
+        }
+        "fhir" if !e.token.is_empty() => {
+            let token = std::mem::take(&mut e.token).0;
+            calls.push((
+                CREDENTIALS,
+                json!({"kind": "fhir", "url": r.source, "authentication": "organizational", "token": token.trim()}),
+            ));
+        }
+        "amazonathena" if !e.sql_user.trim().is_empty() => {
+            let mut p = json!({
+                "kind": "amazonathena",
+                "dsn": r.source,
+                "access_key_id": e.sql_user.trim(),
+                "secret_access_key": std::mem::take(&mut e.sql_password).0.trim(),
+            });
+            let session = std::mem::take(&mut e.session_token).0;
+            if !session.trim().is_empty() {
+                p["session_token"] = json!(session.trim());
+            }
+            calls.push((CREDENTIALS, p));
+        }
+        // anonymous access chosen anew; a user name or an access key typed
+        "opensearch"
+            if (e.search_auth == SearchAuth::Anonymous && r.credential.as_deref() != Some("anonymous"))
+                || (e.search_auth != SearchAuth::Anonymous && !e.sql_user.trim().is_empty()) =>
+        {
+            let mut p =
+                json!({"kind": "opensearch", "server": r.source, "authentication": e.search_auth.name()});
+            match e.search_auth {
+                SearchAuth::Anonymous => {}
+                SearchAuth::Basic => {
+                    p["user"] = json!(e.sql_user.trim());
+                    p["password"] = json!(std::mem::take(&mut e.sql_password).0);
+                }
+                SearchAuth::Aws => {
+                    p["access_key_id"] = json!(e.sql_user.trim());
+                    p["secret_access_key"] = json!(std::mem::take(&mut e.sql_password).0.trim());
+                    let session = std::mem::take(&mut e.session_token).0;
+                    if !session.trim().is_empty() {
+                        p["session_token"] = json!(session.trim());
+                    }
+                    if !e.region.trim().is_empty() {
+                        p["region"] = json!(e.region.trim());
+                    }
+                }
+            }
+            calls.push((CREDENTIALS, p));
+        }
+        // anonymous access chosen anew; a user name typed
+        "elasticsearch"
+            if (e.search_auth == SearchAuth::Anonymous && r.credential.as_deref() != Some("anonymous"))
+                || (e.search_auth == SearchAuth::Basic && !e.sql_user.trim().is_empty()) =>
+        {
+            let mut p =
+                json!({"kind": "elasticsearch", "url": r.source, "authentication": e.search_auth.name()});
+            if e.search_auth == SearchAuth::Basic {
+                p["user"] = json!(e.sql_user.trim());
+                p["password"] = json!(std::mem::take(&mut e.sql_password).0);
+            }
+            calls.push((CREDENTIALS, p));
+        }
+        "resourcegraph" if !e.token.is_empty() => {
+            let token = std::mem::take(&mut e.token).0;
+            calls.push((
+                CREDENTIALS,
+                json!({"kind": "resourcegraph", "token": token.trim()}),
+            ));
+        }
+        "snowflake" | "databricks" | "bigquery" | "googlesheets" | "googleanalytics" | "kusto"
+            if !e.token.is_empty() =>
+        {
             let token = std::mem::take(&mut e.token).0;
             calls.push((
                 CREDENTIALS,
@@ -1077,7 +1549,8 @@ fn save(app: &mut App) {
             ));
         }
         "postgresql" | "mysql" | "mariadb" | "vertica" | "db2" | "informix" | "saphana" | "clickhouse"
-        | "exasol" | "starburst" | "spark" | "impala" | "hivellap" | "azurehivellap"
+        | "exasol" | "netezza" | "oracle" | "starburst" | "spark" | "impala" | "hivellap"
+        | "azurehivellap"
             if !e.sql_user.trim().is_empty() =>
         {
             calls.push((
@@ -1171,13 +1644,24 @@ fn clear(app: &mut App, i: usize) {
             "saphana" => json!({"kind": "saphana", "server": r.source, "clear": true}),
             "clickhouse" => json!({"kind": "clickhouse", "server": r.source, "clear": true}),
             "exasol" => json!({"kind": "exasol", "server": r.source, "clear": true}),
+            "netezza" => json!({"kind": "netezza", "server": r.source, "clear": true}),
+            "oracle" => json!({"kind": "oracle", "server": r.source, "clear": true}),
             "starburst" => json!({"kind": "starburst", "server": r.source, "clear": true}),
+            "opensearch" => json!({"kind": "opensearch", "server": r.source, "clear": true}),
+            "elasticsearch" => json!({"kind": "elasticsearch", "url": r.source, "clear": true}),
             "spark" | "impala" | "hivellap" | "azurehivellap" => {
                 json!({"kind": r.kind, "server": r.source, "clear": true})
             }
-            "snowflake" | "databricks" | "bigquery" | "kusto" => {
+            "snowflake" | "databricks" | "bigquery" | "googlesheets" | "googleanalytics" | "kusto" => {
                 json!({"kind": r.kind, "server": r.source, "clear": true})
             }
+            "azurestorage" => json!({"kind": "azurestorage", "account": r.source, "clear": true}),
+            "salesforce" => json!({"kind": "salesforce", "url": r.source, "clear": true}),
+            "cosmosdb" => json!({"kind": "cosmosdb", "url": cosmos_url(&r.source), "clear": true}),
+            "resourcegraph" => json!({"kind": "resourcegraph", "clear": true}),
+            "amazonathena" => json!({"kind": "amazonathena", "dsn": r.source, "clear": true}),
+            "deltasharing" => json!({"kind": "deltasharing", "url": r.source, "clear": true}),
+            "fhir" => json!({"kind": "fhir", "url": r.source, "clear": true}),
             _ => json!({"kind": "web", "url": r.source, "clear": true}),
         };
         send(app, CREDENTIALS, p);

@@ -103,7 +103,10 @@ const READ_UNLESS: &[(&str, &[&str])] = &[
     ("query.check", &["allow_connectors"]),
     ("query.step_diff", &["allow_connectors"]),
     ("query.expand_columns", &["allow_connectors"]),
-    ("source.navigate", &["server", "url"]),
+    (
+        "source.navigate",
+        &["server", "url", "connection_string", "script"],
+    ),
     ("dax.memory", &["budget", "query_budget"]),
     ("dax.aggregations", &["enabled", "build"]),
     ("m.format", &["apply"]),
@@ -210,7 +213,7 @@ fn source_navigate_path_is_only_read() {
     assert!(matches!(
         c.server.effect,
         Effect::ReadOnly {
-            unless: ["server", "url"]
+            unless: ["server", "url", "connection_string", "script"]
         }
     ));
     let dir = TempDir::new("engine-roles-source-navigate");

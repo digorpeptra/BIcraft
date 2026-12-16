@@ -31,7 +31,12 @@
 //! sign-in only, the flat list of the environment's tables (schema `dbo`, by logical name),
 //! folded `SELECT`s, and native queries limited to the read-only subset Dataverse's SQL takes
 //! ([`sql::dataverse_refusal`]).
-//! See `docs/formats/tds.md`.
+//!
+//! And Microsoft Fabric's `Fabric.Warehouse(options?)`, `Lakehouse.Contents(options?)` and
+//! `FabricSql.Contents(options?)`: the workspaces and items listed through the Fabric REST API,
+//! then each item's tables over its TDS endpoint; and `OneLake.SqlAnalytics(workspace, database,
+//! artifactType, options?)`, one item's tables ([`fabric`]).
+//! See `docs/formats/tds.md` and `docs/formats/fabric.md`.
 
 #![deny(
     clippy::unwrap_used,
@@ -43,6 +48,7 @@
 )]
 
 mod conn;
+pub mod fabric;
 mod login;
 mod packet;
 pub mod server;
@@ -55,6 +61,8 @@ mod wire;
 
 #[cfg(feature = "fake-server")]
 pub mod fake;
+#[cfg(feature = "fake-server")]
+pub mod fake_fabric;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -166,6 +174,8 @@ pub struct Settings {
     pub max_value_bytes: usize,
     /// Wait for the SQL Server Browser's answer.
     pub browser_timeout: Duration,
+    /// The Fabric REST API's base URL ([`fabric::API`]; a loopback `http://` URL for tests).
+    pub fabric_api: String,
 }
 
 impl Default for Settings {
@@ -177,6 +187,7 @@ impl Default for Settings {
             extra_roots: Vec::new(),
             max_value_bytes: 256 << 20,
             browser_timeout: Duration::from_secs(3),
+            fabric_api: fabric::API.to_string(),
         }
     }
 }
@@ -256,12 +267,30 @@ impl Connector for SqlServerConnector {
     }
 
     fn handles(&self, function: &str) -> bool {
-        matches!(function, "Sql.Database" | "Sql.Databases" | DATAVERSE)
+        matches!(
+            function,
+            "Sql.Database"
+                | "Sql.Databases"
+                | DATAVERSE
+                | fabric::WAREHOUSE
+                | fabric::LAKEHOUSE
+                | fabric::FABRIC_SQL
+                | fabric::SQL_ANALYTICS
+        )
     }
 
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
         if function == DATAVERSE {
             return self.open_dataverse(args);
+        }
+        if matches!(
+            function,
+            fabric::WAREHOUSE | fabric::LAKEHOUSE | fabric::FABRIC_SQL
+        ) {
+            return self.open_fabric(function, args);
+        }
+        if function == fabric::SQL_ANALYTICS {
+            return self.open_sql_analytics(args);
         }
         let text = |i: usize, what: &str| match args.get(i) {
             Some(Arg::Text(t)) => Ok(t.clone()),

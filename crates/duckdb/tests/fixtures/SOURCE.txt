@@ -1,0 +1,26 @@
+Synthetic DuckDB databases for bicraft-duckdb (#30), created on 2026-12-16 by DuckDB's
+command-line shell v1.5.6 (MIT licence) from make.sql in this folder, then compressed with
+`gzip -9 -n`. Every row is computed by the SQL from its row number or written in it; nothing
+comes from real data. The files use DuckDB's default storage version (64); all but alp use
+16 KiB or 64 KiB blocks so that they stay small. alp.duckdb was regenerated the same day with
+the same shell for the ALP and ALPRD reader.
+
+- types.duckdb: table types, one column of each type the reader decodes, forced Uncompressed;
+  a row of minimums, a row of maximums, a row of NULLs.
+- constant.duckdb, rle.duckdb, bitpacking.duckdb, dictionary.duckdb, fsst.duckdb,
+  strings.duckdb: table c in each compression (Constant chosen, the others forced; strings.duckdb
+  holds strings longer than a block, kept in overflow blocks).
+- rowgroups.duckdb: table big (three row groups of at most 2048 rows) and table del (5000 rows,
+  2470 deleted after a checkpoint, so its row group carries delete information).
+- catalog.duckdb: schemas main and sales, tables with ENUM, LIST, STRUCT, INTERVAL, UUID and
+  generated columns, constraints, an index, a sequence, a type, macros, a comment, and views
+  that are and are not `SELECT * FROM` one table.
+- alp.duckdb (DuckDB's default 256 KiB blocks, which ALP and ALPRD need): table a, a DOUBLE and a
+  FLOAT column forced to ALP (two-decimal values, NULLs, and exceptions: thirds, sevenths,
+  infinity, -0.0, NaN); table rd, the same types forced to ALPRD (values ALP cannot make
+  integers, and rare ones of other magnitudes whose left parts are exceptions); table del, ALP
+  doubles with 1,819 of 5,000 rows deleted after a checkpoint. 5,000 rows each, so every segment
+  holds four full 1,024-value vectors and a last one of 904. pragma_storage_info, as make.sql
+  prints it: a.x, a.f, del.x ALP; rd.x, rd.f ALPRD; the n columns BitPacking; validity
+  Uncompressed for the columns with NULLs, Constant for the others.
+- newer.duckdb: storage version 65 (STORAGE_VERSION 'v1.2.0'), which the reader refuses.

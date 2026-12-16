@@ -1,5 +1,6 @@
 //! The server text of `PostgreSQL.Database`: `host`, `host:port`, `[IPv6]:port` or a bare IPv6
-//! address; the port defaults to 5432 (5439 for Amazon Redshift, 5433 for Vertica).
+//! address; the port defaults to 5432 (5439 for Amazon Redshift, 5433 for Vertica, 5480 for IBM
+//! Netezza).
 
 /// PostgreSQL's default port.
 pub const DEFAULT_PORT: u16 = 5432;
@@ -41,6 +42,21 @@ pub fn vertica_key(text: &str) -> String {
     bicraft_data::wire::host_key(text, VERTICA_PORT)
 }
 
+/// IBM Netezza's default port (Microsoft Learn's sample server `netezza:5480`).
+pub const NETEZZA_PORT: u16 = 5480;
+
+/// Parses the server text of `Netezza.Database`: the port defaults to 5480.
+pub fn parse_netezza(text: &str) -> Result<Server, String> {
+    let (host, port) = bicraft_data::wire::host_port(text, "Netezza", NETEZZA_PORT)?;
+    Ok(Server { host, port })
+}
+
+/// The name a Netezza server's credentials and privacy level are kept under: `host:port`, lower
+/// case, the port defaulting to 5480.
+pub fn netezza_key(text: &str) -> String {
+    bicraft_data::wire::host_key(text, NETEZZA_PORT)
+}
+
 /// The name credentials and privacy levels key a server by: `host:port`, lower case (an Amazon
 /// Redshift host's port defaulting to 5439).
 pub fn key(text: &str) -> String {
@@ -60,6 +76,16 @@ const AZURE_SUFFIXES: &[&str] = &[
 pub fn is_azure(host: &str) -> bool {
     let host = host.trim_end_matches('.');
     AZURE_SUFFIXES.iter().any(|s| host.ends_with(s))
+}
+
+/// The DNS suffix of Azure HorizonDB endpoints
+/// (`<cluster>.rw.<cluster id>.<region>.horizondb.azure.com`, Microsoft Learn, "Public access
+/// and private endpoints in Azure HorizonDB"): servers that take encrypted connections only.
+const HORIZONDB_SUFFIX: &str = ".horizondb.azure.com";
+
+/// Whether `host` (lower case, as [`parse`] gives it) names an Azure HorizonDB endpoint.
+pub fn is_horizondb(host: &str) -> bool {
+    host.trim_end_matches('.').ends_with(HORIZONDB_SUFFIX)
 }
 
 /// The DNS suffixes of Amazon Redshift endpoints: provisioned clusters
@@ -101,6 +127,8 @@ mod tests {
         assert!(is_azure("srv.privatelink.postgres.database.azure.com."));
         assert!(!is_azure("postgres.database.azure.com.example.com"));
         assert!(!is_azure("localhost"));
+        assert!(is_horizondb("shop.rw.abc123.westeurope.horizondb.azure.com."));
+        assert!(!is_horizondb("horizondb.azure.com.example.com") && !is_horizondb("localhost"));
         assert_eq!(key("[::1]"), "[::1]:5432");
         let rs = "Shop.ab12.eu-west-1.redshift.amazonaws.com";
         assert!(is_redshift(&parse(rs).map(|s| s.host).unwrap_or_default()));
@@ -114,5 +142,7 @@ mod tests {
         assert_eq!(parse_vertica("Vdb").map(|s| s.port), Ok(5433));
         assert_eq!(vertica_key("VDB"), "vdb:5433");
         assert_eq!(vertica_key("vdb:5433"), vertica_key("Vdb"));
+        assert_eq!(parse_netezza("NZ").map(|s| s.port), Ok(5480));
+        assert_eq!(netezza_key("nz:5480"), netezza_key("NZ"));
     }
 }

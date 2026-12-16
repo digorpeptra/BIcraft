@@ -1,7 +1,7 @@
-//! Two of Power Query's Microsoft business-application connectors, both OData v4 services read
-//! through [`crate::odata::Feed`] and signed in with a Microsoft Entra ID organizational account
-//! only (the bearer token `source.sign_in` gives the URL; any other credential is refused before
-//! a request is sent):
+//! Three of Power Query's Microsoft business-application connectors, all OData v4 services read
+//! through [`crate::odata::Feed`]. The first two sign in with a Microsoft Entra ID organizational
+//! account only (the bearer token `source.sign_in` gives the URL; any other credential is refused
+//! before a request is sent):
 //!
 //! - `Cds.Entities(url [, options])`, Common Data Service (legacy): a Dataverse environment's Web
 //!   API (`<url>/api/data/v9.2/`). The navigation table has one group, `entities`
@@ -18,6 +18,12 @@
 //!   `apiRoute`), then the route's entity sets, each read at `companies(<id>)/<set>`. The
 //!   navigation starts at the first argument not given; an environment must be given (listing the
 //!   environments needs Business Central's administration service, which bicraft does not call).
+//! - `DynamicsNav.Contents(url, company)` (Dynamics NAV) and
+//!   `Dynamics365BusinessCentralOnPremises.Contents(url, company)` (Business Central on
+//!   premises), the same service: the OData V4 web services a server instance publishes
+//!   (`https://<server>:<port>/<instance>/ODataV4/`), each read at
+//!   `Company('<name>')/<service>`, with a Basic credential only (a user name and a password or
+//!   web service access key). A company must be given.
 //!
 //! Pages follow `@odata.nextLink` with `Prefer: odata.maxpagesize` (Dataverse: 5000), and the
 //! row and page caps of [`crate::Settings`]. See docs/formats/dynamics.md.
@@ -40,6 +46,14 @@ use crate::odata::{self, Annotated, Feed};
 pub const CDS: &str = "Cds.Entities";
 /// `Dynamics365BusinessCentral.ApiContentsWithOptions`.
 pub const BUSINESS_CENTRAL: &str = "Dynamics365BusinessCentral.ApiContentsWithOptions";
+/// `DynamicsNav.Contents`.
+pub const NAV: &str = "DynamicsNav.Contents";
+/// `Dynamics365BusinessCentralOnPremises.Contents`: the same OData V4 service as [`NAV`], under
+/// Business Central on premises' own connector (Learn: Basic only, `url` and a nullable
+/// `company`).
+pub const BC_ON_PREMISES: &str = "Dynamics365BusinessCentralOnPremises.Contents";
+/// The entity set of a NAV or Business Central server's companies, not a web service.
+const NAV_COMPANY_SET: &str = "Company";
 /// Business Central online's API root, before the environment.
 pub const BUSINESS_CENTRAL_ROOT: &str = "https://api.businesscentral.dynamics.com/v2.0/";
 /// The Dataverse Web API version read, below an environment's URL.
@@ -57,11 +71,16 @@ const MAX_LIST: usize = 100_000;
 
 /// The functions this module runs.
 pub fn handles(function: &str) -> bool {
-    matches!(function, CDS | BUSINESS_CENTRAL)
+    matches!(function, CDS | BUSINESS_CENTRAL | NAV | BC_ON_PREMISES)
 }
 
 /// Refuses `url` unless the credential it is sent with is a Microsoft Entra sign-in.
-fn require_entra(client: &Client, url: &str, function: &str, signin_url: &str) -> Result<(), ConnectError> {
+pub(crate) fn require_entra(
+    client: &Client,
+    url: &str,
+    function: &str,
+    signin_url: &str,
+) -> Result<(), ConnectError> {
     match client.credential(url) {
         Credential::Bearer { .. } | Credential::Unavailable { .. } => Ok(()),
         other => Err(ConnectError::new(
@@ -689,6 +708,175 @@ impl Source for BusinessCentral {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// DynamicsNav.Contents and Dynamics365BusinessCentralOnPremises.Contents
+
+/// The checked arguments of a `DynamicsNav.Contents` or
+/// `Dynamics365BusinessCentralOnPremises.Contents` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NavOptions {
+    /// The function called ([`NAV`] or [`BC_ON_PREMISES`]), which messages name.
+    pub function: &'static str,
+    /// The OData V4 URL of the server instance, ending with `/`.
+    pub url: String,
+    pub company: String,
+}
+
+/// Checks a `DynamicsNav.Contents` call's arguments.
+pub fn nav_options(args: &[Arg]) -> Result<NavOptions, ConnectError> {
+    nav_options_for(NAV, args)
+}
+
+/// Checks the arguments of `function` ([`NAV`] or [`BC_ON_PREMISES`]): the OData URL, then the
+/// company.
+pub fn nav_options_for(function: &'static str, args: &[Arg]) -> Result<NavOptions, ConnectError> {
+    if args.len() > 2 {
+        return Err(unsupported(format!(
+            "{function} takes an OData URL and a company"
+        )));
+    }
+    let Some(url) = text(args.first(), function, "url")? else {
+        return Err(unsupported(format!(
+            "{function}: give the server instance's OData URL (https://<server>:<port>/<instance>/ODataV4/)"
+        )));
+    };
+    http::check_url(&url)?;
+    if url.contains(['?', '#']) {
+        return Err(unsupported(format!(
+            "{function}: give the server instance's OData URL without a query (https://<server>:<port>/<instance>/ODataV4/)"
+        )));
+    }
+    let Some(company) = text(args.get(1), function, "company")? else {
+        return Err(unsupported(format!(
+            "{function}: give the company; bicraft does not list a server's companies (Learn does not \
+             document what the connector lists without one)"
+        )));
+    };
+    Ok(NavOptions {
+        function,
+        url: format!("{}/", url.trim_end_matches('/')),
+        company,
+    })
+}
+
+/// The path segment of a company: `Company('<name>')`, the name's quotes doubled and the name
+/// percent-encoded (a `/` too, so the segment stays one).
+pub fn company_segment(name: &str) -> String {
+    format!(
+        "{NAV_COMPANY_SET}('{}')",
+        http::encode(&name.replace('\'', "''")).replace('/', "%2F")
+    )
+}
+
+/// One `DynamicsNav.Contents` or `Dynamics365BusinessCentralOnPremises.Contents` call: the
+/// company's web services.
+pub struct Nav {
+    client: Arc<Client>,
+    opts: NavOptions,
+    feed: Option<Feed>,
+}
+
+impl Nav {
+    pub fn new(client: Arc<Client>, opts: NavOptions) -> Self {
+        Self {
+            client,
+            opts,
+            feed: None,
+        }
+    }
+
+    fn feed(&mut self) -> Result<&mut Feed, ConnectError> {
+        if self.feed.is_none() {
+            let url = self.opts.url.clone();
+            let function = self.opts.function;
+            match self.client.credential(&url) {
+                Credential::Basic { .. } => {}
+                other => {
+                    return Err(ConnectError::new(
+                        ConnectErrorKind::Credentials,
+                        format!(
+                            "{function} signs in with Basic only (a user name and a password or web \
+                             service access key; Windows sign-in is not sent; credential found: {}); \
+                             store one with source.credentials {{kind: web, url: \"{}\", \
+                             authentication: basic, user, password}}",
+                            other.kind(),
+                            http::clip(&url)
+                        ),
+                    ));
+                }
+            }
+            let mut f = Feed::open(Arc::clone(&self.client), feed_options(url, Vec::new(), None))?;
+            f.rebase_sets(&company_segment(&self.opts.company));
+            self.feed = Some(f);
+        }
+        self.feed.as_mut().ok_or_else(|| {
+            net(format!(
+                "{}: the OData web services could not be read",
+                self.opts.function
+            ))
+        })
+    }
+
+    /// The web service a table path names.
+    fn service_of<'p>(&self, path: &'p [String]) -> Result<&'p str, ConnectError> {
+        match path {
+            [s] if s != NAV_COMPANY_SET => Ok(s),
+            _ => Err(source(format!(
+                "{}: {} is not a web service",
+                self.opts.function,
+                path.join(" › ")
+            ))),
+        }
+    }
+}
+
+impl Source for Nav {
+    fn lookup(&mut self, _: &[String], _: &str, _: Option<&str>) -> Result<Option<NavEntry>, ConnectError> {
+        Ok(None)
+    }
+
+    fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        if !path.is_empty() {
+            return Err(source(format!(
+                "{}: nothing to list at {}",
+                self.opts.function,
+                path.join(" › ")
+            )));
+        }
+        Ok(self
+            .feed()?
+            .set_names()
+            .into_iter()
+            .filter(|n| n != NAV_COMPANY_SET)
+            .map(|n| NavEntry {
+                name: n,
+                kind: "Table".into(),
+                leaf: true,
+                fields: vec![("Signature".into(), "table".into())],
+            })
+            .collect())
+    }
+
+    fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
+        let set = self.service_of(path)?.to_string();
+        self.feed()?.columns(&[set])
+    }
+
+    fn folds_sort(&self) -> bool {
+        true
+    }
+
+    fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
+        let set = self.service_of(&q.table)?.to_string();
+        self.feed()?.native(&in_feed(q, &set))
+    }
+
+    fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
+        let set = self.service_of(&q.table)?.to_string();
+        self.feed()?.fetch(&in_feed(q, &set), max_rows)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,6 +948,25 @@ mod tests {
         ] {
             assert!(bc_options(&bad).is_err(), "{bad:?}");
         }
+        let o = nav_options(&[t("https://nav:7048/BC/ODataV4"), t(" CRONUS ")]).unwrap();
+        assert_eq!(o.url, "https://nav:7048/BC/ODataV4/");
+        assert_eq!(o.company, "CRONUS");
+        for bad in [
+            vec![],
+            vec![t("https://nav:7048/BC/ODataV4/")],
+            vec![t("https://nav:7048/BC/ODataV4/"), Arg::Null],
+            vec![t("nav:7048/BC/ODataV4/"), t("CRONUS")],
+            vec![t("https://nav:7048/BC/ODataV4/?x=1"), t("CRONUS")],
+            vec![t("https://nav:7048/BC/ODataV4/"), Arg::Number(1.0)],
+            vec![t("https://nav:7048/BC/ODataV4/"), t("CRONUS"), Arg::Null],
+        ] {
+            assert!(nav_options(&bad).is_err(), "{bad:?}");
+        }
+        // one path segment, whatever the name holds
+        assert_eq!(
+            company_segment("O'Neil / Sons Ltd."),
+            "Company('O''Neil%20%2F%20Sons%20Ltd.')"
+        );
     }
 
     /// Hostile arguments and attribute answers: an error or a value, never a panic.
@@ -813,6 +1020,7 @@ mod tests {
                 }
                 let _ = cds_options(&a[..i.max(1) + 1]);
                 let _ = bc_options(&a[..i.max(1) + 1]);
+                let _ = nav_options(&a[..i.max(1) + 1]);
             }
             for o in options(v) {
                 let _ = cds_options(&[Arg::Text("https://org.crm.dynamics.com/".into()), o.clone()]);

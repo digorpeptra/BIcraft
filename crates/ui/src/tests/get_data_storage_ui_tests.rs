@@ -1,9 +1,10 @@
-//! Get data › Azure Blob Storage and Azure Data Lake Storage Gen2 (G21, G58) through the
-//! accessibility tree, on an engine session whose connector talks to the scripted fake storage
-//! server of `bicraft-azstorage` (never a real account): the entries' fields, Connect storing the
-//! account key or token typed (kept out of the history, the field emptied) then running
-//! `source.navigate`, the Navigator's containers or a container's files and its CSV files
-//! appended, their preview and Load.
+//! Get data › Azure Blob Storage, Azure Data Lake Storage Gen2, Azure Table Storage and Azure
+//! HDInsight (HDFS) (G21, G58) through the accessibility tree, on an engine session whose
+//! connector talks to the scripted fake storage server of `bicraft-azstorage` (never a real
+//! account): the entries' fields, Connect storing the account key or token typed (kept out of the
+//! history, the field emptied) then running `source.navigate`, the Navigator's containers, tables
+//! or a container's files and its CSV files appended, their preview and Load; Data source
+//! settings showing an account's credential kind and changing it.
 
 use std::path::Path;
 
@@ -46,6 +47,17 @@ fn script() -> Script {
             ),
         ],
     );
+    sc.tables = vec![
+        (
+            "Customers".into(),
+            vec![
+                json!({"PartitionKey": "eu", "RowKey": "1", "Timestamp": "2026-12-14T09:30:05Z", "Name": "Contoso"}),
+                json!({"PartitionKey": "us", "RowKey": "2", "Timestamp": "2026-12-14T09:30:06Z", "Name": "Fabrikam"}),
+                json!({"PartitionKey": "us", "RowKey": "3", "Timestamp": "2026-12-14T09:30:07Z", "Name": "Litware"}),
+            ],
+        ),
+        ("Orders".into(), Vec::new()),
+    ];
     sc.page_size = 2;
     sc
 }
@@ -288,4 +300,167 @@ fn the_storage_entries_speak_french() {
     h.get_by_role_and_label(Role::ComboBox, "Authentification");
     click(&mut h, "Azure Data Lake Storage Gen2");
     h.get_by(|n| text_input(n.role()) && n.label().as_deref() == Some("URL"));
+    click(&mut h, "Azure Table Storage");
+    h.get_by(|n| text_input(n.role()) && n.label().as_deref() == Some("Nom ou URL du compte"));
+    assert!(h.query_by_label("Conteneur").is_none());
+    click(&mut h, "Azure HDInsight (HDFS)");
+    h.get_by(|n| text_input(n.role()) && n.label().as_deref() == Some("Conteneur"));
+}
+
+fn source_rows(a: &App) -> Vec<crate::source_settings::Row> {
+    a.cmd
+        .source_settings
+        .as_ref()
+        .and_then(|d| d.rows.clone())
+        .unwrap_or_default()
+}
+
+/// Get data › Azure Table Storage offers the account key and an organizational account only; the
+/// key goes to `source.credentials`, the Navigator lists the account's tables, a table previews
+/// its entities. Data source settings then shows the account with its account key and changes it
+/// to a shared access signature (out of the history), and Clear Permissions forgets it.
+#[test]
+fn the_table_entry_lists_tables_and_settings_change_the_credential() {
+    let srv = fake::start(script()).unwrap();
+    let account = srv.account_url();
+    let mut h = storage_app("en-US");
+    click(&mut h, "Get data");
+    click(&mut h, "Azure Table Storage");
+    assert!(h.query_by_label("Container").is_none());
+    h.get_by_role_and_label(Role::ComboBox, "Authentication").click();
+    steps(&mut h, 3);
+    h.get_by_label("Organizational account");
+    assert!(h.query_by_label("Shared access signature (SAS)").is_none());
+    assert!(h.query_by_label("Anonymous").is_none());
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Account key"))
+        .click();
+    steps(&mut h, 3);
+    type_into(&mut h, "Account name or URL", &account);
+    type_into(&mut h, "Account key", KEY);
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the key");
+    assert_eq!(c["authentication"], "key", "{c}");
+    assert!(!c.to_string().contains(KEY), "{c}");
+    until(&mut h, "the tables", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(
+        p,
+        json!({"kind": "azurestorage", "account": account, "service": "table"})
+    );
+    assert!(
+        item_m(h.state(), "Customers").contains(&format!("AzureStorage.Tables(\"{account}\")")),
+        "{}",
+        item_m(h.state(), "Customers")
+    );
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Customers  (table)"))
+        .click();
+    steps(&mut h, 3);
+    until(&mut h, "the preview", |a| preview_rows(a).is_some());
+    assert_eq!(preview_rows(h.state()), Some(3));
+    h.get_by_label("Content");
+    assert!(srv.seen().requests.iter().all(|r| r.table && r.auth == "key"));
+
+    // Data source settings: the account's credential kind, then a shared access signature
+    click(&mut h, "Cancel");
+    click(&mut h, "Data source settings");
+    until(&mut h, "the list", |a| !source_rows(a).is_empty());
+    let key = bicraft_azstorage::key(&account);
+    let row = format!("Azure Storage · {key}");
+    let listed_kind = |a: &App| {
+        source_rows(a)
+            .iter()
+            .find(|r| r.kind == "azurestorage")
+            .and_then(|r| r.credential.clone())
+    };
+    assert_eq!(listed_kind(h.state()).as_deref(), Some("key"));
+    h.get_by_label("Account key");
+    click(&mut h, &row);
+    click(&mut h, "Edit Permissions…");
+    let combo = h.get_by_role_and_label(Role::ComboBox, "Authentication");
+    assert_eq!(combo.value().as_deref(), Some("Account key"));
+    assert!(
+        h.query_by(|n| n.role() == Role::PasswordInput && n.value().is_some_and(|v| !v.is_empty()))
+            .is_none(),
+        "the key held is never shown back"
+    );
+    pick(&mut h, "Authentication", "Shared access signature (SAS)");
+    type_into(&mut h, "SAS token", SAS);
+    click(&mut h, "OK");
+    let c = last_sent(&h, "source.credentials").unwrap();
+    assert_eq!(
+        (
+            c["kind"].as_str(),
+            c["account"].as_str(),
+            c["authentication"].as_str()
+        ),
+        (Some("azurestorage"), Some(key.as_str()), Some("sas")),
+        "{c}"
+    );
+    assert!(!c.to_string().contains("dWktdGVzdC"), "{c}");
+    until(&mut h, "the new kind", |a| {
+        listed_kind(a).as_deref() == Some("sas")
+    });
+    h.get_by_label("Shared access signature (SAS)");
+    click(&mut h, &row);
+    click(&mut h, "Clear Permissions");
+    let c = last_sent(&h, "source.credentials").unwrap();
+    assert_eq!(c, json!({"kind": "azurestorage", "account": key, "clear": true}));
+    until(&mut h, "the credential is cleared", |a| {
+        !source_rows(a).iter().any(|r| r.kind == "azurestorage")
+    });
+}
+
+/// Get data › Azure HDInsight (HDFS) offers anonymous access and the account key; a container's
+/// files list through `HdInsight.Files`.
+#[test]
+fn the_hdinsight_entry_lists_a_container_anonymously() {
+    let mut sc = script();
+    sc.public = true;
+    let srv = fake::start(sc).unwrap();
+    let account = srv.account_url();
+    let mut h = storage_app("en-US");
+    click(&mut h, "Get data");
+    click(&mut h, "Azure HDInsight (HDFS)");
+    type_into(&mut h, "Account name or URL", &account);
+    type_into(&mut h, "Container", "raw");
+    h.get_by_role_and_label(Role::ComboBox, "Authentication").click();
+    steps(&mut h, 3);
+    assert!(h.query_by_label("Organizational account").is_none());
+    h.get_by_label("Anonymous").click();
+    steps(&mut h, 3);
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").unwrap();
+    assert_eq!(c["authentication"], "anonymous", "{c}");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(
+        p,
+        json!({"kind": "azurestorage", "account": account, "container": "raw", "service": "hdinsight"})
+    );
+    assert!(
+        item_m(h.state(), "raw (combined)").contains(&format!("HdInsight.Files(\"{account}\", \"raw\")")),
+        "{}",
+        item_m(h.state(), "raw (combined)")
+    );
+    assert!(srv.seen().requests.iter().all(|r| r.auth == "anonymous"));
+}
+
+#[test]
+fn an_amazon_s3_secret_key_stays_out_of_the_history() {
+    // fake values, no secret
+    const SECRET: &str = "ui-test-fake-s3-secret-access-key";
+    const SESSION: &str = "ui-test-fake-s3-session-token";
+    let mut h = storage_app("en-US");
+    h.state_mut().run(
+        crate::actions::Call {
+            id: "source.credentials",
+            params: json!({"kind": "amazons3", "access_key_id": "AKIAUITESTFAKEKEY01",
+                "secret_access_key": SECRET, "session_token": SESSION}),
+        },
+        crate::app::Then::Nothing,
+    );
+    let c = last_sent(&h, "source.credentials").expect("the call is kept");
+    assert_eq!(c["access_key_id"], "AKIAUITESTFAKEKEY01", "{c}");
+    let text = c.to_string();
+    assert!(!text.contains(SECRET) && !text.contains(SESSION), "{c}");
 }

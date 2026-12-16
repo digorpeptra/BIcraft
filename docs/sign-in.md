@@ -25,9 +25,21 @@ tenant, Azure SQL database, SharePoint site or domain controller was used.
 ([mcp.md](mcp.md), *Get data*), or Home › Data source settings › select a source › **Sign in…**.
 `kind: "kusto"` with `server` signs in to an Azure Data Explorer cluster (2026-12-14, G21;
 [formats/kusto.md](formats/kusto.md)); its sign-in is keyed by the cluster's host.
+`kind: "analysisservices"` with `server` signs in to an Analysis Services HTTP endpoint, the URL of
+`msmdpump.dll` (2026-12-15, G21; [formats/xmla.md](formats/xmla.md)): the scope defaults to the
+URL's host (`https://<host>/.default`), and the sign-in is keyed by the URL.
 `kind: "azurestorage"` with `account` signs in to an Azure Storage account, Blob or Data Lake
 (2026-12-14, G21; [formats/azure-storage.md](formats/azure-storage.md)); its sign-in is keyed by
 the account's name.
+`kind: "resourcegraph"` (no `server`, `account` or `url`) signs in to Azure Resource Graph, the
+session's one source (2026-12-15, G21; [formats/resource-graph.md](formats/resource-graph.md)):
+the scope defaults to Azure Resource Manager's, `https://management.azure.com/.default`.
+`kind: "salesforce"` with an optional `url` (the login URL, production's by default) signs in to a
+Salesforce org (2026-12-15, G21; [formats/salesforce.md](formats/salesforce.md)): the same browser
+flow against the login URL's `/services/oauth2/authorize` and `/token`, with the consumer key of
+the user's connected app (`client_id` or `BICRAFT_SALESFORCE_CLIENT_ID`), scope `api`, and
+`redirect_port` to fix the loopback port the connected app's callback URL names; no device flow,
+tenant or authority; keyed by the login URL.
 
 | Step | What BIcraft does |
 |---|---|

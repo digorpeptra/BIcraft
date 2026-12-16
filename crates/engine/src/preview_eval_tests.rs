@@ -970,10 +970,11 @@ fn implicit_standard_deviation_and_variance_are_population_forms() {
 /// Latin, the letters whose lower case is two chars (`İ`), Greek with and without a capital
 /// sigma (final or not), German sharp s, and invalid-free random mixes of them.
 #[test]
-fn cmp_text_is_the_order_of_the_lower_cased_strings() {
+fn cmp_text_is_the_collation_order_without_case() {
     let alphabet = [
-        "a", "A", "b", "Z", "z", "0", " ", "-", "_", "é", "É", "e", "E", "İ", "i", "I", "ı", "ß", "ẞ", "Σ",
-        "σ", "ς", "ΑΣ", "Ω", "ω", "ǅ", "ǆ", "Ǆ", "\u{0}", "\u{7f}", "\u{80}", "日", "😀", "K", "\u{212a}",
+        "a", "A", "b", "Z", "z", "0", " ", "-", "'", "_", "+", "~", "é", "É", "e", "E", "İ", "i", "I", "ı",
+        "ß", "ẞ", "Σ", "σ", "ς", "ΑΣ", "Ω", "ω", "ǅ", "ǆ", "Ǆ", "\u{0}", "\u{7f}", "\u{80}", "日", "😀", "K",
+        "\u{212a}", "\u{301}",
     ];
     let mut words: Vec<String> = alphabet.iter().map(|s| (*s).to_string()).collect();
     words.push(String::new());
@@ -993,11 +994,185 @@ fn cmp_text_is_the_order_of_the_lower_cased_strings() {
         for b in &words {
             assert_eq!(
                 super::cmp_text(a, b),
-                a.to_lowercase().cmp(&b.to_lowercase()),
+                bicraft_locale::collation::compare_without_case(a, b),
                 "{a:?} vs {b:?}"
             );
         }
     }
+}
+
+/// The words Power BI Desktop 2.161.732.0 compared in DAX (tests/desktop/dax_text_order.json,
+/// docs/formats/export-data.md "Text order"), `None` for a blank.
+fn dax_order_doc() -> (Value, Vec<Option<String>>) {
+    let doc: Value = serde_json::from_str(include_str!("../tests/desktop/dax_text_order.json")).unwrap();
+    let words = doc["words"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().map(str::to_string))
+        .collect();
+    (doc, words)
+}
+
+/// DAX `<` and `=` between texts order and equate them as Desktop's engine did on 118 texts:
+/// case ignored in every script, accents kept (acute before grave), ligatures as their letters,
+/// `-` and `'` a last difference, a blank equal to the empty text.
+#[test]
+fn text_comparisons_follow_desktops_dax_order() {
+    use super::V;
+    let (doc, words) = dax_order_doc();
+    let mut group = vec![usize::MAX; words.len()];
+    for (g, ns) in doc["groups"].as_array().unwrap().iter().enumerate() {
+        for n in ns.as_array().unwrap() {
+            group[n.as_u64().unwrap() as usize - 1] = g;
+        }
+    }
+    let val = |w: &Option<String>| w.clone().map_or(V::Blank, V::Text);
+    let mut wrong = Vec::new();
+    for (i, a) in words.iter().enumerate() {
+        for (j, b) in words.iter().enumerate() {
+            let want = group[i].cmp(&group[j]);
+            let lt = super::compares("<", &val(a), &val(b));
+            let eq = super::compares("=", &val(a), &val(b));
+            if lt != Some(want.is_lt()) || eq != Some(want.is_eq()) {
+                wrong.push(format!("{a:?} {b:?}: Desktop {want:?}, lt {lt:?} eq {eq:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} pairs differ:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(30)].join("\n")
+    );
+}
+
+/// `MINX`, `MAXX`, `CONCATENATEX` sorted, `TOPN` and `ORDER BY` over texts answer as Desktop's
+/// engine did (ties keep the first value met, `ORDER BY` keeps ties in their order).
+#[test]
+fn text_min_max_topn_and_order_by_follow_desktop() {
+    let (doc, words) = dax_order_doc();
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Order"}));
+    let lit = |w: &str| format!("\"{}\"", w.replace('"', "\"\""));
+    let rows = |s: &mut Session, q: &str| {
+        let v = run(s, "dax.evaluate", json!({"query": q}));
+        v["results"][0]["rows"].as_array().cloned().unwrap_or_default()
+    };
+    for t in doc["ties"].as_array().unwrap() {
+        let set: Vec<String> = t["set"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| format!("({})", lit(w.as_str().unwrap())))
+            .collect();
+        let set = format!("{{{}}}", set.join(", "));
+        let q = format!(
+            "EVALUATE ROW(\"min\", MINX({set}, [Value]), \"max\", MAXX({set}, [Value]), \"asc\", \
+             CONCATENATEX({set}, [Value], \"|\", [Value], ASC), \"desc\", CONCATENATEX({set}, [Value], \"|\", [Value], DESC))"
+        );
+        let r = &rows(&mut s, &q)[0];
+        // texts differing only by ASCII case come back with the first one's spelling ("Ecole" as
+        // "ecole"), as the engine stores a column
+        for k in ["min", "max", "asc", "desc"] {
+            assert_eq!(r[format!("[{k}]")], t[k], "{k} of {}", t["set"]);
+        }
+    }
+    let table: Vec<String> = words
+        .iter()
+        .zip(1..)
+        .map(|(w, n)| format!("({}, {n})", w.as_deref().map_or("BLANK()".to_string(), lit)))
+        .collect();
+    let table = format!("{{{}}}", table.join(", "));
+    // the constructor's texts as Desktop's engine held them: one spelling for texts differing only
+    // by ASCII case, so as many spellings as its DISTINCT counted (BIcraft's DISTINCT itself also
+    // merges case in other scripts, docs/gaps-open.md G53)
+    let spellings: std::collections::HashSet<String> = rows(&mut s, &format!("EVALUATE {table}"))
+        .iter()
+        .map(|r| r["[Value1]"].to_string())
+        .collect();
+    assert_eq!(
+        Some(spellings.len() as u64),
+        doc["distinct"].as_u64(),
+        "spellings"
+    );
+    let numbers = |s: &mut Session, q: &str, sorted: bool| {
+        let mut ns: Vec<Value> = rows(s, q).iter().map(|r| r["[Value2]"].clone()).collect();
+        if sorted {
+            ns.sort_by_key(|n| n.as_i64());
+        }
+        Value::Array(ns)
+    };
+    for (k, dir) in [("asc", "ASC"), ("desc", "DESC")] {
+        let q = format!("EVALUATE TOPN(5, {table}, [Value1], {dir})");
+        assert_eq!(numbers(&mut s, &q, true), doc[format!("topn_{k}")], "TOPN {dir}");
+        let by = if dir == "ASC" { "[Value1]" } else { "[Value1] DESC" };
+        let q = format!("EVALUATE {table}\nORDER BY {by}, [Value2]");
+        assert_eq!(
+            numbers(&mut s, &q, false),
+            doc[format!("order_by_{k}")],
+            "ORDER BY {dir}"
+        );
+    }
+}
+
+/// A column a table constructor or a calculated column makes keeps one spelling of texts equal up
+/// to ASCII case (en-US), the first met, as Desktop 2.161.732.0's engine wrote them; other case
+/// differences and accents keep their spellings, and rows keep their order.
+#[test]
+fn dax_texts_equal_up_to_ascii_case_take_the_first_spelling() {
+    let mut s = Session::new();
+    let keys = r#"#table({"N"}, {{1}, {2}, {3}, {4}})"#;
+    for (id, p) in [
+        ("model.new", json!({"name": "Spelling"})),
+        (
+            "table.add",
+            json!({"name": "T", "partition": {"source_type": "m", "expression": keys}}),
+        ),
+        (
+            "column.add",
+            json!({"table": "T", "name": "N", "data_type": "int64"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "T", "name": "Fruit", "data_type": "string",
+                   "expression": "SWITCH(T[N], 1, \"Pear\", 2, \"PEAR\", 3, \"Ôr\", \"ôr\")"}),
+        ),
+    ] {
+        run(&mut s, id, p);
+    }
+    let column = |s: &mut Session, q: &str, name: &str| -> Vec<Value> {
+        let v = run(s, "dax.evaluate", json!({"query": q}));
+        v["results"][0]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r[name].clone())
+            .collect()
+    };
+    assert_eq!(
+        column(
+            &mut s,
+            "EVALUATE {\"apple\", \"Apple\", \"Àb\", \"àb\", \"ecole\", \"Ecole\", \"école\"}",
+            "[Value]"
+        ),
+        json!(["apple", "apple", "Àb", "àb", "ecole", "ecole", "école"])
+            .as_array()
+            .unwrap()
+            .clone()
+    );
+    assert_eq!(
+        column(
+            &mut s,
+            "EVALUATE SELECTCOLUMNS({(\"B\", 1), (\"b\", 2)}, \"W\", [Value1], \"N\", [Value2])",
+            "[W]"
+        ),
+        json!(["B", "B"]).as_array().unwrap().clone()
+    );
+    assert_eq!(
+        column(&mut s, "EVALUATE SELECTCOLUMNS(T, \"F\", T[Fruit])", "[F]"),
+        json!(["Pear", "Pear", "Ôr", "ôr"]).as_array().unwrap().clone()
+    );
 }
 
 /// Calculated tables and columns read the clock as measures do (G30): `NOW()` is local time,

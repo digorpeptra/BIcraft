@@ -16,6 +16,13 @@ path = "src/main.rs"
 name = "bicraft_desktop"
 path = "src/lib.rs"
 
+# Public issue #29 on a Mac: the real window with the native Open dialog up (macOS with
+# BICRAFT_MACOS_GUI_TEST=1 only; a note and exit 0 elsewhere). Its own main: eframe needs the
+# main thread.
+[[test]]
+name = "macos_dialog"
+harness = false
+
 [dependencies]
 bicraft-env.workspace = true
 # The UI control channel: the token, its comparison and the token file (`--control`, src/control.rs).
@@ -42,7 +49,7 @@ arboard = { version = "3.6", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # `--register` / `--unregister`: per-user (HKCU) entries (MIT OR Apache-2.0, safe API).
-windows-registry = "0.100"
+windows-registry = "0.101"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The desktop portal's contrast preference over the session bus (src/contrast.rs; MIT): already in

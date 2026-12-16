@@ -357,6 +357,52 @@ fn owner_only_files_replace_what_was_there() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The desktop's control file is read as soon as it appears (`bicraft-cli ui`, the release smoke
+/// test): a reader polling it while it is written again and again finds it whole or not at all.
+#[test]
+fn a_reader_never_finds_an_owner_only_file_empty_or_half_written() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = std::env::temp_dir().join(format!("bicraft-http-whole-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("control.json");
+    let body: &[u8] = br#"{"kind": "desktop", "addr": "127.0.0.1:1", "token": "t"}"#;
+    let done = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let (path, done) = (path.clone(), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let mut odd = Vec::new();
+            while !done.load(Ordering::SeqCst) {
+                if let Ok(b) = std::fs::read(&path)
+                    && b != body
+                {
+                    odd.push(b);
+                }
+            }
+            odd
+        })
+    };
+    for _ in 0..20 {
+        write_owner_only(&path, body).unwrap();
+    }
+    done.store(true, Ordering::SeqCst);
+    let odd = reader.join().unwrap();
+    assert!(
+        odd.is_empty(),
+        "a reader found {} odd versions, e.g. {:?}",
+        odd.len(),
+        odd.first()
+    );
+    // nothing but the file is left behind
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(names, ["control.json"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn the_sid_is_read_from_whoami() {
     assert_eq!(

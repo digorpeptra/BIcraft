@@ -605,6 +605,27 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     entry. KQL rather than Kusto's T-SQL subset, and each dialect difference, in
     [formats/kusto.md](formats/kusto.md). **No real cluster was available**: tested only against
     the fake REST server of `crates/kusto/src/fake.rs`.
+  - **SQL Server Analysis Services (2026-12-15):** `AnalysisServices.Database(server, database,
+    [Query = "…"])` and `AnalysisServices.Databases(server)` run in import mode over XML for
+    Analysis (a new crate, `crates/xmla`, layer L3, connector `analysisservices`), written from
+    [MS-SSAS] and Learn: SOAP `Discover` (`DBSCHEMA_CATALOGS`) and `Execute` (`Statement`,
+    `Format` `Tabular`, `Content` `Schema` or `SchemaData`, `Timeout`) in clear text XML
+    (`X-Transport-Caps-Negotiation-Flags: 0,0,0,0,0`) to the URL of `msmdpump.dll`; the rowset typed
+    from its inline schema (`sql:field` names, `_xHHHH_` escapes, `xsd` types, untyped columns by
+    each cell's `xsi:type`), read whole and bounded in bytes, XML nodes, columns, rows and time; SOAP
+    faults and exceptions as catchable `DataSource.Error`s, HTTP 401/403 as credentials errors;
+    Learn's options (`Query`, `TypedMeasureColumns`, `CommandTimeout`, `ConnectionTimeout`,
+    `SubQueries` 2, `Implementation`; `Culture` and `SubQueries` 0/1 refused). Basic sign-in, an
+    access token or anonymous access from `source.credentials {kind: analysisservices}` (memory
+    only), else the endpoint's sign-in (`source.sign_in {kind: analysisservices}`), else
+    `BICRAFT_ANALYSISSERVICES_USER`/`_PASSWORD` or `_TOKEN`; a password or token only over HTTPS;
+    privacy levels and Data source settings keyed by the endpoint's URL. `asazure://`,
+    `powerbi://` (no documented HTTPS endpoint for their XMLA requests), bare server names (TCP and
+    Windows sign-in) and a database without `Query` (its cubes) are refused with the reason
+    ([formats/xmla.md](formats/xmla.md)). **No real server was available**: tested only against the
+    fake endpoint of `crates/xmla/src/fake.rs`. A refreshed column whose source column is named
+    with its brackets (`Orders[id]`, a DAX query's column) is now read by that whole name before the
+    name inside the brackets (`bicraft_data` conform).
   - **Azure Blob Storage and Azure Data Lake Storage Gen2 (2026-12-14):** `AzureStorage.Blobs`,
     `AzureStorage.DataLake`, `AzureStorage.BlobContents` and `AzureStorage.DataLakeContents` run
     over the Storage REST API (a new crate, `crates/azstorage`, layer L3, connector
@@ -627,12 +648,274 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     and its CSV files appended, `navigate::file_list`), each container of an account its loadable
     columns; shared access signatures (`source.credentials {…, authentication: "sas", token}`)
     appended to each request's query string, sent only over HTTPS or to a loopback address, masked
-    in errors. Left: service principals, `AzureStorage.Tables` (Learn lists Account key only and
-    documents no columns: the Table service's REST API, its fake and a navigation shape are a lot
-    of their own), a Data Lake file's `Date created` (*Path - List* has no creation time; *Get
-    Properties* has `x-ms-creation-time`, format undocumented, one request per file; listing the
-    folder through the Blob endpoint, which gives `Creation-Time`, is the likely route), Data
-    source settings' account key and SAS fields.
+    in errors. 2026-12-15: `AzureStorage.Tables` (Azure Table Storage) runs over the Table
+    service's REST API (*Query Tables*, *Query Entities*, JSON with minimal metadata, the Table
+    service's own Shared Key string, paged by `x-ms-continuation-NextTableName`,
+    `-NextPartitionKey` and `-NextRowKey`, bounded): the account's tables (`Name`, `Data`), each
+    table's entities as `PartitionKey`, `RowKey`, `Timestamp` and `Content`, a record of the other
+    properties typed by their `odata.type` annotations (columns BIcraft's own: Learn documents
+    none), with the account key or a Microsoft Entra token (a shared access signature and
+    anonymous access refused with Learn's reason), Learn's `Timeout` option; `HdInsight.Containers`,
+    `HdInsight.Contents` and `HdInsight.Files` (documented in Learn's M reference) list an
+    HDInsight cluster's storage account over the Blob client, with the account key or anonymously
+    (Learn's *Azure HDInsight (HDFS)* page); a Data Lake file's `Date created` from Path - List's
+    `creationTime` (in the MIT OpenAPI description from version 2020-06-12, a Windows file time as
+    the MIT Azure SDK for Python reads it; Learn's page omits it); Get data's *Azure Table Storage*
+    and *Azure HDInsight (HDFS)* entries and `source.navigate {kind: azurestorage, service: table |
+    hdinsight}`; Data source settings show an Azure Storage account's credential kind and change
+    it through `source.credentials` (G58). Tested against the fake server only. Left: service
+    principals; Table Storage's `$filter`/`$select` folding; the entities' columns, `Content`
+    record and the Navigator's M compared with Desktop; `creationTime` from a real account.
+  - **Azure Cosmos DB (2026-12-15):** `DocumentDB.Contents(url [, database, collection,
+    options])`, Desktop's Azure Cosmos DB v1 connector, runs over the REST API of the SQL API (a
+    new crate, `crates/cosmosdb`, layer L3, connector `cosmosdb`): HTTPS by default, each request
+    signed with the account key (the master-key token, checked against Learn's worked example);
+    the databases (`id`, `Collections`), a database's collections (`db_id`, `id`, `Documents`) and
+    a collection's documents (`SELECT * FROM root` across partitions, one `Document` record each,
+    arrays as lists, a new `RemoteValue::List`), paged by `x-ms-continuation`, bounded in pages,
+    bytes, rows and time; missing databases and collections catchable; options refused (Learn
+    documents none; its `DocumentDB.Contents` reference page is gone). The key from
+    `source.credentials {kind: cosmosdb, url, key}` (memory only), else `BICRAFT_COSMOSDB_KEY`;
+    privacy levels and Data source settings keyed by the endpoint's host; `source.navigate {kind:
+    cosmosdb, url, database?}` lists the collections, each `m` `DocumentDB.Contents(url, database,
+    collection)`. Fuzz target `cosmosdb_answers`. [formats/cosmosdb.md](formats/cosmosdb.md).
+    **No real account was available**: tested only against the fake server of
+    `crates/cosmosdb/src/fake.rs`; the column names are BIcraft's own, not compared with Desktop.
+    The v2 connector (`CosmosDB.Contents`) runs since 2026-12-15 (below). The app's Get data entry and
+    Data source settings' key field came 2026-12-15 (G58). Left: a real account, a Desktop
+    comparison of the column names and the Navigator's M, resource tokens
+    and Microsoft Entra sign-in. Since 2026-12-15 a
+    throttled request (HTTP 429) is retried after its `x-ms-retry-after-ms`, else after a backoff,
+    within bounded retries and waits (`bicraft_data::retry`, shared with Google Analytics and Azure
+    Resource Graph), then reported naming the wait.
+  - **Azure Resource Graph (2026-12-15):** `AzureResourceGraph.Query(query [, scope,
+    subscription, managementGroup, options])`, Desktop's Azure Resource Graph connector, runs over
+    Resource Graph's REST API on Azure Resource Manager (a new crate, `crates/resourcegraph`,
+    layer L3, connector `resourcegraph`): HTTPS by default, a Microsoft Entra bearer token for
+    Azure Resource Manager; the connector page's scopes (`Tenant`, `Subscription`, `Management
+    group` with comma-separated ids; a scope without its ids, the Tenant scope with ids, or both
+    kinds of ids refused before any request); `resultTruncated` true by default (the first 1000
+    records), false follows `$skipToken` to the last page, and an answer marked truncated without
+    a skip token while `totalRecords` counts more is a `DataSource.Error`, never a silent cut; the
+    answer asked in the table format, its column types mapped to M (`string`, `integer`,
+    `number`, `boolean`, `datetime` on UTC's clock, `object` as records and lists); HTTP 429
+    retried after `Retry-After` or `x-ms-user-quota-resets-after` when the wait is short (at most
+    10 s, 5 times), else an error naming the reset; refused queries catchable with the service's
+    details; bounded in pages, bytes, rows and time; other options refused. The token from
+    `source.sign_in {kind: resourcegraph}` (scope `https://management.azure.com/.default`),
+    `source.credentials {kind: resourcegraph, token}` (memory only) or
+    `BICRAFT_RESOURCE_GRAPH_TOKEN`; one source per session (`AzureResourceGraph`) in privacy
+    levels and Data source settings; `source.navigate {kind: resourcegraph, query, scope?,
+    subscriptions?, management_groups?, result_truncated?}` runs the query and gives one item
+    whose `m` is the call. Fuzz target `resourcegraph_answers`.
+    [formats/resource-graph.md](formats/resource-graph.md). **No real tenant was available**:
+    tested only against the fake server of `crates/resourcegraph/src/fake.rs`; the column types
+    and the Navigator's item name and M are BIcraft's own, not compared with Desktop. The app's
+    Get data entry (a query box, the scope and its ids) and Data source settings' token field and
+    sign-in came 2026-12-15 (G58). Left: a real tenant, a Desktop comparison of the types and the
+    Navigator, facets and `allowPartialScopes`.
+  - **Active Directory (2026-12-15):** `ActiveDirectory.Domains([forestRootDomainName])` runs
+    over LDAP v3 (a new crate, `crates/ldap`, layer L3, connector `activedirectory`): its own BER
+    reader and writer (RFC 4511, definite lengths, bounded sizes and filter depth), a simple bind
+    only over LDAPS (port 636, the default) or StartTLS (refused before any password is sent on a
+    plain connection), the Simple Paged Results control (RFC 2696) with a repeated cookie as an
+    error, unbind with TLS close. The forest's domains come from the crossRef objects of its
+    partitions (`systemFlags` 3), each domain's categories from the schema's `classSchema` objects,
+    each category's objects from a subtree search of the domain on `objectCategory`;
+    `distinguishedName`, `objectClass` and an `Attributes` record (binary attributes as binary).
+    The shape is BIcraft's own (Learn names no columns). Windows sign-in as the current user is
+    refused with the reason (no Kerberos or NTLM in the LDAP client); alternate credentials from
+    `source.credentials {kind: activedirectory, domain, user, password}` (memory only) or
+    `BICRAFT_ACTIVEDIRECTORY_USER`/`_PASSWORD`; one source per forest in privacy levels and Data
+    source settings; `source.navigate {kind: activedirectory, domain}` lists `domain.category`
+    items. Fuzz smoke `ldap_messages`. [formats/active-directory.md](formats/active-directory.md).
+    **No real directory was available**: tested only against the fake server of
+    `crates/ldap/src/fake.rs`, not compared with Desktop. Get data's entry came 2026-12-16 (G58).
+    Left: Windows
+    (Kerberos or NTLM) sign-in, the machine's own domain when no name is given, the Global
+    Catalog, ranged retrieval of long multi-valued attributes, values typed from the schema, a
+    cargo-fuzz target, a real directory and a Desktop comparison of the shape.
+  - **Amazon S3 (2026-12-15):** `AmazonS3.Storage([url, roleArn, options])`, Power Query's Amazon
+    S3 connector (Learn: Preview, kind `AmazonS3`), runs over `crates/amazons3` (layer L3, connector
+    `amazons3`) and S3's REST API, HTTPS by default. Each request is signed with AWS Signature
+    Version 4 by `crates/sigv4` (layer L0, on `ring`, for other AWS connectors to reuse), whose
+    tests check AWS's four published worked examples signature by signature. Without a URL the
+    call lists the access key's buckets (`Name`, `Data`, each reached in the region ListBuckets
+    names); with a bucket or folder URL (virtual-hosted or path style, legacy and dualstack hosts,
+    the region from the host, dotted buckets path style over HTTPS) it gives one folder level,
+    folders first, as a folder table (`Content`, `Name`, `Extension`, the dates, `Attributes`,
+    `Folder Path`), paged by continuation tokens, a file read with one GET when its `Content` is
+    used. An answer naming another region is a catchable error that names it; 401 and 403 are
+    credential errors. Pages, bytes, rows and time are bounded; the XML has no DTD and a node cap;
+    a token sent back twice is an error. A non-empty `roleArn` (tied by Learn to Microsoft Entra
+    ID) and any option are refused with the reason. The access key (key id, secret, optional
+    session token) comes from `source.credentials {kind: amazons3, url?, access_key_id,
+    secret_access_key, session_token?}` (memory only, by bucket URL or `AmazonS3`) or
+    `BICRAFT_AMAZON_S3_ACCESS_KEY_ID` / `_SECRET_ACCESS_KEY` / `_SESSION_TOKEN`; the secret and the
+    token appear in no error, answer, history or `Debug`. Privacy levels key a bucket by its URL
+    and cover its folders; Data source settings list it; `source.navigate {kind: amazons3, url?}`
+    lists the buckets or gives the folder as one item. Fuzz target `amazons3_answers`.
+    [formats/amazon-s3.md](formats/amazon-s3.md). **No AWS account was available**: tested only
+    against the fake server of `crates/amazons3/src/fake.rs`, which checks every signature on its
+    own; the folder shape and the Navigator's M are BIcraft's own, not compared with Power BI.
+    Get data's entry came 2026-12-16 (G58). Left: a real bucket; the key's field in Data source settings'
+    window; `roleArn` and Microsoft Entra ID; S3-compatible hosts and `s3://`; keys with
+    XML-invalid control characters.
+  - **Amazon Athena (2026-12-16):** `AmazonAthena.Databases(DSN, role [, options])`, Power Query's
+    Amazon Athena connector, runs over `crates/athena` (layer L3, connector `amazonathena`), BIcraft's
+    own client of Athena's public API (AWS JSON 1.1 over HTTPS, each request signed with AWS
+    Signature Version 4 by `crates/sigv4`); no ODBC driver is loaded. The DSN's settings
+    (`AwsRegion`, `Catalog`, `Schema`, `Workgroup`, `S3OutputLocation`, `AuthenticationType`,
+    `UID`, `PWD`, `SessionToken`, `EndpointOverride`) are read from the registry's `ODBC.INI` keys
+    on Windows, `odbc.ini` files elsewhere, or `BICRAFT_AMAZON_ATHENA_ODBC_INI`. Navigation lists
+    catalogs, databases, then tables and views, page by page. A table read is a `SELECT` run by
+    StartQueryExecution (a random client request token, the DSN's catalog, database, workgroup and
+    output location), GetQueryExecution polled with a doubling wait bounded in time and polls
+    (StopQueryExecution sent on giving up), then GetQueryResults paged by 1 000, the header row
+    dropped. Text, logical, the integers, `double`, `float`, `decimal`, `date` and `timestamp` are
+    mapped; `time`, zoned timestamps, intervals, `varbinary` and the complex types are refused by
+    column and type name. Column selection, filters, sorts and row limits fold into Athena's SQL.
+    A non-null `role` (Microsoft Entra ID) and any option are refused with the reason. The access
+    key comes from `source.credentials {kind: amazonathena, dsn, access_key_id,
+    secret_access_key, session_token?}` (memory only, by DSN), else
+    `BICRAFT_AMAZON_ATHENA_ACCESS_KEY_ID` / `_SECRET_ACCESS_KEY` / `_SESSION_TOKEN`, else the DSN's
+    own key with `AuthenticationType=IAM Credentials`; the secret and the token appear in no error,
+    answer or `Debug`. Pages, bytes, columns, rows, polls and time are bounded; a token sent back
+    twice is an error. Privacy levels and Data source settings key the source by its DSN;
+    `source.navigate {kind: amazonathena, dsn}` lists its tables. Fuzz target `athena_answers`.
+    [formats/amazon-athena.md](formats/amazon-athena.md). **No AWS account was available**: tested
+    only against the fake server of `crates/athena/src/fake.rs`, which checks every signature on
+    its own; the navigation shape is BIcraft's own, not compared with Power BI. Get data's entry
+    and the key's field in Data source settings came 2026-12-16 (G58). Left: real Athena; `role`
+    and Microsoft Entra ID, the driver's other authentication types (profiles, roles, SAML, OAuth),
+    Lake Formation; `varbinary`, `time`, zoned timestamps, intervals and complex types; group and
+    join folding, `Value.NativeQuery`; the driver's endpoint key name is BIcraft's reading; the
+    Windows registry path has no automated test.
+  - **Delta Sharing (2026-12-16):** `DeltaSharing.Contents(host, [rowLimitHint])`, Power Query's
+    Delta Sharing connector (Learn: import only, a bearer token from the provider's profile file
+    or OIDC), runs over `crates/deltasharing` (layer L3, connector `deltasharing`) and the open
+    Delta Sharing REST protocol, HTTPS by default. The host is the profile's endpoint; the
+    Navigator goes shares → schemas → tables (kinds `Share`, `Schema`, `Table`, BIcraft's own
+    reading), each listing paged by its tokens. A table is read by its query (POST with
+    `limitHint`, the row limit, default 1,000,000), then the pre-signed Parquet files it names
+    are fetched without the token and read by `crates/parquet`, file by file until the limit;
+    partition values become the partition columns' cells, typed from the table's schema. Delta
+    types map to Power Query types (timestamps as UTC date-times); arrays, maps, structs,
+    intervals and binary partition columns are refused by name, as are OIDC profiles, the change
+    data feed, deletion vectors and Delta-format answers (`responseformat=delta`), predicate
+    hints and table versions. Lines, pages, files, bytes and columns are bounded; a page token
+    sent back twice is an error. The token comes from `source.credentials {kind: deltasharing,
+    url, token}` (memory only, by server), `BICRAFT_DELTA_SHARING_TOKEN` or a profile file named
+    by `BICRAFT_DELTA_SHARING_PROFILE` (its endpoint must match, an expired one is refused); it
+    appears in no error, answer, history or `Debug`. Privacy levels key the server by its URL,
+    and the pre-signed file URLs count as the same source; Data source settings list it;
+    `source.navigate {kind: deltasharing, url, share?}` gives the tables. Fuzz target
+    `deltasharing_answers`. [formats/delta-sharing.md](formats/delta-sharing.md). **No sharing
+    server was available**: tested only against the fake server of
+    `crates/deltasharing/src/fake.rs`; the Navigator's kinds and M are BIcraft's own, not
+    compared with Power BI. Get data's entry and the token's field in Data source settings came
+    2026-12-16 (G58). Left: a real server, OIDC sign-in, the change data feed, deletion vectors and
+    Delta-format answers, predicate hints, table versions and time travel.
+  - **OpenSearch Project and Amazon OpenSearch Service (2026-12-16):**
+    `OpenSearchProject.Contents(Server, Port, UseSSL[, HostnameVerification, FetchSize])` and
+    `AmazonOpenSearchService.Contents(Server, Port, UseSSL)` run over `crates/opensearch` (layer
+    L3, connector `opensearch`), a client of the SQL plugin's REST API: `POST /_plugins/_sql` with
+    JDBC answers, cursor pages of `FetchSize` rows (1000 by default, at most 10,000; 0 reads
+    one answer), the cursor closed when the read stops early. The navigation table lists the
+    indexes (`SHOW TABLES`), each by `Name` and `Kind`; columns come from `DESCRIBE TABLES`, an
+    object field as its dotted leaves. Text, numbers, logicals, dates and times (an index's
+    `date` as a date and time) and `ip` (as text) are read; `geo_point`, `binary`, `nested` and
+    other types are refused by name. Only null tests and the row count fold; other steps run in
+    BIcraft. Sign-in is anonymous, a user and password (Basic, never over plain HTTP) or, mainly
+    for Amazon, an access key signed with AWS Signature Version 4 (service `es`, `crates/sigv4`),
+    the region from a `*.<region>.es.amazonaws.com` host or entered. The credential comes from
+    `source.credentials {kind: opensearch, server, authentication?, user?, password?,
+    access_key_id?, secret_access_key?, session_token?, region?}` (memory only, by host) or
+    `BICRAFT_OPENSEARCH_*`; no password, secret or token appears in an error, answer or `Debug`.
+    Privacy levels key a cluster by its host; Data source settings list it; `source.navigate
+    {kind: opensearch | amazon_opensearch, server, port?, use_ssl?}` lists the indexes. Pages,
+    bytes, rows, columns, cursor length and time are bounded. Fuzz smoke `opensearch_answers`.
+    [formats/opensearch.md](formats/opensearch.md). **No cluster was available**: tested only
+    against the fake cluster of `crates/opensearch/src/fake.rs`, which checks Basic sign-in and
+    every signature on its own; not compared with Desktop. Get data's two entries and the
+    credential's fields in Data source settings came 2026-12-16 (G58). Left: navigation by `Item`,
+    `Schema` and `Catalog` as Desktop's ODBC-based connector writes it; comparison filters, sort
+    and limit in the SQL (the plugin's typed comparisons not checked); PPL; Amazon OpenSearch
+    Serverless (`aoss`); the AWS credential chain (profiles, roles); a cargo-fuzz target; a real
+    cluster.
+  - **FHIR (2026-12-16):** `Fhir.Contents(url, searchQuery)`, Power Query's FHIR connector
+    (Learn: import only, Anonymous or Organizational account), runs over `crates/fhir` (layer L3,
+    connector `fhir`) and the RESTful API of HL7 FHIR R4, HTTPS by default. The navigation table
+    lists the resource types the CapabilityStatement (`GET [base]/metadata`) says the server
+    searches, navigated by `Name` as Learn's examples write it; with a `searchQuery`
+    (`Patient?gender=female`, Learn's *Query*: relative to the URL, a resource type first, no
+    scheme, host, path, space or fragment, at most 4 KiB) it lists that type alone and its table
+    runs that search. A type's table reads every page of `GET [base]/<Type>?<parameters>`
+    (`_count=1000` added when the search sets none) by following each Bundle's `next` link, which
+    must be on the server's base and never repeat; `include` and `outcome` entries are skipped.
+    Each resource is one row, its top-level elements the columns in first-seen order (all `any`),
+    objects as records, arrays of objects as nested tables (Learn's folding examples filter
+    `[category]` and `[coding]` with `Table.MatchesAnyRows`), other arrays as lists, then
+    `<referenceId>` (`Type/id`, Learn's *FHIR relationships*). Pages, bytes, resources, links,
+    columns and nesting are bounded. Sign-in is anonymous, or an organizational account's
+    Microsoft Entra access token from `source.credentials {kind: fhir, url, authentication?:
+    organizational | anonymous, token?}` (memory only, by base URL; Basic, keys and Windows
+    refused by name), sent as `Authorization: Bearer` to that server only; it appears in no error,
+    answer or `Debug`. Privacy levels key the server by its base URL; Data source settings list it
+    and edit or clear its token; `source.navigate {kind: fhir, url, search_query?}` gives the
+    types. Fuzz smoke `fhir_answers`. [formats/fhir.md](formats/fhir.md). **No FHIR server was
+    available**: tested only against the fake server of `crates/fhir/src/fake.rs`; the
+    navigation table's kind, the column order and types and `<referenceId>`'s place are BIcraft's
+    own, not compared with Desktop. Left: query folding of filters into search parameters
+    (Learn's *FHIR query folding*: `birthdate=lt1980-01-01`, `category=vital-signs`); element
+    types from FHIR's StructureDefinitions (dates as dates); Microsoft Entra sign-in in the app
+    (`source.sign_in`, audience the server's URL); a preview reads every page of the search; a
+    cargo-fuzz target; a real server. Get data's entry landed 2026-12-16 (G58).
+  - **Elasticsearch (2026-12-16):** `ElasticSearch.Database(url[, keyColumnName])` runs over
+    Elasticsearch's SQL API as a second dialect of `crates/opensearch` (`elastic.rs`, connector
+    `elasticsearch`), which shares the OpenSearch client, answer reader, bounds and SQL writer:
+    `POST /_sql?format=json` with `fetch_size` (1000 by default), the JSON format's `columns` and
+    `rows`, cursor pages, `POST /_sql/close` when a read stops early. The navigation table lists
+    the indexes (`SHOW TABLES`) as one flat list by `Name` and `Kind` (BIcraft's shape; Learn shows
+    none, not compared with Desktop); columns come from `SHOW COLUMNS` (an object field as its
+    dotted leaves); `keyword`, `text`, `ip`, the integer and float types (`half_float`,
+    `scaled_float` too), `boolean` and `datetime` are read, `nested`, `unsigned_long`, `version`,
+    `geo_point` and other types refused by name. A non-empty `keyColumnName` is refused with the
+    reason (the SQL API gives no document `_id`). Sign-in is anonymous or Basic (Learn's two kinds,
+    never over plain HTTP) from `source.credentials {kind: elasticsearch, url, authentication?,
+    user?, password?}` (memory only, by host) or `BICRAFT_ELASTICSEARCH_USER` / `_PASSWORD`; no
+    password appears in an error or `Debug`. Privacy levels (kind `elasticsearch`, by URL), Data
+    source settings (edit and clear) and `source.navigate {kind: elasticsearch, url}`. Fuzz smoke
+    `opensearch_answers` covers the JSON format too. [formats/opensearch.md](formats/opensearch.md#elasticsearch).
+    **No cluster was available**: tested only against the fake cluster's Elasticsearch mode. Get
+    data's entry landed 2026-12-16 (G58). Left: document identifiers through the search API; a URL
+    with a path; API keys; arrays (`field_multi_value_leniency`); a real cluster.
+  - **Intune Data Warehouse (v2) (2026-12-16):** `IntuneV2.Contents(dataWarehouseAsuUri [,
+    [maxHistoryDays]])` runs in `crates/webdata` (`intune.rs`) as the OData connector's `Feed`
+    (connector `odata`, no new client): the feed URL's query options are decoded and sent with
+    every request, `$metadata` included (`Feed::query_on_metadata`), `api-version=v1.0` added when
+    absent, `$` options and more than 32 refused; `maxHistoryDays` (Learn's 1–7, 14, 30) sent as
+    `maxhistorydays`. The navigation table is the service document's entity sets (`OData.Feed`'s
+    shape, BIcraft's, not compared with Desktop); rows follow `@odata.nextLink` within the OData
+    caps. Microsoft Entra ID only (any other credential refused before a request): BIcraft's
+    sign-in (`source.sign_in {kind: odata, url}`, default scope
+    `https://api.manage.microsoft.com/.default` for a `*.manage.microsoft.com` URL) or a pasted
+    token (`source.credentials {kind: web, url, authentication: bearer}`); the privacy kind is
+    `web`, as for `OData.Feed`. `source.navigate {kind: intune, url, max_history_days?}`.
+    [formats/intune.md](formats/intune.md). **No tenant was available**: tested only against the
+    fake warehouse of `crates/webdata/src/fake.rs`, each new test seen failing with its guard
+    broken. Left: a Get data entry; folding limited to the filters the warehouse accepts (`DateKey`,
+    `RowLastModifiedDateTimeUTC`); a real tenant.
+  - **Power BI datamarts (not run, 2026-12-16):** Learn's connector page (updated 2026-10-12)
+    names `PowerBI.Datamarts(optional server)`, DirectQuery only, Microsoft Entra ID only, `server`
+    a datamart's TDS endpoint (Learn's sample `abcyz.xxxx-datamart.pbidedicated.windows.net`), so
+    it would map onto `crates/sqlserver` as `Fabric.Warehouse` does. Not done in the Intune lot:
+    Learn's page on a datamart's SQL endpoint now answers 404 (the database name to use is
+    unconfirmed), and no public API lists datamarts with their endpoint (the Power BI REST API has
+    no datamarts group; the Fabric admin `items?type=Datamart` listing gives no connection
+    string), so the Navigator without `server` has no documented source. Left:
+    `PowerBI.Datamarts(server)` over TDS once the database name is confirmed; the listing without
+    a server.
   - **Exasol (2026-12-13):** `Exasol.Database(server, encrypted)` runs over `crates/exasol`
     (layer L3, connector `exasol`), a client of Exasol's JSON API on a WebSocket (RFC 6455, its
     own frame reader and bounded JSON parser): TLS when `encrypted` is `"Yes"` (bundled roots,
@@ -648,6 +931,40 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     `source.navigate {kind: exasol, server, encrypted?}` and Get data's Exasol entry. Sources
     and differences in [formats/exasol.md](formats/exasol.md). **No real Exasol server was
     available**: tested only against a scripted server of our own.
+  - **IBM Netezza (2026-12-15):** `Netezza.Database(server, database, [options])` runs over a
+    client of Netezza's own protocol in `crates/postgres` (`nz_proto.rs`, `nz_conn.rs`,
+    `netezza.rs`; connector `netezza`), which reuses the PostgreSQL connector's TCP, TLS
+    settings, bounds and SQL writer: the handshake (version 6, older versions a server proposes
+    down to 2), TLS only-secured by default and never a fall-back to clear text, a user and
+    password signed in with MD5 or SHA-256 (clear text inside TLS only; Kerberos and crypt
+    refused with the reason), binary records (`X`/`Y`) and text rows (`D`) decoded with every
+    length bounded; the options Learn documents (`ConnectionTimeout`, `CommandTimeout`,
+    `NormalizeDatabaseName` upper-casing the database by default, `HierarchicalNavigation` flat
+    by default, `CreateNavigationProperties`); navigation from `_V_TABLE` and `_V_VIEW`; column
+    selection, row filters and row limits folded into one `SELECT`; credentials of kind
+    `netezza` (memory only, or `BICRAFT_NETEZZA_USER` / `_PASSWORD`), privacy levels, Data source
+    settings and `source.navigate {kind: netezza, server, database}`. A scripted fake server
+    (`crates/postgres/src/fake/netezza.rs`) and a fuzz smoke test. Sources and differences in
+    [formats/netezza.md](formats/netezza.md). **No real Netezza server was available.**
+  - **Oracle Database (2026-12-15, part 1):** `Oracle.Database(server [, options])` runs over
+    `crates/oracle` (layer L3, connector `oracle`), BIcraft's own client of Oracle Net (TNS
+    packets: connect, accept, refuse, redirect, resend, markers) and the two-task protocol (TTC,
+    field versions 8 to 24, i.e. 12.2 to 23ai): TCP, or TLS for a `tcps://` server (bundled
+    roots, `BICRAFT_ORACLE_CA_FILE`, `BICRAFT_ORACLE_TRUST_SERVER_CERTIFICATE`); the O5LOGON
+    sign-in with the 12c (PBKDF2-SHA512) and 11g verifiers, the server's proof checked before any
+    statement (AES over the `aes` crate); Easy Connect server texts (`host`, `host:port/service`,
+    `tcps://…`); `SELECT` executed and fetched 500 rows at a time, repeated values read from
+    bit vectors, cursors closed with the next call; NUMBER as exact decimals, the binary floats,
+    text in the database and national character sets, RAW, DATE and the TIMESTAMP types (with
+    time zone offsets), BOOLEAN; LOBs, intervals, ROWIDs, objects, JSON and vectors refused by
+    name; navigation of the tables and views outside Oracle-maintained schemas (flat `SCHEMA.TABLE`,
+    or by schema with `HierarchicalNavigation = true`); folded column selection, filters, sorts
+    and row limits in Oracle's SQL (`FETCH FIRST n ROWS ONLY`, `NULLS FIRST`/`LAST`); `Query` and
+    `Value.NativeQuery` without parameters; credentials of kind `oracle` (memory only, or
+    `BICRAFT_ORACLE_USER` / `_PASSWORD`), privacy levels, Data source settings and
+    `source.navigate {kind: oracle, server}`. Facts from Oracle's open-source python-oracledb
+    (UPL-1.0 or Apache-2.0), sources and differences in [formats/oracle.md](formats/oracle.md).
+    **No real Oracle server was available**: tested only against a scripted server of our own.
   - **Google BigQuery (2026-12-14):** `GoogleBigQuery.Database([options])` runs over BigQuery's
     REST API v2 (a new crate, `crates/bigquery`, layer L3, connector `bigquery`): an OAuth access
     token as a bearer header (`source.credentials {kind: bigquery, token}`, memory only, or
@@ -683,6 +1000,18 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     `source.navigate {kind: starburst, server, port?, catalog?}` and Get data's Starburst entry.
     Sources and differences in [formats/trino.md](formats/trino.md). **No real Starburst or Trino
     server was available**: tested only against the fake coordinator of `crates/trino/src/fake.rs`.
+  - **Starburst secured by Microsoft Entra ID (2026-12-15):** `StarburstAad.Contents(Host, Port [,
+    options])` runs through the same connector (`starburst`), as Learn's *Starburst secured by
+    Entra ID* page documents it: an access token sent as `Authorization: Bearer` without a user
+    name (HTTPS only), from `source.credentials {kind: starburst, authentication: token}` or the
+    host's Entra sign-in (`source.sign_in {kind: starburst, server, scope}`, the coordinator's
+    scope required), else the user name and password; `StarburstPresto.Contents` never sends a
+    token. The `Role` option now runs for both functions: `SET ROLE` once, then the coordinator's
+    `X-Trino-Set-Role` answer sent back as `X-Trino-Role`. Undocumented `ExtraConnectionString`
+    keys are refused by the name the user wrote. `source.navigate {kind: starburst_entra}` writes
+    `StarburstAad.Contents`; Data source settings show a token as `token` and a sign-in's state.
+    [formats/trino.md](formats/trino.md). Fake coordinator only; Get data's *Starburst (Microsoft
+    Entra ID)* entry came 2026-12-16 (G58).
   - **Azure's databases (2026-12-12):** Get data's *Azure SQL database*, *Azure Synapse Analytics
     SQL* and *Azure SQL Managed Instance* entries write `Sql.Database(server, database)` (Learn's
     Azure SQL database and Azure Synapse Analytics (SQL DW) connector pages) through the SQL
@@ -744,9 +1073,158 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     company?}`, privacy levels and Data source settings as web sources, Get data's two entries.
     **No real environment or tenant was tried**: the fake OData services only
     (`crates/webdata/tests/dynamics.rs`, an engine and two Get data UI tests)
-    ([formats/dynamics.md](formats/dynamics.md)). `DynamicsNav.Contents` and the other
-    `Dynamics365BusinessCentral.*` and `Cds.*` functions stay refused: Learn documents neither their
-    arguments nor their navigation, and NAV's services sign in with Windows or NAV accounts.
+    ([formats/dynamics.md](formats/dynamics.md)). The other `Dynamics365BusinessCentral.*` and
+    `Cds.*` functions stay refused: Learn documents neither their arguments nor their navigation.
+  - **Dynamics NAV (2026-12-15):** `DynamicsNav.Contents(url, company)` runs over the same OData
+    client (`allow_connectors: ["odata"]`, `crates/webdata/src/dynamics.rs`), as Learn's
+    *Dynamics NAV* connector page now documents it (a required OData URL, an optional company,
+    Basic only): the company's published web services (the service document's entity sets but
+    `Company`), each read at `Company('<name>')/<service>` (quotes doubled, the name
+    percent-encoded), typed from `$metadata`, paged by `@odata.nextLink`, folded as OData's. Only a
+    Basic credential is sent (a user name and a password or web service access key, stored by
+    `source.credentials {kind: web, authentication: basic}`); anonymous, key and Entra
+    credentials are refused before any request. A company must be given: Learn does not say what
+    the connector lists without one, so `null` is refused with that reason.
+    `source.navigate {kind: dynamics_nav, url, company}`, privacy levels and Data source settings
+    as a web source. **No real NAV or Business Central server was tried**: the fake OData service
+    only (`crates/webdata/tests/dynamics.rs`, one engine test). Not run, with the reason:
+    Azure DevOps and Azure DevOps Server (`VSTS.Feed`, `VSTS.AnalyticsViews`, `VSTS.Views`,
+    `VSTS.AccountContents`): Learn's connector page gives only `VSTS.AnalyticsViews(url, project,
+    options)` with no option names, and no page documents `VSTS.Feed`'s arguments or the Analytics
+    views' listing API (the Analytics OData endpoint itself, `https://analytics.dev.azure.com/
+    <organization>/<project>/_odata/<version>/`, already reads through `OData.Feed` with a Basic
+    credential holding a personal access token as its password, as Learn's *Client
+    authentication options* describes); Dynamics 365 Customer Insights
+    (`CustomerInsights.Contents(options)`, Entra only, no URL or API given on its connector page);
+    Project Online (no Learn connector page found).
+  - **Business Central (on-premises) (2026-12-15):**
+    `Dynamics365BusinessCentralOnPremises.Contents(url, company)` runs through the same code as
+    `DynamicsNav.Contents` (`dynamics::Nav`, `nav_options_for`), as Learn's *Dynamics 365
+    Business Central (on-premises)* page documents it (a required OData URL of the same shape, a
+    nullable company, Basic only): the company's web services, read at
+    `Company('<name>')/<service>`, Basic only (a Windows sign-in is not sent and the refusal says
+    so), a company required for the same reason; `source.navigate {kind: business_central_onprem,
+    url, company}`, privacy levels and Data source settings as a web source,
+    `allow_connectors: ["odata"]`. [formats/dynamics.md](formats/dynamics.md). Fake OData service
+    only; Get data's entry came 2026-12-16 (G58).
+  - **Azure Cosmos DB v2 (2026-12-15):** `CosmosDB.Contents(host [, options])` runs over
+    `crates/cosmosdb` (`v2.rs`, connector `cosmosdb`, the account key): a navigation table of the
+    databases (`Kind` `Database`), then their containers (`Kind` `Table`); a container's columns
+    are the top-level properties holding text, numbers, logicals or null in its first 1000
+    documents (Learn's sample size; objects and arrays left out, as Learn says the connector does
+    not support them), its rows every document, a value of another type than its column a
+    catchable error naming the property. `NUMBER_OF_RETRIES` bounds the retries of HTTP 408, 412
+    and 429 (the v1 function keeps retrying 429 only); the two passdown options are accepted and
+    change nothing (BIcraft sends no aggregate or sort to the service, Learn's behaviour for
+    `0`); other options refused by name. `source.navigate {kind: cosmosdb_v2, url}`.
+    [formats/cosmosdb.md](formats/cosmosdb.md). Fake server only; the navigation keys and
+    inferred types are BIcraft's own, not compared with Desktop; Get data's entry came 2026-12-16 (G58).
+  - **Google Sheets (2026-12-15):** `GoogleSheets.Contents(url)` runs
+    (`allow_connectors: ["googlesheets"]`, `crates/webdata/src/google_sheets.rs`): the URL must
+    start with `https://docs.google.com/spreadsheets/d/` (any other refused with the reason, before
+    a request), the spreadsheet id is read from it and the rest ignored, and the spreadsheet is
+    exported as an Excel workbook through the Google Drive API's `files.export` (at most 10 MB,
+    the Drive API's own export limit; a larger answer is a limit error) and read by BIcraft's
+    workbook reader, so the navigation table lists its sheets as `Excel.Workbook` does. An access
+    token the caller gets from Google (`source.credentials {kind: googlesheets, token}` or
+    `BICRAFT_GOOGLE_SHEETS_TOKEN`) is sent to the Drive API only; no browser sign-in. Privacy
+    levels and Data source settings (one source per spreadsheet URL), `source.navigate {kind:
+    googlesheets, url}` and Get data's *Google Sheets* entry. Import only, as Learn's connector page
+    says. **No real Google account was tried**: a fake Drive API serving a workbook BIcraft writes
+    (`crates/webdata/tests/google_sheets.rs`, `google_sheets_from_get_data_to_refresh`,
+    `other_urls_and_hostile_params_are_refused`, a Get data UI test)
+    ([formats/google-sheets.md](formats/google-sheets.md)).
+  - **Microsoft Fabric Warehouse, Lakehouse and KQL Database (2026-12-15):** the SQL Server
+    connector runs `Fabric.Warehouse(options?)` and `Lakehouse.Contents(options?)`: the
+    workspaces, then the chosen workspace's warehouses or lakehouses, listed through the Fabric
+    REST API (`/v1/workspaces`, `…/warehouses`, `…/lakehouses`) page by page by
+    `continuationToken`, bounded in pages, bytes, entries and time; each item's SQL connection
+    string is its TDS endpoint (a lakehouse's SQL analytics endpoint only once provisioned), its
+    database the item's name, read and folded as `Sql.Database` does (joins not folded); the
+    navigation columns (`workspaceId`, `warehouseId`, `lakehouseId`) are BIcraft's own. Microsoft
+    Entra tokens only: `api.fabric.microsoft.com`'s (default scopes `Workspace.Read.All` and
+    `Item.Read.All`) and the endpoints' (their own, else the one kept under
+    `fabric.microsoft.com`); a token goes only to a host under `fabric.microsoft.com`. Options
+    `HierarchicalNavigation`, `EnableVorder`, `OutputMetadataRefresh` (false only). The Kusto
+    connector runs `AzureDataExplorer.KqlDatabase(queryUri, database, …)`; its discovery mode is
+    refused (the REST API gives no database name). Privacy levels and Data source settings list the
+    Fabric calls under `api.fabric.microsoft.com`. Azure Synapse Analytics SQL already ran through
+    `Sql.Database`. Sources in [formats/fabric.md](formats/fabric.md). **No real Fabric tenant was
+    tried**: the fake Fabric REST server (`crates/sqlserver/src/fake_fabric.rs`) and the fake TDS
+    and Kusto servers only.
+  - **SQL database in Fabric and Fabric SQL analytics endpoint (2026-12-16):** the SQL Server
+    connector runs `FabricSql.Contents([HierarchicalNavigation])` (the workspaces, then a
+    workspace's SQL databases from `…/sqlDatabases`, each read at its `serverFqdn` in its
+    `databaseName`, navigation column `sqlDatabaseId`) and `OneLake.SqlAnalytics(workspace,
+    database, artifactType[, [ConnectionTimeout]])` (the lakehouse or warehouse named `database` in
+    the workspace whose id is `workspace`, found through the same listings, its database navigated
+    as `Sql.Database`'s; an unknown workspace id or item refused by name, another item type
+    refused before any request), over the Warehouse entry's discovery, tokens, bounds and folding.
+    Learn lists DirectQuery only for both; BIcraft imports. `allow_connectors: ["sqlserver"]`,
+    privacy levels and Data source settings under `api.fabric.microsoft.com`, `source.navigate
+    {kind: fabric_sql, workspace, database}` and `{kind: fabric_sql_analytics, workspace, database,
+    artifact_type}`. **No real Fabric tenant was tried**: the fake Fabric REST and TDS servers only
+    (`fabric_sql_database_lists_its_items_and_loads_a_folded_table`,
+    `onelake_sql_analytics_reads_the_named_items_endpoint`). Get data's two entries came 2026-12-16
+    (G58; no credential field: Microsoft Entra sign-in only). Left: `OneLake.SqlAnalytics` for item
+    types other than Lakehouse and Warehouse (mirrored databases), DirectQuery. - **OneLake Files
+    (2026-12-16):** the Azure Storage connector runs `OneLake.Contents(path[,
+    [ConnectionTimeout]])` over OneLake's Data Lake Storage compatible endpoint
+    (`onelake.dfs.fabric.microsoft.com`, the path's workspace the filesystem, the rest the
+    listing's directory): the files under the path in `AzureStorage.DataLake`'s flat shape
+    (BIcraft's own; Learn shows none), each `Content` read when used. The path is checked before
+    any request (`/<workspace>/<item>[/<folder>…]`, the item an id or a name with its type), other
+    options refused by name; a Microsoft Entra token for the account `onelake` only (key, SAS and
+    anonymous refused), never shown in an error, even echoed by the server.
+    `allow_connectors: ["azurestorage"]`, privacy levels and Data source settings under
+    `onelake.dfs.fabric.microsoft.com` (the account `onelake`), `source.navigate {kind: onelake,
+    path}`. **No real OneLake was tried**: the fake storage server only
+    (`onelake_lists_a_folder_and_reads_a_file`, `onelake_files_with_a_token`;
+    [formats/azure-storage.md](formats/azure-storage.md#onelake-files)).
+  - **Google Analytics (2026-12-15):** `GoogleAnalytics.Accounts([Implementation = "2.0"])` runs
+    (`allow_connectors: ["googleanalytics"]`, `crates/webdata/src/google_analytics.rs`) over Google's
+    Analytics Admin API (accounts and properties, paged by `nextPageToken`) and Data API (a
+    property's metadata, then `runReport` paged by `offset` up to `rowCount`). A property is a cube:
+    the evaluator folds `Cube.Transform`, `Cube.AddAndExpandDimensionColumn`,
+    `Cube.AddMeasureColumn`, `Cube.CollapseAndRemoveColumns` and `Table.FirstN` into one report
+    (a new `Source::fetch_cube` in `bicraft-data`), the other cube functions refused naming the
+    connector. Columns typed from the metadata (`date` a date, integer metrics Int64, currency a
+    decimal). Bounded in pages, rows, bytes and time; a `429` or `RESOURCE_EXHAUSTED` answer is
+    retried after its `RetryInfo` wait, else after a backoff, within bounds (`bicraft_data::retry`,
+    2026-12-15), then a catchable `DataSource.Error` naming the wait. A `Table.SelectRows` comparing
+    the `date` column with dates (`=`, `<`, `<=`, `>`, `>=`, `List.Contains`, `and`) narrows the
+    report's `dateRanges` (2026-12-15, a new `CubeQuery::filter` and `Pred::holds`), the connector
+    applying the filter to the rows exactly; the relative date tests (`Date.IsInPreviousNDays`,
+    `Date.IsInCurrentWeek`, `Date.IsInYearToDate`, …) of that column narrow it too (2026-12-15),
+    as the days they keep under the evaluation's clock (`clock::test_days`, from the tests' own
+    periods). Universal Analytics (`Implementation = "1.0"`) refused with the
+    reason. An access token for the `analytics.readonly` scope (`source.credentials {kind:
+    googleanalytics, token}` or `BICRAFT_GOOGLE_ANALYTICS_TOKEN`) goes to the two API roots only.
+    Privacy levels and Data source settings (one source, `GoogleAnalytics`), `source.navigate {kind:
+    googleanalytics, property?, dimensions?, measures?}` and Get data's *Google Analytics* entry.
+    **No real Google account was tried**: a fake Admin and Data API with synthetic facts
+    (`crates/webdata/tests/google_analytics.rs`, `crates/data/src/m/tests_cube_connect.rs`,
+    `google_analytics_from_get_data_to_refresh`, a Get data UI test)
+    ([formats/google-analytics.md](formats/google-analytics.md)).
+  - **Salesforce Objects and Salesforce Reports (2026-12-15):** `Salesforce.Data([loginUrl,
+    options])` and `Salesforce.Reports([loginUrl, options])` run over Salesforce's REST API (a new
+    crate, `crates/salesforce`, layer L3, connector `salesforce`) with an OAuth access token: entered
+    (`source.credentials {kind: salesforce, url?, token}`, memory only), from BIcraft's own sign-in
+    (`source.sign_in {kind: salesforce}`: the browser flow with PKCE, the consumer key of the
+    user's connected app, a fixed loopback port when the app's callback URL names one; renewed),
+    or `BICRAFT_SALESFORCE_TOKEN`. The login URL is `https://` on `salesforce.com` or
+    `cloudforce.com` (production's by default; Learn's rule), the instance found by the userinfo
+    endpoint. Objects: the queryable objects by API name, columns typed from each describe, rows
+    by one SOQL `SELECT` read page by page by `nextRecordsUrl` (checked to stay under
+    `/services/data/`), the columns kept and first rows folded (`LIMIT`), null tests applied
+    locally. Reports: listed by name, tabular reports run synchronously for their detail rows
+    (Salesforce's 2,000), summary and matrix reports refused. Options `ApiVersion`, `Timeout` and
+    `CreateNavigationProperties` (false only); every read bounded in time, pages, bytes and rows.
+    `source.navigate {kind: salesforce, url?, reports?, api_version?}`, privacy levels and Data
+    source settings keyed by the login URL, Get data's two entries, a fuzz target
+    (`salesforce_answers`). Sources and BIcraft's own choices in
+    [formats/salesforce.md](formats/salesforce.md). **No real org was tried**: the fake server of
+    `crates/salesforce/src/fake.rs` only.
   - **Amazon Redshift (2026-12-12):** the PostgreSQL connector runs `AmazonRedshift.Database(server,
     database [, options])` (Learn's Amazon Redshift connector page: `Implementation` and `BatchSize`
     accepted, `ProviderName` refused), navigated by schema then table on `Name` as Learn's sample,
@@ -759,6 +1237,20 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     real Redshift was available**: fake PostgreSQL server only
     (`amazon_redshift_runs_over_tls_in_its_dialect`, a Get data UI test)
     ([formats/data-sources.md](formats/data-sources.md), *Amazon Redshift*).
+  - **Azure HorizonDB and SingleStore (2026-12-15):** the PostgreSQL connector runs
+    `AzureHorizonDB.Database(server, database [, [CommandTimeout]])` (Learn's Azure HorizonDB
+    Database connector; HorizonDB is PostgreSQL-compatible and requires TLS 1.2+ per Microsoft's
+    HorizonDB documentation): PostgreSQL's navigation, any other option refused, a HorizonDB
+    server (by function or `*.horizondb.azure.com` name) refused before any connection when TLS
+    is off. The MySQL connector runs `SingleStoreODBC.Contents(server, database [, options])`
+    (Learn's SingleStore connector; SingleStore documents MySQL wire compatibility): the
+    database's tables and views by `Name` and `Kind`, MySQL's folding, a DSN or connection string
+    and any option refused. Both under the client's family and credential kind (`postgresql`,
+    `mysql`), `source.navigate` kinds `azure_horizondb` and `singlestore`, Get data entries (EN,
+    FR). Fake servers only (`azure_horizondb_runs_as_postgresql_over_tls_only`,
+    `singlestore_contents_runs_over_the_mysql_client`, two Get data UI tests)
+    ([formats/data-sources.md](formats/data-sources.md), *Azure HorizonDB*;
+    [formats/mysql.md](formats/mysql.md), *SingleStore*).
   - **Parquet files (2026-12-02):** `Parquet.Document(binary [, options])` now runs over
     `crates/parquet` (`bicraft-parquet`, BIcraft's own reader of the flat subset, read from the
     format specification): the footer's Thrift compact metadata (bounded), data pages v1 and v2,
@@ -809,6 +1301,14 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   `Schema`s and the flat lists name `dbo`'s (SQL Server) and `default`'s (Spark) tables without
   their schema, as Desktop does. Amazon Redshift's driver insists on TLS with a certificate
   Windows trusts, so it did not get through.
+- **Tried 2026-12-15 (branch `feat/desktop-redshift`).** `cargo xtask fake-serve` takes
+  `--cert PEM --key PEM` for the PostgreSQL fakes (postgres, redshift, vertica), so the Redshift
+  fake serves a certificate made for one run. The run's throwaway CA was to be trusted in the
+  current user's root store for that run (maintainer's approval of 2026-12-14); Windows' confirmation
+  prompt was not answered (twice), so nothing was imported, Desktop was not started, and the
+  keys were deleted. Left: the same run with someone at the machine to accept the prompt; then
+  Desktop's Redshift M, types and driver traffic. Snowflake was not tried: BIcraft has no
+  Snowflake server `fake-serve` can run with TLS.
 - **Done 2026-12-14 (second round, branch `feat/desktop-connectors-vs-fakes-2`).**
   `cargo xtask fake-serve` also runs the Db2 and Informix (DRDA), MySQL, Vertica (PostgreSQL
   fake) and Starburst (Trino fake) fakes; the Db2 fake speaks DRDA without TLS when asked,
@@ -820,7 +1320,89 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   Starburst's driver never reached the fake. Spark's hierarchical navigation was recorded and
   BIcraft's Spark connector and Navigator now follow it (G58)
   ([desktop-connectors.md](formats/desktop-connectors.md)).
+- **Done 2026-12-15 (ODBC drivers BIcraft stands in for, branch `feat/g21-odbc-drivers`).**
+  `Odbc.DataSource` and `Odbc.Query` whose connection string names Microsoft's ODBC driver for SQL
+  Server, psqlODBC or MySQL Connector/ODBC run through BIcraft's own connector as `Sql.Database`
+  (`Sql.Databases` without a database), `PostgreSQL.Database` or `MySQL.Database`: the same
+  navigation table, folding, credentials and privacy level (kind `sqlserver`, `postgresql`,
+  `mysql`, keyed by the server), `Odbc.Query` as `Value.NativeQuery`. The connection string is
+  read per `SQLDriverConnect` (braces, the first of a repeated keyword, capped;
+  `crates/data/src/m/odbc_drivers.rs`); credentials in it, Windows sign-in,
+  `TrustServerCertificate=yes`, unencrypted SSL modes and unknown keywords are refused by keyword,
+  never with a value; a DSN or another driver stays an external source whose error names it.
+  `source.navigate {kind: odbc, connection_string, query?}` lists the tables, `source.settings`
+  lists the server under the mapped kind. Fake servers only ([formats/odbc.md](formats/odbc.md)).
+  ODBC is not counted among the connectors that run (Desktop's runs any driver; BIcraft four
+  families).
+- **Done 2026-12-15 (more ODBC drivers, branch `feat/g21-odbc-drivers-2`).** MariaDB
+  Connector/ODBC, Snowflake's driver (`Snowflake ODBC`, `SnowflakeDSIIDriver`), ClickHouse's
+  Unicode driver, the Databricks driver and the Simba Spark driver (Databricks for a workspace
+  host, `ApacheSpark.Tables` otherwise) and IBM's `IBM DB2 ODBC DRIVER` run through BIcraft's
+  MariaDB, Snowflake, ClickHouse, Databricks, Spark and Db2 connectors: each vendor's host, port,
+  database, schema, warehouse, role, HTTP path and encryption keywords mapped onto the function's
+  arguments, options or navigation steps (Snowflake's and Databricks' database and schema, the
+  ClickHouse database), a missing required keyword named, tokens, key files and OAuth secrets
+  refused as credentials, never echoed. `Odbc.Query` runs as `Value.NativeQuery` on the node the
+  string names (Db2: the `Query` option). Fake servers only ([formats/odbc.md](formats/odbc.md)).
+- **Done 2026-12-15 (ODBC part 3, branch `feat/g21-odbc-drivers-3`).** Cloudera's and Simba's
+  Impala and Hive drivers, `IBM INFORMIX ODBC DRIVER`, Exasol's driver (`Exasol Driver`,
+  `Exasol`), Vertica's (`Vertica`) and SAP HANA's `HDBODBC`/`HDBODBC32` run through BIcraft's
+  Impala, Hive LLAP, Informix, Exasol, Vertica and SAP HANA connectors, each vendor's keywords
+  mapped onto the function's arguments (Hive's `Schema` the database, its transport
+  `HiveProtocol.Standard` or `.HTTP` with the path; Informix's numbered `Service` the port),
+  required keywords named, session-default schemas (`Schema`, `EXASCHEMA`, `currentSchema`), a
+  HANA tenant name, other sign-ins and unencrypted modes refused with the reason, the vendors'
+  passwords, tokens and keys refused as credentials, never echoed. `Odbc.Query` as
+  `Value.NativeQuery` at the root (Impala, Hive, Exasol), the `Query` option (Informix, SAP HANA),
+  refused for Vertica (Learn documents no native query). Get data's ODBC listing now walks the
+  nodes navigated by `Name` and `Kind` (Snowflake, Databricks, ClickHouse, MariaDB, Impala, Hive,
+  Exasol, Vertica), one step per level, and refuses a statement the driver's connector does not
+  run. Fake servers only ([formats/odbc.md](formats/odbc.md)).
+- **Done 2026-12-15 (OLE DB providers BIcraft stands in for, branch `feat/g21-oledb`).**
+  `OleDb.DataSource` and `OleDb.Query` run when the connection string (text or a record) names a
+  provider BIcraft stands in for: `MSOLEDBSQL`, `MSOLEDBSQL19`, `SQLOLEDB`, `SQLNCLI*` as
+  `Sql.Database` (`Sql.Databases` without `Initial Catalog`; `HierarchicalNavigation` true by
+  default, as Learn documents for `OleDb.DataSource`), the ACE and Jet providers with an `.accdb`
+  or `.mdb` file as `Access.Database(File.Contents(path))`, `MSOLAP` over HTTP(S) as
+  `AnalysisServices.Database(s)`, and `MSDASQL` (the default without a provider) through the ODBC
+  mapping. The string is read per OLE DB's grammar (double or single quotes with the quote doubled
+  inside, `==` in a keyword, the **last** of a repeated keyword, capped;
+  `crates/data/src/m/oledb_providers.rs`); each provider's documented keywords are mapped or
+  accepted, the rest refused by name; `User ID`, `Password`, `Access Token` and the Jet database
+  passwords refused as credentials, never echoed; another provider stays an external source named
+  by its provider. `OleDb.Query` as `Value.NativeQuery` (SQL Server), the `Query` option (Analysis
+  Services), `Odbc.Query` (`MSDASQL`), refused for Access. `source.navigate {kind: oledb,
+  connection_string, query?}` lists a SQL Server database by schema then table (and `MSDASQL` as
+  ODBC does), `source.settings` lists the server under the mapped kind. Fake SQL Server and the
+  Access fixtures only ([formats/oledb.md](formats/oledb.md)). OLE DB is not counted among the
+  connectors that run (Desktop's runs any provider; BIcraft four families).
 - **Left.**
+  - **OneLake Files (2026-12-16):** Get data's entry came the same day (G58). Left: a path that
+    names a file (only folders are listed), shortcuts' special cases, a real OneLake, the table's
+    shape compared with Desktop. - **ODBC (2026-12-15):** the Navigator's shape and M against
+    Desktop's ODBC connector
+    with a real driver (none installed; Learn names the levels, catalog, schema and table, but no
+    key columns or M), ODBC credentials kept with the connection string as Desktop may key them
+    (Learn does not say). Part 2 left: `Odbc.Query` over ClickHouse (its connector runs no native
+    statement), the Spark driver's HTTP transport to a server other than Databricks, Spark's
+    `Schema`/`Catalog` (default database), ClickHouse's `Url` keyword, Db2's client-copy driver
+    names (`IBM DB2 ODBC DRIVER - DB2COPY1`, not found in IBM's pages) and `CurrentSchema`. Part 3
+    left: session-default schemas (Impala's `Schema`, Exasol's `EXASCHEMA`, HANA's
+    `currentSchema`), a HANA tenant by `databaseName`, several HANA hosts, Impala's HTTP transport,
+    Exasol's `FINGERPRINT` keyword and `AUTHMETHOD` tokens, Informix's locales and service names,
+    the Linux and `64-bit` names of the Informix and Exasol drivers and Simba's older Hive driver
+    name (not in the vendors' pages read), Linux library paths as `Driver` (HANA), SQL Server's
+    listing without a database (`Sql.Databases`).
+  - **OLE DB (2026-12-15):** a credential typed in Get data's OLE DB entry (2026-12-16, G58; it
+    signs in as the mapped connector, with no `source.credentials {kind: oledb}`), `source.navigate
+    {kind: oledb}` for Analysis Services (no Navigator for it yet) and
+    Access (kind `access` lists the file), the Navigator's shape and M against Desktop's OLE DB
+    connector (Learn documents hierarchical navigation by default but no key columns or steps),
+    other providers (Oracle's, IBM's, `.udl` files), `Use Encryption for Data=Strict`, the
+    `Jet OLEDB:` properties but `Engine Type`, MSOLAP's `Cube`, `Roles`, `CustomData`,
+    `EffectiveUserName` and non-HTTP data sources, ODBC values in braces holding a `;` through
+    `MSDASQL` (OLE DB's grammar splits them), OLE DB credentials kept with the connection string as
+    Desktop may key them (Learn does not say).
   - **M:**
     - compare with Desktop: the row order of right and full outer joins, the columns of
       `Table.Join`'s anti and semi kinds, the new `Kind`/`Content Type` names, and file dates
@@ -834,8 +1416,19 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     does not support is refused with the reason (`FORMAT` follows the model culture since M10.1).
   - **Connectors:** a first run against a real Databricks workspace (the user's, with their
     token); Arrow results; OAuth U2M; other connectors (Oracle, BigQuery, …); Azure Storage: a
-    real account, service principals, Azure Table Storage (`AzureStorage.Tables`), Data Lake
-    files' `Date created`;
+    real account, service principals, Table Storage's columns compared with Desktop;
+    Azure Cosmos DB: a real account, the column names and Navigator M against Desktop's;
+    Azure Resource Graph: a real tenant, the column types and Navigator M against Desktop's;
+    Active Directory: a real directory, Windows sign-in (Kerberos or NTLM), the Global Catalog,
+    the shape against Desktop's;
+    Amazon S3: a real bucket, the folder shape and Navigator M against Power BI's, `roleArn` and
+    Microsoft Entra ID, S3-compatible hosts;
+    Amazon Athena: real Athena, the navigation shape and Navigator M against Power BI's,
+    `role` and Microsoft Entra ID, the driver's other authentication types;
+    Delta Sharing: a real sharing server, OIDC sign-in, change data feed,
+    deletion vectors and Delta-format answers, predicate hints, the Navigator against Desktop's;
+    OpenSearch: a real cluster and Amazon OpenSearch Service domain, PPL,
+    Serverless, the AWS credential chain, comparison folding;
     comparing the Databricks type mapping with Desktop's connector; proxies. Snowflake: key-pair
     (JWT) and OAuth sign-in, proxies, private link hosts (accepted, never tried), multi-partition
     and gzip answers and the time, timestamp, binary and semi-structured types from a real account
@@ -874,8 +1467,53 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     document and `$metadata` list its entity sets as such), the navigation tables' column names
     and the M against Desktop's (Learn gives neither), Business Central's environment list
     (needs its administration service), multi-select choice labels, relationship columns,
-    `DynamicsNav.Contents` (no public description) and the other `Dynamics365BusinessCentral.*`
-    functions.
+    the other `Dynamics365BusinessCentral.*` functions.
+    Dynamics NAV (2026-12-15): a first run against a real server instance (whether its service
+    document lists `Company` and the published web services as entity sets, as the fake does),
+    the navigation table's columns and the M against Desktop's, the company list without a
+    company (Learn does not describe it), Windows sign-in; the same for
+    Business Central (on-premises) (2026-12-15), whose connector runs the same code.
+    Azure Cosmos DB v2 (2026-12-15): a real account, Desktop's navigation keys, inferred types
+    and M, Microsoft Entra sign-in, the passdown of filters, sorts and aggregates (DirectQuery).
+    Azure DevOps (`VSTS.*`) and Dynamics 365 Customer Insights, once their arguments and APIs are
+    documented publicly.
+    Azure Cost Management (`AzureCostManagement.Tables`), checked 2026-12-15 and not built: Learn
+    does not tie its tables to documented APIs. Learn's Power Query page (updated 2026-12-02)
+    and Power BI page (2026-09-18) give the function, the data source kind `AzureCostManagement`,
+    the scopes `Billing Profile Id`, `Enrollment Number` and `Manually Input Scope` (a billing
+    account or billing profile path), `numberOfMonths` and the options `startDate` and `endDate`,
+    and the fourteen Navigator tables with the agreements (EA, direct MCA) and scopes each serves.
+    They name no REST operation, API version or column for any table. The only navigation key
+    shown is `riusagedetails`, in a workaround whose options record uses other names
+    (`startBillingDataWindow`, `endBillingDataWindow`) than the parameter table. The only API
+    named is "the current UCDD API", for the Usage details tags. The FinOps toolkit's *Choosing a
+    Power BI data source* (2025-05-08) says the connector "uses an old API version" without
+    naming it, and is no longer maintained. The Consumption and Cost Management REST APIs have
+    operations whose names match most tables (usage details, price sheet, budgets, balances,
+    charges, lots, events, reservation details, summaries, recommendations and transactions).
+    But reading those as the connector's sources, and their properties as its columns, would be
+    a guess. Learn's own hints disagree with it: the template app's Budgets error names a
+    `budgetAmount` column, while the Budgets API returns `amount`. So a report written in Desktop
+    would not be served faithfully. Left: the table-to-API mapping, the API versions, navigation
+    keys and columns, from a public source or a black-box observation of Desktop on a real EA or
+    MCA billing account (none available).
+    SQL Server Analysis Services (2026-12-15): a first run against a real server behind
+    `msmdpump.dll`; a database's cubes in the Navigator and the cube functions Desktop's Navigator
+    writes (`Cube.Transform`, `Cube.AddAndExpandDimensionColumn`, `Cube.AddMeasureColumn`, …;
+    their M not observed); Get data's *SQL Server Analysis Services database* entry; Azure Analysis
+    Services and Power BI's XMLA endpoint (no documented HTTPS endpoint for XMLA), Windows
+    sign-in, the TCP transport; `Culture`, `SubQueries` 0 and 1; reading the answer as it arrives
+    (held whole today); the column names, types (measure columns without `TypedMeasureColumns`)
+    and errors against Desktop's.
+    Fabric (2026-12-15): `Synapse.Contents` (Learn names no API for its workspace discovery),
+    `AzureDataExplorer.KqlDatabase`'s discovery mode, `OutputMetadataRefresh = true`, folded
+    joins, Get data's Warehouse, Lakehouse and KQL Database entries and `source.navigate`, a first
+    run against a real tenant, the Navigator's M and columns against Desktop's.
+    Salesforce (2026-12-15): a first run against a real org (developer.salesforce.com refused
+    automated reading while the client was written, so the REST, Analytics and OAuth details
+    follow its documentation as known), the Navigator's M and column types against Desktop's,
+    relationship columns (`CreateNavigationProperties=true`, "Include relationship columns"),
+    summary and matrix reports, deleted records (`queryAll`), the Bulk API for large objects.
     Spark and Impala (2026-12-13): a first run against a real Spark
     Thrift server, Impala daemon or HiveServer2 (only the fake was available); Hive LLAP's
     Navigator shape against Desktop (its transport constants settled 2026-12-14; Learn announces
@@ -927,10 +1565,26 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     values (read as text), access and refresh tokens and certificate sign-in, ODBC data source
     names (`DSN=`), and the Navigator's M against Desktop's Exasol connector (it needs Exasol's
     ODBC driver, not installed).
+    IBM Netezza (2026-12-15): a first run against a real Netezza server (the protocol is read
+    from IBM's nzpy and nzgo drivers, unchecked; nzpy's PBKDF2 sign-in of 2026-12-07 not
+    followed), stored functions in the Navigator, sorts, groupings and joins
+    folded, `INTERVAL` and `TIME WITH TIME ZONE` as typed values (read as text), Kerberos,
+    external-table transfers, `Value.NativeQuery`, and the Navigator's M against Desktop's
+    Netezza connector (it needs IBM's ODBC driver, not installed).
+    Oracle Database (2026-12-15): a first run against a real Oracle server (every byte layout is
+    read from python-oracledb's thin mode and checked only against BIcraft's own fake server);
+    `tnsnames.ora` aliases, connect descriptors and Easy Connect parameters, wallets, Kerberos and
+    Windows sign-in, Oracle's native network encryption and checksums; CLOB, NCLOB, BLOB, BFILE,
+    intervals, ROWID, objects and XMLTYPE, JSON and VECTOR values; time zones given by region
+    name; DirectQuery's grouped query and folded joins;
+    the Navigator's M, the types and the error texts against Desktop's Oracle connector (it needs
+    Oracle's client, not installed).
     Starburst (2026-12-14): a first run against a real Starburst or Trino server (the value shapes
-    in `data` are BIcraft's reading of Trino's type pages, unchecked), the `Role` option, the
-    system proxy, access tokens, Kerberos, OAuth and Microsoft Entra ID (`StarburstAad.Contents`),
-    named time zones in `timestamp with time zone`, the spooling protocol, session properties
+    in `data` are BIcraft's reading of Trino's type pages, unchecked; `Role`'s `X-Trino-Set-Role`
+    round trip and the bearer token (2026-12-15) too), the system proxy, Kerberos, OAuth, a
+    Data source settings sign-in button for *Starburst secured by Entra ID*
+    (`StarburstAad.Contents` runs since 2026-12-15; Entra single sign-on for DirectQuery), named
+    time zones in `timestamp with time zone`, the spooling protocol, session properties
     (`X-Trino-Set-*`), and the Navigator's kinds, M, type mapping and error texts against
     Desktop's Starburst connector (it needs Starburst's ODBC driver, not installed).
     Azure (2026-12-12): a first run against a real Azure SQL database, Synapse pool, managed
@@ -948,7 +1602,23 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     HDFS (2026-12-14): a first run against a real name node, Kerberos (SPNEGO) and delegation
     tokens, `LISTSTATUS_BATCH` paging of very large folders, the Get data entry's name and
     Navigator against Desktop's (Learn's HDFS connector page was not found on 2026-12-14).
-    Denodo (2026-12-14, not started): `Denodo.Contents` stays refused. Learn's Denodo connector
+    Google Sheets (2026-12-15): a first run against a real Google account, a browser sign-in
+    (Google's OAuth consent; a token is pasted today, one per session, where Desktop keeps one per
+    URL), spreadsheets over the Drive API's 10 MB export limit, the navigation table's shape, the
+    Get data entry and the Navigator's M against Desktop's (Desktop's Google Sheets connector was
+    not opened).
+    Azure HorizonDB and SingleStore (2026-12-15): a first run against a real HorizonDB cluster
+    and SingleStore server, their Navigators (Learn describes neither; BIcraft writes
+    PostgreSQL's and MariaDB's shapes) and types against Desktop's, HorizonDB's service principal
+    sign-in and getting an Entra token, SingleStore's Windows (Kerberos) sign-in, its native query
+    from Get data and `SingleStoreODBC.Query` (signature undocumented).
+    Data Virtuality LDW (2026-12-15, not started): `DataVirtuality.Database` stays refused; Learn
+    and CData Virtuality's pages name a proprietary ODBC driver (ports 35432, 35433 for SSL) and
+    no PostgreSQL protocol, catalog or dialect.
+    Google Analytics (2026-12-15): a first run against a real Google account, Google's browser
+    sign-in (a token is pasted today), the other cube functions (`Cube.Dimensions`,
+    `Cube.Measures`, `Cube.ApplyParameter`, …), the Navigator and its M against Desktop's.
+    Denodo (2026-12-14, not started; checked again 2026-12-15): `Denodo.Contents` stays refused. Learn's Denodo connector
     page documents `Denodo.Contents(DSN, debug, options)` (a DSN name or a connection string
     `SERVER=…;PORT=…;DATABASE=…[;SSLmode=…]` without `Driver`, `debug` a nullable logical, the
     options `ConnectionTimeout`, `QueryTimeout`, `UserAgent`, `Compression` and
@@ -956,7 +1626,8 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     follows PostgreSQL's protocol. What its catalogue answers over that protocol (`pg_catalog`, or
     `GET_VIEWS()`), which sign-in methods and query modes it takes, its default ODBC port and how
     much of VQL matches PostgreSQL's SQL could not be read from Denodo's public pages on
-    2026-12-14, so a client over `crates/postgres` would guess its navigation and folding; it
+    2026-12-14 (on 2026-12-15 Denodo 9.1's ODBC page said only that its driver "is based on the
+    ODBC PostgreSQL driver version 09.05"), so a client over `crates/postgres` would guess its navigation and folding; it
     waits for those facts (or a Denodo server to try).
     Bounded database clients (2026-12-13): PostgreSQL, MySQL and SQL Server messages read and
     discarded (notices, a later result set's rows, rows after an error) and Db2's warning-only
@@ -966,7 +1637,7 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     values, encrypted files and columns stored in other files are refused; the file is read
     whole (no column pruning, row-group streaming or combine of a folder's `.parquet` files);
     the type mapping, the options and the error texts not compared with Desktop.
-- **Where.** `crates/data`, `crates/parquet`, `crates/databricks`, `crates/snowflake`, `crates/postgres`, `crates/mysql`, `crates/db2`, `crates/hive`, `crates/clickhouse`, `crates/bigquery`, `crates/kusto`, `crates/engine/src/refresh.rs`,
+- **Where.** `crates/data`, `crates/parquet`, `crates/databricks`, `crates/snowflake`, `crates/postgres`, `crates/mysql`, `crates/db2`, `crates/hive`, `crates/clickhouse`, `crates/bigquery`, `crates/kusto`, `crates/cosmosdb`, `crates/resourcegraph`, `crates/oracle`, `crates/amazons3`, `crates/athena`, `crates/sigv4`, `crates/engine/src/refresh.rs`,
   `crates/engine/src/preview_eval*.rs`, `crates/engine/src/pbix_struct.rs`.
 - **Connectors against Desktop 2.160 (2026-12-02).** Desktop 2.160.1151.0's Get data lists about
   211 connectors (counted on captures, ±3; [parity-checklist.md](parity-checklist.md) "Desktop UI
@@ -981,9 +1652,12 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   BigQuery (fake server only), and since 2026-12-14 Starburst (fake server only), and since
   2026-12-14 Azure Data Explorer (fake server only), and since 2026-12-14 Dataverse (fake TDS
   server only), and since 2026-12-15 Common Data Service (legacy) and Dynamics 365 Business
-  Central (fake OData services only). Order for the rest, by what users
+  Central (fake OData services only), and since 2026-12-15 Azure Cosmos DB (fake server
+  only), and since 2026-12-15 Azure Resource Graph (fake server only), and since 2026-12-15 Oracle Database (fake server only), and since 2026-12-15 Amazon S3 (fake
+  server only), and since 2026-12-16 Amazon Athena (fake server only), and since 2026-12-16 Delta Sharing (fake server only), and since 2026-12-16 OpenSearch Project and Amazon OpenSearch Service (fake
+  cluster only). Order for the rest, by what users
   connect to and what needs no closed service: first the other databases on the user's own
-  servers (Oracle, Teradata, Sybase,
+  servers (Oracle beyond its first part, Teradata, Sybase,
   Access) and the open forms (ODBC, PDF); then the third-party online services, each its own REST API; Fabric (8 entries),
   the rest of Azure and Microsoft's online services last, or out of scope where only a Microsoft
   sign-in reaches them.
@@ -1072,6 +1746,106 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   number column, do not load into the model (the item says so). Relative paths resolve from the
   first file root, where Desktop's driver uses its own working folder.
 - **Effort.** S (the Desktop check), L (a SQL subset for views and queries).
+
+### G162. Embedding a report in another site (2026-12-16)
+
+- **Asked.** A user asked whether `bicraft-cli serve` can do what Power BI Report Server and
+  Power BI's embedding do: show one report, view only, inside another web page or portal. The
+  maintainer asked for it for release 0.9.0, together with a viewer for the server's readers.
+- **What Power BI does** (public documentation on Microsoft Learn, in our words). Report Server
+  takes options in a report's URL that drop the server's own frame and toolbars, so the report
+  alone can be put in an `<iframe>` of another page. The Power BI service gives a report an
+  address to put in an `<iframe>` of a secure portal: each person signs in with their own account,
+  needs access to the report, and row-level security applies to them. Power BI Embedded lets an
+  application's back end ask the service for an embed token: short-lived, naming the items it
+  opens, and optionally carrying an effective identity (a user name and model roles) that the
+  model's row-level security applies; the page hands the token to the client library, never to
+  the viewer.
+- **Before this lot.** `bicraft-cli serve` served the browser app; a reader signed in and got a read-only
+  view, but it was the whole app window with the editing tools greyed out, and every page sent
+  `frame-ancestors 'none'`, so no other site could frame it.
+- **To build.** (1) A report-only view in the one UI (desktop and browser, pure view state): no
+  ribbon, panes or status bar, the page filling the window, page tabs optional, every reader
+  interaction working; chosen in the browser by the app URL (`embed=1`, `page=`, `tabs=`) and on
+  the desktop by a View toggle. (1b) A viewer for the server's readers and for every caller of a
+  `--read-only` server: the report with its page tabs, the Filters pane as a reader may use it,
+  bookmarks, View as and the server's model roles as today, the exports and print a reader is
+  allowed, and no editing tool; an editor keeps the full app and may switch to the viewer. (2)
+  Framing only where the operator allows it: `--embed-origin ORIGIN` (repeatable, with its
+  configuration file, variable and Helm forms) gives `frame-ancestors` those origins on the embed
+  page only. (3) Embed tokens: issued by an owner, signed by the server with a secret of its own,
+  short-lived, for one workspace and one file, reader access only, carrying model roles and the
+  user name for `USERPRINCIPALNAME()`; passed by the embedding page in the URL fragment and sent
+  by the app as a bearer header, so no login cookie is needed inside a frame. (4) Docs:
+  `docs/embedding.md` and the server notes.
+- **Done (2026-12-16, branch `feat/g162-embed-report`; [embedding.md](embedding.md)).** (1) The
+  report-only view in the one UI (`crates/ui/src/reading.rs`, pure view state): no ribbon, pane,
+  status bar or command palette, the page filling the window, page tabs optional, every reader
+  interaction working; in the browser from the app URL (`embed=1`, `page=`, `tabs=`), on the
+  desktop from View › Report only (Esc leaves it). (1b) The viewer: a server's reader, and every
+  caller of a `--read-only` server, gets the report, its page tabs and a toolbar of the reader's
+  tools (Filters, Bookmarks with View bookmark only, View as, Export to PDF, Print, Report only),
+  with no editing ribbon, pane, palette or File view; an editor switches with View › Reading view
+  and back with Edit report. (2) `--embed-origin ORIGIN` (repeatable; `BICRAFT_EMBED_ORIGINS`, the
+  auth file's `embed_origins`, Helm `viewer.embed.origins`; `https://host[:port]`, `*` and paths
+  refused) gives the embed page `/w/<id>/view/embed/` a `frame-ancestors` of those origins; every
+  other page, the build without the browser app's 404 included, keeps `'none'`. (3) Embed tokens
+  (`crates/auth/src/embed.rs`): HMAC-SHA-256 with the secret of `--embed-secret-file`
+  (`BICRAFT_EMBED_SECRET_FILE`, `embed_secret_file`, Helm `viewer.embed.existingSecret`), 60 s to
+  24 h, one workspace and one file, reader access, model roles and the user for
+  `USERPRINCIPALNAME()`; issued by an owner at `POST /w/<id>/view/embed-token` or by
+  `bicraft-cli serve token embed` (`serve token embed-secret` makes a secret); refused with 401
+  (malformed, tampered, another secret, expired) or 403 (another workspace, not reader-scoped,
+  another file), with no detail that leaks the token or the payload; accepted on the embed view's
+  API only. The browser app reads the token from the address's fragment, takes it off the
+  address, and sends it as `Authorization: Bearer`, its event stream read with `fetch`. (4) Docs:
+  embedding.md, auth.md, server-mode.md, web-deployment.md, kubernetes.md, webui.md,
+  threat-model.md, README.
+- **Left.** The embed page was not exercised in a browser: the app's fragment token, bearer
+  header and `fetch`-read event stream are built for wasm32 and their parsing unit-tested, the
+  server's side tested over sockets. No renewal inside the frame (the site reloads it with a new
+  token) and no list of revoked tokens (rotate the secret). The controller chart
+  (`deploy/helm/bicraft-controller`) has no embed values yet. The embed page offers no export or
+  print.
+- **Effort.** S (the controller chart's values, a browser check of the embed page); M (renewal in
+  the frame, revocation).
+
+### G164. DuckDB database files as a data source (2026-12-16, issue #30)
+
+- **Done, stage 1 (2026-12-16).** Get data › DuckDB database (EN, FR), `source.navigate {kind:
+  duckdb}` (`.duckdb`, `.ddb`, or the kind for a `.db` file): each schema's tables and views
+  through `Odbc.DataSource("driver={DuckDB Driver};database=…", [HierarchicalNavigation=true])` and
+  one step per level (`<db>_Database`, `<schema>_Schema`, `<name>_Table`), the M DuckDB's ODBC
+  driver runs in Power BI Desktop; BIcraft evaluates `Odbc.DataSource` and `Odbc.Query`
+  (`SELECT * FROM [schema.]table` only) itself when the connection names that driver, reading the
+  file with a new crate, `bicraft-duckdb` (L0). Preview, load, refresh, Data source settings (the
+  file) and privacy levels as a file source; PBIX and PBIP keep the M as written. The reader
+  covers storage version 64 (DuckDB's default), the Uncompressed, Constant, RLE, BitPacking,
+  Dictionary and FSST compressions, overflow strings, row groups and deletes, and the types
+  BOOLEAN, the signed and unsigned integers and HUGEINT, FLOAT, DOUBLE, DECIMAL, VARCHAR, BLOB,
+  DATE, TIME, TIMESTAMP (with _S and _MS) and TIMESTAMPTZ, each with NULLs; checksums are checked
+  and every size read from the file is bounded (fuzz target `duckdb_database`)
+  ([formats/duckdb.md](formats/duckdb.md)).
+- **Done, ALP and ALPRD (2026-12-16).** The two compressions DuckDB chooses by default for
+  DOUBLE and FLOAT columns of real data are read for both types, bit for bit, with NULLs, several
+  1024-value vectors per segment, a last vector partly filled, exceptions and deleted rows; every
+  offset, count, exponent, factor and bit width is checked, and a hostile segment is an error
+  naming the compression and the field. A synthetic sales-like table of 250,000 rows written with
+  DuckDB's default settings holds only compressions the reader decodes (BitPacking, RLE, ALP,
+  ALPRD, Dictionary, FSST;
+  [formats/duckdb.md](formats/duckdb.md#what-duckdb-chooses-for-a-realistic-table)).
+- **Left (stage 2).** The deprecated Chimp and Patas compressions (no longer written by DuckDB
+  1.5), and ZSTD, Roaring, Empty and DictFSST (which DuckDB 1.5 does not write in storage version
+  64 files, even when forced), are refused by name; nested types (LIST, STRUCT, MAP, ARRAY,
+  UNION), ENUM, INTERVAL, UUID, BIT and TIMESTAMP_NS columns load as error cells; a `.wal` with
+  changes is refused (checkpoint first)
+  rather than replayed; storage versions 65 to 68 (files attached with a newer
+  `STORAGE_VERSION`) and encrypted files are refused. SQL views other than `SELECT * FROM` a
+  table are listed but not loadable, and `Odbc.Query` runs nothing else. The Navigator's shape and
+  the M were not compared with Desktop: that needs DuckDB's ODBC driver installed on the
+  maintainers' machine (the maintainer's OK).
+- **Effort.** M (the nested types, the newer storage versions with their compressions), S (WAL
+  refusal to replay), S (the Desktop check).
 
 ## P3
 
@@ -2003,6 +2777,38 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   first): engine `a_csv_export_writes_values_as_desktop_does` (Desktop's two CSV files),
   `cells_are_quoted_dated_and_lettered` (booleans); locale
   `ungrouped_formats_keep_everything_but_the_group_separator`.
+  On 2026-12-15 (branch `feat/desktop-render-export`, Power BI Desktop 2.160.1233.0) Desktop's
+  CSV of a table sorted by a text column of 90 synthetic words (case, accents, ligatures,
+  symbols, digits, an empty text, a blank, six other scripts; `cargo xtask oracle-gen
+  fluentparts`, exported with the new `tools/render-oracle/export.mjs`) gave its text order:
+  `-` and `'` passed over, symbols then digits then letters, `+ < = >` after `~`, case and
+  accents ignored first, `æ œ ß` as `ae oe ss`, other scripts after Latin
+  ([formats/export-data.md](formats/export-data.md#text-order)). `bicraft_locale::collation`
+  (new) gives that order and the engine sorts text by it; an empty text is written `""`, a
+  blank stays an empty field. Tests (each seen red first): locale
+  `text_sorts_in_the_order_desktop_exported`, `hostile_text_keeps_a_total_order`; engine
+  `a_csv_export_sorts_text_as_desktop_does` (both read
+  `crates/engine/tests/desktop/export_text_order.json`).
+  On 2026-12-15 (branch `feat/desktop-render-dax-order`, Power BI Desktop 2.161.732.0) DAX text
+  comparisons were run on Desktop's engine (`cargo xtask oracle-gen fluentchecks`, queries
+  through `xtask/interaction-oracle/replay.ps1`): `<`, `=`, `==` over 118 texts pairwise,
+  `MINX`/`MAXX`/`CONCATENATEX` over ties, `TOPN` and `ORDER BY`
+  ([formats/export-data.md](formats/export-data.md#dax-comparisons-of-text-desktop-21617320)).
+  The evaluator's `cmp_text` now compares by `bicraft_locale::collation::compare_without_case`
+  (case ignored in every script, accents kept, ligatures as their letters, `-` and `'` a last
+  difference), so `<`, `=`, `MIN`, `MAX`, `TOPN` and `ORDER BY` follow Desktop; the collation
+  orders acute before grave and sorts `Ǆ` as `dz`. Tests (each seen red first): engine
+  `text_comparisons_follow_desktops_dax_order`, `text_min_max_topn_and_order_by_follow_desktop`,
+  `cmp_text_is_the_collation_order_without_case` (all read
+  `crates/engine/tests/desktop/dax_text_order.json`).
+  Later on 2026-12-15 (branch `feat/g53-dax-text-one-spelling`) the evaluator's table
+  constructor and the calculated columns it computes keep one spelling per value, the first
+  met, under the model culture's `TextStorage` (en-US: ASCII case only), as Desktop's engine
+  wrote `{"apple", "Apple"}` as `apple` twice; `SELECTCOLUMNS` and the other functions copy
+  those values. Tests (each seen red first): engine
+  `dax_texts_equal_up_to_ascii_case_take_the_first_spelling`, and
+  `text_min_max_topn_and_order_by_follow_desktop` now compares the tie answers exactly and
+  checks the observed `DISTINCT` count (110 of 118 words).
 - **What is left.**
   - A PAC run (Windows, not installed) and a validator run on exports of real reports; CFF faces
     are embedded whole, not subset. Print has no dialog of its own (page setup, printer): the OS's
@@ -2017,12 +2823,16 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     Values are raw
     (numbers, ISO dates in CSV) rather than with their format strings; the current layout of a
     table is the summarized table, and its matrix has no subtotals.
-  - CSV row order: Desktop sorts text by its engine's collation (`=Gloves` before `-Pedals`),
-    BIcraft by the characters (`-Pedals` first). Desktop's display culture (its language) is not
-    known to a file, so `format_culture` defaults to the model's culture and the app does not pass
-    its own language. Whether a visual whose header hides More options should refuse a reader's
-    export (as a reader of the Power BI service cannot reach it) is a product decision; Desktop has
-    no other per-visual switch. Desktop wrote neither underlying data nor XLSX to compare with.
+  - Text order: the order of accents other than acute, grave, circumflex and diaeresis was not
+    observed, nor the spelling of texts differing only by ASCII case that a DAX function
+    computes in a query (`SELECTCOLUMNS(T, "x", UPPER(…))`, kept as computed). `DISTINCT` of a
+    table keys text by Unicode lowercase, so it also merges `Ω`/`ω`, `жук`/`ЖУК`, `Ǆ`/`ǆ`: 105
+    rows where Desktop counted 110 over the 118 words (`dax_text_order.json`). Desktop's
+    display culture (its language) is not known to a file, so `format_culture` defaults to the
+    model's culture and the app does not pass its own language. Whether a visual whose header
+    hides More options should refuse a reader's export (as a reader of the Power BI service
+    cannot reach it) is a product decision; Desktop has no other per-visual switch. Desktop
+    wrote neither underlying data nor XLSX to compare with.
   - In the browser app, Save a copy as writes into the workspace and makes the
     copy the open file, so it stays an editor's; a reader under model roles gets no model
     documentation, converted file or redacted copy (refused, not reduced to what its roles show).
@@ -2683,6 +3493,56 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   `Hdfs.Files(url)` and its CSV files combined). Tested against the fake name node only
   (`get_data_hdfs_lists_the_folder_and_loads_its_csv_files`; French labels in
   `the_sharepoint_entries_and_settings_speak_french`).
+- **Google Sheets (2026-12-15, G21).** An entry after Google BigQuery (`source.navigate {kind:
+  googlesheets, url}`): the spreadsheet's URL and an access token (a password field; Connect
+  stores it with `source.credentials {kind: googlesheets, token}`), with a note that the token
+  comes from Google and that `BICRAFT_GOOGLE_SHEETS_TOKEN` is read when none is stored (EN, FR). The
+  Navigator lists the spreadsheet's sheets as a workbook's (BIcraft's own shape, not compared with
+  Desktop). Tested against the fake Drive API only
+  (`get_data_google_sheets_stores_the_token_lists_previews_and_loads`).
+- **Google Analytics (2026-12-15, G21).** An entry after Google Sheets: an optional property id,
+  the API names of its dimensions and measures (comma-separated) and an access token (a password
+  field; Connect stores it with `source.credentials {kind: googleanalytics, token}`), with a note
+  on the `analytics.readonly` scope and `BICRAFT_GOOGLE_ANALYTICS_TOKEN` (EN, FR). Without a
+  property the Navigator lists the accounts' properties (cubes, not loadable as such); with one,
+  its dimensions and measures, one item each; with dimensions and measures, one report table
+  (`source.navigate {kind: googleanalytics, property, dimensions, measures}`; BIcraft's own shape
+  and M, not compared with Desktop). Tested against the fake Admin and Data API only
+  (`get_data_google_analytics_lists_properties_then_loads_a_report`).
+- **Azure Table Storage and Azure HDInsight (HDFS) (2026-12-15, G21).** Two entries after Azure
+  Data Lake Storage Gen2: Table Storage takes the account's name or URL and offers the account key
+  or an organizational account only (`source.navigate {kind: azurestorage, account, service:
+  table}`: the tables, kind Table, each `AzureStorage.Tables(account){[Name=…]}[Data]`);
+  HDInsight (HDFS) the cluster's storage account and an optional container, with the account key
+  or anonymous access (`service: hdinsight`: `HdInsight.Containers`, `HdInsight.Files`), EN and
+  FR. Data source settings list an Azure Storage account (a query's, or one whose credential was
+  entered), show its credential kind (account key, organizational account, shared access
+  signature, anonymous) and change it on OK through `source.credentials` (the secret never shown
+  back, emptied once sent, out of the history); Sign in…, Sign out and Clear Permissions run
+  `source.sign_in`, `source.sign_out` and `source.credentials {clear}` for the account. Tested
+  against the fake server only
+  (`the_table_entry_lists_tables_and_settings_change_the_credential`,
+  `the_hdinsight_entry_lists_a_container_anonymously`, `the_storage_entries_speak_french`).
+- **Azure Cosmos DB and Azure Resource Graph (2026-12-15, G21).** Two entries after Azure
+  HDInsight (HDFS). Azure Cosmos DB takes the account's URL, an optional database and the account
+  key (a password field; Connect stores it with `source.credentials {kind: cosmosdb, url, key}`),
+  then `source.navigate {kind: cosmosdb, url, database?}`: each collection one item,
+  `DocumentDB.Contents(url, database, collection)`. Azure Resource Graph takes a query (a
+  multi-line field), a scope (Default, Tenant, Subscription, Management group), the subscription
+  and management group ids, *Every record* (`result_truncated: false`) and an access token
+  (`source.credentials {kind: resourcegraph, token}`, else the sign-in), then `source.navigate
+  {kind: resourcegraph, …}`: one item, `Query`, checked and previewed at once. EN and FR. Data
+  source settings name both sources (they showed as files before), take a new account key or token
+  on OK (never shown back, out of the history), clear them, keep their privacy levels in the app's
+  settings, and offer Sign in… and Sign out for Resource Graph (`source.sign_in {kind:
+  resourcegraph}`, no server). BIcraft's own Navigator shapes and M, not compared with Desktop.
+  Left: a Cosmos DB collection's item has one `record` column (`Document`), so Load is refused
+  (the dialog shows the engine's refusal) until the item expands its documents or the query is
+  edited; `source.settings` lists a held Cosmos DB key only when a model query names the account.
+  Tested against the fake Cosmos DB and Resource Graph endpoints only
+  (`the_cosmos_db_entry_stores_the_key_lists_and_previews_collections`,
+  `the_resource_graph_entry_runs_a_query_and_settings_take_its_token`,
+  `the_azure_entries_speak_french`).
 - **Common Data Service (legacy) and Dynamics 365 Business Central (2026-12-15, G21).** Two
   entries after Dataverse: the environment's URL (`source.navigate {kind: dataverse_legacy,
   url}`), and the environment with an optional company (`{kind: business_central, environment,
@@ -2706,6 +3566,13 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   Data source settings lists, edits and clears its token (kind `bigquery`, source
   `GoogleBigQuery`). Tested against the fake BigQuery REST server only
   (`get_data_bigquery_stores_the_token_lists_previews_and_loads`).
+- **Salesforce objects and Salesforce reports (2026-12-15, G21).** Two entries after Business
+  Central (`source.navigate {kind: salesforce, url?, reports, api_version?}`): an optional login URL
+  (empty: production's) and API version, and an access token, emptied once sent
+  (`source.credentials {kind: salesforce, url?, token}`); a note on the org's sign-in (EN, FR).
+  Data source settings lists the login URL with its token, edits and clears it, and signs in
+  (consumer key and callback port fields, EN, FR). Tested against the fake Salesforce server only
+  (`get_data_salesforce_stores_the_token_lists_previews_and_loads`).
 - **Starburst (2026-12-14, G21).** An entry after ClickHouse (`source.navigate {kind: starburst}`): a
   server (`host:port`, port 443 by default), an optional catalog (empty: every catalog,
   `StarburstPresto.Contents(host, port)` then a `<catalog>_Database`, a `<schema>_Schema` and a
@@ -2751,11 +3618,91 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   row a tree item with its expanded or checked state. Pure view state: the queries and the
   loaded names do not change. Unlike Desktop, every database is listed at once, not when its
   folder opens ([desktop-connectors.md](formats/desktop-connectors.md)).
+- **ODBC, Dynamics NAV, PDF, Python and R scripts (2026-12-15, branch `feat/g21-getdata-misc`).**
+  Gallery entries for sources the engine already ran: *ODBC* (connection string, optional SQL
+  statement, a Basic credential stored by the new `source.credentials {kind: odbc}` as the mapped
+  connector's sign-in), *Dynamics NAV* (OData URL, company, the same Basic fields, stored as a
+  web credential), *PDF* (a file entry; `source.navigate {kind: pdf}` and `NavKind::Pdf` list the
+  pages and tables of `Pdf.Tables`, header row promoted, types detected), *Python script* and *R
+  script* (`source.navigate {kind: python | r, script}`: the data frames, each
+  `Source{[Name=…]}[Value]`; the entry says the script runs in the user's own interpreter and
+  Connect stays off until the user ticks the allowance, which Connect, previews and Load pass as
+  `allow_connectors`; the engine refuses without it, to readers and in server mode). EN and FR,
+  every field labelled; tested with egui_kittest against the PostgreSQL and Dynamics fakes and a
+  PDF file of our own (`crates/ui/src/tests/get_data_other_ui_tests.rs`); the Python run only
+  where Python and pandas are installed, R not run (no R here).
+- **Oracle, Netezza, Starburst (Entra ID), Cosmos DB v2, Business Central (on-premises), Active
+  Directory, Amazon S3 and OLE DB (2026-12-16, branch `feat/g58-get-data-new-connectors`).**
+  Gallery entries, together before ODBC, for sources the engine already ran: *Oracle database*
+  (server, optional SQL statement, an Oracle user; `source.credentials {kind: oracle}` then
+  `source.navigate {kind: oracle}`, no database), *IBM Netezza* (server, database, a Netezza user;
+  `{kind: netezza}`), *Starburst (Microsoft Entra ID)* (Starburst's server and optional catalog,
+  an access token instead of the login: `source.credentials {kind: starburst, authentication:
+  token}`, then `{kind: starburst_entra}`), *Azure Cosmos DB v2* (the account's URL and key:
+  `{kind: cosmosdb}` credentials, `{kind: cosmosdb_v2, url}`), *Dynamics 365 Business Central
+  (on-premises)* (Dynamics NAV's fields, `{kind: business_central_onprem}`), *Active Directory*
+  (a domain and an alternate credential: `{kind: activedirectory}` both), *Amazon S3* (an
+  optional bucket or folder URL, an access key id, secret and optional session token: `{kind:
+  amazons3}` both) and *OLE DB* (a connection string and an optional SQL statement, `{kind:
+  oledb}`; no credential field: it signs in as the mapped connector, the SQL Server login held
+  for the server). EN and FR, every field labelled, Tab moving egui's focus through them; tested
+  with egui_kittest against the fakes of `bicraft-oracle`, `bicraft-postgres` (Netezza),
+  `bicraft-trino`, `bicraft-cosmosdb`, `bicraft-webdata`, `bicraft-ldap`, `bicraft-amazons3` and
+  `bicraft-sqlserver` (`crates/ui/src/tests/get_data_new_ui_tests.rs`): each writes its function,
+  previews and loads rows (Active Directory previews a category; its Load shows the engine's
+  refusal of the objects' `Attributes` record column in the window, the records being expanded in
+  the Power Query editor first). Their Navigator M is BIcraft's own, not compared with Desktop's.
+  Left: a credential field in the OLE DB entry (the engine has no `source.credentials {kind:
+  oledb}`; the login is typed in the SQL Server entry or Data source settings), Data source
+  settings' fields for Amazon S3's key, Starburst's sign-in button for its Entra ID server.
+- **SQL database in Fabric, Fabric SQL analytics endpoint, OneLake Files, Amazon Athena, Delta
+  Sharing, OpenSearch Project and Amazon OpenSearch Service (2026-12-16, branch
+  `feat/g58-get-data-new-connectors-2`).** Gallery entries, together before ODBC, for sources the
+  engine already ran: *SQL database in Fabric* (workspace ID and SQL database ID, `{kind:
+  fabric_sql}`) and *Fabric SQL analytics endpoint* (workspace ID, item name, Lakehouse or
+  Warehouse, `{kind: fabric_sql_analytics}`), both with no credential field (Microsoft Entra
+  sign-in only, from the command palette); *OneLake Files* (a path from `/`, an optional access
+  token stored as `source.credentials {kind: azurestorage, account: onelake, authentication:
+  token}`, then `{kind: onelake}`); *Amazon Athena* (a DSN and an optional AWS access key, `{kind:
+  amazonathena}` both); *Delta Sharing* (the profile's endpoint, an optional share and a bearer
+  token, `{kind: deltasharing}` both); *OpenSearch Project* and *Amazon OpenSearch Service*
+  (server, port, an Encrypted (SSL) box, and anonymous, user and password or an AWS key with its
+  region, `{kind: opensearch | amazon_opensearch}`). Data source settings' window edits Athena's
+  key, Delta Sharing's token and OpenSearch's three kinds of sign-in, and clears the first two.
+  EN and FR, every field labelled, Tab moving egui's focus through them, secrets kept out of the
+  command history; tested with egui_kittest against the fakes of `bicraft-sqlserver` (Fabric),
+  `bicraft-azstorage` (OneLake), `bicraft-athena`, `bicraft-deltasharing` and
+  `bicraft-opensearch` (`crates/ui/src/tests/get_data_service_ui_tests.rs`): each writes its
+  function, previews and loads rows. Their Navigator M is BIcraft's own, not compared with
+  Desktop's. Left: a credential field in the Fabric entries (SQL Server credentials hold no
+  token); the token typed in OneLake's entry is tested as sent, not as used (the fake storage
+  server's account is keyed by its loopback URL, so the test stores the token for it as a sign-in
+  would).
+- **Elasticsearch and FHIR (2026-12-16, branch `feat/g58-get-data-elastic-fhir`).** Two more
+  service entries after the OpenSearch ones (73 to 75 entries): *Elasticsearch* (the cluster's
+  URL, then anonymous or a user name and password, `source.credentials {kind: elasticsearch, url,
+  authentication: basic}` then `{kind: elasticsearch, url}`; the Authentication list offers no AWS
+  key, and the note says document identifiers are not read, so no `keyColumnName` field) and
+  *FHIR* (the base URL, an optional search query and a pasted organizational access token,
+  `source.credentials {kind: fhir, url, token}` then `{kind: fhir, url, search_query?}`). When a
+  FHIR type's preview shows records, lists or nested tables, the Navigator names those columns in
+  a plain warning (a live region): expand or remove them with Transform data before loading. Load
+  does not refuse such a table (it keeps the query and columns, as for every connector; the rows
+  are read at refresh), so the warning comes before it. Data source
+  settings already edited both credentials. EN and FR, every field labelled, Tab through them,
+  secrets emptied and kept out of the command history; tested with egui_kittest against
+  `bicraft-opensearch`'s Elasticsearch mode and `bicraft-fhir`'s fake server. Their Navigator M
+  is BIcraft's own (Desktop's category for both is not modelled: the gallery is one list). Left:
+  a `keyColumnName` field (the engine refuses one); Microsoft Entra sign-in for FHIR in the app
+  (the token is pasted); the refresh's refusal of a nested FHIR column is read from the engine's
+  code (`query_preview.rs`'s fallback, `bicraft_data::m` cells), not run in a UI test (the test
+  model has no file to refresh); the nested-values warning for sources other than FHIR.
 - **Left.** No other database or online connector in the gallery (beyond the Azure ones and Amazon
-  Redshift of 2026-12-12, SAP HANA, IBM Informix, Spark, Impala, Hive LLAP, Azure HDInsight Interactive Query, MariaDB, Vertica, ClickHouse and Exasol of 2026-12-13, Google BigQuery, Starburst, Azure Data Explorer, Dataverse and Hadoop File (HDFS) of 2026-12-14); Azure Blob Storage and Azure Data Lake Storage Gen2 have gallery entries (2026-12-14; their Navigator lists one container at a time as a folder, BIcraft's own shape, not compared with Desktop) but no account key or SAS fields in Data source settings; the SAP HANA entry's Navigator (no packages
-  or calculation views), the Informix entry's (its Schema/Item step is BIcraft's choice) and the Hive LLAP (no entry in Desktop 2.160's gallery), MariaDB, Vertica, ClickHouse, Exasol, Google BigQuery, Starburst Azure Data Explorer and Hadoop File (HDFS)
-  entries' (BIcraft's own shapes) not compared with Desktop's (Informix, Vertica and Starburst tried 2026-12-14: Desktop's client or driver did not get through, see above); the Db2 entry's Navigator not compared (same reason); Get data's *Spark* entry has no hierarchical option (`source.navigate` has); the Azure and Amazon Redshift entries' Navigator queries not compared
-  with Desktop's (Redshift's driver needs a certificate Windows trusts); the XML Navigator's M not
+  Redshift of 2026-12-12, SAP HANA, IBM Informix, Spark, Impala, Hive LLAP, Azure HDInsight Interactive Query, MariaDB, Vertica, ClickHouse and Exasol of 2026-12-13, Google BigQuery, Starburst, Azure Data Explorer, Dataverse and Hadoop File (HDFS) of 2026-12-14, Google Sheets and Google Analytics of 2026-12-15, ODBC, Dynamics NAV, PDF and the Python and R script entries of 2026-12-15, Oracle, IBM Netezza, Starburst (Microsoft Entra ID), Azure Cosmos DB v2, Business Central (on-premises), Active Directory, Amazon S3 and OLE DB of 2026-12-16, SQL database in Fabric, Fabric SQL analytics endpoint, OneLake Files, Amazon Athena, Delta Sharing, OpenSearch Project, Amazon OpenSearch Service, Elasticsearch and FHIR of 2026-12-16, their Navigator M BIcraft's own, not compared with Desktop's); Azure Blob Storage and Azure Data Lake Storage Gen2 have gallery entries (2026-12-14; their Navigator lists one container at a time as a folder, BIcraft's own shape, not compared with Desktop), and Data source settings show and change an Azure Storage account's credential kind (2026-12-15); Azure Table Storage and Azure HDInsight (HDFS) have gallery entries (2026-12-15; BIcraft's own Navigator shapes, not compared with Desktop); the SAP HANA entry's Navigator (no packages
+  or calculation views), the Informix entry's (its Schema/Item step is BIcraft's choice) and the Hive LLAP (no entry in Desktop 2.160's gallery), MariaDB, Vertica, ClickHouse, Exasol, Google BigQuery, Starburst Azure Data Explorer, Hadoop File (HDFS), Google Sheets and Google Analytics
+  entries' (BIcraft's own shapes) not compared with Desktop's (Informix, Vertica and Starburst tried 2026-12-14: Desktop's client or driver did not get through, see above); Azure Cosmos DB and Azure Resource Graph have gallery entries and Data source settings fields (2026-12-15; BIcraft's own Navigator shapes and M, not compared with Desktop); SQL Server Analysis Services, Microsoft Fabric's Warehouse and Lakehouse and its KQL Database run in M (2026-12-15) but have no `source.navigate` kind yet, so no gallery entry (each needs its Navigator in the engine first: Analysis Services a database's statement, Fabric the workspaces and items, KQL Database `AzureDataExplorer.KqlDatabase` items), and Data source settings have no Analysis Services credential field; the Db2 entry's Navigator not compared (same reason); Get data's *Spark* entry has no hierarchical option (`source.navigate` has); the Azure and Amazon Redshift entries' Navigator queries not compared
+  with Desktop's (Redshift's driver needs a certificate Windows trusts; on 2026-12-15 the prompt to
+  trust a throwaway CA was not answered, [desktop-connectors.md](formats/desktop-connectors.md)); the XML Navigator's M not
   compared with what Desktop's XML Navigator writes; the Snowflake and Databricks Navigator queries not compared with
   what Desktop's Navigator writes; the Navigator's M (step names, `Csv.Document` without
   `Columns`, BIcraft's own folder combine) not compared with what Desktop writes; xlsx is tested
@@ -5405,7 +6352,23 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     `⌃Tab` on macOS, `Ctrl+Tab` elsewhere. The bundled fonts draw the four symbols. Tests:
     `the_same_chord_reads_in_each_platforms_names`,
     `chords_inside_sentences_are_swapped_and_the_rest_kept`, `on_macos_no_row_says_ctrl`.
+  - 2026-12-16: two macOS-only tests start the real app in a real window (docs/ci.md "The desktop
+    app in a real window"), after public issue #29 (0.8.0 aborted while the native Open dialog
+    was up, which no check caught: none opened a window). `macos_dialog`
+    (`apps/bicraft-desktop/tests/macos_dialog.rs`, `BICRAFT_MACOS_GUI_TEST=1`) presses Cmd+O
+    through egui's input with the Retail template open and wakes the event loop every 5 ms for
+    10 s while the dialog is up; the release smoke test (`BICRAFT_SMOKE_WINDOW=1`) drives
+    `bicraft --control 0` from the extracted archive through `bicraft-cli ui` (open, wait,
+    screenshot, Model and Report views) and checks the app is still running and ends from its
+    stop. Elsewhere both print a note and pass (seen on Windows).
 - **Left.**
+  - `macos_dialog` does not reproduce issue #29's abort: on GitHub's `macos-15-intel` runner
+    (2026-12-16, a temporary branch of the public repository with the 0.8.0 tree and the test)
+    the 0.8.0 code passed it (the dialog up, 531 wake-ups in 10 s, no abort); the Apple silicon
+    runner was not available in three tries. The abort likely needs input events delivered
+    while the dialog is up, which only an AppKit event posted from the test could give
+    (`unsafe` code: the maintainers' decision). Neither test has run on the fixed code on a Mac
+    yet; the release smoke test's window check runs at the next release.
   - No macOS build has run yet: the private repository's Actions are off, so the first one is the
     next release tag or a manual run of the workflows on the public repository. Tests that fail
     only on macOS (case-insensitive APFS, fonts, timing) would show there first.
@@ -6153,10 +7116,171 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     `an_empty_subtitle_takes_the_by_part_of_the_automatic_title`. A new report now opens in that
     look (`report.new` names the base theme); the app draws the selected visual's header before
     its right-click menu, which the header covered and blocked where they overlapped.
+  - Fluent 2 lines, tables and slicers (2026-12-15, branch `feat/desktop-render-export`, Power BI
+    Desktop 2.160.1233.0): a second synthetic report (`cargo xtask oracle-gen fluentparts`) read
+    with `geometry.mjs` and the new `fonts.mjs`; the values are recorded in
+    `crates/render/tests/desktop/fluent2_parts.json`. Line charts follow
+    `lineStyles.lineChartType`: `smooth` is Desktop's monotone cubic (flat where the line turns,
+    the controls equal to Desktop's to 0.01 px), `step` turns half-way between two points, and
+    the Fluent 2 theme makes smooth the default, as Desktop does. Tables on that theme draw the
+    40 px action band with its Filter button, a 37 px regular header over a 1 px rule, 27 px rows
+    without rules, a 28 px bold total under a rule, natural column widths and Desktop's scroll
+    bar. List slicers draw 16.8 px boxes 38 px apart with Desktop's grey outline, and single
+    select (`strictSingleSelect`, now `strict_single` in the snapshot) draws radio buttons and no
+    "Select all" row. The snapshot's theme carries `fluent2: true` for that base theme.
+    ([render.md](render.md#line-shapes-tables-and-slicers-2026-12-15)). Tests:
+    `a_smooth_line_bends_where_desktop_drew_it`, `a_step_line_turns_half_way_as_desktop_drew_it`,
+    `a_fluent2_table_takes_desktops_rows_header_and_total`,
+    `a_fluent2_list_slicer_takes_desktops_boxes_and_radio_buttons`, and the Fluent 2 snapshot test
+    now checks the smooth default, the regular header and the `fluent2` flag.
+  - A subtitle is drawn only under a shown title (2026-12-15, branch `fix/saas-card-trend`): under
+    the Fluent 2 base theme, whose subtitles are shown, a chart with its title off drew the
+    automatic title as its subtitle, which took the SaaS metrics template's 40 px KPI sparklines'
+    whole height ("MRR by Month…" and no line) and wrote "Revenue by Mont…" over the finance
+    template's. `bicraft_render` and the HTML viewer now skip the subtitle (and divider) when the
+    title is off ([render.md](render.md), "Fluent 2 base theme"). Test:
+    `a_hidden_title_hides_the_subtitle`.
+  - Compared with Power BI Desktop 2.161.732.0 (the Store updated it; 2026-12-15, branch
+    `feat/desktop-render-dax-order`, synthetic report `cargo xtask oracle-gen fluentchecks` read
+    with the new `tools/render-oracle/checks.mjs`; values in
+    `crates/render/tests/desktop/fluent2_parts.json`): a visual whose title is off draws neither
+    subtitle nor divider (line chart, card, 120 × 50 chart), as BIcraft already did; the default
+    line is 3 px at every page zoom (the 2.5 px came from reading pixels), now the Fluent 2
+    theme's `lineStyles.strokeWidth`; the action band counts: "Filter (n)" the visual's own
+    filters with a condition (page filters, slicers and cross-filters not counted), and on tables
+    a "Sort (n)" button left of it (new in 2.161) counting the sorted fields; matrices draw the band
+    with Filter alone; a title shares the band's line and the grid keeps its place
+    (`tables::action_band`, `action_buttons`, `Fmt::filters` / `sorts`, `draw_visual`). Single
+    select with nothing selected filters the page by its first item in Desktop (recorded, not
+    matched). Tests (each seen red first): render
+    `a_fluent2_band_counts_the_visuals_filters_and_sorts`,
+    `a_hidden_title_hides_the_subtitle_and_divider_as_desktop_does` (red with the title condition
+    removed from the subtitle), engine `a_fluent2_base_theme_named_without_its_file_takes_desktops_drawn_values`
+    (the line width) ([render.md](render.md#titles-line-width-action-buttons-and-single-select-2026-12-15-desktop-21617320)).
+  - Single select's automatic first item (2026-12-15, branch `feat/g146-single-select-first-item`,
+    from the Desktop 2.161.732.0 observation above): a slicer set to single select with nothing
+    selected selects the first item it lists (in its own order, after its own filters), and the
+    page's other visuals are filtered by it. One function, `interact::effective_shown` (over
+    `preview::slicer_first_item`, cached like a visual's data), writes that item into the derived
+    data, display and highlight reports, and every path that shows the report as the reader sees
+    it goes through it: the snapshot (so the renderer, the app and the viewer draw the item
+    selected in list, drop-down and tile styles), `visual.export_data`, see records, the
+    Performance analyzer and `visual.analyze`. A saved or clicked selection wins; a cleared one
+    gives the first item back; a multi-select slicer with nothing selected and a slicer showing
+    no item filter nothing; the report and its files are unchanged (Desktop's observation does
+    not say it saves the item). Tests (engine `interact_tests`):
+    `single_select_with_nothing_selected_filters_the_page_by_its_first_item`,
+    `a_saved_selection_wins_over_single_selects_first_item`,
+    `a_single_select_slicer_without_items_filters_nothing`,
+    `single_selects_first_item_is_drawn_selected`.
+  - The render test report (2026-12-16, branch `feat/g146-render-test-report`): one stable
+    synthetic PBIP, `cargo xtask oracle-gen rendertest` (19 pages: a page per visual family BIcraft
+    draws and pages for titles, data labels, axes and gridlines, legends, conditional formatting,
+    small multiples and page sizes; each visual keyed by what it shows), committed in
+    `testsupport/rendertest/` and kept in step with its generator by a test, and checks over every
+    page in the Fluent 2 base theme, the classic look and a dark theme over each (every visual
+    drawn, texts inside their visual, no overlapping texts, the expected texts drawn, nothing
+    outside the visuals, 4.5:1 text contrast); what they find is listed in
+    `testsupport/rendertest/findings.txt`, so a regression or a fix fails the test until the list
+    follows (`xtask/src/oracles/rendertest_tests.rs`; [render.md](render.md#render-test-report-2026-12-16)).
+  - The render test report's layout findings (2026-12-16, branch `fix/g146-render-layout`): the
+    waterfall keeps its legend in its own band (at the bottom, under the category labels; it drew
+    it over them); the waterfall draws its breakdown (BIcraft's reading of Learn's waterfall
+    page: each category's step split into the change of each breakdown item, the five largest by
+    size first, the rest summed into one "Other" step, the category's label centred under its
+    steps, each step's tip naming its item); the list, button and text slicers draw their header
+    whole (its line box starts at the body's top: the letters' top was cut); text runs cut by
+    the edge of the box they are drawn in are marked (`clipped` in `report.render`'s text dump)
+    and the render checks list them. The slicers drawing one item were not a drawing fault: the
+    report's single-select slicer takes its first item, as Desktop 2.161.732.0 does, and filtered
+    the other Category slicers of its page down to it; the report now turns its interactions
+    with them off (`page.interactions`), so they draw all their items. Tests seen red without
+    their change: `a_waterfall_legend_at_the_bottom_stays_under_the_category_labels`,
+    `a_waterfall_breakdown_splits_each_step_by_item`, `the_new_slicers_header_is_drawn_whole`,
+    `runs_cut_by_a_composited_canvas_are_marked`, and the render checks (12 headers cut with the
+    old baseline).
+  - Theme colour classes (2026-12-16, branch `fix/g146-dark-theme-text`): a theme's structural
+    colour classes come before a look's own colours, as Microsoft Learn ("Create custom report
+    themes") ties them to texts and grids. `theme::resolve` keeps the classes the theme files set
+    (snapshot `theme.color_classes`). The Fluent 2 base theme's measured styles are built from
+    them: titles, table, card and slicer text, subtitles, axis and legend labels, card category
+    labels, gridlines and table rows. In the classic look the renderer replaces its fixed greys
+    with them (titles, axis and legend labels, slicers, tables, card labels, `Ctx::classic_ink`).
+    The text slicer's hint takes the secondary class and Fluent 2's action buttons the
+    background. A dark theme's texts now read on its page, with 169 render-test findings off the
+    list ([render.md](render.md#theme-colour-classes-2026-12-16)). Tests
+    `a_dark_theme_over_fluent2_colours_texts_and_grids_by_its_classes` and
+    `a_dark_themes_colour_classes_replace_the_classic_greys`.
+  - The render test report in Power BI Desktop 2.161.732.0 (2026-12-16, branch
+    `feat/g146-render-desktop-capture`): every page captured as written (Fluent 2) and under
+    BIcraft's dusk theme, and compared page by page and visual by visual
+    ([render.md](render.md#desktop-capture-of-the-render-test-report-2026-12-16)). What Desktop
+    answered, now drawn so: automatic inside data labels of columns, bars, funnels and treemaps
+    take the theme's background colour on every fill (white under Fluent 2, #1E2130 under a dark
+    theme); a met KPI's value and trend area, and a waterfall's increases and decreases, take the
+    theme's `good` and `bad` colours (Fluent 2: #9FD89F, #EEACB2); a page navigator under Fluent 2
+    has no frame and draws buttons in the theme's background outlined #D1D1D1 with its foreground
+    text, the current page filled with the first data colour darkened by 40 % (#0A5599 under
+    Fluent 2, #4C6B99 under dusk) and its text in the background; an automatic title without a
+    "by" part (gauges, the filled map) draws no subtitle. The pairs under 4.5:1 that Desktop draws
+    itself (white on #118DFF, #E66C37 and #E044A7, the KPI's #9FD89F on #ECF7EC, dusk's current
+    page #1E2130 on #4C6B99) are accepted by the render checks with their reason
+    (`DESKTOP_COLOURS`), so they left the findings. Tests:
+    `inside_labels_take_the_themes_background_as_desktop_does`,
+    `kpis_and_waterfalls_take_the_themes_sentiment_colours`,
+    `a_fluent2_page_navigator_draws_desktops_buttons`,
+    `an_automatic_title_without_a_by_part_draws_no_subtitle` (bicraft-render, reading
+    `crates/render/tests/desktop/rendertest.json`),
+    `a_fluent2_base_theme_gives_desktops_navigator_frame_and_sentiment_colours` (engine).
+  - Differences the capture listed, drawn as Desktop drew them (2026-12-16, branch
+    `fix/g146-render-desktop-diffs`, from the recorded comparison only, values in
+    `rendertest.json` `fluent2_marks`): under the Fluent 2 base theme, a 1 px gap in the visual's
+    background colour between stacked column and bar segments; smooth 3 px lines in area,
+    stacked and 100 % area and both combo charts; pies and donuts with their legend shown
+    (position right) and "value (percent)" labels; shapes and action buttons without a frame,
+    filling the visual's box, a shape outlined in its fill darkened by a quarter (#0D6ABF round
+    #118DFF), a button filled #0E71CC with white text and icon; the page navigator's labels
+    wrapped onto two lines, the second cut with "…". In every look, the scatter's last X axis
+    label ("1,020") and the gauge's maximum beside its end ("100.0%") stay inside the visual
+    (10 render-test findings off the list). Tests seen red without their change:
+    `fluent2_stacked_segments_are_parted_by_desktops_gap`,
+    `a_fluent2_shape_takes_desktops_outline`,
+    `a_fluent2_page_navigator_wraps_its_labels_on_two_lines`,
+    `a_scatters_last_x_label_stays_whole`, `a_gauges_maximum_beside_its_end_stays_whole`
+    (bicraft-render), `a_fluent2_base_theme_gives_desktops_area_pie_shape_and_button_defaults`
+    (engine), and the render checks.
 - **Left.**
-  - Fluent 2 details not drawn: Desktop's `wf_standard-font` title face (BIcraft draws Segoe UI),
-    the smooth line, the table's taller rows, header rule and "Filter" button, the slicer's check
-    boxes and spacing, the text box's 14 px default text.
+  - The waterfall's breakdown: `breakdown.maxBreakdowns` is not read (five, as Learn's example
+    shows; the format pane's default says 10), and the order of the steps inside a category, the
+    first category's drawing and the axis labels are BIcraft's reading of Learn, not compared
+    with Desktop; its "Other" step's colour (#FDCFB4 in Desktop) is not drawn.
+  - Under a dark theme: the report's own conditional formats (light gradient and rule fills, data bars, dark red
+    font rules) under the theme's light text (a visual's own formatting comes first, as in
+    Power BI), key influencers' fixed light panel and dark text, and Fluent 2's light frame
+    border (#E6E6E6, no class tied to it). The colour classes' older names (`firstLevelElements`
+    and the others) are not read. Desktop 2.161.732.0 draws a dark theme's titles in its
+    `foreground` and axis labels and subtitles in its `foregroundNeutralSecondary` (render test
+    report capture, 2026-12-16), the classes BIcraft now reads; the colours were not compared
+    one by one.
+  - Differences the Desktop capture showed (2026-12-16, the table in
+    [render.md](render.md#desktop-capture-of-the-render-test-report-2026-12-16)): columns and bars
+    about twice as thick (Desktop's bar width or category gap in page pixels is needed to set it);
+    no ribbon value axis; the pie's and donut's legend in a row, not a column at the right, and no
+    total in the donut (its text, size and colour were not recorded); treemap legend, label weight
+    and the details' colours; KPI value and goal sizes; matrix header weight, banded rows and +/-
+    icons; range slicer handles; the divider's width and colour; the log
+    axis' end; gridlines with the Y axis off; left and right legends in a row; the column
+    gradient's legend; small multiples' shared axes; scatter titles. The maps were not compared:
+    map visuals are turned off in that Desktop's security options (turning them on is the
+    maintainers' call). The classic look was not captured. Families not in the report: Azure Maps
+    and shape maps (Azure Maps needs the online service, a shape map its own TopoJSON), Gantt and
+    BIcraft's own visuals, images, Q&A, paginated, R and Python visuals.
+  - Fluent 2 details not drawn: Desktop's `wf_standard-font` title face (a web font named
+    StandardFont, narrower than Segoe UI; not ours to ship, BIcraft draws Segoe UI); single
+    select's first item in a drillthrough's "Keep all filters" and in a bookmark's captured state
+    (both read the report without it); the Sort and Filter buttons' menus; the line width of combos and area charts, the area under
+    step and smooth lines and stacked areas (not observed); the text box's 14 px default text.
+    Desktop has no reading view, so the action band was seen in editing view only.
 - **Done (2026-12-10).** A French template is written with a `fr-FR` model culture
   (`template.new`, `Lang::culture`): the energy template's "Coûts et carbone" page wrote its axis
   dates ("Jan 2026") and data labels ("95.2%") in English in BIcraft, because the renderer follows
@@ -6655,4 +7779,23 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     category (640 × 350 px) drew its group about 127 px wide in Desktop and about 295 px in
     BIcraft; a combo's secondary axis from about 20 % to 100 % had ticks 50 % and 100 % in
     Desktop, 20 % to 100 % by 20 % in BIcraft.
+- **Effort.** S.
+
+### G163. The Linux AppImage (2026-12-16, issue #31)
+
+- **Done (2026-12-16).** `cargo xtask dist` writes `bicraft-<version>-x86_64.AppImage` next to the
+  Linux archive, from the same binaries and `packaging/linux/` files: an AppDir (`AppRun`, the
+  menu entry, the icon, `usr/bin`, `usr/share` with the metainfo, the licences) packed as a
+  gzip SquashFS image by the `backhand` crate behind AppImage's type 2 runtime `20251108`
+  (pinned, SHA-256 checked, MIT), the same bytes from the same files. `AppRun` starts the
+  desktop app, or the CLI when called as `bicraft-cli` or with `cli` first. The smoke test runs
+  it with `--appimage-extract-and-run`; `SHA256SUMS`, the bill of materials and the release
+  workflow include it ([desktop.md](desktop.md#the-appimage)).
+- **Left.** Not run in a full Linux desktop session with FUSE, nor on another distribution than
+  WSL Ubuntu. No update information (`.upd_info`, zsync) and no signature. The runtime links
+  libfuse (LGPL-2.1) statically: the release ships its licence file, which names the libraries,
+  but not their licence texts nor a written offer of their sources; the maintainers to decide
+  what the release must carry. The desktop app has no `--register` on Linux, so the menu entry
+  comes from an AppImage integration tool or the archive's `install.sh`. x86_64 only (no arm64
+  AppImage, as there is no arm64 Linux archive).
 - **Effort.** S.

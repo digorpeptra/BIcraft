@@ -746,8 +746,12 @@ pub fn grid_table(
     // Desktop 2.158: a report without a theme gets compact tables (columns sized to their
     // content, accent rules); themed reports get taller rows, a shaded header and banded rows
     let classic = ctx.classic;
-    // classic grids write in #333333 (Desktop 2.158)
-    let fg = if classic { Rgb(0x33, 0x33, 0x33) } else { ctx.fg };
+    // Fluent 2 (Power BI Desktop 2.160.1233.0, docs/render.md "Fluent 2 base theme"): rows of the
+    // text's line and 4 px above and below, a header with 14 px below its text and a rule under
+    // it, a total row 1 px taller under a rule, columns at their natural width
+    let fluent = ctx.fluent2 && !classic;
+    // classic grids write in #333333 (Desktop 2.158), unless the theme sets `foreground`
+    let fg = ctx.classic_ink(ctx.classes.fg, Rgb(0x33, 0x33, 0x33), ctx.fg);
     let px = lay.font_pt.map_or(ctx.px, |p| p * crate::data::PT);
     // the header keeps its own size (a visual's value font size does not change it)
     let hpx = lay.header_pt.map_or(ctx.px, |p| p * crate::data::PT);
@@ -761,6 +765,7 @@ pub fn grid_table(
         Some(p) => grid_line(px) + 2.0 * p + rule_px,
         None if classic && row_header => (px * 1.5).round(),
         None if classic => (px * 1.6).round(),
+        None if fluent => grid_line(px) + 8.0,
         None => (px * 2.3).round(),
     };
     // rows holding images grow to the image height
@@ -776,11 +781,19 @@ pub fn grid_table(
     let head_h = match lay.row_padding {
         Some(p) => grid_line(hpx) + 2.0 * p + rule_px + if arrow_room { SORT_ROOM } else { 0.0 },
         None if classic => ((hpx * 1.6).round() * 1.4).round(),
+        None if fluent => grid_line(hpx) + 18.0,
         None => (hpx * 2.6).round(),
     };
-    let pad = if classic { px * 0.5625 } else { px * 0.45 };
+    let pad = if classic {
+        px * 0.5625
+    } else if fluent {
+        5.5
+    } else {
+        px * 0.45
+    };
     let tops = row_h * top.len() as f32;
-    let total_h = if total.is_some() { row_h } else { 0.0 };
+    let total_row_h = if fluent { row_h + 1.0 } else { row_h };
+    let total_h = if total.is_some() { total_row_h } else { 0.0 };
     let f_norm = font(ctx, px);
     let f_head = font(ctx, hpx);
     // the report's (or its theme's) styles over the look's defaults
@@ -788,6 +801,7 @@ pub fn grid_table(
     let head_fg = st.header.color.unwrap_or(fg);
     let head_weight = match st.header.bold {
         Some(true) => 700,
+        Some(false) => 400,
         _ if classic => 400,
         _ => 600,
     };
@@ -866,7 +880,7 @@ pub fn grid_table(
     let fit_n = clampf((room / row_h).floor(), 0.0, 200.0) as usize;
     let n_rows = lay.rows.unwrap_or(body.len()).max(body.len());
     // Desktop's way: the rows that start inside the body (the last one cut), then a scrollbar
-    let scrolls = n_rows > fit_n && (classic || lay.row_padding.is_some());
+    let scrolls = n_rows > fit_n && (classic || fluent || lay.row_padding.is_some());
     let shown_n = if scrolls {
         clampf((room / row_h).ceil(), 0.0, 201.0) as usize
     } else {
@@ -876,13 +890,17 @@ pub fn grid_table(
     let full_w = b.w;
     // the grid's visible width: left of the vertical scrollbar
     let view_w = if scrolls {
-        (b.w - if classic { THUMB_W } else { SCROLL_W }).max(1.0)
+        (b.w - if classic || fluent { THUMB_W } else { SCROLL_W }).max(1.0)
     } else {
         b.w
     };
     // themed tables grow to the visual's width; classic ones keep their natural width; the
     // visual's own column widths are kept as set
-    let k = if !hscroll && !classic { view_w / sum } else { 1.0 };
+    let k = if !hscroll && !classic && !fluent {
+        view_w / sum
+    } else {
+        1.0
+    };
     let col_w: Vec<f32> = if fixed.is_empty() {
         natural.iter().map(|w| w * k).collect()
     } else {
@@ -1090,7 +1108,7 @@ pub fn grid_table(
         tag_cell(g, Part::Table);
         match st.header.bg {
             Some(c) => g.rect(0.0, 0.0, table_w, tops + head_h, c, 1.0),
-            None if !classic => g.rect(0.0, 0.0, table_w, tops + head_h, ctx.band, 1.0),
+            None if !classic && !fluent => g.rect(0.0, 0.0, table_w, tops + head_h, ctx.band, 1.0),
             None => {}
         }
         for (r, top_row) in top.iter().enumerate() {
@@ -1126,7 +1144,11 @@ pub fn grid_table(
             tag_row(g, false);
             y += row_h;
         }
-        let text_h = head_h - if arrow_room { SORT_ROOM } else { 0.0 };
+        let text_h = if fluent {
+            row_h
+        } else {
+            head_h - if arrow_room { SORT_ROOM } else { 0.0 }
+        };
         tag_row(g, true);
         for (i, h) in heads.iter().enumerate() {
             // headers are left aligned (Desktop 2.158, classic and themed)
@@ -1172,6 +1194,8 @@ pub fn grid_table(
         y += head_h;
         if classic {
             g.rect(0.0, y - 1.0, table_w, 1.0, rule, 1.0);
+        } else if fluent {
+            g.rect(0.0, y - 1.0, table_w, 1.0, head_fg, 1.0);
         }
         let body_top = y;
         // the body, clipped to its room when the rows overflow
@@ -1339,21 +1363,24 @@ pub fn grid_table(
             && (fit_n > 0 || scrolls)
         {
             if let Some(c) = st.total.bg {
-                g.rect(0.0, y, table_w, row_h, c, 1.0);
+                g.rect(0.0, y, table_w, total_row_h, c, 1.0);
             }
             if classic {
                 g.rect(0.0, y, table_w, 1.0, rule, 1.0);
+            } else if fluent {
+                g.rect(0.0, y, table_w, 1.0, total_fg, 1.0);
             }
             let mut tags = row_tags(row_key.saturating_add(rows.len()), &[]).into_iter();
             tag_row(g, true);
             for (i, h) in heads.iter().enumerate() {
                 tag_cell(g, tags.next().unwrap_or(Part::Cell(CellTag::default())));
                 if let Some(c) = total.get(i) {
+                    // under the rule (Fluent 2: 5 px above the text, 4 below)
                     draw_cell(
                         g,
                         c,
                         i,
-                        y,
+                        y + total_row_h - row_h,
                         row_h,
                         &f_norm,
                         total_weight,
@@ -1371,7 +1398,7 @@ pub fn grid_table(
                 untag(g);
             }
             tag_row(g, false);
-            y += row_h;
+            y += total_row_h;
         }
         untag(g);
         if row_header && let Some(w0) = col_w.first() {
@@ -1571,7 +1598,134 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
             .map(|(i, c)| (c.kind == "measure" || c.kind == "aggregation").then_some(i))
             .collect();
     }
+    // Fluent 2: the grid under the visual's action buttons
+    if ctx.fluent2 && !ctx.classic {
+        let top = action_band(cv, ctx, b, f, true);
+        let rest = Bx {
+            w: b.w,
+            h: (b.h - top).max(0.0),
+        };
+        if let Some(mut g) = cv.layer(0.0, top, rest.w.max(1.0), rest.h.max(1.0)) {
+            grid_table(
+                &mut g,
+                ctx,
+                rest,
+                &heads,
+                &body,
+                total.as_deref(),
+                &[],
+                false,
+                &lay,
+            );
+            cv.draw(&g, 0.0, top, 1.0);
+        }
+        return;
+    }
     grid_table(cv, ctx, b, &heads, &body, total.as_deref(), &[], false, &lay);
+}
+
+/// The action buttons Power BI Desktop drew over a table or matrix visual in the Fluent 2 base
+/// theme (docs/render.md, "Line shapes, tables and slicers"): at the right of a 40 px band, each
+/// a 24 px button 8.7 px down (a 1 px #C7C7C7 outline, 4 px corners, a 16 px icon and 12 px
+/// text, 8.7 px inside; filled with the theme's `background` class, as Learn ties button fills:
+/// white in Fluent 2), 8 px apart: "Filter (n)", n the visual's own filters that hold a
+/// condition (Desktop 2.160.1233.0 and 2.161.732.0), and on tables only, left of it, "Sort (n)",
+/// n the fields the visual is sorted by (2.161.732.0). Right to left: the label and whether it is
+/// the sort button.
+fn action_buttons(ctx: &Ctx<'_>, f: &Fmt, table: bool) -> Vec<(String, bool)> {
+    let lang = if ctx.ui_lang.is_empty() {
+        &ctx.loc.tag
+    } else {
+        &ctx.ui_lang
+    }
+    .to_ascii_lowercase();
+    let fr = lang.split(['-', '_']).next() == Some("fr");
+    let filter = ctx.t("filter", if fr { "Filtrer" } else { "Filter" });
+    let mut out = vec![(format!("{filter} ({})", f.filters), false)];
+    if table {
+        let sort = ctx.t("sort", if fr { "Trier" } else { "Sort" });
+        out.push((format!("{sort} ({})", f.sorts), true));
+    }
+    out
+}
+
+/// Inside a button: the inset, the icon and the gap after it.
+const BUTTON_INSET: f32 = 8.7;
+const BUTTON_ICON: f32 = 16.0;
+/// Between two buttons, and from the last one to the visual's right.
+const BUTTON_GAP: f32 = 8.0;
+
+/// The width the action buttons take at the band's right, gaps included: a title sharing the
+/// band's line stops before it.
+pub(crate) fn action_buttons_width(ctx: &Ctx<'_>, f: &Fmt, table: bool) -> f32 {
+    let fnt = font(ctx, 12.0);
+    action_buttons(ctx, f, table)
+        .iter()
+        .map(|(label, _)| {
+            BUTTON_GAP + BUTTON_INSET + BUTTON_ICON + 4.0 + ctx.fonts.measure(&fnt, label) + BUTTON_INSET
+        })
+        .sum()
+}
+
+/// The vertical centre of the action buttons, under the visual's top padding: a title sharing the
+/// band's line is centred on it.
+pub(crate) const ACTION_BUTTON_CENTRE: f32 = 8.7 + 12.0;
+
+/// Draws the action band (see [`action_buttons`]), then 16 px to the grid. Returns the grid's
+/// top.
+fn action_band(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, f: &Fmt, table: bool) -> f32 {
+    const BAND: f32 = 40.0;
+    const GAP: f32 = 16.0;
+    let fnt = font(ctx, 12.0);
+    let (by, bh) = (8.7f32, 24.0f32);
+    let mut right = b.w - BUTTON_GAP;
+    for (label, sort) in action_buttons(ctx, f, table) {
+        let bw = BUTTON_INSET + BUTTON_ICON + 4.0 + ctx.fonts.measure(&fnt, &label) + BUTTON_INSET;
+        let bx = right - bw;
+        if bx <= 0.0 || by + bh >= b.h {
+            break;
+        }
+        cv.round_rect(
+            bx + 0.35,
+            by + 0.35,
+            bw - 0.7,
+            bh - 0.7,
+            4.0,
+            Some((ctx.bg, 1.0)),
+            Some((Rgb(0xC7, 0xC7, 0xC7), 0.7, None)),
+        );
+        let (ix, cy) = (bx + BUTTON_INSET, by + bh / 2.0);
+        if sort {
+            // the sort icon: an arrow down and an arrow up side by side
+            for (x, down) in [(ix + 4.5, true), (ix + 11.5, false)] {
+                cv.line(x, cy - 6.0, x, cy + 6.0, ctx.fg, 1.0, None);
+                let tip = if down { cy + 6.0 } else { cy - 6.0 };
+                let back = if down { tip - 3.0 } else { tip + 3.0 };
+                cv.line(x - 3.0, back, x, tip, ctx.fg, 1.0, None);
+                cv.line(x + 3.0, back, x, tip, ctx.fg, 1.0, None);
+            }
+        } else {
+            // the filter icon: three lines, shorter downwards
+            for (dy, half) in [(-4.0f32, 6.0f32), (0.0, 4.0), (4.0, 2.0)] {
+                cv.rect(
+                    ix + BUTTON_ICON / 2.0 - half,
+                    cy + dy - 0.5,
+                    half * 2.0,
+                    1.0,
+                    ctx.fg,
+                    1.0,
+                );
+            }
+        }
+        cv.text(
+            ctx.fonts,
+            &Text::new(&label, fnt.clone(), ctx.fg).base(Base::Central),
+            ix + BUTTON_ICON + 4.0,
+            cy,
+        );
+        right = bx - BUTTON_GAP;
+    }
+    (BAND + GAP).min(b.h)
 }
 
 /// A matrix's `subTotals` options (`format.table`): row and column subtotals (on by default;
@@ -2174,6 +2328,29 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     lay.row_menu = menu;
     lay.row_heads = heads_pt;
     lay.cell_hits = cell_hits;
+    // Fluent 2: the grid under the visual's Filter button (Desktop 2.161.732.0)
+    if ctx.fluent2 && !ctx.classic {
+        let top = action_band(cv, ctx, b, f, false);
+        let rest = Bx {
+            w: b.w,
+            h: (b.h - top).max(0.0),
+        };
+        if let Some(mut g) = cv.layer(0.0, top, rest.w.max(1.0), rest.h.max(1.0)) {
+            grid_table(
+                &mut g,
+                ctx,
+                rest,
+                &heads,
+                &body,
+                total.as_deref(),
+                &tops,
+                true,
+                &lay,
+            );
+            cv.draw(&g, 0.0, top, 1.0);
+        }
+        return;
+    }
     grid_table(cv, ctx, b, &heads, &body, total.as_deref(), &tops, true, &lay);
 }
 

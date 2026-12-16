@@ -328,9 +328,9 @@ fn the_home_ribbon_follows_the_shells_capabilities() {
         let picked = Rc::new(RefCell::new(0usize));
         let mut shell = fixed(caps, Some(snap.clone()));
         let p = Rc::clone(&picked);
-        shell.pick_file = Some(Box::new(move |_| {
+        shell.pick_file = Some(Box::new(move |_, slot| {
             *p.borrow_mut() += 1;
-            None
+            *slot.borrow_mut() = Some(None);
         }));
         let mut app = App::new("en-US", shell);
         app.open_path(Path::new("m.bim"));
@@ -722,6 +722,7 @@ mod data_view_tests;
 mod date_table_ui_tests;
 mod dax_query_ui_tests;
 mod decomp_ui_tests;
+mod dialog_tests;
 mod drill_ui_tests;
 mod export_tests;
 mod filter_order_ui_tests;
@@ -731,7 +732,11 @@ mod focus_ui_tests;
 mod format_ui_tests;
 mod formula_ui_tests;
 mod gantt_ui_tests;
+mod get_data_azure_ui_tests;
 mod get_data_cloud_ui_tests;
+mod get_data_new_ui_tests;
+mod get_data_other_ui_tests;
+mod get_data_service_ui_tests;
 mod get_data_storage_ui_tests;
 mod get_data_ui_tests;
 mod group_ui_tests;
@@ -759,6 +764,7 @@ mod pq_tabs_ui_tests;
 mod privacy_options_ui_tests;
 mod quick_ui_tests;
 mod reader_filters_ui_tests;
+mod reading_ui_tests;
 mod recovery_tests;
 mod refresh_policy_ui_tests;
 mod refresh_ui_tests;

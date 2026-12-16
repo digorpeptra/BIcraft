@@ -1,8 +1,11 @@
 //! The answers of the Storage REST API read into plain values (Microsoft Learn, *List
-//! Containers*, *List Blobs*, *Path - List*, *Status and error codes*): the XML listings of the
-//! Blob service (`EnumerationResults` with `Containers` or `Blobs` and a `NextMarker`), the JSON
-//! listing of the Data Lake service (`{"paths": [...]}`), and the error bodies of both (XML
-//! `Error` with `Code` and `Message`, JSON `error` with `code` and `message`).
+//! Containers*, *List Blobs*, *Path - List*, *Query Tables*, *Query Entities*, *Payload format
+//! for Table service operations*, *Status and error codes*): the XML listings of the Blob
+//! service (`EnumerationResults` with `Containers` or `Blobs` and a `NextMarker`), the JSON
+//! listing of the Data Lake service (`{"paths": [...]}`), the Table service's JSON listings
+//! (`{"value": [...]}`: tables by `TableName`, entities typed by their `<name>@odata.type`
+//! annotations), and the error bodies of all three (XML `Error` with `Code` and `Message`, JSON
+//! `error` with `code` and `message`, the Table service's `odata.error`).
 //!
 //! The readers take untrusted bytes: no DTD, a node cap, an item cap; a body that is not what
 //! is expected is an `Err`, never a panic. Dates stay text here ([`http_date`] reads them).
@@ -43,6 +46,20 @@ pub struct DataLakePath {
     pub size: Option<i64>,
     /// `lastModified`, RFC 1123 text.
     pub modified: Option<String>,
+    /// `creationTime` (API version 2020-06-12 and later): a Windows file time in decimal, as
+    /// written.
+    pub created: Option<String>,
+}
+
+/// An entity of a Table service listing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entity {
+    pub partition_key: Option<String>,
+    pub row_key: Option<String>,
+    /// A datetime (UTC), or null.
+    pub timestamp: RemoteValue,
+    /// The other properties, in the answer's order, typed.
+    pub properties: Vec<(String, RemoteValue)>,
 }
 
 /// One page of a listing: its items and the marker of the next page.
@@ -205,23 +222,171 @@ pub fn read_paths(body: &[u8], max_items: usize) -> Result<Vec<DataLakePath>, St
                 directory: flag(p.get("isDirectory")),
                 size: count(p.get("contentLength")),
                 modified: p.get("lastModified").and_then(Value::as_str).map(str::to_string),
+                created: match p.get("creationTime") {
+                    Some(Value::String(t)) => Some(t.clone()),
+                    Some(Value::Number(n)) => Some(n.to_string()),
+                    _ => None,
+                },
             })
         })
         .collect())
+}
+
+/// The `value` list of a Table service answer, at most `max_items` long.
+fn table_values(body: &[u8], max_items: usize) -> Result<Vec<Value>, String> {
+    let v: Value = serde_json::from_slice(body).map_err(|e| format!("the answer is not JSON: {e}"))?;
+    let Value::Object(mut o) = v else {
+        return Err("the answer is not a JSON object".into());
+    };
+    let Some(Value::Array(items)) = o.shift_remove("value") else {
+        return Err("the answer has no `value` list".into());
+    };
+    if items.len() > max_items {
+        return Err(too_many(max_items));
+    }
+    Ok(items)
+}
+
+/// A *Query Tables* page: the tables' names (`TableName`), at most `max_items` (the next page's
+/// name is the `x-ms-continuation-NextTableName` header).
+pub fn read_tables(body: &[u8], max_items: usize) -> Result<Vec<String>, String> {
+    Ok(table_values(body, max_items)?
+        .iter()
+        .filter_map(|t| t.get("TableName").and_then(Value::as_str))
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Most properties of one entity read (the Table service allows 255).
+const MAX_PROPERTIES: usize = 1024;
+
+/// An `Edm.DateTime` value (`2013-08-22T00:20:16.3134645Z`) as a UTC datetime, to the
+/// millisecond; a value without an offset is read as UTC.
+pub fn iso_date(text: &str) -> Option<RemoteValue> {
+    let t = text.trim();
+    let ts = match t.parse::<jiff::Timestamp>() {
+        Ok(ts) => ts,
+        Err(_) => jiff::tz::TimeZone::UTC
+            .to_timestamp(t.parse::<jiff::civil::DateTime>().ok()?)
+            .ok()?,
+    };
+    utc(ts)
+}
+
+/// A property's value as the Table service writes it in JSON, typed by its `odata.type`
+/// annotation, else by its JSON type (Learn: `Edm.Int32`, `Edm.Double`, `Edm.Boolean` and
+/// `Edm.String` are not annotated).
+fn typed(name: &str, v: &Value, ty: Option<&str>) -> Result<RemoteValue, String> {
+    let bad = |what: &str| {
+        format!(
+            "the property `{}` is not {what}",
+            name.chars().take(64).collect::<String>()
+        )
+    };
+    Ok(match (ty, v) {
+        (_, Value::Null) => RemoteValue::Null,
+        (None | Some("Edm.String"), Value::String(t)) => RemoteValue::Text(t.clone()),
+        (None | Some("Edm.Boolean"), Value::Bool(b)) => RemoteValue::Logical(*b),
+        (None, Value::Number(n)) => match n.as_i64() {
+            Some(i) => RemoteValue::Int(i),
+            None => RemoteValue::Double(n.as_f64().ok_or_else(|| bad("a number"))?),
+        },
+        (Some("Edm.Int32"), Value::Number(n)) => RemoteValue::Int(
+            n.as_i64()
+                .filter(|i| i32::try_from(*i).is_ok())
+                .ok_or_else(|| bad("an Edm.Int32"))?,
+        ),
+        (Some("Edm.Int64"), Value::String(t)) => {
+            RemoteValue::Int(t.trim().parse::<i64>().map_err(|_| bad("an Edm.Int64"))?)
+        }
+        (Some("Edm.Int64"), Value::Number(n)) => {
+            RemoteValue::Int(n.as_i64().ok_or_else(|| bad("an Edm.Int64"))?)
+        }
+        (Some("Edm.Double"), Value::Number(n)) => {
+            RemoteValue::Double(n.as_f64().ok_or_else(|| bad("an Edm.Double"))?)
+        }
+        (Some("Edm.Double"), Value::String(t)) => RemoteValue::Double(match t.as_str() {
+            "NaN" => f64::NAN,
+            "Infinity" => f64::INFINITY,
+            "-Infinity" => f64::NEG_INFINITY,
+            _ => t.trim().parse::<f64>().map_err(|_| bad("an Edm.Double"))?,
+        }),
+        (Some("Edm.DateTime"), Value::String(t)) => iso_date(t).ok_or_else(|| bad("an Edm.DateTime"))?,
+        (Some("Edm.Guid"), Value::String(t)) => RemoteValue::Text(t.clone()),
+        (Some("Edm.Binary"), Value::String(t)) => RemoteValue::Binary(
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, t.trim())
+                .map_err(|_| bad("an Edm.Binary (base64)"))?,
+        ),
+        (Some(t), _) => {
+            return Err(bad(&format!(
+                "a value of the type `{}`",
+                t.chars().take(32).collect::<String>()
+            )));
+        }
+        (None, _) => return Err(bad("a Table service value")),
+    })
+}
+
+/// A *Query Entities* page: its entities, at most `max_items` (the next page's keys are the
+/// `x-ms-continuation-NextPartitionKey` and `-NextRowKey` headers). Annotations (`odata.*`,
+/// `<name>@odata.type`) type the properties and are left out.
+pub fn read_entities(body: &[u8], max_items: usize) -> Result<Vec<Entity>, String> {
+    let items = table_values(body, max_items)?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in &items {
+        let Value::Object(o) = item else {
+            return Err("an entity is not a JSON object".into());
+        };
+        if o.len() > 2 * MAX_PROPERTIES {
+            return Err(format!("an entity has more than {MAX_PROPERTIES} properties"));
+        }
+        let mut e = Entity {
+            partition_key: None,
+            row_key: None,
+            timestamp: RemoteValue::Null,
+            properties: Vec::new(),
+        };
+        for (name, v) in o {
+            if name.starts_with("odata.") || name.contains("@odata.") {
+                continue;
+            }
+            let ty = o.get(&format!("{name}@odata.type")).and_then(Value::as_str);
+            match name.as_str() {
+                "PartitionKey" => e.partition_key = v.as_str().map(str::to_string),
+                "RowKey" => e.row_key = v.as_str().map(str::to_string),
+                "Timestamp" => {
+                    e.timestamp = v.as_str().and_then(iso_date).unwrap_or(RemoteValue::Null);
+                }
+                _ => e.properties.push((name.clone(), typed(name, v, ty)?)),
+            }
+        }
+        out.push(e);
+    }
+    Ok(out)
 }
 
 fn clip(t: &str) -> String {
     t.trim().chars().take(500).collect()
 }
 
-/// The code and message of an error body, XML (Blob) or JSON (Data Lake).
+/// The code and message of an error body, XML (Blob) or JSON (Data Lake, and the Table
+/// service's `{"odata.error": {"code", "message": {"lang", "value"}}}`).
 pub fn read_error(body: &[u8]) -> Option<(String, String)> {
     let text = utf8(body).ok()?.trim_start();
     if text.starts_with('{') {
         let v: Value = serde_json::from_str(text).ok()?;
-        let e = v.get("error")?;
+        let e = v.get("error").or_else(|| v.get("odata.error"))?;
         let s = |k: &str| e.get(k).and_then(Value::as_str).map(clip).unwrap_or_default();
-        return Some((s("code"), s("message")));
+        let message = match e.get("message") {
+            Some(Value::Object(m)) => m
+                .get("value")
+                .and_then(Value::as_str)
+                .map(clip)
+                .unwrap_or_default(),
+            _ => s("message"),
+        };
+        return Some((s("code"), message));
     }
     let doc = document(text).ok()?;
     let root = doc.root_element();
@@ -234,30 +399,46 @@ pub fn read_error(body: &[u8]) -> Option<(String, String)> {
     ))
 }
 
-/// An RFC 1123 date of the service (`Mon, 14 Dec 2026 09:30:05 GMT`) as a UTC datetime; null
-/// when it does not read.
+/// 100-nanosecond intervals from 1601-01-01 to 1970-01-01 (Windows file times).
+const FILE_TIME_EPOCH: i64 = 116_444_736_000_000_000;
+
+/// A date of the service as a UTC datetime: RFC 1123 (`Mon, 14 Dec 2026 09:30:05 GMT`), or a
+/// Windows file time in decimal (Data Lake's `creationTime`: 100-nanosecond intervals since
+/// 1601-01-01 UTC, `0` meaning none); null when it does not read.
 pub fn http_date(text: Option<&str>) -> RemoteValue {
-    let Some(t) = text else {
+    let Some(t) = text.map(str::trim) else {
         return RemoteValue::Null;
     };
-    let Ok(ts) = jiff::fmt::rfc2822::parse(t.trim()).map(|z| z.timestamp()) else {
-        return RemoteValue::Null;
-    };
+    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+        let ts = t
+            .parse::<i64>()
+            .ok()
+            .filter(|ticks| *ticks > 0)
+            .and_then(|ticks| ticks.checked_sub(FILE_TIME_EPOCH))
+            .and_then(|since| since.checked_mul(100))
+            .and_then(|nanos| jiff::Timestamp::from_nanosecond(i128::from(nanos)).ok());
+        return ts.and_then(utc).unwrap_or(RemoteValue::Null);
+    }
+    jiff::fmt::rfc2822::parse(t)
+        .ok()
+        .and_then(|z| utc(z.timestamp()))
+        .unwrap_or(RemoteValue::Null)
+}
+
+/// A timestamp as a UTC datetime, to the millisecond.
+fn utc(ts: jiff::Timestamp) -> Option<RemoteValue> {
     let dt = jiff::tz::TimeZone::UTC.to_datetime(ts);
     let (Ok(month), Ok(day)) = (u8::try_from(dt.month()), u8::try_from(dt.day())) else {
-        return RemoteValue::Null;
+        return None;
     };
     let secs = i64::from(dt.hour()) * 3600 + i64::from(dt.minute()) * 60 + i64::from(dt.second());
     let millis = secs * 1000 + i64::from(dt.millisecond());
-    match u32::try_from(millis) {
-        Ok(millis) => RemoteValue::DateTime {
-            year: i32::from(dt.year()),
-            month,
-            day,
-            millis,
-        },
-        Err(_) => RemoteValue::Null,
-    }
+    Some(RemoteValue::DateTime {
+        year: i32::from(dt.year()),
+        month,
+        day,
+        millis: u32::try_from(millis).ok()?,
+    })
 }
 
 #[cfg(test)]
@@ -305,5 +486,56 @@ mod tests {
             }
         );
         assert_eq!(http_date(Some("yesterday")), RemoteValue::Null);
+        // a Windows file time (Data Lake's creationTime), 0 being none
+        assert_eq!(
+            http_date(Some("134416224000000000")),
+            http_date(Some("Sun, 13 Dec 2026 08:00:00 GMT"))
+        );
+        for none in ["0", "99999999999999999999", "1"] {
+            assert_eq!(http_date(Some(none)), RemoteValue::Null, "{none}");
+        }
+    }
+
+    #[test]
+    fn table_answers() {
+        // Learn's samples: no metadata and minimal metadata
+        assert_eq!(
+            read_tables(br#"{"value":[{"TableName":"mytable"}]}"#, 10).unwrap(),
+            ["mytable"]
+        );
+        let minimal = br#"{"odata.metadata":"https://myaccount.table.core.windows.net/$metadata#Customers","value":[{"PartitionKey":"Customer","RowKey":"Name","Timestamp":"2013-08-22T00:20:16.3134645Z","CustomerSince@odata.type":"Edm.DateTime","CustomerSince":"2008-10-01T15:25:05.2852025Z"}]}"#;
+        let e = read_entities(minimal, 10).unwrap();
+        assert_eq!(e[0].partition_key.as_deref(), Some("Customer"));
+        assert!(matches!(e[0].timestamp, RemoteValue::DateTime { year: 2013, .. }));
+        assert_eq!(e[0].properties.len(), 1);
+        assert!(matches!(
+            e[0].properties[0].1,
+            RemoteValue::DateTime {
+                year: 2008,
+                millis: 55_505_285,
+                ..
+            }
+        ));
+        assert!(read_entities(minimal, 0).is_err());
+        // a value that is not of its annotated type, an unknown type, a nested value
+        for bad in [
+            r#"{"value":[{"N@odata.type":"Edm.Int64","N":"x"}]}"#,
+            r#"{"value":[{"N@odata.type":"Edm.Int32","N":3000000000}]}"#,
+            r#"{"value":[{"N@odata.type":"Edm.Unknown","N":"x"}]}"#,
+            r#"{"value":[{"N":[1]}]}"#,
+            r#"{"value":[1]}"#,
+            r#"{"items":[]}"#,
+            "not json",
+        ] {
+            assert!(read_entities(bad.as_bytes(), 10).is_err(), "{bad}");
+        }
+        let odata = br#"{"odata.error":{"code":"ResourceNotFound","message":{"lang":"en-US","value":"The specified resource does not exist."}}}"#;
+        assert_eq!(
+            read_error(odata).unwrap(),
+            (
+                "ResourceNotFound".into(),
+                "The specified resource does not exist.".into()
+            )
+        );
     }
 }

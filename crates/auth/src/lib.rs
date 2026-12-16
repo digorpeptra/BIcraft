@@ -30,6 +30,7 @@
 pub mod acl;
 pub mod b64;
 pub mod binding;
+pub mod embed;
 pub mod introspect;
 pub mod jwk;
 pub mod jwt;
@@ -191,6 +192,11 @@ pub struct AuthConfig {
     /// The server's own TLS verifies client certificates (`--tls-client-ca`): a source of
     /// certificates for bound tokens besides the proxy's header.
     pub tls_client_certs: bool,
+    /// The origins allowed to frame the embed page (`--embed-origin`, docs/embedding.md), checked
+    /// by [`check_embed_origin`].
+    pub embed_origins: Vec<String>,
+    /// The secret embed tokens are signed with (`--embed-secret-file`).
+    pub embed_key: Option<embed::EmbedKey>,
 }
 
 impl AuthConfig {
@@ -224,6 +230,8 @@ impl AuthConfig {
                 "tokens_file",
                 "acl",
                 "require_bound_tokens",
+                "embed_origins",
+                "embed_secret_file",
                 "comment",
             ],
             "auth configuration",
@@ -252,6 +260,15 @@ impl AuthConfig {
         }
         if let Some(r) = o.get("require_bound_tokens") {
             self.require_bound_tokens = r.as_bool().ok_or("`require_bound_tokens` is true or false")?;
+        }
+        if let Some(e) = o.get("embed_origins") {
+            for origin in str_list(e, "embed_origins")? {
+                self.embed_origins.push(check_embed_origin(&origin)?);
+            }
+        }
+        if let Some(f) = o.get("embed_secret_file") {
+            let path = base.join(as_str(f, "embed_secret_file")?);
+            self.embed_key = Some(embed::EmbedKey::from_file(&path)?);
         }
         if let Some(a) = o.get("acl") {
             let a = a.as_array().ok_or("`acl` is a list of grants")?;
@@ -568,6 +585,50 @@ fn valid_origin(u: &str) -> bool {
         && rest.bytes().all(|b| b.is_ascii_graphic())
 }
 
+/// An origin allowed to frame the embed page (`--embed-origin`, docs/embedding.md), as the
+/// `frame-ancestors` source it becomes: `https://` or `http://`, a host name (letters, digits,
+/// `-`, `.`) or a bracketed IPv6 address, an optional port 1 to 65535, nothing else (no path, no
+/// `*`: a wildcard would let any site under a domain frame the reports). Returned lowercased,
+/// without a trailing `/`.
+pub fn check_embed_origin(origin: &str) -> Result<String, String> {
+    let o = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+    let bad = || {
+        Err(format!(
+            "embed origin `{}` must be https://host[:port] (or http://), with no path and no `*`",
+            origin.trim().chars().take(200).collect::<String>()
+        ))
+    };
+    if o.contains('*') || !valid_origin(&o) {
+        return bad();
+    }
+    let rest = o.split_once("://").map(|(_, r)| r).unwrap_or_default();
+    let (host, port) = if let Some(v6) = rest.strip_prefix('[') {
+        let Some((addr, after)) = v6.split_once(']') else {
+            return bad();
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return bad();
+        }
+        (addr, after.strip_prefix(':'))
+    } else {
+        match rest.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (rest, None),
+        }
+    };
+    let host_ok = !host.is_empty()
+        && (rest.starts_with('[')
+            || host
+                .split('.')
+                .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')));
+    let port_ok =
+        port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0) && p.bytes().all(|b| b.is_ascii_digit()));
+    if !host_ok || !port_ok {
+        return bad();
+    }
+    Ok(o)
+}
+
 /// Largest header value read for identities (bytes).
 const MAX_IDENTITY_HEADER: usize = 4096;
 
@@ -587,6 +648,8 @@ pub struct Authenticator {
     tokens_seen: Mutex<Option<[u8; 32]>>,
     acl: Acl,
     require_bound_tokens: bool,
+    embed_origins: Vec<String>,
+    embed_key: Option<embed::EmbedKey>,
 }
 
 impl std::fmt::Debug for Authenticator {
@@ -684,7 +747,19 @@ impl Authenticator {
             tokens_seen: Mutex::new(seen),
             acl: config.acl,
             require_bound_tokens: config.require_bound_tokens,
+            embed_origins: config.embed_origins,
+            embed_key: config.embed_key,
         })
+    }
+
+    /// The origins allowed to frame the embed page (docs/embedding.md).
+    pub fn embed_origins(&self) -> &[String] {
+        &self.embed_origins
+    }
+
+    /// The secret embed tokens are signed with, when embed tokens are on.
+    pub fn embed_key(&self) -> Option<&embed::EmbedKey> {
+        self.embed_key.as_ref()
     }
 
     /// Whether the API tokens come from files that [`Authenticator::reload_tokens`] watches.

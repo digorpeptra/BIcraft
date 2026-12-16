@@ -5,7 +5,7 @@
 //! - the data sources on worker threads: a local file or project in an engine session
 //!   ([`local`], re-read when it changes on disk) and the blocking client of a BIcraft server
 //!   ([`remote`]);
-//! - the Open dialog, the settings file ([`prefs`]), `BICRAFT_SERVER_TOKEN`, the OS language;
+//! - the file dialogs, without a modal loop ([`dialogs`]), the settings file ([`prefs`]), `BICRAFT_SERVER_TOKEN`, the OS language;
 //! - Windows integration (`--register`: [`register`], [`lnk`]) and the icon.
 //!
 //! Everything drawn is the shared UI's, so the desktop and the browser look and behave the same.
@@ -27,6 +27,7 @@ use bicraft_ui::source::{self, Origin};
 
 pub mod contrast;
 pub mod control;
+pub mod dialogs;
 pub mod headless;
 pub mod lnk;
 pub mod local;
@@ -79,12 +80,7 @@ pub fn shell_with(prefs: Option<PathBuf>, recovery: Option<PathBuf>) -> Shell {
             ))),
         })
     });
-    s.pick_file = Some(Box::new(pick_file));
-    s.pick_save = Some(Box::new(pick_save));
-    s.pick_folder = Some(Box::new(pick_folder));
-    s.pick_image = Some(Box::new(pick_image));
-    s.upload = Some(Box::new(upload));
-    s.pick_data = Some(Box::new(pick_data));
+    set_dialogs(&mut s);
     s.now = Some(Box::new(now));
     s.local_offset = Some(Box::new(bicraft_locale::calendar::machine_offset_minutes));
     s.prefs = prefs.map(|p| Box::new(prefs::FileStore(p)) as Box<dyn PrefsStore>);
@@ -125,9 +121,9 @@ pub fn os_tag() -> Option<String> {
     sys_locale::get_locale().filter(|t| !t.is_empty() && t.len() <= 40)
 }
 
-/// The native Open dialog.
-pub fn pick_file(lang: Lang) -> Option<PathBuf> {
-    rfd::FileDialog::new()
+/// The native Open dialog, asynchronous ([`dialogs`]).
+pub fn open_dialog(lang: Lang) -> rfd::AsyncFileDialog {
+    rfd::AsyncFileDialog::new()
         .set_title(lang.t("Open a Power BI file", "Ouvrir un fichier Power BI"))
         .add_filter(
             lang.t(
@@ -155,62 +151,87 @@ pub fn pick_file(lang: Lang) -> Option<PathBuf> {
             ),
             &OTHER_EXTENSIONS,
         )
-        .pick_file()
 }
 
 /// The native Save dialog: `title`, the suggested `name`, the extensions offered.
-pub fn pick_save(_lang: Lang, title: &str, name: &str, exts: &[&str]) -> Option<PathBuf> {
-    let mut d = rfd::FileDialog::new().set_title(title).set_file_name(name);
+pub fn save_dialog(title: &str, name: &str, exts: &[&str]) -> rfd::AsyncFileDialog {
+    let mut d = rfd::AsyncFileDialog::new().set_title(title).set_file_name(name);
     for e in exts {
         d = d.add_filter(e.to_uppercase(), &[*e]);
     }
-    d.save_file()
+    d
 }
 
-/// The native dialog of Get data: a file of `exts` (or any file), or a folder for `None`.
-pub fn pick_data(lang: Lang, title: &str, exts: Option<&[&str]>) -> Option<PathBuf> {
-    let d = rfd::FileDialog::new().set_title(title);
-    match exts {
-        Some(exts) => d
-            .add_filter(exts.join(", "), exts)
-            .add_filter(lang.t("All files", "Tous les fichiers"), &["*"])
-            .pick_file(),
-        None => d.pick_folder(),
-    }
+/// The native dialog of Get data for a file of `exts`.
+pub fn data_dialog(lang: Lang, title: &str, exts: &[&str]) -> rfd::AsyncFileDialog {
+    rfd::AsyncFileDialog::new()
+        .set_title(title)
+        .add_filter(exts.join(", "), exts)
+        .add_filter(lang.t("All files", "Tous les fichiers"), &["*"])
 }
 
-/// The native folder dialog (New project).
-pub fn pick_folder(lang: Lang) -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .set_title(lang.t("Folder of the new project", "Dossier du nouveau projet"))
-        .pick_folder()
-}
-
-/// The native image dialog (Insert › Image): the file's name and bytes, at most
-/// [`bicraft_ui::rich::MAX_IMAGE_BYTES`] (checked before reading). `None`: cancelled.
-pub fn pick_image(lang: Lang) -> Option<Result<(String, Vec<u8>), String>> {
-    let path = rfd::FileDialog::new()
+/// The native image dialog (Insert › Image).
+pub fn image_dialog(lang: Lang) -> rfd::AsyncFileDialog {
+    rfd::AsyncFileDialog::new()
         .set_title(lang.t("Insert an image", "Insérer une image"))
         .add_filter(
             lang.t("Images", "Images"),
             &["png", "jpg", "jpeg", "gif", "svg", "webp"],
         )
-        .pick_file()?;
-    Some(read_image(&path))
 }
 
-/// The native dialog of a file upload (Import a visual from a file): `title`, files of `exts`,
-/// at most `max` bytes (checked before reading); the result is in the slot when it returns.
-pub fn upload(_lang: Lang, title: &str, exts: &[&str], max: usize, slot: bicraft_ui::shell::UploadSlot) {
-    let picked = match rfd::FileDialog::new()
-        .set_title(title)
-        .add_filter(exts.join(", "), exts)
-        .pick_file()
-    {
-        None => bicraft_ui::shell::Picked::Cancelled,
-        Some(path) => read_upload(&path, max),
-    };
-    *slot.borrow_mut() = Some(picked);
+/// A dialog's file as a path (`None`: cancelled).
+fn path_of(h: Option<rfd::FileHandle>) -> Option<PathBuf> {
+    h.map(|h| h.path().to_path_buf())
+}
+
+/// The shell's dialogs: each started without a modal loop, its answer put in the UI's slot
+/// when it arrives ([`dialogs`]).
+fn set_dialogs(s: &mut Shell) {
+    let all = dialogs::Shared::default();
+    let d = all.clone();
+    s.pick_file = Some(Box::new(move |lang, slot| {
+        dialogs::start(&d, open_dialog(lang).pick_file(), slot, path_of);
+    }));
+    let d = all.clone();
+    s.pick_save = Some(Box::new(move |_lang, title, name, exts, slot| {
+        dialogs::start(&d, save_dialog(title, name, exts).save_file(), slot, path_of);
+    }));
+    let d = all.clone();
+    s.pick_folder = Some(Box::new(move |lang, slot| {
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_title(lang.t("Folder of the new project", "Dossier du nouveau projet"));
+        dialogs::start(&d, dialog.pick_folder(), slot, path_of);
+    }));
+    let d = all.clone();
+    s.pick_data = Some(Box::new(move |lang, title, exts, slot| match exts {
+        Some(exts) => dialogs::start(&d, data_dialog(lang, title, exts).pick_file(), slot, path_of),
+        None => dialogs::start(
+            &d,
+            rfd::AsyncFileDialog::new().set_title(title).pick_folder(),
+            slot,
+            path_of,
+        ),
+    }));
+    // the image's bytes are read once picked, at most bicraft_ui::rich::MAX_IMAGE_BYTES
+    let d = all.clone();
+    s.pick_image = Some(Box::new(move |lang, slot| {
+        dialogs::start(&d, image_dialog(lang).pick_file(), slot, |h| {
+            path_of(h).map(|p| read_image(&p))
+        });
+    }));
+    // a file upload (Import a visual from a file): at most `max` bytes, checked before reading
+    let d = all.clone();
+    s.upload = Some(Box::new(move |_lang, title, exts, max, slot| {
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_title(title)
+            .add_filter(exts.join(", "), exts);
+        dialogs::start(&d, dialog.pick_file(), slot, move |h| match path_of(h) {
+            None => bicraft_ui::shell::Picked::Cancelled,
+            Some(path) => read_upload(&path, max),
+        });
+    }));
+    s.poll_dialogs = Some(Box::new(move |ctx| dialogs::poll(&all, ctx)));
 }
 
 /// A file's name and bytes for an upload, refused past `max` bytes before it is read.

@@ -60,6 +60,7 @@ listed below.
 |---|---|---|---|---|
 | `abf_xpress9.ksy` and the other pbixray Kaitai descriptions | Hugoberry (pbixray) | [Hugoberry/pbixray](https://github.com/Hugoberry/pbixray) `docs/` | CC0-1.0 | `DataModel` framing, ABF layout (`docs/formats/`) |
 | The SCRAM sign-in and field lists of `lib/protocol/auth/SCRAMSHA256.js` and `lib/protocol/data/Fields.js` (facts only, no code copied) | SAP SE | [SAP/node-hdb](https://github.com/SAP/node-hdb) `5a54d9086ddc7cf04bd744257a71a7289102fcf4` | Apache-2.0 | The SAP HANA connector's server-proof check, client-proof field count and field length indicators (`crates/hana`, docs/formats/hana.md) |
+| The storage, serialization and compression sources and `third_party/fsst` (facts only, no code copied) | Stichting DuckDB Foundation; CWI, TU Munich, FSU Jena (FSST) | [duckdb/duckdb](https://github.com/duckdb/duckdb) `v1.5.6` (`069cc9f9b5be802405797faecc284961b07c70ef`) | MIT | The DuckDB database reader (`crates/duckdb`, docs/formats/duckdb.md) |
 | The `PrimitiveType` enumeration of `src/valueType.ts` (facts only, no code copied) | Microsoft Corporation | [microsoft/powerbi-visuals-utils-typeutils](https://github.com/microsoft/powerbi-visuals-utils-typeutils) | MIT | The numeric `dataType` of report-level measures in the legacy layout (`crates/layout-bb/src/codes.rs`, docs/formats/legacy-layout-bb.md) |
 
 Rust crates from crates.io are listed with their licences in `THIRD_PARTY_CRATES.md`, which

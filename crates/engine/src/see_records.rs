@@ -296,7 +296,7 @@ pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> 
     };
     let base = s.report.as_ref().ok_or("no report is open")?;
     // the reader's state (slicer selections, cross-filters), as the visual shows it
-    let effective = view.effective(base);
+    let effective = crate::interact::effective_shown(s, view, base);
     let report = effective.as_ref().map_or(base, |e| &e.data);
     let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
     let (page, v) = crate::interact::find_visual(report, p)?;

@@ -1,4 +1,4 @@
-//! `cargo xtask fake-serve KIND --port P [--cred FILE] [--plain] [--sqlam LEVEL]`: runs one of
+//! `cargo xtask fake-serve KIND --port P [--cred FILE] [--plain] [--sqlam LEVEL] [--cert PEM --key PEM]`: runs one of
 //! BIcraft's scripted database servers (the `fake` modules of `bicraft-postgres` (also as
 //! Vertica), `bicraft-sqlserver`, `bicraft-hive`, `bicraft-db2` (Db2 and Informix),
 //! `bicraft-mysql` and `bicraft-trino` (as Starburst, plain HTTP)) on a loopback port, with a small synthetic catalogue, so a client such as Power BI Desktop's
@@ -17,7 +17,7 @@
 
 const USAGE: &str = "usage: cargo xtask fake-serve \
 postgres|redshift|vertica|sqlserver|spark|spark-http|hive|hive-http|impala|db2|informix|mysql|starburst \
---port 18000..18199 [--user NAME] [--cred FILE] [--plain] [--sqlam LEVEL]";
+--port 18000..18199 [--user NAME] [--cred FILE] [--plain] [--sqlam LEVEL] [--cert PEM --key PEM]";
 
 /// Command-line options.
 #[derive(Debug, Clone)]
@@ -32,6 +32,10 @@ pub struct Opts {
     /// descriptions and communications areas keep level 7's layouts: a higher level is a probe of
     /// what a client asks next, not a level-8 server (docs/formats/desktop-connectors.md).
     pub sqlam: Option<u16>,
+    /// The PEM certificate chain and key the PostgreSQL fakes answer TLS with, instead of the
+    /// test certificate committed with them: a certificate made for one run, whose CA a client
+    /// that checks its system's trust store is told to trust (docs/formats/desktop-connectors.md).
+    pub cert: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 impl Opts {
@@ -45,7 +49,9 @@ impl Opts {
             cred: None,
             plain: false,
             sqlam: None,
+            cert: None,
         };
+        let (mut cert, mut key) = (None, None);
         while let Some(a) = it.next() {
             let mut value = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
             match a.as_str() {
@@ -54,8 +60,20 @@ impl Opts {
                 "--cred" => o.cred = Some(value("--cred")?.into()),
                 "--plain" => o.plain = true,
                 "--sqlam" => o.sqlam = Some(value("--sqlam")?.parse().map_err(|_| "--sqlam: a number")?),
+                "--cert" => cert = Some(value("--cert")?.into()),
+                "--key" => key = Some(value("--key")?.into()),
                 other => return Err(format!("unknown option `{other}`\n{USAGE}")),
             }
+        }
+        o.cert = match (cert, key) {
+            (Some(c), Some(k)) => Some((c, k)),
+            (None, None) => None,
+            _ => return Err(format!("--cert and --key go together\n{USAGE}")),
+        };
+        if o.cert.is_some() && !matches!(o.kind.as_str(), "postgres" | "redshift" | "vertica") {
+            return Err(format!(
+                "--cert: only the PostgreSQL fakes (postgres, redshift, vertica) take one\n{USAGE}"
+            ));
         }
         if !(18000..=18199).contains(&o.port) {
             return Err(format!("--port must be in 18000..=18199\n{USAGE}"));
@@ -512,7 +530,15 @@ mod run {
             let mut script = Script::new(&o.user, password, Arc::new(answer));
             script.tls = !o.plain;
             script.vertica = o.kind == "vertica";
-            let f = fake::start(script).map_err(|e| e.to_string())?;
+            let f = match &o.cert {
+                Some((cert, key)) => {
+                    let read =
+                        |p: &std::path::Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+                    fake::start_with_cert(script, &read(cert)?, &read(key)?)
+                }
+                None => fake::start(script),
+            }
+            .map_err(|e| e.to_string())?;
             let port = f.port;
             let mut at = [0usize; 5];
             let poll = move || {

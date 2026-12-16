@@ -131,13 +131,16 @@ pub fn place(kind: &str, name: &str) -> String {
 }
 
 /// A data source's name as levels are keyed: URLs with the scheme and host in lower case, the
-/// path as written, without query, fragment or trailing `/`; servers in lower case; Azure Data
-/// Explorer clusters as their host; Azure Storage accounts as their name; paths with `/`
+/// path as written, without query, fragment or trailing `/` (Amazon S3 bucket and folder URLs
+/// and Delta Sharing and FHIR servers too); servers in lower case; Analysis
+/// Services endpoints as their URL without the default port; Azure Data Explorer clusters and
+/// Azure Cosmos DB accounts as their host; Azure Storage accounts as their name; paths with `/`
 /// separators and no trailing separator.
 pub fn normalize(kind: &str, source: &str) -> String {
     let t = source.trim();
     match kind {
-        "web" => {
+        // a Google Sheets URL as a web URL, but no prefix covers it (`covers`)
+        "web" | "googlesheets" => {
             let path = t.split(['?', '#']).next().unwrap_or(t);
             let (scheme, rest) = path.split_once("://").unwrap_or(("", path));
             let (host, tail) = match rest.find('/') {
@@ -160,8 +163,34 @@ pub fn normalize(kind: &str, source: &str) -> String {
                 trimmed.to_string()
             }
         }
-        // an Azure Data Explorer cluster, written as a URL or a host: its host, `:port` when not 443
-        "kusto" => {
+        // an Analysis Services HTTP endpoint (the URL of msmdpump.dll): as a web URL, without the
+        // scheme's default port (as bicraft_xmla::key)
+        "analysisservices" => {
+            let url = normalize("web", t);
+            match url.split_once("//") {
+                Some((scheme, rest)) => {
+                    let (host, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+                    let port = if scheme == "https:" { ":443" } else { ":80" };
+                    format!("{scheme}//{}{tail}", host.strip_suffix(port).unwrap_or(host))
+                }
+                None => url,
+            }
+        }
+        // an Amazon S3 bucket or folder URL as a web URL (a level on a bucket covers its folders,
+        // `covers`); a call without a URL is the one source `AmazonS3`
+        "amazons3" if t.contains("://") => normalize("web", t),
+        // a Delta Sharing server: its URL as a web URL (the pre-signed file URLs its tables answer
+        // with are fetched by the connector as part of the same source)
+        "deltasharing" => normalize("web", t),
+        // a FHIR server: its base URL as a web URL (its searches and their next links are on it)
+        "fhir" => normalize("web", t),
+        // an Elasticsearch cluster: its URL as a web URL
+        "elasticsearch" => normalize("web", t),
+        // a Salesforce login URL: its origin in lower case, without a trailing `/`
+        "salesforce" => t.to_ascii_lowercase().trim_end_matches('/').to_string(),
+        // an Azure Data Explorer cluster or an Azure Cosmos DB account, written as a URL or a host:
+        // its host, `:port` when not 443
+        "kusto" | "cosmosdb" => {
             let l = t.to_ascii_lowercase();
             let host = l
                 .split_once("://")
@@ -210,13 +239,13 @@ pub fn normalize(kind: &str, source: &str) -> String {
 }
 
 /// Whether the set source `key` covers the source `name` (both normalized): equal, or for URLs
-/// and paths a parent (whole path segments).
+/// (Amazon S3's included) and paths a parent (whole path segments).
 fn covers(kind: &str, key: &str, name: &str) -> bool {
     if name == key {
         return true;
     }
     match kind {
-        "web" | "file" => {
+        "web" | "file" | "amazons3" => {
             name.starts_with(key) && (key.ends_with('/') || name.as_bytes().get(key.len()) == Some(&b'/'))
         }
         _ => false,

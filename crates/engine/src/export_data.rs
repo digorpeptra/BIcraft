@@ -304,7 +304,7 @@ pub(crate) fn export_data_on(
         return Err(format!("visual `{visual}` has no fields: nothing to export"));
     }
     // the reader's state (slicer selections, cross-filters), as the visual shows it
-    let effective = view.effective(base);
+    let effective = crate::interact::effective_shown(s, view, base);
     let data_report = effective.as_ref().map_or(base, |e| &e.data);
     let (page, v) = data_report
         .page(&page.name)
@@ -711,10 +711,13 @@ fn csv(cols: &[Col], rows: &[Value], loc: &bicraft_locale::Locale) -> String {
             if i > 0 {
                 out.push(',');
             }
-            csv_field(
-                &mut out,
-                &visual_csv_text(cells.get(i).unwrap_or(&Value::Null), c, loc),
-            );
+            let cell = cells.get(i).unwrap_or(&Value::Null);
+            if cell.as_str() == Some("") {
+                // an empty text, unlike a blank, is written quoted (Desktop 2.160.1233.0)
+                out.push_str("\"\"");
+            } else {
+                csv_field(&mut out, &visual_csv_text(cell, c, loc));
+            }
         }
         out.push_str("\r\n");
     }

@@ -1,0 +1,14 @@
+# What the render checks find in BIcraft's drawing of the render test report today
+# (xtask/src/oracles/rendertest_tests.rs, docs/render.md "Render test report"): one line per
+# finding, `variant / page / visual: what`. A finding not listed fails the test, and so does a
+# listed one that is gone: take it off. BICRAFT_BLESS=1 rewrites this file.
+classic-dark / Conditional formatting / Matrix, background rules on Total: 11 text run(s) under their contrast, the lowest 1.22 < 4.5 (#F0F2F7 on #C7E0F4)
+classic-dark / Conditional formatting / Table, background gradient on Total: 5 text run(s) under their contrast, the lowest 1.12 < 4.5 (#F0F2F7 on #FFFFFF)
+classic-dark / Conditional formatting / Table, data bars on Total: 3 text run(s) under their contrast, the lowest 2.99 < 4.5 (#F0F2F7 on #118DFF)
+classic-dark / Conditional formatting / Table, font colour rules on Units: 5 text run(s) under their contrast, the lowest 1.80 < 4.5 (#A4262C on #2D303E)
+classic-dark / Decomposition and influencers / Key influencers, Qty by Region and Category: 3 text run(s) under their contrast, the lowest 1.03 < 4.5 (#252423 on #1E2130)
+dark / Conditional formatting / Matrix, background rules on Total: 11 text run(s) under their contrast, the lowest 1.22 < 4.5 (#F0F2F7 on #C7E0F4)
+dark / Conditional formatting / Table, background gradient on Total: 5 text run(s) under their contrast, the lowest 1.12 < 4.5 (#F0F2F7 on #FFFFFF)
+dark / Conditional formatting / Table, data bars on Total: 3 text run(s) under their contrast, the lowest 2.99 < 4.5 (#F0F2F7 on #118DFF)
+dark / Conditional formatting / Table, font colour rules on Units: 5 text run(s) under their contrast, the lowest 2.20 < 4.5 (#A4262C on #1E2130)
+dark / Decomposition and influencers / Key influencers, Qty by Region and Category: 3 text run(s) under their contrast, the lowest 1.03 < 4.5 (#252423 on #1E2130)

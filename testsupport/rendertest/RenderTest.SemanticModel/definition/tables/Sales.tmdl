@@ -1,0 +1,477 @@
+table Sales
+	lineageTag: 00000000-0000-4000-8000-000000000003
+
+	measure Total = SUM(Sales[Amount])
+		formatString: #,0
+		lineageTag: 00000000-0000-4000-8000-000000000004
+
+	measure 'Cost Total' = SUM(Sales[Cost])
+		formatString: #,0
+		lineageTag: 00000000-0000-4000-8000-000000000005
+
+	measure 'Margin %' = DIVIDE([Total]-[Cost Total],[Total])
+		formatString: 0.0%
+		lineageTag: 00000000-0000-4000-8000-000000000006
+
+	measure Units = SUM(Sales[Qty])
+		formatString: #,0
+		lineageTag: 00000000-0000-4000-8000-000000000007
+
+	measure Goal = [Total]*0.95
+		formatString: #,0
+		lineageTag: 00000000-0000-4000-8000-000000000008
+
+	column Date
+		dataType: dateTime
+		formatString: Long Date
+		lineageTag: 00000000-0000-4000-8000-000000000009
+		summarizeBy: none
+		sourceColumn: Date
+
+		annotation SummarizationSetBy = Automatic
+
+		annotation UnderlyingDateTimeDataType = Date
+
+	column Region
+		dataType: string
+		lineageTag: 00000000-0000-4000-8000-00000000000a
+		summarizeBy: none
+		sourceColumn: Region
+
+		annotation SummarizationSetBy = Automatic
+
+	column Country
+		dataType: string
+		lineageTag: 00000000-0000-4000-8000-00000000000b
+		summarizeBy: none
+		sourceColumn: Country
+
+		annotation SummarizationSetBy = Automatic
+
+	column Category
+		dataType: string
+		lineageTag: 00000000-0000-4000-8000-00000000000c
+		summarizeBy: none
+		sourceColumn: Category
+
+		annotation SummarizationSetBy = Automatic
+
+	column Product
+		dataType: string
+		lineageTag: 00000000-0000-4000-8000-00000000000d
+		summarizeBy: none
+		sourceColumn: Product
+
+		annotation SummarizationSetBy = Automatic
+
+	column Amount
+		dataType: double
+		lineageTag: 00000000-0000-4000-8000-00000000000e
+		summarizeBy: sum
+		sourceColumn: Amount
+
+		annotation SummarizationSetBy = Automatic
+
+		annotation PBI_FormatHint = {"isGeneralNumber":true}
+
+	column Cost
+		dataType: double
+		lineageTag: 00000000-0000-4000-8000-00000000000f
+		summarizeBy: sum
+		sourceColumn: Cost
+
+		annotation SummarizationSetBy = Automatic
+
+		annotation PBI_FormatHint = {"isGeneralNumber":true}
+
+	column Qty
+		dataType: int64
+		formatString: 0
+		lineageTag: 00000000-0000-4000-8000-000000000010
+		summarizeBy: sum
+		sourceColumn: Qty
+
+		annotation SummarizationSetBy = Automatic
+
+	hierarchy Products
+		lineageTag: 00000000-0000-4000-8000-000000000011
+
+		level Category
+			lineageTag: 00000000-0000-4000-8000-000000000012
+			column: Category
+
+		level Product
+			lineageTag: 00000000-0000-4000-8000-000000000013
+			column: Product
+
+	partition Sales = m
+		mode: import
+		source =
+				let
+				    Source = #table(type table [#"Date" = date, #"Region" = text, #"Country" = text, #"Category" = text, #"Product" = text, #"Amount" = number, #"Cost" = number, #"Qty" = Int64.Type], {
+				        {#date(2025, 1, 1), "North", "Norway", "Bikes", "Road Bike", 3139.96, 1946.78, 10},
+				        {#date(2025, 2, 1), "North", "Norway", "Bikes", "Road Bike", 3225.38, 1999.74, 17},
+				        {#date(2025, 3, 1), "North", "Norway", "Bikes", "Road Bike", 3227.38, 2000.98, 24},
+				        {#date(2025, 4, 1), "North", "Norway", "Bikes", "Road Bike", 3156.3, 1956.91, 8},
+				        {#date(2025, 5, 1), "North", "Norway", "Bikes", "Road Bike", 3056.86, 1895.25, 15},
+				        {#date(2025, 6, 1), "North", "Norway", "Bikes", "Road Bike", 2987.12, 1852.01, 22},
+				        {#date(2025, 7, 1), "North", "Norway", "Bikes", "Road Bike", 2991.16, 1854.52, 6},
+				        {#date(2025, 8, 1), "North", "Norway", "Bikes", "Road Bike", 3078.37, 1908.59, 13},
+				        {#date(2025, 9, 1), "North", "Norway", "Bikes", "Road Bike", 3219.02, 1995.79, 20},
+				        {#date(2025, 10, 1), "North", "Norway", "Bikes", "Road Bike", 3358.26, 2082.12, 4},
+				        {#date(2025, 11, 1), "North", "Norway", "Bikes", "Road Bike", 3441.87, 2133.96, 11},
+				        {#date(2025, 12, 1), "North", "Norway", "Bikes", "Road Bike", 3441.83, 2133.93, 18},
+				        {#date(2025, 1, 1), "North", "Norway", "Bikes", "City Bike", 2093.31, 1297.85, 25},
+				        {#date(2025, 2, 1), "North", "Norway", "Bikes", "City Bike", 2150.25, 1333.16, 9},
+				        {#date(2025, 3, 1), "North", "Norway", "Bikes", "City Bike", 2151.58, 1333.98, 16},
+				        {#date(2025, 4, 1), "North", "Norway", "Bikes", "City Bike", 2104.2, 1304.6, 23},
+				        {#date(2025, 5, 1), "North", "Norway", "Bikes", "City Bike", 2037.91, 1263.5, 7},
+				        {#date(2025, 6, 1), "North", "Norway", "Bikes", "City Bike", 1991.41, 1234.67, 14},
+				        {#date(2025, 7, 1), "North", "Norway", "Bikes", "City Bike", 1994.1, 1236.34, 21},
+				        {#date(2025, 8, 1), "North", "Norway", "Bikes", "City Bike", 2052.25, 1272.4, 5},
+				        {#date(2025, 9, 1), "North", "Norway", "Bikes", "City Bike", 2146.02, 1330.53, 12},
+				        {#date(2025, 10, 1), "North", "Norway", "Bikes", "City Bike", 2238.84, 1388.08, 19},
+				        {#date(2025, 11, 1), "North", "Norway", "Bikes", "City Bike", 2294.58, 1422.64, 3},
+				        {#date(2025, 12, 1), "North", "Norway", "Bikes", "City Bike", 2294.55, 1422.62, 10},
+				        {#date(2025, 1, 1), "North", "Norway", "Clothing", "Jersey", 4939.96, 3062.78, 17},
+				        {#date(2025, 2, 1), "North", "Norway", "Clothing", "Jersey", 5025.38, 3115.74, 24},
+				        {#date(2025, 3, 1), "North", "Norway", "Clothing", "Jersey", 5027.38, 3116.98, 8},
+				        {#date(2025, 4, 1), "North", "Norway", "Clothing", "Jersey", 4956.3, 3072.91, 15},
+				        {#date(2025, 5, 1), "North", "Norway", "Clothing", "Jersey", 4856.86, 3011.25, 22},
+				        {#date(2025, 6, 1), "North", "Norway", "Clothing", "Jersey", 4787.12, 2968.01, 6},
+				        {#date(2025, 7, 1), "North", "Norway", "Clothing", "Jersey", 4791.16, 2970.52, 13},
+				        {#date(2025, 8, 1), "North", "Norway", "Clothing", "Jersey", 4878.37, 3024.59, 20},
+				        {#date(2025, 9, 1), "North", "Norway", "Clothing", "Jersey", 5019.02, 3111.79, 4},
+				        {#date(2025, 10, 1), "North", "Norway", "Clothing", "Jersey", 5158.26, 3198.12, 11},
+				        {#date(2025, 11, 1), "North", "Norway", "Clothing", "Jersey", 5241.87, 3249.96, 18},
+				        {#date(2025, 12, 1), "North", "Norway", "Clothing", "Jersey", 5241.83, 3249.93, 25},
+				        {#date(2025, 1, 1), "North", "Norway", "Clothing", "Gloves", 3293.31, 2041.85, 9},
+				        {#date(2025, 2, 1), "North", "Norway", "Clothing", "Gloves", 3350.25, 2077.16, 16},
+				        {#date(2025, 3, 1), "North", "Norway", "Clothing", "Gloves", 3351.58, 2077.98, 23},
+				        {#date(2025, 4, 1), "North", "Norway", "Clothing", "Gloves", 3304.2, 2048.6, 7},
+				        {#date(2025, 5, 1), "North", "Norway", "Clothing", "Gloves", 3237.91, 2007.5, 14},
+				        {#date(2025, 6, 1), "North", "Norway", "Clothing", "Gloves", 3191.41, 1978.67, 21},
+				        {#date(2025, 7, 1), "North", "Norway", "Clothing", "Gloves", 3194.1, 1980.34, 5},
+				        {#date(2025, 8, 1), "North", "Norway", "Clothing", "Gloves", 3252.25, 2016.4, 12},
+				        {#date(2025, 9, 1), "North", "Norway", "Clothing", "Gloves", 3346.02, 2074.53, 19},
+				        {#date(2025, 10, 1), "North", "Norway", "Clothing", "Gloves", 3438.84, 2132.08, 3},
+				        {#date(2025, 11, 1), "North", "Norway", "Clothing", "Gloves", 3494.58, 2166.64, 10},
+				        {#date(2025, 12, 1), "North", "Norway", "Clothing", "Gloves", 3494.55, 2166.62, 17},
+				        {#date(2025, 1, 1), "North", "Norway", "Accessories", "Helmet", 6739.96, 4178.78, 24},
+				        {#date(2025, 2, 1), "North", "Norway", "Accessories", "Helmet", 6825.38, 4231.74, 8},
+				        {#date(2025, 3, 1), "North", "Norway", "Accessories", "Helmet", 6827.38, 4232.98, 15},
+				        {#date(2025, 4, 1), "North", "Norway", "Accessories", "Helmet", 6756.3, 4188.91, 22},
+				        {#date(2025, 5, 1), "North", "Norway", "Accessories", "Helmet", 6656.86, 4127.25, 6},
+				        {#date(2025, 6, 1), "North", "Norway", "Accessories", "Helmet", 6587.12, 4084.01, 13},
+				        {#date(2025, 7, 1), "North", "Norway", "Accessories", "Helmet", 6591.16, 4086.52, 20},
+				        {#date(2025, 8, 1), "North", "Norway", "Accessories", "Helmet", 6678.37, 4140.59, 4},
+				        {#date(2025, 9, 1), "North", "Norway", "Accessories", "Helmet", 6819.02, 4227.79, 11},
+				        {#date(2025, 10, 1), "North", "Norway", "Accessories", "Helmet", 6958.26, 4314.12, 18},
+				        {#date(2025, 11, 1), "North", "Norway", "Accessories", "Helmet", 7041.87, 4365.96, 25},
+				        {#date(2025, 12, 1), "North", "Norway", "Accessories", "Helmet", 7041.83, 4365.93, 9},
+				        {#date(2025, 1, 1), "North", "Norway", "Accessories", "Lights", 4493.31, 2785.85, 16},
+				        {#date(2025, 2, 1), "North", "Norway", "Accessories", "Lights", 4550.25, 2821.16, 23},
+				        {#date(2025, 3, 1), "North", "Norway", "Accessories", "Lights", 4551.58, 2821.98, 7},
+				        {#date(2025, 4, 1), "North", "Norway", "Accessories", "Lights", 4504.2, 2792.6, 14},
+				        {#date(2025, 5, 1), "North", "Norway", "Accessories", "Lights", 4437.91, 2751.5, 21},
+				        {#date(2025, 6, 1), "North", "Norway", "Accessories", "Lights", 4391.41, 2722.67, 5},
+				        {#date(2025, 7, 1), "North", "Norway", "Accessories", "Lights", 4394.1, 2724.34, 12},
+				        {#date(2025, 8, 1), "North", "Norway", "Accessories", "Lights", 4452.25, 2760.4, 19},
+				        {#date(2025, 9, 1), "North", "Norway", "Accessories", "Lights", 4546.02, 2818.53, 3},
+				        {#date(2025, 10, 1), "North", "Norway", "Accessories", "Lights", 4638.84, 2876.08, 10},
+				        {#date(2025, 11, 1), "North", "Norway", "Accessories", "Lights", 4694.58, 2910.64, 17},
+				        {#date(2025, 12, 1), "North", "Norway", "Accessories", "Lights", 4694.55, 2910.62, 24},
+				        {#date(2025, 1, 1), "South", "Spain", "Bikes", "Road Bike", 2602.5, 1613.55, 8},
+				        {#date(2025, 2, 1), "South", "Spain", "Bikes", "Road Bike", 2569.58, 1593.14, 15},
+				        {#date(2025, 3, 1), "South", "Spain", "Bikes", "Road Bike", 2479.48, 1537.28, 22},
+				        {#date(2025, 4, 1), "South", "Spain", "Bikes", "Road Bike", 2385.86, 1479.23, 6},
+				        {#date(2025, 5, 1), "South", "Spain", "Bikes", "Road Bike", 2344.04, 1453.3, 13},
+				        {#date(2025, 6, 1), "South", "Spain", "Bikes", "Road Bike", 2384.98, 1478.69, 20},
+				        {#date(2025, 7, 1), "South", "Spain", "Bikes", "Road Bike", 2500.7, 1550.43, 4},
+				        {#date(2025, 8, 1), "South", "Spain", "Bikes", "Road Bike", 2648.08, 1641.81, 11},
+				        {#date(2025, 9, 1), "South", "Spain", "Bikes", "Road Bike", 2769.08, 1716.83, 18},
+				        {#date(2025, 10, 1), "South", "Spain", "Bikes", "Road Bike", 2818.09, 1747.22, 25},
+				        {#date(2025, 11, 1), "South", "Spain", "Bikes", "Road Bike", 2783.33, 1725.66, 9},
+				        {#date(2025, 12, 1), "South", "Spain", "Bikes", "Road Bike", 2692.46, 1669.33, 16},
+				        {#date(2025, 1, 1), "South", "Spain", "Bikes", "City Bike", 1735.0, 1075.7, 23},
+				        {#date(2025, 2, 1), "South", "Spain", "Bikes", "City Bike", 1713.06, 1062.1, 7},
+				        {#date(2025, 3, 1), "South", "Spain", "Bikes", "City Bike", 1652.99, 1024.85, 14},
+				        {#date(2025, 4, 1), "South", "Spain", "Bikes", "City Bike", 1590.58, 986.16, 21},
+				        {#date(2025, 5, 1), "South", "Spain", "Bikes", "City Bike", 1562.7, 968.87, 5},
+				        {#date(2025, 6, 1), "South", "Spain", "Bikes", "City Bike", 1589.98, 985.79, 12},
+				        {#date(2025, 7, 1), "South", "Spain", "Bikes", "City Bike", 1667.14, 1033.63, 19},
+				        {#date(2025, 8, 1), "South", "Spain", "Bikes", "City Bike", 1765.38, 1094.54, 3},
+				        {#date(2025, 9, 1), "South", "Spain", "Bikes", "City Bike", 1846.05, 1144.55, 10},
+				        {#date(2025, 10, 1), "South", "Spain", "Bikes", "City Bike", 1878.72, 1164.81, 17},
+				        {#date(2025, 11, 1), "South", "Spain", "Bikes", "City Bike", 1855.56, 1150.45, 24},
+				        {#date(2025, 12, 1), "South", "Spain", "Bikes", "City Bike", 1794.97, 1112.88, 8},
+				        {#date(2025, 1, 1), "South", "Spain", "Clothing", "Jersey", 4042.5, 2506.35, 15},
+				        {#date(2025, 2, 1), "South", "Spain", "Clothing", "Jersey", 4009.58, 2485.94, 22},
+				        {#date(2025, 3, 1), "South", "Spain", "Clothing", "Jersey", 3919.48, 2430.08, 6},
+				        {#date(2025, 4, 1), "South", "Spain", "Clothing", "Jersey", 3825.86, 2372.03, 13},
+				        {#date(2025, 5, 1), "South", "Spain", "Clothing", "Jersey", 3784.04, 2346.1, 20},
+				        {#date(2025, 6, 1), "South", "Spain", "Clothing", "Jersey", 3824.98, 2371.49, 4},
+				        {#date(2025, 7, 1), "South", "Spain", "Clothing", "Jersey", 3940.7, 2443.23, 11},
+				        {#date(2025, 8, 1), "South", "Spain", "Clothing", "Jersey", 4088.08, 2534.61, 18},
+				        {#date(2025, 9, 1), "South", "Spain", "Clothing", "Jersey", 4209.08, 2609.63, 25},
+				        {#date(2025, 10, 1), "South", "Spain", "Clothing", "Jersey", 4258.09, 2640.02, 9},
+				        {#date(2025, 11, 1), "South", "Spain", "Clothing", "Jersey", 4223.33, 2618.46, 16},
+				        {#date(2025, 12, 1), "South", "Spain", "Clothing", "Jersey", 4132.46, 2562.13, 23},
+				        {#date(2025, 1, 1), "South", "Spain", "Clothing", "Gloves", 2695.0, 1670.9, 7},
+				        {#date(2025, 2, 1), "South", "Spain", "Clothing", "Gloves", 2673.06, 1657.3, 14},
+				        {#date(2025, 3, 1), "South", "Spain", "Clothing", "Gloves", 2612.99, 1620.05, 21},
+				        {#date(2025, 4, 1), "South", "Spain", "Clothing", "Gloves", 2550.58, 1581.36, 5},
+				        {#date(2025, 5, 1), "South", "Spain", "Clothing", "Gloves", 2522.7, 1564.07, 12},
+				        {#date(2025, 6, 1), "South", "Spain", "Clothing", "Gloves", 2549.98, 1580.99, 19},
+				        {#date(2025, 7, 1), "South", "Spain", "Clothing", "Gloves", 2627.14, 1628.83, 3},
+				        {#date(2025, 8, 1), "South", "Spain", "Clothing", "Gloves", 2725.38, 1689.74, 10},
+				        {#date(2025, 9, 1), "South", "Spain", "Clothing", "Gloves", 2806.05, 1739.75, 17},
+				        {#date(2025, 10, 1), "South", "Spain", "Clothing", "Gloves", 2838.72, 1760.01, 24},
+				        {#date(2025, 11, 1), "South", "Spain", "Clothing", "Gloves", 2815.56, 1745.65, 8},
+				        {#date(2025, 12, 1), "South", "Spain", "Clothing", "Gloves", 2754.97, 1708.08, 15},
+				        {#date(2025, 1, 1), "South", "Spain", "Accessories", "Helmet", 5482.5, 3399.15, 22},
+				        {#date(2025, 2, 1), "South", "Spain", "Accessories", "Helmet", 5449.58, 3378.74, 6},
+				        {#date(2025, 3, 1), "South", "Spain", "Accessories", "Helmet", 5359.48, 3322.88, 13},
+				        {#date(2025, 4, 1), "South", "Spain", "Accessories", "Helmet", 5265.86, 3264.83, 20},
+				        {#date(2025, 5, 1), "South", "Spain", "Accessories", "Helmet", 5224.04, 3238.9, 4},
+				        {#date(2025, 6, 1), "South", "Spain", "Accessories", "Helmet", 5264.98, 3264.29, 11},
+				        {#date(2025, 7, 1), "South", "Spain", "Accessories", "Helmet", 5380.7, 3336.03, 18},
+				        {#date(2025, 8, 1), "South", "Spain", "Accessories", "Helmet", 5528.08, 3427.41, 25},
+				        {#date(2025, 9, 1), "South", "Spain", "Accessories", "Helmet", 5649.08, 3502.43, 9},
+				        {#date(2025, 10, 1), "South", "Spain", "Accessories", "Helmet", 5698.09, 3532.82, 16},
+				        {#date(2025, 11, 1), "South", "Spain", "Accessories", "Helmet", 5663.33, 3511.26, 23},
+				        {#date(2025, 12, 1), "South", "Spain", "Accessories", "Helmet", 5572.46, 3454.93, 7},
+				        {#date(2025, 1, 1), "South", "Spain", "Accessories", "Lights", 3655.0, 2266.1, 14},
+				        {#date(2025, 2, 1), "South", "Spain", "Accessories", "Lights", 3633.06, 2252.5, 21},
+				        {#date(2025, 3, 1), "South", "Spain", "Accessories", "Lights", 3572.99, 2215.25, 5},
+				        {#date(2025, 4, 1), "South", "Spain", "Accessories", "Lights", 3510.58, 2176.56, 12},
+				        {#date(2025, 5, 1), "South", "Spain", "Accessories", "Lights", 3482.7, 2159.27, 19},
+				        {#date(2025, 6, 1), "South", "Spain", "Accessories", "Lights", 3509.98, 2176.19, 3},
+				        {#date(2025, 7, 1), "South", "Spain", "Accessories", "Lights", 3587.14, 2224.03, 10},
+				        {#date(2025, 8, 1), "South", "Spain", "Accessories", "Lights", 3685.38, 2284.94, 17},
+				        {#date(2025, 9, 1), "South", "Spain", "Accessories", "Lights", 3766.05, 2334.95, 24},
+				        {#date(2025, 10, 1), "South", "Spain", "Accessories", "Lights", 3798.72, 2355.21, 8},
+				        {#date(2025, 11, 1), "South", "Spain", "Accessories", "Lights", 3775.56, 2340.85, 15},
+				        {#date(2025, 12, 1), "South", "Spain", "Accessories", "Lights", 3714.97, 2303.28, 22},
+				        {#date(2025, 1, 1), "East", "Poland", "Bikes", "Road Bike", 1900.93, 1178.58, 6},
+				        {#date(2025, 2, 1), "East", "Poland", "Bikes", "Road Bike", 1802.0, 1117.24, 13},
+				        {#date(2025, 3, 1), "East", "Poland", "Bikes", "Road Bike", 1724.71, 1069.32, 20},
+				        {#date(2025, 4, 1), "East", "Poland", "Bikes", "Road Bike", 1716.69, 1064.35, 4},
+				        {#date(2025, 5, 1), "East", "Poland", "Bikes", "Road Bike", 1793.0, 1111.66, 11},
+				        {#date(2025, 6, 1), "East", "Poland", "Bikes", "Road Bike", 1929.04, 1196.0, 18},
+				        {#date(2025, 7, 1), "East", "Poland", "Bikes", "Road Bike", 2072.12, 1284.71, 25},
+				        {#date(2025, 8, 1), "East", "Poland", "Bikes", "Road Bike", 2166.23, 1343.06, 9},
+				        {#date(2025, 9, 1), "East", "Poland", "Bikes", "Road Bike", 2178.39, 1350.6, 16},
+				        {#date(2025, 10, 1), "East", "Poland", "Bikes", "Road Bike", 2114.18, 1310.79, 23},
+				        {#date(2025, 11, 1), "East", "Poland", "Bikes", "Road Bike", 2015.08, 1249.35, 7},
+				        {#date(2025, 12, 1), "East", "Poland", "Bikes", "Road Bike", 1938.99, 1202.17, 14},
+				        {#date(2025, 1, 1), "East", "Poland", "Bikes", "City Bike", 1267.28, 785.71, 21},
+				        {#date(2025, 2, 1), "East", "Poland", "Bikes", "City Bike", 1201.34, 744.83, 5},
+				        {#date(2025, 3, 1), "East", "Poland", "Bikes", "City Bike", 1149.81, 712.88, 12},
+				        {#date(2025, 4, 1), "East", "Poland", "Bikes", "City Bike", 1144.46, 709.57, 19},
+				        {#date(2025, 5, 1), "East", "Poland", "Bikes", "City Bike", 1195.34, 741.11, 3},
+				        {#date(2025, 6, 1), "East", "Poland", "Bikes", "City Bike", 1286.03, 797.34, 10},
+				        {#date(2025, 7, 1), "East", "Poland", "Bikes", "City Bike", 1381.41, 856.47, 17},
+				        {#date(2025, 8, 1), "East", "Poland", "Bikes", "City Bike", 1444.15, 895.37, 24},
+				        {#date(2025, 9, 1), "East", "Poland", "Bikes", "City Bike", 1452.26, 900.4, 8},
+				        {#date(2025, 10, 1), "East", "Poland", "Bikes", "City Bike", 1409.46, 873.87, 15},
+				        {#date(2025, 11, 1), "East", "Poland", "Bikes", "City Bike", 1343.39, 832.9, 22},
+				        {#date(2025, 12, 1), "East", "Poland", "Bikes", "City Bike", 1292.66, 801.45, 6},
+				        {#date(2025, 1, 1), "East", "Poland", "Clothing", "Jersey", 2980.93, 1848.18, 13},
+				        {#date(2025, 2, 1), "East", "Poland", "Clothing", "Jersey", 2882.0, 1786.84, 20},
+				        {#date(2025, 3, 1), "East", "Poland", "Clothing", "Jersey", 2804.71, 1738.92, 4},
+				        {#date(2025, 4, 1), "East", "Poland", "Clothing", "Jersey", 2796.69, 1733.95, 11},
+				        {#date(2025, 5, 1), "East", "Poland", "Clothing", "Jersey", 2873.0, 1781.26, 18},
+				        {#date(2025, 6, 1), "East", "Poland", "Clothing", "Jersey", 3009.04, 1865.6, 25},
+				        {#date(2025, 7, 1), "East", "Poland", "Clothing", "Jersey", 3152.12, 1954.31, 9},
+				        {#date(2025, 8, 1), "East", "Poland", "Clothing", "Jersey", 3246.23, 2012.66, 16},
+				        {#date(2025, 9, 1), "East", "Poland", "Clothing", "Jersey", 3258.39, 2020.2, 23},
+				        {#date(2025, 10, 1), "East", "Poland", "Clothing", "Jersey", 3194.18, 1980.39, 7},
+				        {#date(2025, 11, 1), "East", "Poland", "Clothing", "Jersey", 3095.08, 1918.95, 14},
+				        {#date(2025, 12, 1), "East", "Poland", "Clothing", "Jersey", 3018.99, 1871.77, 21},
+				        {#date(2025, 1, 1), "East", "Poland", "Clothing", "Gloves", 1987.28, 1232.11, 5},
+				        {#date(2025, 2, 1), "East", "Poland", "Clothing", "Gloves", 1921.34, 1191.23, 12},
+				        {#date(2025, 3, 1), "East", "Poland", "Clothing", "Gloves", 1869.81, 1159.28, 19},
+				        {#date(2025, 4, 1), "East", "Poland", "Clothing", "Gloves", 1864.46, 1155.97, 3},
+				        {#date(2025, 5, 1), "East", "Poland", "Clothing", "Gloves", 1915.34, 1187.51, 10},
+				        {#date(2025, 6, 1), "East", "Poland", "Clothing", "Gloves", 2006.03, 1243.74, 17},
+				        {#date(2025, 7, 1), "East", "Poland", "Clothing", "Gloves", 2101.41, 1302.87, 24},
+				        {#date(2025, 8, 1), "East", "Poland", "Clothing", "Gloves", 2164.15, 1341.77, 8},
+				        {#date(2025, 9, 1), "East", "Poland", "Clothing", "Gloves", 2172.26, 1346.8, 15},
+				        {#date(2025, 10, 1), "East", "Poland", "Clothing", "Gloves", 2129.46, 1320.27, 22},
+				        {#date(2025, 11, 1), "East", "Poland", "Clothing", "Gloves", 2063.39, 1279.3, 6},
+				        {#date(2025, 12, 1), "East", "Poland", "Clothing", "Gloves", 2012.66, 1247.85, 13},
+				        {#date(2025, 1, 1), "East", "Poland", "Accessories", "Helmet", 4060.93, 2517.78, 20},
+				        {#date(2025, 2, 1), "East", "Poland", "Accessories", "Helmet", 3962.0, 2456.44, 4},
+				        {#date(2025, 3, 1), "East", "Poland", "Accessories", "Helmet", 3884.71, 2408.52, 11},
+				        {#date(2025, 4, 1), "East", "Poland", "Accessories", "Helmet", 3876.69, 2403.55, 18},
+				        {#date(2025, 5, 1), "East", "Poland", "Accessories", "Helmet", 3953.0, 2450.86, 25},
+				        {#date(2025, 6, 1), "East", "Poland", "Accessories", "Helmet", 4089.04, 2535.2, 9},
+				        {#date(2025, 7, 1), "East", "Poland", "Accessories", "Helmet", 4232.12, 2623.91, 16},
+				        {#date(2025, 8, 1), "East", "Poland", "Accessories", "Helmet", 4326.23, 2682.26, 23},
+				        {#date(2025, 9, 1), "East", "Poland", "Accessories", "Helmet", 4338.39, 2689.8, 7},
+				        {#date(2025, 10, 1), "East", "Poland", "Accessories", "Helmet", 4274.18, 2649.99, 14},
+				        {#date(2025, 11, 1), "East", "Poland", "Accessories", "Helmet", 4175.08, 2588.55, 21},
+				        {#date(2025, 12, 1), "East", "Poland", "Accessories", "Helmet", 4098.99, 2541.37, 5},
+				        {#date(2025, 1, 1), "East", "Poland", "Accessories", "Lights", 2707.28, 1678.51, 12},
+				        {#date(2025, 2, 1), "East", "Poland", "Accessories", "Lights", 2641.34, 1637.63, 19},
+				        {#date(2025, 3, 1), "East", "Poland", "Accessories", "Lights", 2589.81, 1605.68, 3},
+				        {#date(2025, 4, 1), "East", "Poland", "Accessories", "Lights", 2584.46, 1602.37, 10},
+				        {#date(2025, 5, 1), "East", "Poland", "Accessories", "Lights", 2635.34, 1633.91, 17},
+				        {#date(2025, 6, 1), "East", "Poland", "Accessories", "Lights", 2726.03, 1690.14, 24},
+				        {#date(2025, 7, 1), "East", "Poland", "Accessories", "Lights", 2821.41, 1749.27, 8},
+				        {#date(2025, 8, 1), "East", "Poland", "Accessories", "Lights", 2884.15, 1788.17, 15},
+				        {#date(2025, 9, 1), "East", "Poland", "Accessories", "Lights", 2892.26, 1793.2, 22},
+				        {#date(2025, 10, 1), "East", "Poland", "Accessories", "Lights", 2849.46, 1766.67, 6},
+				        {#date(2025, 11, 1), "East", "Poland", "Accessories", "Lights", 2783.39, 1725.7, 13},
+				        {#date(2025, 12, 1), "East", "Poland", "Accessories", "Lights", 2732.66, 1694.25, 20},
+				        {#date(2025, 1, 1), "West", "Portugal", "Bikes", "Road Bike", 1128.63, 699.75, 4},
+				        {#date(2025, 2, 1), "West", "Portugal", "Bikes", "Road Bike", 1076.71, 667.56, 11},
+				        {#date(2025, 3, 1), "West", "Portugal", "Bikes", "Road Bike", 1105.36, 685.32, 18},
+				        {#date(2025, 4, 1), "West", "Portugal", "Bikes", "Road Bike", 1212.37, 751.67, 25},
+				        {#date(2025, 5, 1), "West", "Portugal", "Bikes", "Road Bike", 1358.72, 842.41, 9},
+				        {#date(2025, 6, 1), "West", "Portugal", "Bikes", "Road Bike", 1486.86, 921.85, 16},
+				        {#date(2025, 7, 1), "West", "Portugal", "Bikes", "Road Bike", 1547.81, 959.64, 23},
+				        {#date(2025, 8, 1), "West", "Portugal", "Bikes", "Road Bike", 1524.19, 945.0, 7},
+				        {#date(2025, 9, 1), "West", "Portugal", "Bikes", "Road Bike", 1438.4, 891.81, 14},
+				        {#date(2025, 10, 1), "West", "Portugal", "Bikes", "Road Bike", 1342.07, 832.08, 21},
+				        {#date(2025, 11, 1), "West", "Portugal", "Bikes", "Road Bike", 1291.81, 800.92, 5},
+				        {#date(2025, 12, 1), "West", "Portugal", "Bikes", "Road Bike", 1322.52, 819.96, 12},
+				        {#date(2025, 1, 1), "West", "Portugal", "Bikes", "City Bike", 752.42, 466.5, 19},
+				        {#date(2025, 2, 1), "West", "Portugal", "Bikes", "City Bike", 717.81, 445.04, 3},
+				        {#date(2025, 3, 1), "West", "Portugal", "Bikes", "City Bike", 736.9, 456.88, 10},
+				        {#date(2025, 4, 1), "West", "Portugal", "Bikes", "City Bike", 808.25, 501.12, 17},
+				        {#date(2025, 5, 1), "West", "Portugal", "Bikes", "City Bike", 905.82, 561.61, 24},
+				        {#date(2025, 6, 1), "West", "Portugal", "Bikes", "City Bike", 991.24, 614.57, 8},
+				        {#date(2025, 7, 1), "West", "Portugal", "Bikes", "City Bike", 1031.87, 639.76, 15},
+				        {#date(2025, 8, 1), "West", "Portugal", "Bikes", "City Bike", 1016.13, 630.0, 22},
+				        {#date(2025, 9, 1), "West", "Portugal", "Bikes", "City Bike", 958.94, 594.54, 6},
+				        {#date(2025, 10, 1), "West", "Portugal", "Bikes", "City Bike", 894.72, 554.73, 13},
+				        {#date(2025, 11, 1), "West", "Portugal", "Bikes", "City Bike", 861.2, 533.94, 20},
+				        {#date(2025, 12, 1), "West", "Portugal", "Bikes", "City Bike", 881.68, 546.64, 4},
+				        {#date(2025, 1, 1), "West", "Portugal", "Clothing", "Jersey", 1848.63, 1146.15, 11},
+				        {#date(2025, 2, 1), "West", "Portugal", "Clothing", "Jersey", 1796.71, 1113.96, 18},
+				        {#date(2025, 3, 1), "West", "Portugal", "Clothing", "Jersey", 1825.36, 1131.72, 25},
+				        {#date(2025, 4, 1), "West", "Portugal", "Clothing", "Jersey", 1932.37, 1198.07, 9},
+				        {#date(2025, 5, 1), "West", "Portugal", "Clothing", "Jersey", 2078.72, 1288.81, 16},
+				        {#date(2025, 6, 1), "West", "Portugal", "Clothing", "Jersey", 2206.86, 1368.25, 23},
+				        {#date(2025, 7, 1), "West", "Portugal", "Clothing", "Jersey", 2267.81, 1406.04, 7},
+				        {#date(2025, 8, 1), "West", "Portugal", "Clothing", "Jersey", 2244.19, 1391.4, 14},
+				        {#date(2025, 9, 1), "West", "Portugal", "Clothing", "Jersey", 2158.4, 1338.21, 21},
+				        {#date(2025, 10, 1), "West", "Portugal", "Clothing", "Jersey", 2062.07, 1278.48, 5},
+				        {#date(2025, 11, 1), "West", "Portugal", "Clothing", "Jersey", 2011.81, 1247.32, 12},
+				        {#date(2025, 12, 1), "West", "Portugal", "Clothing", "Jersey", 2042.52, 1266.36, 19},
+				        {#date(2025, 1, 1), "West", "Portugal", "Clothing", "Gloves", 1232.42, 764.1, 3},
+				        {#date(2025, 2, 1), "West", "Portugal", "Clothing", "Gloves", 1197.81, 742.64, 10},
+				        {#date(2025, 3, 1), "West", "Portugal", "Clothing", "Gloves", 1216.9, 754.48, 17},
+				        {#date(2025, 4, 1), "West", "Portugal", "Clothing", "Gloves", 1288.25, 798.72, 24},
+				        {#date(2025, 5, 1), "West", "Portugal", "Clothing", "Gloves", 1385.82, 859.21, 8},
+				        {#date(2025, 6, 1), "West", "Portugal", "Clothing", "Gloves", 1471.24, 912.17, 15},
+				        {#date(2025, 7, 1), "West", "Portugal", "Clothing", "Gloves", 1511.87, 937.36, 22},
+				        {#date(2025, 8, 1), "West", "Portugal", "Clothing", "Gloves", 1496.13, 927.6, 6},
+				        {#date(2025, 9, 1), "West", "Portugal", "Clothing", "Gloves", 1438.94, 892.14, 13},
+				        {#date(2025, 10, 1), "West", "Portugal", "Clothing", "Gloves", 1374.72, 852.33, 20},
+				        {#date(2025, 11, 1), "West", "Portugal", "Clothing", "Gloves", 1341.2, 831.54, 4},
+				        {#date(2025, 12, 1), "West", "Portugal", "Clothing", "Gloves", 1361.68, 844.24, 11},
+				        {#date(2025, 1, 1), "West", "Portugal", "Accessories", "Helmet", 2568.63, 1592.55, 18},
+				        {#date(2025, 2, 1), "West", "Portugal", "Accessories", "Helmet", 2516.71, 1560.36, 25},
+				        {#date(2025, 3, 1), "West", "Portugal", "Accessories", "Helmet", 2545.36, 1578.12, 9},
+				        {#date(2025, 4, 1), "West", "Portugal", "Accessories", "Helmet", 2652.37, 1644.47, 16},
+				        {#date(2025, 5, 1), "West", "Portugal", "Accessories", "Helmet", 2798.72, 1735.21, 23},
+				        {#date(2025, 6, 1), "West", "Portugal", "Accessories", "Helmet", 2926.86, 1814.65, 7},
+				        {#date(2025, 7, 1), "West", "Portugal", "Accessories", "Helmet", 2987.81, 1852.44, 14},
+				        {#date(2025, 8, 1), "West", "Portugal", "Accessories", "Helmet", 2964.19, 1837.8, 21},
+				        {#date(2025, 9, 1), "West", "Portugal", "Accessories", "Helmet", 2878.4, 1784.61, 5},
+				        {#date(2025, 10, 1), "West", "Portugal", "Accessories", "Helmet", 2782.07, 1724.88, 12},
+				        {#date(2025, 11, 1), "West", "Portugal", "Accessories", "Helmet", 2731.81, 1693.72, 19},
+				        {#date(2025, 12, 1), "West", "Portugal", "Accessories", "Helmet", 2762.52, 1712.76, 3},
+				        {#date(2025, 1, 1), "West", "Portugal", "Accessories", "Lights", 1712.42, 1061.7, 10},
+				        {#date(2025, 2, 1), "West", "Portugal", "Accessories", "Lights", 1677.81, 1040.24, 17},
+				        {#date(2025, 3, 1), "West", "Portugal", "Accessories", "Lights", 1696.9, 1052.08, 24},
+				        {#date(2025, 4, 1), "West", "Portugal", "Accessories", "Lights", 1768.25, 1096.32, 8},
+				        {#date(2025, 5, 1), "West", "Portugal", "Accessories", "Lights", 1865.82, 1156.81, 15},
+				        {#date(2025, 6, 1), "West", "Portugal", "Accessories", "Lights", 1951.24, 1209.77, 22},
+				        {#date(2025, 7, 1), "West", "Portugal", "Accessories", "Lights", 1991.87, 1234.96, 6},
+				        {#date(2025, 8, 1), "West", "Portugal", "Accessories", "Lights", 1976.13, 1225.2, 13},
+				        {#date(2025, 9, 1), "West", "Portugal", "Accessories", "Lights", 1918.94, 1189.74, 20},
+				        {#date(2025, 10, 1), "West", "Portugal", "Accessories", "Lights", 1854.72, 1149.93, 4},
+				        {#date(2025, 11, 1), "West", "Portugal", "Accessories", "Lights", 1821.2, 1129.14, 11},
+				        {#date(2025, 12, 1), "West", "Portugal", "Accessories", "Lights", 1841.68, 1141.84, 18},
+				        {#date(2025, 1, 1), "Central", "Germany", "Bikes", "Road Bike", 444.01, 275.29, 25},
+				        {#date(2025, 2, 1), "Central", "Germany", "Bikes", "Road Bike", 508.9, 315.52, 9},
+				        {#date(2025, 3, 1), "Central", "Germany", "Bikes", "Road Bike", 639.21, 396.31, 16},
+				        {#date(2025, 4, 1), "Central", "Germany", "Bikes", "Road Bike", 784.94, 486.66, 23},
+				        {#date(2025, 5, 1), "Central", "Germany", "Bikes", "Road Bike", 888.84, 551.08, 7},
+				        {#date(2025, 6, 1), "Central", "Germany", "Bikes", "Road Bike", 913.33, 566.26, 14},
+				        {#date(2025, 7, 1), "Central", "Germany", "Bikes", "Road Bike", 858.19, 532.08, 21},
+				        {#date(2025, 8, 1), "Central", "Germany", "Bikes", "Road Bike", 760.62, 471.58, 5},
+				        {#date(2025, 9, 1), "Central", "Germany", "Bikes", "Road Bike", 677.81, 420.24, 12},
+				        {#date(2025, 10, 1), "Central", "Germany", "Bikes", "Road Bike", 660.0, 409.2, 19},
+				        {#date(2025, 11, 1), "Central", "Germany", "Bikes", "Road Bike", 726.84, 450.64, 3},
+				        {#date(2025, 12, 1), "Central", "Germany", "Bikes", "Road Bike", 858.19, 532.08, 10},
+				        {#date(2025, 1, 1), "Central", "Germany", "Bikes", "City Bike", 296.01, 183.53, 17},
+				        {#date(2025, 2, 1), "Central", "Germany", "Bikes", "City Bike", 339.27, 210.35, 24},
+				        {#date(2025, 3, 1), "Central", "Germany", "Bikes", "City Bike", 426.14, 264.21, 8},
+				        {#date(2025, 4, 1), "Central", "Germany", "Bikes", "City Bike", 523.29, 324.44, 15},
+				        {#date(2025, 5, 1), "Central", "Germany", "Bikes", "City Bike", 592.56, 367.39, 22},
+				        {#date(2025, 6, 1), "Central", "Germany", "Bikes", "City Bike", 608.89, 377.51, 6},
+				        {#date(2025, 7, 1), "Central", "Germany", "Bikes", "City Bike", 572.12, 354.71, 13},
+				        {#date(2025, 8, 1), "Central", "Germany", "Bikes", "City Bike", 507.08, 314.39, 20},
+				        {#date(2025, 9, 1), "Central", "Germany", "Bikes", "City Bike", 451.88, 280.17, 4},
+				        {#date(2025, 10, 1), "Central", "Germany", "Bikes", "City Bike", 440.0, 272.8, 11},
+				        {#date(2025, 11, 1), "Central", "Germany", "Bikes", "City Bike", 484.56, 300.43, 18},
+				        {#date(2025, 12, 1), "Central", "Germany", "Bikes", "City Bike", 572.13, 354.72, 25},
+				        {#date(2025, 1, 1), "Central", "Germany", "Clothing", "Jersey", 804.01, 498.49, 9},
+				        {#date(2025, 2, 1), "Central", "Germany", "Clothing", "Jersey", 868.9, 538.72, 16},
+				        {#date(2025, 3, 1), "Central", "Germany", "Clothing", "Jersey", 999.21, 619.51, 23},
+				        {#date(2025, 4, 1), "Central", "Germany", "Clothing", "Jersey", 1144.94, 709.86, 7},
+				        {#date(2025, 5, 1), "Central", "Germany", "Clothing", "Jersey", 1248.84, 774.28, 14},
+				        {#date(2025, 6, 1), "Central", "Germany", "Clothing", "Jersey", 1273.33, 789.46, 21},
+				        {#date(2025, 7, 1), "Central", "Germany", "Clothing", "Jersey", 1218.19, 755.28, 5},
+				        {#date(2025, 8, 1), "Central", "Germany", "Clothing", "Jersey", 1120.62, 694.78, 12},
+				        {#date(2025, 9, 1), "Central", "Germany", "Clothing", "Jersey", 1037.81, 643.44, 19},
+				        {#date(2025, 10, 1), "Central", "Germany", "Clothing", "Jersey", 1020.0, 632.4, 3},
+				        {#date(2025, 11, 1), "Central", "Germany", "Clothing", "Jersey", 1086.84, 673.84, 10},
+				        {#date(2025, 12, 1), "Central", "Germany", "Clothing", "Jersey", 1218.19, 755.28, 17},
+				        {#date(2025, 1, 1), "Central", "Germany", "Clothing", "Gloves", 536.01, 332.33, 24},
+				        {#date(2025, 2, 1), "Central", "Germany", "Clothing", "Gloves", 579.27, 359.15, 8},
+				        {#date(2025, 3, 1), "Central", "Germany", "Clothing", "Gloves", 666.14, 413.01, 15},
+				        {#date(2025, 4, 1), "Central", "Germany", "Clothing", "Gloves", 763.29, 473.24, 22},
+				        {#date(2025, 5, 1), "Central", "Germany", "Clothing", "Gloves", 832.56, 516.19, 6},
+				        {#date(2025, 6, 1), "Central", "Germany", "Clothing", "Gloves", 848.89, 526.31, 13},
+				        {#date(2025, 7, 1), "Central", "Germany", "Clothing", "Gloves", 812.12, 503.51, 20},
+				        {#date(2025, 8, 1), "Central", "Germany", "Clothing", "Gloves", 747.08, 463.19, 4},
+				        {#date(2025, 9, 1), "Central", "Germany", "Clothing", "Gloves", 691.88, 428.97, 11},
+				        {#date(2025, 10, 1), "Central", "Germany", "Clothing", "Gloves", 680.0, 421.6, 18},
+				        {#date(2025, 11, 1), "Central", "Germany", "Clothing", "Gloves", 724.56, 449.23, 25},
+				        {#date(2025, 12, 1), "Central", "Germany", "Clothing", "Gloves", 812.13, 503.52, 9},
+				        {#date(2025, 1, 1), "Central", "Germany", "Accessories", "Helmet", 1164.01, 721.69, 16},
+				        {#date(2025, 2, 1), "Central", "Germany", "Accessories", "Helmet", 1228.9, 761.92, 23},
+				        {#date(2025, 3, 1), "Central", "Germany", "Accessories", "Helmet", 1359.21, 842.71, 7},
+				        {#date(2025, 4, 1), "Central", "Germany", "Accessories", "Helmet", 1504.94, 933.06, 14},
+				        {#date(2025, 5, 1), "Central", "Germany", "Accessories", "Helmet", 1608.84, 997.48, 21},
+				        {#date(2025, 6, 1), "Central", "Germany", "Accessories", "Helmet", 1633.33, 1012.66, 5},
+				        {#date(2025, 7, 1), "Central", "Germany", "Accessories", "Helmet", 1578.19, 978.48, 12},
+				        {#date(2025, 8, 1), "Central", "Germany", "Accessories", "Helmet", 1480.62, 917.98, 19},
+				        {#date(2025, 9, 1), "Central", "Germany", "Accessories", "Helmet", 1397.81, 866.64, 3},
+				        {#date(2025, 10, 1), "Central", "Germany", "Accessories", "Helmet", 1380.0, 855.6, 10},
+				        {#date(2025, 11, 1), "Central", "Germany", "Accessories", "Helmet", 1446.84, 897.04, 17},
+				        {#date(2025, 12, 1), "Central", "Germany", "Accessories", "Helmet", 1578.19, 978.48, 24},
+				        {#date(2025, 1, 1), "Central", "Germany", "Accessories", "Lights", 776.01, 481.13, 8},
+				        {#date(2025, 2, 1), "Central", "Germany", "Accessories", "Lights", 819.27, 507.95, 15},
+				        {#date(2025, 3, 1), "Central", "Germany", "Accessories", "Lights", 906.14, 561.81, 22},
+				        {#date(2025, 4, 1), "Central", "Germany", "Accessories", "Lights", 1003.29, 622.04, 6},
+				        {#date(2025, 5, 1), "Central", "Germany", "Accessories", "Lights", 1072.56, 664.99, 13},
+				        {#date(2025, 6, 1), "Central", "Germany", "Accessories", "Lights", 1088.89, 675.11, 20},
+				        {#date(2025, 7, 1), "Central", "Germany", "Accessories", "Lights", 1052.12, 652.31, 4},
+				        {#date(2025, 8, 1), "Central", "Germany", "Accessories", "Lights", 987.08, 611.99, 11},
+				        {#date(2025, 9, 1), "Central", "Germany", "Accessories", "Lights", 931.88, 577.77, 18},
+				        {#date(2025, 10, 1), "Central", "Germany", "Accessories", "Lights", 920.0, 570.4, 25},
+				        {#date(2025, 11, 1), "Central", "Germany", "Accessories", "Lights", 964.56, 598.03, 9},
+				        {#date(2025, 12, 1), "Central", "Germany", "Accessories", "Lights", 1052.13, 652.32, 16}
+				    })
+				in
+				    Source
+
+	annotation PBI_ResultType = Table
+

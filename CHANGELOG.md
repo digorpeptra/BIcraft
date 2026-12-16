@@ -10,6 +10,82 @@ files.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-16
+
+Ninth public release: 32 more connectors (72 of about 211 in Desktop's Get data run, 40 in 0.8.0),
+DuckDB database files in Get data, a report embedded in another site and a view-only viewer for
+the server's readers, a Linux AppImage, macOS file dialogs that no longer run a modal loop (#29), and the renderer
+compared visual by visual with Power BI Desktop on a render test report. Archives for Windows x64
+(installed and portable), Linux x64 (archive and AppImage) and macOS (Apple silicon and Intel,
+unsigned and not notarized), with `SHA256SUMS` and a CycloneDX bill of materials.
+
+### Added
+
+- **More connectors** (G21), each with its Get data entry, credentials, privacy levels and Data
+  source settings, all tested against fake servers of BIcraft's own only:
+  - databases: Oracle Database (BIcraft's own Oracle Net client), IBM Netezza, Azure HorizonDB,
+    SingleStore, SQL Server Analysis Services in import mode (XML for Analysis);
+  - Microsoft Fabric: Warehouse, Lakehouse, KQL Database, SQL database in Fabric, the Fabric SQL
+    analytics endpoint and OneLake Files;
+  - cloud services: Amazon S3, Amazon Athena, Delta Sharing, OpenSearch Project, Amazon OpenSearch
+    Service, Elasticsearch, HL7 FHIR, Azure Resource Graph, Azure Cosmos DB (v1 and v2), Azure
+    Table Storage, Azure HDInsight (HDFS), Salesforce Objects and Reports, Google Analytics 4,
+    Google Sheets, Dynamics NAV, Business Central (on-premises), Intune Data Warehouse (v2),
+    Starburst secured by Microsoft Entra ID, Active Directory (LDAP v3);
+  - ODBC and OLE DB connection strings that name a driver or provider BIcraft stands in for (SQL
+    Server, PostgreSQL, MySQL, MariaDB, Snowflake, ClickHouse, Databricks, Spark, Db2, Impala,
+    Hive LLAP, Informix, Exasol, Vertica, SAP HANA; the OLE DB providers for SQL Server, Access
+    files and Analysis Services over HTTP, and the OLE DB provider for ODBC).
+  Throttled requests (Google Analytics, Azure Cosmos DB) are retried within bounds.
+- **DuckDB database files in Get data** (#30): Get data › DuckDB database writes the ODBC query
+  Power BI Desktop runs with DuckDB's driver; BIcraft reads the `.duckdb` file itself (storage
+  version 64, the common types and compressions, ALP and ALPRD included), without the driver, and
+  refuses by name what it does not read.
+- **A report embedded in another site** (G162, [docs/embedding.md](docs/embedding.md)):
+  `bicraft-cli serve --embed-origin` lets the named sites frame one report, view only, opened by
+  a short-lived signed token (`bicraft-cli serve token embed`, or `POST …/view/embed-token`); the
+  frame takes `?embed=1&page=&tabs=`. Helm values `viewer.embed.*`.
+- **A viewer for the server's readers** (G162): a server's readers, and every caller of a
+  `--read-only` server, get a reading view without the editing panes; View › Reading view and
+  Report only switch to it in the app.
+- **An AppImage of the desktop app for Linux** (#31): `bicraft-<version>-x86_64.AppImage`, next to
+  the Linux archive, holds the same two programs and desktop files and runs without installing;
+  called as `bicraft-cli` or with `cli` first it runs the CLI. Without FUSE,
+  `--appimage-extract-and-run` runs it from a temporary folder. Built reproducibly by
+  `cargo xtask dist` and listed in `SHA256SUMS` and the bill of materials
+  ([docs/desktop.md](docs/desktop.md#the-appimage)).
+- **A render test report** (G146): `cargo xtask oracle-gen rendertest` writes one synthetic
+  report with a page per visual family; it was opened in Power BI Desktop 2.161.732.0 and
+  compared visual by visual ([docs/render.md](docs/render.md)).
+
+### Changed
+
+- **Drawing closer to Power BI Desktop** (G146), from the render test report and the Fluent 2
+  comparisons: theme colour classes before a look's own colours (dark themes), smooth and step
+  lines, the Fluent 2 line width, table, matrix and list slicer geometry, a single-select slicer
+  selects its first item, a subtitle only under a shown title, the waterfall's legend band and
+  breakdown, automatic inside data labels and the other differences the capture listed.
+- **DAX text in Desktop's order** (G53): text sorts, compares and exports in Power BI Desktop's
+  order, and table constructors and computed columns keep one spelling per text value, as
+  Desktop's engine does.
+- Data source settings use one list of privacy kinds for every connector.
+
+### Fixed
+
+- **macOS: the app no longer aborts while a file dialog is open** (public issue #29). Every
+  native dialog of the desktop app (Open, Save As, exports, Get data, New project, Insert ›
+  Image, Import a visual) is now asynchronous: it no longer runs a modal loop inside the
+  window's event handler, where on macOS it sent the trackpad's events back into winit, which
+  aborted. The window keeps drawing while a dialog is up, and one dialog opens at a time.
+  Not yet confirmed on an Apple silicon Mac: GitHub's Intel runner did not reproduce the abort
+  with 0.8.0 either, and its Apple silicon runner was not available.
+- The token files of the desktop's control channel, `bicraft-cli serve` and `bicraft-cli view` are
+  written under a temporary name and then renamed into place, so a client that reads one as soon
+  as it appears never finds it empty (`bicraft-cli ui` could fail just after the app started).
+- The MCP schema's `allow_connectors` list is the engine's own list (it lacked five connectors).
+- Dependencies: rusqlite 0.44, windows-registry 0.101, serde, jiff, memchr, ctrlc and roxmltree
+  0.21.3 (Dependabot's updates of 2026-12-14 and 2026-12-15).
+
 ## [0.8.0] - 2026-12-15
 
 Eighth public release: nine more connectors (Google BigQuery, Starburst, Azure Data Explorer,
@@ -661,7 +737,8 @@ Archives for Windows x64 and Linux x64 (glibc 2.35 or newer) with `SHA256SUMS`.
 - Many details still to be compared with Power BI Desktop ([docs/gaps.md](docs/gaps.md)).
 - The binaries are not code-signed.
 
-[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.9.0
 [0.8.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.8.0
 [0.7.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.7.0
 [0.6.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.6.0

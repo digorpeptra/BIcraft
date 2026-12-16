@@ -1,5 +1,5 @@
-//! L3: the Azure Blob Storage and Azure Data Lake Storage Gen2 connectors of bicraft's Power
-//! Query evaluator.
+//! L3: the Azure Blob Storage, Azure Data Lake Storage Gen2, Azure Table Storage and Azure
+//! HDInsight (HDFS) connectors of bicraft's Power Query evaluator.
 //!
 //! Registered in [`bicraft_data::SourceOptions::connectors`] only when the caller explicitly
 //! allows it (`allow_connectors: ["azurestorage"]`), it runs the M functions of Power Query's
@@ -15,7 +15,18 @@
 //!   (`https://<account>.dfs.core.windows.net/<filesystem>/<folder>`), a flat list, or a folder
 //!   tree with `HierarchicalNavigation = true`;
 //! - `AzureStorage.BlobContents(url)` and `AzureStorage.DataLakeContents(url)`: one blob's or
-//!   file's bytes.
+//!   file's bytes;
+//! - `AzureStorage.Tables(account, options?)`: the account's tables (`Name`, `Data`), each `Data`
+//!   the table's entities (`PartitionKey`, `RowKey`, `Timestamp`, `Content`: a record of the
+//!   other properties, typed by their `odata.type` annotations), over the Table service's own
+//!   REST API ([`table`]);
+//! - `HdInsight.Containers(account)` and `HdInsight.Contents(account)`: an HDInsight cluster's
+//!   storage account's containers, as `AzureStorage.Blobs` lists them; `HdInsight.Files(account,
+//!   containerName)`: one container's blobs;
+//! - `OneLake.Contents(path, options?)` (OneLake Files): the files under a OneLake path
+//!   `/<workspace>/<item>[/<folder>…]`, read over OneLake's Data Lake Storage compatible endpoint
+//!   ([`ONELAKE_URL`]) with a Microsoft Entra token only, in `AzureStorage.DataLake`'s flat
+//!   shape ([`onelake_path`]).
 //!
 //! Requests carry Shared Key signatures made with the account key ([`sign`]), a Microsoft Entra
 //! access token as a bearer token, a shared access signature appended to the query string (over
@@ -40,6 +51,7 @@ pub mod answer;
 mod client;
 mod files;
 pub mod sign;
+mod table;
 
 #[cfg(feature = "fake-server")]
 pub mod fake;
@@ -50,7 +62,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use bicraft_data::connect::{Arg, ConnectError, ConnectErrorKind, Connector, Source};
 
-pub use answer::{read_blobs, read_containers, read_error, read_paths};
+pub use answer::{read_blobs, read_containers, read_entities, read_error, read_paths, read_tables};
 
 /// The environment variables the engine's default credential and [`Settings::from_env`] read.
 pub const KEY_ENV: &str = "BICRAFT_AZURE_STORAGE_KEY";
@@ -60,16 +72,37 @@ pub const TRUST_ENV: &str = "BICRAFT_AZURE_STORAGE_TRUST_SERVER_CERTIFICATE";
 pub const ENCRYPT_ENV: &str = "BICRAFT_AZURE_STORAGE_ENCRYPT";
 
 /// The M functions this connector runs.
-pub const FUNCTIONS: [&str; 4] = [
+pub const FUNCTIONS: [&str; 9] = [
     "AzureStorage.Blobs",
     "AzureStorage.BlobContents",
     "AzureStorage.DataLake",
     "AzureStorage.DataLakeContents",
+    "AzureStorage.Tables",
+    "HdInsight.Containers",
+    "HdInsight.Contents",
+    "HdInsight.Files",
+    ONELAKE_FUNCTION,
 ];
+
+/// OneLake Files' function (Learn, *OneLake Files*).
+pub const ONELAKE_FUNCTION: &str = "OneLake.Contents";
+
+/// OneLake's endpoint for the Data Lake Storage (DFS) API (Learn, *OneLake access with APIs*):
+/// its account is always `onelake`, its filesystems the workspaces.
+pub const ONELAKE_URL: &str = "https://onelake.dfs.fabric.microsoft.com";
+
+/// Longest `OneLake.Contents` path read, in bytes, and most segments in it.
+const MAX_ONELAKE_PATH: usize = 4096;
+const MAX_ONELAKE_SEGMENTS: usize = 256;
 
 /// The Storage REST API version every request names (`x-ms-version`): it lists `Creation-Time`
 /// and accepts Microsoft Entra bearer tokens (Learn, *Versioning for Azure Storage*).
 pub const API_VERSION: &str = "2021-12-02";
+
+/// The Table service version every Table request names: JSON answers (2015-12-11 and later)
+/// and Microsoft Entra bearer tokens (2017-11-09 and later) (Learn, *Payload format for Table
+/// service operations*, *Authorize with Microsoft Entra ID*).
+pub const TABLE_API_VERSION: &str = "2019-02-02";
 
 /// The default suffix of an account's endpoints (`<account>.blob.core.windows.net`).
 pub const DNS_SUFFIX: &str = "core.windows.net";
@@ -255,6 +288,9 @@ pub struct Settings {
     pub max_page_bytes: u64,
     /// Most pages of one listing.
     pub max_pages: usize,
+    /// Where `OneLake.Contents` paths are read ([`ONELAKE_URL`]; a path-style emulator URL
+    /// `http://127.0.0.1:<port>/onelake` in tests).
+    pub onelake_url: String,
 }
 
 impl Default for Settings {
@@ -267,6 +303,7 @@ impl Default for Settings {
             extra_roots: Vec::new(),
             max_page_bytes: 16 << 20,
             max_pages: 10_000,
+            onelake_url: ONELAKE_URL.to_string(),
         }
     }
 }
@@ -305,6 +342,7 @@ impl Settings {
 pub enum Service {
     Blob,
     Dfs,
+    Table,
 }
 
 /// Where an account argument or URL points.
@@ -365,8 +403,8 @@ fn valid_account(name: &str) -> bool {
 
 fn bad_account(text: &str) -> String {
     format!(
-        "`{}` is not an Azure Storage account (an account name, or a URL https://<account>.blob.core.windows.net \
-         or https://<account>.dfs.core.windows.net/<filesystem>)",
+        "`{}` is not an Azure Storage account (an account name, or a URL https://<account>.blob.core.windows.net, \
+         https://<account>.table.core.windows.net or https://<account>.dfs.core.windows.net/<filesystem>)",
         text.trim().chars().take(80).collect::<String>()
     )
 }
@@ -388,6 +426,7 @@ pub fn endpoint(text: &str, service: Service) -> Result<Endpoint, String> {
         let svc = match service {
             Service::Blob => "blob",
             Service::Dfs => "dfs",
+            Service::Table => "table",
         };
         return Ok(Endpoint {
             tls: true,
@@ -399,6 +438,9 @@ pub fn endpoint(text: &str, service: Service) -> Result<Endpoint, String> {
         });
     } else if t.contains('.') && !t.contains(['/', '\\', ' ']) {
         (true, t)
+    } else if is_path_style_key(t) {
+        // a path-style account as [`key`] names it (`127.0.0.1:10000/devacct`): the emulator's
+        (false, t)
     } else {
         return Err(bad_account(text));
     };
@@ -446,6 +488,21 @@ pub fn endpoint(text: &str, service: Service) -> Result<Endpoint, String> {
         path_style,
         segments,
     })
+}
+
+/// Whether `text` is a path-style account as [`key`] writes it, `host:port/account` on an IP
+/// address or `localhost`, without a scheme.
+fn is_path_style_key(text: &str) -> bool {
+    let Some((authority, account)) = text.split_once('/') else {
+        return false;
+    };
+    let host = match authority.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => h,
+        _ => return false,
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    valid_account(account)
+        && (host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok())
 }
 
 /// The name credentials and privacy levels key an account by: the account name in lower case;
@@ -547,6 +604,157 @@ fn options(function: &str, v: Option<&Arg>) -> Result<bool, ConnectError> {
     Ok(hierarchical)
 }
 
+/// Whether `text` is a GUID (`8-4-4-4-12` hexadecimal digits), as Fabric's ids are written.
+fn is_guid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// The segments of a `OneLake.Contents` path (Learn, *OneLake Files*: `/workspaceId/artifactId/
+/// partial/path`): a workspace, an item, then folders, each as written (not percent-decoded).
+/// The item is its id or its name with its type (`Sales.Lakehouse`), as OneLake names items
+/// (Learn, *OneLake access with APIs*). A URL, a relative path, `.` or `..`, a backslash or a
+/// control character is refused, before any request.
+pub fn onelake_path(text: &str) -> Result<Vec<String>, String> {
+    let t = text.trim();
+    let shown = || t.chars().take(80).collect::<String>();
+    let shape = "a OneLake path is /<workspace>/<item>[/<folder>…], the item an id or a name with its type \
+                 (/Sales/Orders.Lakehouse/Files)";
+    if t.contains("://") {
+        return Err(format!(
+            "`{}` is a URL; {shape} (AzureStorage.DataLake reads a URL)",
+            shown()
+        ));
+    }
+    if t.len() > MAX_ONELAKE_PATH {
+        return Err(format!("a OneLake path is at most {MAX_ONELAKE_PATH} bytes"));
+    }
+    if !t.starts_with('/') || t.contains('\\') || t.chars().any(char::is_control) {
+        return Err(format!("`{}` is not a OneLake path: {shape}", shown()));
+    }
+    let segments: Vec<String> = t
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if segments.len() > MAX_ONELAKE_SEGMENTS {
+        return Err(format!(
+            "a OneLake path has at most {MAX_ONELAKE_SEGMENTS} segments"
+        ));
+    }
+    if segments.iter().any(|s| s == "." || s == "..") {
+        return Err(format!("`{}` has a `.` or `..` segment: {shape}", shown()));
+    }
+    let Some(item) = segments.get(1) else {
+        return Err(format!("`{}` names no item: {shape}", shown()));
+    };
+    let typed = item
+        .rsplit_once('.')
+        .is_some_and(|(name, kind)| !name.is_empty() && !kind.is_empty());
+    if !typed && !is_guid(item) {
+        return Err(format!(
+            "the item `{}` is neither an item id nor a name with its type: {shape}",
+            item.chars().take(80).collect::<String>()
+        ));
+    }
+    Ok(segments)
+}
+
+/// The options record of `OneLake.Contents`: Learn's `ConnectionTimeout` (a duration, or a
+/// number of seconds, 0 keeping the connector's own bound), set in `settings`.
+fn onelake_options(v: Option<&Arg>, settings: &mut Settings) -> Result<(), ConnectError> {
+    const FUNCTION: &str = ONELAKE_FUNCTION;
+    let fields = match v {
+        None | Some(Arg::Null) => return Ok(()),
+        Some(Arg::Record(f)) => f,
+        Some(_) => return Err(unsupported(format!("{FUNCTION}: the options must be a record"))),
+    };
+    for (name, v) in fields {
+        match (name.as_str(), v) {
+            (_, Arg::Null) => {}
+            ("ConnectionTimeout", Arg::Number(n)) if *n == 0.0 => {}
+            ("ConnectionTimeout", Arg::Number(n)) if *n >= 1.0 && *n <= 86_400.0 => {
+                settings.connect_timeout = Duration::from_secs_f64(*n);
+            }
+            ("ConnectionTimeout", Arg::Number(_)) => {
+                return Err(unsupported(format!(
+                    "{FUNCTION}: ConnectionTimeout must be 0 or between 1 and 86400 seconds"
+                )));
+            }
+            ("ConnectionTimeout", v) => {
+                settings.connect_timeout = bicraft_data::wire::duration(FUNCTION, name, v)?;
+            }
+            (other, _) => {
+                return Err(unsupported(format!(
+                    "{FUNCTION}: the option `{other}` is not supported by bicraft (Learn documents ConnectionTimeout)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The options record of `AzureStorage.Tables`: Learn's `Timeout` (a duration, 1 s to 24 h: the
+/// longest time one request may take). Returns it.
+fn table_options(v: Option<&Arg>) -> Result<Option<Duration>, ConnectError> {
+    const FUNCTION: &str = "AzureStorage.Tables";
+    let fields = match v {
+        None | Some(Arg::Null) => return Ok(None),
+        Some(Arg::Record(f)) => f,
+        Some(_) => return Err(unsupported(format!("{FUNCTION}: the options must be a record"))),
+    };
+    let mut timeout = None;
+    for (name, v) in fields {
+        match (name.as_str(), v) {
+            (_, Arg::Null) => {}
+            ("Timeout", v) => timeout = Some(bicraft_data::wire::duration(FUNCTION, name, v)?),
+            (other, _) => {
+                return Err(unsupported(format!(
+                    "{FUNCTION}: the option `{other}` is not supported by bicraft (Learn documents Timeout)"
+                )));
+            }
+        }
+    }
+    Ok(timeout)
+}
+
+/// The text arguments of an `HdInsight.*` call: the account, then the container of
+/// `HdInsight.Files` (Learn's signatures have no options).
+fn hdinsight_arguments<'a>(
+    function: &str,
+    args: &'a [Arg],
+) -> Result<(&'a str, Option<&'a str>), ConnectError> {
+    let files = function == "HdInsight.Files";
+    let want = if files { 2 } else { 1 };
+    let text = |i: usize, what: &str| match args.get(i) {
+        Some(Arg::Text(t)) => Ok(t.as_str()),
+        _ => Err(unsupported(format!("{function}: {what} must be text"))),
+    };
+    if args.len() != want {
+        return Err(unsupported(if files {
+            format!("{function} takes a storage account and a container's name")
+        } else {
+            format!("{function} takes a storage account")
+        }));
+    }
+    let account = text(0, "the account")?;
+    let container = if files {
+        let c = text(1, "the container's name")?.trim();
+        if c.is_empty() || c.contains('/') {
+            return Err(unsupported(format!(
+                "{function}: the container's name is one name, without `/`"
+            )));
+        }
+        Some(c)
+    } else {
+        None
+    };
+    Ok((account, container))
+}
+
 /// The text first argument of a call, and its options.
 fn arguments<'a>(function: &str, args: &'a [Arg]) -> Result<(&'a str, bool), ConnectError> {
     if args.len() > 2 {
@@ -581,15 +789,78 @@ impl AzStorageConnector {
 
     /// The account of a call's first argument, checked against the settings.
     fn account(&self, function: &str, text: &str, service: Service) -> Result<files::Account, ConnectError> {
+        self.account_with(function, text, service, &self.settings)
+    }
+
+    fn account_with(
+        &self,
+        function: &str,
+        text: &str,
+        service: Service,
+        settings: &Settings,
+    ) -> Result<files::Account, ConnectError> {
         let e = endpoint(text, service).map_err(|m| unsupported(format!("{function}: {m}")))?;
-        if !e.tls && self.settings.encrypt {
+        if !e.tls && settings.encrypt {
             return Err(unsupported(format!(
                 "{function}: `{}` is plain HTTP; Azure Storage is reached over HTTPS (set {ENCRYPT_ENV}=0 for a local \
                  emulator)",
                 text.trim().chars().take(80).collect::<String>()
             )));
         }
-        files::Account::new(e, &self.settings, Arc::clone(&self.credentials), text)
+        let accepts = if service == Service::Table {
+            files::Accepts::Tables
+        } else if function.starts_with("HdInsight.") {
+            files::Accepts::HdInsight
+        } else {
+            files::Accepts::Any
+        };
+        files::Account::new(
+            e,
+            settings,
+            Arc::clone(&self.credentials),
+            text,
+            service == Service::Table,
+            accepts,
+        )
+    }
+
+    /// `OneLake.Contents(path, options?)`: the files under the path, read at the settings'
+    /// OneLake endpoint, whose filesystem is the path's workspace.
+    fn open_onelake(&self, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        let f = ONELAKE_FUNCTION;
+        if args.is_empty() || args.len() > 2 {
+            return Err(unsupported(format!(
+                "{f} takes a OneLake path and an options record"
+            )));
+        }
+        let Some(Arg::Text(path)) = args.first() else {
+            return Err(unsupported(format!("{f}: the path must be text")));
+        };
+        let segments = onelake_path(path).map_err(|m| unsupported(format!("{f}: {m}")))?;
+        let mut settings = self.settings.clone();
+        onelake_options(args.get(1), &mut settings)?;
+        let url = settings.onelake_url.clone();
+        let mut e = endpoint(&url, Service::Dfs).map_err(|m| unsupported(format!("{f}: {m}")))?;
+        if !e.segments.is_empty() {
+            return Err(unsupported(format!(
+                "{f}: the OneLake endpoint is a URL without a path"
+            )));
+        }
+        if !e.tls && settings.encrypt {
+            return Err(unsupported(format!(
+                "{f}: the OneLake endpoint is plain HTTP; it is reached over HTTPS"
+            )));
+        }
+        e.segments = segments;
+        let a = files::Account::new(
+            e,
+            &settings,
+            Arc::clone(&self.credentials),
+            &url,
+            false,
+            files::Accepts::OneLake,
+        )?;
+        Ok(Box::new(files::Call::data_lake(a, f, false)))
     }
 }
 
@@ -603,6 +874,49 @@ impl Connector for AzStorageConnector {
     }
 
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        if let Some(f) = FUNCTIONS
+            .iter()
+            .copied()
+            .find(|f| *f == function && f.starts_with("HdInsight."))
+        {
+            let (text, container) = hdinsight_arguments(f, args)?;
+            let a = self.account(f, text, Service::Blob)?;
+            if !a.endpoint.segments.is_empty() {
+                return Err(unsupported(format!(
+                    "{f}: give the storage account (its name or https://<account>.blob.core.windows.net), not a \
+                     container or blob"
+                )));
+            }
+            return Ok(Box::new(match container {
+                Some(c) => files::Call::container(a, f, c.to_string()),
+                None => files::Call::blobs(a, f),
+            }));
+        }
+        if function == ONELAKE_FUNCTION {
+            return self.open_onelake(args);
+        }
+        if function == "AzureStorage.Tables" {
+            if args.len() > 2 {
+                return Err(unsupported(format!(
+                    "{function} takes an account and an options record"
+                )));
+            }
+            let Some(Arg::Text(text)) = args.first() else {
+                return Err(unsupported(format!("{function}: the account must be text")));
+            };
+            let mut settings = self.settings.clone();
+            if let Some(t) = table_options(args.get(1))? {
+                settings.request_timeout = t;
+            }
+            let a = self.account_with(function, text, Service::Table, &settings)?;
+            if !a.endpoint.segments.is_empty() {
+                return Err(unsupported(format!(
+                    "{function}: give the account (its name or https://<account>.table.core.windows.net), without a \
+                     table's name (Learn: don't add the name of the table to the URL)"
+                )));
+            }
+            return Ok(Box::new(table::TablesCall::new(a)));
+        }
         let (text, hierarchical) = arguments(function, args)?;
         match function {
             "AzureStorage.Blobs" => {
@@ -613,7 +927,7 @@ impl Connector for AzStorageConnector {
                          connections are not supported)"
                     )));
                 }
-                Ok(Box::new(files::Call::blobs(a)))
+                Ok(Box::new(files::Call::blobs(a, "AzureStorage.Blobs")))
             }
             "AzureStorage.DataLake" => {
                 let a = self.account(function, text, Service::Dfs)?;
@@ -623,7 +937,11 @@ impl Connector for AzStorageConnector {
                          https://<account>.dfs.core.windows.net/<filesystem>[/<folder>]"
                     )));
                 }
-                Ok(Box::new(files::Call::data_lake(a, hierarchical)))
+                Ok(Box::new(files::Call::data_lake(
+                    a,
+                    "AzureStorage.DataLake",
+                    hierarchical,
+                )))
             }
             _ => Err(unsupported(format!("`{function}` returns a binary value"))),
         }
@@ -685,6 +1003,16 @@ mod tests {
         );
         assert_eq!(key("https://Contoso.blob.core.windows.net/"), "contoso");
         assert_eq!(key("contoso"), key("https://contoso.dfs.core.windows.net/fs"));
+        // a path-style key reads back as its account
+        for k in [
+            "127.0.0.1:10000/devacct",
+            "[::1]:10002/devacct",
+            "localhost:80/devacct",
+        ] {
+            assert_eq!(key(k), k);
+            assert!(endpoint(k, Service::Table).is_ok_and(|e| e.path_style), "{k}");
+        }
+        assert!(endpoint("contoso.example:1/acct", Service::Blob).is_err());
         for bad in [
             "",
             "a b",

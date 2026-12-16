@@ -155,6 +155,8 @@ pub struct Feed {
     sorted: bool,
     /// Annotation columns by entity set ([`Feed::annotate`]).
     annotated: HashMap<String, Vec<Annotated>>,
+    /// Whether `$metadata` is read with the custom query options too ([`Feed::query_on_metadata`]).
+    metadata_query: bool,
 }
 
 /// The feed URL as a base for relative URLs: without query, ending with `/`.
@@ -269,6 +271,7 @@ impl Feed {
             metadata: None,
             sorted: false,
             annotated: HashMap::new(),
+            metadata_query: false,
         })
     }
 
@@ -282,6 +285,12 @@ impl Feed {
     /// requests then select the property for it.
     pub fn annotate(&mut self, set: &str, columns: Vec<Annotated>) {
         self.annotated.insert(set.to_string(), columns);
+    }
+
+    /// Sends the custom query options (`Query`) with the `$metadata` request too, as with every
+    /// other request of the feed (the Intune Data Warehouse's `api-version`, [`crate::intune`]).
+    pub fn query_on_metadata(&mut self) {
+        self.metadata_query = true;
     }
 
     /// Whether [`Feed::annotate`] was called for `set`.
@@ -315,8 +324,13 @@ impl Feed {
 
     fn metadata(&mut self) -> Result<&Metadata, ConnectError> {
         if self.metadata.is_none() {
+            let url = if self.metadata_query {
+                http::with_query(&self.metadata_url, &self.opts.query)
+            } else {
+                self.metadata_url.clone()
+            };
             let r = Request {
-                url: self.metadata_url.clone(),
+                url,
                 headers: with_header(&self.opts.headers, "Accept", "application/xml"),
                 body: None,
                 timeout: self.opts.timeout,

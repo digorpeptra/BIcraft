@@ -110,7 +110,7 @@ commands:
   engine-bench gen|bicraft|rounds|merge|compare|check|queries ARGS
                   bicraft's DAX evaluator on generated data and queries; results checked
                   against reference answers (xtask/engine-bench; docs/benchmarks.md)
-  fake-serve KIND --port 18000..18199 [--user NAME] [--cred FILE] [--plain]
+  fake-serve KIND --port 18000..18199 [--user NAME] [--cred FILE] [--plain] [--cert PEM --key PEM]
                   one of BIcraft's scripted database servers on a loopback port with a synthetic
                   catalogue, logging what a client sends (re-runs xtask with --features fakes;
                   docs/formats/desktop-connectors.md)

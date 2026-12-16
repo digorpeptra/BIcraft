@@ -1,0 +1,38 @@
+[package]
+name = "bicraft-cosmosdb"
+description = "Azure Cosmos DB connector of BIcraft's Power Query evaluator (DocumentDB.Contents over the REST API of the SQL API, an account key), run only when explicitly allowed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+
+[features]
+# A scripted Azure Cosmos DB server on 127.0.0.1 for the tests of this crate and the engine
+# (src/fake.rs).
+fake-server = []
+
+[dependencies]
+bicraft-data.workspace = true
+bicraft-env.workspace = true
+serde_json.workspace = true
+# x-ms-date (RFC 1123), as crates/azstorage writes it.
+jiff.workspace = true
+# The account key arrives in base64 and the signature leaves in base64 (already in the build:
+# crates/azstorage, crates/bigquery).
+base64 = "0.22"
+# The master-key token's HMAC-SHA256, from the ring rustls already uses (crates/azstorage).
+ring = "0.17"
+# The same blocking HTTP(S) client as crates/azstorage and crates/kusto (rustls with ring,
+# webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+bicraft-cosmosdb = { path = ".", features = ["fake-server"] }
+# the replay and iteration variables of the fuzz smoke test (tests/fuzz_smoke.rs)
+bicraft-env.workspace = true
+
+[lints]
+workspace = true

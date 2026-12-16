@@ -2,7 +2,9 @@
 //! `x-ms-version` ([`crate::API_VERSION`]) and the credential's authorization (a Shared Key
 //! signature, [`crate::sign`]; `Authorization: Bearer` with a Microsoft Entra token; a shared
 //! access signature appended to the query string, sent only over HTTPS or to a loopback address
-//! (the storage emulator); none when anonymous).
+//! (the storage emulator); none when anonymous). The Table service's requests ask for JSON with
+//! minimal metadata, name [`crate::TABLE_API_VERSION`] and the OData version headers, and are
+//! signed with the Table service's own string ([`sign::table_string_to_sign`]).
 //!
 //! Every exchange is bounded: one deadline from the connection to the last byte of the body
 //! (the request timeout) and the body's bytes. No proxy, no redirect: requests go to the
@@ -31,10 +33,20 @@ pub(crate) fn limit(message: impl Into<String>) -> ConnectError {
     ConnectError::new(ConnectErrorKind::Limit, message.into())
 }
 
-/// A successful answer: its `x-ms-continuation` header (Data Lake listings) and its body.
+/// A successful answer: its `x-ms-continuation` header (Data Lake listings), its
+/// `x-ms-continuation-<name>` headers (Table listings: `nexttablename`, `nextpartitionkey`,
+/// `nextrowkey`, names in lower case) and its body.
 pub(crate) struct Answer {
     pub continuation: Option<String>,
+    pub next: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl Answer {
+    /// The `x-ms-continuation-<name>` header's value, `name` in lower case.
+    pub(crate) fn next(&self, name: &str) -> Option<&str> {
+        self.next.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
 }
 
 /// An account's endpoint and how it is reached.
@@ -48,10 +60,12 @@ pub(crate) struct Client {
     timeout: Duration,
     /// HTTPS, or a loopback address: where a shared access signature may be sent.
     sas_safe: bool,
+    /// The Table service: its headers, JSON answers and Shared Key string.
+    table: bool,
 }
 
 impl Client {
-    pub(crate) fn new(e: &Endpoint, settings: &Settings) -> Self {
+    pub(crate) fn new(e: &Endpoint, settings: &Settings, table: bool) -> Self {
         let mut tls_config = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
             .disable_verification(settings.trust_server_certificate);
@@ -94,6 +108,7 @@ impl Client {
             account: e.account.clone(),
             timeout: settings.request_timeout,
             sas_safe: e.tls || is_loopback(&e.host),
+            table,
         }
     }
 
@@ -111,6 +126,30 @@ impl Client {
             path.push('/');
             path.push_str(&crate::encode_segment(s));
         }
+        self.request(credential, path, segments, query, max_bytes)
+    }
+
+    /// GETs a resource of the Table service: `resource` is sent as written (`Tables`,
+    /// `mytable()`: the caller checks it holds only letters, digits and parentheses).
+    pub(crate) fn get_table(
+        &self,
+        credential: &Credential,
+        resource: &str,
+        query: &[(&str, &str)],
+        max_bytes: u64,
+    ) -> Result<Answer, ConnectError> {
+        let path = format!("{}/{resource}", self.prefix);
+        self.request(credential, path, &[resource], query, max_bytes)
+    }
+
+    fn request(
+        &self,
+        credential: &Credential,
+        mut path: String,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        max_bytes: u64,
+    ) -> Result<Answer, ConnectError> {
         if path.is_empty() {
             path.push('/');
         }
@@ -150,20 +189,39 @@ impl Client {
         let date = jiff::Timestamp::now()
             .strftime("%a, %d %b %Y %H:%M:%S GMT")
             .to_string();
+        let version = if self.table {
+            crate::TABLE_API_VERSION
+        } else {
+            crate::API_VERSION
+        };
         let mut req = self
             .agent
             .get(&url)
             .header("x-ms-date", &date)
-            .header("x-ms-version", crate::API_VERSION);
+            .header("x-ms-version", version);
+        if self.table {
+            req = req
+                .header("Accept", "application/json;odata=minimalmetadata")
+                .header("DataServiceVersion", "3.0;NetFx")
+                .header("MaxDataServiceVersion", "3.0;NetFx");
+        }
         match credential {
             Credential::Key(k) => {
-                let sts = sign::string_to_sign(
-                    "GET",
-                    &[("x-ms-date", &date), ("x-ms-version", crate::API_VERSION)],
-                    &self.account,
-                    &path,
-                    query,
-                );
+                let sts = if self.table {
+                    let comp = query
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case("comp"))
+                        .map(|(_, v)| *v);
+                    sign::table_string_to_sign("GET", &date, &self.account, &path, comp)
+                } else {
+                    sign::string_to_sign(
+                        "GET",
+                        &[("x-ms-date", &date), ("x-ms-version", version)],
+                        &self.account,
+                        &path,
+                        query,
+                    )
+                };
                 let auth = format!("SharedKey {}:{}", self.account, sign::signature(k.bytes(), &sts));
                 req = req.header("Authorization", &auth);
             }
@@ -172,10 +230,14 @@ impl Client {
             }
             Credential::Sas(_) | Credential::Anonymous => {}
         }
-        // no message shows a shared access signature
+        // no message shows a shared access signature or a token, even one a server echoes
         let scrub = |mut e: ConnectError| {
-            if let Credential::Sas(sas) = credential {
-                e.message = sas.scrub(&e.message);
+            match credential {
+                Credential::Sas(sas) => e.message = sas.scrub(&e.message),
+                Credential::Token(t) if t.text().len() >= 4 => {
+                    e.message = e.message.replace(t.text(), "***");
+                }
+                _ => {}
             }
             e
         };
@@ -204,6 +266,17 @@ impl Client {
                 .map(str::to_string)
         };
         let continuation = header("x-ms-continuation").filter(|c| !c.is_empty());
+        let next: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .filter_map(|(n, v)| {
+                let n = n.as_str().to_ascii_lowercase();
+                let name = n.strip_prefix("x-ms-continuation-")?.to_string();
+                let v = v.to_str().ok()?.trim();
+                (!v.is_empty()).then(|| (name, v.to_string()))
+            })
+            .take(8)
+            .collect();
         let error_code = header("x-ms-error-code");
         let length = header("content-length").and_then(|l| l.trim().parse::<u64>().ok());
         let body = resp.into_body();
@@ -226,6 +299,7 @@ impl Client {
         }
         Ok(Answer {
             continuation,
+            next,
             body: bytes,
         })
     }

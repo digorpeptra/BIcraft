@@ -13,7 +13,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::{Value, json};
 
-use super::backstage_tests::{engine_shell, steps};
+use super::backstage_tests::{engine_shell, steps, wait};
 use super::{click, harness};
 use crate::App;
 use crate::focus::{Focus, TABLE_VISUAL};
@@ -734,12 +734,15 @@ fn influencer_rows_are_focusable_buttons_named_by_their_text() {
     let mut h = app_with(session_with_influencers);
     h.state_mut()
         .interact(json!({"action": "key_influencers", "mode": "estimate"}));
-    steps(&mut h, 8);
-    let rows: Vec<String> = h
-        .query_all_by_label_contains(" is ")
-        .filter(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
-        .map(|n| n.accesskit_node().label().unwrap_or_default().to_string())
-        .collect();
+    let listed = |h: &Harness<'_, App>| -> Vec<String> {
+        h.query_all_by_label_contains(" is ")
+            .filter(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
+            .map(|n| n.accesskit_node().label().unwrap_or_default().to_string())
+            .collect()
+    };
+    // the estimate runs off the frame: wait for its rows (bounded), not a fixed frame count
+    wait(&mut h, "the influencer rows", |h| listed(h).len() >= 2);
+    let rows = listed(&h);
     assert!(
         rows.iter().any(|r| r.starts_with("Region is North"))
             && rows.iter().any(|r| r.starts_with("Channel is Web")),
@@ -763,7 +766,7 @@ fn influencer_rows_are_focusable_buttons_named_by_their_text() {
     h.step();
     assert!(h.get_by_label(&other).is_focused());
     h.key_press(egui::Key::Enter);
-    steps(&mut h, 6);
+    wait(&mut h, "the selected row", |h| selected(h) == json!(1));
     assert_eq!(
         last_action(&h)["action"],
         json!("key_influencers_select"),

@@ -38,6 +38,8 @@ mod lexer;
 mod lib;
 pub mod lineage;
 pub mod navigate;
+pub mod odbc_drivers;
+pub mod oledb_providers;
 mod parser;
 mod remote;
 pub mod scan;
@@ -837,7 +839,11 @@ mod tests_check;
 #[cfg(test)]
 mod tests_connect;
 #[cfg(test)]
+mod tests_cube_connect;
+#[cfg(test)]
 mod tests_desktop;
+#[cfg(test)]
+mod tests_duckdb;
 #[cfg(test)]
 mod tests_fastcsv;
 #[cfg(test)]

@@ -682,6 +682,8 @@ unchanged).
 | `--allow-autosave` | off | the UI may save PBIP projects automatically (the snapshot's `view.limits.autosave`; saves go through the per-file check) |
 | `--viewer-control` | off | the UI control channel relayed to editors' app pages, behind the server's authentication and a control token (below, "UI control channel"; added with `feat/control-serve`) |
 | `--viewer-control-file F` | `control-serve.json` next to the desktop's settings | where the control token is written (owner-only) |
+| `--embed-origin ORIGIN` | none (`BICRAFT_EMBED_ORIGINS`) | repeatable: an origin (`https://host[:port]`, never `*`) allowed to frame the embed page `/w/<id>/view/embed/`; every other page keeps `frame-ancestors 'none'` (docs/embedding.md; added with G162). Needs an authentication mode |
+| `--embed-secret-file FILE` | off (`BICRAFT_EMBED_SECRET_FILE`) | embed tokens on, signed with this secret (at least 32 bytes; `bicraft-cli serve token embed-secret` makes one): owners issue them at `POST /w/<id>/view/embed-token` or with `bicraft-cli serve token embed` (docs/embedding.md) |
 | `--proxy-cert-header H` | `X-Client-Cert-S256` | the header in which a trusted TLS-terminating proxy names the client certificate's SHA-256 thumbprint, for certificate-bound tokens (RFC 8705; docs/auth.md, "Certificate-bound tokens"; added with `feat/serve-mtls-tokens`); empty: off |
 | `--require-bound-tokens` | off | OIDC access tokens without a `cnf` certificate binding are refused (needs an issuer, and `--tls-client-ca` or the certificate header) |
 | `--tls-cert FILE`, `--tls-key FILE` | off (plain HTTP) | TLS 1.2 and 1.3 on the server's own port, from a PEM certificate chain and its key (both or neither); plain HTTP there is refused; each handshake on its connection's thread, 10 s at most; the files are checked every 5 s by content hash and a changed good set serves new connections without a restart (added with `feat/serve-tls`, reload with `feat/serve-tls-reload`) |
@@ -698,7 +700,8 @@ In Kubernetes these flags are chart values (docs/kubernetes.md, "Values referenc
 `recovery.*` (`--recovery-dir` on a claim of its own, mounted at `/var/lib/bicraft/recovery`,
 outside the workspace root; on by default) and `recovery.allowAutosave`, `viewer.control.*`
 (`--viewer-control`, the token from a Secret as `BICRAFT_VIEWER_CONTROL_TOKEN`: the pod's file
-system is read-only, so no token file), `server.localOffset`. The controller has the same under
+system is read-only, so no token file), `viewer.embed.*` (`BICRAFT_EMBED_ORIGINS`, and the
+embed secret from a Secret as the file `BICRAFT_EMBED_SECRET_FILE` names), `server.localOffset`. The controller has the same under
 `workspaces.pod.*` and `workspaces.recovery.*`. TLS and certificate-bound tokens (off by
 default): `tls.secretName` (a `kubernetes.io/tls` Secret mounted read-only, `--tls-cert` and
 `--tls-key`; both probes switch to HTTPS), `tls.clientCa.secretName` or `.configMapName` with

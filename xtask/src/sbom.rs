@@ -10,10 +10,11 @@
 //! version, purl (`pkg:cargo/NAME@VERSION`), licence expression from its manifest and the SHA-256
 //! checksum `Cargo.lock` records; the workspace crates are components of their own (applications
 //! for the two binaries, libraries for the rest) with no purl and no hash, as they are built from
-//! this tree. The output is the same bytes on every run and every host: components and edges are
-//! sorted, there is no serial number, and the timestamp is written only when `SOURCE_DATE_EPOCH`
-//! is set. Without `--out` the document goes to stdout. See docs/ci.md, "Assets and
-//! dependencies".
+//! this tree. The AppImage runtime the Linux AppImage starts with (`dist::appimage`) is one more
+//! component, with its release, file hash and download address. The output is the same bytes on
+//! every run and every host: components and edges are sorted, there is no serial number, and the
+//! timestamp is written only when `SOURCE_DATE_EPOCH` is set. Without `--out` the document goes
+//! to stdout. See docs/ci.md, "Assets and dependencies".
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -158,11 +159,18 @@ pub fn build(meta: &Value, lock: &str, targets: &[&str], epoch: Option<i64>) -> 
         components.push(((name.to_owned(), ver.to_owned()), Value::Object(c)));
     }
     components.sort_by(|a, b| a.0.cmp(&b.0));
+    let (runtime_ref, runtime) = appimage_runtime();
+    components.push(((String::new(), String::new()), runtime));
 
     let product = format!("bicraft@{version}");
+    let mut product_deps: Vec<String> = BINARIES
+        .iter()
+        .map(|b| format!("workspace:{b}@{version}"))
+        .collect();
+    product_deps.push(runtime_ref);
     let mut dependencies = vec![json!({
         "ref": product,
-        "dependsOn": BINARIES.iter().map(|b| format!("workspace:{b}@{version}")).collect::<Vec<_>>(),
+        "dependsOn": product_deps,
     })];
     let mut edges: Vec<(&String, BTreeSet<&String>)> = ids
         .iter()
@@ -212,6 +220,27 @@ pub fn build(meta: &Value, lock: &str, targets: &[&str], epoch: Option<i64>) -> 
     let mut text = serde_json::to_string_pretty(&doc).map_err(|e| format!("sbom: JSON: {e}"))?;
     text.push('\n');
     Ok(text)
+}
+
+/// The AppImage runtime the Linux AppImage starts with (dist/appimage.rs): shipped, not a crate,
+/// so a component of its own with its release, file hash and download address; its bom-ref.
+fn appimage_runtime() -> (String, Value) {
+    use crate::dist::appimage::{RUNTIME_SHA256, RUNTIME_URL, RUNTIME_VERSION};
+    let bom_ref = format!("appimage-type2-runtime@{RUNTIME_VERSION}");
+    let c = json!({
+        "type": "application",
+        "bom-ref": bom_ref,
+        "name": "appimage-type2-runtime",
+        "version": RUNTIME_VERSION,
+        "licenses": [{"expression": "MIT"}],
+        "hashes": [{"alg": "SHA-256", "content": RUNTIME_SHA256}],
+        "externalReferences": [{"type": "distribution", "url": RUNTIME_URL}],
+        "properties": [{
+            "name": "bicraft:statically-linked",
+            "value": "musl libc, libfuse, squashfuse, libzstd, zlib (licenses/appimage-runtime/LICENSE)",
+        }],
+    });
+    (bom_ref, c)
 }
 
 /// A package's licences: its manifest's SPDX expression (the old `/` separator read as `OR`),
@@ -358,6 +387,28 @@ mod tests {
         let deps = doc["dependencies"].as_array().unwrap();
         assert!(deps.iter().any(|d| d["ref"] == "workspace:bicraft-model@1.0.0"
             && d["dependsOn"][0] == "pkg:cargo/serde_json@1.0.0"));
+    }
+
+    /// The AppImage's runtime is a component the product depends on, with its file's hash.
+    #[test]
+    fn lists_the_appimage_runtime() {
+        let (meta, lock) = fixture();
+        let doc: Value = serde_json::from_str(&build(&meta, &lock, &["t"], None).unwrap()).unwrap();
+        let rt = component(&doc, "appimage-type2-runtime").unwrap();
+        assert_eq!(rt["hashes"][0]["content"], crate::dist::appimage::RUNTIME_SHA256);
+        assert_eq!(
+            rt["externalReferences"][0]["url"],
+            crate::dist::appimage::RUNTIME_URL
+        );
+        let product = &doc["dependencies"][0];
+        assert_eq!(product["ref"], "bicraft@1.0.0");
+        assert!(
+            product["dependsOn"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| *d == rt["bom-ref"])
+        );
     }
 
     #[test]

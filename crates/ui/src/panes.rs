@@ -636,7 +636,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         keyboard::section(app, ui, keyboard::Section::Pane, r.response.rect);
     }
     // Selection (rightmost of the panes, as in Desktop)
-    if app.prefs.panes.selection {
+    if app.prefs.panes.selection && offered(app, Pane::Selection) {
         let r = egui::Panel::right("bicraft-selection-pane")
             .resizable(true)
             .default_size(app.prefs.panes.selection_width)
@@ -647,7 +647,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         keyboard::section(app, ui, keyboard::Section::Selection, r.response.rect);
     }
     // Bookmarks (left of the Selection pane)
-    if app.prefs.panes.bookmarks {
+    if app.prefs.panes.bookmarks && offered(app, Pane::Bookmarks) {
         let r = egui::Panel::right("bicraft-bookmarks-pane")
             .resizable(true)
             .default_size(app.prefs.panes.bookmarks_width)
@@ -658,7 +658,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         keyboard::pane(app, ui, keyboard::Region::Bookmarks, r.response.rect);
     }
     // Sync slicers (left of the Bookmarks pane)
-    if app.prefs.panes.sync {
+    if app.prefs.panes.sync && offered(app, Pane::Sync) {
         let r = egui::Panel::right("bicraft-sync-pane")
             .resizable(true)
             .default_size(app.prefs.panes.sync_width)
@@ -669,7 +669,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         keyboard::pane(app, ui, keyboard::Region::Sync, r.response.rect);
     }
     // Data (the Page visuals pane while the mobile layout is edited, crate::mobile)
-    if app.prefs.panes.data {
+    if app.prefs.panes.data && offered(app, Pane::Data) {
         let r = egui::Panel::right("bicraft-data-pane")
             .resizable(true)
             .default_size(app.prefs.panes.data_width)
@@ -686,7 +686,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         keyboard::pane(app, ui, keyboard::Region::Data, r.response.rect);
     }
     // Build
-    if app.prefs.panes.build {
+    if app.prefs.panes.build && offered(app, Pane::Build) {
         let r = egui::Panel::right("bicraft-build-pane")
             .resizable(true)
             .default_size(app.prefs.panes.build_width)
@@ -708,8 +708,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         keep_width(app, ui, r.response.rect.width(), Pane::Filters);
         keyboard::pane(app, ui, keyboard::Region::Filters, r.response.rect);
     }
-    // the Performance analyzer, when it is open (left of the others)
-    crate::perf_pane::show(app, ui, frame);
+    // the Performance analyzer, when it is open (left of the others; not in the reading views)
+    if !app.chrome.reading() {
+        crate::perf_pane::show(app, ui, frame);
+    }
 }
 
 /// The right rail's icons, in the order listed: each opens its pane.
@@ -735,9 +737,19 @@ fn pane_open(app: &App, pane: Pane) -> bool {
 }
 
 /// Whether `pane` is offered at all: the report hides the Filters pane from its readers
-/// (`report.settings {filter_pane_visible: false}`, the pane's eye).
+/// (`report.settings {filter_pane_visible: false}`, the pane's eye), and the reading views offer
+/// only the Filters and Bookmarks panes ([`crate::reading`]).
 fn offered(app: &App, pane: Pane) -> bool {
-    !matches!(pane, Pane::Filters) || !crate::filters_pane::hidden_from_reader(app)
+    match pane {
+        Pane::Filters => !crate::filters_pane::hidden_from_reader(app),
+        Pane::Bookmarks => true,
+        Pane::Selection | Pane::Sync | Pane::Data | Pane::Build => !app.chrome.reading(),
+    }
+}
+
+/// Whether the Filters pane is offered to this window ([`offered`]).
+pub fn filters_offered(app: &App) -> bool {
+    offered(app, Pane::Filters)
 }
 
 /// Opens `pane` from the rail, and keeps the change.

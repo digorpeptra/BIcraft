@@ -169,3 +169,93 @@ fn starburst_from_get_data_to_refresh() {
     assert_eq!(c["cleared"], true, "{c}");
     assert!(s.starburst_credentials.get("127.0.0.1").is_none());
 }
+
+/// A throwaway access token the fake accepts.
+const TOKEN: &str = "eyJ0eXAiOiJKV1QifQ.e30.engine-entra";
+
+#[test]
+fn starburst_entra_signs_in_with_a_token_from_navigator_to_refresh() {
+    let mut script = Script::new(USER, PASSWORD, Arc::new(answer));
+    script.token = Some(TOKEN.into());
+    let srv = fake::start(script).unwrap();
+    let port = srv.port();
+    let mut s = session();
+    // the coordinator's own Entra application names the scope: none is guessed
+    let e = s
+        .execute(
+            "source.sign_in",
+            &json!({"kind": "starburst", "server": "127.0.0.1", "client_id": "00000000-0000-0000-0000-000000000001"}),
+        )
+        .unwrap_err();
+    assert!(e.contains("scope"), "{e}");
+    // a refused token: a credential error that never shows it
+    run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "starburst", "server": "127.0.0.1", "authentication": "token", "token": "eyJ.wrong-token"}),
+    );
+    let browse = json!({"kind": "starburst_entra", "server": "127.0.0.1", "port": port});
+    let e = s.execute("source.navigate", &browse).unwrap_err();
+    assert!(e.contains("401") && !e.contains("wrong-token"), "{e}");
+
+    let c = run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "starburst", "server": "127.0.0.1", "authentication": "token", "token": TOKEN}),
+    );
+    assert_eq!(c["authentication"], "token", "{c}");
+    assert!(!c.to_string().contains(TOKEN));
+    assert!(!format!("{:?}", s.starburst_credentials).contains(TOKEN));
+    let nav = run(&mut s, "source.navigate", browse);
+    assert_eq!(nav["kind"], "starburst_entra", "{nav}");
+    let items = nav["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{nav}");
+    let m = items[0]["m"].as_str().unwrap().to_string();
+    assert!(
+        m.contains(&format!("Source = StarburstAad.Contents(\"127.0.0.1\", {port})")),
+        "{m}"
+    );
+    let preview = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "allow_connectors": ["starburst"]}),
+    );
+    assert_eq!(preview["rows"], json!([[1, 3], [2, 5]]), "{preview}");
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Orders", "m": m}], "allow_connectors": ["starburst"]}),
+    );
+    let dir = TempDir::new("engine-starburst-entra-save");
+    run(&mut s, "file.save_as", json!({"path": dir.join("shop.pbip")}));
+    run(
+        &mut s,
+        "model.refresh",
+        json!({"tables": ["Orders"], "allow_connectors": ["starburst"]}),
+    );
+    let rows = run(&mut s, "table.rows", json!({"table": "Orders"}));
+    assert_eq!(rows["rows"], json!([[1, 3], [2, 5]]), "{rows}");
+    // the token alone, no user name or password
+    let seen = srv.seen();
+    let ok: Vec<_> = seen
+        .requests
+        .iter()
+        .filter(|r| r.authorization == Some(true))
+        .collect();
+    assert!(
+        !ok.is_empty() && ok.iter().all(|r| r.bearer && r.user.is_empty()),
+        "{:?}",
+        seen.requests
+    );
+
+    let settings = run(&mut s, "source.settings", json!({}));
+    let source = settings["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "starburst")
+        .cloned()
+        .unwrap_or_else(|| panic!("{settings}"));
+    assert_eq!(source["credential"], "token", "{source}");
+    assert!(!settings.to_string().contains(TOKEN));
+}

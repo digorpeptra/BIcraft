@@ -72,6 +72,26 @@ shortest text that reads back as the same double (`NaN`, `Inf`, `-Inf`); logical
 dates `2024-01-31`, date-times `2024-01-31T08:30:00.250`, `datetimezone` in UTC with `+00:00`,
 times `08:30:00.250` (`crates/scripts/src/exchange.rs`).
 
+## Get data (2026-12-15)
+
+Get data's *Python script* and *R script* entries take the script and the user's allowance: the
+entry says the script runs on this computer in the user's own interpreter with their rights, and
+Connect stays off until the check box *Run this script in my Python (R) interpreter* is ticked.
+Connect then runs `source.navigate {kind: python | r, script, allow_connectors: ["python" | "r"]}`,
+which runs the script once and lists the data frames it leaves (kind `Table`), each with the query
+
+```m
+let
+    Source = Python.Execute("import pandas as pd#(lf)sales = pd.DataFrame(…)"),
+    sales = Source{[Name="sales"]}[Value]
+in
+    sales
+```
+
+Previews and Load pass the same `allow_connectors`, so each runs the script again. Without the
+allowance `source.navigate` refuses before anything runs; readers and server mode are refused too.
+The step names are BIcraft's choice, not compared with Desktop.
+
 ## Running
 
 - **Consent.** A script runs only in an evaluation whose caller names its family in

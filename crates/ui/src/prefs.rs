@@ -44,6 +44,48 @@ pub const MAX_PRIVACY: usize = 1000;
 /// The privacy level the user set for a data source (`source.privacy` as it answered: the kind,
 /// the normalized source and the level). The desktop keeps them in its settings and sets them
 /// again in each local session; a browser keeps none.
+/// The kinds a privacy level is kept under: the engine's `source.privacy` kinds
+/// (`bicraft_engine::PRIVACY_KINDS`, which a test compares with this list).
+pub(crate) const PRIVACY_KINDS: [&str; 37] = [
+    "web",
+    "sqlserver",
+    "postgresql",
+    "mysql",
+    "mariadb",
+    "vertica",
+    "db2",
+    "informix",
+    "saphana",
+    "clickhouse",
+    "kusto",
+    "analysisservices",
+    "azurestorage",
+    "cosmosdb",
+    "resourcegraph",
+    "activedirectory",
+    "amazons3",
+    "amazonathena",
+    "deltasharing",
+    "fhir",
+    "exasol",
+    "netezza",
+    "oracle",
+    "bigquery",
+    "googlesheets",
+    "googleanalytics",
+    "salesforce",
+    "starburst",
+    "opensearch",
+    "elasticsearch",
+    "spark",
+    "impala",
+    "hivellap",
+    "azurehivellap",
+    "snowflake",
+    "databricks",
+    "file",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivacyLevel {
     pub kind: String,
@@ -53,35 +95,12 @@ pub struct PrivacyLevel {
 
 impl PrivacyLevel {
     const LEVELS: [&'static str; 4] = ["none", "public", "organizational", "private"];
-    const KINDS: [&'static str; 21] = [
-        "web",
-        "sqlserver",
-        "postgresql",
-        "mysql",
-        "mariadb",
-        "vertica",
-        "db2",
-        "informix",
-        "saphana",
-        "clickhouse",
-        "kusto",
-        "exasol",
-        "starburst",
-        "spark",
-        "impala",
-        "hivellap",
-        "azurehivellap",
-        "snowflake",
-        "databricks",
-        "bigquery",
-        "file",
-    ];
 
     fn from_json(v: &Value) -> Option<PrivacyLevel> {
         let kind = v.get("kind")?.as_str()?;
         let source = v.get("source")?.as_str()?;
         let level = v.get("level")?.as_str()?;
-        (Self::KINDS.contains(&kind)
+        (PRIVACY_KINDS.contains(&kind)
             && Self::LEVELS.contains(&level)
             && !source.trim().is_empty()
             && source.len() <= 8 * 1024
@@ -555,6 +574,17 @@ impl Prefs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The privacy kinds the desktop keeps and the window sends are the engine's: a kind missing
+    /// here was sent as `file` (Amazon S3's rows, 2026-12-16) and its level never kept.
+    #[test]
+    fn privacy_kinds_are_the_engines_and_each_row_keeps_its_kind() {
+        assert_eq!(PRIVACY_KINDS, bicraft_engine::PRIVACY_KINDS);
+        for kind in PRIVACY_KINDS {
+            assert_eq!(crate::source_settings::command_kind(kind), kind);
+        }
+        assert_eq!(crate::source_settings::command_kind("folder"), "file");
+    }
 
     #[test]
     fn round_trip_and_damaged_values() {

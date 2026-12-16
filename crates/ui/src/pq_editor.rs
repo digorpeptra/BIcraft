@@ -1880,22 +1880,27 @@ pub fn open_filter(app: &mut App, column: &str) {
 
 /// Home › Export results: every row of the selected query, as the window has it, to a CSV file
 /// (`query.export`). On the desktop the Save dialog picks the file; in the browser it is written
-/// in the server workspace under the query's name, then downloaded.
-fn export_results(app: &mut App) {
+/// in the server workspace under the query's name, then downloaded. Started when `go`; the Save
+/// dialog's file is taken on the frame it is chosen (every frame while the editor is open).
+fn export_results(app: &mut App, go: bool) {
     let Some(e) = app.cmd.pq.as_ref() else { return };
     let Some(qi) = e.selected else { return };
     let Some(q) = e.queries.get(qi) else { return };
     let file = format!("{}.csv", crate::export_dialog::stem(&q.name));
-    let (out, then) = match &app.shell.pick_save {
-        Some(pick) => {
-            let title = app.lang.t("Export results", "Exporter les résultats");
-            match pick(app.lang, title, &file, &["csv"]) {
-                Some(p) => (p.display().to_string(), Then::Output(EXPORT_OUTPUT)),
-                None => return,
-            }
+    let (out, then) = if app.shell.pick_save.is_some() {
+        let title = app.lang.t("Export results", "Exporter les résultats");
+        // the answer belongs to the query it was asked for
+        let key = egui::Id::unique(("pq.export", qi));
+        match app.pick_save_at(key, go, title, &file, &["csv"]) {
+            Some(p) => (p.display().to_string(), Then::Output(EXPORT_OUTPUT)),
+            None => return,
         }
-        None if app.shell.download.is_some() => (file.clone(), Then::Download(EXPORT_OUTPUT, file)),
-        None => (file, Then::Output(EXPORT_OUTPUT)),
+    } else if !go {
+        return;
+    } else if app.shell.download.is_some() {
+        (file.clone(), Then::Download(EXPORT_OUTPUT, file))
+    } else {
+        (file, Then::Output(EXPORT_OUTPUT))
     };
     let p = with_drafts(
         e,
@@ -2637,6 +2642,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         e.confirm = Some(Confirm::Close);
     }
     app.cmd.pq = if open { Some(e) } else { None };
+    let mut export = false;
     for a in acts {
         match a {
             Act::Query(i) => select_query(app, i),
@@ -2773,7 +2779,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
             Act::Toggle(which) => toggle(app, which),
             Act::Dependencies => open_dependencies(app),
-            Act::Export => export_results(app),
+            Act::Export => export = true,
             Act::GroupField(what) => {
                 if let Some(e) = app.cmd.pq.as_mut() {
                     let text = match &what {
@@ -2803,6 +2809,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
         }
     }
+    export_results(app, export);
 }
 
 /// A question of the window (delete a query, close with changes).

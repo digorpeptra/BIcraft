@@ -491,8 +491,8 @@ that stores text as a model does). Tests
 PostgreSQL, MySQL and SQL Server (fake servers only, Sales[REGION] also holding 1 296 generated
 texts of four letters among `a`, `A`, `n`, `N`, `z`, `Z`, an empty text and two spaces: `> "aaaa"`
 sent as the 18 values it drops (17 under a padded collation, where the empty text and the
-spaces are one), `< "N"` as the two runs of the values it drops (`É` and `é` come after `N` in
-DAX's order), `<>` keeping the blank as before,
+spaces are one), `< "N"` as the two runs of the values it drops (`É` and `é` sort with `e`,
+before `N`, in DAX's order since 2026-12-15), `<>` keeping the blank as before,
 `< "aaN"`, whose case variants scatter it in nine runs, reading the rows; a filter `>= "aN"`
 keeping about 1 160 values sent as four ranges, `<> "East"` as the three values it drops; values equal
 to the rows'), `runs_cut_by_another_order_are_refused` and the row SQL unit test (a range only

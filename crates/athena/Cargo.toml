@@ -1,0 +1,41 @@
+[package]
+name = "bicraft-athena"
+description = "Amazon Athena connector of BIcraft's Power Query evaluator (AmazonAthena.Databases over Athena's JSON API, AWS Signature Version 4 with access keys, settings from the ODBC DSN), run only when explicitly allowed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+
+[features]
+# A scripted Athena endpoint on 127.0.0.1 for the tests of this crate and the engine (src/fake.rs).
+fake-server = []
+
+[dependencies]
+bicraft-data.workspace = true
+bicraft-env.workspace = true
+bicraft-sigv4.workspace = true
+# x-amz-date (ISO 8601 basic), as crates/amazons3 writes it.
+jiff.workspace = true
+# The client request token of StartQueryExecution (SystemRandom), and the fake endpoint's own
+# signature check (HMAC-SHA256, SHA-256): the ring rustls and crates/sigv4 already use.
+ring = "0.17"
+serde_json.workspace = true
+# The same blocking HTTP(S) client as crates/amazons3 (rustls with ring, webpki-roots): no async
+# runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[target.'cfg(windows)'.dependencies]
+# The DSN's settings under ODBC.INI in the registry, read only (MIT OR Apache-2.0, safe API;
+# already the desktop app's registry reader).
+windows-registry = "0.101"
+
+[dev-dependencies]
+bicraft-athena = { path = ".", features = ["fake-server"] }
+# the replay and iteration variables of the fuzz smoke test (tests/fuzz_smoke.rs)
+bicraft-env.workspace = true
+
+[lints]
+workspace = true

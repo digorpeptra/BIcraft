@@ -1,6 +1,6 @@
 [package]
 name = "bicraft-postgres"
-description = "PostgreSQL connector of BIcraft's Power Query evaluator (frontend/backend protocol 3.0 over TLS; SCRAM-SHA-256, md5 and password sign-in), run only when explicitly allowed"
+description = "PostgreSQL connector of BIcraft's Power Query evaluator (frontend/backend protocol 3.0 over TLS; SCRAM-SHA-256, md5 and password sign-in), and IBM Netezza's protocol, run only when explicitly allowed"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

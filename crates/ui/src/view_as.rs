@@ -100,12 +100,11 @@ pub fn action(d: &Dialog) -> Value {
     })
 }
 
-/// The Modeling tab's Security group button (after the registry's role buttons).
-pub fn ribbon(app: &mut App, ui: &mut Ui) {
-    let l = app.lang;
-    // a reader's View as is a reader action, like a slicer click (the server runs it on the
-    // reader's own view): the command's needs apply, not the reader's refusal of edits
-    let st = crate::registry::enabled(
+/// Whether View as can be chosen now, or why not. A reader's View as is a reader action, like a
+/// slicer click (the server runs it on the reader's own view): the command's needs apply, not
+/// the reader's refusal of edits.
+pub fn state(app: &App) -> Result<(), String> {
+    crate::registry::enabled(
         COMMAND,
         crate::registry::Context {
             snap: app.loaded.as_ref().map(|x| x.snap.as_ref()),
@@ -113,7 +112,13 @@ pub fn ribbon(app: &mut App, ui: &mut Ui) {
             reader: false,
         },
     )
-    .map_err(|why| crate::registry::reason_text(&why, l));
+    .map_err(|why| crate::registry::reason_text(&why, app.lang))
+}
+
+/// The Modeling tab's Security group button (after the registry's role buttons).
+pub fn ribbon(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    let st = state(app);
     widgets::group(ui, |ui| {
         let on = current(app).is_some();
         let r = widgets::toggle_button(

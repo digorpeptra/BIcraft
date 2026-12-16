@@ -8,7 +8,7 @@ use crate::charts::{
     Bx, ICON_BAR, ICON_GAUGE, ICON_KPI, ICON_PIE, ICON_TABLE, blank_visual, fit, font, lbl, place_legend, tx,
     tx_w,
 };
-use crate::data::{BAD, Ctx, Dataset, Fmt, PT, Rc, chart_data, clampf, fin, get, is_num_col, sk};
+use crate::data::{Ctx, Dataset, Fmt, PT, Rc, chart_data, clampf, fin, get, is_num_col, sk};
 use crate::fmt::{ColFmt, fmt_kpi, fmt_label, fmt_val};
 use crate::hits;
 
@@ -506,6 +506,22 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     };
     let below = 21.0; // min / max labels under the ends
     let half = vw / 2.0;
+    let spx = 10.67 * 0.92;
+    let lab = get(&f.raw, "labels");
+    let scale = lo.abs().max(hi.abs());
+    let lpx = fin(get(lab, "font_size")).map_or(spx, |s| clampf(s as f32, 5.0, 40.0) * PT);
+    let (lt, ht) = (
+        gauge_num(lo, scale, col.as_ref(), lab, ctx),
+        gauge_num(hi, scale, col.as_ref(), lab, ctx),
+    );
+    // the room a minimum or maximum label beside an end takes: 30 px, or the wider label's
+    // width and its 4 px gap, so that "100.0%" stays inside the visual
+    let side = if lab.get("show").and_then(Value::as_bool) != Some(false) {
+        let w = |t: &str| ctx.fonts.measure(&font(ctx, lpx), t);
+        (w(&lt).max(w(&ht)) + 5.0).max(30.0)
+    } else {
+        30.0
+    };
     let (r, cy, beside) = if vh - lift(half) - below >= half {
         // width-bound: the arc and its labels centred
         let t = lift(half);
@@ -515,7 +531,7 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         // height-bound: min and max beside the ends
         let mut r = vh - 6.0;
         for _ in 0..3 {
-            r = (vh - lift(r) - 6.0).min(half - 30.0);
+            r = (vh - lift(r) - 6.0).min(half - side);
         }
         let t = lift(r);
         (r, vy + t + 0.7 + r, true)
@@ -534,10 +550,7 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     {
         cv.fill_path(&p, ctx.color(0), 1.0);
     }
-    let spx = 10.67 * 0.92;
-    let lab = get(&f.raw, "labels");
     let lcolor = Rgb::from_value(get(lab, "color")).unwrap_or(ctx.muted);
-    let scale = lo.abs().max(hi.abs());
     if let Some(t) = target {
         let a = ang(t);
         let (c, si) = (a.cos(), a.sin());
@@ -601,11 +614,6 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         );
     }
     if lab.get("show").and_then(Value::as_bool) != Some(false) {
-        let lpx = fin(get(lab, "font_size")).map_or(spx, |s| clampf(s as f32, 5.0, 40.0) * PT);
-        let (lt, ht) = (
-            gauge_num(lo, scale, col.as_ref(), lab, ctx),
-            gauge_num(hi, scale, col.as_ref(), lab, ctx),
-        );
         if beside {
             tx(cv, ctx, cx - r - 4.0, cy - 3.4, &lt, lpx, lcolor, Anchor::End);
             tx(cv, ctx, cx + r + 4.0, cy - 3.4, &ht, lpx, lcolor, Anchor::Start);
@@ -636,7 +644,7 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     // the status colours (`status.goodColor` / `badColor`, or their conditional formats)
     let kpi_color =
         |k: &str| Rgb::from_value(f.raw.get("kpi").and_then(|x| x.get(k)).unwrap_or(&Value::Null));
-    let bad = kpi_color("bad_color").unwrap_or(if ctx.classic { Rgb(0xe8, 0x11, 0x23) } else { BAD });
+    let bad = kpi_color("bad_color").unwrap_or_else(|| ctx.bad(Rgb(0xe8, 0x11, 0x23)));
     let good = kpi_color("good_color").unwrap_or_else(|| ctx.good());
     let status = match (goal, value) {
         (Some(g), Some(v)) => Some(v >= g),
@@ -926,7 +934,7 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             }
             cv.text(
                 ctx.fonts,
-                &Text::new(&t, bold.clone(), lbg.map_or(se.ptc(i), |b| b.0).on())
+                &Text::new(&t, bold.clone(), lbg.map_or(ctx.bg, |b| b.0.on()))
                     .anchor(Anchor::Middle)
                     .base(Base::Central),
                 x0 + w_all / 2.0,
@@ -1059,7 +1067,8 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         });
         hits::bar_mark(cv, ctx, &cd, it.4, None, (rx, ry, tw_, th_), it.2, part);
         if rw > px * 3.0 && rh > px * 1.6 {
-            let fg = Rgb(255, 255, 255);
+            // the theme's background colour, as the inside labels of bars (`axes::inside_color`)
+            let fg = ctx.bg;
             let lw = if ctx.classic { 500 } else { 600 };
             let t = ctx.fonts.fit(&font(ctx, px).weight(lw), &it.0, rw - px * 1.1);
             tx_w(

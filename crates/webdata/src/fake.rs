@@ -3,7 +3,11 @@
 //! (JSON and CSV files, an HTML page, a 404, entity sets `Products` and `Categories` with
 //! `$select`, `$filter` on whole-number comparisons, `$orderby`, `$top` and server-driven paging
 //! two entities a page), written for these tests. [`hdfs`] is a synthetic WebHDFS name node and
-//! data node.
+//! data node; [`google_drive`] a synthetic Google Drive API export of a workbook the test gives;
+//! [`google_analytics`] a synthetic Google Analytics 4 Admin and Data API; [`intune`] a synthetic
+//! Intune Data Warehouse feed.
+
+pub mod google_analytics;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -1056,7 +1060,8 @@ pub const DV_ACCOUNTS: &[(&str, &str, &str, i64, &str, i64, &str)] = &[
 /// [`DV_TOKEN`]: service document, `$metadata`, `accounts` and `contacts` two entities a page,
 /// formatted values when `Prefer` asks for them, `EntityDefinitions` with the accounts'
 /// attributes), and Business Central's API root at `/bc/v2.0/` (bearer [`BC_TOKEN`]):
-/// environment `Production`, its companies, and the `customers` and `items` of each company.
+/// environment `Production`, its companies, and the `customers` and `items` of each company;
+/// and a Dynamics NAV server instance at `/nav/BC/ODataV4/` ([`NAV_METADATA`]).
 pub fn dynamics(r: &Request, base: &str) -> Reply {
     let path = r.path();
     let auth = r.header("Authorization").unwrap_or("");
@@ -1106,6 +1111,9 @@ pub fn dynamics(r: &Request, base: &str) -> Reply {
             }
             _ => odata_error(404, "0x80060888", "Resource not found for the segment."),
         };
+    }
+    if let Some(rest) = path.strip_prefix("/nav/BC/ODataV4") {
+        return nav(r, base, rest);
     }
     if let Some(rest) = path.strip_prefix("/bc/v2.0/") {
         if auth != format!("Bearer {BC_TOKEN}") {
@@ -1172,7 +1180,310 @@ pub fn dynamics(r: &Request, base: &str) -> Reply {
     Reply::status(404)
 }
 
+/// The user name [`dynamics`]'s NAV server accepts.
+pub const NAV_USER: &str = "nav-user";
+/// The web service access key [`dynamics`]'s NAV server accepts.
+pub const NAV_KEY: &str = "nav-test-key";
+/// The company of [`dynamics`]'s NAV server, with a quote, a slash and spaces to encode.
+pub const NAV_COMPANY: &str = "O'Neil / Sons Ltd.";
+
+/// The `$metadata` of [`dynamics`]'s NAV server: the companies and two published web services,
+/// `Customer` (a page) and `SalesTotals` (a query), in the `NAV` namespace.
+pub const NAV_METADATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+  <edmx:DataServices>
+    <Schema Namespace="NAV" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+      <EntityType Name="Company">
+        <Key><PropertyRef Name="Name"/></Key>
+        <Property Name="Name" Type="Edm.String" Nullable="false"/>
+      </EntityType>
+      <EntityType Name="Customer">
+        <Key><PropertyRef Name="No"/></Key>
+        <Property Name="No" Type="Edm.String" Nullable="false"/>
+        <Property Name="Name" Type="Edm.String"/>
+        <Property Name="Balance_LCY" Type="Edm.Decimal"/>
+        <Property Name="Credit_Limit_LCY" Type="Edm.Int32"/>
+        <Property Name="Blocked" Type="Edm.Boolean"/>
+        <Property Name="Last_Date_Modified" Type="Edm.Date"/>
+      </EntityType>
+      <EntityType Name="SalesTotals">
+        <Key><PropertyRef Name="Year"/></Key>
+        <Property Name="Year" Type="Edm.Int32" Nullable="false"/>
+        <Property Name="Amount" Type="Edm.Decimal"/>
+      </EntityType>
+      <EntityContainer Name="NAV">
+        <EntitySet Name="Company" EntityType="NAV.Company"/>
+        <EntitySet Name="Customer" EntityType="NAV.Customer"/>
+        <EntitySet Name="SalesTotals" EntityType="NAV.SalesTotals"/>
+      </EntityContainer>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>"#;
+
+/// [`dynamics`]'s NAV server instance at `/nav/BC/ODataV4/` (Basic [`NAV_USER`] and
+/// [`NAV_KEY`]): written for these tests from the Business Central documentation of OData V4 web
+/// services (`Company('<name>')/<service>`, server-driven paging).
+fn nav(r: &Request, base: &str, rest: &str) -> Reply {
+    let basic = format!(
+        "Basic {}",
+        crate::auth::base64(format!("{NAV_USER}:{NAV_KEY}").as_bytes())
+    );
+    if r.header("Authorization") != Some(basic.as_str()) {
+        return odata_error(
+            401,
+            "Unauthorized",
+            "The server has rejected the client credentials.",
+        );
+    }
+    let root = format!("{base}/nav/BC/ODataV4/");
+    if rest.is_empty() || rest == "/" {
+        return service_document(
+            &format!("{root}$metadata"),
+            &["Company", "Customer", "SalesTotals"],
+        );
+    }
+    if rest == "/$metadata" {
+        return Reply::new(200, "application/xml", NAV_METADATA);
+    }
+    // the request target as sent: the company segment percent-encoded
+    let raw = r.path().strip_prefix("/nav/BC/ODataV4").unwrap_or("");
+    let company = "/Company('O''Neil%20%2F%20Sons%20Ltd.')/";
+    let Some(service) = raw.strip_prefix(company) else {
+        return odata_error(404, "BadRequest_NotFound", "The company does not exist.");
+    };
+    let rows = match service {
+        "Customer" => vec![
+            serde_json::json!({"No": "10000", "Name": "Adatum", "Balance_LCY": 4316.92, "Credit_Limit_LCY": 0, "Blocked": false, "Last_Date_Modified": "2025-06-01"}),
+            serde_json::json!({"No": "20000", "Name": "Trey Research", "Balance_LCY": 0, "Credit_Limit_LCY": 5000, "Blocked": true, "Last_Date_Modified": "2025-06-02"}),
+            serde_json::json!({"No": "30000", "Name": "Fine Art", "Balance_LCY": 120.5, "Credit_Limit_LCY": 0, "Blocked": false, "Last_Date_Modified": null}),
+        ],
+        "SalesTotals" => vec![serde_json::json!({"Year": 2025, "Amount": 98000.25})],
+        _ => return odata_error(404, "BadRequest_NotFound", "The web service does not exist."),
+    };
+    entity_set_at(r, base, &format!("{root}$metadata#{service}"), rows)
+}
+
 /// A server running [`dynamics`].
 pub fn start_dynamics() -> std::io::Result<FakeHttp> {
     start(Arc::new(dynamics))
+}
+
+/// The bearer token [`intune`]'s warehouse accepts.
+pub const INTUNE_TOKEN: &str = "intune-test-token";
+/// The path of [`intune`]'s feed below the server's base URL.
+pub const INTUNE_FEED: &str = "/ReportingService/DataWarehouseFEService";
+
+/// The `$metadata` of [`intune`]'s warehouse: `dates` and `devices`, a few of the properties the
+/// Intune Data Warehouse data model documents for them.
+pub const INTUNE_METADATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+  <edmx:DataServices>
+    <Schema Namespace="Warehouse" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+      <EntityType Name="date">
+        <Key><PropertyRef Name="dateKey"/></Key>
+        <Property Name="dateKey" Type="Edm.Int32" Nullable="false"/>
+        <Property Name="fullDate" Type="Edm.DateTimeOffset"/>
+        <Property Name="dayOfWeek" Type="Edm.Int32"/>
+      </EntityType>
+      <EntityType Name="device">
+        <Key><PropertyRef Name="deviceKey"/></Key>
+        <Property Name="deviceKey" Type="Edm.Int64" Nullable="false"/>
+        <Property Name="deviceName" Type="Edm.String"/>
+        <Property Name="isDeleted" Type="Edm.Boolean"/>
+      </EntityType>
+      <EntityContainer Name="Warehouse">
+        <EntitySet Name="dates" EntityType="Warehouse.date"/>
+        <EntitySet Name="devices" EntityType="Warehouse.device"/>
+      </EntityContainer>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>"#;
+
+/// A synthetic Intune Data Warehouse feed at [`INTUNE_FEED`], written for these tests from the
+/// public Intune Data Warehouse API reference: every request needs `api-version=v1.0` (else a
+/// 400) and the bearer [`INTUNE_TOKEN`] (else a 401); a service document, `$metadata`
+/// ([`INTUNE_METADATA`]), `dates` (five days, the last `maxhistorydays` of them when the query
+/// gives it) and `devices`, two entities a page.
+pub fn intune(r: &Request, base: &str) -> Reply {
+    let Some(rest) = r.path().strip_prefix(INTUNE_FEED) else {
+        return Reply::status(404);
+    };
+    if r.header("Authorization") != Some(format!("Bearer {INTUNE_TOKEN}").as_str()) {
+        return odata_error(401, "Unauthorized", "The user is not authorized.");
+    }
+    if r.query("api-version").as_deref() != Some("v1.0") {
+        return odata_error(400, "BadRequest", "The api-version query parameter is required.");
+    }
+    let feed = format!("{base}{INTUNE_FEED}/");
+    match rest {
+        "" | "/" => service_document(&format!("{feed}$metadata"), &["dates", "devices"]),
+        "/$metadata" => Reply::new(200, "application/xml", INTUNE_METADATA),
+        "/dates" => {
+            let mut days: Vec<serde_json::Value> = (1..=5)
+                .map(|d| {
+                    serde_json::json!({"dateKey": 20250100 + d, "fullDate": format!("2025-01-{d:02}T00:00:00Z"), "dayOfWeek": (d + 2) % 7})
+                })
+                .collect();
+            if let Some(n) = r.query("maxhistorydays").and_then(|n| n.parse::<usize>().ok()) {
+                days = days.split_off(days.len().saturating_sub(n));
+            }
+            entity_set_at(r, base, &format!("{feed}$metadata#dates"), days)
+        }
+        "/devices" => entity_set_at(
+            r,
+            base,
+            &format!("{feed}$metadata#devices"),
+            vec![
+                serde_json::json!({"deviceKey": 1, "deviceName": "LAPTOP-01", "isDeleted": false}),
+                serde_json::json!({"deviceKey": 2, "deviceName": "PHONE-02", "isDeleted": true}),
+            ],
+        ),
+        _ => odata_error(404, "NotFound", "The entity collection does not exist."),
+    }
+}
+
+/// A server running [`intune`].
+pub fn start_intune() -> std::io::Result<FakeHttp> {
+    start(Arc::new(intune))
+}
+
+/// The spreadsheet id the fake Drive ([`google_drive`]) exports.
+pub const GOOGLE_SHEET_ID: &str = "1bicraftSyntheticSheet_0123456789";
+/// A spreadsheet id the fake Drive answers with an export larger than Drive's 10 MB.
+pub const GOOGLE_SHEET_OVERSIZE: &str = "1bicraftOversizeSheet";
+/// A spreadsheet id the fake Drive refuses as too large to export (Drive's 403
+/// `exportSizeLimitExceeded`).
+pub const GOOGLE_SHEET_TOO_LARGE: &str = "1bicraftTooLargeSheet";
+
+/// A synthetic Google Drive API v3 export (`/drive/v3/files/<id>/export?mimeType=…`), written
+/// from Drive's documented answers: with `Authorization: Bearer <token>` and the workbook MIME
+/// type, [`GOOGLE_SHEET_ID`] is `workbook`; another token is a 401, another MIME type a 400,
+/// another id a 404, each with Drive's JSON error.
+pub fn google_drive(workbook: Vec<u8>, token: &str) -> Handler {
+    let bearer = format!("Bearer {token}");
+    Arc::new(move |r: &Request, _: &str| {
+        let error = |status: u16, reason: &str, message: &str| {
+            Reply::new(
+                status,
+                "application/json; charset=UTF-8",
+                serde_json::json!({"error": {"code": status, "message": message,
+                    "errors": [{"domain": "global", "reason": reason, "message": message}]}})
+                .to_string(),
+            )
+        };
+        if r.header("authorization") != Some(bearer.as_str()) {
+            return error(
+                401,
+                "authError",
+                "Request had invalid authentication credentials.",
+            );
+        }
+        let Some(id) = r
+            .path()
+            .strip_prefix("/drive/v3/files/")
+            .and_then(|p| p.strip_suffix("/export"))
+        else {
+            return error(404, "notFound", "Not Found");
+        };
+        if r.query("mimeType").as_deref() != Some(crate::google_sheets::XLSX) {
+            return error(400, "badRequest", "The requested conversion is not supported.");
+        }
+        match id {
+            GOOGLE_SHEET_ID => Reply::new(200, crate::google_sheets::XLSX, workbook.clone()),
+            GOOGLE_SHEET_OVERSIZE => {
+                let mut big = b"PK\x03\x04".to_vec();
+                big.resize(crate::google_sheets::MAX_EXPORT_BYTES + 1024, 0);
+                Reply::new(200, crate::google_sheets::XLSX, big)
+            }
+            GOOGLE_SHEET_TOO_LARGE => error(
+                403,
+                "exportSizeLimitExceeded",
+                "This file is too large to be exported.",
+            ),
+            _ => error(404, "notFound", &format!("File not found: {id}.")),
+        }
+    })
+}
+
+/// A server running [`google_drive`].
+pub fn start_google_drive(workbook: Vec<u8>, token: &str) -> std::io::Result<FakeHttp> {
+    start(google_drive(workbook, token))
+}
+
+/// A workbook of sheets (name, rows of cells: a cell that reads as a number is a number, any
+/// other an inline string), written with bicraft-opc: what the fake Drive exports, made by the
+/// tests themselves. At most 26 columns.
+pub fn workbook(sheets: &[(&str, &[&[&str]])]) -> Result<Vec<u8>, String> {
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let pkg_rel = "http://schemas.openxmlformats.org/package/2006/relationships";
+    let main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let mut pkg = bicraft_opc::Package::default();
+    let (mut types, mut list, mut rels) = (String::new(), String::new(), String::new());
+    for (n, (name, rows)) in (1..).zip(sheets) {
+        types.push_str(&format!(
+            "<Override PartName=\"/xl/worksheets/sheet{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+        ));
+        list.push_str(&format!(
+            "<sheet name=\"{}\" sheetId=\"{n}\" r:id=\"rId{n}\"/>",
+            esc(name)
+        ));
+        rels.push_str(&format!(
+            "<Relationship Id=\"rId{n}\" Type=\"{rel}/worksheet\" Target=\"worksheets/sheet{n}.xml\"/>"
+        ));
+        let mut data = String::new();
+        for (r, row) in (1..).zip(rows.iter()) {
+            data.push_str(&format!("<row r=\"{r}\">"));
+            for (col, v) in (b'A'..=b'Z').zip(row.iter()) {
+                let at = format!("{}{r}", char::from(col));
+                if v.parse::<f64>().is_ok() {
+                    data.push_str(&format!("<c r=\"{at}\"><v>{v}</v></c>"));
+                } else {
+                    data.push_str(&format!(
+                        "<c r=\"{at}\" t=\"inlineStr\"><is><t>{}</t></is></c>",
+                        esc(v)
+                    ));
+                }
+            }
+            data.push_str("</row>");
+        }
+        pkg.put(
+            &format!("xl/worksheets/sheet{n}.xml"),
+            format!("<worksheet xmlns=\"{main}\"><sheetData>{data}</sheetData></worksheet>").into_bytes(),
+            false,
+        );
+    }
+    pkg.put(
+        "[Content_Types].xml",
+        format!(
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>{types}</Types>"
+        )
+        .into_bytes(),
+        false,
+    );
+    pkg.put(
+        "_rels/.rels",
+        format!(
+            "<Relationships xmlns=\"{pkg_rel}\"><Relationship Id=\"rId1\" Type=\"{rel}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+        )
+        .into_bytes(),
+        false,
+    );
+    pkg.put(
+        "xl/workbook.xml",
+        format!("<workbook xmlns=\"{main}\" xmlns:r=\"{rel}\"><sheets>{list}</sheets></workbook>")
+            .into_bytes(),
+        false,
+    );
+    pkg.put(
+        "xl/_rels/workbook.xml.rels",
+        format!("<Relationships xmlns=\"{pkg_rel}\">{rels}</Relationships>").into_bytes(),
+        false,
+    );
+    pkg.to_bytes().map_err(|e| e.to_string())
 }

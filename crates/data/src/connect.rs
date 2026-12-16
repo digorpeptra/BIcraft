@@ -41,6 +41,14 @@ pub trait Connector: Send + Sync {
         let _ = function;
         false
     }
+    /// Whether the bytes the binary function `function` returns ([`Connector::returns_binary`])
+    /// are an Office Open XML workbook the evaluator reads as `Excel.Workbook(bytes, null, true)`,
+    /// so the call is that navigation table of sheets, tables and named ranges
+    /// (`GoogleSheets.Contents`, which exports a spreadsheet as a workbook).
+    fn returns_workbook(&self, function: &str) -> bool {
+        let _ = function;
+        false
+    }
     /// The bytes one call of a binary function returns, at most `max_bytes` (more is
     /// [`ConnectErrorKind::Limit`]).
     fn contents(&self, function: &str, args: &[Arg], max_bytes: usize) -> Result<Vec<u8>, ConnectError> {
@@ -194,6 +202,59 @@ pub trait Source {
         let _ = tables;
         Ok(None)
     }
+    /// Whether this source's tables are cubes the source runs reports of (Google Analytics):
+    /// the evaluator then folds `Cube.Transform`, `Cube.AddAndExpandDimensionColumn`,
+    /// `Cube.AddMeasureColumn` and `Cube.CollapseAndRemoveColumns` into a [`CubeQuery`], refuses
+    /// the other cube functions, and reads the rows through [`Source::fetch_cube`] only.
+    fn folds_cube(&self) -> bool {
+        false
+    }
+    /// The view of a cube ([`Source::folds_cube`]): one row per combination of the dimension
+    /// columns' values, each measure column aggregated over it, the columns in the query's order
+    /// and under its names, only the rows where every [`CubeQuery::filter`] holds; at most
+    /// `max_rows` rows (more is [`ConnectErrorKind::Limit`]).
+    fn fetch_cube(&mut self, query: &CubeQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
+        let _ = (query, max_rows);
+        Err(ConnectError::new(
+            ConnectErrorKind::Unsupported,
+            "this source has no cubes",
+        ))
+    }
+}
+
+/// A column of a cube's view ([`Source::fetch_cube`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CubeColumn {
+    /// `Cube.AddAndExpandDimensionColumn(cube, dimension, {attribute}, {name})`.
+    Dimension {
+        dimension: String,
+        attribute: String,
+        name: String,
+    },
+    /// `Cube.AddMeasureColumn(cube, name, measure)`, the measure named by text.
+    Measure { measure: String, name: String },
+}
+
+impl CubeColumn {
+    /// The column's name in the view.
+    pub fn name(&self) -> &str {
+        match self {
+            CubeColumn::Dimension { name, .. } | CubeColumn::Measure { name, .. } => name,
+        }
+    }
+}
+
+/// The view of the cube at `table` (navigation names from the root) the evaluator asks for:
+/// `columns` in order (empty: an empty table), the rows where every `filter` holds (a
+/// `Table.SelectRows` over the view, naming its columns, built only from columns the source
+/// marks [`RemoteColumn::comparable`]; the source may narrow its report with it, and applies it
+/// exactly: [`Pred::holds`]), at most `limit` rows (`Table.FirstN`, taken after the filter).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CubeQuery {
+    pub table: Vec<String>,
+    pub columns: Vec<CubeColumn>,
+    pub filter: Vec<Pred>,
+    pub limit: Option<u64>,
 }
 
 /// A foreign key of a source's table ([`Source::foreign_keys`]).
@@ -454,6 +515,8 @@ pub enum RemoteValue {
     Rows(Lazy<dyn LazyRows>),
     /// A record (field names and values, in order).
     Record(Vec<(String, RemoteValue)>),
+    /// A list of values (a JSON array of a document).
+    List(Vec<RemoteValue>),
 }
 
 /// The bytes behind a [`RemoteValue::Content`], read the first time the value is used.
@@ -607,6 +670,74 @@ pub enum Pred {
         collation: &'static str,
         pred: Box<Pred>,
     },
+}
+
+impl Pred {
+    /// Whether the predicate keeps a row whose cells `cell` gives by column name, in M
+    /// semantics; `None` when it compares a value of another type than its literal, names a
+    /// column `cell` does not give, or is [`Pred::Collated`] (left to the source's collation).
+    pub fn holds(&self, cell: &dyn Fn(&str) -> Option<RemoteValue>) -> Option<bool> {
+        use std::cmp::Ordering;
+        Some(match self {
+            Pred::And(v) => {
+                let mut all = true;
+                for p in v {
+                    all &= p.holds(cell)?;
+                }
+                all
+            }
+            Pred::Or(v) => {
+                let mut any = false;
+                for p in v {
+                    any |= p.holds(cell)?;
+                }
+                any
+            }
+            Pred::IsNull(c) => cell(c)? == RemoteValue::Null,
+            Pred::NotNull(c) => cell(c)? != RemoteValue::Null,
+            Pred::In { column, values } => {
+                let mut any = false;
+                for v in values {
+                    let p = Pred::Compare {
+                        column: column.clone(),
+                        op: CmpOp::Eq,
+                        value: v.clone(),
+                    };
+                    any |= p.holds(cell)?;
+                }
+                any
+            }
+            Pred::Collated { .. } => return None,
+            Pred::Compare { column, op, value } => {
+                let v = cell(column)?;
+                if v == RemoteValue::Null {
+                    return Some(*op == CmpOp::Ne);
+                }
+                let ord: Ordering = match (&v, value) {
+                    (RemoteValue::Int(a), Literal::Int(b)) => a.cmp(b),
+                    (RemoteValue::Text(a), Literal::Text(b)) => a.as_str().cmp(b.as_str()),
+                    (RemoteValue::Logical(a), Literal::Logical(b)) => a.cmp(b),
+                    (
+                        RemoteValue::Date { year, month, day },
+                        Literal::Date {
+                            year: y,
+                            month: m,
+                            day: d,
+                        },
+                    ) => (year, month, day).cmp(&(y, m, d)),
+                    _ => return None,
+                };
+                match op {
+                    CmpOp::Eq => ord == Ordering::Equal,
+                    CmpOp::Ne => ord != Ordering::Equal,
+                    CmpOp::Lt => ord == Ordering::Less,
+                    CmpOp::Le => ord != Ordering::Greater,
+                    CmpOp::Gt => ord == Ordering::Greater,
+                    CmpOp::Ge => ord != Ordering::Less,
+                }
+            }
+        })
+    }
 }
 
 /// A key of a folded `Table.Sort`: a column and whether it sorts descending. Nulls come first

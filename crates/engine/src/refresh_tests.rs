@@ -357,7 +357,7 @@ fn refresh_refusals_write_nothing() {
     assert!(!snapshot_file(&s).exists());
     // Unknown connector, unknown table, not a project.
     assert!(
-        s.execute("model.refresh", &json!({"allow_connectors": ["oracle"]}))
+        s.execute("model.refresh", &json!({"allow_connectors": ["teradata"]}))
             .unwrap_err()
             .contains("unknown connector")
     );

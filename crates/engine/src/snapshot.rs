@@ -240,7 +240,10 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
     // the viewer's interaction state (interact.rs): the data are evaluated on one derived
     // report (applied slicer selections, cross-filters), the visuals described from another
     // (pending slicer selections shown)
-    let effective = s.report.as_ref().and_then(|r| view.effective(r));
+    let effective = s
+        .report
+        .as_ref()
+        .and_then(|r| crate::interact::effective_shown(s, view, r));
     let ui = s.ui_language_now();
     let report = s.report.as_ref().map(|base| {
         let (data_r, r) = match &effective {

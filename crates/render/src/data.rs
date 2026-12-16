@@ -239,9 +239,16 @@ pub struct Ctx<'a> {
     pub bookmark: String,
     /// No theme: Desktop's classic look (light grey regular titles).
     pub classic: bool,
+    /// A Fluent 2 base theme (`theme.fluent2`): tables and list slicers take the geometry Power BI
+    /// Desktop 2.160.1233.0 drew for it (docs/render.md, "Fluent 2 base theme").
+    pub fluent2: bool,
     /// The theme's `title` text class (`font_face`, `font_size` pt, `color`): visual titles
     /// that set none of these take them.
     pub title_class: Value,
+    /// The structural colour classes the report's theme files set (`theme.color_classes`): the
+    /// texts and grids Microsoft Learn ties to a class take it before a look's own colours
+    /// (docs/render.md, "Theme colour classes").
+    pub classes: Classes,
     /// The snapshot's UI phrases (`ui.strings`: blank, total, and, all…), in Desktop's UI
     /// language (M10.2).
     strings: Value,
@@ -256,6 +263,41 @@ pub struct Ctx<'a> {
     pub gantt: HashMap<String, crate::gantt::View>,
     /// The reader's today, a serial day (`RenderOptions::today`).
     pub today: Option<f64>,
+    /// The theme's `good` and `bad` sentiment colours (`theme.good`, `theme.bad`), when it sets
+    /// them.
+    theme_good: Option<Rgb>,
+    theme_bad: Option<Rgb>,
+}
+
+/// The structural colour classes a report's theme files set; `None` for a class none sets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Classes {
+    /// `foreground`: titles, table and card values, slicer headers.
+    pub fg: Option<Rgb>,
+    /// `foregroundNeutralSecondary`: axis and legend labels, slicer items.
+    pub secondary: Option<Rgb>,
+    /// `foregroundNeutralTertiary`: card category labels.
+    pub tertiary: Option<Rgb>,
+    /// `backgroundLight`: gridlines and table grids.
+    pub light: Option<Rgb>,
+}
+
+impl Classes {
+    fn new(v: &Value) -> Classes {
+        let c = |k: &str| Rgb::from_value(get(v, k));
+        Classes {
+            fg: c("foreground"),
+            secondary: c("foreground_neutral_secondary"),
+            tertiary: c("foreground_neutral_tertiary"),
+            light: c("background_light"),
+        }
+    }
+
+    /// A card's category labels: `foregroundNeutralTertiary`, else (BIcraft's choice) the
+    /// secondary class.
+    pub fn category(&self) -> Option<Rgb> {
+        self.tertiary.or(self.secondary)
+    }
 }
 
 /// A page as a page navigator lists it.
@@ -390,6 +432,7 @@ impl<'a> Ctx<'a> {
             })
             .collect();
         let bookmark = clip(sk(get(snap, "interaction"), "bookmark"), 200);
+        let classes = Classes::new(get(t, "color_classes"));
         let accent = Rgb::from_value(get(t, "table_accent"))
             .unwrap_or(colors.first().copied().unwrap_or(DEFAULT_COLORS[0]));
         Ctx {
@@ -398,10 +441,14 @@ impl<'a> Ctx<'a> {
             pointer: None,
             gantt: HashMap::new(),
             today: None,
+            theme_good: Rgb::from_value(get(t, "good")),
+            theme_bad: Rgb::from_value(get(t, "bad")),
             bg,
             fg,
             classic,
+            fluent2: get(t, "fluent2").as_bool() == Some(true),
             title_class: get(get(t, "text_classes"), "title").clone(),
+            classes,
             strings: get(get(snap, "ui"), "strings").clone(),
             ui_lang: sk(get(snap, "ui"), "strings_language").chars().take(20).collect(),
             fg2: if default {
@@ -409,19 +456,19 @@ impl<'a> Ctx<'a> {
             } else {
                 fg.mix(bg, 0.2)
             },
-            muted: if classic {
+            muted: classes.secondary.unwrap_or(if classic {
                 Rgb(0x77, 0x77, 0x77)
             } else if default {
                 Rgb(0x60, 0x5e, 0x5c)
             } else {
                 fg.mix(bg, 0.3)
-            },
+            }),
             faint: fg.mix(bg, 0.65),
-            grid: if classic {
+            grid: classes.light.unwrap_or(if classic {
                 Rgb(0xea, 0xea, 0xea)
             } else {
                 fg.mix(bg, 0.92)
-            },
+            }),
             track: fg.mix(bg, 0.88),
             band: fg.mix(bg, 0.93),
             scroll_track: Rgb(0xf4, 0xf4, 0xf4),
@@ -480,9 +527,29 @@ impl<'a> Ctx<'a> {
         agg_prefix(func).map(|p| format!("{p}{field}"))
     }
 
-    /// The "good" sentiment colour (KPI met, waterfall increase).
+    /// A colour Desktop's classic look fixes (`fixed`), unless the theme sets the colour class
+    /// that colours it (`class`); a themed look's colour (`themed`) otherwise.
+    pub fn classic_ink(&self, class: Option<Rgb>, fixed: Rgb, themed: Rgb) -> Rgb {
+        if self.classic {
+            class.unwrap_or(fixed)
+        } else {
+            themed
+        }
+    }
+
+    /// The "good" sentiment colour (KPI met, waterfall increase): the theme's `good`, else
+    /// Desktop's default. Power BI Desktop 2.161.732.0 drew a KPI's met value and a waterfall's
+    /// increases in the theme's `good`, its decreases in its `bad` (docs/render.md, "Desktop
+    /// capture of the render test report").
     pub fn good(&self) -> Rgb {
-        if self.classic { CLASSIC_GOOD } else { GOOD }
+        self.theme_good
+            .unwrap_or(if self.classic { CLASSIC_GOOD } else { GOOD })
+    }
+
+    /// The "bad" sentiment colour (KPI missed, waterfall decrease): the theme's `bad`, else
+    /// `classic` (the classic KPI's red) or Desktop's default.
+    pub fn bad(&self, classic: Rgb) -> Rgb {
+        self.theme_bad.unwrap_or(if self.classic { classic } else { BAD })
     }
 
     pub fn color(&self, i: usize) -> Rgb {
@@ -1739,6 +1806,11 @@ pub struct Fmt {
     pub raw: Value,
     /// The visual's drill hierarchy (`drill` in the snapshot, `Null` without one).
     pub drill: Value,
+    /// The visual's own filters that hold a condition (its `filters` cards whose `type` is not
+    /// `none`): the count on a Fluent 2 table's Filter button.
+    pub filters: usize,
+    /// The fields the visual is sorted by (its `sort`): the count on a Fluent 2 table's Sort button.
+    pub sorts: usize,
 }
 
 pub const NO_TITLE: [&str; 15] = [
@@ -1810,7 +1882,7 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
             },
             color: Rgb::from_value(get(t, "color"))
                 .or_else(|| Rgb::from_value(get(&ctx.title_class, "color")))
-                .unwrap_or(if ctx.classic { CLASSIC_TITLE } else { ctx.fg }),
+                .unwrap_or(ctx.classic_ink(ctx.classes.fg, CLASSIC_TITLE, ctx.fg)),
             align: align_of(sk(t, "alignment")),
             font: {
                 let mut f = font_of(t, true);
@@ -1886,6 +1958,11 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
         titled: false,
         raw: f.clone(),
         drill: get(v, "drill").clone(),
+        filters: arr(get(v, "filters"))
+            .iter()
+            .filter(|c| get(c, "type").as_str().is_some_and(|t| t != "none"))
+            .count(),
+        sorts: arr(get(v, "sort")).len(),
         padding: {
             let p = get(f, "padding");
             p.is_object().then(|| {

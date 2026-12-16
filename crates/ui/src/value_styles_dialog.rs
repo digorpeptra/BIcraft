@@ -116,6 +116,8 @@ pub struct Dialog {
     pub problem: Option<String>,
     /// Hex drafts of the colour pickers.
     pub drafts: BTreeMap<String, (String, String)>,
+    /// The row (`None`: the fallback) whose image the file dialog is picking.
+    pub picking: Option<Option<usize>>,
 }
 
 /// Opens the dialog on `table[column]` and reads its styles.
@@ -134,6 +136,7 @@ pub fn open(app: &mut App, table: &str, column: &str) {
         previewed: None,
         problem: None,
         drafts: BTreeMap::new(),
+        picking: None,
     });
     app.run(
         Call {
@@ -948,11 +951,20 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
             }
         }
     });
-    // Choose file: the shell's file dialog, then the file as a data URL
+    // Choose file: the shell's file dialog (one at a time), then the file as a data URL on the
+    // frame it is picked
     if let Some(target) = choose
-        && let Some(pick) = &app.shell.pick_image
+        && !app.dialog_open()
     {
-        match pick(l) {
+        d.picking = Some(target);
+    }
+    let key = egui::Id::unique("value_styles.image");
+    if let Some(target) = d.picking {
+        let got = app.pick_image_at(key, choose.is_some());
+        if got.is_some() || !app.asking(key) {
+            d.picking = None;
+        }
+        match got {
             None => {}
             Some(Err(e)) => app.error = Some(format!("✕ {e}")),
             Some(Ok((name, bytes))) => match image_url(&bytes, l) {

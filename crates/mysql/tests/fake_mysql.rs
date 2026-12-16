@@ -1086,6 +1086,78 @@ fn mariadb_contents_runs_over_the_mysql_client() {
     );
 }
 
+/// SingleStore (G21): `SingleStoreODBC.Contents(server, database)` runs over the MySQL client
+/// (SingleStore is wire-compatible with MySQL), lists the database's tables and views by `Name`
+/// and `Kind`, folds a table's steps into one SELECT in that database; a DSN, an option and a
+/// missing credential are errors, the last before any connection.
+#[test]
+fn singlestore_contents_runs_over_the_mysql_client() {
+    let shop_only = |q: &str| {
+        if q != sql::OBJECTS_ONE {
+            return answer(q);
+        }
+        let c = |n: &str| Col::new(n, field::VAR_STRING);
+        Reply::rows(
+            &[c("TABLE_SCHEMA"), c("TABLE_NAME"), c("TABLE_TYPE")],
+            &[
+                &[Some("shop"), Some("orders"), Some("BASE TABLE")],
+                &[Some("shop"), Some("recent"), Some("VIEW")],
+            ],
+        )
+    };
+    let srv = fake::start(Script {
+        method: Method::Native,
+        ..Script::new(USER, PASSWORD, Arc::new(shop_only))
+    })
+    .unwrap();
+    let c = connector(USER, PASSWORD);
+    assert!(c.handles("SingleStoreODBC.Contents"));
+    let o = options(&c);
+    let server = srv.server();
+    let text = |s: &str| CellValue::Text(s.into());
+    let source = format!("SingleStoreODBC.Contents(\"{server}\", \"shop\")");
+    let t = load_m_with(&format!("Table.RemoveColumns({source}, {{\"Data\"}})"), &o).unwrap();
+    assert_eq!(col(&t, "Name"), [text("orders"), text("recent")]);
+    assert_eq!(col(&t, "Kind"), [text("Table"), text("View")]);
+    let m = format!(
+        "let\n    Source = {source},\n    orders = Source{{[Name=\"orders\",Kind=\"Table\"]}}[Data],\n    \
+         Rows = Table.SelectRows(orders, each [qty] >= 2 and [day] >= #date(2026, 1, 1) and [id] <> 5),\n    \
+         Cols = Table.SelectColumns(Rows, {{\"id\", \"qty\"}}),\n    \
+         Sorted = Table.Sort(Cols, {{{{\"qty\", Order.Descending}}, {{\"id\", Order.Ascending}}}}),\n    \
+         Top = Table.FirstN(Sorted, 2)\nin\n    Top"
+    );
+    let t = load_m_with(&m, &o).unwrap();
+    assert_eq!(col(&t, "id"), [CellValue::Int(1)]);
+    assert_eq!(srv.seen().queries.last().unwrap(), FOLDED);
+    assert!(
+        srv.seen().logins.iter().all(|(_, d, tls, _)| d == "shop" && *tls),
+        "{:?}",
+        srv.seen().logins
+    );
+    for (bad, why) in [
+        (
+            "SingleStoreODBC.Contents(\"DSN=shop\", \"shop\")".to_string(),
+            "ODBC data source",
+        ),
+        (
+            format!("SingleStoreODBC.Contents(\"{server}\", \"shop\", [Query=\"SELECT 1\"])"),
+            "option `Query`",
+        ),
+    ] {
+        let e = load_m_with(&bad, &o).unwrap_err();
+        assert!(e.to_string().contains(why), "{bad}: {e}");
+    }
+    // no credentials: a credentials error, and nothing reaches the server
+    let logins = srv.seen().logins.len();
+    let none = Arc::new(MySqlConnector::new(
+        Arc::new(|server: &str| Err(format!("no credentials for `{server}`"))),
+        trusted(),
+    ));
+    let e = load_m_with(&m, &options(&none)).unwrap_err();
+    assert!(e.to_string().contains("no credentials"), "{e}");
+    assert_eq!(srv.seen().logins.len(), logins);
+}
+
 #[test]
 fn server_errors_are_catchable_m_errors() {
     let srv = start(Method::CachingFast, true);
@@ -1604,4 +1676,119 @@ fn real_server_opt_in() {
     open(Some("DROP TABLE bicraft_live_types; SELECT 1 AS ok"))
         .fetch(&RemoteQuery::default(), 1)
         .unwrap();
+}
+
+/// An ODBC connection string naming MySQL Connector/ODBC's driver runs through the connector: `Odbc.DataSource`
+/// is the database's navigation table, navigated and folded as `MySQL.Database`'s, and `Odbc.Query` runs
+/// the statement as `Value.NativeQuery` would.
+#[test]
+fn odbc_connection_strings_of_mysql_connector_odbc_run_through_the_connector() {
+    let srv = start(Method::CachingFast, true);
+    let c = connector(USER, PASSWORD);
+    let server = srv.server();
+    let (host, port) = server.rsplit_once(':').unwrap();
+    let cs = format!(
+        "Driver={{MySQL ODBC 26.10 Driver}};SERVER={host};Port={port};Database=shop;SSLMode=REQUIRED;Description=x"
+    );
+    let m = format!("Table.RemoveColumns(Odbc.DataSource(\"{cs}\"), {{\"Data\"}})");
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    let names: Vec<&str> = t.columns().iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Name", "Schema", "Item", "Kind"]);
+    assert_eq!(col(&t, "Name")[0], CellValue::Text("shop.orders".into()));
+    let m = format!(
+        "let\n    Source = Odbc.DataSource(\"{cs}\"),\n    \
+         T = Source{{[Schema=\"shop\",Item=\"orders\"]}}[Data],\n    \
+         Rows = Table.SelectRows(T, each [qty] >= 2 and [day] >= #date(2026, 1, 1) and [id] <> 5),\n    \
+         Cols = Table.SelectColumns(Rows, {{\"id\", \"qty\"}}),\n    \
+         Sorted = Table.Sort(Cols, {{{{\"id\", Order.Ascending}}}}),\n    \
+         Resorted = Table.Sort(Sorted, {{\"qty\", Order.Descending}}),\n    \
+         Top = Table.FirstN(Resorted, 2)\nin\n    Top"
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "id"), [CellValue::Int(1)]);
+    assert_eq!(srv.seen().queries.last().unwrap(), FOLDED);
+    let q = NATIVE;
+    let t = load_m_with(&format!("Odbc.Query(\"{cs}\", \"{q}\")"), &options(&c)).unwrap();
+    assert_eq!(col(&t, "n"), [CellValue::Int(42)]);
+    let native = load_m_with(
+        &format!("Value.NativeQuery(MySQL.Database(\"{server}\", \"shop\"), \"{q}\")"),
+        &options(&c),
+    )
+    .unwrap();
+    assert_eq!(t.columns().len(), native.columns().len());
+    // a password in the connection string is refused, never shown
+    let e = load_m_with(&format!("Odbc.DataSource(\"{cs};PWD=Hunter2\")"), &options(&c)).unwrap_err();
+    assert!(
+        e.to_string().contains("credential") && !e.to_string().contains("Hunter2"),
+        "{e}"
+    );
+}
+
+/// An ODBC connection string naming MariaDB Connector/ODBC's driver runs through the MariaDB
+/// connector: `Odbc.DataSource` is `MariaDB.Contents(server, database)`'s navigation table, its
+/// tables found by `Name` and `Kind` and folded, and `Odbc.Query` runs the statement as
+/// `Value.NativeQuery` would; a password in the string is refused, never shown.
+#[test]
+fn odbc_connection_strings_of_mariadb_connector_odbc_run_through_the_connector() {
+    let shop_only = |q: &str| {
+        if q != sql::OBJECTS_ONE {
+            return answer(q);
+        }
+        let c = |n: &str| Col::new(n, field::VAR_STRING);
+        Reply::rows(
+            &[c("TABLE_SCHEMA"), c("TABLE_NAME"), c("TABLE_TYPE")],
+            &[
+                &[Some("shop"), Some("orders"), Some("BASE TABLE")],
+                &[Some("shop"), Some("recent"), Some("VIEW")],
+            ],
+        )
+    };
+    let srv = fake::start(Script {
+        method: Method::Native,
+        mariadb: true,
+        ..Script::new(USER, PASSWORD, Arc::new(shop_only))
+    })
+    .unwrap();
+    let (u, p) = (USER.to_string(), PASSWORD.to_string());
+    let c = Arc::new(MySqlConnector::mariadb(
+        Arc::new(move |_: &str| {
+            Ok(Credential {
+                user: u.clone(),
+                password: Password::new(&p),
+            })
+        }),
+        trusted(),
+    ));
+    let o = options(&c);
+    let server = srv.server();
+    let (host, port) = server.rsplit_once(':').unwrap();
+    let cs = format!("Driver={{MariaDB ODBC 3.1 Driver}};SERVER={host};Port={port};DB=shop;ForceTLS=1");
+    let text = |s: &str| CellValue::Text(s.into());
+    let t = load_m_with(
+        &format!("Table.RemoveColumns(Odbc.DataSource(\"{cs}\"), {{\"Data\"}})"),
+        &o,
+    )
+    .unwrap();
+    assert_eq!(col(&t, "Name"), [text("orders"), text("recent")]);
+    let m = format!(
+        "let\n    Source = Odbc.DataSource(\"{cs}\"),\n    orders = Source{{[Name=\"orders\",Kind=\"Table\"]}}[Data],\n    \
+         Rows = Table.SelectRows(orders, each [qty] >= 2 and [day] >= #date(2026, 1, 1) and [id] <> 5),\n    \
+         Cols = Table.SelectColumns(Rows, {{\"id\", \"qty\"}}),\n    \
+         Sorted = Table.Sort(Cols, {{{{\"qty\", Order.Descending}}, {{\"id\", Order.Ascending}}}}),\n    \
+         Top = Table.FirstN(Sorted, 2)\nin\n    Top"
+    );
+    let t = load_m_with(&m, &o).unwrap();
+    assert_eq!(col(&t, "id"), [CellValue::Int(1)]);
+    assert_eq!(srv.seen().queries.last().unwrap(), FOLDED);
+    let t = load_m_with(&format!("Odbc.Query(\"{cs}\", \"{NATIVE}\")"), &o).unwrap();
+    assert_eq!(col(&t, "n"), [CellValue::Int(42)]);
+    // no database to run a statement in; a password in the string, refused and never shown
+    let bare = format!("Driver={{MariaDB ODBC 3.1 Driver}};SERVER={host};Port={port}");
+    let e = load_m_with(&format!("Odbc.Query(\"{bare}\", \"{NATIVE}\")"), &o).unwrap_err();
+    assert!(e.to_string().contains("names no database"), "{e}");
+    let e = load_m_with(&format!("Odbc.DataSource(\"{cs};PWD=Hunter2\")"), &o).unwrap_err();
+    assert!(
+        e.to_string().contains("credential") && !e.to_string().contains("Hunter2"),
+        "{e}"
+    );
 }

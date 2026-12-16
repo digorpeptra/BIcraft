@@ -21,6 +21,8 @@ mod decomp;
 mod decomp_tests;
 mod expand;
 mod fluent2;
+mod fluent2_checks;
+mod fluent2_parts;
 mod grids;
 mod interactions;
 mod interactions_collect;
@@ -31,6 +33,9 @@ mod layout_oracle;
 mod metadata_edits;
 mod parts;
 mod pyjson;
+mod rendertest;
+#[cfg(test)]
+mod rendertest_tests;
 mod settle;
 mod slicers;
 mod states;
@@ -60,6 +65,9 @@ usage: cargo xtask oracle-gen <set> ARGS   (tools/render-oracle/README.md)
   viscalc OUT.pbix CMDS.json LAYOUT.json visual-calculation resets, axes and hidden fields
   settle OUT.pbip CMDS.json LAYOUT.json  visual-calculation sorts, row limit, lookups; constants
   fluent2 OUT.pbix CMDS.json LAYOUT.json Desktop's new-report base theme named without its file
+  fluentparts DIR [patch]                line types, tables, list slicers, a text sort (G146, G53)
+  fluentchecks DIR [patch]               title-off subtitles, line widths, Filter button, single select,
+                                         DAX text comparisons (G146, G53)
   parts DIR [patch]                      pie / donut / gauge / cards / KPI / funnel / treemap
   slicers DIR [patch]                    every slicer mode
   expand DIR [patch]                     expanded matrices, per-level subtotals (set `expand`)
@@ -68,6 +76,7 @@ usage: cargo xtask oracle-gen <set> ARGS   (tools/render-oracle/README.md)
   interactions DIR [patch | collect [OUT]]
                                          interaction oracle (docs/interaction-oracle.md)
   decomp DIR [patch | collect [OUT]]     decomposition tree oracle (docs/render.md)
+  rendertest DIR [canon]                 the render test report (docs/render.md, G146)
 ";
 
 /// `cargo xtask oracle-gen`.
@@ -80,6 +89,10 @@ pub fn cmd_gen(args: &[String]) -> Result<(), String> {
         ["viscalc", out, cmds, layout] => viscalc::run(out, Path::new(cmds), Path::new(layout)),
         ["settle", out, cmds, layout] => settle::run(out, Path::new(cmds), Path::new(layout)),
         ["fluent2", out, cmds, layout] => fluent2::run(out, Path::new(cmds), Path::new(layout)),
+        ["fluentparts", dir] => fluent2_parts::run(dir, false),
+        ["fluentparts", dir, "patch"] => fluent2_parts::run(dir, true),
+        ["fluentchecks", dir] => fluent2_checks::run(dir, false),
+        ["fluentchecks", dir, "patch"] => fluent2_checks::run(dir, true),
         ["parts", dir] => parts::run(dir, false),
         ["parts", dir, "patch"] => parts::run(dir, true),
         ["expand", dir] => expand::run(dir, false),
@@ -93,6 +106,8 @@ pub fn cmd_gen(args: &[String]) -> Result<(), String> {
         ["states", dir, "check", cap] => states::check(dir, Path::new(cap)),
         ["interactions", rest @ ..] => interactions::cmd(rest),
         ["decomp", rest @ ..] => decomp::cmd(rest),
+        ["rendertest", dir] => rendertest::run(dir, false),
+        ["rendertest", dir, "canon"] => rendertest::run(dir, true),
         _ => Err(GEN_USAGE.into()),
     }
 }

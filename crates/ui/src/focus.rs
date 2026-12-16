@@ -438,7 +438,7 @@ pub fn menu(app: &mut App, ui: &mut Ui, visual: &str) {
     let fields = sort_fields(&v);
     if sortable_type(&ty) && !fields.is_empty() {
         // a reader sorts the view only (view.interact sort); an editor sorts the report
-        let reader = app.access.as_deref() == Some("reader");
+        let reader = app.reads_only();
         // (reader actions go through App::interact, as focus mode and Spotlight do)
         let st = if reader {
             Ok(())

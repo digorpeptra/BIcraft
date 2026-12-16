@@ -25,6 +25,27 @@ pub const APP_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 's
      style-src 'unsafe-inline'; img-src data: 'self'; connect-src 'self'; base-uri 'none'; \
      form-action 'none'; frame-ancestors 'none'";
 
+/// The embed page's `Content-Security-Policy` (docs/embedding.md): the app page's, with
+/// `frame-ancestors` naming `origins` (the server's `--embed-origin` list, already checked), or
+/// `'none'` without any. A source with anything but the characters of an origin is left out.
+pub fn embed_content_security_policy(origins: &[String]) -> String {
+    let allowed: Vec<&str> = origins
+        .iter()
+        .map(String::as_str)
+        .filter(|o| {
+            o.contains("://")
+                && o.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-.:/[]".contains(&b))
+        })
+        .collect();
+    let ancestors = if allowed.is_empty() {
+        "'none'".to_string()
+    } else {
+        allowed.join(" ")
+    };
+    APP_CONTENT_SECURITY_POLICY.replace("frame-ancestors 'none'", &format!("frame-ancestors {ancestors}"))
+}
+
 /// The answer of an app route in a build without the app.
 pub const NOT_BUNDLED: &str = "This bicraft was built without the browser app. Build it with \
      `cargo xtask webui`, then build bicraft with BICRAFT_WEBUI_DIR set (docs/webui.md); the HTML \
@@ -201,21 +222,37 @@ pub fn write_not_bundled(stream: &mut impl Write) -> io::Result<()> {
         stream,
         Status::NotFound,
         "text/plain; charset=utf-8",
-        &[("Cache-Control", "no-store")],
+        &[
+            ("Cache-Control", "no-store"),
+            ("Content-Security-Policy", APP_CONTENT_SECURITY_POLICY),
+        ],
         NOT_BUNDLED.as_bytes(),
     )
 }
 
 /// Writes the app page.
 pub fn write_page(stream: &mut impl Write, page: &str) -> io::Result<()> {
+    write_page_with_policy(stream, page, APP_CONTENT_SECURITY_POLICY)
+}
+
+/// Writes the app page under the policy `csp` (the embed page's,
+/// [`embed_content_security_policy`]); in a build without the app, the answer of
+/// [`write_not_bundled`] under the same policy.
+pub fn write_page_with_policy(stream: &mut impl Write, page: &str, csp: &str) -> io::Result<()> {
+    if !BUNDLED {
+        return write_response(
+            stream,
+            Status::NotFound,
+            "text/plain; charset=utf-8",
+            &[("Cache-Control", "no-store"), ("Content-Security-Policy", csp)],
+            NOT_BUNDLED.as_bytes(),
+        );
+    }
     write_response(
         stream,
         Status::Ok,
         "text/html; charset=utf-8",
-        &[
-            ("Cache-Control", "no-store"),
-            ("Content-Security-Policy", APP_CONTENT_SECURITY_POLICY),
-        ],
+        &[("Cache-Control", "no-store"), ("Content-Security-Policy", csp)],
         page.as_bytes(),
     )
 }
@@ -258,6 +295,21 @@ mod tests {
         // the CSP allows exactly what the page loads
         assert!(APP_CONTENT_SECURITY_POLICY.contains("script-src 'self' 'wasm-unsafe-eval';"));
         assert!(!APP_CONTENT_SECURITY_POLICY.contains("script-src 'self' 'unsafe-inline'"));
+    }
+
+    #[test]
+    fn the_embed_policy_names_only_the_allowed_origins() {
+        assert_eq!(embed_content_security_policy(&[]), APP_CONTENT_SECURITY_POLICY);
+        let two =
+            embed_content_security_policy(&["https://a.example.com".into(), "http://localhost:8080".into()]);
+        assert!(two.ends_with("frame-ancestors https://a.example.com http://localhost:8080"));
+        assert_eq!(
+            two.replace("https://a.example.com http://localhost:8080", "'none'"),
+            APP_CONTENT_SECURITY_POLICY
+        );
+        // a source that is not an origin never reaches the header
+        let bad = embed_content_security_policy(&["https://a.example.com; script-src *".into(), "*".into()]);
+        assert_eq!(bad, APP_CONTENT_SECURITY_POLICY);
     }
 
     #[test]

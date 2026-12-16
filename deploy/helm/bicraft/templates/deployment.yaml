@@ -312,6 +312,18 @@ spec:
                   name: {{ .Values.viewer.control.existingSecret }}
                   key: {{ .Values.viewer.control.key }}
             {{- end }}
+            {{- if .Values.viewer.enabled }}
+            {{- with .Values.viewer.embed.origins }}
+            # the origins that may frame the embed page (docs/embedding.md)
+            - name: BICRAFT_EMBED_ORIGINS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- if .Values.viewer.embed.existingSecret }}
+            # the embed tokens' signing secret, as a file (never in the environment)
+            - name: BICRAFT_EMBED_SECRET_FILE
+              value: /etc/bicraft/embed/secret
+            {{- end }}
+            {{- end }}
             {{- if .Values.databricks.enabled }}
             - name: BICRAFT_DATABRICKS_TOKEN
               valueFrom:
@@ -412,6 +424,11 @@ spec:
               mountPath: /etc/bicraft/auth
               readOnly: true
             {{- end }}
+            {{- if and .Values.viewer.enabled .Values.viewer.embed.existingSecret }}
+            - name: embed-secret
+              mountPath: /etc/bicraft/embed
+              readOnly: true
+            {{- end }}
             {{- if .Values.tls.secretName }}
             - name: tls
               mountPath: /etc/bicraft/tls
@@ -455,6 +472,14 @@ spec:
             items:
               - key: {{ ternary .Values.auth.config.key "auth.json" (ne .Values.auth.config.existingSecret "") }}
                 path: auth.json
+        {{- end }}
+        {{- if and .Values.viewer.enabled .Values.viewer.embed.existingSecret }}
+        - name: embed-secret
+          secret:
+            secretName: {{ .Values.viewer.embed.existingSecret }}
+            items:
+              - key: {{ .Values.viewer.embed.key }}
+                path: secret
         {{- end }}
         {{- if .Values.tls.secretName }}
         - name: tls

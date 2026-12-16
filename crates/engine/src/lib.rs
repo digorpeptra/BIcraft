@@ -19,7 +19,10 @@
 )]
 
 mod about;
+mod activedirectory;
 mod aggs_derive;
+mod amazonathena;
+mod amazons3;
 mod analyze;
 mod auto_date;
 mod azstorage;
@@ -47,6 +50,7 @@ mod command_ui;
 mod commands;
 mod convert;
 mod copilot;
+mod cosmosdb;
 mod custom_visuals;
 mod datasrc;
 mod date_table;
@@ -55,6 +59,7 @@ mod dax_define;
 mod dax_queries;
 mod dax_rename;
 mod db2;
+mod deltasharing;
 mod desktop_defaults;
 mod desktop_open;
 mod diagram_layout;
@@ -66,12 +71,15 @@ mod envprofile;
 mod exasol;
 mod export_data;
 mod export_pdf;
+mod fhir;
 mod field_param_queries;
 mod filter_edit;
 mod filter_pane_format;
 mod filter_relative;
 mod format_painter;
 mod get_data;
+mod google_analytics;
+mod google_sheets;
 mod groups;
 mod hana;
 mod hierarchy;
@@ -94,8 +102,11 @@ mod model_get;
 mod model_props;
 mod mquery;
 mod mysql;
+mod netezza;
 mod obs;
+mod opensearch;
 mod optimize;
+mod oracle;
 mod param_values;
 mod parameters;
 mod params;
@@ -150,11 +161,13 @@ mod report_lint;
 mod report_measures;
 mod report_repair;
 mod report_settings;
+mod resourcegraph;
 mod rich;
 mod role_manage;
 mod role_metadata;
 mod role_permission;
 mod roles;
+mod salesforce;
 mod sandbox;
 mod save;
 mod scripting;
@@ -202,6 +215,7 @@ mod vpax;
 pub mod watch;
 mod webdata;
 mod workbook_import;
+mod xmla;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -214,31 +228,50 @@ use serde::Serialize;
 use serde_json::Value;
 
 pub use about::licenses_text;
+pub use activedirectory::ActiveDirectoryCredentials;
+pub use amazonathena::AmazonAthenaCredentials;
+pub use amazons3::AmazonS3Credentials;
 pub use azstorage::AzStorageCredentials;
+pub use bicraft_amazons3::Settings as AmazonS3Settings;
+pub use bicraft_athena::Settings as AmazonAthenaSettings;
 pub use bicraft_azstorage::Settings as AzStorageSettings;
 pub use bicraft_bigquery::{Settings as BigQuerySettings, Token as BigQueryToken};
 pub use bicraft_clickhouse::{
     Credential as ClickHouseCredential, Password as ClickHousePassword, Settings as ClickHouseSettings,
 };
+pub use bicraft_cosmosdb::Settings as CosmosDbSettings;
 pub use bicraft_databricks::Token as DatabricksToken;
 pub use bicraft_db2::{Credential as Db2Credential, Password as Db2Password, Settings as Db2Settings};
+pub use bicraft_deltasharing::Settings as DeltaSharingSettings;
 pub use bicraft_exasol::{
     Credential as ExasolCredential, Password as ExasolPassword, Settings as ExasolSettings,
 };
+pub use bicraft_fhir::Settings as FhirSettings;
 pub use bicraft_hana::{Credential as HanaCredential, Password as HanaPassword, Settings as HanaSettings};
 pub use bicraft_hive::{Credential as HiveCredential, Password as HivePassword, Settings as HiveSettings};
 pub use bicraft_kusto::{Settings as KustoSettings, Token as KustoToken};
+pub use bicraft_ldap::{
+    Credential as ActiveDirectoryCredential, Password as ActiveDirectoryPassword,
+    Settings as ActiveDirectorySettings,
+};
 pub use bicraft_mysql::{
     Credential as MySqlCredential, Password as MySqlPassword, Settings as MySqlSettings,
+};
+pub use bicraft_opensearch::Settings as OpenSearchSettings;
+pub use bicraft_oracle::{
+    Credential as OracleCredential, Password as OraclePassword, Settings as OracleSettings,
 };
 pub use bicraft_postgres::{Credential as PgCredential, Password as PgPassword, Settings as PgSettings};
 pub use bicraft_report;
 pub use bicraft_report::Report;
+pub use bicraft_resourcegraph::{Settings as ResourceGraphSettings, Token as ResourceGraphToken};
+pub use bicraft_salesforce::{Settings as SalesforceSettings, Token as SalesforceToken};
 pub use bicraft_snowflake::{Token as SnowflakeToken, token_from_env as snowflake_token_from_env};
 pub use bicraft_sqlserver::{Credential as SqlCredential, Password as SqlPassword, Settings as SqlSettings};
 pub use bicraft_trino::{
     Credential as StarburstCredential, Password as StarburstPassword, Settings as StarburstSettings,
 };
+pub use bicraft_xmla::{Credential as XmlaCredential, Secret as XmlaSecret, Settings as XmlaSettings};
 pub use bigquery::BigQueryCredentials;
 pub use call_scope::{ServedRoles, ServedScope, served_now, served_roles};
 pub use clickhouse::ClickHouseCredentials;
@@ -246,13 +279,18 @@ pub use clock::{LocalClock, MAX_OFFSET_MINUTES, OffsetFn, local_clock, set_local
 pub use cloud_tokens::CloudTokens;
 pub use command_ui::{At, Caller, Kind, Menu, Need, Obj, Param, Place, Tab, UI_SHORTCUTS};
 pub use commands::COMMANDS;
+pub use cosmosdb::CosmosDbCredentials;
 pub use db2::Db2Credentials;
+pub use deltasharing::DeltaSharingTokens;
 pub use desktop_open::{DESKTOP_EXTENSIONS, DesktopTarget, ExternalOpener, Opener, open_with_default_app};
 pub use exasol::ExasolCredentials;
 pub use export_data::{
     MAX_EXPORT_RETURN_BYTES, ROLES_HIDE_EXPORT, VIEW_CONVERT, VIEW_EXPORTS, VIEW_REDACT, ViewExport,
     is_view_export, view_export_request,
 };
+pub use fhir::FhirTokens;
+pub use google_analytics::GoogleAnalyticsCredentials;
+pub use google_sheets::GoogleSheetsCredentials;
 pub use hana::HanaCredentials;
 pub use history::{DEFAULT_MAX_BYTES, DEFAULT_MAX_STEPS, HistoryLimits};
 pub use hive::HiveCredentials;
@@ -260,23 +298,29 @@ pub use images::SnapshotAsset;
 pub use interact::{Interactions, ViewAs};
 pub use kusto::KustoTokens;
 pub use mysql::MySqlCredentials;
+pub use netezza::NetezzaCredentials;
 pub use obs::{EngineGauges, SecuredGauge, engine_gauges};
+pub use opensearch::OpenSearchCredentials;
+pub use oracle::OracleCredentials;
 pub use postgres::{PgCredentials, VerticaCredentials};
 pub use recovery::{
     DEFAULT_MAX_JOURNAL_BYTES, PendingEdits, RECOVERY_DIR_ENV, RecoveryConfig, Replay, recovery_held,
     recovery_offers,
 };
-pub use refresh::{SNAPSHOT_FILE, SnowflakeTokenSource, TokenSource, token_from_env};
+pub use refresh::{CONNECTORS, SNAPSHOT_FILE, SnowflakeTokenSource, TokenSource, token_from_env};
+pub use resourcegraph::ResourceGraphTokens;
+pub use salesforce::SalesforceTokens;
 pub use sandbox::{
     Access, Effect, PathKind, PathParam, Refusal, SERVER_NETWORK_ENV, SERVER_ROOT_ENV, ServerConfig,
     ServerPolicy, server_policy,
 };
 pub use shared::{SharedFn, runs_shared, shared_fn};
 pub use snapshot::{SNAPSHOT_VERSION, SnapshotLimits, SnapshotStamp};
-pub use source_settings::{PrivacyLevel, UserPrivacy};
+pub use source_settings::{PRIVACY_KINDS, PrivacyLevel, UserPrivacy};
 pub use sqlserver::SqlCredentials;
 pub use starburst::StarburstCredentials;
 pub use ui_lang::{SUPPORTED_LANGUAGES, UiLanguage};
+pub use xmla::XmlaCredentials;
 
 /// What `file.open` loaded.
 #[derive(Debug, Clone)]
@@ -448,6 +492,18 @@ pub struct Session {
     /// How the BigQuery connector reaches the API; `None` (the default):
     /// [`BigQuerySettings::from_env`] (`BICRAFT_BIGQUERY_API_ROOT`).
     pub bigquery_settings: Option<BigQuerySettings>,
+    /// The Google Sheets access token of this session (`source.credentials {kind:
+    /// googlesheets}`, `google_sheets.rs`): in memory only, never saved, journaled or returned.
+    pub google_sheets_credentials: GoogleSheetsCredentials,
+    /// The Google Drive API root the Google Sheets connector exports through; `None` (the
+    /// default): `BICRAFT_GOOGLE_SHEETS_API_ROOT`, else Google's.
+    pub google_sheets_api_root: Option<String>,
+    /// The Google Analytics access token of this session (`source.credentials {kind:
+    /// googleanalytics}`, `google_analytics.rs`): in memory only, never saved, journaled or returned.
+    pub google_analytics_credentials: GoogleAnalyticsCredentials,
+    /// The Admin and Data API roots the Google Analytics connector reads; `None` (the default):
+    /// `BICRAFT_GOOGLE_ANALYTICS_ADMIN_ROOT` and `_DATA_ROOT`, else Google's.
+    pub google_analytics_roots: Option<(String, String)>,
     /// Access tokens of Azure Data Explorer clusters for this session (`source.credentials {kind:
     /// kusto}`, `kusto.rs`), by cluster: in memory only, never saved, journaled or returned.
     pub kusto_tokens: KustoTokens,
@@ -455,6 +511,21 @@ pub struct Session {
     /// [`KustoSettings::from_env`] (`BICRAFT_KUSTO_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`,
     /// `_ENCRYPT`).
     pub kusto_settings: Option<KustoSettings>,
+    /// Credentials of Analysis Services endpoints for this session (`source.credentials {kind:
+    /// analysisservices}`, `xmla.rs`), by endpoint URL: in memory only, never saved, journaled or
+    /// returned.
+    pub xmla_credentials: XmlaCredentials,
+    /// How the Analysis Services connector connects; `None` (the default):
+    /// [`XmlaSettings::from_env`] (`BICRAFT_ANALYSISSERVICES_CA_FILE`,
+    /// `_TRUST_SERVER_CERTIFICATE`).
+    pub xmla_settings: Option<XmlaSettings>,
+    /// Access tokens of Salesforce orgs for this session (`source.credentials {kind:
+    /// salesforce}`, `salesforce.rs`), by login URL: in memory only, never saved, journaled or
+    /// returned.
+    pub salesforce_tokens: SalesforceTokens,
+    /// How the Salesforce connector reaches the API; `None` (the default):
+    /// [`SalesforceSettings::default`].
+    pub salesforce_settings: Option<SalesforceSettings>,
     /// Credentials of Azure Storage accounts for this session (`source.credentials {kind:
     /// azurestorage}`, `azstorage.rs`), by account: in memory only, never saved, journaled or
     /// returned.
@@ -463,12 +534,88 @@ pub struct Session {
     /// [`AzStorageSettings::from_env`] (`BICRAFT_AZURE_STORAGE_CA_FILE`,
     /// `_TRUST_SERVER_CERTIFICATE`, `_ENCRYPT`).
     pub azstorage_settings: Option<AzStorageSettings>,
+    /// Keys of Azure Cosmos DB accounts for this session (`source.credentials {kind: cosmosdb}`,
+    /// `cosmosdb.rs`), by account: in memory only, never saved, journaled or returned.
+    pub cosmosdb_credentials: CosmosDbCredentials,
+    /// How the Azure Cosmos DB connector connects; `None` (the default):
+    /// [`CosmosDbSettings::from_env`] (`BICRAFT_COSMOSDB_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`,
+    /// `_ENCRYPT`).
+    pub cosmosdb_settings: Option<CosmosDbSettings>,
+    /// Credentials of Active Directory forests for this session (`source.credentials {kind:
+    /// activedirectory}`, `activedirectory.rs`), by the domain the queries name: in memory only,
+    /// never saved, journaled or returned.
+    pub activedirectory_credentials: ActiveDirectoryCredentials,
+    /// How the Active Directory connector connects; `None` (the default):
+    /// [`ActiveDirectorySettings::from_env`] (`BICRAFT_ACTIVEDIRECTORY_SECURITY`, `_CA_FILE`,
+    /// `_TRUST_SERVER_CERTIFICATE`, `_SERVERS`).
+    pub activedirectory_settings: Option<ActiveDirectorySettings>,
+    /// The access token for Azure Resource Graph entered for this session
+    /// (`source.credentials {kind: resourcegraph}`, `resourcegraph.rs`): in memory only, never
+    /// saved, journaled or returned.
+    pub resourcegraph_tokens: ResourceGraphTokens,
+    /// How the Azure Resource Graph connector connects; `None` (the default):
+    /// [`ResourceGraphSettings::from_env`] (`BICRAFT_RESOURCE_GRAPH_ENDPOINT`, `_CA_FILE`,
+    /// `_TRUST_SERVER_CERTIFICATE`, `_ENCRYPT`).
+    pub resourcegraph_settings: Option<ResourceGraphSettings>,
+    /// Access keys of Amazon S3 sources for this session (`source.credentials {kind: amazons3}`,
+    /// `amazons3.rs`), by bucket URL: in memory only, never saved, journaled or returned.
+    pub amazons3_credentials: AmazonS3Credentials,
+    /// How the Amazon S3 connector connects; `None` (the default): [`AmazonS3Settings::from_env`]
+    /// (`BICRAFT_AMAZON_S3_ENDPOINT`, `_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`, `_ENCRYPT`).
+    pub amazons3_settings: Option<AmazonS3Settings>,
+    /// Access keys of Amazon Athena DSNs for this session (`source.credentials {kind:
+    /// amazonathena}`, `amazonathena.rs`), by DSN: in memory only, never saved, journaled or
+    /// returned.
+    pub amazonathena_credentials: AmazonAthenaCredentials,
+    /// How the Amazon Athena connector connects; `None` (the default):
+    /// [`AmazonAthenaSettings::from_env`] (`BICRAFT_AMAZON_ATHENA_ODBC_INI`, `_CA_FILE`,
+    /// `_TRUST_SERVER_CERTIFICATE`, `_ENCRYPT`).
+    pub amazonathena_settings: Option<AmazonAthenaSettings>,
+    /// Bearer tokens of Delta Sharing servers for this session (`source.credentials {kind:
+    /// deltasharing}`, `deltasharing.rs`), by server URL: in memory only, never saved, journaled or
+    /// returned.
+    pub deltasharing_tokens: DeltaSharingTokens,
+    /// How the Delta Sharing connector connects; `None` (the default):
+    /// [`DeltaSharingSettings::from_env`] (`BICRAFT_DELTA_SHARING_CA_FILE`,
+    /// `_TRUST_SERVER_CERTIFICATE`, `_ENCRYPT`).
+    pub deltasharing_settings: Option<DeltaSharingSettings>,
+    /// Organizational account tokens of FHIR servers for this session (`source.credentials {kind:
+    /// fhir}`, `fhir.rs`), by base URL: in memory only, never saved, journaled or returned; a
+    /// server without one is read anonymously.
+    pub fhir_tokens: FhirTokens,
+    /// How the FHIR connector connects; `None` (the default): [`FhirSettings::from_env`]
+    /// (`BICRAFT_FHIR_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`, `_ENCRYPT`).
+    pub fhir_settings: Option<FhirSettings>,
+    /// Credentials of OpenSearch clusters for this session (`source.credentials {kind:
+    /// opensearch}`, `opensearch.rs`), by host: in memory only, never saved, journaled or returned.
+    pub opensearch_credentials: OpenSearchCredentials,
+    /// How the OpenSearch connector connects; `None` (the default): [`OpenSearchSettings::from_env`]
+    /// (`BICRAFT_OPENSEARCH_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`).
+    pub opensearch_settings: Option<OpenSearchSettings>,
+    /// Credentials of Elasticsearch clusters for this session (`source.credentials {kind:
+    /// elasticsearch}`, `opensearch.rs`), by host: in memory only, never saved, journaled or
+    /// returned.
+    pub elasticsearch_credentials: OpenSearchCredentials,
+    /// How the Elasticsearch connector connects; `None` (the default):
+    /// `OpenSearchSettings::elasticsearch_from_env` (`BICRAFT_ELASTICSEARCH_CA_FILE`,
+    /// `_TRUST_SERVER_CERTIFICATE`).
+    pub elasticsearch_settings: Option<OpenSearchSettings>,
     /// Credentials of Exasol sources for this session (`source.credentials {kind: exasol}`,
     /// `exasol.rs`): in memory only, never saved, journaled or returned.
     pub exasol_credentials: ExasolCredentials,
     /// How the Exasol connector connects; `None` (the default): [`ExasolSettings::from_env`]
     /// (`BICRAFT_EXASOL_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`).
     pub exasol_settings: Option<ExasolSettings>,
+    /// Credentials of IBM Netezza sources for this session (`source.credentials {kind:
+    /// netezza}`, `netezza.rs`): in memory only, never saved, journaled or returned. The
+    /// connector takes `pg_settings`.
+    pub netezza_credentials: NetezzaCredentials,
+    /// Credentials of Oracle sources for this session (`source.credentials {kind: oracle}`,
+    /// `oracle.rs`): in memory only, never saved, journaled or returned.
+    pub oracle_credentials: OracleCredentials,
+    /// How the Oracle connector connects; `None` (the default): [`OracleSettings::from_env`]
+    /// (`BICRAFT_ORACLE_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`).
+    pub oracle_settings: Option<OracleSettings>,
     /// Credentials of Starburst sources for this session (`source.credentials {kind:
     /// starburst}`, `starburst.rs`), by host: in memory only, never saved, journaled or
     /// returned.

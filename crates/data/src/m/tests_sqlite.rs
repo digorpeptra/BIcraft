@@ -169,17 +169,44 @@ fn committed_frames_of_the_wal_are_read() {
 #[test]
 fn other_drivers_and_bad_files_are_refused() {
     let (dir, opts, path) = setup("mq-sqlite-bad");
-    // any other driver, or a DSN, reads a database BIcraft never opens
-    for c in [
-        "\"dsn=Shop\"",
-        "\"driver={SQL Server};server=x;database=y\"",
-        "\"driver={Some ODBC Driver};database=shop.db\"",
+    // any other driver, or a DSN, reads a database BIcraft never opens, and says which; a driver
+    // BIcraft stands in for needs its connector allowed
+    for (c, named) in [
+        ("\"dsn=Shop\"", "`Shop`"),
+        (
+            "\"driver={SQL Server};server=x;database=y\"",
+            "allow_connectors: [\"sqlserver\"]",
+        ),
+        (
+            "\"driver={Some ODBC Driver};database=shop.db\"",
+            "`Some ODBC Driver`",
+        ),
     ] {
-        let r = super::load_m_with(&format!("Odbc.DataSource({c})"), &opts);
-        assert!(matches!(r, Err(Error::ExternalSource(_))), "{c}: {r:?}");
-        let r = super::load_m_with(&format!("Odbc.Query({c}, \"select 1\")"), &opts);
-        assert!(matches!(r, Err(Error::ExternalSource(_))), "{c}: {r:?}");
+        for f in [
+            format!("Odbc.DataSource({c})"),
+            format!("Odbc.Query({c}, \"select 1\")"),
+        ] {
+            match super::load_m_with(&f, &opts) {
+                Err(Error::ExternalSource(why)) => assert!(why.contains(named), "{f}: {why}"),
+                r => panic!("{f}: {r:?}"),
+            }
+        }
     }
+    // a password in the connection string is refused before any connector, never shown
+    let r = super::load_m_with(
+        "Odbc.DataSource(\"driver={PostgreSQL ANSI};server=x;database=y;pwd={Hunter2}\")",
+        &opts,
+    );
+    assert!(
+        matches!(&r, Err(Error::UnsupportedSource(why)) if !why.contains("Hunter2")),
+        "{r:?}"
+    );
+    // a malformed connection string is a catchable error that does not repeat it
+    eq(
+        &opts,
+        "(try Odbc.DataSource(\"driver={SQL Server;pwd=Hunter2\"))[Error][Message]",
+        "\"the braced value of attribute 1 of the ODBC connection string is not closed.\"",
+    );
     // a missing file, a file that is not SQLite, a file outside the roots
     let missing = conn(&dir.join("missing.db"));
     eq(

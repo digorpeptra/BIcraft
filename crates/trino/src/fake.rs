@@ -1,7 +1,9 @@
 //! A scripted Trino coordinator on 127.0.0.1 for tests (feature `fake-server`): it reads each
 //! `POST /v1/statement` as Trino's client protocol does (the SQL in the body, the user in
-//! `X-Trino-User`, the password in a basic `Authorization` header), refuses a wrong sign-in with
-//! HTTP 401, and answers the statement in pages: a first page with a `nextUri` and no rows (the
+//! `X-Trino-User`, the password in a basic `Authorization` header, or an access token in a bearer
+//! one, which then names the user), refuses a wrong sign-in with HTTP 401, answers `SET ROLE r`
+//! at once with `X-Trino-Set-Role` (its own value, `system=ROLE{r}`), notes the `X-Trino-Role` of
+//! each request, and answers the statement in pages: a first page with a `nextUri` and no rows (the
 //! query queued), then the pages of what the script gives, each followed with a `GET` on its
 //! `nextUri`: rows a few at a time, a failed query's `error`, pages that never end (with or
 //! without rows), a page sent one byte at a time, a `nextUri` on another host, a `503` before
@@ -70,11 +72,13 @@ impl Reply {
 /// Answers a statement.
 pub type Answer = Arc<dyn Fn(&str) -> Reply + Send + Sync>;
 
-/// The server's user, its password (empty: no password asked) and its answers.
+/// The server's user, its password (empty: no password asked), the access token it also
+/// accepts (none: basic authentication only) and its answers.
 #[derive(Clone)]
 pub struct Script {
     pub user: String,
     pub password: String,
+    pub token: Option<String>,
     pub answer: Answer,
 }
 
@@ -83,6 +87,7 @@ impl Script {
         Self {
             user: user.into(),
             password: password.into(),
+            token: None,
             answer,
         }
     }
@@ -99,8 +104,13 @@ pub struct Request {
     pub catalog: Option<String>,
     /// `X-Trino-Source`.
     pub source: String,
-    /// Whether an `Authorization` header came, and whether it held the right user and password.
+    /// Whether an `Authorization` header came, and whether it held the right user and password
+    /// (or the right bearer token).
     pub authorization: Option<bool>,
+    /// Whether that header was a bearer token.
+    pub bearer: bool,
+    /// `X-Trino-Role`, when sent.
+    pub role: Option<String>,
 }
 
 /// What the server saw.
@@ -201,17 +211,22 @@ fn serve(conn: TcpStream, script: &Script, state: &Mutex<State>, port: u16) -> s
         let mut body = vec![0; len];
         r.read_exact(&mut body)?;
         let user = header("x-trino-user").unwrap_or_default();
-        let authorization = header("authorization").map(|a| {
-            let want = format!("{}:{}", script.user, script.password);
-            a.strip_prefix("Basic ")
-                .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
-                .is_some_and(|b| b == want.as_bytes())
+        let bearer = header("authorization").is_some_and(|a| a.starts_with("Bearer "));
+        let authorization = header("authorization").map(|a| match a.strip_prefix("Bearer ") {
+            Some(t) => script.token.as_deref() == Some(t),
+            None => {
+                let want = format!("{}:{}", script.user, script.password);
+                a.strip_prefix("Basic ")
+                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                    .is_some_and(|b| b == want.as_bytes())
+            }
         });
-        let ok = user == script.user
-            && match authorization {
-                Some(good) => good,
-                None => script.password.is_empty(),
-            };
+        // a bearer token names the user itself
+        let ok = match (bearer, authorization) {
+            (true, good) => good == Some(true),
+            (false, Some(good)) => good && user == script.user,
+            (false, None) => user == script.user && script.password.is_empty(),
+        };
         lock(state).seen.requests.push(Request {
             method: method.clone(),
             target: target.clone(),
@@ -219,6 +234,8 @@ fn serve(conn: TcpStream, script: &Script, state: &Mutex<State>, port: u16) -> s
             catalog: header("x-trino-catalog"),
             source: header("x-trino-source").unwrap_or_default(),
             authorization,
+            bearer,
+            role: header("x-trino-role"),
         });
         if !ok {
             let text = "Unauthorized";
@@ -227,6 +244,24 @@ fn serve(conn: TcpStream, script: &Script, state: &Mutex<State>, port: u16) -> s
             continue;
         }
         let keep = match method.as_str() {
+            "POST"
+                if target == "/v1/statement" && String::from_utf8_lossy(&body).starts_with("SET ROLE ") =>
+            {
+                let sql = String::from_utf8_lossy(&body).into_owned();
+                let role = sql.trim_start_matches("SET ROLE ").trim_matches('"').to_string();
+                lock(state).seen.queries.push(sql);
+                let page = json!({"id": "role", "stats": {"state": "FINISHED"}, "updateType": "SET ROLE"})
+                    .to_string();
+                let head = head(200, page.len());
+                let head = head.replacen(
+                    "\r\n\r\n",
+                    &format!("\r\nX-Trino-Set-Role: system=ROLE{{{role}}}\r\n\r\n"),
+                    1,
+                );
+                out.write_all(head.as_bytes())?;
+                out.write_all(page.as_bytes())?;
+                true
+            }
             "POST" if target == "/v1/statement" => {
                 let sql = String::from_utf8_lossy(&body).into_owned();
                 let reply = (script.answer)(&sql);

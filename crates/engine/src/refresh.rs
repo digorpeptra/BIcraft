@@ -57,10 +57,23 @@ pub const CONNECTORS: &[&str] = &[
     "saphana",
     "clickhouse",
     "kusto",
+    "analysisservices",
     "azurestorage",
+    "cosmosdb",
+    "resourcegraph",
+    "activedirectory",
+    "amazons3",
+    "amazonathena",
+    "deltasharing",
+    "fhir",
     "exasol",
+    "netezza",
+    "oracle",
     "bigquery",
+    "salesforce",
     "starburst",
+    "opensearch",
+    "elasticsearch",
     "spark",
     "impala",
     "hivellap",
@@ -69,6 +82,8 @@ pub const CONNECTORS: &[&str] = &[
     "odata",
     "sharepoint",
     "hdfs",
+    "googlesheets",
+    "googleanalytics",
     "python",
     "r",
 ];
@@ -81,9 +96,18 @@ pub(crate) fn family_of(function: &str) -> Option<&'static str> {
     Some(match function {
         "DatabricksMultiCloud.Catalogs" | "Databricks.Catalogs" => "databricks",
         "Snowflake.Databases" => "snowflake",
-        "Sql.Database" | "Sql.Databases" | "CommonDataService.Database" => "sqlserver",
-        "PostgreSQL.Database" | "AzurePostgreSQL.Database" | "AmazonRedshift.Database" => "postgresql",
-        "MySQL.Database" | "AzureDatabaseForMySQL.Database" => "mysql",
+        "Sql.Database"
+        | "Sql.Databases"
+        | "CommonDataService.Database"
+        | "Fabric.Warehouse"
+        | "Lakehouse.Contents"
+        | "FabricSql.Contents"
+        | "OneLake.SqlAnalytics" => "sqlserver",
+        "PostgreSQL.Database"
+        | "AzurePostgreSQL.Database"
+        | "AmazonRedshift.Database"
+        | "AzureHorizonDB.Database" => "postgresql",
+        "MySQL.Database" | "AzureDatabaseForMySQL.Database" | "SingleStoreODBC.Contents" => "mysql",
         "MariaDB.Contents" => "mariadb",
         "Vertica.Database" => "vertica",
         "DB2.Database" => "db2",
@@ -93,22 +117,48 @@ pub(crate) fn family_of(function: &str) -> Option<&'static str> {
         "AzureDataExplorer.Contents"
         | "AzureDataExplorer.Databases"
         | "Kusto.Contents"
-        | "Kusto.Databases" => "kusto",
+        | "Kusto.Databases"
+        | "AzureDataExplorer.KqlDatabase" => "kusto",
+        "AnalysisServices.Database" | "AnalysisServices.Databases" => "analysisservices",
         "AzureStorage.Blobs"
         | "AzureStorage.BlobContents"
         | "AzureStorage.DataLake"
-        | "AzureStorage.DataLakeContents" => "azurestorage",
+        | "AzureStorage.DataLakeContents"
+        | "AzureStorage.Tables"
+        | "HdInsight.Containers"
+        | "HdInsight.Contents"
+        | "HdInsight.Files"
+        | "OneLake.Contents" => "azurestorage",
+        "DocumentDB.Contents" | "CosmosDB.Contents" => "cosmosdb",
+        "AzureResourceGraph.Query" => "resourcegraph",
+        "ActiveDirectory.Domains" => "activedirectory",
+        "AmazonS3.Storage" => "amazons3",
+        "AmazonAthena.Databases" => "amazonathena",
+        "DeltaSharing.Contents" => "deltasharing",
+        "Fhir.Contents" => "fhir",
         "Exasol.Database" => "exasol",
+        "Netezza.Database" => "netezza",
+        "Oracle.Database" => "oracle",
         "GoogleBigQuery.Database" => "bigquery",
-        "StarburstPresto.Contents" => "starburst",
+        "Salesforce.Data" | "Salesforce.Reports" => "salesforce",
+        "StarburstPresto.Contents" | "StarburstAad.Contents" => "starburst",
+        "OpenSearchProject.Contents" | "AmazonOpenSearchService.Contents" => "opensearch",
+        "ElasticSearch.Database" => "elasticsearch",
         "ApacheSpark.Tables" => "spark",
         "Impala.Database" => "impala",
         "ApacheHiveLLAP.Database" => "hivellap",
         "AzureHiveLLAP.Database" => "azurehivellap",
         "Web.Contents" => "web",
-        "OData.Feed" | "Cds.Entities" | "Dynamics365BusinessCentral.ApiContentsWithOptions" => "odata",
+        "OData.Feed"
+        | "Cds.Entities"
+        | "Dynamics365BusinessCentral.ApiContentsWithOptions"
+        | "DynamicsNav.Contents"
+        | "Dynamics365BusinessCentralOnPremises.Contents"
+        | "IntuneV2.Contents" => "odata",
         "SharePoint.Files" | "SharePoint.Contents" | "SharePoint.Tables" => "sharepoint",
         "Hdfs.Files" | "Hdfs.Contents" => "hdfs",
+        "GoogleSheets.Contents" => "googlesheets",
+        "GoogleAnalytics.Accounts" => "googleanalytics",
         _ => return None,
     })
 }
@@ -420,10 +470,23 @@ pub(crate) fn connectors(
             "saphana" => out.push(crate::hana::connector(s)?),
             "clickhouse" => out.push(crate::clickhouse::connector(s)?),
             "kusto" => out.push(crate::kusto::connector(s)?),
+            "analysisservices" => out.push(crate::xmla::connector(s)?),
             "azurestorage" => out.push(crate::azstorage::connector(s)?),
+            "cosmosdb" => out.push(crate::cosmosdb::connector(s)?),
+            "activedirectory" => out.push(crate::activedirectory::connector(s)?),
+            "resourcegraph" => out.push(crate::resourcegraph::connector(s)?),
+            "amazons3" => out.push(crate::amazons3::connector(s)?),
+            "amazonathena" => out.push(crate::amazonathena::connector(s)?),
+            "deltasharing" => out.push(crate::deltasharing::connector(s)?),
+            "fhir" => out.push(crate::fhir::connector(s)?),
             "exasol" => out.push(crate::exasol::connector(s)?),
+            "netezza" => out.push(crate::netezza::connector(s)?),
+            "oracle" => out.push(crate::oracle::connector(s)?),
             "bigquery" => out.push(crate::bigquery::connector(s)?),
+            "salesforce" => out.push(crate::salesforce::connector(s)?),
             "starburst" => out.push(crate::starburst::connector(s)?),
+            "opensearch" => out.push(crate::opensearch::connector(s)?),
+            "elasticsearch" => out.push(crate::opensearch::elastic_connector(s)?),
             "spark" => out.push(crate::hive::connector(s, bicraft_hive::Flavor::Spark)?),
             "impala" => out.push(crate::hive::connector(s, bicraft_hive::Flavor::Impala)?),
             "hivellap" => out.push(crate::hive::connector(s, bicraft_hive::Flavor::HiveLlap)?),
@@ -432,6 +495,8 @@ pub(crate) fn connectors(
             "odata" => out.push(crate::webdata::odata(s)?),
             "sharepoint" => out.push(crate::webdata::sharepoint(s)?),
             "hdfs" => out.push(crate::webdata::hdfs(s)?),
+            "googlesheets" => out.push(crate::google_sheets::connector(s)?),
+            "googleanalytics" => out.push(crate::google_analytics::connector(s)?),
             "python" => out.push(crate::scripting::connector(s, bicraft_scripts::Language::Python)?),
             "r" => out.push(crate::scripting::connector(s, bicraft_scripts::Language::R)?),
             other => {
