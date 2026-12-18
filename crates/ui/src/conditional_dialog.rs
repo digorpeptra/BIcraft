@@ -5,7 +5,8 @@
 //! subtitle's text colours, the visual's background and border colours. Beside the title's and
 //! subtitle's text, it offers Field value only (a title from a text field, Microsoft Learn
 //! "Expression-based titles"). A table's or matrix's Cell elements card opens it for the values'
-//! **data bars**, **icons** and **web URL**.
+//! **data bars**, **icons** and **web URL**. A table's or matrix's value in its well opens it too,
+//! by its right-click menu's Conditional formatting, on that series ([`open_from_well`]).
 //!
 //! As Desktop's dialogs (Microsoft Learn, "Apply conditional table formatting in Power BI"):
 //! - colours: the format style (Gradient, Rules, Field value), for a table the series formatted
@@ -1444,6 +1445,90 @@ pub fn open(app: &mut App, sel: &VisualSel, v: &Value, target: &'static str, nam
         .filter(|o| o.page == sel.page && o.visual == sel.visual)
         .map(|o| o.props.clone());
     app.panes.format.cf = Some(CfDialog::new(sel, v, props.as_ref(), target, name, &palette));
+}
+
+/// The dialog a well field's menu asked for (G166): its visual, target and series.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wanted {
+    pub page: String,
+    pub visual: String,
+    pub target: &'static str,
+    pub series: String,
+    pub name: String,
+}
+
+/// A table's or matrix's value's Conditional formatting, from its well's menu (`p`: page,
+/// visual, target, series, name): the Build pane shows its Format visual tab, which opens the
+/// dialog on that series once it has read the visual's own formatting ([`open_wanted`]).
+pub fn open_from_well(app: &mut App, p: &Value) {
+    let text = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
+    let target = text("target").and_then(|t| {
+        ["background", "font_color", "data_bars", "icon", "web_url"]
+            .into_iter()
+            .find(|x| *x == t)
+    });
+    let (Some(page), Some(visual), Some(target), Some(series)) =
+        (text("page"), text("visual"), target, text("series"))
+    else {
+        return;
+    };
+    let name = text("name").unwrap_or_default();
+    crate::format_pane::open_format(app);
+    app.panes.format.cf = None;
+    app.panes.format.cf_want = Some(Wanted {
+        page,
+        visual,
+        target,
+        series,
+        name,
+    });
+}
+
+/// Opens the dialog a well's menu asked for on visual `sel` (its snapshot entry `v`) once the
+/// visual's own formatting is read (or cannot be): on that series, based on that field (data
+/// bars: the series itself), filled from the format the series has.
+pub fn open_wanted(app: &mut App, sel: &VisualSel, v: &Value) {
+    let Some(w) = app.panes.format.cf_want.as_ref() else {
+        return;
+    };
+    if w.page != sel.page || w.visual != sel.visual {
+        app.panes.format.cf_want = None;
+        return;
+    }
+    let read = app
+        .panes
+        .format
+        .own
+        .as_ref()
+        .is_some_and(|o| o.page == sel.page && o.visual == sel.visual);
+    if !read && crate::ribbon::state(app, "visual.props").is_ok() {
+        return;
+    }
+    let Some(w) = app.panes.format.cf_want.take() else {
+        return;
+    };
+    open(app, sel, v, w.target, w.name);
+    let props = app
+        .panes
+        .format
+        .own
+        .as_ref()
+        .filter(|o| o.page == sel.page && o.visual == sel.visual)
+        .map(|o| o.props.clone());
+    if let Some(d) = app.panes.format.cf.as_mut()
+        && d.table
+    {
+        d.series = w.series.clone();
+        // based on the series itself when it is a number (a link: when it is a text)
+        let numeric = bound_fields(v).iter().any(|(t, n)| *t == w.series && *n);
+        if matches!(
+            (d.kind(), numeric),
+            (Kind::Color | Kind::Icons, true) | (Kind::Url, false)
+        ) {
+            d.set_field(&w.series);
+        }
+        d.read(props.as_ref());
+    }
 }
 
 /// What the dialog's buttons asked for this frame.

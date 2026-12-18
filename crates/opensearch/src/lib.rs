@@ -28,7 +28,8 @@
 //! Elasticsearch's SQL API is a close dialect of the same REST exchange ([`Dialect`]): another
 //! endpoint, another answer shape, double-quoted names. [`elastic`] runs
 //! `ElasticSearch.Database(url, keyColumnName)` over this crate's client, answers, statements and
-//! source, as the connector `elasticsearch`.
+//! source, as the connector `elasticsearch`; with a `keyColumnName`, an index's rows come from
+//! the search API instead ([`search`]), whose hits carry each document's `_id`.
 //!
 //! Role: connect connector
 
@@ -44,6 +45,7 @@
 pub mod answer;
 mod client;
 pub mod elastic;
+pub mod search;
 pub mod sql;
 
 #[cfg(feature = "fake-server")]
@@ -360,6 +362,7 @@ impl Connector for OpenSearchConnector {
             dialect: Dialect::OpenSearch,
             client: client::Client::new(Dialect::OpenSearch, &call.host, call.port, call.tls, &settings),
             key: call.host,
+            key_column: None,
             fetch_size: call.fetch_size,
             credentials: Arc::clone(&self.credentials),
             credential: None,
@@ -382,6 +385,9 @@ pub(crate) struct OpenSearchSource {
     pub(crate) client: client::Client,
     /// The server's [`key`].
     pub(crate) key: String,
+    /// Elasticsearch's `keyColumnName`: the column of the documents' identifiers, read through
+    /// the search API ([`search`]); `None`: the SQL API.
+    pub(crate) key_column: Option<String>,
     pub(crate) fetch_size: Option<u32>,
     pub(crate) credentials: CredentialProvider,
     pub(crate) credential: Option<Credential>,
@@ -396,6 +402,33 @@ fn entry(name: String) -> NavEntry {
         leaf: true,
         fields: Vec::new(),
     }
+}
+
+/// The field `name` of `index`'s `fields`.
+fn find_field(product: &str, fields: &[Field], index: &str, name: &str) -> Result<Field, ConnectError> {
+    fields
+        .iter()
+        .find(|f| f.column.name == name)
+        .cloned()
+        .ok_or_else(|| {
+            ConnectError::new(
+                ConnectErrorKind::DataSource,
+                format!(
+                    "{product}: the index `{index}` has no field `{}`",
+                    name.chars().take(200).collect::<String>()
+                ),
+            )
+        })
+}
+
+/// The refusal of a field of a type BIcraft does not read.
+fn unread(product: &str, f: &Field) -> ConnectError {
+    unsupported(format!(
+        "{product}: the field `{}` has the type `{}`, which BIcraft does not read; remove the column \
+         before loading (Table.RemoveColumns)",
+        f.column.name.chars().take(200).collect::<String>(),
+        f.os_type.chars().take(64).collect::<String>()
+    ))
 }
 
 /// The position of the column `name` in a page's schema.
@@ -582,7 +615,24 @@ impl Source for OpenSearchSource {
 
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         let index = self.index(path)?.to_string();
-        Ok(self.fields(&index)?.into_iter().map(|f| f.column).collect())
+        let fields = self.fields(&index)?;
+        let key = match &self.key_column {
+            Some(k) => {
+                search::clash(k, &fields)?;
+                Some(search::key_column(k))
+            }
+            None => None,
+        };
+        Ok(key
+            .into_iter()
+            .chain(fields.into_iter().map(|f| f.column))
+            .collect())
+    }
+
+    /// With a key column, no filter folds: the search reads the index whole and the evaluator
+    /// filters the rows ([`search`]).
+    fn folds_filter(&self, _pred: &bicraft_data::connect::Pred) -> bool {
+        self.key_column.is_none()
     }
 
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
@@ -603,36 +653,20 @@ impl Source for OpenSearchSource {
     ) -> Result<(), ConnectError> {
         let index = self.index(&q.table)?.to_string();
         let fields = self.fields(&index)?;
+        if let Some(key) = self.key_column.clone() {
+            return self.fetch_search(q, &index, fields, &key, max_rows, chunk);
+        }
         let d = self.dialect;
         let product = d.product();
         let read: Vec<Field> = match &q.columns {
             None => fields,
             Some(names) => names
                 .iter()
-                .map(|n| {
-                    fields
-                        .iter()
-                        .find(|f| f.column.name == *n)
-                        .cloned()
-                        .ok_or_else(|| {
-                            ConnectError::new(
-                                ConnectErrorKind::DataSource,
-                                format!(
-                                    "{product}: the index `{index}` has no field `{}`",
-                                    n.chars().take(200).collect::<String>()
-                                ),
-                            )
-                        })
-                })
+                .map(|n| find_field(product, &fields, &index, n))
                 .collect::<Result<_, _>>()?,
         };
         if let Some(f) = read.iter().find(|f| f.column.ty == RemoteType::Any) {
-            return Err(unsupported(format!(
-                "{product}: the field `{}` has the type `{}`, which BIcraft does not read; remove the column \
-                 before loading (Table.RemoveColumns)",
-                f.column.name.chars().take(200).collect::<String>(),
-                f.os_type.chars().take(64).collect::<String>()
-            )));
+            return Err(unread(product, f));
         }
         let columns: Vec<RemoteColumn> = read.iter().map(|f| f.column.clone()).collect();
         let mut chunks = Chunks::new(chunk);
@@ -709,6 +743,10 @@ impl Source for OpenSearchSource {
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
         let index = self.index(&q.table)?.to_string();
+        // the search API's pages name a point in time opened when read: no one text to show
+        if self.key_column.is_some() {
+            return Ok(None);
+        }
         let names: Vec<String> = match &q.columns {
             Some(c) => c.clone(),
             None => self.fields(&index)?.into_iter().map(|f| f.column.name).collect(),

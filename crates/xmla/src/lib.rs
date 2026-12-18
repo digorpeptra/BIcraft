@@ -10,13 +10,24 @@
 //! - `AnalysisServices.Databases(server)`: the server's databases (a `Discover` of
 //!   `DBSCHEMA_CATALOGS`), by `Name`;
 //! - `AnalysisServices.Database(server, database, [Query = "…"])`: the rowset of the DAX or MDX
-//!   statement (an `Execute`), typed from the rowset's schema ([`answer`]); nothing folds into it.
+//!   statement (an `Execute`), typed from the rowset's schema ([`answer`]); nothing folds into it;
+//! - `AnalysisServices.Database(server, database)` without `Query`, and a database of the
+//!   listing: the database's cubes (`MDSCHEMA_CUBES`), each a table of the cube and its
+//!   perspectives, which are cubes ([`Source::folds_cube`]): the evaluator folds the cube functions
+//!   that choose a view (`Cube.Transform`, `Cube.AddAndExpandDimensionColumn`,
+//!   `Cube.AddMeasureColumn`, `Cube.CollapseAndRemoveColumns`) and a filter on its attribute
+//!   columns into one MDX query ([`cube`]).
 //!
-//! A database's cubes and the cube functions the Navigator writes (`Cube.Transform`, …) are not
-//! run: `AnalysisServices.Database` without `Query`, and opening a database of the listing, are
-//! refused with that reason. `asazure://` (Azure Analysis Services) and `powerbi://` servers are
-//! refused too (Microsoft documents no HTTPS endpoint for their XMLA requests), as is a bare
-//! server name (Analysis Services' own TCP protocol and Windows sign-in, which bicraft has not).
+//! The same client, answer reader and MDX builder run `AtScale.Cubes(server [, options])`
+//! (Microsoft Learn, *AtScale cubes*) as a second dialect ([`Dialect::AtScale`],
+//! [`XmlaConnector::atscale`], `allow_connectors: ["atscale"]`): the server is AtScale's XMLA
+//! endpoint (`https://<host>:10502/xmla/<organization>`), its catalogs (AtScale projects) and their
+//! cubes are the navigation, and the schema rowsets are read with the `SELECT … FROM $system.…`
+//! statements AtScale documents (its *Data Catalog API*) instead of `Discover`.
+//!
+//! `asazure://` (Azure Analysis Services) and `powerbi://` servers are refused (Microsoft
+//! documents no HTTPS endpoint for their XMLA requests), as is a bare server name (Analysis
+//! Services' own TCP protocol and Windows sign-in, which bicraft has not).
 //!
 //! The credential (Basic, a Microsoft Entra access token, or anonymous) comes from the caller
 //! (this crate never signs in by itself) and goes over HTTPS only. Answers are bounded in time,
@@ -37,20 +48,22 @@
 
 pub mod answer;
 mod client;
+pub mod cube;
 pub mod soap;
 
 #[cfg(feature = "fake-server")]
 pub mod fake;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bicraft_data::connect::{
-    Arg, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows,
-    RemoteValue, Source,
+    Arg, ConnectError, ConnectErrorKind, Connector, CubeFields, CubeQuery, NavEntry, RemoteColumn,
+    RemoteQuery, RemoteRows, RemoteValue, Source,
 };
 
-pub use answer::read_answer;
+pub use answer::{read_answer, read_mddataset};
 
 /// The environment variables the engine's default credential provider and
 /// [`Settings::from_env`] read.
@@ -60,8 +73,89 @@ pub const TOKEN_ENV: &str = "BICRAFT_ANALYSISSERVICES_TOKEN";
 pub const CA_FILE_ENV: &str = "BICRAFT_ANALYSISSERVICES_CA_FILE";
 pub const TRUST_ENV: &str = "BICRAFT_ANALYSISSERVICES_TRUST_SERVER_CERTIFICATE";
 
+/// The environment variables of AtScale's credential (the engine's default provider).
+pub const ATSCALE_USER_ENV: &str = "BICRAFT_ATSCALE_USER";
+pub const ATSCALE_PASSWORD_ENV: &str = "BICRAFT_ATSCALE_PASSWORD";
+pub const ATSCALE_TOKEN_ENV: &str = "BICRAFT_ATSCALE_TOKEN";
+
 /// The M functions this connector runs.
 pub const FUNCTIONS: [&str; 2] = ["AnalysisServices.Database", "AnalysisServices.Databases"];
+
+/// The M function of the AtScale dialect (Microsoft Learn, *AtScale cubes*).
+pub const ATSCALE_FUNCTION: &str = "AtScale.Cubes";
+
+/// The server an XML for Analysis endpoint is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    /// SQL Server Analysis Services through `msmdpump.dll`: schema rowsets by `Discover`.
+    AnalysisServices,
+    /// AtScale's XMLA endpoint (`/xmla/<organization>`): schema rowsets by the `SELECT … FROM
+    /// $system.<rowset>` statements its Data Catalog API documents, in the `Catalog` given.
+    AtScale,
+}
+
+impl Dialect {
+    /// The name its messages start with.
+    pub fn product(self) -> &'static str {
+        match self {
+            Dialect::AnalysisServices => answer::PRODUCT,
+            Dialect::AtScale => "AtScale",
+        }
+    }
+}
+
+/// The columns the AtScale dialect selects from a schema rowset (each in the parameter list of
+/// AtScale's Data Catalog API page for that rowset); `CUBE_NAME` is how a cube's rows are told
+/// apart, since the statements are not restricted to one cube.
+fn atscale_columns(request_type: &str) -> Option<&'static str> {
+    Some(match request_type {
+        "DBSCHEMA_CATALOGS" => "CATALOG_NAME",
+        "MDSCHEMA_CUBES" => "CUBE_NAME, CUBE_TYPE, BASE_CUBE_NAME",
+        "MDSCHEMA_DIMENSIONS" => "CUBE_NAME, DIMENSION_UNIQUE_NAME, DIMENSION_TYPE",
+        "MDSCHEMA_LEVELS" => {
+            "CUBE_NAME, DIMENSION_UNIQUE_NAME, HIERARCHY_UNIQUE_NAME, LEVEL_UNIQUE_NAME, LEVEL_TYPE"
+        }
+        "MDSCHEMA_MEASURES" => "CUBE_NAME, MEASURE_NAME, MEASURE_UNIQUE_NAME, DATA_TYPE",
+        _ => return None,
+    })
+}
+
+/// `rows` without the rows a restriction other than `CATALOG_NAME` (which the `Catalog` property
+/// applies) leaves out; a restricted column the rowset lacks is a protocol error.
+fn restrict(mut rows: RemoteRows, restrictions: &[(&str, &str)]) -> Result<RemoteRows, ConnectError> {
+    for (name, value) in restrictions {
+        if *name == "CATALOG_NAME" {
+            continue;
+        }
+        let Some(i) = rows.columns.iter().position(|c| c.name == *name) else {
+            return Err(bicraft_data::wire::protocol(
+                Dialect::AtScale.product(),
+                format!("the schema rowset has no {name} column"),
+            ));
+        };
+        rows.rows
+            .retain(|r| matches!(r.get(i), Some(RemoteValue::Text(t)) if t == value));
+    }
+    Ok(rows)
+}
+
+/// The endpoint `AtScale.Cubes`' server names: an `http(s)://` URL with a path (AtScale's
+/// `https://<host>:10502/xmla/<organization>`).
+pub fn atscale_endpoint(text: &str) -> Result<Endpoint, String> {
+    let t = text.trim();
+    let lower = t.to_ascii_lowercase();
+    let shown: String = t.chars().take(80).collect();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err(format!(
+            "`{shown}` is not the URL of an AtScale XMLA endpoint (https://<host>:10502/xmla/<organization>)"
+        ));
+    }
+    endpoint(t).map_err(|_| {
+        format!(
+            "`{shown}` is not the URL of an AtScale XMLA endpoint (https://<host>:10502/xmla/<organization>)"
+        )
+    })
+}
 
 /// Longest token or password accepted, in bytes.
 const MAX_SECRET: usize = 16 * 1024;
@@ -318,6 +412,7 @@ fn unsupported(message: impl Into<String>) -> ConnectError {
 #[derive(Default)]
 struct Options {
     query: Option<String>,
+    typed_measures: bool,
     command_timeout: Option<Duration>,
     connect_timeout: Option<Duration>,
 }
@@ -335,6 +430,18 @@ fn options(function: &str, v: Option<&Arg>) -> Result<Options, ConnectError> {
         if matches!(v, Arg::Null) {
             continue;
         }
+        // the options Learn's AtScale cubes page lists
+        if function == ATSCALE_FUNCTION
+            && !matches!(
+                name.as_str(),
+                "TypedMeasureColumns" | "CommandTimeout" | "ConnectionTimeout"
+            )
+        {
+            return Err(unsupported(format!(
+                "{function}: option `{name}` is not supported by bicraft (TypedMeasureColumns, CommandTimeout, \
+                 ConnectionTimeout)"
+            )));
+        }
         match name.as_str() {
             "Query" if function == "AnalysisServices.Database" => match v {
                 Arg::Text(t) if t.len() <= 1 << 20 => {
@@ -348,9 +455,10 @@ fn options(function: &str, v: Option<&Arg>) -> Result<Options, ConnectError> {
                     )));
                 }
             },
-            // the rowset's schema types every column of a statement's answer
+            // the rowset's schema types every column of a statement's answer; a cube's measure
+            // columns by their DATA_TYPE when true
             "TypedMeasureColumns" => match v {
-                Arg::Logical(_) => {}
+                Arg::Logical(b) => o.typed_measures = *b,
                 _ => {
                     return Err(unsupported(format!(
                         "{function}: TypedMeasureColumns must be true or false"
@@ -390,15 +498,19 @@ fn options(function: &str, v: Option<&Arg>) -> Result<Options, ConnectError> {
     Ok(o)
 }
 
-/// Why a database's cubes are not listed.
-const CUBES: &str = "listing an Analysis Services database's cubes, and the cube functions the Navigator \
-                     writes (Cube.Transform, Cube.AddAndExpandDimensionColumn, …), are not supported by bicraft yet: \
-                     give an MDX or DAX statement, AnalysisServices.Database(server, database, [Query = \"…\"])";
+/// Why a statement's source has no navigation.
+const STATEMENT: &str = "a statement's answer is a table, not a navigation table";
 
-/// The Analysis Services connector ([`Connector`] named `analysisservices`).
+/// Why a cube is not read as a table.
+const A_CUBE: &str = "a cube's rows are its views: choose its dimensions and measures with Cube.Transform \
+                      (Cube.AddAndExpandDimensionColumn, Cube.AddMeasureColumn)";
+
+/// The Analysis Services connector ([`Connector`] named `analysisservices`), or its AtScale
+/// dialect (named `atscale`).
 pub struct XmlaConnector {
     credentials: CredentialProvider,
     settings: Settings,
+    dialect: Dialect,
 }
 
 impl XmlaConnector {
@@ -406,17 +518,33 @@ impl XmlaConnector {
         Self {
             credentials,
             settings,
+            dialect: Dialect::AnalysisServices,
+        }
+    }
+
+    /// The AtScale connector: `AtScale.Cubes` over the same client.
+    pub fn atscale(credentials: CredentialProvider, settings: Settings) -> Self {
+        Self {
+            credentials,
+            settings,
+            dialect: Dialect::AtScale,
         }
     }
 }
 
 impl Connector for XmlaConnector {
     fn name(&self) -> &'static str {
-        "analysisservices"
+        match self.dialect {
+            Dialect::AnalysisServices => "analysisservices",
+            Dialect::AtScale => "atscale",
+        }
     }
 
     fn handles(&self, function: &str) -> bool {
-        FUNCTIONS.contains(&function)
+        match self.dialect {
+            Dialect::AnalysisServices => FUNCTIONS.contains(&function),
+            Dialect::AtScale => function == ATSCALE_FUNCTION,
+        }
     }
 
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
@@ -424,6 +552,16 @@ impl Connector for XmlaConnector {
             Some(Arg::Text(t)) => t,
             _ => return Err(unsupported(format!("{function}: the server must be text"))),
         };
+        if self.dialect == Dialect::AtScale {
+            if function != ATSCALE_FUNCTION || args.len() > 2 {
+                return Err(unsupported(format!(
+                    "{ATSCALE_FUNCTION} takes at most 2 arguments"
+                )));
+            }
+            let ep = atscale_endpoint(text).map_err(unsupported)?;
+            let opts = options(function, args.get(1))?;
+            return Ok(Box::new(AtScaleSource(self.source(&ep, text, None, opts))));
+        }
         let ep = endpoint(text).map_err(unsupported)?;
         let databases = function == "AnalysisServices.Databases";
         let (database, opts) = if databases {
@@ -443,12 +581,15 @@ impl Connector for XmlaConnector {
                     )));
                 }
             };
-            let opts = options(function, args.get(2))?;
-            if opts.query.is_none() {
-                return Err(unsupported(format!("{function}: {CUBES}")));
-            }
-            (Some(database), opts)
+            (Some(database), options(function, args.get(2))?)
         };
+        Ok(Box::new(self.source(&ep, text, database, opts)))
+    }
+}
+
+impl XmlaConnector {
+    /// The source of one call to the endpoint `ep` (the server argument `text`).
+    fn source(&self, ep: &Endpoint, text: &str, database: Option<String>, opts: Options) -> XmlaSource {
         let mut settings = self.settings.clone();
         if let Some(t) = opts.command_timeout {
             settings.command_timeout = t;
@@ -459,39 +600,51 @@ impl Connector for XmlaConnector {
         // a credential never travels in clear text
         let plain = !ep.tls;
         let timeout = opts.command_timeout.map(|d| d.as_secs().to_string());
-        Ok(Box::new(XmlaSource {
-            client: client::Client::new(&ep, &settings),
+        XmlaSource {
+            client: client::Client::new(ep, &settings),
             key: key(text),
             plain,
+            dialect: self.dialect,
             database,
             query: opts.query,
+            typed_measures: opts.typed_measures,
             timeout,
             credentials: Arc::clone(&self.credentials),
             credential: None,
             listing: None,
             columns: None,
-        }))
+            cubes: HashMap::new(),
+            metas: HashMap::new(),
+        }
     }
 }
 
 /// The databases, or the statement, of one connector call.
 struct XmlaSource {
+    dialect: Dialect,
     client: client::Client,
     /// The endpoint's [`key`], which the credential is asked with.
     key: String,
     /// The endpoint is `http://`: only an anonymous request is sent.
     plain: bool,
+    /// `None`: `AnalysisServices.Databases`, whose root lists the databases.
     database: Option<String>,
     query: Option<String>,
+    /// A cube's measure columns typed by their `DATA_TYPE` (`TypedMeasureColumns`).
+    typed_measures: bool,
     /// The `Timeout` property, in seconds (`CommandTimeout`).
     timeout: Option<String>,
     credentials: CredentialProvider,
     credential: Option<Credential>,
     listing: Option<Vec<NavEntry>>,
     columns: Option<Vec<RemoteColumn>>,
+    /// The cubes and perspectives of each database read.
+    cubes: HashMap<String, Vec<cube::CubeEntry>>,
+    /// The contents of each (database, cube or perspective) read.
+    metas: HashMap<(String, String), cube::Meta>,
 }
 
-/// Most databases listed.
+/// Most databases, cubes, dimensions, levels or measures listed.
 const MAX_LISTING: usize = 100_000;
 
 impl XmlaSource {
@@ -506,9 +659,13 @@ impl XmlaSource {
                 ConnectErrorKind::Credentials,
                 format!(
                     "{}: `{}` is plain HTTP: bicraft sends a password or a token over HTTPS only (use the https:// URL \
-                     of msmdpump.dll)",
-                    answer::PRODUCT,
-                    self.key
+                     of {})",
+                    self.dialect.product(),
+                    self.key,
+                    match self.dialect {
+                        Dialect::AnalysisServices => "msmdpump.dll",
+                        Dialect::AtScale => "the XMLA endpoint",
+                    }
                 ),
             ));
         }
@@ -523,10 +680,103 @@ impl XmlaSource {
         }
     }
 
+    /// The database a navigation path is in and the rest of the path (a database of
+    /// `AnalysisServices.Databases` is the path's first name).
+    fn split<'p>(&self, path: &'p [String]) -> Option<(String, &'p [String])> {
+        match &self.database {
+            Some(d) => Some((d.clone(), path)),
+            None => path.split_first().map(|(d, rest)| (d.clone(), rest)),
+        }
+    }
+
+    /// A schema rowset of the database `db`, restricted to `restrictions`.
+    fn rowset(
+        &mut self,
+        db: &str,
+        request_type: &str,
+        restrictions: &[(&str, &str)],
+    ) -> Result<RemoteRows, ConnectError> {
+        if self.dialect == Dialect::AtScale {
+            return self
+                .select(request_type, Some(db))
+                .and_then(|rows| restrict(rows, restrictions));
+        }
+        let mut props = vec![("Catalog", db)];
+        props.extend(self.props());
+        let body = soap::discover(request_type, restrictions, &props).map_err(unsupported)?;
+        let c = self.credential()?;
+        self.client.call(&c, "Discover", body, MAX_LISTING)
+    }
+
+    /// The AtScale dialect's read of a schema rowset: `SELECT <columns> FROM $system.<rowset>`
+    /// as an `Execute`, in the catalog `db` (none for the catalogs themselves).
+    fn select(&mut self, request_type: &str, db: Option<&str>) -> Result<RemoteRows, ConnectError> {
+        let Some(columns) = atscale_columns(request_type) else {
+            return Err(unsupported(format!(
+                "{}: bicraft does not read the schema rowset {request_type}",
+                self.dialect.product()
+            )));
+        };
+        let statement = format!("SELECT {columns} FROM $system.{request_type}");
+        let body = soap::select(&statement, db, &self.props()).map_err(unsupported)?;
+        let c = self.credential()?;
+        self.client.call(&c, "Execute", body, MAX_LISTING)
+    }
+
+    /// The cubes and perspectives of the database `db`.
+    fn cubes(&mut self, db: &str) -> Result<Vec<cube::CubeEntry>, ConnectError> {
+        if let Some(c) = self.cubes.get(db) {
+            return Ok(c.clone());
+        }
+        let rows = self.rowset(db, "MDSCHEMA_CUBES", &[("CATALOG_NAME", db)])?;
+        let c = cube::cubes(&rows)?;
+        self.cubes.insert(db.to_string(), c.clone());
+        Ok(c)
+    }
+
+    /// The database and the cube or perspective at `path` (`[cube, view]` under the database).
+    fn view(&mut self, path: &[String]) -> Result<(String, String), ConnectError> {
+        let Some((db, [cube_name, view])) = self.split(path) else {
+            return Err(unsupported(format!(
+                "{}: a database holds cubes, each holding the cube and its perspectives",
+                answer::PRODUCT
+            )));
+        };
+        let (cube_name, view) = (cube_name.clone(), view.clone());
+        let listed = self.cubes(&db)?.iter().any(|c| {
+            c.name == view && (c.name == cube_name || c.base.as_deref() == Some(cube_name.as_str()))
+        });
+        if !listed {
+            return Err(ConnectError::new(
+                ConnectErrorKind::DataSource,
+                format!(
+                    "{}: the database `{db}` has no cube or perspective `{view}` of the cube `{cube_name}`",
+                    answer::PRODUCT
+                ),
+            ));
+        }
+        Ok((db, view))
+    }
+
+    /// The dimensions, levels and measures of the cube or perspective `view`.
+    fn meta(&mut self, db: &str, view: &str) -> Result<cube::Meta, ConnectError> {
+        let key = (db.to_string(), view.to_string());
+        if let Some(m) = self.metas.get(&key) {
+            return Ok(m.clone());
+        }
+        let r = [("CATALOG_NAME", db), ("CUBE_NAME", view)];
+        let dimensions = self.rowset(db, "MDSCHEMA_DIMENSIONS", &r)?;
+        let levels = self.rowset(db, "MDSCHEMA_LEVELS", &r)?;
+        let measures = self.rowset(db, "MDSCHEMA_MEASURES", &r)?;
+        let m = cube::meta(&dimensions, &levels, &measures, self.typed_measures)?;
+        self.metas.insert(key, m.clone());
+        Ok(m)
+    }
+
     /// Runs the statement: its columns only (`schema_only`) or its rows too.
     fn run(&mut self, schema_only: bool, max_rows: usize) -> Result<RemoteRows, ConnectError> {
         let (Some(db), Some(q)) = (&self.database, &self.query) else {
-            return Err(unsupported(CUBES));
+            return Err(unsupported(A_CUBE));
         };
         let body = soap::execute(q, db, schema_only, &self.props()).map_err(unsupported)?;
         let c = self.credential()?;
@@ -548,7 +798,7 @@ impl Source for XmlaSource {
         name: &str,
         kind: Option<&str>,
     ) -> Result<Option<NavEntry>, ConnectError> {
-        Ok(match (self.query.is_some(), path) {
+        Ok(match (self.database.is_some(), path) {
             (false, []) if matches!(kind, None | Some("Database")) => Some(NavEntry {
                 name: name.to_string(),
                 kind: "Database".into(),
@@ -560,15 +810,53 @@ impl Source for XmlaSource {
     }
 
     fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
-        if !path.is_empty() || self.query.is_some() {
-            return Err(unsupported(CUBES));
+        if self.query.is_some() {
+            return Err(unsupported(STATEMENT));
+        }
+        if let Some((db, rest)) = self.split(path) {
+            let entry = |name: &str, kind: &str, leaf: bool| NavEntry {
+                name: name.to_string(),
+                kind: kind.into(),
+                leaf,
+                fields: vec![("Id".into(), name.to_string())],
+            };
+            let cubes = self.cubes(&db)?;
+            return match rest {
+                // the cubes
+                [] => Ok(cubes
+                    .iter()
+                    .filter(|c| c.base.is_none())
+                    .map(|c| entry(&c.name, "Cube", false))
+                    .collect()),
+                // the cube and its perspectives
+                [name] if cubes.iter().any(|c| c.name == *name && c.base.is_none()) => Ok(cubes
+                    .iter()
+                    .filter(|c| c.name == *name || c.base.as_deref() == Some(name.as_str()))
+                    .map(|c| {
+                        entry(
+                            &c.name,
+                            if c.base.is_none() { "Cube" } else { "Perspective" },
+                            true,
+                        )
+                    })
+                    .collect()),
+                [name] => Err(ConnectError::new(
+                    ConnectErrorKind::DataSource,
+                    format!("{}: the database `{db}` has no cube `{name}`", answer::PRODUCT),
+                )),
+                _ => Err(unsupported(A_CUBE)),
+            };
         }
         if let Some(l) = &self.listing {
             return Ok(l.clone());
         }
-        let body = soap::discover("DBSCHEMA_CATALOGS", &self.props()).map_err(unsupported)?;
-        let c = self.credential()?;
-        let rows = self.client.call(&c, "Discover", body, MAX_LISTING)?;
+        let rows = if self.dialect == Dialect::AtScale {
+            self.select("DBSCHEMA_CATALOGS", None)?
+        } else {
+            let body = soap::discover("DBSCHEMA_CATALOGS", &[], &self.props()).map_err(unsupported)?;
+            let c = self.credential()?;
+            self.client.call(&c, "Discover", body, MAX_LISTING)?
+        };
         let Some(i) = rows.columns.iter().position(|c| c.name == "CATALOG_NAME") else {
             return Err(bicraft_data::wire::protocol(
                 answer::PRODUCT,
@@ -593,8 +881,12 @@ impl Source for XmlaSource {
     }
 
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
+        if self.query.is_none() {
+            let (db, view) = self.view(path)?;
+            return Ok(cube::columns(&self.meta(&db, &view)?));
+        }
         if !path.is_empty() {
-            return Err(unsupported(CUBES));
+            return Err(unsupported(STATEMENT));
         }
         if let Some(c) = &self.columns {
             return Ok(c.clone());
@@ -605,10 +897,38 @@ impl Source for XmlaSource {
     }
 
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
-        if !q.table.is_empty() {
-            return Err(unsupported(CUBES));
+        if !q.table.is_empty() || self.query.is_none() {
+            return Err(unsupported(A_CUBE));
         }
         self.run(false, max_rows)
+    }
+
+    fn folds_cube(&self) -> bool {
+        self.query.is_none()
+    }
+
+    fn fetch_cube(&mut self, q: &CubeQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
+        let (db, view) = self.view(&q.table)?;
+        if q.columns.is_empty() {
+            return Ok(RemoteRows::default());
+        }
+        let meta = self.meta(&db, &view)?;
+        let plan = cube::plan(&view, &meta, q)?;
+        let body = soap::mdx(&plan.mdx, &db, &self.props()).map_err(unsupported)?;
+        let c = self.credential()?;
+        let set = self.client.call_with(&c, "Execute", body, |bytes| {
+            answer::read_mddataset(bytes, max_rows)
+        })?;
+        cube::rows(&plan, &set, &q.filter, q.limit, max_rows)
+    }
+
+    fn cube_fields(&mut self, path: &[String]) -> Result<Option<CubeFields>, ConnectError> {
+        if self.query.is_some() {
+            return Ok(None);
+        }
+        let (db, view) = self.view(path)?;
+        let meta = self.meta(&db, &view)?;
+        cube::fields(&meta).map(Some)
     }
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
@@ -621,6 +941,57 @@ impl Source for XmlaSource {
 
     fn root_is_table(&self) -> bool {
         self.query.is_some()
+    }
+}
+
+/// An `AtScale.Cubes` source: the catalogs of the endpoint, each a database of cubes as
+/// [`XmlaSource`] reads them, its messages naming AtScale.
+struct AtScaleSource(XmlaSource);
+
+/// `e` with its leading product name AtScale's.
+fn relabel(mut e: ConnectError) -> ConnectError {
+    if let Some(rest) = e.message.strip_prefix(answer::PRODUCT) {
+        e.message = format!("{}{rest}", Dialect::AtScale.product());
+    }
+    e
+}
+
+impl Source for AtScaleSource {
+    fn lookup(
+        &mut self,
+        path: &[String],
+        name: &str,
+        kind: Option<&str>,
+    ) -> Result<Option<NavEntry>, ConnectError> {
+        self.0.lookup(path, name, kind).map_err(relabel)
+    }
+
+    fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        self.0.list(path).map_err(relabel)
+    }
+
+    fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
+        self.0.columns(path).map_err(relabel)
+    }
+
+    fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
+        self.0.fetch(q, max_rows).map_err(relabel)
+    }
+
+    fn folds_cube(&self) -> bool {
+        self.0.folds_cube()
+    }
+
+    fn fetch_cube(&mut self, q: &CubeQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
+        self.0.fetch_cube(q, max_rows).map_err(relabel)
+    }
+
+    fn cube_fields(&mut self, path: &[String]) -> Result<Option<CubeFields>, ConnectError> {
+        self.0.cube_fields(path).map_err(relabel)
+    }
+
+    fn root_is_table(&self) -> bool {
+        false
     }
 }
 
@@ -657,11 +1028,16 @@ mod tests {
             .is_ok()
         );
         let q = || rec(vec![("Query", t("EVALUATE 'T'"))]);
+        // without Query: the database's cubes
+        assert!(open(db, vec![t(url), t("Sales")]).is_ok());
+        assert!(open(db, vec![t(url), t("Sales"), rec(vec![])]).is_ok());
         for (f, bad) in [
             (db, vec![]),
             (db, vec![t(url)]),
-            (db, vec![t(url), t("Sales")]),
-            (db, vec![t(url), t("Sales"), rec(vec![])]),
+            (
+                db,
+                vec![t(url), t("Sales"), rec(vec![("TypedMeasureColumns", t("yes"))])],
+            ),
             (db, vec![t(url), Arg::Number(1.0), q()]),
             (
                 db,

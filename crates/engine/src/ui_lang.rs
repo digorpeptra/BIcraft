@@ -70,6 +70,9 @@ struct Phrases {
     average: &'static str,
     min: &'static str,
     max: &'static str,
+    /// `Min` and `Max` of a text column (Desktop's "First" and "Last").
+    first: &'static str,
+    last: &'static str,
     /// `CountNonNull` (Desktop's "Count").
     count: &'static str,
     /// `Count` (Desktop's "Count (Distinct)").
@@ -113,6 +116,8 @@ const EN: Phrases = Phrases {
     average: "Average of {0}",
     min: "Min of {0}",
     max: "Max of {0}",
+    first: "First {0}",
+    last: "Last {0}",
     count: "Count of {0}",
     distinct_count: "Count of {0}",
     median: "Median of {0}",
@@ -150,6 +155,8 @@ const FR: Phrases = Phrases {
     average: "Moyenne de {0}",
     min: "Min de {0}",
     max: "Max de {0}",
+    first: "Premier {0}",
+    last: "Dernier {0}",
     count: "Nombre de {0}",
     distinct_count: "Nombre de {0}",
     median: "Médiane de {0}",
@@ -192,6 +199,8 @@ const DE: Phrases = Phrases {
     average: "{0} (Mittelwert)",
     min: "{0} (Minimum)",
     max: "{0} (Maximum)",
+    first: "{0} (Erster)",
+    last: "{0} (Letzter)",
     count: "{0} (Anzahl)",
     distinct_count: "{0} (Anzahl)",
     median: "{0} (Median)",
@@ -229,6 +238,8 @@ const ES: Phrases = Phrases {
     average: "{0} (media)",
     min: "{0} (mínimo)",
     max: "{0} (máximo)",
+    first: "{0} (primero)",
+    last: "{0} (último)",
     count: "{0} (número)",
     distinct_count: "{0} (número)",
     median: "{0} (mediana)",
@@ -266,6 +277,8 @@ const IT: Phrases = Phrases {
     average: "{0} (media)",
     min: "{0} (minimo)",
     max: "{0} (massimo)",
+    first: "{0} (primo)",
+    last: "{0} (ultimo)",
     count: "{0} (numero)",
     distinct_count: "{0} (numero)",
     median: "{0} (mediana)",
@@ -303,6 +316,8 @@ const NL: Phrases = Phrases {
     average: "{0} (gemiddelde)",
     min: "{0} (minimum)",
     max: "{0} (maximum)",
+    first: "{0} (eerste)",
+    last: "{0} (laatste)",
     count: "{0} (aantal)",
     distinct_count: "{0} (aantal)",
     median: "{0} (mediaan)",
@@ -340,6 +355,8 @@ const PT: Phrases = Phrases {
     average: "{0} (média)",
     min: "{0} (mínimo)",
     max: "{0} (máximo)",
+    first: "{0} (primeiro)",
+    last: "{0} (último)",
     count: "{0} (quantidade)",
     distinct_count: "{0} (quantidade)",
     median: "{0} (mediana)",
@@ -377,6 +394,8 @@ const JA: Phrases = Phrases {
     average: "{0} (平均)",
     min: "{0} (最小)",
     max: "{0} (最大)",
+    first: "{0} (最初)",
+    last: "{0} (最後)",
     count: "{0} (件数)",
     distinct_count: "{0} (件数)",
     median: "{0} (中央値)",
@@ -565,13 +584,16 @@ impl UiLanguage {
         Value::Object(o)
     }
 
-    /// The implicit-measure name Desktop shows for `function` over `column` (`Sum of Amount`);
-    /// `None` for an unknown aggregation.
-    pub(crate) fn aggregation(&self, function: &str, column: &str) -> Option<String> {
+    /// The implicit-measure name Desktop shows for `function` over `column` (`Sum of Amount`), a
+    /// text column's `Min` and `Max` as its first and last (`First Category`); `None` for an
+    /// unknown aggregation.
+    pub(crate) fn aggregation(&self, function: &str, column: &str, text: bool) -> Option<String> {
         let p = self.p();
         let template = match function.to_ascii_lowercase().as_str() {
             "sum" => p.sum,
             "avg" | "average" => p.average,
+            "min" if text => p.first,
+            "max" if text => p.last,
             "min" => p.min,
             "max" => p.max,
             "countnonnull" => p.count,
@@ -644,8 +666,9 @@ fn role_class(role: &str) -> RoleClass {
         "y" | "y2" | "value" | "values" | "size" | "indicator" | "data" | "measure" | "measures"
         | "field" | "fields" | "linevalues" | "secondaryy" | "minvalue" | "maxvalue" | "targetvalue"
         | "goal" => RoleClass::Value,
-        // a KPI's trend axis: "Total and Goal by Month"
-        "trendline" => RoleClass::Category,
+        // a KPI's trend axis: "Total and Goal by Month"; a waterfall's breakdown after its
+        // category, "Total by Region and Category" (Power BI Desktop 2.161.732.0)
+        "trendline" | "breakdown" => RoleClass::Category,
         _ => RoleClass::Other,
     }
 }
@@ -658,6 +681,16 @@ fn value_rank(role: &str) -> u8 {
         "maxvalue" => 2,
         "targetvalue" | "goal" => 3,
         _ => 0,
+    }
+}
+
+/// Order of a scatter chart's measure roles in its auto title: X, then Y, then the size.
+fn scatter_rank(role: &str) -> Option<u8> {
+    match role.to_ascii_lowercase().as_str() {
+        "x" => Some(0),
+        "y" => Some(1),
+        "size" => Some(2),
+        _ => None,
     }
 }
 
@@ -675,28 +708,42 @@ fn hierarchy_level(raw: &Value) -> Option<String> {
     raw.get("HierarchyLevel")?.get("Level")?.as_str().map(cap)
 }
 
+/// Whether a table's column holds text, for the implicit-measure names of its aggregations.
+pub(crate) type TextColumn<'a> = &'a dyn Fn(&str, &str) -> bool;
+
 /// The caption of a bound field: the visual's rename, else the measure / column name, the
 /// implicit-measure name for an aggregation, or a hierarchy level's name.
-fn field_label(lang: &UiLanguage, f: &FieldRef, rename: Option<&String>) -> Option<String> {
+fn field_label(
+    lang: &UiLanguage,
+    f: &FieldRef,
+    rename: Option<&String>,
+    text: TextColumn<'_>,
+) -> Option<String> {
     if let Some(r) = rename {
         return Some(r.clone());
     }
     match f {
         FieldRef::Column { column, .. } => Some(cap(column)),
         FieldRef::Measure { measure, .. } => Some(cap(measure)),
-        FieldRef::Aggregation { column, function, .. } => Some(cap(&lang
-            .aggregation(function, column)
+        FieldRef::Aggregation {
+            table,
+            column,
+            function,
+        } => Some(cap(&lang
+            .aggregation(function, column, text(table, column))
             .unwrap_or_else(|| format!("{function}({column})")))),
         FieldRef::Other { raw } => hierarchy_level(raw)
+            // Desktop's Group data field: its group column's name
+            .or_else(|| bicraft_report::query::group_ref(raw).map(|(_, c)| cap(&c)))
             .or_else(|| bicraft_report::query::visual_calc(f).map(|c| c.name))
             .or_else(|| {
                 // a sparkline: "Sum of Amount by Date", in the UI language
                 let s = bicraft_report::query::sparkline(f)?;
-                let y = field_label(lang, &s.measure, None)?;
+                let y = field_label(lang, &s.measure, None, text)?;
                 let x: Vec<String> = s
                     .groupings
                     .iter()
-                    .filter_map(|g| field_label(lang, g, None))
+                    .filter_map(|g| field_label(lang, g, None, text))
                     .collect();
                 Some(lang.auto_title_with(&[y], &x, 1))
             }),
@@ -704,12 +751,12 @@ fn field_label(lang: &UiLanguage, f: &FieldRef, rename: Option<&String>) -> Opti
 }
 
 /// The localized label of every field (`None` when unknown), in `Visual::fields` order.
-pub(crate) fn field_labels(lang: &UiLanguage, v: &Visual) -> Vec<Option<String>> {
+pub(crate) fn field_labels(lang: &UiLanguage, v: &Visual, text: TextColumn<'_>) -> Vec<Option<String>> {
     let renames = projection_names(v);
     v.fields
         .iter()
         .enumerate()
-        .map(|(i, b)| field_label(lang, &b.field, renames.get(i).and_then(Option::as_ref)))
+        .map(|(i, b)| field_label(lang, &b.field, renames.get(i).and_then(Option::as_ref), text))
         .collect()
 }
 
@@ -720,10 +767,17 @@ pub(crate) fn visual_auto_title(lang: &UiLanguage, v: &Visual, labels: &[Option<
     }
     let mut values = Vec::new();
     let mut cats = Vec::new();
+    // a scatter chart names its X, Y and size measures in that order ("Units, Total and Margin %
+    // by Region", Power BI Desktop 2.161.732.0)
+    let scatter = v.visual_type.as_deref() == Some("scatterChart");
     for (b, l) in v.fields.iter().zip(labels).take(40) {
         let Some(l) = l else { continue };
         // a sparkline's label already names its measure and axis
         if bicraft_report::query::sparkline(&b.field).is_some() {
+            continue;
+        }
+        if scatter && let Some(rank) = scatter_rank(&b.role) {
+            values.push((rank, l.clone()));
             continue;
         }
         match role_class(&b.role) {

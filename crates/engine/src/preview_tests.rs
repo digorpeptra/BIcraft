@@ -762,6 +762,36 @@ fn gradient_percent_stops_are_evaluated() {
     }
 }
 
+/// G146: a chart whose data colours follow a gradient carries the range and colours of its
+/// legend (`data.gradient_legend`): the rule field's lowest and highest value and the gradient's
+/// colours at those ends, for the legend Desktop 2.161.732.0 drew under such a chart.
+#[test]
+fn a_gradient_data_colour_gives_its_legend_range() {
+    let mut s = shop();
+    let v = add_visual(
+        &mut s,
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "Sales[Product]"}, {"role": "Y", "field": "[Total]"}]),
+    );
+    assert!(data(&s, &v).get("gradient_legend").is_none());
+    run(
+        &mut s,
+        "visual.conditional",
+        json!({"page": "Main", "visual": v, "target": "data_color", "rule": {"gradient": {
+            "field": "[Total]", "min": "#DEEFFF", "max": "#0B5394"}}}),
+    );
+    let d = data(&s, &v);
+    let totals: Vec<f64> = rows(&d).iter().filter_map(|r| r[1].as_f64()).collect();
+    let g = &d["gradient_legend"];
+    let lo = totals.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = totals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert_eq!(g["min"].as_f64(), Some(lo), "{d}");
+    assert_eq!(g["max"].as_f64(), Some(hi), "{d}");
+    let colors = g["colors"].as_array().unwrap();
+    assert_eq!(colors.first(), Some(&json!("#DEEFFF")), "{g}");
+    assert_eq!(colors.last(), Some(&json!("#0B5394")), "{g}");
+}
+
 /// G54: the axes', legend's, gauge's and KPI's whole-visual colours are evaluated once
 /// (`data.visual_styles`), and Percent rule bounds are read over the points' range.
 #[test]

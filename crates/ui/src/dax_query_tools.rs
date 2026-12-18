@@ -1282,6 +1282,9 @@ fn model_tab(app: &mut App, ui: &mut Ui, snap: Option<&Value>) {
     }
     app.explorer_run(out.run);
     app.explorer_form(out.form, out.picked);
+    if let Some(x) = out.extra {
+        crate::object_menus::run_extra(app, x);
+    }
 }
 
 #[cfg(test)]

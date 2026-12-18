@@ -1085,8 +1085,7 @@ fn text_min_max_topn_and_order_by_follow_desktop() {
         .collect();
     let table = format!("{{{}}}", table.join(", "));
     // the constructor's texts as Desktop's engine held them: one spelling for texts differing only
-    // by ASCII case, so as many spellings as its DISTINCT counted (BIcraft's DISTINCT itself also
-    // merges case in other scripts, docs/gaps-open.md G53)
+    // by ASCII case, so as many spellings as its DISTINCT counted
     let spellings: std::collections::HashSet<String> = rows(&mut s, &format!("EVALUATE {table}"))
         .iter()
         .map(|r| r["[Value1]"].to_string())
@@ -1095,6 +1094,13 @@ fn text_min_max_topn_and_order_by_follow_desktop() {
         Some(spellings.len() as u64),
         doc["distinct"].as_u64(),
         "spellings"
+    );
+    // and DISTINCT itself, the query Desktop answered: case outside ASCII keeps values apart
+    let q = format!("EVALUATE ROW(\"n\", COUNTROWS(DISTINCT(SELECTCOLUMNS({table}, \"W\", [Value1]))))");
+    assert_eq!(
+        rows(&mut s, &q)[0]["[n]"].as_u64(),
+        doc["distinct"].as_u64(),
+        "DISTINCT"
     );
     let numbers = |s: &mut Session, q: &str, sorted: bool| {
         let mut ns: Vec<Value> = rows(s, q).iter().map(|r| r["[Value2]"].clone()).collect();
@@ -1114,6 +1120,61 @@ fn text_min_max_topn_and_order_by_follow_desktop() {
             "ORDER BY {dir}"
         );
     }
+}
+
+/// `DISTINCT`, `SUMMARIZE` (and a reader of its `ROLLUP` levels), `GROUPBY`, `INTERSECT` and
+/// `EXCEPT` tell texts apart as the engine stores them (en-US: equal up to ASCII case only, the first spelling kept), as Desktop
+/// 2.161.732.0's `DISTINCT` did: `apple`/`Apple` are one value, `Ω`/`ω` and `жук`/`ЖУК` two. The
+/// storage engine and the reference path agree.
+#[test]
+fn distinct_and_grouping_tell_texts_apart_by_ascii_case_only() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Identity"}));
+    // computed texts keep their spellings (a constructor would already write "Apple" as "apple")
+    let w = "SELECTCOLUMNS({1, 2, 3, 4, 5, 6}, \"W\", SWITCH([Value], 1, \"apple\", 2, \"Apple\", \
+             3, \"Ω\", 4, \"ω\", 5, \"жук\", \"ЖУК\"))";
+    let words = |s: &mut Session, q: &str| -> Vec<Value> {
+        let v = run(s, "dax.evaluate", json!({"query": format!("EVALUATE {q}")}));
+        v["results"][0]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_object().unwrap().values().next().unwrap().clone())
+            .collect()
+    };
+    let five = json!(["apple", "Ω", "ω", "жук", "ЖУК"]);
+    let cases = [
+        (format!("DISTINCT({w})"), five.clone()),
+        (format!("SUMMARIZE({w}, [W])"), five.clone()),
+        (format!("GROUPBY({w}, [W])"), five.clone()),
+        // a reader of a rolled-up SUMMARIZE sees one row per value and level
+        (
+            format!("SELECTCOLUMNS(SUMMARIZE({w}, ROLLUP([W])), \"r\", [W])"),
+            json!(["apple", "Ω", "ω", "жук", "ЖУК", null]),
+        ),
+        // Desktop 2.161.732.0 keeps the second table's spelling when neither table is a column
+        // of the model (dax_text_case.json)
+        (
+            format!("INTERSECT({w}, {{\"ω\", \"APPLE\"}})"),
+            json!(["APPLE", "APPLE", "ω"]),
+        ),
+        (
+            format!("EXCEPT({w}, {{\"ω\", \"APPLE\"}})"),
+            json!(["Ω", "жук", "ЖУК"]),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for storage in [true, false] {
+        super::set_storage_engine(storage);
+        for (q, want) in &cases {
+            let got = Value::Array(words(&mut s, q));
+            if got != *want {
+                wrong.push(format!("{q} (storage engine {storage}): {got}, want {want}"));
+            }
+        }
+    }
+    super::set_storage_engine(true);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A column a table constructor or a calculated column makes keeps one spelling of texts equal up

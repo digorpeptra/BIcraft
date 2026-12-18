@@ -160,6 +160,7 @@ pub(crate) enum C {
     TableSample,
     Reservoir,
     SampleChunk,
+    AlterInfo,
 }
 
 const S: K = K::S;
@@ -184,12 +185,17 @@ const MSV: K = K::M(&K::S, &K::Val);
 type Fields = &'static [(u16, K)];
 /// A polymorphic class's subclass fields, by the value of its kind field.
 type Subclass = fn(u64) -> Option<Fields>;
+/// A subclass's own subclass fields, by the values of both kind fields.
+type SubSubclass = fn(u64, u64) -> Option<Fields>;
 
 struct Class {
     name: &'static str,
     fields: Fields,
     /// The field that names the subclass, and the subclass's own fields by that value.
     poly: Option<(u16, Subclass)>,
+    /// A field of the subclass that names a further subclass, whose fields depend on both
+    /// values.
+    then: Option<(u16, SubSubclass)>,
 }
 
 const fn plain(name: &'static str, fields: Fields) -> Class {
@@ -197,6 +203,7 @@ const fn plain(name: &'static str, fields: Fields) -> Class {
         name,
         fields,
         poly: None,
+        then: None,
     }
 }
 
@@ -207,6 +214,7 @@ fn class(c: C) -> Class {
             name: "catalog entry",
             fields: &[(99, U), (100, K::P(&K::O(C::CreateInfo)))],
             poly: Some((99, entry_kind)),
+            then: None,
         },
         C::MetaBlockPointer => plain("metadata pointer", &[(100, U), (101, U)]),
         C::BlockPointer => plain("block pointer", &[(100, I), (101, U)]),
@@ -245,6 +253,7 @@ fn class(c: C) -> Class {
                 (109, K::O(C::DependencyList)),
             ],
             poly: Some((100, create_kind)),
+            then: None,
         },
         C::ColumnList => plain("column list", &[(100, K::L(&K::O(C::ColumnDefinition)))]),
         C::ColumnDefinition => plain(
@@ -272,6 +281,7 @@ fn class(c: C) -> Class {
                 (103, K::P(&K::O(C::ExtensionTypeInfo))),
             ],
             poly: Some((100, extra_type_kind)),
+            then: None,
         },
         C::ExtensionTypeInfo => plain(
             "extension type",
@@ -282,11 +292,13 @@ fn class(c: C) -> Class {
             name: "constraint",
             fields: &[(100, U)],
             poly: Some((100, constraint_kind)),
+            then: None,
         },
         C::Expr => Class {
             name: "expression",
             fields: &[(100, U), (101, U), (102, S), (103, U)],
             poly: Some((100, expr_kind)),
+            then: None,
         },
         C::CaseCheck => plain("CASE branch", &[(100, PE), (101, PE)]),
         C::OrderBy => plain("ORDER BY item", &[(100, U), (101, U), (102, PE)]),
@@ -295,6 +307,7 @@ fn class(c: C) -> Class {
             name: "query modifier",
             fields: &[(100, U)],
             poly: Some((100, modifier_kind)),
+            then: None,
         },
         C::Select => plain("SELECT statement", &[(100, PQN), (101, K::M(&K::S, &K::U))]),
         C::QueryNode => Class {
@@ -305,6 +318,7 @@ fn class(c: C) -> Class {
                 (102, K::O(C::CteMap)),
             ],
             poly: Some((100, query_kind)),
+            then: None,
         },
         C::CteMap => plain("WITH clause", &[(100, K::M(&K::S, &K::P(&K::O(C::CteInfo))))]),
         C::CteInfo => plain("WITH item", &[(100, LS), (101, PSEL), (102, U), (103, LP)]),
@@ -313,6 +327,7 @@ fn class(c: C) -> Class {
             name: "FROM item",
             fields: &[(100, U), (101, S), (102, PSAMPLE), (103, U)],
             poly: Some((100, table_ref_kind)),
+            then: None,
         },
         C::AtClause => plain("AT clause", &[(1, S), (2, PE)]),
         C::PivotColumn => plain(
@@ -324,6 +339,21 @@ fn class(c: C) -> Class {
             name: "macro",
             fields: &[(100, U), (101, LP), (102, K::M(&K::S, &PE)), (103, LLT)],
             poly: Some((100, macro_kind)),
+            then: None,
+        },
+        C::AlterInfo => Class {
+            name: "ALTER statement",
+            fields: &[
+                (100, U),
+                (200, U),
+                (201, S),
+                (202, S),
+                (203, S),
+                (204, U),
+                (205, B),
+            ],
+            poly: Some((200, alter_kind)),
+            then: Some((300, alter_sub_kind)),
         },
         C::Interval => plain("interval", &[(1, I), (2, I), (3, I)]),
         C::Children => plain("nested value", &[(100, K::L(&K::Val))]),
@@ -368,6 +398,39 @@ fn class(c: C) -> Class {
         ),
         // The sampled rows themselves: not decoded yet, so any field is refused by name.
         C::SampleChunk => plain("table sample's rows", &[]),
+    }
+}
+
+/// ALTER statements (`AlterInfo`, field 200: DuckDB's AlterType) whose second kind (field 300)
+/// BIcraft reads: tables (1) and views (2).
+fn alter_kind(kind: u64) -> Option<Fields> {
+    match kind {
+        1 | 2 => Some(&[(300, U)]),
+        _ => None,
+    }
+}
+
+/// The fields of an ALTER TABLE (`AlterTableType`) or ALTER VIEW (`AlterViewType`) by its kind
+/// (`serialize_parse_info.cpp`).
+fn alter_sub_kind(alter: u64, kind: u64) -> Option<Fields> {
+    match (alter, kind) {
+        // RENAME COLUMN: old and new name
+        (1, 1) => Some(&[(300, U), (400, S), (401, S)]),
+        // RENAME TO; RENAME VIEW
+        (1, 2) | (2, 1) => Some(&[(300, U), (400, S)]),
+        // ADD COLUMN: the column, IF NOT EXISTS
+        (1, 3) => Some(&[(300, U), (400, K::O(C::ColumnDefinition)), (401, B)]),
+        // DROP COLUMN: the name, IF EXISTS, CASCADE
+        (1, 4) => Some(&[(300, U), (400, S), (401, B), (402, B)]),
+        // ALTER COLUMN TYPE: the name, the type, the USING expression
+        (1, 5) => Some(&[(300, U), (400, S), (401, LT), (402, PE)]),
+        // SET DEFAULT / DROP DEFAULT
+        (1, 6) => Some(&[(300, U), (400, S), (401, PE)]),
+        // SET NOT NULL, DROP NOT NULL
+        (1, 8) | (1, 9) => Some(&[(300, U), (400, S)]),
+        // ADD CONSTRAINT
+        (1, 11) => Some(&[(300, U), (400, K::P(&K::O(C::Constraint)))]),
+        _ => None,
     }
 }
 
@@ -827,6 +890,7 @@ impl<'r, 'a> De<'r, 'a> {
         self.enter()?;
         let cls = class(c);
         let mut sub: Fields = &[];
+        let mut first = u64::MAX;
         let mut out = Vec::new();
         while let Some(id) = self.field_id()? {
             let kind = cls
@@ -844,6 +908,14 @@ impl<'r, 'a> De<'r, 'a> {
             {
                 let v = node.u().unwrap_or(u64::MAX);
                 sub = of(v).ok_or_else(|| unsupported(format!("a {} of kind {v}", cls.name)))?;
+                first = v;
+            }
+            if let Some((tid, of)) = cls.then
+                && tid == id
+            {
+                let v = node.u().unwrap_or(u64::MAX);
+                sub = of(first, v)
+                    .ok_or_else(|| unsupported(format!("a {} of kinds {first} and {v}", cls.name)))?;
             }
             out.push((id, node));
         }

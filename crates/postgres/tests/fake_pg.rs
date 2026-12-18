@@ -15,6 +15,8 @@ use bicraft_postgres::fake::{self, FakeServer, Method, Reply, Script};
 use bicraft_postgres::types::oid;
 use bicraft_postgres::{Credential, Password, Pool, PostgresConnector, Settings, sql, tls};
 
+#[path = "fake_pg/data_virtuality.rs"]
+mod data_virtuality;
 #[path = "fake_pg/netezza.rs"]
 mod netezza;
 

@@ -337,6 +337,12 @@ impl Source for Cds {
         self.feed()?.columns(&[set])
     }
 
+    fn structured(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        let set = Self::set_of(path)?.to_string();
+        self.prepare(&set)?;
+        self.feed()?.structured(&[set])
+    }
+
     fn folds_sort(&self) -> bool {
         true
     }
@@ -691,6 +697,11 @@ impl Source for BusinessCentral {
         feed.columns(&[set])
     }
 
+    fn structured(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        let (feed, set) = self.table(path)?;
+        feed.structured(&[set])
+    }
+
     fn folds_sort(&self) -> bool {
         true
     }
@@ -860,6 +871,11 @@ impl Source for Nav {
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         let set = self.service_of(path)?.to_string();
         self.feed()?.columns(&[set])
+    }
+
+    fn structured(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        let set = self.service_of(path)?.to_string();
+        self.feed()?.structured(&[set])
     }
 
     fn folds_sort(&self) -> bool {

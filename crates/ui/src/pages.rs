@@ -12,6 +12,7 @@ use bicraft_render::states::Pointer;
 use bicraft_render::{FontBook, GridDots, PageImage, RenderOptions};
 
 use crate::source::{Assets, Loaded, Notify};
+use crate::visual_rows::Further;
 
 /// Rendered pages kept.
 const CACHE: usize = 8;
@@ -23,10 +24,12 @@ const MAX_PIXELS: u64 = 40_000_000;
 /// whether it is drawn in high contrast (View › High-contrast colours, never in the file), and
 /// where the reader's pointer is (a hash of the [`Pointer`]: 0 for none; a button under it is
 /// drawn in its hover or press state), and the reader's view of the Gantts (a hash of their
-/// [`GanttView`]s: 0 for none; scrolled lines and zoomed time lines), and the author's grid drawn
-/// under the visuals (View › Gridlines: its step and dot side in thousandths of a report pixel
-/// and its colour; `None` for none), and the reader's today (a serial day: a Gantt's today line;
-/// `None` without a clock).
+/// [`GanttView`]s: 0 for none; scrolled lines and zoomed time lines), and the reader's scroll
+/// position in the visuals whose items overflow (a hash of their [`Scrolls`]: 0 for none), and
+/// the author's grid drawn under the visuals (View › Gridlines: its step and dot side in
+/// thousandths of a report pixel and its colour; `None` for none), and the reader's today (a
+/// serial day: a Gantt's today line; `None` without a clock), and the tables' rows read past the
+/// snapshot's (`crate::visual_rows::Further::key`: 0 for none).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Key {
     pub seq: u64,
@@ -36,6 +39,8 @@ pub struct Key {
     pub high_contrast: bool,
     pub pointer: u64,
     pub gantt: u64,
+    pub scroll: u64,
+    pub rows: u64,
     pub grid: Option<(u32, u32, u32, [u8; 4])>,
     pub today: Option<i64>,
 }
@@ -43,6 +48,11 @@ pub struct Key {
 /// The reader's view of each Gantt, by visual name: the app's view state
 /// ([`bicraft_render::RenderOptions::gantt`]).
 pub type GanttViews = HashMap<String, GanttView>;
+
+/// The first item the reader scrolled each visual to, by visual name (a grid's first column by
+/// `bicraft_render::hits::across_key`): the app's view state
+/// ([`bicraft_render::RenderOptions::scroll`], #35).
+pub type Scrolls = HashMap<String, usize>;
 
 impl Key {
     pub fn new(seq: u64, page: usize, scale: f32) -> Key {
@@ -59,6 +69,8 @@ impl Key {
             high_contrast: false,
             pointer: 0,
             gantt: 0,
+            scroll: 0,
+            rows: 0,
             grid: None,
             today: None,
         }
@@ -83,6 +95,25 @@ impl Key {
             gantt: h.finish() | 1,
             ..self
         }
+    }
+    /// The same page with its visuals scrolled to the reader's items `t`.
+    pub fn with_scroll(self, t: &Scrolls) -> Key {
+        use std::hash::{Hash, Hasher};
+        let mut list: Vec<(&String, &usize)> = t.iter().filter(|(_, first)| **first > 0).collect();
+        if list.is_empty() {
+            return Key { scroll: 0, ..self };
+        }
+        list.sort();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        list.hash(&mut h);
+        Key {
+            scroll: h.finish() | 1,
+            ..self
+        }
+    }
+    /// The same page with the tables' rows read past the snapshot's `f`.
+    pub fn with_rows(self, f: &Further) -> Key {
+        Key { rows: f.key, ..self }
     }
     /// The same page on the reader's day `today` (a serial day; `None`: no today line).
     pub fn with_today(self, today: Option<i64>) -> Key {
@@ -137,6 +168,8 @@ struct Job {
     assets: Arc<Assets>,
     pointer: Option<Pointer>,
     gantt: GanttViews,
+    scroll: Scrolls,
+    further: Further,
 }
 
 /// The pages' fonts: the bundled faces only (Selawik), in every shell, so the desktop draws
@@ -165,11 +198,23 @@ pub fn render(
     fonts: &FontBook,
     key: Key,
 ) -> Result<PageImage, String> {
-    render_at(snap, assets, fonts, key, None, &GanttViews::new())
+    render_at(
+        snap,
+        assets,
+        fonts,
+        key,
+        None,
+        &GanttViews::new(),
+        &Scrolls::new(),
+        &Further::default(),
+    )
 }
 
 /// [`render`] with the reader's pointer at `pointer` (`key` made with [`Key::with_pointer`])
-/// and the Gantts in the reader's views `gantt` (`key` made with [`Key::with_gantt`]).
+/// and the Gantts in the reader's views `gantt` (`key` made with [`Key::with_gantt`]), the
+/// visuals scrolled to the items `scroll` ([`Key::with_scroll`]), the tables' rows read past the
+/// snapshot's `further` ([`Key::with_rows`]).
+#[allow(clippy::too_many_arguments)]
 pub fn render_at(
     snap: &serde_json::Value,
     assets: &Assets,
@@ -177,10 +222,15 @@ pub fn render_at(
     key: Key,
     pointer: Option<&Pointer>,
     gantt: &GanttViews,
+    scroll: &Scrolls,
+    further: &Further,
 ) -> Result<PageImage, String> {
     let opts = RenderOptions {
         pointer: pointer.cloned(),
         gantt: gantt.clone(),
+        scroll: scroll.clone(),
+        read_further: further.visuals.clone(),
+        windows: further.windows.clone(),
         scale: key.scale(),
         hits: true,
         raw: true,
@@ -237,6 +287,8 @@ impl Pages {
                             job.key,
                             job.pointer.as_ref(),
                             &job.gantt,
+                            &job.scroll,
+                            &job.further,
                         )
                     }))
                     .unwrap_or_else(|_| Err("internal error while rendering".into()));
@@ -291,24 +343,45 @@ impl Pages {
     /// The page for `key`, rendering it when missing; while it renders, the closest page already
     /// drawn of the same snapshot (or an older one of the same page) stands in, scaled.
     pub fn get(&mut self, loaded: &Loaded, key: Key) -> Option<Rendered> {
-        self.get_at(loaded, key, None, &GanttViews::new())
+        self.get_at(
+            loaded,
+            key,
+            None,
+            &GanttViews::new(),
+            &Scrolls::new(),
+            &Further::default(),
+        )
     }
 
     /// [`Pages::get`] with the reader's pointer at `pointer` (`key` made with
-    /// [`Key::with_pointer`]) and the Gantts in the views `gantt` ([`Key::with_gantt`]).
+    /// [`Key::with_pointer`]), the Gantts in the views `gantt` ([`Key::with_gantt`]) and the
+    /// visuals at the items `scroll` ([`Key::with_scroll`]) and the tables' rows read past the
+    /// snapshot's `further` ([`Key::with_rows`]).
     pub fn get_at(
         &mut self,
         loaded: &Loaded,
         key: Key,
         pointer: Option<&Pointer>,
         gantt: &GanttViews,
+        scroll: &Scrolls,
+        further: &Further,
     ) -> Option<Rendered> {
         self.receive();
         if let Some(r) = self.cache.iter().find(|c| c.0 == key) {
             return Some(r.clone());
         }
         if let Some(fonts) = &self.sync {
-            let r = render_at(&loaded.snap, &loaded.assets, fonts, key, pointer, gantt).map(Arc::new);
+            let r = render_at(
+                &loaded.snap,
+                &loaded.assets,
+                fonts,
+                key,
+                pointer,
+                gantt,
+                scroll,
+                further,
+            )
+            .map(Arc::new);
             self.store((key, r));
             return self.cache.last().cloned();
         }
@@ -321,6 +394,8 @@ impl Pages {
                 assets: Arc::clone(&loaded.assets),
                 pointer: pointer.cloned(),
                 gantt: gantt.clone(),
+                scroll: scroll.clone(),
+                further: further.clone(),
             };
             if tx.send(job).is_ok() {
                 self.in_flight = Some(key);

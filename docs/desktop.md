@@ -4,7 +4,8 @@
 `.pbip` (or a project folder) or `.bim`, or connects to a BIcraft server, and shows the report
 the way the live viewer does: same drawing, same slicers and cross-filtering, same results. It
 uses no web engine: no browser, no Edge, no WebView2. The window is [egui](https://github.com/emilk/egui)
-over wgpu (DirectX 12 on Windows, Vulkan or OpenGL on Linux), like DeckCraft. The pages are drawn
+over wgpu (DirectX 12 on Windows, Vulkan or OpenGL on Linux, Metal on macOS), like DeckCraft, or
+over OpenGL where wgpu cannot start ([Building and distribution](#building-and-distribution)). The pages are drawn
 by `bicraft-render`, the pure-Rust port of the viewer's drawing that `bicraft-cli render` uses
 ([render.md](render.md)).
 
@@ -26,6 +27,7 @@ bicraft Sales.pbip --lang fr                 # French UI and French generated te
 bicraft --server https://bi.example.com --workspace sales   # a server (token below)
 bicraft --register                           # Windows: Start menu entry and Open with (per user)
 bicraft --unregister
+bicraft Sales.pbix --renderer gl             # draw the window with OpenGL (also BICRAFT_RENDERER=gl)
 ```
 
 ## The window
@@ -199,7 +201,9 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   column to the first grouping well), and selects it; a well's field onto a well moves or
   reorders it (`visual.move_field`), anywhere else removes it. The targets light up while
   dragging. A field's box, with a visual selected, adds it to the default role or removes it.
-  Right-click a well's field: Rename for this visual (`visual.rename_field`); on a value
+  Right-click a well's field: Rename for this visual (`visual.rename_field`), Move up and Move
+  down in its well (`visual.move_field`, greyed at the well's ends), Remove field
+  (`visual.unbind`, as its ×); on a value
   (measure or summarized column) **Show value as** › No calculation, Percent of grand total, and
   on a matrix Percent of column total / of row total (`visual.show_value_as`; the well then
   names it `%GT …`, `%CT …`, `%RT …`); on a category **Show items with no data**, a check that
@@ -224,7 +228,9 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   rows then read flat in keyboard order, each with its `tabOrder`, and the two arrows send
   `visual.tab_order` (0, 1000, 2000… in the order listed). Every gesture is one command, so one
   undo step; folded groups, the tab-order mode and the text being typed are view state. A reader
-  sees the list with the eye, rename and moves disabled.
+  sees the list with the eye, rename and moves disabled. A row's right-click menu (or Shift+F10
+  on the focused row; a right click selects the row) has Group (the selection, two visuals or
+  more), Ungroup (a group) and Hide or Show.
 - **Bookmarks pane** (ROADMAP M11.24, `crates/ui/src/bookmarks_pane.rs`): Desktop's Bookmarks
   pane, left of the Selection pane and closed until its rail icon (the pin) is clicked (open or collapsed
   and the width are preferences, `panes.bookmarks`). It lists the report's bookmarks in their
@@ -238,7 +244,9 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   (`bookmark.ungroup`), the moves (`bookmark.set {index}` within the bookmark's group or the
   list) and Desktop's three options for the bookmark selected: **Data** (apply its filters,
   `suppressData`), **Display** (apply its hidden visuals, `suppressDisplay`) and **Current page**
-  (go to its page, `suppressActiveSection`; off by default, as Desktop). A bookmark is stored as
+  (go to its page, `suppressActiveSection`; off by default, as Desktop). A row's right-click menu
+  (or Shift+F10 on the focused row) has Update, Rename, Delete, Group (the selected bookmarks
+  when the row is one of them, else the row) and, on a group, Ungroup. A bookmark is stored as
   the raw PBIR `bookmark` document (`report.bookmarks`) plus its `bookmarks.json`
   (`definition/bookmarks/bookmarks.json`, `report.resources`), so a file Desktop wrote keeps
   its order and groups. The pane's View writes the bookmark into the report (one undo step); a
@@ -392,7 +400,21 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   grid** on, to an 8 px grid where no guide is near (View › **Gridlines** shows it: the renderer
   draws its dots over the page background and under the visuals, `RenderOptions::grid`); Alt
   drags freely. View › **Lock objects** stops drags, resizes and
-  nudges (a click or a rubber band still selects).
+  nudges (a click or a rubber band still selects); Delete, Cut, Copy, Align and Group still act
+  (Desktop keeps Copy enabled; its paste was not observed).
+  These rules are Power BI Desktop's, checked in Desktop 2.161.851.0 (Store) on 2026-12-18 on our
+  synthetic project (one page of a card, a chart, a slicer and a table): drags at 100 % and 50 %
+  zoom snapped within 6 screen pixels (6 report pixels at 100 %, 12 at 50 %), to the other visuals'
+  edges and centres and the page's centre line; with Snap to grid the corner (or a resized edge)
+  went to the nearest multiple of 8, unless another visual's line was within reach, which won;
+  Desktop's switch for the guides is a global option, File › Options and settings › Options ›
+  Report settings › Visual options (on by default), and turned off it stopped every edge and
+  centre snap and the dashed guides. With Lock objects on, Desktop's selection had no handles, a
+  drag, a handle drag and the arrow keys moved nothing, while Delete, Cut, Format › Align and
+  Format › Group still changed the page, and the option was not saved in the project.
+  Recorded in `crates/ui/tests/desktop/canvas_editing.json`, which the canvas tests replay
+  (`canvas_desktop_tests.rs`). BIcraft keeps Smart guides on its View tab, beside the other page
+  options.
   The page image stays as it is during the drag; ghost outlines show where the visuals go and the
   status bar shows `x · y · width × height`; on release one `visual.move` is sent (one undo
   step) and the outlines stay until the next snapshot draws the moved visuals. The selection
@@ -452,7 +474,12 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   filtering are view state, as in Desktop: the model does not change; Clear sort and filters
   resets both. A click selects a cell, Shift+click extends the selection, a header click selects
   the column; Ctrl+C, Copy or the right-click menu copies the selection as tab-separated text
-  (rows not read yet are left out and the status bar says how many). The status bar has the table
+  (rows not read yet are left out and the status bar says how many); the cell's menu also has
+  Copy table (every row read, every column, the selection kept). A header's right click (or
+  Shift+F10 on it) selects the column and opens its menu: Sort ascending, Sort descending, Clear
+  sort, Clear filter (when it has them), Copy column, Copy table, then on a table New column, New
+  measure, Rename column and Delete column (`column.add`, `measure.add`, `column.rename`,
+  `column.remove`, on that column). The status bar has the table
   and its row count (`Table: Sales · 3,000 rows`, `of N` when filtered). The same grid shows a
   **query preview** (Home › Preview query, the pane's queries: `query.preview`, its first 1,000
   rows) and **See records** (right-click a data point of a visual, See records: the rows of the
@@ -566,14 +593,17 @@ of the buttons a key tip presses, as their click does.
   focused visual, it opens the selected visual's menu at its centre and keeps the selection. The
   first item takes the focus, the arrows move in the menu, Escape closes it and the focus returns
   to the control (the visual, on the canvas). A control without a right-click menu (a Selection
-  pane row) opens nothing. egui 0.37 reads the Menu key as `Key::Menu`, from winit's
-  `ContextMenu` key on the desktop and the browser's `ContextMenu` key value.
+  pane row) opens nothing. In a dialog (the Power Query editor's window) only the focused
+  control's own menu opens (#36; before, the key did nothing there). egui 0.37 reads the Menu
+  key as `Key::Menu`, from winit's `ContextMenu` key on the desktop and the browser's
+  `ContextMenu` key value.
 - **The canvas's visuals** (`crates/ui/src/visual_focus.rs`): each visual of the page shown is
   a focusable widget, after the page's own in Tab order. Tab and Shift+Tab visit them in the
   report's tab order (`tabOrder`, Selection pane › Tab order), then the visuals without one top
   to bottom, left to right; hidden visuals and groups are skipped. The focused visual is selected,
   as a click selects it, so the canvas's keys act on it: the arrows move it (Shift: 10 px, one
-  `visual.move`, the same nudge as with nothing focused), Ctrl+Right enters its data points,
+  `visual.move`, the same nudge as with nothing focused), Ctrl+Right enters its data points (a
+  slicer's items, `crates/ui/src/slicer_items.rs`),
   Shift+F10 or the Menu key opens its menu, Delete removes it (the focus then goes to the page),
   Ctrl+C, Ctrl+X, Ctrl+D copy, cut and duplicate it. Escape gives the focus back to the page and
   clears the selection. In the accessibility tree a visual is a figure named after its title,
@@ -648,6 +678,41 @@ two characters past 36, badge contrast), `shortcuts_list::tests`; offscreen capt
 keep F6, Ctrl+F6, F10, Alt and the Menu key for itself), nor in the running desktop window
 (whether Windows' own Alt / F10 window-menu handling comes first, whether Alt+Shift switches the
 input language before the digit arrives, whether Alt+Shift+digits reach a browser page, whether winit delivers the Menu key); docs/gaps.md G84.
+
+## Right-click menus (inventory, 2026-12-17)
+
+Where Power BI Desktop opens a menu on a right click, and what BIcraft does there. Desktop's
+items are summarized in our own words from Microsoft Learn's public pages (the Data view, Model
+view, Power Query user interface, Data pane, Filters pane, Selection pane, drill mode, Show as a
+table, sparklines, copy and paste of visuals). Every BIcraft menu opens by right click and by
+Shift+F10 or the Menu key on the focused item (`keyboard::context_menu`); its items run an engine
+command by id, greyed with the reason when the session cannot run it, or a UI action (copy to the
+clipboard, sort and filter of the Data view's grid). **Full**: every item Desktop's menu has that
+BIcraft can do; **partial**: some are missing (listed in docs/gaps.md G166); **none**: no menu.
+
+| Surface | Desktop's items (our words) | BIcraft today | Commands or actions |
+|---|---|---|---|
+| Canvas: a visual | Show as a table, spotlight, sort axis, export data, see records, analyze, group, copy, paste, duplicate, remove | full | `visual.*` of `menus::VISUAL`, `view.keep_drill`, `model.lineage`; Spotlight, Show as a table, Sort axis (`focus.rs`) |
+| Canvas: a chart's data point | drill down and up, next level, expand, drill through, include, exclude, see records, analyze, group | full (Include and Exclude 2026-12-17: a visual-level filter keeping or removing the point, or the points selected) | drill (`view.interact` drill actions), drillthrough, `visual.include`, `visual.exclude`, `visual.records`, `visual.analyze`, `visual.group_points` |
+| Canvas: a table's or matrix's value or row header | copy value, copy selection, drill and expand (matrix), include, exclude, see records | partial (2026-12-17): Copy value, Copy selection, drill and expand, See records, Include and Exclude; Copy selection copies the cell right-clicked, not a selection of several cells; a table's grouping cell has no Copy value | clipboard; `visual.expand`, drill actions, `visual.include`, `visual.exclude`, `visual.records` |
+| Canvas: a card, a text box, the empty page | the visual's menu; paste on the page | full | `menus::VISUAL`, `textbox.set`, `visual.paste` |
+| Page tabs | new, duplicate, rename, delete, hide, set as tooltip | full | `page.*` of `page_tabs::MENU`, rename inline |
+| Data pane (Report view): table | new measure, new column, new quick measure, refresh data, edit query, rename, delete, hide, mark as date table, incremental refresh, manage aggregations, unhide all, collapse or expand all, properties | partial (Edit query, Unhide all, Expand all and Collapse all 2026-12-18; Properties 2026-12-18: the Model view with the table selected and its Properties pane): no Manage aggregations | `table.entered_data`, `model.refresh`, `measure.add`, `column.add`, quick measure, `table.rename`, `table.remove`, `table.set`, `table.set_refresh_policy`, `query.list` (the editor on the table's query), `column.set` / `measure.set` (Unhide all, one each); Expand all and Collapse all are view state |
+| Data pane: column or measure | add to filters, add to drillthrough, new measure, new quick measure, new group, rename, delete, hide, properties | full (Add to filters and Add to drillthrough 2026-12-18: a column to the selected visual, the page shown or all pages, a measure to the selected visual; a column to the page shown, which becomes a drillthrough page, or another drillthrough page; Properties 2026-12-18: the Model view with the object selected and its Properties pane) | edit formula, `measure.add`, quick measure, `column.rename` / `measure.rename`, `*.remove`, `*.set` (hidden), TMDL script, lineage, groups, value styles, `visual.filter` / `page.filter` / `report.filter` (an empty card), `page.set_type` (the page's drillthrough fields and the column) |
+| Data pane: hierarchy, display folder | rename, delete, hide, new measure | partial: a hierarchy's New measure, Rename and Hide; a display folder's Rename (a name field in the tree: Enter renames, Escape cancels; its objects and subfolders follow), Delete folder (its objects and subfolders move up to where it was, none deleted) and Unhide all (its hidden objects) (2026-12-18, Report view's Data pane only: the Data view's and Model view's panes list no display folders); no New folder (a display folder exists only through its objects) or New measure in a folder | `measure.add`, `hierarchy.set`; a folder: one `column.set`, `measure.set` or `hierarchy.set` per object (`display_folder`, `hidden`) |
+| Visualizations pane: a well's field | remove field, rename for this visual, move, summarization, show value as, show items with no data, conditional formatting, new quick measure, add a sparkline | full (Remove field, Move up and Move down 2026-12-17; Conditional formatting and New quick measure 2026-12-18): Conditional formatting on a table's or matrix's value (background, font colour, data bars, icons, web URL), greyed elsewhere with the reason (a chart's formats are the Format pane's fx buttons); summarization is the field's list | `visual.unbind`, `visual.move_field`, `visual.conditional` (its dialog on that series), `measure.quick` (its dialog, the field as base), `visual.rename_field`, `visual.show_value_as`, `visual.show_items_no_data`, `visual.add_sparkline`, `visual.edit_sparkline` |
+| Filters pane: a filter card | the card's buttons (clear, lock, hide, remove); Learn lists no separate right-click menu | none (the card's buttons do it) | `visual.filter`, `page.filter`, `report.filter`, `*.clear_filters` |
+| Selection pane: a visual or group | group, ungroup, hide, show | full (2026-12-17; a right click selects the row; Group on the selection of two visuals or more) | `visual.group`, `visual.ungroup`, `visual.set_hidden` |
+| Bookmarks pane: a bookmark | update, rename, delete, group, ungroup, data, display, current page, all or selected visuals | partial (2026-12-17): Update, Rename (in place), Delete, Group, Ungroup; Data, Display, Current page and All or selected visuals stay the pane's options for the bookmark selected | `bookmark.update`, `bookmark.set`, `bookmark.rename_group`, `bookmark.remove`, `bookmark.group`, `bookmark.ungroup` |
+| Data view: a column header | sort, clear sort, clear filter, copy, copy table, new measure, new column, refresh data, edit query, rename, delete, hide, unhide all, new group, properties | full (2026-12-17): Sort ascending and descending, Clear sort, Clear filter, Copy column, Copy table, New column, New measure, Rename column, Delete column, Hide (Unhide), New group, Refresh data, Edit query; Unhide all (the table's hidden columns and measures) and Properties (the Model view on the column) 2026-12-18 | grid sort and filter (view state), clipboard, `column.add`, `measure.add`, `column.rename`, `column.remove`, `column.set` (hidden), `column.group`, `model.refresh`, `query.list` (the editor on the table's query) |
+| Data view: a cell | copy, copy table | full (Copy table 2026-12-17) | clipboard |
+| Data view: its Data pane | the Data pane's menus | full (2026-12-17): a table's Preview query, Refresh data, Edit query, New measure, New column, Hide, Mark as date table; a column's Hide, New group; a table's Unhide all, a table's and a column's Properties (2026-12-18); a column's New quick measure, Rename and Delete from model (2026-12-18; the pane lists tables and columns, measures are in the Report view's) | `query.preview`, `object_menus.rs`: `model.refresh`, `query.list`, `measure.add`, `column.add`, `table.set`, `column.set`, `column.group`, `measure.quick` (its dialog, the column as base), `column.rename`, `column.remove` (their forms) |
+| Model view: table, column, measure, relationship, background, layout tab | the Data pane's items; a relationship's properties and delete; a layout's rename, delete, add | full (2026-12-17: a table's New measure, New column, Hide, Mark as date table on the diagram and in the Data pane; a column's Hide, and New group on the diagram; a relationship's Properties; 2026-12-18: a table's Unhide all, a table's, column's or measure's Properties, which selects it alone for the Properties pane; a measure's Hide on the diagram and in the Data pane) | `menus::TABLE`, `COLUMN`, `MEASURE`, `RELATIONSHIP`, `MODEL`, `LAYOUT_TAB`, `model_explorer::COMMANDS`, `object_menus.rs` (`relationship.set` opens the Edit relationship window; Unhide all sends one `column.set` or `measure.set` per hidden object; a measure's Hide is `measure.set`; Properties is view state) |
+| DAX query view: a query tab, the Data pane | rename, duplicate, delete; quick queries (evaluate, define measures, column statistics) | full for tabs; partial for the pane (no column statistics) | tab actions; quick query text inserted |
+| TMDL view: a script tab | rename, duplicate, delete | full | tab actions |
+| Power Query: the queries list | copy, paste, delete, rename, duplicate, reference, move to group, move up or down, create function, convert to parameter, advanced editor, enable load, include in refresh, properties | partial: Copy (the query's M, 2026-12-17), New query, Duplicate, Reference, Rename, Delete, Move to group, Enable load, Include in refresh, Advanced editor (2026-12-17); Create function (a new function query, not loaded, of the parameters the query reads), Convert to parameter (greyed while the query loads) and Convert to query (2026-12-18); Move up and Move down among its group's queries (greyed at the group's ends; Close & Apply writes the order to `PBI_QueryOrder`), Properties (name, description, Enable load, Include in report refresh) and Paste (Ctrl+V in the list makes a query of the text copied; the menu item reads the clipboard where the shell can, and is greyed with how to paste elsewhere) (2026-12-18) | the editor's own steps until Close & Apply; `query.create_function`, `query.convert_parameter`, `query.new` (Paste: `blank` with the text), `query.rename`, `query.apply` (`order`, as `query.move`; `descriptions`, `loads`, `includes`) |
+| Power Query: a step | edit settings, rename, delete, delete until end, insert after, move, extract previous, view native query, diagnose, properties | partial: Edit settings, Rename, Delete, Insert step after (2026-12-17, on the step right-clicked), View native query, Diagnose step; Delete until end, Move up and Move down (2026-12-18; a move is greyed where the step would go before a step it reads), Extract previous (2026-12-18; the new query is not loaded); Properties (2026-12-18: its name and description, the `//` lines above the step in the query's M, shown as the step's tooltip) | the editor's actions (`query.edit_step` (`description`), `query.remove_step` (`until_end`), `query.move_step`, `query.extract_previous`, `query.apply_step`, `query.native`, `query.diagnose`) |
+| Power Query: the preview's column headers and cells | the column's transforms; a cell's filters and drill down | full (#36, its own lot) | `pq_editor::header_menu`, `pq_editor::cell_menu` |
 
 ## Insert: text boxes, buttons, shapes, images, page format (M11.20)
 
@@ -826,13 +891,136 @@ Enter or Space selects the focused one, Ctrl+Space adds it, Escape clears the vi
 and leaves. The focused point has a ring in the theme's `focus` token and shows its tooltip. Each
 key sends the action a click on that point sends.
 
+**Scrolling a visual whose items overflow it** (#35, 2026-12-17, `crates/ui/src/visual_scroll.rs`):
+a table's or matrix's rows and columns, a multi-row card's cards and the categories of column,
+bar and combo charts and of a waterfall's breakdown steps scroll in the Report view (the visual
+selected or not), focus mode, Reading view and on the phone canvas, the same on the desktop and
+in the browser. The thumb drags, a click on the track before or after it pages, the mouse wheel
+over the visual scrolls it (and the page once the visual is at its end), and a press on the
+scroll bar of a selected visual scrolls instead of starting a move. A bar runs down or sideways as
+the renderer draws it (a bar chart's categories down, a column chart's sideways); a sideways bar
+takes the sideways wheel (a trackpad's, or Shift with the wheel) and, on a chart, which has no bar
+down, the plain wheel too. The scroll bar is a widget of the accessibility tree (role scroll bar,
+its orientation, "Scroll the rows: rows 13–24 / 300", "Scroll the columns: …", "Scroll the
+categories: …", its value the first item shown, 0 to the last first item); Tab reaches it, and with
+the focus the arrows along it, Page Up / Page Down, Home and End scroll; Page Up / Page Down also
+scroll the visual that has the keyboard focus (its bar down, else its only bar; its arrows still
+move it, Ctrl+Right enters its data points). The first item shown is the app's view state
+(`App::scroll`; a grid's first column under `bicraft_render::hits::across_key`), drawn by the
+renderer (`RenderOptions::scroll`), never written to the file nor sent to the engine. One
+mechanism serves every visual: the renderer draws from the reader's item and records a
+`scroll_view` region (`bicraft_render::hits::scroll_view`: the items, the bar's strip, its
+orientation and its thumb), and the app lays the scroll bar there. A chart's categories keep
+their indices (`axes::Bands::from` places the reader's first category first), so its data
+points, tooltips and labels are those of the categories drawn; the value axis keeps the range of
+every category the chart reads, so it does not change as the categories scroll (Desktop's
+behaviour here not observed). A grid scrolls sideways by whole columns; a matrix's row headers
+scroll with its values (the renderer does not freeze them). The scroll range is the rows the
+snapshot holds for a visual (1,000 by default, `SnapshotLimits`); a table of more rows stops there
+(G165).
+
+Slicers scroll the same way since 2026-12-18 (`crates/render/src/slicers.rs`, `scrolled`): the
+classic list (with its hierarchy chevrons) and the new list slicer draw the rows that fit whole
+from the reader's row, "Select all" scrolling with the values and the search box staying on top; a
+button slicer shares the visual's height between its rows of tiles down to 32 px a tile, then
+scrolls by rows of tiles. A click or Ctrl+click on an item after scrolling selects that item (the
+items' regions are drawn where the items are). A slicer lists up to 1,000 values, the rows the
+snapshot gives a visual (300 before). Its scroll bar is named after the slicer ("Scroll Category,
+Slicer: items 13–24 / 300"). A new search in the slicer (its `selfFilter`, read from the file)
+shows the filtered list from its top (`visual_scroll::searched`). Desktop's scroll bar on
+slicers, its step and a button slicer's least tile height were not observed: these are BIcraft's
+choices. The dropdown's open list was already an egui list that scrolls.
+
+**A slicer's items from the keyboard and in the accessibility tree** (G173, 2026-12-18,
+`crates/ui/src/slicer_items.rs`): each item a list, new list, tile or button slicer shows
+("Select all" and a hierarchy slicer's rows included) is a check box of the accessibility tree,
+a radio button when the slicer is single select (the new list slicer by default, or Single select
+on), named after its value as drawn, with its checked state ("Select all" mixed while some items
+are selected) and its place among the slicer's items; they sit in a group (a radio group for
+single select) named after the slicer, under the slicer's own node. The renderer records what it
+drew of each item (`bicraft_render::hits::Check` on the item's hit). With the slicer focused (Tab)
+or selected, Ctrl+Right enters its items on the first one shown; the arrows move between them
+(a button slicer's tiles in reading order), Home and End go to the first and the last, Space or
+Enter selects the focused item as a click does, Ctrl+Space adds or removes it as Ctrl+click does,
+and Escape gives the focus back to the slicer. The focused item holds egui's focus (only it takes
+Tab, so Tab leaves the items) and has a ring in the theme's `focus` token; an item past the ones
+shown scrolls the slicer to it (`visual_scroll::reveal`). A change made from the keyboard is said
+in the status bar, the polite live region ("V002: selected"), once the page shows it. The dropdown
+slicer's open list is a group named after the slicer, of check boxes, or radio buttons for single
+select; Ctrl+Right on the focused dropdown slicer opens it with its first item focused, Tab and
+Space walk and toggle the items, and Escape closes it, the focus back on the slicer. Not done: a
+classic slicer's horizontal tiles past the visual's width are not drawn, so not reachable (G165).
+The HTML viewer (`bicraft-cli view`, `crates/view/src/page.html`) does the same since 2026-12-18
+(G175): over a slicer's drawing it lays each item as an element of role `checkbox` (`radio` for
+single select, in a `radiogroup`), named after its value, with `aria-checked` (`mixed` for a partly
+selected "Select all") and its place among all the items, in a group named after the slicer; the
+same keys walk, select and leave them, the focused item only in Tab order, and the page's polite
+live region says the new state. Its dropdown popup's items are check boxes or radio buttons the
+same way, Ctrl+Right opening it.
+
+Which visuals scroll (2026-12-17):
+
+| Visual | Direction | Scrolls | In this change |
+|---|---|:-:|:-:|
+| Table and matrix: rows | vertical | yes | yes |
+| Table: rows past the snapshot's 1,000 | vertical | yes since 2026-12-18: the bar spans the whole result, the rows read from the engine as the reader scrolls (`visual.rows`, below) | yes |
+| Matrix: rows past the snapshot's 1,000 data rows | vertical | no: it scrolls through the rows the snapshot gives (G165) | no |
+| Table and matrix: columns wider than the visual | horizontal | yes, by whole columns; a matrix's row headers stay in place when they take at most half its width (2026-12-18), else they scroll too | yes |
+| Table and matrix: column headers while the rows scroll | vertical | stay on top | no (already) |
+| Matrix: column groups past the first 60 | horizontal | yes, every group the snapshot gives (2026-12-18; past 60 groups the renderer builds only the columns in view and the last ones, and sizes every column from its header, its total and the first 8 rows, BIcraft's choice) | yes |
+| Multi-row card (classic and Fluent 2) | vertical | yes | yes |
+| Column, bar and combo charts: categories (`axes::scroll_bar`) | horizontal (vertical for bars) | yes, every category the snapshot gives (up to 1,000 since 2026-12-18; 40 for bars and 60 for columns before) | yes |
+| Line and area charts: categories | | no need (every category fits) | no (already) |
+| Waterfall: a breakdown's steps (`axes::stepped_scroll_bar` under Fluent 2, `axes::scroll_bar` else) | horizontal | yes, up to 1,000 categories (60 before 2026-12-18; a waterfall without a breakdown fits its 60 first categories) | yes |
+| Slicer: classic list (and its hierarchy), new list, a button slicer's rows of tiles | vertical | yes | yes |
+| Slicer: the dropdown's open list | vertical | yes (an egui list) | no (already) |
+| Slicer: the classic horizontal tiles past the visual's width | horizontal | yes, a bar under the tiles (2026-12-18; BIcraft's choice: Desktop's arrows at the sides not observed) | yes |
+| Decomposition tree: a level's members, levels wider than the visual | vertical, horizontal | yes (`decomp_scroll`, G34) | no (already) |
+| Gantt: tasks and the zoomed time line | vertical, horizontal | yes (`crate::gantt_ui`, G99) | no (already) |
+
+A table whose result has more rows than the snapshot gives (`SnapshotLimits::data_rows_per_visual`,
+1,000) scrolls through all of them since 2026-12-18 (`crates/ui/src/visual_rows.rs`): its scroll
+bar's range, thumb and accessible value span the whole result (`data.total_rows`), and when the
+reader scrolls past the rows the app holds it reads the rows around the scroll position from the
+engine, `visual.rows` ([mcp.md](mcp.md)), 1,000 rows from 200 above the first row in view, which the
+renderer draws at their place in the whole result instead of the snapshot's
+(`RenderOptions::windows`, `RenderOptions::read_further`); rows not read yet are blank for the
+moment the window takes. The app keeps one window per table of the page shown (at most 1,000 rows
+past the snapshot's, however far the reader scrolls; back within the first 1,000 the window is
+dropped), drops it when the table's data in the snapshot changes (a filter, a sort, an edit) or
+the page changes, and asks for one window per table at a time. The total row is the whole
+result's in every window (the engine evaluates it), and the rows are banded by their place in the
+whole result. A table with visual calculations or "Show value as" stops at the snapshot's rows
+(the engine refuses the window: those values read the rows before it), said in the status bar.
+BIcraft's choice: the column widths come from the rows held (the window's), so they can change
+between windows; Desktop's widths while it reads further are not compared.
+
+The HTML viewer (`crates/view/src/page.html`) scrolls the same visuals since 2026-12-18: tables
+and matrices both ways (a matrix's row headers frozen as above), multi-row cards, list, new list
+and button slicers, a classic slicer's tiles sideways, and (2026-12-18, second lot) the categories
+of column, bar and combo charts and a waterfall's breakdown steps. Each bar is an element of role
+`scrollbar` with its orientation, value, range and label (the app's words; a chart's and a
+slicer's name the visual), over the drawing: its thumb drags, its track pages, the wheel scrolls
+(Shift or a sideways wheel across) and it takes the same keys. The positions are the page's view
+state. A chart draws its categories from the reader's first one (`scrolledBands`, as the
+renderer's `Bands::scroll_to`), reads up to 1,000 of them (`MAX_SCROLLED_CATEGORIES`) and keeps
+the value axis of every category read; its thumb's place and length follow the whole range. The
+page's waterfall gained its Breakdown well for this (`waterfallBreakdown`, `steppedBands`,
+`stepLabels`: the renderer's steps, Other step and colours, value axis and labels; not the Fluent
+2 thinner bar, nor the plot moved for a first 35° label). A small multiple's panels keep their
+first categories and a still bar. In high contrast, where the server draws the page, the page
+sends the positions as `s` and the server draws from them (`RenderOptions::scroll`;
+[view-snapshot.md](view-snapshot.md#high-contrast-2026-12-01-no-snapshot-field)).
+
 BIcraft's visuals are **highlighted** by a data-point selection elsewhere on the page when
 they have a field in a measure role (they declare `supportsHighlight` since 2026-11-24,
 `interaction.mode` `highlight`: highlighted parts over dimmed marks, or dimmed units,
 [formats/bicraft-visuals.md](formats/bicraft-visuals.md) "Highlights"), filtered otherwise and
 by slicers (the Venn diagram is always filtered), and their
 selection is saved by `bookmark.capture` as the container's `highlight` (public bookmark schema
-2.1.0: one `SelectorsByColumn` per point, a `Comparison` per column) and restored by
+2.1.0: one `SelectorsByColumn` per point, a `Comparison` per column, a table row's columns in
+one `And`, with the visual's measures and `filterExpressionMetadata`, as Power BI Desktop
+2.161.851.0 writes it: [interaction-oracle.md](interaction-oracle.md#selections-over-several-tables-points-without-data-bookmarks-groups)) and restored by
 `bookmark.apply` and a reader's bookmark (`crates/engine/src/interact_highlight.rs`).
 
 The renderer also draws the interaction state the viewer draws: a point the selection leaves
@@ -938,8 +1126,30 @@ design, as is the drag and drop below).
   leaves it (by keyboard: the query's menu, Shift+F10, Move to group). A group dragged onto a
   sibling group takes its place; on a focused group row Alt+Shift+↑ / ↓ moves it, as its menu's
   Move up / Move down do. The order is written at Close & Apply (`query_group.order`).
+- **A column header's menu (#36).** A right click on a preview column header, or Shift+F10 or
+  the Menu key on a focused one, opens the column commands: Remove columns, Remove other
+  columns, Duplicate column, Remove duplicates, Remove errors, Sort ascending and descending,
+  Change type (the type badge's types), Replace values, Split column, Group by, Fill down and up,
+  Unpivot columns, Unpivot other columns and Rename column. Each adds the step its ribbon button
+  adds; Unpivot columns, which has no button, is the `unpivot` step over the picked columns
+  instead of the others. They act on the picked columns when the header is picked, else on its
+  column alone, which becomes the pick; the commands that read one column (Duplicate, Sort,
+  Split, Rename) are disabled, with their reason on hover, when several are picked. Not in the
+  menu: the Transform tab's Replace errors, Merge columns, Move and text formats (still on the
+  ribbon), and Add column from examples, Drill down, Add as new query and Unpivot only selected
+  columns, which the editor does not have.
+- **A preview cell's menu (#36).** A right click on a preview cell, or Shift+F10 or the Menu key
+  on a focused one, picks the cell's column alone and offers Copy (the value as text, null as
+  nothing), the column's filters applied to the value (the ones its filter menu offers: equals
+  and does not equal, plus begins with, ends with, contains and does not contain for text, and
+  the comparisons for numbers; the step is the one the filter form adds with that value typed,
+  and a date or date/time is written as a `#date` or `#datetime` literal as the value list
+  writes it) and Replace values with the value filled in. The filters are disabled, with the
+  reason on hover, on a null cell and on a time, duration or date/time/zone column. Not in the
+  menu: Drill down and Add as new query, which the editor does not have.
 
-Tests: `crates/ui/src/tests/pq_editor_ui_tests.rs`, `pq_tabs_ui_tests.rs`, `pq_folding_ui_tests.rs`.
+Tests: `crates/ui/src/tests/pq_editor_ui_tests.rs`, `pq_tabs_ui_tests.rs`, `pq_folding_ui_tests.rs`,
+`pq_header_menu_ui_tests.rs`.
 
 ## File dialogs
 
@@ -1534,6 +1744,19 @@ of the fonts egui embeds.
 Graphics: on Windows the app asks wgpu for DirectX 12 with the FXC shader compiler that ships
 with Windows (some OpenGL drivers and a stray `dxcompiler.dll` fail before the first frame);
 `WGPU_BACKEND` and `WGPU_DX12_COMPILER` override it.
+
+The window has a second renderer, eframe's OpenGL one (`glow`), for the GPUs wgpu cannot use
+(G133: an Intel HD Graphics 5000 Mac on macOS 11, where wgpu's Metal device was lost at start).
+`--renderer wgpu|gl`, else `BICRAFT_RENDERER`, chooses it; wgpu is the default. When wgpu fails
+before the first frame (eframe returns its error before the app is created: no adapter, a lost
+device, no surface), the app runs itself again once with the same arguments and `--renderer gl`,
+prints one line saying so with wgpu's error, and ends with that run's exit code; if OpenGL fails
+too, the second run's error and wgpu's are both printed and the exit code is 1. The restart is a
+new process (winit makes one event loop per process), and it cannot loop: the OpenGL run never
+restarts. The app, its file or server, the recovery journal and the control channel are made once
+the window and its renderer are there, so the failed start has opened nothing and bound no port,
+and `--control` and `--control-file` work in the second run as in the first (its token file
+names the second run's `pid`). An error once the app runs ends it as before.
 
 **UI tests** run without a GPU (egui_kittest, the window's logic and accessibility tree): open a
 file, the title, the page tabs, switch pages, the Model and Validation tabs, French, slicer and

@@ -436,6 +436,19 @@ fn a_views_tooltip_page_is_drawn_in_its_own_colours() {
     assert_eq!(get(&rd2, &format!("drawn/{main}?v={}", p.vid)).status, 404);
     assert_eq!(get(&rd, &format!("drawn/9?v={}", p.vid)).status, 404);
     assert_eq!(get(&rd, &format!("drawn/x?v={}", p.vid)).status, 400);
+    // #35: the reader's scroll positions (`s`) reach the drawing, checked as hostile input
+    let sl = snap["report"]["pages"][main]["visuals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|v| v["name"] == slicer)
+        .unwrap();
+    let scrolled = get(&rd, &format!("contrast/{main}?v={}&s={sl}.2", p.vid));
+    assert_eq!(scrolled.status, 200, "{}", scrolled.text());
+    assert_eq!(
+        get(&rd, &format!("contrast/{main}?v={}&s=9999.1", p.vid)).status,
+        400
+    );
 
     // the picture is the view's filtered snapshot drawn in its own colours
     let draw = |hc: bool| {

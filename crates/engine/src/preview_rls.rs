@@ -664,6 +664,7 @@ fn compute(s: &Session, main: &mut State, v: &Result<ViewAs, String>) -> Securit
     let limits = PreviewLimits {
         rows_per_visual: 0,
         top_rows: false,
+        offset: 0,
         table_rows: RLS_TABLE_ROWS,
         fallback_rows: RLS_TABLE_ROWS,
         budget: general::rls::MAX_TOTAL,

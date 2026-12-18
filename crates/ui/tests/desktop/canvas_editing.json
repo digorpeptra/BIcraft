@@ -1,0 +1,90 @@
+{
+  "source": "Power BI Desktop 2.161.851.0 (Microsoft Store, French UI), 2026-12-18: our synthetic project (one table Sales built by a DAX DATATABLE, page Main of 1280 x 720 with a card, a column chart, a list slicer and a table, page Other with a second slicer in the same sync group and a card, two bookmarks) written by bicraft-cli, opened in Desktop; the report view was driven through its DevTools port (pointer and key events) and each visual's box read from the page's DOM (report pixels: the box over the page canvas's scale). Drags start inside the dragged visual (a resize at its bottom-right handle) and move by `delta` (report pixels); `got` is where Desktop left the visual [x, y] (or [x, y, width, height]); each drag was undone before the next. Our own observation; no Desktop file is kept. docs/desktop.md \"Canvas editing as Desktop does it\".",
+  "desktop": "2.161.851.0",
+  "page": [1280, 720],
+  "others": [[40, 40, 200, 120], [40, 40, 400, 300], [40, 40, 400, 300], [800, 40, 400, 300]],
+  "others_note": "the card, the column chart, the group Desktop made of both (same box as the chart), the table",
+  "dragged": [40, 240, 200, 250],
+  "drags": [
+    {
+      "note": "Actual size (100 %), smart guides on, Snap to grid off: the slicer's left edge brought d px from the table's (x = 800); its centre is 5 px under the page's centre line",
+      "zoom": 1.0, "smart_guides": true, "grid": false, "kind": "move",
+      "cases": [
+        {"delta": [748, 0], "got": [788, 235]}, {"delta": [750, 0], "got": [790, 235]},
+        {"delta": [751, 0], "got": [791, 235]}, {"delta": [752, 0], "got": [792, 235]},
+        {"delta": [753, 0], "got": [793, 235]}, {"delta": [754, 0], "got": [800, 235]},
+        {"delta": [755, 0], "got": [800, 235]}, {"delta": [756, 0], "got": [800, 235]},
+        {"delta": [757, 0], "got": [800, 235]}, {"delta": [758, 0], "got": [800, 235]},
+        {"delta": [759, 0], "got": [800, 235]}, {"delta": [761, 0], "got": [800, 235]},
+        {"delta": [762, 0], "got": [800, 235]}, {"delta": [763, 0], "got": [800, 235]},
+        {"delta": [764, 0], "got": [800, 235]}, {"delta": [765, 0], "got": [800, 235]},
+        {"delta": [766, 0], "got": [800, 235]}, {"delta": [767, 0], "got": [807, 235]},
+        {"delta": [768, 0], "got": [808, 235]}, {"delta": [769, 0], "got": [809, 235]},
+        {"delta": [770, 0], "got": [810, 235]}, {"delta": [772, 0], "got": [812, 235]}
+      ]
+    },
+    {
+      "note": "50 % zoom (the status bar's Zoom out), the same drags: the reach doubles in report pixels (6 screen pixels). Desktop left y at 234, one pixel above the page-centre snap (235): rounding of the half-pixel screen positions at this zoom, so y is compared within 1 px here",
+      "zoom": 0.5, "smart_guides": true, "grid": false, "kind": "move", "y_within": 1,
+      "cases": [
+        {"delta": [764, 0], "got": [800, 234]}, {"delta": [766, 0], "got": [800, 234]},
+        {"delta": [768, 0], "got": [800, 234]}, {"delta": [770, 0], "got": [800, 234]},
+        {"delta": [772, 0], "got": [800, 234]}, {"delta": [774, 0], "got": [814, 234]},
+        {"delta": [776, 0], "got": [816, 234]}
+      ]
+    },
+    {
+      "note": "View › Snap to grid on, far from every other line: the top-left corner goes to the nearest multiple of 8 (a half rounds up)",
+      "zoom": 1.0, "smart_guides": true, "grid": true, "kind": "move",
+      "cases": [
+        {"delta": [460, 60], "got": [504, 304]}, {"delta": [461, 61], "got": [504, 304]},
+        {"delta": [462, 62], "got": [504, 304]}, {"delta": [463, 63], "got": [504, 304]},
+        {"delta": [464, 64], "got": [504, 304]}, {"delta": [465, 65], "got": [504, 304]},
+        {"delta": [466, 66], "got": [504, 304]}, {"delta": [467, 67], "got": [504, 304]},
+        {"delta": [468, 68], "got": [512, 312]}, {"delta": [469, 69], "got": [512, 312]},
+        {"delta": [470, 70], "got": [512, 312]}, {"delta": [471, 71], "got": [512, 312]},
+        {"delta": [472, 72], "got": [512, 312]}, {"delta": [473, 73], "got": [512, 312]},
+        {"delta": [474, 74], "got": [512, 312]}, {"delta": [475, 75], "got": [512, 312]},
+        {"delta": [476, 76], "got": [520, 320]}, {"delta": [477, 77], "got": [520, 320]}
+      ]
+    },
+    {
+      "note": "Snap to grid on near the table's left edge: the edge wins over the grid (795 and 805 would go to 792 and 808 on the grid); y has no line near and goes to the grid",
+      "zoom": 1.0, "smart_guides": true, "grid": true, "kind": "move",
+      "cases": [
+        {"delta": [755, 3], "got": [800, 240]}, {"delta": [757, 3], "got": [800, 240]},
+        {"delta": [763, 3], "got": [800, 240]}, {"delta": [765, 3], "got": [800, 240]}
+      ]
+    },
+    {
+      "note": "File › Options and settings › Options › Global › Report settings, Visual options: the smart guides option off (on by default; Desktop's French UI calls it Afficher des repères actifs quand les visuels sont alignés). No edge or centre snaps (not the page centre either) and no dashed guide is drawn during the drag",
+      "zoom": 1.0, "smart_guides": false, "grid": false, "kind": "move",
+      "cases": [
+        {"delta": [754, 0], "got": [794, 240]}, {"delta": [757, 0], "got": [797, 240]},
+        {"delta": [759, 0], "got": [799, 240]}, {"delta": [761, 0], "got": [801, 240]},
+        {"delta": [763, 0], "got": [803, 240]}, {"delta": [766, 0], "got": [806, 240]}
+      ]
+    },
+    {
+      "note": "Snap to grid on, the bottom-right handle dragged: the moved edges go to the grid, unless an edge is near another visual's line (5: the right edge took the card's right edge, x = 240)",
+      "zoom": 1.0, "smart_guides": true, "grid": true, "kind": "resize_se",
+      "cases": [
+        {"delta": [5, 5], "got": [40, 240, 200, 256]},
+        {"delta": [13, 13], "got": [40, 240, 216, 264]}
+      ]
+    }
+  ],
+  "lock_objects": {
+    "note": "View › Lock objects on (Verrouiller les objets): the selected card (or card and chart for align and group) after each action; `changed`: whether the page changed. The selection shows a frame without resize handles. The visual menu, the Format tab (Align, Group, layer order) and Home's Cut and Copy stay enabled, and Gridlines and Snap to grid still toggle. Unlocked, the same drag and arrow key moved the card (the control). Saving with Lock objects on wrote nothing of it into the project (report.json, the pages, the visuals, .pbi/localSettings.json). Paste could not be observed (the clipboard was not reachable from the session that drove Desktop)",
+    "saved_in_file": false,
+    "actions": [
+      {"action": "drag", "changed": false},
+      {"action": "resize", "changed": false},
+      {"action": "nudge", "changed": false},
+      {"action": "delete", "changed": true},
+      {"action": "cut", "changed": true},
+      {"action": "align", "changed": true},
+      {"action": "group", "changed": true}
+    ]
+  }
+}

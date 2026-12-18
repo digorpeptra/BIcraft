@@ -281,6 +281,7 @@ fn query(
     let lim = PreviewLimits {
         rows_per_visual: FIELD_ROWS,
         top_rows: false,
+        offset: 0,
         ..*limits
     };
     // cached on its own, so an estimate cut by the time budget resumes where it stopped

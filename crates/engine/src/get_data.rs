@@ -80,9 +80,16 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
         Some("dynamics_nav") => return navigate_dynamics_nav(s, p, false),
         Some("business_central_onprem") => return navigate_dynamics_nav(s, p, true),
         Some("intune") => return navigate_intune(s, p),
+        Some("cognite") => return navigate_cognite(s, p),
+        Some("datamarts") => return navigate_datamarts(s, p),
+        Some("sdmx") => return navigate_sdmx(s, p),
+        Some("outlook_calendar") => return navigate_outlook_calendar(s, p),
+        Some("analysisservices") => return crate::xmla::navigate(s, p),
+        Some("atscale") => return crate::xmla::atscale_navigate(s, p),
         Some("cosmosdb_v2") => return navigate_cosmosdb_v2(s, p),
         Some("fabric_sql") => return navigate_fabric(s, p, false),
         Some("fabric_sql_analytics") => return navigate_fabric(s, p, true),
+        Some("synapse_workspace") => return navigate_synapse(s, p),
         Some("amazonathena") => return crate::amazonathena::navigate(s, p),
         Some("onelake") => return navigate_onelake(s, p),
         Some(family @ ("python" | "r")) => return navigate_script(s, p, family),
@@ -110,6 +117,10 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
             "use_ssl",
             "project",
             "billing_project",
+            "audience",
+            "use_storage_api",
+            "connection_timeout",
+            "command_timeout",
             "catalog",
             "account",
             "container",
@@ -121,6 +132,10 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
             "subscriptions",
             "management_groups",
             "result_truncated",
+            "scope_value",
+            "months",
+            "start_date",
+            "end_date",
             "property",
             "dimensions",
             "measures",
@@ -130,6 +145,11 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
             "dsn",
             "share",
             "search_query",
+            "key_column",
+            "region",
+            "within",
+            "workspace",
+            "pool",
         ],
     )?;
     let kind = opt_str(p, "kind")?.map(str::to_ascii_lowercase);
@@ -157,7 +177,20 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
         return Err("`connection_string` is taken by kinds odbc and oledb".into());
     }
     if kind.as_deref() == Some("bigquery") {
-        return navigate_bigquery(s, p);
+        return navigate_bigquery(s, p, false);
+    }
+    if kind.as_deref() == Some("bigquery_entra") {
+        return navigate_bigquery(s, p, true);
+    }
+    for k in [
+        "audience",
+        "use_storage_api",
+        "connection_timeout",
+        "command_timeout",
+    ] {
+        if p.get(k).is_some() {
+            return Err(format!("`{k}` is taken by kind bigquery_entra"));
+        }
     }
     if kind.as_deref() == Some("googleanalytics") {
         return crate::google_analytics::navigate(s, p);
@@ -165,6 +198,19 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
     for k in ["property", "dimensions", "measures"] {
         if p.get(k).is_some() {
             return Err(format!("`{k}` is taken by kind googleanalytics"));
+        }
+    }
+    if kind.as_deref() == Some("smartsheet") {
+        return crate::smartsheet::navigate(s, p);
+    }
+    for k in ["region", "within"] {
+        if p.get(k).is_some() {
+            return Err(format!("`{k}` is taken by kind smartsheet"));
+        }
+    }
+    for k in ["workspace", "pool"] {
+        if p.get(k).is_some() {
+            return Err(format!("`{k}` is taken by kind synapse_workspace"));
         }
     }
     if kind.as_deref() == Some("azurestorage") {
@@ -187,6 +233,14 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
     }
     if kind.as_deref() == Some("salesforce") {
         return navigate_salesforce(s, p);
+    }
+    if kind.as_deref() == Some("costmanagement") {
+        return crate::resourcegraph::navigate_cost(s, p);
+    }
+    for k in ["scope_value", "months", "start_date", "end_date"] {
+        if p.get(k).is_some() {
+            return Err(format!("`{k}` is taken by kind costmanagement"));
+        }
     }
     if kind.as_deref() == Some("resourcegraph") {
         return crate::resourcegraph::navigate(s, p);
@@ -219,6 +273,9 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
     }
     if kind.as_deref() == Some("elasticsearch") {
         return crate::opensearch::elastic_navigate(s, p);
+    }
+    if p.get("key_column").is_some() {
+        return Err("`key_column` is taken by kind elasticsearch".into());
     }
     if let Some(k @ ("opensearch" | "amazon_opensearch")) = kind.as_deref() {
         return crate::opensearch::navigate(s, p, k == "amazon_opensearch");
@@ -282,6 +339,9 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
     }
     if kind.as_deref() == Some("vertica") {
         return navigate_vertica(s, p);
+    }
+    if kind.as_deref() == Some("datavirtuality") {
+        return navigate_datavirtuality(s, p);
     }
     if kind.as_deref() == Some("azure_postgresql") {
         return navigate_sql(s, p, "postgresql", Variant::Azure);
@@ -656,6 +716,103 @@ fn navigate_sql(s: &Session, p: &Value, kind: &'static str, variant: Variant) ->
     Ok(out)
 }
 
+/// `source.navigate {kind: synapse_workspace, workspace?, pool?, database?}`: one level of an
+/// Azure Synapse Analytics workspace (docs/formats/synapse-workspace.md), listed by its
+/// connector. Without `workspace`: the workspaces; with a workspace alone: its SQL pools
+/// (`Built-in`, the serverless one, then the dedicated pools, each with its `status`; a dedicated
+/// pool not `Online` carries an `error` naming its status); with the `Built-in` pool and no
+/// database: the pool's databases; else the tables and views of the database (a dedicated pool's
+/// is the pool, the default), each with its `Synapse.Contents()…` query. An entry above the tables
+/// has no `m` but a `navigate`: the parameters that list what it holds.
+fn navigate_synapse(s: &Session, p: &Value) -> Result<Value, String> {
+    use bicraft_sqlserver::synapse::{ONLINE, SERVERLESS};
+    allow(p, &["kind", "workspace", "pool", "database"])?;
+    let workspace = opt_str(p, "workspace")?.map(str::trim);
+    let pool = opt_str(p, "pool")?.map(str::trim);
+    let named = opt_str(p, "database")?.map(str::trim);
+    if [workspace, pool, named]
+        .iter()
+        .flatten()
+        .any(|t| t.is_empty() || t.chars().count() > 1024)
+        || (workspace.is_none() && (pool.is_some() || named.is_some()))
+        || (pool.is_none() && named.is_some())
+    {
+        return Err(format!(
+            "`workspace`, `pool` and `database` must name a workspace, a SQL pool of it ({SERVERLESS} for the \
+             serverless one) and a database of the pool (1 to 1024 characters each), each only with the ones \
+             before it"
+        ));
+    }
+    let (connectors, _) = crate::refresh::connectors(s, &["synapse".to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let mut out = json!({
+        "kind": "synapse_workspace",
+        "allow_connectors": ["synapse"],
+    });
+    for (k, v) in [("workspace", workspace), ("pool", pool)] {
+        if let Some(v) = v {
+            out[k] = json!(v);
+        }
+    }
+    let database = match (workspace, pool) {
+        (Some(w), Some(pl)) => match named {
+            Some(d) => Some((w, pl, d)),
+            None if pl == SERVERLESS => None,
+            None => Some((w, pl, pl)),
+        },
+        _ => None,
+    };
+    let items: Vec<Value> = if let Some((w, pl, d)) = database {
+        out["database"] = json!(d);
+        bicraft_data::m::navigate::synapse(w, pl, d, &opts)
+            .map_err(|e| crate::datasrc::describe(&e, None))?
+            .into_iter()
+            .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+            .collect()
+    } else {
+        let path: Vec<&str> = workspace.into_iter().chain(pool).collect();
+        bicraft_data::m::navigate::synapse_level(&path, &opts)
+            .map_err(|e| crate::datasrc::describe(&e, None))?
+            .into_iter()
+            .map(|e| {
+                let mut v = json!({"name": &e.name, "kind": &e.kind, "m": "", "hidden": false});
+                let mut next = json!({"kind": "synapse_workspace"});
+                match (workspace, pool) {
+                    (None, _) => next["workspace"] = json!(&e.name),
+                    (Some(w), None) => {
+                        next["workspace"] = json!(w);
+                        next["pool"] = json!(&e.name);
+                        v["status"] = json!(&e.status);
+                    }
+                    (Some(w), Some(pl)) => {
+                        next["workspace"] = json!(w);
+                        next["pool"] = json!(pl);
+                        next["database"] = json!(&e.name);
+                    }
+                }
+                // a paused dedicated pool: nothing is sent to its endpoint
+                if !e.status.is_empty() && e.status != ONLINE {
+                    v["error"] = json!(format!(
+                        "the dedicated SQL pool `{}` is {}, not {ONLINE}: resume it to read its tables",
+                        e.name, e.status
+                    ));
+                } else {
+                    v["navigate"] = next;
+                }
+                v
+            })
+            .collect()
+    };
+    out["truncated"] = json!(items.len() >= bicraft_data::m::navigate::MAX_ITEMS);
+    out["items"] = json!(items);
+    Ok(out)
+}
+
 /// `source.navigate {kind: fabric_sql, workspace, database}` (a SQL database in Fabric, the
 /// workspace and the database by their Fabric REST API ids) or `{kind: fabric_sql_analytics,
 /// workspace, database, artifact_type}` (an item's SQL analytics endpoint: the workspace id, the
@@ -869,8 +1026,9 @@ fn navigate_oledb(s: &Session, p: &Value) -> Result<Value, String> {
         }
         Reach::AnalysisServices { .. } => {
             return Err(
-                "Get data lists no Analysis Services endpoint yet: write OleDb.Query with a statement \
-                 and preview it with allow_connectors [\"analysisservices\"]"
+                "an Analysis Services OLE DB connection is not listed: list the endpoint's cubes with kind \
+                 analysisservices and its msmdpump.dll URL, or write OleDb.Query with a statement and preview it \
+                 with allow_connectors [\"analysisservices\"]"
                     .into(),
             );
         }
@@ -1006,9 +1164,28 @@ fn navigate_clickhouse(s: &Session, p: &Value) -> Result<Value, String> {
 /// `source.navigate {kind: bigquery, project?, billing_project?}`: the tables and views of each
 /// dataset of each project the session's token can list (of `project` alone when given) through
 /// the BigQuery connector, each item's `m` the navigation query of `GoogleBigQuery.Database`
-/// (with `[BillingProject = …]` when `billing_project` is given).
-fn navigate_bigquery(s: &Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["kind", "project", "billing_project"])?;
+/// (with `[BillingProject = …]` when `billing_project` is given). With `entra` (`kind:
+/// bigquery_entra {billing_project, project?, audience?, use_storage_api?, connection_timeout?,
+/// command_timeout?}`), of `GoogleBigQueryAad.Database(billing_project[, [BYOID_AudienceUri,
+/// UseStorageApi, ConnectionTimeout, CommandTimeout]])`, which signs in with the session's
+/// Microsoft Entra token.
+fn navigate_bigquery(s: &Session, p: &Value, entra: bool) -> Result<Value, String> {
+    if entra {
+        allow(
+            p,
+            &[
+                "kind",
+                "project",
+                "billing_project",
+                "audience",
+                "use_storage_api",
+                "connection_timeout",
+                "command_timeout",
+            ],
+        )?;
+    } else {
+        allow(p, &["kind", "project", "billing_project"])?;
+    }
     let name = |k: &str| -> Result<Option<&str>, String> {
         let v = opt_str(p, k)?.map(str::trim).filter(|v| !v.is_empty());
         if v.is_some_and(|v| v.chars().count() > 1024 || v.chars().any(char::is_control)) {
@@ -1017,6 +1194,37 @@ fn navigate_bigquery(s: &Session, p: &Value) -> Result<Value, String> {
         Ok(v)
     };
     let (project, billing) = (name("project")?, name("billing_project")?);
+    let audience = match opt_str(p, "audience")?.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(a) => Some(bicraft_bigquery::sts::audience(a)?),
+        None => None,
+    };
+    // the advanced options of Learn's connection dialog, written into the function's record
+    let seconds = |k: &str| -> Result<Option<u32>, String> {
+        match p.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .filter(|n| (1..=86_400).contains(n))
+                .and_then(|n| u32::try_from(n).ok())
+                .map(Some)
+                .ok_or_else(|| format!("`{k}` must be a whole number of seconds from 1 to 86400")),
+        }
+    };
+    let aad = bicraft_data::m::navigate::BigQueryAadOptions {
+        audience: audience.clone(),
+        use_storage_api: opt_bool(p, "use_storage_api")?,
+        connection_timeout: seconds("connection_timeout")?,
+        command_timeout: seconds("command_timeout")?,
+    };
+    let entra_billing = match (entra, billing) {
+        (true, Some(b)) => Some(b),
+        (true, None) => {
+            return Err(
+                "`billing_project` is required by kind bigquery_entra (GoogleBigQueryAad.Database)".into(),
+            );
+        }
+        (false, _) => None,
+    };
     let (connectors, _) = crate::refresh::connectors(s, &["bigquery".to_string()], false)?;
     let opts = SourceOptions {
         limits: Limits::default(),
@@ -1024,16 +1232,19 @@ fn navigate_bigquery(s: &Session, p: &Value) -> Result<Value, String> {
         connectors,
         ..SourceOptions::default()
     };
-    let (items, stopped) = bicraft_data::m::navigate::bigquery(billing, project, &opts)
-        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let listed = match entra_billing {
+        Some(b) => bicraft_data::m::navigate::bigquery_aad(b, &aad, project, &opts),
+        None => bicraft_data::m::navigate::bigquery(billing, project, &opts),
+    };
+    let (items, stopped) = listed.map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
     let items: Vec<Value> = items
         .into_iter()
         .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
         .collect();
     let mut out = json!({
-        "kind": "bigquery",
-        "server": bicraft_bigquery::SOURCE,
+        "kind": if entra { "bigquery_entra" } else { "bigquery" },
+        "server": if entra { bicraft_bigquery::SOURCE_AAD } else { bicraft_bigquery::SOURCE },
         "items": items,
         "truncated": truncated,
         "allow_connectors": ["bigquery"],
@@ -1043,6 +1254,9 @@ fn navigate_bigquery(s: &Session, p: &Value) -> Result<Value, String> {
     }
     if let Some(v) = billing {
         out["billing_project"] = json!(v);
+    }
+    if let Some(v) = audience {
+        out["audience"] = json!(v);
     }
     Ok(out)
 }
@@ -1474,6 +1688,36 @@ fn navigate_business_central(s: &Session, p: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
+/// `source.navigate {kind: outlook_calendar, hierarchical?, column_view?}`: the signed-in user's
+/// Outlook calendars through the OData connector (Microsoft Entra sign-in to Microsoft Graph
+/// only), each item's `m` the navigation query of `MicrosoftGraphCalendar.Contents(…)`; with
+/// `hierarchical: false`, one `Events` item, the call itself (docs/formats/outlook.md).
+fn navigate_outlook_calendar(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["kind", "hierarchical", "column_view"])?;
+    let hierarchical = opt_bool(p, "hierarchical")?.unwrap_or(true);
+    let all_columns = match opt_str(p, "column_view")? {
+        None | Some("Basic") => false,
+        Some("All") => true,
+        Some(_) => return Err("`column_view` must be \"Basic\" or \"All\"".into()),
+    };
+    let items = bicraft_data::m::navigate::outlook_calendar(hierarchical, all_columns, &odata_listing(s)?)
+        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    Ok(json!({
+        "kind": "outlook_calendar",
+        "source": bicraft_data::m::sources::MICROSOFT_GRAPH,
+        "hierarchical": hierarchical,
+        "column_view": if all_columns { "All" } else { "Basic" },
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["odata"],
+    }))
+}
+
 /// `source.navigate {kind: dynamics_nav, url, company}`: the OData web services a Dynamics NAV
 /// or Business Central on-premises server instance publishes for a company, through the OData
 /// connector (Basic credential only), each item's `m` the navigation query of
@@ -1550,6 +1794,137 @@ fn navigate_intune(s: &Session, p: &Value) -> Result<Value, String> {
         out["max_history_days"] = json!(d);
     }
     Ok(out)
+}
+
+/// `source.navigate {kind: cognite, project, environment?}`: the entity sets of a Cognite Data
+/// Fusion OData service through the OData connector (Microsoft Entra sign-in only), each item's
+/// `m` the navigation query of `Cognite.Contents(project[, environment])`
+/// (docs/formats/cognite.md). The connector checks the arguments.
+fn navigate_cognite(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["kind", "project", "environment"])?;
+    let project = str_param(p, "project")?.trim();
+    let environment = opt_str(p, "environment")?
+        .map(str::trim)
+        .filter(|e| !e.is_empty());
+    if project.is_empty() {
+        return Err("`project` must name a CDF project or a data model URL".into());
+    }
+    if project.len() > MAX_URL || environment.is_some_and(|e| e.len() > MAX_URL) {
+        return Err(format!("`project` and `environment` are at most {MAX_URL} bytes"));
+    }
+    let items = bicraft_data::m::navigate::cognite(project, environment, &odata_listing(s)?)
+        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    let mut out = json!({
+        "kind": "cognite",
+        "project": project,
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["odata"],
+    });
+    if let Some(e) = environment {
+        out["environment"] = json!(e);
+    }
+    Ok(out)
+}
+
+/// `source.navigate {kind: datamarts, server}`: the tables and views of each database of a Power
+/// BI datamart's TDS endpoint, listed by the SQL Server connector with a Microsoft Entra token
+/// only, each item's `m` the navigation query of `PowerBI.Datamarts(server)`
+/// (docs/formats/fabric.md, *Power BI datamarts*).
+fn navigate_datamarts(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["kind", "server"])?;
+    let server = str_param(p, "server")?.trim();
+    if server.is_empty() {
+        return Err("`server` must name a datamart's TDS endpoint".into());
+    }
+    let (connectors, _) = crate::refresh::connectors(s, &["sqlserver".to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let (items, truncated) = bicraft_data::m::navigate::datamarts(server, &opts)
+        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    Ok(json!({
+        "kind": "datamarts",
+        "server": server,
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["sqlserver"],
+    }))
+}
+
+/// `source.navigate {kind: sdmx, url, option, language?}`: an SDMX data query, whose
+/// `SDMX.Contents(url, option[, language])` call is a table (no Navigator, docs/formats/sdmx.md):
+/// one item, named after the URL's dataflow, read once so a refused URL or answer fails here, as
+/// a Web URL or an Azure Resource Graph query does. The connector checks the arguments first.
+fn navigate_sdmx(s: &Session, p: &Value) -> Result<Value, String> {
+    use bicraft_data::connect::Arg;
+    allow(p, &["kind", "url", "option", "language"])?;
+    let url = str_param(p, "url")?.trim();
+    let option = str_param(p, "option")?.trim();
+    let language = opt_str(p, "language")?.map(str::trim).filter(|l| !l.is_empty());
+    if url.len() > MAX_URL {
+        return Err(format!("`url` is at most {MAX_URL} bytes"));
+    }
+    let mut args = vec![Arg::Text(url.to_string()), Arg::Text(option.to_string())];
+    args.extend(language.map(|l| Arg::Text(l.to_string())));
+    bicraft_webdata::sdmx::options(&args).map_err(|e| e.message)?;
+    let call = std::iter::once(url)
+        .chain(std::iter::once(option))
+        .chain(language)
+        .map(crate::query_preview::m_text)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let m = format!("let\n    Source = SDMX.Contents({call})\nin\n    Source");
+    let (connectors, _) = crate::refresh::connectors(s, &["sdmx".to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    bicraft_data::m::load_m_with(&m, &opts).map_err(|e| crate::datasrc::describe(&e, None))?;
+    let mut out = json!({
+        "kind": "sdmx",
+        "url": url,
+        "option": option,
+        "items": [{"name": sdmx_name(url), "kind": "Table", "m": m, "hidden": false}],
+        "truncated": false,
+        "allow_connectors": ["sdmx"],
+    });
+    if let Some(l) = language {
+        out["language"] = json!(l);
+    }
+    Ok(out)
+}
+
+/// The name of an SDMX data query's table: the dataflow's id in the URL's flow reference
+/// (`…/data/SYN,PRICES,1.0/A..` gives `PRICES`; the SDMX 2.1 REST API writes it `agency,id,version`,
+/// `agency,id` or `id`), else `Query`.
+fn sdmx_name(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    path.split('/')
+        .skip_while(|seg| *seg != "data")
+        .nth(1)
+        .and_then(|flow| {
+            let parts: Vec<&str> = flow.split(',').collect();
+            parts.get(usize::from(parts.len() > 1)).copied()
+        })
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("Query")
+        .to_string()
 }
 
 /// `source.navigate {kind: python | r, script, allow_connectors}`: the data frames a Python or R
@@ -1890,6 +2265,41 @@ fn navigate_vertica(s: &Session, p: &Value) -> Result<Value, String> {
         "items": items,
         "truncated": truncated,
         "allow_connectors": ["vertica"],
+    }))
+}
+
+/// `source.navigate {kind: datavirtuality, server, database}`: the tables and views of a Data
+/// Virtuality virtual database through the Data Virtuality connector, by schema, each item's `m`
+/// the navigation query of `DataVirtuality.Database`.
+fn navigate_datavirtuality(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["kind", "server", "database"])?;
+    let server = str_param(p, "server")?.trim();
+    bicraft_postgres::server::parse_datavirtuality(server)?;
+    let database = str_param(p, "database")?.trim();
+    if database.is_empty() {
+        return Err("`database` must name a Data Virtuality virtual database".into());
+    }
+    let (connectors, _) = crate::refresh::connectors(s, &["datavirtuality".to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let (items, stopped) = bicraft_data::m::navigate::datavirtuality(server, database, &opts)
+        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    Ok(json!({
+        "kind": "datavirtuality",
+        "server": server,
+        "database": database,
+        "items": items,
+        "truncated": truncated,
+        "allow_connectors": ["datavirtuality"],
     }))
 }
 

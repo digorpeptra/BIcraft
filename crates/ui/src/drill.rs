@@ -302,7 +302,9 @@ pub fn header(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
         let enabled = match ic {
             Icon::Up => flag("can_up"),
             Icon::Mode => true,
-            Icon::Next | Icon::Expand => flag("can_down"),
+            // Desktop greys next level while expanded, expand after a skipped level
+            Icon::Next => flag("can_next"),
+            Icon::Expand => flag("can_expand"),
         };
         let mode_on = ic == Icon::Mode && flag("mode");
         let id = ui.scope_id().with(("bicraft-drill-icon", &name, ic.action()));
@@ -578,14 +580,14 @@ pub fn menu(app: &mut App, ui: &mut Ui, visual: &str) {
         if item(
             ui,
             l.t("Show next level", "Afficher le niveau suivant"),
-            flag("can_down"),
+            flag("can_next"),
         ) {
             send = Some(with_role("drill_next", json!({})));
         }
         if item(
             ui,
             l.t("Expand to next level", "Développer au niveau suivant"),
-            flag("can_down"),
+            flag("can_expand"),
         ) {
             send = Some(with_role("drill_expand", json!({})));
         }

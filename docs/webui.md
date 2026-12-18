@@ -613,6 +613,8 @@ difference is the shell's.
 |---|---|---|---|
 | Slicer item click, Ctrl+click, Select all | ✅ | ✅ | same hit map |
 | Dropdown slicer popup | ✅ | ✅ | |
+| Scroll bars of tables, matrices, multi-row cards, slicers and chart categories (thumb, track, wheel, keys; role `scrollbar`) | ✅ | ✅ | page.html since 2026-12-18 (#35, G165): every one, its column, bar and combo charts' categories and a waterfall's breakdown steps included (in high contrast the server draws from the positions `s`) |
+| Slicer items as check boxes or radio buttons, walked from the keyboard (Ctrl+Right, arrows, Space, Ctrl+Space, Escape) | ✅ | ✅ | page.html since 2026-12-18 (G175): `role` `checkbox` / `radio`, `aria-checked`, `aria-posinset`, a group named after the slicer, the live region says the new state |
 | Between / before / after popup (Apply, Clear, Enter) | ✅ | ✅ | |
 | Relative date popup | ✅ | ✅ | |
 | Text slicer popup | ✅ | ✅ | |

@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+  <edmx:DataServices>
+    <Schema Namespace="Sales" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+      <ComplexType Name="Point">
+        <Property Name="Lat" Type="Edm.Double"/>
+        <Property Name="Lon" Type="Edm.Double"/>
+      </ComplexType>
+      <ComplexType Name="Address">
+        <Property Name="City" Type="Edm.String"/>
+        <Property Name="Zip" Type="Edm.String"/>
+        <Property Name="Geo" Type="Sales.Point"/>
+      </ComplexType>
+      <EntityType Name="Customer">
+        <Key><PropertyRef Name="ID"/></Key>
+        <Property Name="ID" Type="Edm.Int32" Nullable="false"/>
+        <Property Name="Name" Type="Edm.String"/>
+        <Property Name="Address" Type="Sales.Address"/>
+        <Property Name="Tags" Type="Collection(Edm.String)"/>
+        <Property Name="Visits" Type="Collection(Sales.Address)"/>
+        <Property Name="Wait" Type="Edm.Duration"/>
+        <NavigationProperty Name="Orders" Type="Collection(Sales.Order)" Partner="Customer"/>
+        <NavigationProperty Name="Manager" Type="Sales.Customer"/>
+      </EntityType>
+      <EntityType Name="Order">
+        <Key><PropertyRef Name="ID"/></Key>
+        <Property Name="ID" Type="Edm.Int32" Nullable="false"/>
+        <Property Name="Amount" Type="Edm.Decimal"/>
+        <NavigationProperty Name="Customer" Type="Sales.Customer" Nullable="false" Partner="Orders"/>
+      </EntityType>
+      <Function Name="TopCustomers">
+        <Parameter Name="Count" Type="Edm.Int32" Nullable="false"/>
+        <ReturnType Type="Collection(Sales.Customer)"/>
+      </Function>
+      <Function Name="CustomerByName">
+        <Parameter Name="Name" Type="Edm.String"/>
+        <ReturnType Type="Sales.Customer"/>
+      </Function>
+      <Function Name="OrderTotal">
+        <Parameter Name="Customer" Type="Edm.Int32" Nullable="false"/>
+        <ReturnType Type="Edm.Decimal"/>
+      </Function>
+      <Function Name="OrderTotal">
+        <Parameter Name="Customer" Type="Edm.Int32" Nullable="false"/>
+        <Parameter Name="Min" Type="Edm.Decimal" Nullable="false"/>
+        <ReturnType Type="Edm.Decimal"/>
+      </Function>
+      <Function Name="AddressOf">
+        <Parameter Name="Customer" Type="Edm.Int32" Nullable="false"/>
+        <ReturnType Type="Sales.Address"/>
+      </Function>
+      <Function Name="AllTags">
+        <ReturnType Type="Collection(Edm.String)"/>
+      </Function>
+      <Function Name="AverageWait">
+        <ReturnType Type="Edm.Duration"/>
+      </Function>
+      <Function Name="Orders" IsBound="true">
+        <Parameter Name="c" Type="Sales.Customer"/>
+        <ReturnType Type="Collection(Sales.Order)"/>
+      </Function>
+      <Action Name="Reset"/>
+      <EntityContainer Name="Container">
+        <EntitySet Name="Customers" EntityType="Sales.Customer">
+          <NavigationPropertyBinding Path="Orders" Target="Orders"/>
+          <NavigationPropertyBinding Path="Manager" Target="Customers"/>
+        </EntitySet>
+        <EntitySet Name="Orders" EntityType="Sales.Order">
+          <NavigationPropertyBinding Path="Customer" Target="Customers"/>
+        </EntitySet>
+        <Singleton Name="Me" Type="Sales.Customer">
+          <NavigationPropertyBinding Path="Orders" Target="Orders"/>
+        </Singleton>
+        <FunctionImport Name="TopCustomers" Function="Sales.TopCustomers" EntitySet="Customers"/>
+        <FunctionImport Name="CustomerByName" Function="Sales.CustomerByName" EntitySet="Customers"/>
+        <FunctionImport Name="OrderTotal" Function="Sales.OrderTotal"/>
+        <FunctionImport Name="AddressOf" Function="Sales.AddressOf"/>
+        <FunctionImport Name="AllTags" Function="Sales.AllTags"/>
+        <FunctionImport Name="AverageWait" Function="Sales.AverageWait"/>
+        <ActionImport Name="Reset" Action="Sales.Reset"/>
+      </EntityContainer>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>

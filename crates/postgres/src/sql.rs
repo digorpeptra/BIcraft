@@ -21,6 +21,11 @@
 //! IBM Netezza ([`select_netezza`]) writes dates and backslashes as Vertica does and compares
 //! text as it is; it folds columns, filters and row limits only (no sort, no grouping, no join),
 //! its tables and views from its catalogue views ([`NETEZZA_OBJECTS`]).
+//!
+//! Data Virtuality ([`select_datavirtuality`]) runs its own SQL (SQL-92 DML, `LIMIT`): dates as
+//! `CAST('yyyy-mm-dd' AS DATE)`, no text constant (the collation it compares text under is not
+//! documented, so no text comparison is folded); it folds columns, filters and row limits only,
+//! its tables and views from `information_schema.tables` ([`DATAVIRTUALITY_OBJECTS`]).
 
 use bicraft_data::connect::{
     AggFn, Arg, Grouping, ListFn, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
@@ -88,6 +93,7 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         Literal::Int(n) => n.to_string(),
+        Literal::DateTime { .. } => return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into()),
         Literal::Text(t) => text_literal(t)?,
         Literal::Date { year, month, day } => format!("make_date({year}, {month}, {day})"),
     })
@@ -137,6 +143,12 @@ impl Dialect for Pg {
 
     fn operand(&self, column: &str, value: &Literal) -> String {
         operand(column, value)
+    }
+
+    /// Under `COLLATE "C"`, whose case mapping changes ASCII letters only, whatever the
+    /// database's locale.
+    fn upper(&self, operand: &str) -> String {
+        format!("UPPER({operand} COLLATE \"C\")")
     }
 }
 
@@ -210,12 +222,40 @@ impl Dialect for Netezza {
     }
 }
 
+/// Data Virtuality's dialect of [`sql_text`].
+struct DataVirtuality;
+
+impl Dialect for DataVirtuality {
+    fn ident(&self, name: &str) -> String {
+        ident(name)
+    }
+
+    /// No text constant: a text comparison is not folded (the source's `folds_filter`).
+    fn literal(&mut self, v: &Literal) -> Result<String, String> {
+        Ok(match v {
+            Literal::Text(_) => return Err("Data Virtuality: a text comparison is not folded".into()),
+            Literal::Date { year, month, day } => format!("CAST('{year:04}-{month:02}-{day:02}' AS DATE)"),
+            other => literal(other)?,
+        })
+    }
+
+    fn operand(&self, column: &str, _value: &Literal) -> String {
+        ident(column)
+    }
+}
+
 /// The texts of a grouping's row expressions in each dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Texts {
     Pg,
     Redshift,
     Vertica,
+}
+
+/// The `FROM` text of a [`RemoteQuery::union`]: `(SELECT … FROM t1 … UNION ALL SELECT … FROM t2
+/// …) AS bicraft_union`, `names` holding each branch's quoted table name.
+pub fn union(q: &RemoteQuery, names: &[String]) -> Result<String, String> {
+    sql_text::union_all(&mut Pg, &q.union, names, true)
 }
 
 /// `SELECT … FROM table [WHERE …] [ORDER BY …] [LIMIT n]` over `table` (a quoted name) whose
@@ -289,6 +329,24 @@ pub fn select_netezza(
         joined,
         ("ASC NULLS FIRST", "DESC NULLS LAST"),
         |_, _, _, _| Err("Netezza: a grouping does not fold".to_string()),
+    )
+}
+
+/// [`select`] in Data Virtuality's dialect (the module's notes): no grouping.
+pub fn select_datavirtuality(
+    q: &RemoteQuery,
+    table: &str,
+    columns: &[RemoteColumn],
+    joined: &[(String, Vec<RemoteColumn>)],
+) -> Result<String, String> {
+    sql_text::select_limit(
+        &mut DataVirtuality,
+        q,
+        table,
+        columns,
+        joined,
+        ("ASC NULLS FIRST", "DESC NULLS LAST"),
+        |_, _, _, _| Err("Data Virtuality: a grouping does not fold".to_string()),
     )
 }
 
@@ -420,6 +478,12 @@ pub const VERTICA_OBJECTS: &str = "SELECT table_schema, table_name, 'TABLE' FROM
 pub const NETEZZA_OBJECTS: &str = "SELECT SCHEMA, TABLENAME, 'TABLE' FROM _V_TABLE WHERE OBJTYPE = 'TABLE' \
      UNION ALL SELECT SCHEMA, VIEWNAME, 'VIEW' FROM _V_VIEW WHERE OBJTYPE = 'VIEW' ORDER BY 1, 2";
 
+/// Data Virtuality's tables and views of the virtual database the user may see (its documented
+/// `information_schema.tables`), without its system tables and views: schema, name, `BASE TABLE`
+/// or `VIEW`.
+pub const DATAVIRTUALITY_OBJECTS: &str = "SELECT table_schema, table_name, table_type FROM information_schema.tables \
+     WHERE table_type IN ('BASE TABLE', 'VIEW') ORDER BY 1, 2";
+
 /// Every foreign key of the database, a row per key column in key order: its name, the
 /// holding table's schema and name, the column, the referenced table's schema and name and the
 /// referenced column. A partition's copy of its parent's key is left out (`conparentid`).
@@ -541,6 +605,8 @@ mod tests {
                     left: "id".into(),
                     right: "cid".into(),
                     alias: "bicraft_join0_key0".into(),
+                    collation: None,
+                    upper: None,
                 }],
                 columns: vec![("name".into(), "cname".into())],
             }],

@@ -1,0 +1,1 @@
+SELECT lower(b), upper(b), length(b), substr(b, 2, -1), abs(c), round(d, 1), coalesce(b, 'z'), ifnull(a, 0), nullif(a, 1) FROM t

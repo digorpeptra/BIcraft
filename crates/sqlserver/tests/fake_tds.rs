@@ -1001,6 +1001,91 @@ fn dataverse_signs_in_with_entra_only_and_reads_its_tables() {
     }
 }
 
+/// `PowerBI.Datamarts(server)`, Power Query's Datamarts connector, over the datamart's TDS
+/// endpoint: a login other than a Microsoft Entra token is refused before anything is sent, a
+/// refused token never shows in the error; with a token, the endpoint's databases, then the
+/// Navigator's tables of each (no database name guessed), one of which loads with its steps
+/// folded; the call without a server and a URL as the server are refused before any connection.
+#[test]
+fn datamarts_sign_in_with_entra_only_and_list_each_databases_tables() {
+    const DATAMART_TOKEN: &str = "eyJ.token-for-datamart.sig";
+    let srv = fake::start(Script {
+        token: Some(Arc::new(|t: &str| t == DATAMART_TOKEN)),
+        ..Script::new(
+            USER,
+            PASSWORD,
+            Arc::new(|s: &str| {
+                if s == sql::objects(Some("master")) {
+                    Some(objects())
+                } else {
+                    answer(s)
+                }
+            }),
+        )
+    })
+    .unwrap();
+    let list = format!(
+        "Table.SelectColumns(PowerBI.Datamarts(\"{}\"), {{\"Name\", \"Kind\"}})",
+        srv.server()
+    );
+    let sql_login = Credential::Sql {
+        user: USER.into(),
+        password: Password::new(PASSWORD),
+    };
+    let e = load_m_with(&list, &options(&with(sql_login))).unwrap_err();
+    assert!(
+        e.to_string().contains("Microsoft Entra ID") && !e.to_string().contains(PASSWORD),
+        "{e}"
+    );
+    assert!(srv.seen().logins.is_empty() && srv.seen().auth.is_empty());
+    let e = load_m_with(&list, &options(&with(token("expired-datamart-token")))).unwrap_err();
+    assert!(!e.to_string().contains("expired-datamart-token"), "{e}");
+    assert_eq!(srv.seen().auth, ["refused"]);
+
+    let c = with(token(DATAMART_TOKEN));
+    let t = load_m_with(&list, &options(&c)).unwrap();
+    assert_eq!(
+        col(&t, "Name"),
+        [CellValue::Text("master".into()), CellValue::Text("Sales".into())]
+    );
+    assert_eq!(col(&t, "Kind")[1], CellValue::Text("Database".into()));
+
+    let (items, truncated) = bicraft_data::m::navigate::datamarts(&srv.server(), &options(&c)).unwrap();
+    assert!(!truncated);
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    assert!(
+        names.contains(&"master.Orders") && names.contains(&"Sales.sales.Targets"),
+        "{names:?}"
+    );
+    let orders = items.iter().find(|i| i.name == "Sales.Orders").unwrap();
+    assert!(orders.m.contains("PowerBI.Datamarts("), "{}", orders.m);
+    let t = load_m_with(&format!("Table.FirstN({}, 1)", orders.m), &options(&c)).unwrap();
+    assert_eq!(col(&t, "id"), [CellValue::Int(9)]);
+    assert!(srv.seen().auth.iter().skip(1).all(|a| a == "token"));
+    assert_eq!(
+        srv.seen().batches.last().unwrap(),
+        "SELECT TOP (1) [id], [day], [qty], [amount], [status], [city] FROM [Sales].[dbo].[Orders]"
+    );
+
+    let logins = srv.seen().logins.len();
+    for (bad, want) in [
+        ("PowerBI.Datamarts()".to_string(), "TDS endpoint"),
+        ("PowerBI.Datamarts(null)".to_string(), "TDS endpoint"),
+        (
+            format!("PowerBI.Datamarts(\"https://{}/\")", srv.server()),
+            "without https://",
+        ),
+        (
+            format!("PowerBI.Datamarts(\"{}\", [Query=\"SELECT 1\"])", srv.server()),
+            "at most 1 argument",
+        ),
+    ] {
+        let e = load_m_with(&format!("Table.RowCount({bad})"), &options(&c)).unwrap_err();
+        assert!(e.to_string().contains(want), "{bad}: {e}");
+    }
+    assert_eq!(srv.seen().logins.len(), logins);
+}
+
 // ------------------------------------------------------------------------------------------------
 // Microsoft Fabric: `Fabric.Warehouse` and `Lakehouse.Contents` over the fake Fabric REST server
 // (src/fake_fabric.rs) and the fake TDS server.
@@ -1422,4 +1507,305 @@ fn onelake_sql_analytics_reads_the_named_items_endpoint() {
     .unwrap_err()
     .to_string();
     assert!(!text.contains("wrong-sql-token"), "{text}");
+}
+
+// ------------------------------------------------------------------------------------------------
+// Azure Synapse Analytics workspace: `Synapse.Contents` over the fake Azure Resource Manager
+// listings (src/fake_fabric.rs) and the fake TDS server.
+
+const ARM_TOKEN: &str = "eyJ.token-for-azure-resource-manager.sig";
+const SYNAPSE_SQL_TOKEN: &str = "eyJ.token-for-synapse-sql.sig";
+
+/// A TDS server taking the Synapse SQL token, and Azure Resource Manager listing two
+/// subscriptions whose four workspaces come two per page; `retail` has an online dedicated pool
+/// `Sales` and a paused one `Archive`, both endpoints given by `endpoint`.
+fn synapse(
+    endpoint: impl Fn(&FakeServer) -> String,
+    next_host: Option<&str>,
+) -> (FakeServer, bicraft_sqlserver::fake_fabric::FakeFabric) {
+    use bicraft_sqlserver::fake_fabric::{self, SynapseWorkspace};
+    let srv = fake::start(Script {
+        token: Some(Arc::new(|t: &str| t == SYNAPSE_SQL_TOKEN)),
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    let e = endpoint(&srv);
+    let ws = |subscription: &str, name: &str, pools: &[(&str, &str)]| SynapseWorkspace {
+        subscription: subscription.into(),
+        group: "analytics".into(),
+        name: name.into(),
+        sql: e.clone(),
+        serverless: e.clone(),
+        pools: pools
+            .iter()
+            .map(|(n, s)| (n.to_string(), s.to_string()))
+            .collect(),
+    };
+    let api = fake_fabric::start(fake_fabric::Script {
+        subscriptions: vec!["sub-a".into(), "sub-b".into()],
+        synapse: vec![
+            ws("sub-a", "finance", &[]),
+            ws("sub-a", "retail", &[("Sales", "Online"), ("Archive", "Paused")]),
+            ws("sub-a", "sandbox", &[]),
+            ws("sub-b", "lab", &[]),
+        ],
+        next_host: next_host.map(str::to_string),
+        ..fake_fabric::Script::new(ARM_TOKEN, &[], Vec::new())
+    })
+    .unwrap();
+    (srv, api)
+}
+
+/// The connector with the Azure Resource Manager token `arm` and the SQL credential `sql`; the
+/// names the provider was asked with are kept in `asked`.
+fn synapse_connector(
+    arm_url: &str,
+    arm: Credential,
+    sql: Credential,
+    asked: Arc<std::sync::Mutex<Vec<String>>>,
+) -> Arc<bicraft_sqlserver::synapse::SynapseConnector> {
+    Arc::new(bicraft_sqlserver::synapse::SynapseConnector::new(
+        Arc::new(move |server: &str| {
+            asked.lock().unwrap().push(server.to_string());
+            Ok(if server == bicraft_sqlserver::synapse::ARM_HOST {
+                arm.clone()
+            } else {
+                sql.clone()
+            })
+        }),
+        Settings {
+            extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+            arm_api: arm_url.to_string(),
+            ..Settings::default()
+        },
+    ))
+}
+
+fn synapse_options(c: &Arc<bicraft_sqlserver::synapse::SynapseConnector>) -> SourceOptions {
+    let mut connectors = Connectors::new();
+    connectors.push(c.clone());
+    SourceOptions {
+        connectors,
+        ..SourceOptions::default()
+    }
+}
+
+/// The workspaces of every subscription are listed page after page through `nextLink`, a
+/// workspace's pools (the serverless one first) through its resource id, the serverless pool's
+/// databases and tables through TDS, and a dedicated pool's table folds into one `SELECT` in the
+/// pool's database. The listing token goes to Azure Resource Manager only, the SQL one to the
+/// endpoints only.
+#[test]
+fn synapse_lists_workspaces_across_pages_and_reads_a_pool_over_tds() {
+    let (srv, api) = synapse(FakeServer::server, None);
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let c = synapse_connector(
+        &api.arm(),
+        token(ARM_TOKEN),
+        token(SYNAPSE_SQL_TOKEN),
+        Arc::clone(&asked),
+    );
+    let o = synapse_options(&c);
+    let t = load_m_with("Table.RemoveColumns(Synapse.Contents(), {\"Data\"})", &o).unwrap();
+    assert_eq!(
+        col(&t, "Name"),
+        ["finance", "retail", "sandbox", "lab"].map(|w| CellValue::Text(w.into()))
+    );
+    assert_eq!(col(&t, "Kind")[0], CellValue::Text("Workspace".into()));
+    let requests = api.seen().requests;
+    assert_eq!(
+        requests,
+        [
+            "/subscriptions?api-version=2022-12-01",
+            "/subscriptions/sub-a/providers/Microsoft.Synapse/workspaces?api-version=2021-06-01",
+            "/subscriptions/sub-a/providers/Microsoft.Synapse/workspaces?api-version=2021-06-01&$skipToken=p2",
+            "/subscriptions/sub-b/providers/Microsoft.Synapse/workspaces?api-version=2021-06-01",
+        ]
+    );
+    assert!(api.seen().signed.iter().all(|s| *s));
+
+    let pools = load_m_with(
+        "Table.RemoveColumns(Synapse.Contents(){[Name=\"retail\"]}[Data], {\"Data\"})",
+        &o,
+    )
+    .unwrap();
+    assert_eq!(
+        col(&pools, "Name"),
+        ["Built-in", "Sales", "Archive"].map(|w| CellValue::Text(w.into()))
+    );
+    assert_eq!(col(&pools, "Status")[2], CellValue::Text("Paused".into()));
+    assert!(
+        api.seen().requests.last().unwrap().starts_with(
+            "/subscriptions/sub-a/resourceGroups/analytics/providers/Microsoft.Synapse/workspaces/retail/sqlPools?"
+        ),
+        "{:?}",
+        api.seen().requests
+    );
+
+    // the serverless pool: its databases, then a database's tables, through TDS
+    let builtin = "Synapse.Contents(){[Name=\"retail\"]}[Data]{[Name=\"Built-in\"]}[Data]";
+    let dbs = load_m_with(&format!("Table.RemoveColumns({builtin}, {{\"Data\"}})"), &o).unwrap();
+    assert_eq!(
+        col(&dbs, "Name"),
+        ["master", "Sales"].map(|d| CellValue::Text(d.into()))
+    );
+    let top = load_m_with(
+        &format!(
+            "Table.FirstN({builtin}{{[Name=\"Sales\"]}}[Data]{{[Schema=\"dbo\",Item=\"Orders\"]}}[Data], 1)"
+        ),
+        &o,
+    )
+    .unwrap();
+    assert_eq!(col(&top, "id"), [CellValue::Int(9)]);
+
+    // a dedicated pool: its one database, logged in to by name, the steps folded
+    let m = "let\n    Source = Synapse.Contents(),\n    \
+             retail = Source{[Name=\"retail\"]}[Data],\n    \
+             Sales = retail{[Name=\"Sales\"]}[Data],\n    \
+             Sales1 = Sales{[Name=\"Sales\"]}[Data],\n    \
+             dbo_Orders = Sales1{[Schema=\"dbo\",Item=\"Orders\"]}[Data],\n    \
+             Rows = Table.SelectRows(dbo_Orders, each [qty] >= 2 and [day] >= #date(2026, 1, 1)),\n    \
+             Cols = Table.SelectColumns(Rows, {\"id\", \"qty\"}),\n    \
+             Sorted = Table.Sort(Cols, {{\"qty\", Order.Descending}, {\"id\", Order.Ascending}}),\n    \
+             Top = Table.FirstN(Sorted, 2)\nin\n    Top";
+    let t = load_m_with(m, &o).unwrap();
+    assert_eq!(col(&t, "id"), [CellValue::Int(1)]);
+    let seen = srv.seen();
+    assert!(seen.auth.iter().all(|a| a == "token"), "{:?}", seen.auth);
+    assert_eq!(seen.logins.last().unwrap(), &(String::new(), "Sales".to_string()));
+    assert_eq!(
+        seen.batches.last().unwrap(),
+        "SELECT TOP (2) [id], [qty] FROM [dbo].[Orders] WHERE [qty] >= 2 AND [day] >= DATEFROMPARTS(2026, 1, 1) ORDER BY [qty] DESC, [id] ASC"
+    );
+    // each token was asked for its own audience: Azure Resource Manager, then the SQL endpoint
+    let endpoint = srv.server();
+    let asked = asked.lock().unwrap().clone();
+    assert!(
+        asked
+            .iter()
+            .all(|a| a == bicraft_sqlserver::synapse::ARM_HOST || *a == endpoint),
+        "{asked:?}"
+    );
+    assert!(asked.contains(&endpoint) && asked.contains(&bicraft_sqlserver::synapse::ARM_HOST.to_string()));
+}
+
+/// The Navigator's queries of a pool's database (source.navigate): one per table, each
+/// `Synapse.Contents(){[Name=…]}[Data]…{[Schema,Item]}[Data]`, loading through the connector.
+#[test]
+fn synapse_navigator_writes_the_m_of_each_table() {
+    let (_srv, api) = synapse(FakeServer::server, None);
+    let c = synapse_connector(
+        &api.arm(),
+        token(ARM_TOKEN),
+        token(SYNAPSE_SQL_TOKEN),
+        Arc::default(),
+    );
+    let nav = bicraft_data::m::navigate::synapse("retail", "Sales", "Sales", &synapse_options(&c)).unwrap();
+    let orders = nav.iter().find(|i| i.m.contains("Item=\"Orders\"")).unwrap();
+    assert_eq!(orders.name, "Orders");
+    assert!(
+        orders.m.contains(
+            "Synapse.Contents(){[Name=\"retail\"]}[Data]{[Name=\"Sales\"]}[Data]{[Name=\"Sales\"]}[Data]"
+        ),
+        "{}",
+        orders.m
+    );
+    assert_eq!(
+        load_m_with(&orders.m, &synapse_options(&c)).unwrap().row_count(),
+        3
+    );
+}
+
+/// A paused dedicated pool is named with its status and never reached; a next page's link
+/// elsewhere, an endpoint outside sql.azuresynapse.net, a SQL login and a refused token never
+/// carry a credential anywhere; an option Learn does not document is refused before any request.
+#[test]
+fn synapse_refuses_paused_pools_foreign_links_and_endpoints() {
+    let (srv, api) = synapse(FakeServer::server, None);
+    let sql_login = Credential::Sql {
+        user: USER.into(),
+        password: Password::new(PASSWORD),
+    };
+    let c = synapse_connector(
+        &api.arm(),
+        token(ARM_TOKEN),
+        token(SYNAPSE_SQL_TOKEN),
+        Arc::default(),
+    );
+    let archive = "Synapse.Contents(){[Name=\"retail\"]}[Data]{[Name=\"Archive\"]}[Data]";
+    for m in [
+        format!("Table.RowCount({archive})"),
+        format!("{archive}{{[Name=\"Archive\"]}}[Data]{{[Name=\"Orders\"]}}[Data]"),
+    ] {
+        let e = load_m_with(&m, &synapse_options(&c)).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("`Archive` of workspace `retail` is Paused"),
+            "{e}"
+        );
+    }
+    assert!(srv.seen().logins.is_empty());
+
+    // a SQL login for the endpoint never reaches it
+    let c = synapse_connector(&api.arm(), token(ARM_TOKEN), sql_login.clone(), Arc::default());
+    let builtin = "Table.RowCount(Synapse.Contents(){[Name=\"retail\"]}[Data]{[Name=\"Built-in\"]}[Data])";
+    let e = load_m_with(builtin, &synapse_options(&c)).unwrap_err();
+    assert!(e.to_string().contains("Microsoft Entra ID"), "{e}");
+    assert!(srv.seen().logins.is_empty());
+
+    // a refused listing token: Azure Resource Manager's error, not the token
+    let c = synapse_connector(
+        &api.arm(),
+        token("expired-arm-token"),
+        token(SYNAPSE_SQL_TOKEN),
+        Arc::default(),
+    );
+    let text = load_m_with("Table.RowCount(Synapse.Contents())", &synapse_options(&c))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        text.contains("InvalidAuthenticationToken") && !text.contains("expired-arm-token"),
+        "{text}"
+    );
+    // a SQL login for the listings is refused before any request
+    let sent = api.seen().requests.len();
+    let c = synapse_connector(&api.arm(), sql_login, token(SYNAPSE_SQL_TOKEN), Arc::default());
+    let e = load_m_with("Table.RowCount(Synapse.Contents())", &synapse_options(&c)).unwrap_err();
+    assert!(e.to_string().contains("Microsoft Entra ID"), "{e}");
+    for (bad, why) in [
+        (
+            "Synapse.Contents([HierarchicalNavigation=true])",
+            "HierarchicalNavigation",
+        ),
+        ("Synapse.Contents(\"retail\")", "record"),
+        ("Synapse.Contents(null, null)", "at most 1"),
+    ] {
+        let e = load_m_with(&format!("Table.RowCount({bad})"), &synapse_options(&c)).unwrap_err();
+        assert!(e.to_string().contains(why), "{bad}: {e}");
+    }
+    assert_eq!(api.seen().requests.len(), sent);
+
+    // a next page's link to another host is not followed
+    let (_srv, api) = synapse(FakeServer::server, Some("192.0.2.1:9"));
+    let c = synapse_connector(
+        &api.arm(),
+        token(ARM_TOKEN),
+        token(SYNAPSE_SQL_TOKEN),
+        Arc::default(),
+    );
+    let e = load_m_with("Table.RowCount(Synapse.Contents())", &synapse_options(&c)).unwrap_err();
+    assert!(e.to_string().contains("sends no token there"), "{e}");
+    assert_eq!(api.seen().requests.len(), 2);
+
+    // an endpoint outside sql.azuresynapse.net gets no token
+    let (srv, api) = synapse(|_| "retail.sql.azuresynapse.net.example.com".to_string(), None);
+    let c = synapse_connector(
+        &api.arm(),
+        token(ARM_TOKEN),
+        token(SYNAPSE_SQL_TOKEN),
+        Arc::default(),
+    );
+    let e = load_m_with(builtin, &synapse_options(&c)).unwrap_err();
+    assert!(e.to_string().contains("not under sql.azuresynapse.net"), "{e}");
+    assert!(srv.seen().logins.is_empty());
 }

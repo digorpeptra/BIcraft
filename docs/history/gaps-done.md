@@ -649,6 +649,33 @@ item against `ROADMAP.md` before you start on it.
 - **Effort.** S–M.
 - **Depends on.** G4, the same corpus.
 
+### G173. A slicer's items are not in the accessibility tree (2026-12-18, closed 2026-12-18)
+
+- **Found** while making slicers scroll (G165, #35): a slicer's items are drawn into the page's
+  image with hit regions, not widgets, so a screen reader hears neither them nor their checked
+  state, and the keyboard cannot reach them (Ctrl+Right enters a visual's data points, its
+  `select` regions, not a slicer's `slicer_toggle` ones). Their scroll bar is in the tree and
+  scrolls by the keys.
+- **Status.** Closed 2026-12-18, branch `feat/g173-slicer-items-a11y`
+  ([desktop.md](../desktop.md#interactions), "A slicer's items from the keyboard and in the
+  accessibility tree"). The renderer records what it drew of each slicer item on its hit
+  (`bicraft_render::hits::Check`: label, state, radio or not, place among the items, items per
+  scroll step), and `crates/ui/src/slicer_items.rs` lays each item of a list, new list, tile or
+  button slicer ("Select all" and a hierarchy slicer's rows included) as a check box, or a radio
+  button for single select, named after its value with its checked state (mixed for a partly
+  selected "Select all") and its place in the set, inside a group (radio group) named after the
+  slicer under the slicer's figure. Ctrl+Right on the focused slicer enters its items
+  (`point_keys`); the arrows (tiles in reading order), Home and End move egui's focus between
+  them, only the focused one in Tab order, with a ring in the theme's `focus` token; an item past
+  the ones shown scrolls the slicer (`visual_scroll::reveal`); Space or Enter selects as a click
+  does, Ctrl+Space adds as Ctrl+click does; the status bar, the polite live region, says the
+  item's new state; Escape gives the focus back to the slicer. A dropdown slicer's list is a
+  group (radio group) named after the slicer, Ctrl+Right opens it with its first item focused and
+  Escape closes it back to the slicer. Tests: `crates/ui/src/tests/slicer_items_ui_tests.rs`.
+- **Left.** A classic slicer's horizontal tiles past the visual's width are not drawn, so not
+  reachable (G165); the HTML viewer's slicer items (G175).
+- **Effort.** M.
+
 ## P3
 
 ### G23. Windows overhead
@@ -2011,3 +2038,238 @@ item against `ROADMAP.md` before you start on it.
   count and rows, the export's rows and `dax.evaluate`'s for `TOTALYTD`, `TOTALQTD`, `[Amt]`, the
   same without the filter, a matrix, and a filter keeping one customer; it failed without the fix
   (the filters not applied).
+
+### G175. The HTML viewer's slicer items for the keyboard and screen readers (2026-12-18, closed 2026-12-18)
+
+- **Found** while closing G173 (the app's slicer items, 2026-12-18): the HTML viewer
+  (`bicraft-cli view`, `crates/view/src/page.html`) draws a slicer into the visual's image with
+  click regions (`ixHit`), like every visual: the visual itself is a focusable button, but its
+  items are not elements, so a screen reader hears neither them nor their checked state and the
+  keyboard cannot reach them; only a dropdown slicer's popup lists its items as elements.
+- **Status.** Closed 2026-12-18, branch `feat/g175-viewer-scroll-a11y`
+  ([desktop.md](../desktop.md#interactions)). page.html lays each item of a list, new list, tile
+  or button slicer as an element over the drawing: role `checkbox`, or `radio` for single select,
+  named after its value, `aria-checked` (`mixed` for a partly selected "Select all"),
+  `aria-posinset` / `aria-setsize` among all the items, in a `group` (`radiogroup`) named after
+  the slicer. As in the app, Ctrl+Right on the focused slicer enters its items, the arrows (tiles
+  in reading order), Home and End move the focus (one item in Tab order, so Tab leaves them), an
+  item past the ones shown scrolls the slicer to it, Space or Enter selects as a click does,
+  Ctrl+Space adds as Ctrl+click does, the page's polite live region says the new state, and
+  Escape gives the focus back to the slicer. The dropdown's popup is a group (radio group) named
+  after the slicer of check boxes (radio buttons); Ctrl+Right opens it with its first item
+  focused, Escape closes it back to the slicer. In high contrast the server's hit map carries
+  each item's label, state and place (`Hit::to_json`, `check`) and the page lays the same items.
+  Checked by hand in a headless browser (the repository has no JavaScript test runner); the hit
+  map's `check` by `drawn_pages_scroll_from_the_readers_positions` and `hits_become_json_shapes`.
+- **Effort.** S–M.
+
+### G166. Right-click menus (2026-12-17, closed 2026-12-18)
+
+- **Done (2026-12-17).** The review of every surface where Power BI Desktop opens a menu on a
+  right click, with what BIcraft does there, is the table in
+  [desktop.md](../desktop.md#right-click-menus-inventory-2026-12-17). Added: a table's or matrix's
+  value on the canvas has Copy value and Copy selection (`menus::copy_items`, the text of the
+  hit map's cell, the point's fields and values as two tab-separated lines); Shift+F10 on a data
+  point focused from the keyboard opens the visual's menu at that point; the Data view's column
+  header has a menu (sort, Clear sort, Clear filter, Copy column, Copy table, `column.add`,
+  `measure.add`, `column.rename`, `column.remove` on that column) and its cells Copy table; a
+  well field's menu has Remove field (`visual.unbind`). Tests: `data_view_tests` (header menu by
+  right click and Shift+F10, Copy table, a table's and a matrix's value menu by right click and
+  from the keyboard), `filters_ui_tests::the_well_menu_removes_the_field`.
+- **Done (2026-12-17, editors' menus).** `crates/ui/src/object_menus.rs` holds the model objects'
+  items the Data view and the Model view share, each an engine command: a table's Refresh data
+  (`model.refresh`), Edit query (`query.list`: the Power Query editor opens with the table's
+  query selected, `pq_editor::open_on`), New measure, New column, Hide or Unhide (`table.set`, at
+  once) and Mark as date table (`table.set`'s form, for the date column); a column's Hide or
+  Unhide (`column.set`) and New group (`column.group`, the Groups dialog); a relationship's
+  Properties (the Edit relationship window). The Data view's header menu adds Hide, New group,
+  Refresh data and Edit query; its Data pane's tables add the table items and its column rows get
+  a menu; the model diagram adds them to a table's, column's and relationship's menu, the Model
+  view's Data pane (and the DAX query view's, the same tree) to a table's and a column's. Power
+  Query: a query's menu adds Copy (its M) and Advanced editor; a step's menu adds Edit settings,
+  Rename, Delete and Insert step after, on the step right-clicked. Tests:
+  `data_view_tests::the_headers_and_the_data_panes_menus_hide_group_and_edit_the_query`,
+  `model_explorer_ui_tests::the_diagrams_and_the_explorers_menus_mark_open_and_hide`,
+  `pq_editor_ui_tests::the_queries_and_the_steps_menus_copy_edit_rename_insert_and_delete`.
+- **Done (2026-12-17, branch `feat/g166-report-menus`).** Include and Exclude on a data point
+  (a chart's mark, a table's or matrix's value): new commands `visual.include` and
+  `visual.exclude {page, visual, points?, point?}` (`crates/engine/src/point_filter.rs`) add one
+  visual-level filter card of type `Include` or `Exclude`, an `In` over the point's grouping
+  columns (a point of several fields goes as a whole; a second exclusion adds a card and keeps
+  the first). The card's `type` and `howCreated` come from the public schema; the condition's
+  shape is *inferred*, not compared with a file Desktop saved (docs/formats/pbir.md, "Include and
+  Exclude"). The Selection pane's rows have a menu (Group, Ungroup, Hide or Show), the Bookmarks
+  pane's rows one (Update, Rename, Delete, Group, Ungroup), a well field's menu Move up and Move
+  down (`visual.move_field`); each by right click and Shift+F10. Tests:
+  `preview_filters_tests::include_and_exclude_filter_the_point_of_several_fields` (engine),
+  `data_view_tests::include_and_exclude_filter_the_point_right_clicked`,
+  `selection_ui_tests::the_selection_pane_rows_have_a_menu`,
+  `bookmarks_ui_tests::the_bookmarks_pane_rows_have_a_menu`,
+  `filters_ui_tests::the_well_menu_moves_the_field_up_and_down`.
+- **Done (2026-12-18, branch `feat/g166-menus-rest`).** The Report view's Data pane: a column's
+  or measure's Add to filters puts an empty filter card on the selected visual (`visual.filter`,
+  greyed while none is selected), and for a column on the page shown (`page.filter`) or every
+  page (`report.filter`), which take columns only; a column's Add to drillthrough adds it to the
+  page shown, which becomes a drillthrough page, or to another drillthrough page (`page.set_type`
+  with the page's drillthrough fields and the column; greyed on a page that drills through on it
+  already). A table's menu adds Edit query (the Power Query editor on its query, not on a
+  calculated table), Unhide all (its hidden columns and measures, one `column.set` or
+  `measure.set` each, so one undo step each) and the pane's Expand all and Collapse all (view
+  state). A well field's menu adds Conditional formatting on a table's or matrix's value
+  (Background color, Font color, Data bars, Icons, Web URL: the Build pane shows its Format visual
+  tab and the dialog opens on that series once the visual's formatting is read,
+  `conditional_dialog::open_from_well`), greyed on other visuals with the reason, and New quick
+  measure (the dialog with the field as its base). Tests:
+  `panes_ui_tests::the_data_pane_adds_a_field_to_filters_and_to_drillthrough`,
+  `panes_ui_tests::the_data_pane_table_menu_unhides_all_folds_the_tree_and_edits_the_query`,
+  `panes_ui_tests::the_well_menu_opens_conditional_formatting_and_a_quick_measure`.
+- **Done (2026-12-18, branch `feat/g166-include-exclude-desktop`).** Include and Exclude
+  checked against Power BI Desktop 2.161.851.0 (Store, French UI) on our synthetic report (a
+  column chart, a chart with a legend, a table and a matrix; one and two fields, Ctrl+click,
+  repeated, mixed), recorded in `crates/engine/tests/desktop/include_exclude.json`
+  (docs/formats/pbir.md "Include and Exclude"). The new card's shape was already Desktop's (no
+  `field`, `In` over the point's columns, `Not` to exclude); what changed: a visual keeps one
+  card of each type, a second exclusion joins the Exclude card (further rows of its `In`, or
+  `Or` with an `In` of other columns) and an inclusion rewrites the Include card's points
+  (`point_filter.rs`). The snapshot lists these cards as `kind: points`, `type: include |
+  exclude` with their points (`point_filter::card_points`), and the Filters pane shows them as
+  Desktop does ("Excluded (2)", the points listed read-only, Remove, Lock and Hide by the card's
+  name: `visual.filter {card, …}`, `visual.clear_filters {card}`). Tests:
+  `include_exclude_tests` (engine: the cards written equal Desktop's at each of 15 steps; the
+  cards Desktop saved read back and filter the points it drew; a card by its name),
+  `filters_ui_tests::include_and_exclude_cards_list_their_points_and_go_by_their_name`.
+- **Done (2026-12-18, branch `feat/g166-menus-last`).** Power Query: a step's menu has Move up
+  and Move down, new command `query.move_step {…, step, to: up | down | place}`
+  (`bicraft_data::m::steps::move_step`: where the moved step reads the step it passes, the chain
+  follows, as Desktop's editor rewires it; refused, naming the steps, when a step would go before
+  the step it reads; `query.steps` gives each step's `move_up` and `move_down`, which grey the
+  items), and Delete until end, one `query.remove_step {until_end: true}` (the step and every
+  step after it; refused on the first step and while a step kept reads one removed). Properties
+  on a table, column or measure in the Report view's Data pane, the Data view (its header and its
+  Data pane) and the Model view (the diagram and its Data pane, also the DAX query view's): the
+  Model view with the object selected alone and its Properties pane on it
+  (`object_menus::Extra::Properties`, view state). Unhide all on a table in the Data view (its
+  header, its Data pane) and the Model view (the diagram, its Data pane): one `column.set` or
+  `measure.set` per hidden column and measure, as the Report view's Data pane sends them. Tests:
+  `bicraft_data` `tests_steps::move_a_step_and_the_chain_follows`,
+  `delete_until_end_keeps_the_steps_before`; engine
+  `query_steps_tests::move_steps_and_delete_until_end`; UI
+  `pq_editor_ui_tests::the_steps_menu_moves_a_step_and_deletes_until_end`,
+  `panes_ui_tests::the_data_pane_properties_show_the_object_in_the_model_view`,
+  `data_view_tests::the_data_views_menus_unhide_all_and_show_the_properties`,
+  `model_explorer_ui_tests::the_model_views_menus_unhide_all_and_show_the_properties`.
+- **Done (2026-12-18, branch `feat/g75-group-data-desktop`).** Include and Exclude's inferred
+  cases checked in Desktop 2.161.851.0 on a report of two related tables, recorded in
+  `crates/engine/tests/desktop/group_data.json` (docs/formats/pbir.md "Include and Exclude"): a
+  point of two tables (a `From` entry per table, in the `In`'s column order), whole number,
+  decimal, date and true/false literals, a point holding a `GroupRef` group, an Include over other
+  columns (the card rewritten) were already what BIcraft writes; Desktop keeps no matrix selection
+  mixing a row header and a value (Ctrl+click on the other kind selects it alone), which
+  `view.interact` now does for a point of other columns than the selection's. Test:
+  `group_data_tests::group_data_include_and_exclude_write_what_desktop_wrote`.
+- **Done (2026-12-18, branch `feat/g166-menus-close`).** Power Query: a step's Extract previous,
+  new command `query.extract_previous {…, step, new_name?, names?}`
+  (`bicraft_data::m::steps::extract_previous`: the steps before the step become a new query, its
+  result the step just before; the query starts with `Source = <new query>`, the steps after kept
+  as written; refused on the first step and when a step kept reads an extracted step other than
+  the one just before), the new query added not loaded. A query's Create function, new command
+  `query.create_function` (a function query `(P as text, …) => <M>` whose parameters are the
+  parameters the query reads, the editor's drafts first, typed from their `Type`; `() => …` when
+  it reads none; added not loaded; Desktop also links the query to the function, BIcraft does
+  not), and Convert to parameter and Convert to query, new command `query.convert_parameter {…,
+  to}` (`bicraft_data::m::sources::to_parameter`, `to_query`: a query whose value is one literal
+  becomes `value meta [IsParameterQuery=true, Type=…, IsParameterQueryRequired=true]`, and back;
+  greyed with the reason while the query loads, as a parameter is not loaded). The Data view's
+  Data pane: a column's New quick measure (the dialog, the column as base), Rename and Delete
+  from model (their forms); the Model view: a measure's Hide or Unhide (`measure.set`) on the
+  diagram and in its Data pane. Tests: `bicraft_data`
+  `tests_steps::extract_previous_starts_the_query_from_the_new_one`,
+  `tests_sources::a_literal_query_converts_to_a_parameter_and_back`; engine
+  `query_steps_tests::extract_previous_convert_to_parameter_and_create_function`; UI
+  `pq_editor_ui_tests::the_menus_extract_previous_convert_to_parameter_and_create_function`,
+  `data_view_tests::the_data_panes_column_menu_has_quick_measure_rename_and_delete`,
+  `model_explorer_ui_tests::the_model_views_menus_hide_a_measure`.
+- **Done (2026-12-18, branch `feat/g166-menus-final`).** Power Query: the queries list's Move
+  up and Move down, new command `query.move {name, to: up | down | place}`
+  (`query_groups::query_move`: a query moves among its group's queries, the queries in no group
+  among themselves, and the model's `PBI_QueryOrder` annotation keeps the order, added when the
+  model has none; `mquery::query_order`, `write_query_order`); `query.list` gives the queries in
+  that order and each one's `description`; the editor holds the moves until Close & Apply, which
+  writes the list's order (`query.apply {order}`), the items greyed at the group's ends. A
+  query's Properties: one panel with its name (the window's rename, `query.rename`), description
+  (`query.apply {descriptions}`, as `table.set` and `expression.set`), Enable load and Include
+  in report refresh (the window's `loads` and `includes`). A step's Properties: its name and
+  description, kept as `//` lines right above the step in the query's `let`
+  (`bicraft_data::m::steps::set_description`, `Step::description`; a step moved takes its
+  description along; docs/formats/model-objects.md), written by `query.edit_step
+  {description}`, shown as the step's tooltip. Paste: Ctrl+V with the queries list focused
+  makes a query of the text pasted (`query.new {kind: blank, expression}`, checked as M); the
+  menu's Paste reads the clipboard where the shell can (`Shell::read_clipboard`), and is greyed
+  elsewhere with how to paste. The Report view's Data pane: a display folder's Rename (a name
+  field in the tree, Enter renames, Escape cancels; its objects and subfolders follow), Delete
+  folder (its objects and subfolders move up to where it was, none deleted) and Unhide all
+  (its hidden objects), one `column.set`, `measure.set` or `hierarchy.set` per object. Each
+  opens by right click and Shift+F10, in English and French. Tests: `bicraft_data`
+  `tests_steps::a_steps_description_is_the_comment_lines_above_it`; engine
+  `query_steps_tests::queries_move_in_their_group_and_keep_their_descriptions`; UI
+  `pq_editor_ui_tests::the_queries_menu_moves_pastes_and_shows_properties`,
+  `panes_ui_tests::the_data_pane_folder_menu_renames_unhides_and_deletes_the_folder`.
+- **Closed (2026-12-18).** Every surface of the inventory has its menu; the smaller items still
+  missing went to [G190](../gaps-open.md#g190-right-click-menus-the-smaller-items-left-2026-12-18).
+- **Effort.** M.
+
+### G188. Group members' positions are relative to their group in PBIR (2026-12-18, closed 2026-12-18)
+
+- **Status.** Seen in Power BI Desktop 2.161.851.0 (Store) on 2026-12-18 during G48's check:
+  Format › Group on a card and a chart both at page position (40, 40) saved a group at (40, 40)
+  and each member at **(0, 0)**, its position relative to the group, in `visual.json`. The
+  other way round, a project where `visual.group` (BIcraft) grouped a slicer at (40, 40) and a
+  card at (320, 40), writing the group at (40, 40) and the members at their page positions, opened
+  in Desktop with the slicer drawn at (80, 80) and the card at (360, 80): Desktop adds the group's
+  position. The Desktop-written fixture
+  `crates/engine/tests/fixtures/layout-oracle/groups/desktop` agrees (a nested group at (20, 30)
+  inside one at (100, 50), its members at (10, 10)), and so does its legacy layout. Raised to P1
+  on 2026-12-18: files BIcraft wrote opened in Desktop with grouped visuals out of place.
+- **Fixed on 2026-12-18** (branch `fix/g188-group-relative-positions`). The report model keeps
+  page positions and the conversion happens at the file boundary, in the new
+  `bicraft_report::groups` ([pbir.md](../formats/pbir.md#visual-groups)): the readers add the
+  positions of a visual's groups (`positions_to_page`), the writers save its page position less
+  its parent group's (`file_xy`), and a visual that did not move is saved with the numbers read
+  (`Page.read_positions`, for sums that floating point cannot undo), so Desktop's files round-trip.
+  Audit:
+
+  | Where | Positions | Change |
+  |---|---|---|
+  | PBIR reader (`crates/pbir/src/read.rs`, `read_page`) | `visual.json` `position`, relative to `parentGroupName` | adds the groups' positions |
+  | PBIR writer (`crates/pbir/src/write.rs`, `visual_json`) | the same | subtracts the parent group's position |
+  | Legacy layout reader (`crates/layout-bb/src/read.rs`, `read_page`) | container `x`, `y` and `layouts[id 0].position`, relative to `config.parentGroupName` | adds the groups' positions |
+  | Legacy layout writer (`crates/layout-bb/src/write.rs`, `visual_to_legacy`) | the same | subtracts the parent group's position |
+  | Legacy → PBIR flattening (`crates/layout-bb/src/convert.rs`, `flatten_groups`) | members placed at their page positions | no longer adds the groups' positions (the reader did) |
+  | TMDL, TMSL, PBIP, PBIX containers | none of their own (they carry PBIR or the legacy layout) | none |
+  | Engine commands (`visual.group`, `ungroup`, `move`, `align`, `paste`, `duplicate`, `remove`, `report.apply`, import), snapshot, renderer, canvas and hit-testing | page positions | none: they were right once the files are converted |
+  | Phone layout (`mobile.json`, legacy layout id 1) and bookmarks | kept as read | not checked (Left) |
+
+  Tests: `groups::tests` (nested groups, missing parents and loops, chains past the depth cap
+  of 64, sums that round),
+  `group_members_are_page_positions_in_memory_and_relative_in_files` and
+  `a_new_group_saves_its_members_relative_to_it_as_desktop_does` (`crates/pbir/tests/fixture.rs`),
+  `group_members_are_read_at_page_positions_and_written_relative_to_their_group`
+  (`crates/layout-bb/tests/layout.rs`), `desktops_group_members_open_at_their_page_positions`
+  (`crates/engine/tests/layout_oracle.rs`, Desktop's nested groups in PBIR and in the legacy
+  layout, and PBIR saved back with Desktop's numbers) and
+  `groups_are_saved_with_their_members_relative_to_them` (`canvas_edit_tests.rs`: `visual.group`
+  twice, a PBIP save, a move of the outer group and two ungroups).
+- **Checked in Desktop and closed on 2026-12-18** (branch `feat/g29-interactions-desktop`). Power
+  BI Desktop 2.161.851.0 (Store) opened a report whose page held a group inside a group, made by
+  `visual.group` and saved by BIcraft as a PBIX and as a PBIP: every container was drawn at
+  BIcraft's page positions, and Desktop saved the members back relative to their group,
+  unchanged. On the phone layout, members of two groups at different places were drawn at their
+  own `mobile.json` positions, no group position added, and the phone layout's visuals pane
+  listed visuals only, never a group (as `visual.mobile` refuses a group); a bookmark Desktop
+  added on that page held no position. So BIcraft's reading of `mobile.json` and bookmarks as
+  they are is right, and nothing is left. Recorded in
+  `crates/engine/tests/desktop/interactions_g29.json` (`groups`), replayed by
+  `group_members_are_where_desktop_drew_and_saved_them` (`interact_g29_desktop_tests.rs`);
+  [interaction-oracle.md](../interaction-oracle.md#selections-over-several-tables-points-without-data-bookmarks-groups).
+- **Where.** `crates/report/src/groups.rs`, `crates/pbir/src/`, `crates/layout-bb/src/`.
+- **Effort.** S.

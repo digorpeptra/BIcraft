@@ -1011,9 +1011,13 @@ impl Engine<'_, '_> {
         // groups in order of first appearance
         let mut ix: HashMap<Vec<Option<Key>>, usize> = HashMap::new();
         let mut groups: Vec<Vec<usize>> = Vec::new();
+        let keys = self.text_keys();
         self.tick(n.saturating_mul(group_vals.len().max(1)))?;
         for r in 0..n {
-            let k: Vec<Option<Key>> = group_vals.iter().map(|g| g.get(r).and_then(key_of)).collect();
+            let k: Vec<Option<Key>> = group_vals
+                .iter()
+                .map(|g| g.get(r).and_then(|v| v.stored_key(&keys)))
+                .collect();
             let next = groups.len();
             let g = *ix.entry(k).or_insert(next);
             if g == next {

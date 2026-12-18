@@ -2559,6 +2559,8 @@ fn a_database_item_loads_under_desktops_table_name() {
         m: "let\n    Source = PostgreSQL.Database(\"h\", \"d\"),\n    t = Source{[Schema=\"s\",Item=\"t\"]}[Data]\nin\n    t".into(),
         hidden: false,
         error: None,
+        view: None,
+        open: None,
     }
     };
     for c in recorded["connectors"].as_object().unwrap().values() {
@@ -2608,6 +2610,8 @@ fn nav_item(name: &str, steps: &[(&str, &str, &str)]) -> crate::get_data::Item {
         m,
         hidden: false,
         error: None,
+        view: None,
+        open: None,
     }
 }
 
@@ -2686,6 +2690,9 @@ fn tree_app(lang: &str) -> Harness<'static, App> {
         search: String::new(),
         connectors: vec!["impala".into()],
         expanded: Default::default(),
+        cube_source: Value::Null,
+        cubes: Default::default(),
+        focus_first: false,
     });
     steps(&mut h, 3);
     h
@@ -2852,6 +2859,8 @@ fn only_a_hierarchical_navigators_items_make_a_tree() {
         m: m.into(),
         hidden: false,
         error: None,
+        view: None,
+        open: None,
     };
     let flat = item(
         "let\n    Source = Sql.Database(\"h\", \"d\"),\n    t = Source{[Schema=\"dbo\",Item=\"t\"]}[Data]\nin\n    t",
@@ -2859,8 +2868,13 @@ fn only_a_hierarchical_navigators_items_make_a_tree() {
     let one = item(
         "let\n    Source = AzureDataExplorer.Contents(\"c\", \"d\"),\n    t = Source{[Name=\"t\"]}[Data]\nin\n    t",
     );
+    // a Synapse database's table: the Name steps reach the database, its tables are listed flat
+    let synapse = item(
+        "let\n    Source = Synapse.Contents(){[Name=\"w\"]}[Data]{[Name=\"p\"]}[Data]{[Name=\"p\"]}[Data],\n    t = Source{[Schema=\"dbo\",Item=\"t\"]}[Data]\nin\n    t",
+    );
     assert_eq!(tree_path(&flat), None);
     assert_eq!(tree_path(&one), None);
+    assert_eq!(tree_path(&synapse), None);
     let deep = item(
         "let\n    Source = Snowflake.Databases(\"h\", \"w\"),\n    a = Source{[Name=\"SHOP\",Kind=\"Database\"]}[Data],\n    b = a{[Name = \"PUB#(#)\"\"LIC\"\"\",Kind=\"Schema\"]}[Data],\n    c = b{[Name=\"orders.2026#(tab)\",Kind=\"Table\"]}[Data]\nin\n    c",
     );

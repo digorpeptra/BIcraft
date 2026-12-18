@@ -129,6 +129,16 @@ impl Interp {
         Ok(v)
     }
 
+    /// [`Interp::resolve`], and a connector's deferred record read: `v` where it is used as a
+    /// value (an operator's operand, a library function's argument), never where it is only
+    /// passed on or its type tested.
+    pub(crate) fn read(&mut self, v: Value) -> Res<Value> {
+        match v {
+            Value::Deferred(d) => d.force(self),
+            v => self.resolve(v),
+        }
+    }
+
     /// `v`, a query read through `#shared` or `#sections` evaluated (in its slot, as a reference
     /// by name); any other value as it is.
     pub(crate) fn resolve(&mut self, v: Value) -> Res<Value> {

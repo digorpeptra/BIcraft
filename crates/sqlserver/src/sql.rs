@@ -95,13 +95,14 @@ pub fn text_literal(t: &str) -> String {
     format!("N'{}'", t.replace('\'', "''"))
 }
 
-fn literal(v: &Literal) -> String {
-    match v {
+fn literal(v: &Literal) -> Result<String, String> {
+    Ok(match v {
         Literal::Logical(b) => if *b { "1" } else { "0" }.to_string(),
         Literal::Int(n) => n.to_string(),
+        Literal::DateTime { .. } => return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into()),
         Literal::Text(t) => text_literal(t),
         Literal::Date { year, month, day } => format!("DATEFROMPARTS({year}, {month}, {day})"),
-    }
+    })
 }
 
 /// The dialect of [`sql_text`].
@@ -113,7 +114,7 @@ impl Dialect for Tsql {
     }
 
     fn literal(&mut self, v: &Literal) -> Result<String, String> {
-        Ok(literal(v))
+        literal(v)
     }
 
     fn never(&self) -> &'static str {
@@ -142,6 +143,12 @@ fn item_of(c: &Column, value: &str) -> String {
     } else {
         id
     }
+}
+
+/// The `FROM` text of a [`RemoteQuery::union`]: `(SELECT … FROM t1 … UNION ALL SELECT … FROM t2
+/// …) AS [bicraft_union]`, `names` holding each branch's quoted table name.
+pub fn union(q: &RemoteQuery, names: &[String]) -> Result<String, String> {
+    sql_text::union_all(&mut Tsql, &q.union, names, true)
 }
 
 /// `SELECT [TOP (n)] … FROM table [WHERE …] [ORDER BY …]` over `table` (a quoted name) whose
@@ -608,6 +615,7 @@ mod tests {
             limit: Some(10),
             group: None,
             joins: Vec::new(),
+            union: Vec::new(),
         };
         assert_eq!(
             select(&q, "[db].[dbo].[T]", &cols).unwrap(),
@@ -753,6 +761,8 @@ mod join_tests {
                     left: "cust".into(),
                     right: "cid".into(),
                     alias: "bicraft_join0_key0".into(),
+                    collation: None,
+                    upper: None,
                 }],
                 columns: vec![("name".into(), "cname".into()), ("co]de".into(), "code".into())],
             }],
@@ -795,6 +805,8 @@ mod join_tests {
                         left: "cust".into(),
                         right: "cid".into(),
                         alias: "bicraft_join0_key0".into(),
+                        collation: None,
+                        upper: None,
                     }],
                     columns: vec![("name".into(), "cname".into()), ("code".into(), "ccode".into())],
                 }],

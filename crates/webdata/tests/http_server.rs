@@ -1,11 +1,12 @@
 //! `Web.Contents` and `OData.Feed` through bicraft's M evaluator, against the in-process test
 //! server of `bicraft_webdata::fake` (never the internet): options, errors, caps, the cache, the
-//! OData navigation table, folding into the system query options and paging.
+//! OData navigation table (entity sets, singletons, function imports), folding into the system
+//! query options and paging.
 
 use std::sync::Arc;
 
 use bicraft_data::connect::Connectors;
-use bicraft_data::{CellValue, Error, SourceOptions, TableData};
+use bicraft_data::{CellValue, DateKind, Error, SourceOptions, TableData};
 use bicraft_webdata::fake::{self, FakeHttp, Reply, Request};
 use bicraft_webdata::{ODataConnector, Settings, WebConnector};
 
@@ -270,6 +271,42 @@ fn odata_folds_select_filter_sort_and_top() {
     );
 }
 
+/// A `date` compared with an `Edm.Date` property is sent as a date literal; compared with
+/// another type (a `datetimezone`, which M never finds equal to a date) it is not.
+#[test]
+fn odata_folds_a_date_filter_only_on_a_date_property() {
+    let srv = shop();
+    let products = |cond: &str| {
+        format!(
+            "let Source = {}, P = Source{{[Name=\"Products\",Signature=\"table\"]}}[Data], \
+             F = Table.SelectRows(P, each {cond}) in Table.SelectColumns(F, {{\"ID\"}})",
+            feed(&srv)
+        )
+    };
+    let t = load(&products("[Released] >= #date(2024, 3, 10)")).unwrap();
+    assert_eq!(rows(&t), [["3"], ["4"], ["5"]]);
+    let sent: Vec<String> = srv
+        .seen()
+        .iter()
+        .filter(|r| r.path() == "/odata/Products")
+        .filter_map(|r| r.query("$filter"))
+        .collect();
+    assert!(
+        !sent.is_empty() && sent.iter().all(|f| f == "Released ge 2024-03-10"),
+        "{sent:?}"
+    );
+    let before = srv.seen().len();
+    let t = load(&products(
+        "[Released] = #datetimezone(2024, 3, 10, 0, 0, 0, 0, 0)",
+    ))
+    .unwrap();
+    assert_eq!(t.row_count(), 0);
+    assert!(
+        srv.seen()[before..].iter().all(|r| r.query("$filter").is_none()),
+        "a mismatched type is not sent"
+    );
+}
+
 #[test]
 fn odata_text_filters_run_locally() {
     let srv = shop();
@@ -367,7 +404,12 @@ fn odata_v3_atom_and_verbose_json_read_as_json_light() {
             legacy_feed(&srv, root)
         ))
         .unwrap();
-        assert_eq!(rows(&t), [["Products"], ["Categories"]], "{root}");
+        // the entity sets, then the function imports read with `GET`
+        assert_eq!(
+            rows(&t),
+            [["Products"], ["Categories"], ["ProductsAbove"], ["ProductCount"]],
+            "{root}"
+        );
         let t = load(&format!(
             "{}{{[Name=\"Products\"]}}[Data]",
             legacy_feed(&srv, root)
@@ -383,10 +425,11 @@ fn odata_v3_atom_and_verbose_json_read_as_json_light() {
         assert_eq!(r[1][..4], ["2", "Chang", "19.5", "false"], "{root}");
         assert!(r[0][4].starts_with('d'), "{root}: {r:?}");
         seen.push(r);
-        // three pages of two, the metadata once
+        // three pages of two, the metadata once per evaluation (the listing reads it for the
+        // function imports)
         let path = format!("{root}Products");
         assert_eq!(targets(&srv, &path).len(), 3, "{root}");
-        assert_eq!(targets(&srv, &format!("{root}$metadata")).len(), 1, "{root}");
+        assert_eq!(targets(&srv, &format!("{root}$metadata")).len(), 2, "{root}");
         // a null value and an entity-set URL
         let t = load(&legacy_feed(&srv, &format!("{root}Categories"))).unwrap();
         assert_eq!(rows(&t), [["1", "Beverages"], ["2", "null"]], "{root}");
@@ -418,4 +461,577 @@ fn odata_v3_folds_into_the_same_system_query_options() {
         .and_then(|r| r.header("accept").map(str::to_string))
         .unwrap_or_default();
     assert!(accept.contains("application/atom+xml"), "{accept}");
+}
+
+/// `/sales/` (G69): customers with navigation, complex, collection and duration properties.
+fn sales(srv: &FakeHttp) -> String {
+    format!(
+        "OData.Feed({}, null, [Implementation=\"2.0\"]){{[Name=\"Customers\",Signature=\"table\"]}}[Data]",
+        lit(&srv.url("/sales/"))
+    )
+}
+
+/// The paths of the requests a step sent, after the first `before` requests.
+fn paths_since(srv: &FakeHttp, before: usize) -> Vec<String> {
+    srv.seen()[before..]
+        .iter()
+        .map(|r| r.path().to_string())
+        .collect()
+}
+
+#[test]
+fn odata_navigation_columns_are_read_only_when_used() {
+    let srv = shop();
+    // every property is a column, the navigation properties after the structural ones
+    let t = load(&format!(
+        "#table({{\"n\"}}, List.Transform(Table.ColumnNames({}), each {{_}}))",
+        sales(&srv)
+    ))
+    .unwrap();
+    assert_eq!(
+        rows(&t).concat(),
+        [
+            "ID", "Name", "Address", "Tags", "Visits", "Wait", "Orders", "Manager"
+        ]
+    );
+    // reading the rows reads no navigation property; `$select` names no navigation property
+    let before = srv.seen().len();
+    let t = load(&format!(
+        "Table.SelectColumns(Table.SelectRows({}, each [ID] < 3), {{\"ID\", \"Name\", \"Orders\"}}) \
+         [[ID], [Name]]",
+        sales(&srv)
+    ))
+    .unwrap();
+    assert_eq!(rows(&t), [["1", "Ann"], ["2", "Bob"]]);
+    let sent = paths_since(&srv, before);
+    assert!(
+        sent.iter()
+            .all(|p| !p.contains("/Orders") && !p.contains("/Manager")),
+        "{sent:?}"
+    );
+    assert!(
+        targets(&srv, "/sales/Customers")
+            .iter()
+            .any(|t| t.contains("$select=ID,Name&")),
+        "{:?}",
+        targets(&srv, "/sales/Customers")
+    );
+    // a step that only tests the values' types (the editor's preview of nested values) reads
+    // none either
+    let before = srv.seen().len();
+    let t = load(&format!(
+        "Table.TransformColumns(Table.SelectRows({}, each [ID] < 3), {{}}, \
+         (v) => if v is table then \"[Table]\" else if v is record then \"[Record]\" else if v is list \
+         then \"[List]\" else v)[[Manager], [Orders]]",
+        sales(&srv)
+    ))
+    .unwrap();
+    assert_eq!(rows(&t), [["[Record]", "[Table]"], ["[Record]", "[Table]"]]);
+    let sent = paths_since(&srv, before);
+    assert!(
+        sent.iter()
+            .all(|p| !p.contains("/Orders") && !p.contains("/Manager")),
+        "{sent:?}"
+    );
+    // a single-valued navigation property is a record read from its URL when used; a missing
+    // entity (204) is null
+    let before = srv.seen().len();
+    let t = load(&format!(
+        "let C = Table.SelectRows({}, each [ID] < 3), \
+         M = Table.AddColumn(C, \"Boss\", each if [Manager] = null then \"none\" else [Manager][Name]) \
+         in Table.SelectColumns(M, {{\"ID\", \"Boss\"}})",
+        sales(&srv)
+    ))
+    .unwrap();
+    assert_eq!(rows(&t), [["1", "Bob"], ["2", "none"]]);
+    let mut sent = paths_since(&srv, before);
+    sent.retain(|p| p.contains("/Manager") || p.contains("/Orders"));
+    sent.sort();
+    sent.dedup();
+    assert_eq!(
+        sent,
+        ["/sales/Customers(1)/Manager", "/sales/Customers(2)/Manager"]
+    );
+}
+
+#[test]
+fn odata_navigation_columns_expand_as_the_editor_writes_them() {
+    let srv = shop();
+    let t = load(&format!(
+        "let C = Table.SelectRows({}, each [ID] < 3), \
+         O = Table.ExpandTableColumn(C, \"Orders\", {{\"ID\", \"Amount\"}}, {{\"Order\", \"Amount\"}}), \
+         M = Table.ExpandRecordColumn(O, \"Manager\", {{\"Name\"}}, {{\"Manager\"}}) \
+         in Table.SelectColumns(M, {{\"Name\", \"Order\", \"Amount\", \"Manager\"}})",
+        sales(&srv)
+    ))
+    .unwrap();
+    assert_eq!(
+        rows(&t),
+        [
+            ["Ann", "10", "12.5", "Bob"],
+            ["Ann", "11", "7", "Bob"],
+            ["Bob", "12", "3.25", "null"],
+        ]
+    );
+    // each customer's orders from its own navigation URL
+    assert_eq!(targets(&srv, "/sales/Customers(1)/Orders").len(), 1);
+    assert_eq!(targets(&srv, "/sales/Customers(2)/Orders").len(), 1);
+    // an order's customer, and that customer's orders: links from links
+    let t = load(&format!(
+        "let C = Table.SelectRows({}, each [ID] = 1){{0}}, \
+         O = C[Orders]{{0}}[Customer] in #table({{\"n\"}}, {{{{O[Name]}}, {{Table.RowCount(O[Orders])}}}})",
+        sales(&srv)
+    ))
+    .unwrap();
+    assert_eq!(rows(&t), [["Ann"], ["2"]]);
+    assert_eq!(
+        targets(&srv, "/sales/Customers(1)/Orders(10)/Customer/Orders").len(),
+        1
+    );
+}
+
+#[test]
+fn odata_expand_reads_navigation_properties_inline() {
+    let srv = shop();
+    // `$expand` in the Query option: sent with the entity set's request only
+    let before = srv.seen().len();
+    let t = load(&format!(
+        "let S = OData.Feed({}, null, [Query=[#\"$expand\"=\"Manager,Orders\"]]), \
+         C = Table.SelectRows(S{{[Name=\"Customers\"]}}[Data], each [ID] < 3), \
+         M = Table.ExpandRecordColumn(C, \"Manager\", {{\"Name\"}}, {{\"Boss\"}}), \
+         O = Table.AddColumn(M, \"Orders#\", each Table.RowCount([Orders])) \
+         in Table.SelectColumns(O, {{\"ID\", \"Boss\", \"Orders#\"}})",
+        lit(&srv.url("/sales/"))
+    ))
+    .unwrap();
+    assert_eq!(rows(&t), [["1", "Bob", "2"], ["2", "null", "1"]]);
+    let sent = paths_since(&srv, before);
+    assert!(
+        sent.iter()
+            .all(|p| !p.contains("/Manager") && !p.contains("/Orders")),
+        "{sent:?}"
+    );
+    let all: Vec<String> = srv.seen()[before..].iter().map(Request::decoded).collect();
+    assert!(
+        all.iter()
+            .all(|t| t.contains("$expand") == t.starts_with("/sales/Customers")),
+        "{all:?}"
+    );
+    // `$expand` in the URL of an entity set
+    let t = load(&format!(
+        "let C = Table.SelectRows(OData.Feed({}), each [ID] = 1) \
+         in Table.ExpandTableColumn(C, \"Orders\", {{\"Amount\"}})[[Name], [Amount]]",
+        lit(&srv.url("/sales/Customers?$expand=Orders"))
+    ))
+    .unwrap();
+    assert_eq!(rows(&t), [["Ann", "12.5"], ["Ann", "7"]]);
+    assert!(targets(&srv, "/sales/Customers(1)/Orders").is_empty());
+    // any other system query option is still refused
+    let e = load(&format!(
+        "OData.Feed({}, null, [Query=[#\"$top\"=\"1\"]])",
+        lit(&srv.url("/sales/"))
+    ))
+    .unwrap_err();
+    assert!(e.to_string().contains("system query options"), "{e}");
+}
+
+#[test]
+fn odata_complex_collection_and_duration_columns() {
+    let srv = shop();
+    let t = load(&format!(
+        "let C = {}, \
+         A = Table.AddColumn(C, \"City\", each [Address][City]), \
+         G = Table.AddColumn(A, \"Lat\", each [Address][Geo]?[Lat]?), \
+         T = Table.AddColumn(G, \"Tags#\", each Text.Combine([Tags], \",\")), \
+         V = Table.AddColumn(T, \"Visit\", each if List.IsEmpty([Visits]) then null else [Visits]{{0}}[City]), \
+         W = Table.AddColumn(V, \"Secs\", each Duration.TotalSeconds([Wait])) \
+         in Table.SelectColumns(W, {{\"ID\", \"City\", \"Lat\", \"Tags#\", \"Visit\", \"Secs\"}})",
+        sales(&srv)
+    ))
+    .unwrap();
+    assert_eq!(
+        rows(&t),
+        [
+            ["1", "Lyon", "45.75", "vip,eu", "Paris", "5400"],
+            ["2", "null", "null", "", "null", "86400.5"],
+            ["3", "null", "null", "new", "null", "null"],
+        ]
+    );
+    // the M types: records for complex values and single-valued navigation properties, tables
+    // for collection-valued ones
+    let t = load(&format!(
+        "let C = {} in #table({{\"t\"}}, {{{{Type.Is(Value.Type(C{{0}}[Address]), type record)}}, \
+         {{Type.Is(Value.Type(C{{0}}[Orders]), type table)}}, {{C{{0}}[Tags] is list}}, {{C{{0}}[Wait] is duration}}}})",
+        sales(&srv)
+    ))
+    .unwrap();
+    assert_eq!(rows(&t), [["true"], ["true"], ["true"], ["true"]]);
+}
+
+/// A navigation column a query keeps is left out of a model load, unread, and named in the
+/// load's result; a table of navigation columns only does not load.
+#[test]
+fn odata_a_navigation_column_is_not_loaded_into_a_model_table() {
+    let srv = shop();
+    let before = srv.seen().len();
+    let t = load(&format!(
+        "Table.SelectColumns({}, {{\"ID\", \"Orders\"}})",
+        sales(&srv)
+    ))
+    .unwrap();
+    assert_eq!(names(&t), ["ID"]);
+    assert_eq!(t.left_out(), ["Orders"]);
+    let sent = paths_since(&srv, before);
+    assert!(
+        sent.iter().all(|p| !p.contains("/Orders")),
+        "nothing is read to leave it out: {sent:?}"
+    );
+    let e = load(&format!(
+        "Table.SelectColumns({}, {{\"Orders\", \"Manager\"}})",
+        sales(&srv)
+    ))
+    .unwrap_err();
+    assert!(e.to_string().contains("leaves out"), "{e}");
+}
+
+/// An entity set with navigation, complex and collection properties loads into a model with the
+/// columns it loaded before they were read (G69): its primitive properties and its durations,
+/// whether its rows stream from the connector or a local step ran over them, without a
+/// navigation request. A column the query expands or builds from them loads; a record column
+/// built in M is refused as before.
+#[test]
+fn odata_an_entity_set_loads_the_columns_it_loaded_before() {
+    let srv = shop();
+    let structured = ["Address", "Tags", "Visits", "Orders", "Manager"];
+    // streamed from the connector: the structured columns are not asked for
+    let before = srv.seen().len();
+    let t = load(&sales(&srv)).unwrap();
+    assert_eq!(names(&t), ["ID", "Name", "Wait"]);
+    assert_eq!(
+        rows(&t),
+        [
+            ["1", "Ann", "0.0625"],
+            ["2", "Bob", (1.0 + 0.5 / 86_400.0).to_string().as_str()],
+            ["3", "Cy", "null"]
+        ]
+    );
+    assert_eq!(t.left_out(), structured);
+    let sent = paths_since(&srv, before);
+    assert!(
+        sent.iter().all(|p| !p.contains("Customers(")),
+        "no navigation request: {sent:?}"
+    );
+    assert!(
+        targets(&srv, "/sales/Customers")
+            .iter()
+            .any(|t| t.contains("$select=ID,Name,Wait")),
+        "{:?}",
+        targets(&srv, "/sales/Customers")
+    );
+    // a local step over the rows (a rename does not fold): the same columns
+    let before = srv.seen().len();
+    let t = load(&format!(
+        "Table.RenameColumns({}, {{\"Name\", \"Who\"}})",
+        sales(&srv)
+    ))
+    .unwrap();
+    assert_eq!(names(&t), ["ID", "Who", "Wait"]);
+    assert_eq!(t.left_out(), structured);
+    let sent = paths_since(&srv, before);
+    assert!(
+        sent.iter().all(|p| !p.contains("Customers(")),
+        "no navigation request: {sent:?}"
+    );
+    // an expanded navigation column and a column built from one load (customer 3's orders
+    // are the server's next-link loop)
+    let t = load(&format!(
+        "let C = Table.SelectRows({}, each [ID] < 3), \
+         E = Table.ExpandRecordColumn(C, \"Manager\", {{\"Name\"}}, {{\"Boss\"}}) \
+         in Table.AddColumn(E, \"Orders#\", each Table.RowCount([Orders]), Int64.Type)",
+        sales(&srv)
+    ))
+    .unwrap();
+    assert_eq!(names(&t), ["ID", "Name", "Wait", "Boss", "Orders#"]);
+    assert_eq!(t.left_out(), ["Address", "Tags", "Visits", "Orders"]);
+    // a record column built in M is refused, as before
+    let e = load(&format!(
+        "Table.AddColumn({}, \"R\", each [Address])",
+        sales(&srv)
+    ))
+    .unwrap_err();
+    assert!(e.to_string().contains("cannot be loaded"), "{e}");
+}
+
+#[test]
+fn odata_navigation_cycles_and_next_link_loops_end_in_errors() {
+    let srv = shop();
+    // Orders and Customer link back and forth: past 32 links, an error
+    let hops = "[Orders]{0}[Customer]".repeat(17);
+    let e = load(&format!(
+        "let C = Table.SelectRows({}, each [ID] = 1) in #table({{\"n\"}}, {{{{C{{0}}{}[Name]}}}})",
+        sales(&srv),
+        hops
+    ))
+    .unwrap_err();
+    assert!(e.to_string().contains("navigation links away"), "{e}");
+    // customer 3's orders: an expansion whose next page links back to itself
+    let e = load(&format!(
+        "let C = Table.SelectRows(OData.Feed({}), each [ID] = 3) \
+         in Table.ExpandTableColumn(C, \"Orders\", {{\"Amount\"}})[[Name], [Amount]]",
+        lit(&srv.url("/sales/Customers?$expand=Orders"))
+    ))
+    .unwrap_err();
+    assert!(e.to_string().contains("link back"), "{e}");
+    // and the same pages read from the navigation URL
+    let e = load(&format!(
+        "let C = Table.SelectRows({}, each [ID] = 3) \
+         in Table.ExpandTableColumn(C, \"Orders\", {{\"Amount\"}})[[Name], [Amount]]",
+        sales(&srv)
+    ))
+    .unwrap_err();
+    assert!(e.to_string().contains("link back"), "{e}");
+    assert_eq!(targets(&srv, "/sales/Customers(3)/Orders").len(), 2);
+}
+
+/// An `Edm.Duration` column is typed `duration` and loads as Power Query loads a duration: a
+/// decimal number of days, the column marked as durations, streamed or after a local step.
+#[test]
+fn odata_duration_columns_are_typed_and_load_as_days() {
+    let srv = shop();
+    let t = load(&format!(
+        "let C = {} in Table.SelectRows(Table.Schema(C), each [Name] = \"Wait\")[[Kind]]",
+        sales(&srv)
+    ))
+    .unwrap();
+    assert_eq!(rows(&t), [["duration"]]);
+    for m in [
+        format!("Table.SelectColumns({}, {{\"ID\", \"Wait\"}})", sales(&srv)),
+        format!(
+            "Table.RenameColumns(Table.SelectColumns({}, {{\"ID\", \"Wait\"}}), {{\"ID\", \"K\"}})",
+            sales(&srv)
+        ),
+    ] {
+        let t = load(&m).unwrap();
+        assert_eq!(names(&t)[1], "Wait", "{m}");
+        assert_eq!(t.date_kind(1), Some(DateKind::Duration), "{m}");
+        assert!(
+            matches!(t.columns()[1].values[0], CellValue::Real(x) if (x - 0.0625).abs() < 1e-12),
+            "{m}"
+        );
+    }
+}
+
+/// The navigation table of a service lists its singletons (a record each) and the function
+/// imports of `$metadata` (an M function each, every overload its own row); an action import
+/// is not listed, and naming it alone is refused by name.
+#[test]
+fn odata_singletons_and_function_imports_are_listed() {
+    let srv = shop();
+    let before = srv.seen().len();
+    let t = load(&format!(
+        "Table.SelectColumns(OData.Feed({}), {{\"Name\", \"Signature\", \"Kind\"}})",
+        lit(&srv.url("/sales/"))
+    ))
+    .unwrap();
+    assert_eq!(
+        rows(&t),
+        [
+            ["Customers", "table", "Table"],
+            ["Orders", "table", "Table"],
+            ["Me", "record", "Record"],
+            ["TopCustomers", "function (Count as number) as table", "Function"],
+            [
+                "CustomerByName",
+                "function (Name as nullable text) as record",
+                "Function"
+            ],
+            [
+                "OrderTotal",
+                "function (Customer as number) as number",
+                "Function"
+            ],
+            [
+                "OrderTotal",
+                "function (Customer as number, Min as number) as number",
+                "Function"
+            ],
+            ["AddressOf", "function (Customer as number) as record", "Function"],
+            ["AllTags", "function () as any", "Function"],
+            ["AverageWait", "function () as any", "Function"],
+        ]
+    );
+    // listing reads the singleton and calls no function
+    let sent = paths_since(&srv, before);
+    assert!(
+        sent.iter().all(|p| p == "/sales/" || p == "/sales/$metadata"),
+        "{sent:?}"
+    );
+    let e = load(&format!(
+        "OData.Feed({}){{[Name=\"Reset\"]}}[Data]",
+        lit(&srv.url("/sales/"))
+    ))
+    .unwrap_err();
+    assert!(e.to_string().contains("action import"), "{e}");
+    assert!(targets(&srv, "/sales/Reset").is_empty());
+}
+
+/// A singleton is its entity, read when used, its navigation properties from its URL.
+#[test]
+fn odata_a_singleton_is_a_record_read_when_used() {
+    let srv = shop();
+    let t = load(&format!(
+        "let Me = OData.Feed({}){{[Name=\"Me\",Signature=\"record\"]}}[Data] \
+         in #table({{\"Name\", \"Orders\", \"City\"}}, {{{{Me[Name], Table.RowCount(Me[Orders]), Me[Address][City]}}}})",
+        lit(&srv.url("/sales/"))
+    ))
+    .unwrap();
+    assert_eq!(rows(&t), [["Ann", "2", "Lyon"]]);
+    assert_eq!(targets(&srv, "/sales/Me").len(), 1);
+    assert_eq!(targets(&srv, "/sales/Me/Orders").len(), 1);
+}
+
+/// A function import is an M function: its arguments are checked against its parameters'
+/// types, then sent as `Name(p=v)`; it returns a table (its pages followed, its entities keyed
+/// under their entity set), a record (null for 204), a number, a complex value, a list or a
+/// duration as its return type says.
+#[test]
+fn odata_function_imports_call_the_service() {
+    let srv = shop();
+    let feed = format!("OData.Feed({})", lit(&srv.url("/sales/")));
+    let f = |name: &str| format!("S{{[Name=\"{name}\"]}}[Data]");
+    let t = load(&format!(
+        "let S = {feed}, Top = {top}(3), Total2 = S{{[Name=\"OrderTotal\", \
+         Signature=\"function (Customer as number, Min as number) as number\"]}}[Data] in \
+         #table({{\"v\"}}, List.Transform({{ \
+           Table.RowCount(Top), Text.Combine(Top[Name], \",\"), Table.RowCount(Top{{0}}[Orders]), \
+           {by}(\"Bob\")[ID], {by}(\"Zed\"), \
+           S{{[Name=\"OrderTotal\", Signature=\"function (Customer as number) as number\"]}}[Data](1), Total2(1, 10), \
+           {addr}(1)[City], Text.Combine({tags}(), \",\"), Duration.TotalMinutes({wait}()) \
+         }}, each {{_}}))",
+        top = f("TopCustomers"),
+        by = f("CustomerByName"),
+        addr = f("AddressOf"),
+        tags = f("AllTags"),
+        wait = f("AverageWait"),
+    ))
+    .unwrap();
+    assert_eq!(
+        rows(&t),
+        [
+            ["3"],
+            ["Ann,Bob,Cy"],
+            ["2"],
+            ["2"],
+            ["null"],
+            ["19.5"],
+            ["12.5"],
+            ["Lyon"],
+            ["vip,eu,new"],
+            ["45"]
+        ]
+    );
+    // the table's two pages, and its first entity's orders under its entity set's key
+    assert_eq!(
+        targets(&srv, "/sales/TopCustomers(Count=3)"),
+        [
+            "/sales/TopCustomers(Count=3)",
+            "/sales/TopCustomers(Count=3)?$skiptoken=2"
+        ]
+    );
+    assert_eq!(targets(&srv, "/sales/Customers(1)/Orders").len(), 1);
+    assert_eq!(targets(&srv, "/sales/CustomerByName(Name='Bob')").len(), 1);
+    // arguments of the wrong type or count, a null for a non-nullable parameter: M errors,
+    // nothing sent
+    let before = srv.seen().len();
+    for (call, says) in [
+        ("(\"x\")", "convert"),
+        ("()", "arguments"),
+        ("(1, 2)", "arguments"),
+        ("(null)", "convert"),
+    ] {
+        let t = load(&format!(
+            "let S = {feed} in #table({{\"e\"}}, {{{{(try {}{call})[Error][Message]}}}})",
+            f("TopCustomers")
+        ))
+        .unwrap();
+        let said = rows(&t).concat().concat();
+        assert!(said.contains(says), "{call}: {said}");
+    }
+    let sent = paths_since(&srv, before);
+    assert!(sent.iter().all(|p| !p.contains("TopCustomers")), "{sent:?}");
+}
+
+/// A v2/v3 function import read with `GET` takes its parameters as query options, its literals
+/// with their type's suffix (`10.0M`); one that is not read with `GET` is an action, not listed.
+#[test]
+fn odata_v3_function_imports_take_query_options() {
+    let srv = shop();
+    let feed = legacy_feed(&srv, "/verbose/");
+    let t = load(&format!("Table.SelectColumns({feed}, {{\"Name\", \"Kind\"}})")).unwrap();
+    assert_eq!(
+        rows(&t),
+        [
+            ["Products", "Table"],
+            ["Categories", "Table"],
+            ["ProductsAbove", "Function"],
+            ["ProductCount", "Function"]
+        ]
+    );
+    let t = load(&format!(
+        "let S = {feed}, P = S{{[Name=\"ProductsAbove\"]}}[Data](10) \
+         in #table({{\"v\"}}, {{{{Text.Combine(List.Transform(P[ID], Text.From), \",\")}}, \
+         {{S{{[Name=\"ProductCount\"]}}[Data]()}}}})"
+    ))
+    .unwrap();
+    assert_eq!(rows(&t), [["1,2,4"], ["5"]]);
+    assert_eq!(
+        targets(&srv, "/verbose/ProductsAbove")[0],
+        "/verbose/ProductsAbove?Price=10.0M"
+    );
+}
+
+/// `$expand` with nested options in the Query option reads every level inline (`$select` inside
+/// it keeps the selected properties); levels nested past the link cap are an error.
+#[test]
+fn odata_nested_expand_reads_every_level_inline() {
+    let srv = shop();
+    let before = srv.seen().len();
+    let t = load(&format!(
+        "let S = OData.Feed({}, null, [Query=[#\"$expand\"=\"Orders($expand=Customer($select=Name))\"]]), \
+         C = S{{[Name=\"Customers\"]}}[Data], O = C{{0}}[Orders]{{0}} \
+         in #table({{\"Amount\", \"Who\", \"City\"}}, {{{{O[Amount], O[Customer][Name], O[Customer][Address]}}}})",
+        lit(&srv.url("/sales/"))
+    ))
+    .unwrap();
+    assert_eq!(rows(&t), [["12.5", "Ann", "null"]]);
+    let sent = paths_since(&srv, before);
+    assert!(
+        sent.iter().all(|p| !p.contains('(')),
+        "no navigation request: {sent:?}"
+    );
+    assert!(
+        targets(&srv, "/sales/Customers")
+            .iter()
+            .any(|t| t.contains("$expand=Orders($expand=Customer($select=Name))")),
+        "{:?}",
+        targets(&srv, "/sales/Customers")
+    );
+    // 34 levels nested: past the 32 links a value may be away from the feed
+    let mut expand = String::new();
+    for i in 0..34 {
+        expand.push_str(if i % 2 == 0 { "Orders" } else { "Customer" });
+        if i < 33 {
+            expand.push_str("($expand=");
+        }
+    }
+    expand.push_str(&")".repeat(33));
+    let hops = "[Orders]{0}[Customer]".repeat(17);
+    let e = load(&format!(
+        "let S = OData.Feed({}, null, [Query=[#\"$expand\"=\"{expand}\"]]), \
+         C = Table.SelectRows(S{{[Name=\"Customers\"]}}[Data], each [ID] = 1) \
+         in #table({{\"n\"}}, {{{{C{{0}}{hops}[Name]}}}})",
+        lit(&srv.url("/sales/"))
+    ))
+    .unwrap_err();
+    assert!(e.to_string().contains("navigation links away"), "{e}");
 }

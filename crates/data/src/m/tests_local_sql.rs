@@ -1,0 +1,838 @@
+//! BIcraft's SQL subset over local database files (`m::local_sql`), checked against the engines
+//! themselves: every SQLite statement is also run by SQLite (the `rusqlite` dev-dependency) and
+//! must give the same column names, storage classes and values; every DuckDB statement has the
+//! answer DuckDB 1.5.6 gave on the same file recorded next to it
+//! (`crates/duckdb/tests/fixtures/localsql-answers.json`: each row as DuckDB's `-json` mode
+//! printed it, one object per row with the columns in order).
+
+use super::eval::Interp;
+use super::local_sql::exec::Rel;
+use super::local_sql::val::{Val, parse_date, parse_decimal, parse_timestamp};
+use super::value::Flow;
+use crate::{CellValue, SourceOptions};
+
+fn message(f: &Flow) -> String {
+    match f {
+        Flow::Err(e) => format!("{}: {}", e.reason, e.message),
+        Flow::Fatal(e) => e.to_string(),
+    }
+}
+
+fn opts(dir: &crate::tempdir::TempDir) -> SourceOptions {
+    SourceOptions {
+        file_roots: vec![dir.to_path_buf()],
+        ..SourceOptions::default()
+    }
+}
+
+/// `actual = expected` is true.
+fn eq(opts: &SourceOptions, actual: &str, expected: &str) {
+    let e = format!("#table({{\"OK\"}}, {{{{({actual}) = ({expected})}}}})");
+    let got = super::load_m_with(&e, opts)
+        .map(|t| t.columns()[0].values.clone())
+        .map_err(|e| e.to_string());
+    assert_eq!(got, Ok(vec![CellValue::Bool(true)]), "{actual} = {expected}");
+}
+
+/// The error an M expression stops with.
+fn fails(opts: &SourceOptions, m: &str) -> String {
+    match super::load_m_with(m, opts) {
+        Ok(t) => panic!("{m} gave {} rows", t.row_count()),
+        Err(e) => e.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// SQLite
+
+const SQLITE_DB: &str = "
+    CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, age INT, city VARCHAR(20),
+                         score REAL, price NUMERIC(9, 2), misc, flag BOOLEAN);
+    INSERT INTO people VALUES (1, 'Ann', 36, 'Paris', 2.5, 12.5, 7, 1);
+    INSERT INTO people VALUES (2, 'bob', NULL, 'Lyon', 3, '0.99', 'x', 0);
+    INSERT INTO people VALUES (3, 'Ćao', '7', NULL, NULL, NULL, 2.5, NULL);
+    INSERT INTO people VALUES (4, 'Dee', 52, 'Paris', -1.25, 100, NULL, 1);
+    INSERT INTO people VALUES (5, 'éva', 18, 'lyon', 0.1, 3.33, x'01ff', 0);
+    INSERT INTO people VALUES (6, NULL, 36, 'Nice', 1e10, -7.05, '10', 1);
+    CREATE TABLE orders (id INTEGER, person INT, amount REAL, qty INTEGER, note TEXT);
+    INSERT INTO orders VALUES (10, 1, 9.99, 2, 'first'), (11, 1, 100, 1, NULL),
+        (12, 2, 0.5, 10, 'bulk'), (13, 4, 25.25, 3, 'x%y_z'), (14, 9, 1, 1, 'orphan'),
+        (15, NULL, NULL, NULL, NULL);
+    CREATE TABLE big (n INTEGER);
+    INSERT INTO big VALUES (9223372036854775807), (1);
+    CREATE VIEW adults AS SELECT id, name AS who FROM people WHERE age >= 18;
+    CREATE VIEW per_city (c, n) AS SELECT city, count(*) FROM people GROUP BY city;
+    CREATE VIEW nested AS SELECT who FROM adults WHERE who LIKE '%e%';
+    CREATE VIEW lines AS SELECT o.id, p.name, o.amount * o.qty AS line
+        FROM orders o LEFT JOIN people p ON p.id = o.person;
+    CREATE VIEW ranked AS SELECT id, row_number() OVER (ORDER BY id) AS r FROM people;
+    CREATE VIEW loop_a AS SELECT * FROM loop_b;
+    CREATE VIEW loop_b AS SELECT * FROM people;
+";
+
+/// Statements BIcraft runs over a SQLite file; each must give what SQLite gives.
+const SQLITE_QUERIES: &[&str] = &[
+    "SELECT * FROM people ORDER BY id",
+    "SELECT id, name AS who, age FROM people WHERE age > 18 ORDER BY id",
+    "SELECT p.* FROM people AS p WHERE p.city = 'Paris' ORDER BY p.id DESC",
+    "SELECT DISTINCT city FROM people ORDER BY city",
+    "SELECT DISTINCT city FROM people ORDER BY city DESC",
+    "SELECT age FROM people ORDER BY age",
+    "SELECT age FROM people ORDER BY age DESC",
+    "SELECT id FROM people ORDER BY age NULLS LAST, id",
+    "SELECT id FROM people ORDER BY age DESC NULLS FIRST, id",
+    "SELECT id, age FROM people ORDER BY 2 DESC, 1 LIMIT 3 OFFSET 1",
+    "SELECT id FROM people ORDER BY id LIMIT -1 OFFSET 4",
+    "SELECT id FROM people ORDER BY id LIMIT 2",
+    "SELECT o.id AS oid, p.name FROM orders o JOIN people p ON p.id = o.person ORDER BY o.id",
+    "SELECT o.id AS oid, p.name FROM orders o LEFT JOIN people p ON p.id = o.person ORDER BY o.id",
+    "SELECT o.id, p.name, q.id FROM orders o INNER JOIN people p ON p.id = o.person \
+     LEFT OUTER JOIN orders q ON q.person = p.id AND q.id <> o.id ORDER BY 1, 3",
+    "SELECT id FROM people WHERE city IN ('Paris', 'Nice') ORDER BY id",
+    "SELECT id FROM people WHERE city NOT IN ('Paris', 'Nice') ORDER BY id",
+    "SELECT id FROM people WHERE age BETWEEN 18 AND 40 ORDER BY id",
+    "SELECT id FROM people WHERE age NOT BETWEEN 18 AND 40 ORDER BY id",
+    "SELECT id FROM people WHERE name LIKE 'a%' OR name LIKE 'É%' ORDER BY id",
+    "SELECT id FROM people WHERE name NOT LIKE '_o_' ORDER BY id",
+    "SELECT id FROM orders WHERE note LIKE '%y_z' ORDER BY id",
+    "SELECT id FROM people WHERE city IS NULL OR age IS NULL ORDER BY id",
+    "SELECT id FROM people WHERE NOT flag ORDER BY id",
+    "SELECT id FROM people WHERE flag AND (age > 30 OR city = 'Nice') ORDER BY id",
+    // affinities: a text literal against a numeric column, and the reverse
+    "SELECT id FROM people WHERE age = '36' ORDER BY id",
+    "SELECT id FROM people WHERE age < '10' ORDER BY id",
+    "SELECT id FROM people WHERE name = 36 ORDER BY id",
+    "SELECT id FROM people WHERE price > '3' ORDER BY id",
+    "SELECT id FROM people WHERE misc > 5 ORDER BY id",
+    "SELECT id FROM people WHERE misc = '10' ORDER BY id",
+    "SELECT id FROM people WHERE misc = 10 ORDER BY id",
+    "SELECT id FROM people WHERE city > 1 ORDER BY id",
+    "SELECT id, age + 1 AS a1, age * 2 AS a2, age / 4 AS a3, age % 5 AS a4, -age AS a5 \
+     FROM people ORDER BY id",
+    "SELECT id, score * 2 AS s2, score + age AS s3, score / 2 AS s4, price * 2 AS p2 \
+     FROM people ORDER BY id",
+    "SELECT 7 / 2 AS a, 7.0 / 2 AS b, 1 / 0 AS c, 5 % 0 AS d, -7 % 3 AS e, 7 % -3 AS f, \
+     '3' + 4 AS g, 'abc' + 1 AS h, 2 + 3 * 4 - 1 AS i, 10 - 2 - 3 AS j, '1.5' * 2 AS k, \
+     ' 12 ' + 0 AS l",
+    "SELECT n + 1 AS a, n * 2 AS b, -n AS c, n - 1 AS d FROM big ORDER BY n",
+    "SELECT id, name || '-' || city AS nc, name || id AS ni, city || NULL AS cn, \
+     id || 'x' AS ix, 'a' || 1 + 2 AS l FROM people ORDER BY id",
+    "SELECT id, lower(name) AS l, upper(name) AS u, length(name) AS n, length(age) AS na, \
+     length(id + 0.5 > 2) AS nb FROM people ORDER BY id",
+    "SELECT id, substr(name, 2) AS a, substr(name, 0, 2) AS b, substr(name, -2, 2) AS c, \
+     substring(name, 2, -1) AS d, substr(name, -10, 3) AS e, substr(name, 10) AS f \
+     FROM people ORDER BY id",
+    "SELECT id, coalesce(city, name, 'none') AS c, ifnull(age, 0) AS a, \
+     nullif(city, 'Paris') AS n, coalesce(age, price) AS ap FROM people ORDER BY id",
+    "SELECT id, abs(score) AS a, abs(age - 40) AS c, round(score) AS d, round(score, 1) AS e, \
+     round(price, 1) AS f, round(age) AS g FROM people ORDER BY id",
+    "SELECT round(2.5) AS a, round(-2.5) AS b, round(1.005, 2) AS c, round(2.675, 2) AS f, \
+     round(-0.5) AS g, abs(-3) AS h, abs('x') AS i, abs(NULL) AS j",
+    "SELECT id, CASE WHEN age >= 18 THEN 'adult' WHEN age IS NULL THEN 'unknown' \
+     ELSE 'child' END AS kind, CASE city WHEN 'Paris' THEN 1 WHEN 'Lyon' THEN 2 END AS code \
+     FROM people ORDER BY id",
+    "SELECT id, CAST(age AS TEXT) AS a, CAST(score AS INTEGER) AS b, CAST(age AS REAL) AS c, \
+     CAST(name AS INTEGER) AS d, CAST(misc AS NUMERIC) AS e, CAST(flag AS VARCHAR(3)) AS f \
+     FROM people WHERE id < 6 ORDER BY id",
+    "SELECT CAST('12abc' AS INTEGER) AS a, CAST('1e3' AS REAL) AS b, CAST('3.0' AS NUMERIC) AS c, \
+     CAST(' 7 ' AS INT) AS d, CAST('x' AS NUMERIC) AS e, CAST(3.9 AS INTEGER) AS f, \
+     CAST(-3.9 AS INTEGER) AS g, CAST(12 AS TEXT) AS h, CAST('ab' AS BLOB) AS i",
+    "SELECT count(*) AS n, count(age) AS na, sum(age) AS sa, avg(age) AS aa, min(name) AS mn, \
+     max(name) AS mx, sum(score) AS ss, avg(score) AS sc, min(misc) AS lo, max(misc) AS hi \
+     FROM people",
+    "SELECT city, count(*) AS n, sum(age) AS s FROM people GROUP BY city ORDER BY city",
+    "SELECT city AS c, count(*) AS n FROM people GROUP BY c HAVING count(*) > 1 ORDER BY c",
+    "SELECT flag, avg(score) AS a FROM people GROUP BY 1 ORDER BY 1",
+    "SELECT count(*) AS n, sum(age) AS s, max(age) AS m, avg(age) AS a FROM people WHERE id > 100",
+    "SELECT p.name, count(o.id) AS n, sum(o.amount) AS total FROM people p \
+     LEFT JOIN orders o ON o.person = p.id GROUP BY p.name ORDER BY total DESC, p.name",
+    "SELECT upper(city) AS c, min(age) AS lo FROM people GROUP BY upper(city) ORDER BY c",
+    "SELECT sum(n) AS s FROM big WHERE n < 5",
+    "SELECT id FROM people UNION ALL SELECT id FROM orders ORDER BY id DESC LIMIT 5",
+    "SELECT name AS n FROM people WHERE id < 3 UNION ALL SELECT note FROM orders \
+     WHERE id > 13 ORDER BY 1",
+    "SELECT 1 AS x UNION ALL SELECT 2.5 UNION ALL SELECT 'a' ORDER BY x",
+    "SELECT * FROM adults ORDER BY id",
+    "SELECT * FROM per_city ORDER BY c",
+    "SELECT * FROM nested ORDER BY who",
+    "SELECT * FROM lines ORDER BY id",
+    "SELECT * FROM loop_a WHERE id = 2",
+    "SELECT a.who, l.line FROM adults a JOIN lines l ON l.name = a.who ORDER BY 1, 2",
+    "SELECT 1 + 1 AS two, 'x' AS s, NULL AS n, CAST('ab' AS BLOB) AS b",
+    "SELECT id, age > 30 AS old, city = 'Paris' AND flag AS pa, NOT flag AS nf, \
+     age IS NOT NULL AS known FROM people ORDER BY id",
+    "SELECT id, 2 IN (1, NULL) AS a, age IN (36, NULL) AS b, age NOT IN (7, 18) AS c, \
+     age IN () AS d FROM people ORDER BY id",
+    // names: a column keeps its declared name, an expression is named by its text
+    "SELECT (age), p.NAME, age+1, upper( name ), 2*3, \"city\" FROM people p ORDER BY id",
+    "SELECT [id], `name` FROM people WHERE id = 1",
+    "SELECT city, count(*), sum( age ), max(age)+1, COUNT(age) FROM people GROUP BY city ORDER BY city",
+    "SELECT CAST(age AS TEXT), CASE WHEN age > 1 THEN 1 END, row_number() OVER (ORDER BY id), \
+     (SELECT 1 ), age /* c */ + 1, -age, 'x', NULL, age IN (1, 2) FROM people ORDER BY id",
+    "SELECT * FROM (SELECT id + 1, upper(name) FROM people) ORDER BY 1",
+    // subqueries: values, IN, EXISTS, in FROM; correlated or not
+    "SELECT id, (SELECT count(*) FROM orders o WHERE o.person = p.id) AS n FROM people p ORDER BY id",
+    "SELECT id, (SELECT max(amount) FROM orders) AS m FROM people ORDER BY id",
+    "SELECT (SELECT name FROM people ORDER BY id DESC) AS last_name, \
+     (SELECT name FROM people WHERE id > 100) AS none",
+    "SELECT id FROM people WHERE id IN (SELECT person FROM orders) ORDER BY id",
+    "SELECT id FROM people WHERE id NOT IN (SELECT person FROM orders) ORDER BY id",
+    "SELECT id FROM people WHERE id NOT IN (SELECT person FROM orders WHERE person IS NOT NULL) \
+     ORDER BY id",
+    "SELECT id, age IN (SELECT age FROM people WHERE id > 5) AS a, \
+     NULL IN (SELECT age FROM people WHERE id > 100) AS b, NULL IN (SELECT 1) AS c FROM people \
+     ORDER BY id",
+    "SELECT id FROM people p WHERE EXISTS (SELECT 1 FROM orders o WHERE o.person = p.id) ORDER BY id",
+    "SELECT id FROM people p WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.person = p.id) \
+     ORDER BY id",
+    "SELECT s.city, s.n FROM (SELECT city, count(*) AS n FROM people GROUP BY city) AS s \
+     WHERE s.n > 1",
+    "SELECT * FROM (SELECT id, age + 1 AS a FROM people) t JOIN (SELECT person, sum(qty) AS q \
+     FROM orders GROUP BY person) u ON u.person = t.id ORDER BY t.id",
+    // a subquery's column keeps its affinity; a literal's has none
+    "SELECT id, (SELECT misc FROM people WHERE id = 6) = 10 AS a, age = (SELECT '36') AS b, \
+     (SELECT age FROM people WHERE id = 1) = '36' AS c FROM people ORDER BY id",
+    "SELECT id FROM people WHERE age IN (SELECT '36') ORDER BY id",
+    "SELECT id FROM people p WHERE EXISTS (SELECT 1 FROM orders o WHERE o.person = p.id \
+     AND o.qty > (SELECT min(qty) FROM orders o2 WHERE o2.person = p.id)) ORDER BY id",
+    "SELECT id FROM people p ORDER BY (SELECT count(*) FROM orders o WHERE o.person = p.id) DESC, id",
+    "SELECT city, count(*) AS n, (SELECT count(*) FROM orders) AS total FROM people \
+     GROUP BY city ORDER BY city",
+    "SELECT count(*) AS n FROM people p WHERE age > (SELECT avg(age) FROM people q \
+     WHERE q.city = p.city OR q.city IS NULL)",
+    "SELECT (SELECT 1), EXISTS (SELECT 1), (SELECT x FROM (SELECT 7 AS x)) AS y",
+    // WITH
+    "WITH a AS (SELECT id, name FROM people WHERE age > 18), b AS (SELECT * FROM a WHERE id > 1) \
+     SELECT * FROM b ORDER BY id",
+    "WITH t (x, y) AS (SELECT id, city FROM people) SELECT y, count(*) AS n FROM t GROUP BY y \
+     ORDER BY y",
+    "WITH people AS (SELECT 1 AS id) SELECT * FROM people",
+    "WITH c AS (SELECT person, count(*) AS n FROM orders GROUP BY person) SELECT p.name, c.n \
+     FROM people p JOIN c ON c.person = p.id ORDER BY p.name",
+    "SELECT id FROM people WHERE id IN (WITH x AS (SELECT person FROM orders) \
+     SELECT person FROM x) ORDER BY id",
+    "WITH big AS (SELECT id FROM people WHERE age > 30) SELECT id, (SELECT count(*) FROM big) AS n \
+     FROM people WHERE id IN (SELECT id FROM big) ORDER BY id",
+    "WITH m AS MATERIALIZED (SELECT 2 AS v), n AS NOT MATERIALIZED (SELECT v + 1 AS w FROM m) \
+     SELECT v, w FROM m JOIN n ON 1 = 1",
+    // window functions
+    "SELECT id, row_number() OVER (ORDER BY age DESC, id) AS rn, rank() OVER (ORDER BY age) AS r, \
+     dense_rank() OVER (ORDER BY age) AS dr FROM people ORDER BY id",
+    "SELECT id, city, row_number() OVER (PARTITION BY city ORDER BY id) AS rn, \
+     count(*) OVER (PARTITION BY city) AS n FROM people ORDER BY id",
+    "SELECT id, ntile(4) OVER (ORDER BY id) AS q, ntile(10) OVER (ORDER BY id) AS t, \
+     ntile(1) OVER () AS o FROM people ORDER BY id",
+    "SELECT id, lag(name) OVER (ORDER BY id) AS prev, lead(name, 2) OVER (ORDER BY id) AS next2, \
+     lag(age, 1, -1) OVER (ORDER BY id) AS pa, lead(id, 0) OVER (ORDER BY id) AS same \
+     FROM people ORDER BY id",
+    "SELECT id, first_value(name) OVER (ORDER BY id) AS f, last_value(name) OVER (ORDER BY id) AS l, \
+     last_value(name) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) \
+     AS l2, first_value(id) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) AS f2 \
+     FROM people ORDER BY id",
+    "SELECT id, sum(age) OVER (ORDER BY id) AS run, \
+     sum(age) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS slide, \
+     avg(age) OVER (PARTITION BY city) AS city_avg, min(age) OVER (ORDER BY id ROWS 2 PRECEDING) AS m2, \
+     max(name) OVER () AS mx, count(age) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING) \
+     AS c FROM people ORDER BY id",
+    "SELECT id, age, count(*) OVER (ORDER BY age) AS c, \
+     sum(id) OVER (ORDER BY age RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s, \
+     sum(id) OVER (ORDER BY age RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS t \
+     FROM people ORDER BY id",
+    "SELECT id, sum(score) OVER (ORDER BY id) AS s, avg(score) OVER () AS a FROM people ORDER BY id",
+    "SELECT id, city, row_number() OVER (PARTITION BY city ORDER BY id DESC) AS r FROM people",
+    "SELECT o.id, p.name, sum(o.qty) OVER (PARTITION BY p.id ORDER BY o.id) AS q FROM orders o \
+     JOIN people p ON p.id = o.person WHERE o.qty < 10 ORDER BY o.id",
+    "SELECT id FROM people ORDER BY row_number() OVER (ORDER BY id DESC)",
+    "SELECT id, 100 * row_number() OVER (ORDER BY id) + 1 AS x FROM people ORDER BY id",
+    "SELECT id, rank() OVER (ORDER BY (SELECT count(*) FROM orders o WHERE o.person = p.id) DESC) \
+     AS r FROM people p ORDER BY id",
+    "SELECT * FROM ranked ORDER BY id",
+    "SELECT row_number() OVER (), count(*) OVER (ORDER BY id) FROM people ORDER BY id",
+    // stage 3: text and number functions
+    "SELECT id, trim(name) AS a, trim(' ' || name || '  ') AS b, ltrim(name, 'A') AS c, \
+     rtrim(name, 'eo') AS d, trim(city, 'Pa') AS e, trim(name, '') AS f, trim(id, '1') AS g, \
+     trim(city, NULL) AS h FROM people ORDER BY id",
+    "SELECT id, replace(name, 'a', 'XY') AS a, replace(city, '', 'z') AS b, replace(id, 1, 'one') AS c, \
+     replace(name, NULL, 'x') AS d, instr(name, 'e') AS e, instr(city, '') AS f, instr(name, NULL) AS g, \
+     instr(CAST('abc' AS BLOB), CAST('b' AS BLOB)) AS h, instr(id, 1) AS i, instr('Ćaoé', 'é') AS j FROM people ORDER BY id",
+    "SELECT id, concat(name, '-', city) AS a, concat(NULL, NULL) AS b, concat(id, age) AS c, \
+     sign(score) AS d, sign(age - 36) AS e, sign('12') AS f, sign('x') AS g, sign(' -3 ') AS h, \
+     sign(misc) AS i, sign('1.5e3') AS j FROM people ORDER BY id",
+    "SELECT id, max(age, id, 20) AS a, min(name, city) AS b, max(1, 1.0) AS c, min(1.0, 1) AS d, \
+     max(age, NULL) AS e, max('a', 1, CAST('x' AS BLOB)) AS f, typeof(misc) AS g, typeof(age) AS h, \
+     typeof(price) AS i, typeof(NULL) AS j FROM people ORDER BY id",
+    // stage 3: dates
+    "SELECT date('2024-01-31') AS a, date('2024-01-31', '+1 month') AS b, date('2023-02-31') AS c, \
+     date('2024-02-29', '+1 year') AS d, date('2024-03-15 10:20:30', 'start of month') AS e, \
+     date('2024-03-15', 'start of year', '-1 day') AS f, date('2024-03-15', 'weekday 0') AS g, \
+     date('2024-03-17', 'weekday 0') AS h, datetime('2024-03-15T10:20', '+90 minutes') AS i, \
+     time('10:20:30.5') AS j, date(' 2024-01-02 ') AS k, date('2024-13-01') AS l, date('x') AS m, \
+     date(NULL) AS n, date(1700000000, 'unixepoch') AS o, \
+     datetime('2024-01-01 23:59:59', '+1 second') AS p, date('2024-01-01', '-3 months', '+2 days') AS q, \
+     date('2024-01-01', NULL) AS r, datetime('2024-01-01', '-1 hours', 'start of day') AS s, \
+     date('2024-01-01 25:00') AS u, date('2024-01-01 ') AS v, date('0000-01-01') AS w, \
+     date('9999-12-31 23:59:59') AS x",
+    "SELECT strftime('%Y-%m-%d %H:%M:%S', '2024-03-05 07:08:09.123') AS a, \
+     strftime('%d/%m/%Y', '2024-03-05') AS b, strftime('%j %w %u %W %U', '2024-01-07') AS c, \
+     strftime('%f %s', '2024-03-05 07:08:09.123') AS d, \
+     strftime('%e|%k|%l|%I|%p|%P|%F|%R|%T|%%', '2024-03-05 13:08:09') AS e, \
+     strftime('%Y', NULL) AS f, strftime(NULL, '2024-01-01') AS g, \
+     strftime('%m', '2024-12-31', '+1 day') AS h, strftime('%W %U %j', '2023-01-01') AS i, \
+     strftime('%I %p %l', '2024-01-01 00:30') AS j, strftime('%s', '1969-12-31 23:59:59') AS k",
+    "SELECT id, date('2024-01-01', '+' || id || ' days') AS d, \
+     strftime('%Y-%m', '2024-01-31', id || ' months') AS m, typeof(date('2024-01-01')) AS t \
+     FROM people ORDER BY id",
+];
+
+/// One SQLite value as SQLite itself gives it: its storage class and value.
+fn sqlite_cell(v: rusqlite::types::ValueRef<'_>) -> String {
+    use rusqlite::types::ValueRef;
+    match v {
+        ValueRef::Null => "null".into(),
+        ValueRef::Integer(i) => format!("integer {i}"),
+        ValueRef::Real(r) => format!("real {r:?}"),
+        ValueRef::Text(t) => format!("text {:?}", String::from_utf8_lossy(t)),
+        ValueRef::Blob(b) => format!("blob {b:?}"),
+    }
+}
+
+fn bicraft_sqlite_cell(v: &Val) -> String {
+    match v {
+        Val::Null => "null".into(),
+        Val::Int(i, ..) => format!("integer {i}"),
+        Val::Real(r) => format!("real {r:?}"),
+        Val::Text(t) => format!("text {t:?}"),
+        Val::Blob(b) => format!("blob {:?}", &b[..]),
+        other => format!("not a SQLite value: {other:?}"),
+    }
+}
+
+fn sqlite_answer(con: &rusqlite::Connection, sql: &str) -> (Vec<String>, Vec<Vec<String>>) {
+    let mut st = con.prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let names = st.column_names().map(|s| s.to_string()).collect();
+    let n = st.column_count();
+    let mut rows = Vec::new();
+    let mut it = st.query([]).unwrap();
+    while let Some(r) = it.next().unwrap() {
+        rows.push((0..n).map(|i| sqlite_cell(r.get_ref(i).unwrap())).collect());
+    }
+    (names, rows)
+}
+
+fn sqlite_setup(label: &str) -> (crate::tempdir::TempDir, SourceOptions, std::path::PathBuf) {
+    let dir = crate::tempdir::TempDir::new(label);
+    let path = dir.join("local.db");
+    let con = rusqlite::Connection::open(&path).unwrap();
+    con.execute_batch(SQLITE_DB).unwrap();
+    drop(con);
+    let o = opts(&dir);
+    (dir, o, path)
+}
+
+fn bicraft_sqlite(o: &SourceOptions, path: &std::path::Path, sql: &str) -> Result<Rel, String> {
+    let mut interp = Interp::new(o, Vec::new());
+    super::lib::odbc::sql_rel(&mut interp, path.to_str().unwrap(), sql).map_err(|e| message(&e))
+}
+
+#[test]
+fn sqlite_statements_give_what_sqlite_gives() {
+    let (_dir, o, path) = sqlite_setup("mq-localsql-sqlite");
+    let con = rusqlite::Connection::open(&path).unwrap();
+    let mut wrong = Vec::new();
+    for sql in SQLITE_QUERIES {
+        let (names, rows) = sqlite_answer(&con, sql);
+        let rel = match bicraft_sqlite(&o, &path, sql) {
+            Ok(r) => r,
+            Err(e) => {
+                wrong.push(format!("{sql}\n  BIcraft: {e}"));
+                continue;
+            }
+        };
+        let got_names: Vec<String> = rel.cols.iter().map(|c| c.name.to_string()).collect();
+        let got_rows: Vec<Vec<String>> = rel
+            .rows
+            .iter()
+            .map(|r| r.iter().map(bicraft_sqlite_cell).collect())
+            .collect();
+        if got_names != names || got_rows != rows {
+            wrong.push(format!(
+                "{sql}\n  SQLite:  {names:?} {rows:?}\n  BIcraft: {got_names:?} {got_rows:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn sqlite_views_load_in_the_navigator_and_odbc_query_runs_statements() {
+    let (_dir, o, path) = sqlite_setup("mq-localsql-sqlite-m");
+    let c = super::sources::text_literal(&super::navigate::sqlite_connection(path.to_str().unwrap()));
+    let nav = format!("Odbc.DataSource({c})");
+    let view = |name: &str| format!("{nav}{{[Item = \"{name}\", Kind = \"View\"]}}[Data]");
+    eq(
+        &o,
+        &format!("{}[who]", view("adults")),
+        "{\"Ann\", \"Dee\", \"éva\", null}",
+    );
+    eq(
+        &o,
+        &format!("Table.Sort({}, \"c\")", view("per_city")),
+        "#table({\"c\", \"n\"}, {{null, 1}, {\"Lyon\", 1}, {\"Nice\", 1}, {\"Paris\", 2}, {\"lyon\", 1}})",
+    );
+    eq(
+        &o,
+        &format!("Table.Schema({})[TypeName]", view("per_city")),
+        "{\"Text.Type\", \"Int64.Type\"}",
+    );
+    // a view with a window function loads
+    eq(&o, &format!("{}[r]", view("ranked")), "{1, 2, 3, 4, 5, 6}");
+    eq(
+        &o,
+        &format!("Table.RowCount(Odbc.Query({c}, \"SELECT city, count(*) AS n FROM people GROUP BY city\"))"),
+        "5",
+    );
+    // the old path still runs
+    eq(
+        &o,
+        &format!("Table.RowCount(Odbc.Query({c}, \"select * from people;\"))"),
+        "6",
+    );
+}
+
+#[test]
+fn sqlite_constructs_outside_the_subset_are_refused_by_name() {
+    let (_dir, o, path) = sqlite_setup("mq-localsql-sqlite-refused");
+    for (sql, named) in [
+        (
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT * FROM t",
+            "WITH RECURSIVE",
+        ),
+        ("WITH t AS (SELECT * FROM t) SELECT * FROM t", "names itself"),
+        (
+            "WITH a AS (SELECT 1 AS x), a AS (SELECT 2 AS x) SELECT * FROM a",
+            "two WITH",
+        ),
+        ("SELECT (SELECT id, name FROM people) AS x", "2 columns"),
+        (
+            "SELECT id FROM people WHERE id IN (SELECT id, age FROM people)",
+            "2 columns",
+        ),
+        (
+            "SELECT id FROM people WHERE (id, age) IN (SELECT 1, 2)",
+            "row value",
+        ),
+        (
+            "SELECT city, (SELECT count(*) FROM orders o WHERE o.person = p.id) AS n FROM people p GROUP BY city",
+            "correlated",
+        ),
+        ("SELECT id FROM people WHERE row_number() OVER () > 1", "WHERE"),
+        (
+            "SELECT city, rank() OVER (ORDER BY count(*)) AS r FROM people GROUP BY city",
+            "aggregate query",
+        ),
+        (
+            "SELECT sum(id) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM people",
+            "RANGE",
+        ),
+        (
+            "SELECT sum(id) OVER (ORDER BY id GROUPS 1 PRECEDING) AS s FROM people",
+            "GROUPS",
+        ),
+        (
+            "SELECT sum(id) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW) AS s FROM people",
+            "EXCLUDE",
+        ),
+        (
+            "SELECT sum(id) OVER w AS s FROM people WINDOW w AS (ORDER BY id)",
+            "named window",
+        ),
+        (
+            "SELECT sum(score) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM people",
+            "start moves",
+        ),
+        ("SELECT max(age) FILTER (WHERE id > 1) AS m FROM people", "FILTER"),
+        ("SELECT ntile(0) OVER () AS n FROM people", "NTILE"),
+        ("SELECT lag(id, -1) OVER () AS n FROM people", "LAG"),
+        ("SELECT id FROM people UNION SELECT id FROM orders", "UNION"),
+        ("SELECT id FROM people EXCEPT SELECT id FROM orders", "EXCEPT"),
+        ("SELECT * FROM people, orders", "comma"),
+        ("SELECT * FROM people RIGHT JOIN orders ON 1", "RIGHT"),
+        ("SELECT * FROM people p JOIN orders o USING (id)", "USING"),
+        ("SELECT count(DISTINCT city) AS n FROM people", "DISTINCT"),
+        ("SELECT name FROM people ORDER BY name COLLATE NOCASE", "COLLATE"),
+        ("SELECT name FROM people WHERE name GLOB 'A*'", "GLOB"),
+        ("SELECT total(age) AS t FROM people", "TOTAL()"),
+        ("SELECT id FROM people LIMIT 1, 2", "LIMIT"),
+        ("SELECT 1; SELECT 2", "statement"),
+        ("SELECT score || 'x' AS s FROM people", "REAL"),
+        ("SELECT length(misc) AS n FROM people", "REAL"),
+        ("SELECT x'01' AS b", "'01'"),
+        ("DELETE FROM people", "DELETE"),
+        ("SELECT date('now') AS d", "'now'"),
+        ("SELECT date('0000-01-01', '-1 day') AS d", "0000 to 9999"),
+        ("SELECT date('9999-12-31', '+1 day') AS d", "0000 to 9999"),
+        ("SELECT date() AS d", "DATE() without a time value"),
+        ("SELECT strftime('%Y') AS d", "STRFTIME() without a time value"),
+        ("SELECT date(2460000.5) AS d", "unixepoch"),
+        ("SELECT date('2460000.5') AS d", "Julian day"),
+        ("SELECT date('2024-01-01', 'localtime') AS d", "'localtime'"),
+        ("SELECT date('2024-01-01', '+1.5 days') AS d", "'+1.5 days'"),
+        ("SELECT date('2024-01-01T10:00Z') AS d", "time zone"),
+        ("SELECT strftime('%G', '2024-01-01') AS d", "%G"),
+        ("SELECT greatest(1, 2) AS g", "GREATEST()"),
+        ("SELECT strpos('ab', 'b') AS p", "STRPOS()"),
+        ("SELECT random() AS r", "RANDOM()"),
+        ("SELECT concat(score) AS c FROM people", "REAL"),
+        ("SELECT floor(score) AS f FROM people", "math function"),
+        ("SELECT ceil(score) AS f FROM people", "math function"),
+    ] {
+        match bicraft_sqlite(&o, &path, sql) {
+            Ok(r) => panic!("{sql} ran: {} rows", r.rows.len()),
+            Err(e) => assert!(e.contains(named), "{sql}: {e}"),
+        }
+    }
+}
+
+#[test]
+fn sqlite_statements_stay_within_the_caps() {
+    let (_dir, mut o, path) = sqlite_setup("mq-localsql-sqlite-caps");
+    // a join past the row cap stops with the cap, not with memory
+    o.limits.max_rows = 40;
+    let e = bicraft_sqlite(
+        &o,
+        &path,
+        "SELECT a.id FROM people a JOIN people b ON 1 = 1 JOIN people c ON 1 = 1",
+    )
+    .unwrap_err();
+    assert!(e.contains("rows"), "{e}");
+    assert!(bicraft_sqlite(&o, &path, "SELECT a.id FROM people a JOIN people b ON 1 = 1").is_ok());
+    // nesting past the parser's depth is an error, not a stack overflow
+    let deep = format!("SELECT {}1{} AS x", "(".repeat(5000), ")".repeat(5000));
+    let e = bicraft_sqlite(&o, &path, &deep).unwrap_err();
+    assert!(e.contains("nested"), "{e}");
+    let wide = format!("SELECT {} AS x", vec!["1"; 12_000].join(" + "));
+    let e = bicraft_sqlite(&o, &path, &wide).unwrap_err();
+    assert!(e.contains("expression nodes"), "{e}");
+    // a chain within the node bound is still a deep tree: refused, not a stack overflow
+    let chain = |n: usize| format!("SELECT {} AS x FROM people", vec!["id"; n].join(" + "));
+    let e = bicraft_sqlite(&o, &path, &chain(9_000)).unwrap_err();
+    assert!(e.contains("operations deep"), "{e}");
+    let deepest = chain(super::local_sql::MAX_TREE_DEPTH);
+    let r = bicraft_sqlite(&o, &path, &deepest).unwrap();
+    assert_eq!(
+        bicraft_sqlite_cell(&r.rows[1][0]),
+        format!("integer {}", 2 * super::local_sql::MAX_TREE_DEPTH)
+    );
+}
+
+#[test]
+fn sqlite_subqueries_with_and_windows_stay_within_the_caps() {
+    let (_dir, mut o, path) = sqlite_setup("mq-localsql-sqlite-caps2");
+    // a correlated subquery runs for every row: over many rows it stops at the step budget
+    o.limits.max_steps = 20_000;
+    let corr = "SELECT a.id FROM people a JOIN people b ON 1 = 1 JOIN people c ON 1 = 1 \
+                WHERE (SELECT count(*) FROM people d JOIN people e ON 1 = 1 JOIN people f ON 1 = 1 \
+                WHERE d.id <= a.id) > 0";
+    let e = bicraft_sqlite(&o, &path, corr).unwrap_err();
+    assert!(e.contains("steps"), "{e}");
+    // a window over a large partition with a wide sliding frame stops at the budget too
+    let wide = "SELECT count(*) OVER (ROWS BETWEEN 100000 PRECEDING AND 100000 FOLLOWING) AS n \
+                FROM people a JOIN people b ON 1 = 1 JOIN people c ON 1 = 1";
+    let e = bicraft_sqlite(&o, &path, wide).unwrap_err();
+    assert!(e.contains("steps"), "{e}");
+    o.limits.max_steps = 500_000_000;
+    let r = bicraft_sqlite(&o, &path, wide).unwrap();
+    assert_eq!(bicraft_sqlite_cell(&r.rows[0][0]), "integer 216");
+    // a chain of WITH queries, each naming the one before, stops at the nesting bound
+    let chain = |n: usize| {
+        let mut sql = String::from("WITH c0 AS (SELECT 1 AS x)");
+        for i in 1..n {
+            sql.push_str(&format!(", c{i} AS (SELECT x + 1 AS x FROM c{})", i - 1));
+        }
+        format!("{sql} SELECT x FROM c{}", n - 1)
+    };
+    let r = bicraft_sqlite(&o, &path, &chain(20)).unwrap();
+    assert_eq!(bicraft_sqlite_cell(&r.rows[0][0]), "integer 20");
+    let e = bicraft_sqlite(&o, &path, &chain(200)).unwrap_err();
+    assert!(e.contains("nested"), "{e}");
+    // subqueries nested past the parser's depth are an error, not a stack overflow
+    let nest = |n: usize| format!("SELECT {}1{} AS x", "(SELECT ".repeat(n), ")".repeat(n));
+    let r = bicraft_sqlite(&o, &path, &nest(10)).unwrap();
+    assert_eq!(bicraft_sqlite_cell(&r.rows[0][0]), "integer 1");
+    let e = bicraft_sqlite(&o, &path, &nest(500)).unwrap_err();
+    assert!(e.contains("nested"), "{e}");
+    // a chain of operators inside a subquery counts toward its expression's depth
+    let deep = format!("SELECT (SELECT {}) AS x", vec!["1"; 9_000].join(" + "));
+    let e = bicraft_sqlite(&o, &path, &deep).unwrap_err();
+    assert!(e.contains("operations deep"), "{e}");
+}
+
+#[test]
+fn sqlite_views_that_name_each_other_stop_at_the_nesting_bound() {
+    let dir = crate::tempdir::TempDir::new("mq-localsql-sqlite-loop");
+    let path = dir.join("loop.db");
+    let con = rusqlite::Connection::open(&path).unwrap();
+    // SQLite keeps each view's text without checking it; a later DROP and CREATE makes a loop
+    con.execute_batch(
+        "CREATE TABLE t (x);
+         CREATE VIEW a AS SELECT * FROM t;
+         CREATE VIEW b AS SELECT * FROM a;
+         DROP TABLE t;
+         CREATE VIEW t AS SELECT * FROM b;",
+    )
+    .unwrap();
+    drop(con);
+    let e = bicraft_sqlite(&opts(&dir), &path, "SELECT * FROM a").unwrap_err();
+    assert!(e.contains("nest"), "{e}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// DuckDB
+
+fn duck_setup(label: &str) -> (crate::tempdir::TempDir, SourceOptions, std::path::PathBuf) {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../duckdb/tests/fixtures");
+    let gz = std::fs::read(fixtures.join("localsql.duckdb.gz")).unwrap();
+    let bytes = miniz_oxide::inflate::decompress_to_vec(&gz[10..gz.len() - 8]).unwrap();
+    let dir = crate::tempdir::TempDir::new(label);
+    let path = dir.join("localsql.duckdb");
+    std::fs::write(&path, bytes).unwrap();
+    let o = opts(&dir);
+    (dir, o, path)
+}
+
+fn bicraft_duck(o: &SourceOptions, path: &std::path::Path, sql: &str) -> Result<Rel, String> {
+    let mut interp = Interp::new(o, Vec::new());
+    super::lib::duckdb::sql_rel(&mut interp, path.to_str().unwrap(), sql).map_err(|e| message(&e))
+}
+
+/// Whether BIcraft's value is DuckDB's, printed by its shell's JSON mode as `json`, in a column
+/// of type `ty`.
+fn duck_matches(v: &Val, json: &serde_json::Value, ty: &str) -> bool {
+    use serde_json::Value as J;
+    match (v, json) {
+        (Val::Null, J::Null) => true,
+        (Val::Bool(b), J::Bool(j)) => ty == "BOOLEAN" && b == j,
+        // DuckDB prints a HUGEINT as a string
+        (Val::Int(i, t, _), J::String(j)) => {
+            t.name() == ty && ty.contains("HUGEINT") && j.parse::<i128>() == Ok(*i)
+        }
+        (Val::Int(i, t, _), J::Number(n)) => {
+            t.name() == ty
+                && match (n.as_i64(), n.as_u64()) {
+                    (Some(j), _) => *i == i128::from(j),
+                    (None, Some(j)) => *i == i128::from(j),
+                    _ => n.as_f64().is_some_and(|f| *i as f64 == f),
+                }
+        }
+        (Val::Real(r), J::Number(n)) => ty == "DOUBLE" && n.as_f64() == Some(*r),
+        (Val::Float(r), J::Number(n)) => ty == "FLOAT" && n.as_f64() == Some(f64::from(*r)),
+        (Val::Dec(x, s), J::String(j)) => {
+            ty.starts_with("DECIMAL(")
+                && ty.ends_with(&format!(",{s})"))
+                && parse_decimal(j) == Some((*x, *s))
+        }
+        (Val::Text(t), J::String(j)) => ty == "VARCHAR" && **t == **j,
+        (Val::Date(d), J::String(j)) => ty == "DATE" && parse_date(j) == Some(*d),
+        (Val::Ts(us), J::String(j)) => ty == "TIMESTAMP" && parse_timestamp(j) == Some(*us),
+        (Val::Other(super::value::Value::Text(t), _), J::String(j)) => ty.starts_with("ENUM(") && **t == **j,
+        _ => false,
+    }
+}
+
+/// DuckDB's recorded answers: stage 1 (`localsql-answers.json`) and stage 2 (subqueries, `WITH`,
+/// window functions: `localsql-answers2.json`).
+fn duck_answers() -> Vec<serde_json::Value> {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../duckdb/tests/fixtures");
+    let mut all = Vec::new();
+    for (file, at_least) in [
+        ("localsql-answers.json", 80),
+        ("localsql-answers2.json", 25),
+        ("localsql-answers3.json", 9),
+    ] {
+        let text = std::fs::read_to_string(fixtures.join(file)).unwrap();
+        let answers: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+        assert!(answers.len() > at_least, "{file}");
+        all.extend(answers);
+    }
+    all
+}
+
+#[test]
+fn duckdb_statements_give_what_duckdb_gave() {
+    let (_dir, o, path) = duck_setup("mq-localsql-duckdb");
+    let answers = duck_answers();
+    let mut wrong = Vec::new();
+    for a in &answers {
+        let sql = a["sql"].as_str().unwrap();
+        let got = bicraft_duck(&o, &path, sql);
+        if let Some(e) = a.get("error") {
+            if let Ok(r) = got {
+                wrong.push(format!("{sql}\n  DuckDB: {e}\n  BIcraft: {:?}", r.rows));
+            }
+            continue;
+        }
+        let rel = match got {
+            Ok(r) => r,
+            Err(e) => {
+                wrong.push(format!("{sql}\n  BIcraft: {e}"));
+                continue;
+            }
+        };
+        let cols = a["columns"].as_array().unwrap();
+        let names: Vec<&str> = cols.iter().map(|c| c["name"].as_str().unwrap()).collect();
+        let types: Vec<&str> = cols.iter().map(|c| c["type"].as_str().unwrap()).collect();
+        let rows = a["rows"].as_array().unwrap();
+        let got_names: Vec<&str> = rel.cols.iter().map(|c| &*c.name).collect();
+        let same = got_names == names
+            && rel.rows.len() == rows.len()
+            && rel.rows.iter().zip(rows).all(|(g, w)| {
+                let w: Vec<&serde_json::Value> = w.as_object().unwrap().values().collect();
+                g.len() == w.len()
+                    && g.iter()
+                        .zip(w)
+                        .zip(&types)
+                        .all(|((g, w), ty)| duck_matches(g, w, ty))
+            });
+        if !same {
+            wrong.push(format!(
+                "{sql}\n  DuckDB:  {names:?} {types:?} {rows:?}\n  BIcraft: {got_names:?} {:?}",
+                rel.rows
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn duckdb_views_load_in_the_navigator_and_odbc_query_runs_statements() {
+    let (_dir, o, path) = duck_setup("mq-localsql-duckdb-m");
+    let c = super::sources::text_literal(&super::navigate::duckdb_connection(path.to_str().unwrap()));
+    let nav = format!("Odbc.DataSource({c})");
+    let view = |schema: &str, name: &str| {
+        format!("{nav}{{[Schema = \"{schema}\", Item = \"{name}\", Kind = \"View\"]}}[Data]")
+    };
+    eq(
+        &o,
+        &format!("{}[total]", view("main", "per_city")),
+        "{0.99, -7.05, 112.5, 3.33, null}",
+    );
+    eq(
+        &o,
+        &format!("Table.Schema({})[TypeName]", view("main", "per_city")),
+        "{\"Text.Type\", \"Int64.Type\", \"Double.Type\", \"Decimal.Type\"}",
+    );
+    eq(
+        &o,
+        &format!("Table.ColumnNames({})", view("main", "unnamed")),
+        "{\"(id + 1)\", \"lower(\"\"name\"\")\"}",
+    );
+    // an unqualified name in a view of the schema sales is the table of sales
+    eq(
+        &o,
+        &format!("List.Sort({}[label])", view("sales", "region_list")),
+        "{null, \"L:Lyon\", \"P:Paris\"}",
+    );
+    // row_number() over the six distinct ids is each id's place
+    eq(
+        &o,
+        &format!("{}[r]", view("main", "ranked")),
+        "{1, 2, 3, 4, 5, 6}",
+    );
+    eq(
+        &o,
+        &format!(
+            "Odbc.Query({c}, \"SELECT name, age FROM adults WHERE name <> 'Dee' ORDER BY age, id\")[name]"
+        ),
+        "{\"éva\", \"Ann\"}",
+    );
+    // an expression without AS takes the name DuckDB prints for it; one whose printing BIcraft
+    // does not reproduce is refused, naming the construct
+    eq(
+        &o,
+        &format!("Table.ColumnNames(Odbc.Query({c}, \"SELECT id + 1, lower(name) FROM people\"))"),
+        "{\"(id + 1)\", \"lower(\"\"name\"\")\"}",
+    );
+    let e = fails(
+        &o,
+        &format!("Odbc.Query({c}, \"SELECT row_number() OVER (ORDER BY id) FROM people\")"),
+    );
+    assert!(e.contains("window function") && e.contains("AS"), "{e}");
+    eq(
+        &o,
+        &format!("Table.RowCount(Odbc.Query({c}, \"SELECT * FROM sales.regions\"))"),
+        "3",
+    );
+}
+
+#[test]
+fn duckdb_constructs_outside_the_subset_are_refused_by_name() {
+    let (_dir, o, path) = duck_setup("mq-localsql-duckdb-refused");
+    for (sql, named) in [
+        ("SELECT DISTINCT ON (city) city FROM people", "DISTINCT ON"),
+        (
+            "WITH RECURSIVE t AS (SELECT 1 AS n) SELECT * FROM t",
+            "WITH RECURSIVE",
+        ),
+        (
+            "SELECT id, sum(score) OVER (ORDER BY id) AS s FROM people",
+            "SUM() of DOUBLE values over a window",
+        ),
+        (
+            "SELECT id, ntile('2') OVER () AS s FROM people",
+            "NTILE() with a VARCHAR",
+        ),
+        (
+            "SELECT id FROM people WHERE id IN (SELECT name FROM people)",
+            "VARCHAR",
+        ),
+        (
+            "SELECT city, count(*) AS n FROM people GROUP BY ALL",
+            "GROUP BY ALL",
+        ),
+        ("SELECT id FROM people QUALIFY id > 1", "QUALIFY"),
+        ("SELECT * FROM read_csv('x.csv')", "table function"),
+        (
+            "SELECT * FROM people p FULL JOIN orders o ON o.person = p.id",
+            "FULL",
+        ),
+        ("SELECT id FROM people WHERE name SIMILAR TO 'A.*'", "SIMILAR"),
+        ("SELECT id FROM people WHERE id IN ()", "IN ()"),
+        ("SELECT id FROM people WHERE name = 1", "VARCHAR"),
+        ("SELECT list_value(1, 2) AS l", "LIST_VALUE()"),
+        ("SELECT id FROM people WHERE born > DATE '2000-01-01'", "DATE '…'"),
+        ("SELECT seen + INTERVAL 1 DAY AS s FROM people", "INTERVAL"),
+        ("SELECT trim(id) AS t FROM people", "TRIM() of integer"),
+        ("SELECT concat(score) AS c FROM people", "CONCAT() of DOUBLE"),
+        ("SELECT year('2024-01-02') AS y", "YEAR() of VARCHAR"),
+        ("SELECT date_trunc('decade', born) AS d FROM people", "'decade'"),
+        ("SELECT strftime(seen, '%n') AS s FROM people", "%n"),
+        ("SELECT strftime(seen, '%z') AS s FROM people", "%z"),
+        ("SELECT greatest(age, 'a') AS g FROM people", "GREATEST"),
+        ("SELECT typeof(age) AS t FROM people", "TYPEOF()"),
+        ("SELECT max(age, 1) AS m FROM people", "MAX()"),
+        ("SELECT now() AS n", "NOW()"),
+        ("SELECT date('2024-01-01') AS d", "DATE()"),
+        // a column without AS whose name DuckDB prints in a way BIcraft does not reproduce
+        ("SELECT (SELECT 1)", "a subquery"),
+        ("SELECT 1e3", "1e3"),
+    ] {
+        match bicraft_duck(&o, &path, sql) {
+            Ok(r) => panic!("{sql} ran: {} rows", r.rows.len()),
+            Err(e) => assert!(e.contains(named), "{sql}: {e}"),
+        }
+    }
+}
+
+#[test]
+fn duckdb_statements_stay_within_the_caps() {
+    let (_dir, mut o, path) = duck_setup("mq-localsql-duckdb-caps");
+    o.limits.max_rows = 40;
+    let e = bicraft_duck(
+        &o,
+        &path,
+        "SELECT a.id FROM people a JOIN people b ON true JOIN people c ON true",
+    )
+    .unwrap_err();
+    assert!(e.contains("rows"), "{e}");
+    assert!(bicraft_duck(&o, &path, "SELECT a.id FROM people a JOIN people b ON true").is_ok());
+}

@@ -409,6 +409,8 @@ pub(crate) fn stream(
     let pr = prepare(s, p)?;
     let opts = pr.opts(&pr.text);
     match bicraft_data::m::load_m_streamed_counting(&pr.text, &opts, sink) {
+        // a connector's structured columns, which a load leaves out, show as `[Record]`…
+        Ok((columns, _)) if !columns.left_out().is_empty() => Ok(None),
         Ok((columns, rows)) => Ok(Some(Streamed {
             kind: pr.kind,
             name: pr.name,
@@ -580,7 +582,12 @@ pub(crate) fn evaluate_explained(
     );
     let as_value = opt_bool(p, "scalar")?.unwrap_or(false);
     let mut scalar = false;
-    let tables = load(&wrapped).or_else(|_| load(&structured));
+    // a connector's structured columns (OData navigation, complex, collection, duration),
+    // which a load leaves out, show as `[Record]`… too
+    let tables = match load(&wrapped) {
+        Ok(d) if d.0.left_out().is_empty() => Ok(d),
+        _ => load(&structured),
+    };
     // a sort the query's rows cannot take (no such column, values that do not compare): said,
     // not answered with the rows unsorted
     if let (Err(_), Some((c, _))) = (&tables, &sort) {

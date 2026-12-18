@@ -145,6 +145,20 @@ workspaces:
     viewerControl:
       existingSecret: ""
       key: token
+    # Embedding a workspace's report in another site (docs/embedding.md), as the bicraft chart's
+    # viewer.embed: the embed page /w/<workspace>/view/embed/ may be framed by these origins only
+    # (--embed-origin, https://host[:port], never `*`); every other page stays unframeable. Embed
+    # tokens (short-lived, one file, reader access) are on when existingSecret names a Secret in the
+    # release's namespace whose `key` holds the signing secret (at least 32 bytes; `bicraft-cli
+    # serve token embed-secret` makes one). It is mounted read-only, as a file
+    # (BICRAFT_EMBED_SECRET_FILE, never the environment), into the controller, whose gateway checks
+    # each token before it wakes a workspace, and into every workspace pod. Owners then reach the
+    # pods as owners: they issue and revoke the tokens (POST /w/<id>/view/embed-token and
+    # embed-revoke). The embed page itself needs no credential: requesting it wakes the workspace.
+    embed:
+      origins: []
+      existingSecret: ""
+      key: secret
   # Auto-recovery (docs/recovery.md): each workspace gets a second claim, bws-<id>-recovery, mounted
   # outside its files and passed as --recovery-dir, so unsaved edits survive an idle scale to zero, an
   # expired browser view and a pod restart. It follows the workspace's reclaim policy.

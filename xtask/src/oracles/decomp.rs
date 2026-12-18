@@ -125,6 +125,11 @@ pub struct Tree {
     pub slicer: Option<(&'static str, Vec<&'static str>)>,
     /// A visual filter: (field, kept values).
     pub filter: Option<(&'static str, Vec<&'static str>)>,
+    /// Tooltips fields (`[Measure]` or `Sales[Column]`) and a column's aggregation (Min shows as
+    /// Desktop's "First" of a text column).
+    pub tooltips: Vec<(&'static str, Option<&'static str>)>,
+    /// What the reader does after reading: hover the bar of this member and read its tooltip.
+    pub hover: Option<&'static str>,
     pub note: &'static str,
 }
 
@@ -162,6 +167,8 @@ fn tree(
         size: (1000, 400),
         slicer: None,
         filter: None,
+        tooltips: Vec::new(),
+        hover: None,
         note: "",
     }
 }
@@ -315,6 +322,87 @@ pub fn trees() -> Vec<Tree> {
     t.size = (1000, 500);
     t.note = "500 px high, a product in the middle selected";
     out.push(t);
+    out.extend(trees_2161());
+    out
+}
+
+/// The trees first read in Desktop 2.161.732.0 (2026-12-17): negative values under parent and
+/// root scaling and with an axis range, bar colours from a measure, column tooltip fields, levels
+/// of 15, 28 and 42 members with nothing selected, a short tree's scroll arrows.
+fn trees_2161() -> Vec<Tree> {
+    let net = ["Region", "Product", "Category"];
+    let mut out = Vec::new();
+    let mut t = tree("D24", &net, &[("Region", None), ("Product", None)]);
+    t.measure = "Net";
+    t.path = vec![Some("West")];
+    t.objects = json!({"dataBars": [{"properties": tree_obj(&[("dataBarScalingType", "'parentNode'")])}]});
+    t.note = "negative values under West, bars scaled to the parent";
+    out.push(t);
+    let mut t = tree("D25", &net, &[("Region", None), ("Product", None)]);
+    t.measure = "Net";
+    t.path = vec![Some("West")];
+    t.objects = json!({"dataBars": [{"properties": tree_obj(&[("dataBarScalingType", "'topNode'")])}]});
+    t.note = "negative values under West, bars scaled to the root";
+    out.push(t);
+    let mut t = tree("D26", &net, &[("Product", None)]);
+    t.measure = "Net";
+    t.size = (1000, 700);
+    t.objects =
+        json!({"dataBars": [{"properties": tree_obj(&[("axisStart", "-5000D"), ("axisEnd", "15000D")])}]});
+    t.note = "negative values from the root, axis from -5000 to 15000";
+    out.push(t);
+    let mut t = tree("D27", &net, &[("Product", None)]);
+    t.measure = "Net";
+    t.size = (1000, 700);
+    let colour = json!({"solid": {"color": {"expr": {"Measure": {
+        "Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Bar colour"}}}}});
+    t.objects = json!({"dataBars": [{"properties": {
+        "positiveBarColor": colour,
+        "negativeBarColor": {"solid": {"color": e("'#E044A7'")}}
+    }}]});
+    t.note = "negative values from the root, positive bars coloured by a measure, negative #E044A7";
+    out.push(t);
+    let mut t = tree("D28", &ALL5, &[("Region", None)]);
+    t.tooltips = vec![("Sales[Cost]", Some("Sum")), ("Sales[Category]", Some("Min"))];
+    t.hover = Some("Central");
+    t.note = "Total by Region, a numeric and a text column in Tooltips";
+    out.push(t);
+    let codes = ["Region category", "Product channel", "Product segment"];
+    for (page, field, h, note) in [
+        (
+            "D29",
+            "Region category",
+            400,
+            "15 members from the root, nothing selected",
+        ),
+        (
+            "D30",
+            "Product channel",
+            400,
+            "28 members from the root, nothing selected",
+        ),
+        (
+            "D31",
+            "Product segment",
+            700,
+            "42 members from the root, nothing selected, 700 px high",
+        ),
+        (
+            "D32",
+            "Product channel",
+            500,
+            "28 members from the root, nothing selected, 500 px high",
+        ),
+    ] {
+        let mut t = tree(page, &codes, &[(field, None)]);
+        t.size = (1000, h);
+        t.note = note;
+        out.push(t);
+    }
+    let mut t = tree("D33", &ALL5, &[("Product", None)]);
+    t.size = (1000, 300);
+    t.note = "300 px high, 14 products from the root: where the scroll arrows sit";
+    out.push(t);
     out
 }
 
@@ -330,6 +418,9 @@ pub fn apply_spec(ts: &[Tree]) -> Value {
             let mut fields = vec![json!({"role": "Analyze", "field": format!("[{}]", t.measure)})];
             for f in &t.explain {
                 fields.push(json!({"role": "ExplainBy", "field": format!("Sales[{f}]")}));
+            }
+            for (f, _) in &t.tooltips {
+                fields.push(json!({"role": "Tooltips", "field": f}));
             }
             let (w, h) = t.size;
             let mut visuals = vec![json!({"name": visual_name(t), "type": "decompositionTreeVisual",
@@ -363,11 +454,43 @@ pub fn cmds1(dir: &str) -> Value {
                "expression": "DIVIDE(SUM(Sales[Amount])-SUM(Sales[Cost]),SUM(Sales[Amount]))",
                "format_string": "0.0%"}),
     );
+    // the trees first read in Desktop 2.161.732.0 (`trees_2161`)
+    c.c(
+        "measure.add",
+        json!({"table": "Sales", "name": "Net",
+               "expression": "SUM(Sales[Amount]) - 1.7 * SUM(Sales[Cost])", "format_string": "#,0"}),
+    );
+    c.c(
+        "measure.add",
+        json!({"table": "Sales", "name": "Bar colour",
+               "expression": "IF(SUM(Sales[Amount]) - 1.7 * SUM(Sales[Cost]) > 6000, \"#E66C37\", \"#6B007B\")"}),
+    );
+    for (name, dax) in [
+        ("Region category", "Sales[Region] & \" \" & Sales[Category]"),
+        ("Product channel", "Sales[Product] & \" \" & Sales[Channel]"),
+        ("Product segment", "Sales[Product] & \" \" & Sales[Segment]"),
+    ] {
+        c.c(
+            "column.add",
+            json!({"table": "Sales", "name": name, "data_type": "string", "expression": dax}),
+        );
+    }
     c.c("report.new", json!({}));
     c.c(
         "report.apply",
         json!({"spec": apply_spec(&trees()), "prune": "all"}),
     );
+    for t in trees() {
+        for (k, (_, agg)) in t.tooltips.iter().enumerate() {
+            if let Some(a) = agg {
+                c.c(
+                    "visual.set_aggregation",
+                    json!({"page": t.page, "visual": visual_name(&t), "role": "Tooltips",
+                           "index": k, "aggregation": a}),
+                );
+            }
+        }
+    }
     c.c(
         "project.new",
         json!({"dir": join(dir, &["proj"]), "name": "Decomp"}),
@@ -388,8 +511,12 @@ pub fn plan() -> Value {
     let pages: Vec<Value> = ts
         .iter()
         .map(|t| {
-            json!({"page": t.page, "visual": visual_name(t), "x": 20, "y": 20,
-                        "width": t.size.0, "height": t.size.1, "note": t.note})
+            let mut p = json!({"page": t.page, "visual": visual_name(t), "x": 20, "y": 20,
+                        "width": t.size.0, "height": t.size.1, "note": t.note});
+            if let Some(h) = t.hover {
+                p["hover"] = json!(h);
+            }
+            p
         })
         .collect();
     json!({"version": 1, "pbix": "decomp.pbix", "width": 1280, "height": 720, "pages": pages})
@@ -677,6 +804,18 @@ fn collect(dir: &Path, out: Option<&Path>) -> Result<(), String> {
                 })
                 .unwrap_or_default(),
             "bar_width": px(tree.get("bar_width").unwrap_or(&Value::Null)),
+            // the scroll arrows' centres
+            "arrows": arrows
+                .iter()
+                .map(|m| {
+                    let c = |a: &str, b: &str| {
+                        m.get(a).and_then(Value::as_f64).unwrap_or(0.0)
+                            + m.get(b).and_then(Value::as_f64).unwrap_or(0.0) / 2.0
+                    };
+                    json!([px(&json!(c("x", "w"))), px(&json!(c("y", "h")))])
+                })
+                .collect::<Vec<_>>(),
+            "tooltip": r.get("tooltip").cloned().unwrap_or(Value::Null),
         }));
     }
     let corpus = json!({

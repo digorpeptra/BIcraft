@@ -24,17 +24,28 @@
 //!   `Dynamics365BusinessCentralOnPremises.Contents` (also [`dynamics`]): the OData web services
 //!   of Dynamics NAV or Business Central on premises, read with a Basic credential only;
 //! - `IntuneV2.Contents` ([`intune`], run by [`ODataConnector`]): the Intune Data Warehouse's
-//!   OData feed, read with a Microsoft Entra sign-in only.
+//!   OData feed, read with a Microsoft Entra sign-in only;
+//! - `Cognite.Contents` ([`cognite`], run by [`ODataConnector`]): a Cognite Data Fusion project's
+//!   OData service, read with a Microsoft Entra sign-in only;
+//! - `MicrosoftGraphCalendar.Contents` ([`outlook`], run by [`ODataConnector`]): the signed-in
+//!   user's Outlook calendars and events, read from Microsoft Graph with a Microsoft Entra
+//!   sign-in only;
+//! - `SmartsheetGlobal.Contents` ([`SmartsheetConnector`], [`smartsheet`]): the workspaces,
+//!   folders, sheets and reports a Smartsheet access token reaches, each sheet and report a table;
+//! - `SDMX.Contents` ([`SdmxConnector`], [`sdmx`]): an SDMX REST data query read as an SDMX-CSV
+//!   message, anonymous, one row per observation with codes, labels or both.
 //!
 //! Every response is read with a size cap, every request has a deadline, and a connector keeps
 //! the responses it already has (a query that reads a URL twice sends one request). Network
 //! access goes only to the URLs the query names (and, for OData, the `$metadata` and next pages
 //! on the feed's origin; for SharePoint, the site's `_api`; for HDFS, the data node the name node
 //! redirects a read to, on the same scheme; for Google Sheets, the Drive API's export; for Google
-//! Analytics, the Admin and Data APIs).
+//! Analytics, the Admin and Data APIs; for Outlook Calendar, Microsoft Graph's next pages; for
+//! Smartsheet, the region's API root).
 //! Credentials are the caller's ([`auth::Lookup`]; Google Sheets: a token provider), held in
 //! memory; a service that refuses the request is a credentials error. See docs/formats/odata.md,
-//! docs/formats/sharepoint.md, docs/formats/hdfs.md, docs/formats/google-sheets.md and
+//! docs/formats/sharepoint.md, docs/formats/hdfs.md, docs/formats/google-sheets.md,
+//! docs/formats/smartsheet.md, docs/formats/sdmx.md and
 //! docs/formats/data-sources.md, *Web*.
 
 #![deny(
@@ -47,6 +58,7 @@
 )]
 
 pub mod auth;
+pub mod cognite;
 pub mod csdl;
 pub mod dynamics;
 pub mod google_analytics;
@@ -56,7 +68,11 @@ pub mod http;
 pub mod intune;
 pub mod legacy;
 pub mod odata;
+pub mod odata_nav;
+pub mod outlook;
+pub mod sdmx;
 pub mod sharepoint;
+pub mod smartsheet;
 pub mod web;
 
 #[cfg(feature = "fake-server")]
@@ -69,6 +85,7 @@ use bicraft_data::connect::{Arg, ConnectError, Connector, Source};
 
 pub use google_analytics::GoogleAnalyticsConnector;
 pub use google_sheets::GoogleSheetsConnector;
+pub use smartsheet::SmartsheetConnector;
 
 /// How the connectors reach the network.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,11 +158,14 @@ impl Connector for WebConnector {
 
 /// `OData.Feed`, `Cds.Entities`, `Dynamics365BusinessCentral.ApiContentsWithOptions`,
 /// `DynamicsNav.Contents`, `Dynamics365BusinessCentralOnPremises.Contents` and
-/// `IntuneV2.Contents` (`allow_connectors: ["odata"]`).
+/// `IntuneV2.Contents`, `MicrosoftGraphCalendar.Contents` and `Cognite.Contents`
+/// (`allow_connectors: ["odata"]`).
 pub struct ODataConnector {
     client: Arc<http::Client>,
     /// Business Central's API root ([`dynamics::BUSINESS_CENTRAL_ROOT`]).
     business_central: String,
+    /// Microsoft Graph's REST root ([`outlook::GRAPH_ROOT`]).
+    graph: String,
 }
 
 impl ODataConnector {
@@ -157,6 +177,7 @@ impl ODataConnector {
         Self {
             client: Arc::new(http::Client::with_credentials(settings, credentials)),
             business_central: dynamics::BUSINESS_CENTRAL_ROOT.to_string(),
+            graph: outlook::GRAPH_ROOT.to_string(),
         }
     }
 
@@ -167,6 +188,14 @@ impl ODataConnector {
         self.business_central = root.trim().to_string();
         Ok(self)
     }
+
+    /// Sends Microsoft Graph's requests to `root` (an http or https URL standing for
+    /// `https://graph.microsoft.com/v1.0/`) instead of Microsoft's service: tests.
+    pub fn with_graph_root(mut self, root: &str) -> Result<Self, ConnectError> {
+        http::check_url(root)?;
+        self.graph = root.trim().to_string();
+        Ok(self)
+    }
 }
 
 impl Connector for ODataConnector {
@@ -175,7 +204,11 @@ impl Connector for ODataConnector {
     }
 
     fn handles(&self, function: &str) -> bool {
-        function == "OData.Feed" || dynamics::handles(function) || function == intune::FUNCTION
+        function == "OData.Feed"
+            || dynamics::handles(function)
+            || function == intune::FUNCTION
+            || function == outlook::FUNCTION
+            || function == cognite::FUNCTION
     }
 
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
@@ -201,9 +234,21 @@ impl Connector for ODataConnector {
                 let opts = dynamics::nav_options_for(f, args)?;
                 Ok(Box::new(dynamics::Nav::new(Arc::clone(&self.client), opts)))
             }
+            cognite::FUNCTION => {
+                let opts = cognite::options(args)?;
+                Ok(Box::new(cognite::open(Arc::clone(&self.client), opts)?))
+            }
             intune::FUNCTION => {
                 let opts = intune::options(args)?;
                 Ok(Box::new(intune::open(Arc::clone(&self.client), opts)?))
+            }
+            outlook::FUNCTION => {
+                let opts = outlook::options(args)?;
+                Ok(Box::new(outlook::Calendar::new(
+                    Arc::clone(&self.client),
+                    &self.graph,
+                    opts,
+                )))
             }
             _ => {
                 let opts = odata::options(args)?;
@@ -267,5 +312,33 @@ impl Connector for HdfsConnector {
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
         let opts = hdfs::options(function, args)?;
         Ok(Box::new(hdfs::Call::open(Arc::clone(&self.client), opts)))
+    }
+}
+
+/// `SDMX.Contents` (`allow_connectors: ["sdmx"]`): anonymous only, as Learn documents.
+pub struct SdmxConnector {
+    client: Arc<http::Client>,
+}
+
+impl SdmxConnector {
+    pub fn new(settings: Settings) -> Self {
+        Self {
+            client: Arc::new(http::Client::new(settings)),
+        }
+    }
+}
+
+impl Connector for SdmxConnector {
+    fn name(&self) -> &'static str {
+        "sdmx"
+    }
+
+    fn handles(&self, function: &str) -> bool {
+        function == sdmx::FUNCTION
+    }
+
+    fn open(&self, _: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        let opts = sdmx::options(args)?;
+        Ok(Box::new(sdmx::Call::open(Arc::clone(&self.client), opts)))
     }
 }

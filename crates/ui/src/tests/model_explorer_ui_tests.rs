@@ -420,3 +420,193 @@ fn a_measure_takes_its_data_category_in_the_properties_pane() {
         "{measures}"
     );
 }
+
+/// Shift+F10 on the model diagram with `sel` selected: the diagram's menu for it.
+fn diagram_menu(h: &mut Harness<'static, App>, sel: Sel) {
+    h.state_mut().model_view.select(Some(sel));
+    steps(h, 2);
+    h.get_by_label("Model diagram").focus();
+    steps(h, 2);
+    for pressed in [true, false] {
+        h.event_modifiers(
+            egui::Event::Key {
+                key: egui::Key::F10,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            },
+            egui::Modifiers::SHIFT,
+        );
+        h.step();
+    }
+    steps(h, 3);
+}
+
+/// The lowest widget labelled `label` (the open menu's item) clicked.
+fn click_lowest(h: &mut Harness<'static, App>, label: &str) {
+    let at = h
+        .get_all_by_label(label)
+        .map(|n| n.rect())
+        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .unwrap_or_else(|| panic!("no menu item `{label}`"));
+    super::canvas_ui_tests::click_with(h, at.center(), egui::Modifiers::NONE);
+    steps(h, 6);
+}
+
+/// The diagram's menu on a table has Mark as date table (its form, for the date column) and on
+/// a relationship Properties (the Edit relationship window); the explorer's table and column rows
+/// have Hide (`table.set` / `column.set {hidden}`, at once).
+#[test]
+fn the_diagrams_and_the_explorers_menus_mark_open_and_hide() {
+    let mut h = model_view("en-US");
+    diagram_menu(&mut h, Sel::Table("Sales".into()));
+    click_lowest(&mut h, "Mark as date table");
+    let f = h.state().form.as_ref().expect("Mark as date table's form");
+    assert_eq!(f.id, "table.set");
+    let text = |k: &str| {
+        f.inputs
+            .iter()
+            .find(|i| i.field.name == k)
+            .map(|i| i.text.clone())
+    };
+    assert_eq!(
+        (text("name").as_deref(), text("data_category").as_deref()),
+        (Some("Sales"), Some("Time"))
+    );
+    h.state_mut().form = None;
+    steps(&mut h, 2);
+    diagram_menu(&mut h, Sel::Rel(0));
+    click_lowest(&mut h, "Properties");
+    assert!(
+        h.state().cmd.rel_edit.as_ref().is_some_and(|e| e.old.is_some()),
+        "the Edit relationship window on the line"
+    );
+    h.state_mut().cmd.rel_edit = None;
+    steps(&mut h, 2);
+    menu(&mut h, "Product", "Hide");
+    assert_eq!(
+        last_sent(&h, "table.set"),
+        Some(json!({"name": "Product", "hidden": true}))
+    );
+    assert_eq!(snap(&h, "/model/tables/1/hidden"), json!(true));
+}
+
+/// `rich` with Sales[Region] and the measure Total hidden.
+fn with_hidden() -> Session {
+    let mut s = rich();
+    for (id, p) in [
+        (
+            "column.set",
+            json!({"table": "Sales", "name": "Region", "hidden": true}),
+        ),
+        (
+            "measure.set",
+            json!({"table": "Sales", "name": "Total", "hidden": true}),
+        ),
+    ] {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    s.dirty = false;
+    s
+}
+
+/// Unhide all and Properties in the Model view (G166): the diagram's table menu unhides its
+/// hidden column and measure (one `column.set` and one `measure.set`), and the explorer's
+/// table menu has it too; Properties selects the object alone, its Properties pane on it.
+#[test]
+fn the_model_views_menus_unhide_all_and_show_the_properties() {
+    let mut h = app_with("en-US", with_hidden);
+    h.state_mut().show_tab(crate::app::Tab::Model);
+    steps(&mut h, 4);
+    let shown = |h: &Harness<'_, App>| {
+        let t = snap(h, "/model/tables/0");
+        ["columns", "measures"].iter().all(|k| {
+            t[*k]
+                .as_array()
+                .is_some_and(|a| a.iter().all(|o| o["hidden"] != json!(true)))
+        })
+    };
+    assert!(!shown(&h));
+    diagram_menu(&mut h, Sel::Table("Sales".into()));
+    click_lowest(&mut h, "Unhide all");
+    for _ in 0..200 {
+        if shown(&h) {
+            break;
+        }
+        h.step();
+    }
+    assert!(shown(&h), "Region and Total are shown");
+    assert_eq!(
+        last_sent(&h, "column.set"),
+        Some(json!({"table": "Sales", "name": "Region", "hidden": false}))
+    );
+    assert_eq!(
+        last_sent(&h, "measure.set"),
+        Some(json!({"table": "Sales", "name": "Total", "hidden": false}))
+    );
+    // the explorer's Product row: Properties selects it alone
+    h.state_mut().model_view.select(Some(Sel::Table("Sales".into())));
+    steps(&mut h, 2);
+    menu(&mut h, "Product", "Properties");
+    assert_eq!(h.state().model_view.selection(), [Sel::Table("Product".into())]);
+    // the diagram's menu on a measure has it too
+    diagram_menu(
+        &mut h,
+        Sel::Measure {
+            table: "Sales".into(),
+            name: "Total".into(),
+        },
+    );
+    assert!(h.query_by_label("Unhide all").is_none(), "nothing hidden");
+    click_lowest(&mut h, "Properties");
+    assert_eq!(
+        h.state().model_view.selection(),
+        [Sel::Measure {
+            table: "Sales".into(),
+            name: "Total".into()
+        }]
+    );
+}
+
+/// A measure's Hide in the Model view (G166): the diagram's menu hides it (`measure.set`), the
+/// explorer's row unhides it.
+#[test]
+fn the_model_views_menus_hide_a_measure() {
+    let mut h = app_with("en-US", with_hidden);
+    h.state_mut().show_tab(crate::app::Tab::Model);
+    steps(&mut h, 4);
+    let hidden = |h: &Harness<'_, App>| {
+        snap(h, "/model/tables/0/measures")
+            .as_array()
+            .and_then(|a| a.iter().find(|m| m["name"] == "Total"))
+            .is_some_and(|m| m["hidden"] == json!(true))
+    };
+    let wait = |h: &mut Harness<'static, App>, want: bool| {
+        for _ in 0..200 {
+            if hidden(h) == want {
+                break;
+            }
+            h.step();
+        }
+        assert_eq!(hidden(h), want);
+    };
+    assert!(hidden(&h));
+    let total = Sel::Measure {
+        table: "Sales".into(),
+        name: "Total".into(),
+    };
+    diagram_menu(&mut h, total);
+    click_lowest(&mut h, "Unhide");
+    wait(&mut h, false);
+    assert_eq!(
+        last_sent(&h, "measure.set"),
+        Some(json!({"table": "Sales", "name": "Total", "hidden": false}))
+    );
+    // the explorer's row (nothing selected: no Properties pane shows the name)
+    h.state_mut().model_view.select(None);
+    steps(&mut h, 2);
+    row(&mut h, "Sales");
+    menu(&mut h, "Total", "Hide");
+    wait(&mut h, true);
+}

@@ -10,6 +10,183 @@ files.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-18
+
+Tenth public release: visuals whose content overflows scroll (#35: a table through every row of
+its result, matrices, charts' categories, slicers and multi-row cards, in the app and the HTML
+viewer), right-click menus where Power BI Desktop has one (#36 and the rest of the app), ten more
+connectors (82 of about 211 in Desktop's Get data run, 72 in 0.9.0), SQL over local SQLite and
+DuckDB files, DuckDB 1.2 to 1.5 files with their write-ahead log, more DirectQuery visuals
+answered by one query at the source, grouped visuals placed as Desktop places them, and an OpenGL
+renderer for GPUs the default one cannot use. Archives for Windows x64 (installed and portable),
+Linux x64 (archive and AppImage) and macOS (Apple silicon and Intel, unsigned and not notarized),
+with `SHA256SUMS` and a CycloneDX bill of materials.
+
+### Added
+
+- **More connectors** (G21, G58), each with its Get data entry, credentials and Data source
+  settings, tested against fake servers of BIcraft's own only (82 of about 211 connectors in
+  Desktop's Get data run, 72 in 0.9.0): SIS-CC SDMX, Cognite Data Fusion (OData), Power BI
+  datamarts, Azure Synapse Analytics workspace, Data Virtuality LDW, Smartsheet, Azure Cost
+  Management, Microsoft Outlook Calendar, AtScale cubes and Google BigQuery (Microsoft Entra ID).
+  SQL Server Analysis Services lists a cube's dimensions, hierarchies, levels and measures in the
+  Navigator, and seven more entries take a Microsoft Entra sign-in.
+- **SQL over local SQLite and DuckDB files** (G161, G164): SQL views and `Odbc.Query` statements
+  run with BIcraft's own SQL subset, in each engine's own rules: joins, `WHERE`, grouping and
+  `HAVING`, `ORDER BY`, `UNION ALL`, `CASE`, `CAST`, subqueries, `WITH`, window functions and the
+  common text, number and date functions; what it does not run is refused by name. DuckDB's own
+  answers to the test statements are recorded and agree.
+- **More DuckDB files** (#30, G164): storage versions 65 to 68 (DuckDB 1.2 to 1.5) with their
+  string, Roaring, Chimp and Patas compressions; ENUM, INTERVAL, UUID, TIMESTAMP_NS and nested
+  LIST, STRUCT, MAP, ARRAY and UNION columns; and the changes still in a database's `.wal` (rows, updates,
+  deletes, `ALTER TABLE`), replayed as DuckDB recovers them, a checkpoint stopped midway
+  included.
+- **DirectQuery visuals answered by one folded query** (G10): a table of several partitions folds
+  into one `UNION ALL`; snowflaked dimensions are joined in the same `GROUP BY`; measures that
+  activate an inactive relationship with `USERELATIONSHIP` are joined on it, beside the others;
+  dimensions related on text keys are joined at the source when the keys match exactly, or
+  upper-cased on both sides when the M query upper-cases them and every key is ASCII; a
+  both-direction relationship is joined when every filter is on the fact; a Dual table read
+  alone is read from its source. Every visual's note says which path answered it, and why a
+  visual still reads the rows.
+- **OData navigation, complex and collection columns** (G69): `OData.Feed` gives an entity's
+  navigation properties as a record or a table, read from the service only when used (or inline
+  with `$expand`), and complex and collection properties as records and lists; a model load
+  leaves them out, unread.
+- **The desktop window also draws with OpenGL** (G133): `--renderer wgpu|gl` (or
+  `BICRAFT_RENDERER`) chooses the renderer, and when wgpu fails before the first frame (an old
+  GPU) the app starts again once with OpenGL. The desktop app needs macOS 11 (Big Sur) or later.
+- **Embed tokens revoked and renewed** (G162): an owner revokes an embed token
+  (`POST /w/<id>/view/embed-revoke`), and the host page renews a token inside the frame with
+  `postMessage`; the controller chart's `workspaces.pod.embed` values set embedding up for
+  workspace pods.
+
+- `OData.Feed` lists a service's singletons (a record read when used) and function imports (an
+  M function typed from `$metadata`, each overload its own entry, called as `Name(p=…)`, or
+  `Name?p=…` for v2/v3 services) in its navigation table; action imports are refused by name.
+  Nested `$expand` options in the `Query` option are read inline, and `Edm.Duration` columns are
+  typed `duration` and load as a decimal number of days (G69).
+
+- A right click on a Power Query editor column header (or Shift+F10 on a focused one)
+  opens a menu of the column commands, acting on the picked columns (#36).
+- A right click on a Power Query editor preview cell (or Shift+F10 on a focused one) copies
+  its value, filters its column by it or opens Replace values with it (#36).
+- More right-click menus (G166): the Data view's column headers and Data pane hide a column or
+  table, open New group, refresh a table, open its query in the Power Query editor (Edit query),
+  add a measure or column and mark a date table; the model diagram and the Model view's Data pane
+  do the same, and a relationship line's menu opens its properties; in the Power Query editor a
+  query's menu copies its M and opens the Advanced editor, and a step's menu edits its settings,
+  renames, deletes or inserts a step after it.
+- Include and Exclude on a data point's right-click menu (a chart's mark, a table's or
+  matrix's value): a visual-level filter that keeps only the point, or the points selected, or
+  leaves them out (`visual.include`, `visual.exclude`). As Power BI Desktop does, a visual keeps
+  one card of each: a second exclusion joins the Exclude card, an inclusion replaces the Include
+  card's points, and the Filters pane lists the card's points ("Excluded (2)"), read-only, with
+  its Remove, Lock and Hide buttons; files Desktop saved read back and filter the same points.
+- More right-click menus in the Report view (G166): a Data pane field's Add to filters (the
+  selected visual, the page or all pages) and Add to drillthrough (the page shown or another
+  drillthrough page); a Data pane table's Edit query, Unhide all, Expand all and Collapse all; a
+  well field's Conditional formatting (a table's or matrix's value) and New quick measure.
+- Right-click menus in the Selection pane (Group, Ungroup, Hide, Show), the Bookmarks pane
+  (Update, Rename, Delete, Group, Ungroup) and on a field of the Visualizations pane's wells
+  (Move up, Move down), also opened with Shift+F10 on the focused row or field.
+- The last right-click menus of the model and Power Query (G166): Properties on a table, column
+  or measure (the Model view, with the object's Properties pane) in the Report view's Data pane,
+  the Data view and the Model view; Unhide all in the Data and Model views; a Power Query step's
+  Move up and Move down (`query.move_step`, greyed where the step would go before a step it
+  reads) and Delete until end (`query.remove_step {until_end}`).
+- Power Query's Extract previous on a step (the steps before it become a new query, which the
+  query then reads, `query.extract_previous`), and a query's Create function
+  (`query.create_function`: the parameters it reads become the function's) and Convert to
+  parameter or back to a query (`query.convert_parameter`) (G166). The Data view's Data pane
+  has a column's New quick measure, Rename and Delete from model, and the Model view a measure's
+  Hide.
+- The Power Query editor's queries list moves a query up or down among its group's queries
+  (`query.move`, kept in the model's `PBI_QueryOrder` annotation, which `query.list` now
+  follows), opens a query's Properties (name, description, Enable load, Include in report
+  refresh; `query.apply {descriptions, order}`) and pastes a query with Ctrl+V; a step's
+  Properties write its description as `//` lines above the step (`query.edit_step
+  {description}`), shown as its tooltip. The Report view's Data pane has a display folder's
+  Rename, Delete folder and Unhide all (G166).
+
+
+### Changed
+
+- **Drill as in Power BI Desktop** (G51): drill mode, the header icons and their enabled states,
+  next level, a matrix's +/-, Expand and Collapse, and the drill state a report saves follow
+  Desktop 2.161.851.0 on a synthetic report; new visuals take the report's "drill filters other
+  visuals" setting.
+- **Drawing closer to Power BI Desktop** (G34, G146): the decomposition tree's geometry, its
+  negative values, data bars and tooltips; a waterfall's breakdown steps and their labels; the
+  KPI's title lines and the Fluent 2 cards, measured on synthetic reports of ours.
+- **Text columns sorted as Desktop sorts them** (G53): the sort order BIcraft's PBIX writer stores
+  for a text column is the one Desktop gives it, and DAX's text comparisons left unobserved now
+  follow Desktop's recorded answers.
+
+### Fixed
+
+- A table with more than 1,000 rows scrolls through all of them in the app (desktop and browser):
+  its scroll bar spans every row of the result, and the rows past the first 1,000 are read from
+  the engine a window at a time as you scroll (new read-only command `visual.rows`), the app
+  holding at most one window per table; the total row stays the whole result's. A matrix, charts,
+  slicers and multi-row cards still stop at the first 1,000 rows (#35).
+- Grouped visuals are where Power BI Desktop puts them. Desktop saves a group member's position
+  relative to its group; BIcraft read and wrote it as a page position, so Desktop's grouped
+  visuals were drawn off by their group's position and a group BIcraft made moved when Desktop
+  opened it. PBIR and legacy layouts are now read and written the way Desktop does, nested
+  groups included, and a visual that did not move keeps its saved numbers (G188). Checked in
+  Power BI Desktop: nested groups BIcraft made open in place from a PBIX and a PBIP.
+- A bookmark captured with a data-point selection saves it the way Power BI Desktop does (a
+  table row as one scope over all its columns, with the visual's measures and the cached
+  values), and a bookmark Desktop saved with a selected table row now selects that row again
+  when applied (G29).
+- Group data does what Power BI Desktop does: the chart's legend shows the new group as a group
+  field Desktop reads back, Group data on a chart that shows a group of the column adds to that
+  group, elsewhere it makes a new group column (`Product (groups) 2` when the name is taken), and
+  it is not offered on tables, matrices, points of two columns or true/false columns. Visuals
+  Desktop saved with such a group field show their groups, and the Visualizations pane names it.
+  Ctrl+click on a matrix's value after a row header (or the other way round)
+  selects that point alone, as in Desktop (G75, G166).
+- A slicer's items are check boxes (radio buttons for a single-select slicer) of the
+  accessibility tree, named after their values with their checked state, and reachable from the
+  keyboard: Ctrl+Right on the focused slicer enters them, the arrows, Home and End move between
+  them (scrolling the slicer), Space selects as a click does and Ctrl+Space adds as Ctrl+click
+  does; the status bar says the change (G173).
+- A table's or matrix's scroll bar can be dragged and clicked, and the mouse wheel scrolls the
+  rows, in the Report view (a selected visual scrolls instead of moving), focus mode, Reading view
+  and the browser; the scroll bar is in the accessibility tree and takes the keys. The multi-row
+  card scrolls the same way (#35).
+- The category scroll bar of column, bar and combo charts and of a waterfall's breakdown can be
+  dragged and clicked, and the mouse wheel over the chart scrolls its categories; a table or
+  matrix wider than the visual scrolls sideways by its bottom scroll bar, the sideways wheel or
+  Shift with the wheel. A selected chart scrolls instead of moving, and these scroll bars are in
+  the accessibility tree with their orientation and take the arrow keys along them (#35).
+- A list slicer, a new list slicer and a button slicer with more items than fit scroll the same
+  way (thumb, track, wheel, keys), and an item clicked after scrolling is selected; a slicer lists
+  up to 1,000 values (#35).
+- A classic slicer's horizontal tiles that run past its width scroll sideways (a bar under them,
+  the wheel, the arrow keys); a matrix's row headers stay in place while its values scroll
+  sideways; column, bar and combo charts and a waterfall's breakdown scroll through every
+  category the report gives the visual (up to 1,000; a bar chart stopped at 40, a column chart at
+  60) (#35).
+- The HTML viewer (`bicraft-cli view`) scrolls too: tables and matrices both ways, multi-row
+  cards, list, new list and button slicers and horizontal tiles have a scroll bar in the
+  accessibility tree whose thumb drags, whose track pages, that the wheel and the keys scroll; in
+  high contrast the page is drawn from the reader's positions, charts' categories included (#35).
+- The HTML viewer's slicer items are check boxes (radio buttons for single select) in the
+  accessibility tree, named after their values with their state, and reachable from the keyboard
+  as in the app (Ctrl+Right, the arrows, Space, Ctrl+Space, Escape) (G175).
+- The HTML viewer's high-contrast page and the drawings of BIcraft's own visuals show again: a
+  script error on the drawing's style left the page drawn as usual.
+- A matrix with more than 60 column groups draws them all: it scrolls sideways to its last group
+  and its total column, and its scroll bar spans every column; only the columns in view are
+  built, so a wide matrix opens no slower than the first 60 groups did (#35).
+- The HTML viewer's column, bar and combo charts scroll their categories (up to 1,000, as in the
+  app) by their scroll bar, the wheel and the keys, its value axis spanning every category; the
+  scroll bar names the chart and says the categories shown. Its waterfall draws a Breakdown's
+  steps (each item's change, an Other step, the category's column), which scroll the same way
+  (#35).
+
 ## [0.9.0] - 2026-12-16
 
 Ninth public release: 32 more connectors (72 of about 211 in Desktop's Get data run, 40 in 0.8.0),
@@ -737,7 +914,8 @@ Archives for Windows x64 and Linux x64 (glibc 2.35 or newer) with `SHA256SUMS`.
 - Many details still to be compared with Power BI Desktop ([docs/gaps.md](docs/gaps.md)).
 - The binaries are not code-signed.
 
-[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.10.0
 [0.9.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.9.0
 [0.8.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.8.0
 [0.7.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.7.0

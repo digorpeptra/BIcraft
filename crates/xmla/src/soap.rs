@@ -4,7 +4,11 @@
 //! statement in `Command/Statement` ([MS-SSAS] 3.1.4.3.2.1.1.2) and asks, in its `PropertyList`
 //! ([MS-SSAS] 3.1.4.2.2.1.2.1), for `Format` `Tabular` and `Content` `SchemaData` (or `Schema` for
 //! the columns alone), so an MDX statement's answer is a flat rowset as a DAX one is; `Timeout` is
-//! in seconds and `Catalog` names the database.
+//! in seconds and `Catalog` names the database. The MDX query of a cube's view asks instead for
+//! `Format` `Multidimensional`, `AxisFormat` `TupleFormat` and `Content` `Data` ([`mdx`]); a
+//! `Discover` of a schema rowset may carry restrictions (`CATALOG_NAME`, `CUBE_NAME`). AtScale's
+//! schema rowsets are read as its Data Catalog API documents them, a `SELECT … FROM
+//! $system.<rowset>` statement in a tabular `Execute` ([`select`]).
 //!
 //! Role: write request
 
@@ -52,13 +56,38 @@ fn properties(list: &[(&str, &str)]) -> Result<String, String> {
     Ok(out)
 }
 
-/// A `Discover` of the schema rowset `request_type` (`DBSCHEMA_CATALOGS`), without
-/// restrictions.
-pub fn discover(request_type: &str, props: &[(&str, &str)]) -> Result<String, String> {
+/// A `Discover` of the schema rowset `request_type` (`DBSCHEMA_CATALOGS`, `MDSCHEMA_CUBES`, …)
+/// with the `restrictions` (`(column, value)` pairs, none for the whole rowset).
+pub fn discover(
+    request_type: &str,
+    restrictions: &[(&str, &str)],
+    props: &[(&str, &str)],
+) -> Result<String, String> {
+    let mut list = String::new();
+    for (name, value) in restrictions {
+        list.push_str(&format!("<{name}>{}</{name}>", escape(value)?));
+    }
     Ok(envelope(&format!(
-        "<Discover xmlns=\"{NS_XMLA}\"><RequestType>{}</RequestType><Restrictions><RestrictionList/></Restrictions>{}</Discover>",
+        "<Discover xmlns=\"{NS_XMLA}\"><RequestType>{}</RequestType><Restrictions><RestrictionList>{list}</RestrictionList></Restrictions>{}</Discover>",
         escape(request_type)?,
         properties(props)?
+    )))
+}
+
+/// An `Execute` of the MDX query `statement` in the database `catalog`, its answer a
+/// multidimensional data set of tuples, without its schema.
+pub fn mdx(statement: &str, catalog: &str, props: &[(&str, &str)]) -> Result<String, String> {
+    let mut list = vec![
+        ("Catalog", catalog),
+        ("Format", "Multidimensional"),
+        ("AxisFormat", "TupleFormat"),
+        ("Content", "Data"),
+    ];
+    list.extend_from_slice(props);
+    Ok(envelope(&format!(
+        "<Execute xmlns=\"{NS_XMLA}\"><Command><Statement>{}</Statement></Command>{}</Execute>",
+        escape(statement)?,
+        properties(&list)?
     )))
 }
 
@@ -70,11 +99,26 @@ pub fn execute(
     schema_only: bool,
     props: &[(&str, &str)],
 ) -> Result<String, String> {
-    let mut list = vec![
-        ("Catalog", catalog),
+    tabular(statement, Some(catalog), schema_only, props)
+}
+
+/// An `Execute` of a `SELECT … FROM $system.<rowset>` statement (AtScale's Data Catalog API), in
+/// the catalog `catalog` when given (none for the catalogs themselves), its answer a rowset.
+pub fn select(statement: &str, catalog: Option<&str>, props: &[(&str, &str)]) -> Result<String, String> {
+    tabular(statement, catalog, false, props)
+}
+
+fn tabular(
+    statement: &str,
+    catalog: Option<&str>,
+    schema_only: bool,
+    props: &[(&str, &str)],
+) -> Result<String, String> {
+    let mut list: Vec<(&str, &str)> = catalog.map(|c| ("Catalog", c)).into_iter().collect();
+    list.extend([
         ("Format", "Tabular"),
         ("Content", if schema_only { "Schema" } else { "SchemaData" }),
-    ];
+    ]);
     list.extend_from_slice(props);
     Ok(envelope(&format!(
         "<Execute xmlns=\"{NS_XMLA}\"><Command><Statement>{}</Statement></Command>{}</Execute>",
@@ -102,10 +146,15 @@ mod tests {
         );
         assert!(x.contains("<Catalog>Shop &amp; Co</Catalog><Format>Tabular</Format><Content>SchemaData</Content><Timeout>60</Timeout>"), "{x}");
         assert!(roxmltree::Document::parse(&x).is_ok());
-        let d = discover("DBSCHEMA_CATALOGS", &[]).unwrap();
+        let d = discover("DBSCHEMA_CATALOGS", &[], &[]).unwrap();
         assert!(
             d.contains("<RequestType>DBSCHEMA_CATALOGS</RequestType>")
                 && roxmltree::Document::parse(&d).is_ok()
+        );
+        let d = discover("MDSCHEMA_CUBES", &[("CATALOG_NAME", "A&B")], &[]).unwrap();
+        assert!(
+            d.contains("<RestrictionList><CATALOG_NAME>A&amp;B</CATALOG_NAME></RestrictionList>"),
+            "{d}"
         );
         assert!(escape("a\u{0}b").is_err());
         assert_eq!(escape("a\r\nb").unwrap(), "a&#13;\nb");

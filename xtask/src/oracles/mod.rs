@@ -16,6 +16,9 @@
 mod charts;
 mod dax_corpus;
 mod dax_corpus_data;
+mod dax_text_case;
+mod dax_text_col;
+mod dax_text_more;
 mod decomp;
 #[cfg(test)]
 mod decomp_tests;
@@ -68,6 +71,9 @@ usage: cargo xtask oracle-gen <set> ARGS   (tools/render-oracle/README.md)
   fluentparts DIR [patch]                line types, tables, list slicers, a text sort (G146, G53)
   fluentchecks DIR [patch]               title-off subtitles, line widths, Filter button, single select,
                                          DAX text comparisons (G146, G53)
+  daxcase DIR [collect OUT.json]         DAX text comparisons over other accents and case (G53)
+  daxmore DIR [collect OUT.json]         combining marks, tuples in IN, variables, VALUES' arguments (G53)
+  daxcol DIR [collect OUT.json]          a stored text column's own sort of combining marks (G53)
   parts DIR [patch]                      pie / donut / gauge / cards / KPI / funnel / treemap
   slicers DIR [patch]                    every slicer mode
   expand DIR [patch]                     expanded matrices, per-level subtotals (set `expand`)
@@ -93,6 +99,9 @@ pub fn cmd_gen(args: &[String]) -> Result<(), String> {
         ["fluentparts", dir, "patch"] => fluent2_parts::run(dir, true),
         ["fluentchecks", dir] => fluent2_checks::run(dir, false),
         ["fluentchecks", dir, "patch"] => fluent2_checks::run(dir, true),
+        ["daxcase", rest @ ..] => dax_text_case::cmd(rest),
+        ["daxmore", rest @ ..] => dax_text_more::cmd(rest),
+        ["daxcol", rest @ ..] => dax_text_col::cmd(rest),
         ["parts", dir] => parts::run(dir, false),
         ["parts", dir, "patch"] => parts::run(dir, true),
         ["expand", dir] => expand::run(dir, false),

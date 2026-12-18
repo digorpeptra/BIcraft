@@ -14,7 +14,10 @@
 //!   through each Bundle's `next` link (on the server's base only), each resource one row, its
 //!   top-level elements as columns (in the order they first appear), nested elements as records,
 //!   lists and, for arrays of elements, nested tables ([`bundle`]), and the `<referenceId>` column
-//!   Learn's *FHIR relationships* describes (`<resourceType>/<id>`).
+//!   Learn's *FHIR relationships* describes (`<resourceType>/<id>`); when the server serves the
+//!   type's StructureDefinition, its elements are the columns, typed ([`schema`]), and filters on
+//!   them fold into the search parameters the server declares ([`fold`], Learn's *FHIR query
+//!   folding*); a row limit stops the paging.
 //!
 //! Sign-in ([`Credential`]): anonymous, or an organizational account's bearer token, the two
 //! kinds Learn lists, asked of the caller ([`CredentialProvider`]) by the server's [`key`]; a
@@ -36,6 +39,8 @@
 
 pub mod bundle;
 mod client;
+pub mod fold;
+pub mod schema;
 mod table;
 
 #[cfg(feature = "fake-server")]

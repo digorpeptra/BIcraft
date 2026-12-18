@@ -41,8 +41,12 @@ mod waterfall_gauge_tests;
 
 #[path = "."]
 mod interact {
+    #[path = "interact_drill_desktop_tests.rs"]
+    mod drill_desktop_tests;
     #[path = "interact_drill_tests.rs"]
     mod drill_tests;
+    #[path = "interact_g29_desktop_tests.rs"]
+    mod g29_desktop_tests;
     #[path = "interact_tests.rs"]
     mod tests;
     #[path = "interact_view_as_tests.rs"]
@@ -52,6 +56,10 @@ mod interact {
 mod preview {
     #[path = "preview_filters_tests.rs"]
     mod filters_tests;
+    #[path = "group_data_tests.rs"]
+    mod group_data_tests;
+    #[path = "include_exclude_tests.rs"]
+    mod include_exclude_tests;
 }
 #[path = "."]
 mod report_checks {

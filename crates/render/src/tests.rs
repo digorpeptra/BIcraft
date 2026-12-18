@@ -1763,6 +1763,199 @@ fn decomposition_trees_scroll_and_collapse() {
     assert_eq!(a["action"], "select");
 }
 
+/// What Desktop 2.161.732.0 drew for decomposition trees of ours (G34,
+/// tests/desktop/decomp_tree.json).
+fn decomp_obs() -> Value {
+    serde_json::from_str(include_str!("../tests/desktop/decomp_tree.json")).unwrap()
+}
+
+/// A level holding a negative value grows its bars both ways from the middle of the bar, and
+/// `dataBars.axisStart` / `axisEnd` fill a bar over that range, as Desktop drew them.
+#[test]
+fn decomposition_bars_take_desktops_negatives_and_axis_range() {
+    let obs = decomp_obs();
+    let level = |nodes: &Value, options: Value| {
+        let ns: Vec<Value> = nodes
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| json!([n["label"], n["value"]]))
+            .collect();
+        let d = json!({"analyze": 0, "root": 593333.0, "options": options,
+            "levels": [{"column": 1, "nodes": ns, "selected": null}]});
+        decomp::layout(&d, 2000.0, 2000.0)
+    };
+    for l in obs["negative_bars"]["levels"].as_array().unwrap() {
+        let nodes = &l["nodes"];
+        let lay = level(nodes, json!({}));
+        for (nb, want) in lay.levels[1].nodes.iter().zip(nodes.as_array().unwrap()) {
+            let (bar, from) = (
+                want["bar"].as_f64().unwrap() as f32,
+                want["from"].as_f64().unwrap() as f32,
+            );
+            assert!(
+                (nb.bar - bar).abs() < 0.6 && (nb.from - from).abs() < 0.6,
+                "{}: {} {} {:?}",
+                l["tree"],
+                want["label"],
+                want["value"],
+                nb
+            );
+        }
+    }
+    for c in obs["axis_range"]["cases"].as_array().unwrap() {
+        let nodes = &c["nodes"];
+        // the recorded root first, then the level
+        let level_nodes = json!(nodes.as_array().unwrap()[1..].to_vec());
+        let lay = level(
+            &level_nodes,
+            json!({"dataBars": {"axisStart": c["axisStart"], "axisEnd": c["axisEnd"]}}),
+        );
+        let ours = lay.levels.iter().flat_map(|l| l.nodes.iter());
+        for (nb, want) in ours.zip(nodes.as_array().unwrap()) {
+            let bar = want["bar"].as_f64().unwrap() as f32;
+            assert!(
+                (nb.bar - bar).abs() < 0.6,
+                "{}: {} {:?}",
+                c["tree"],
+                want["label"],
+                nb
+            );
+        }
+    }
+}
+
+/// A body where BIcraft fits `shown` bars, as Desktop 2.161.732.0 lays them out: 62 px apart
+/// (49.6 dense) under 125 px of header and arrows.
+fn fitting(shown: usize, dense: bool) -> f32 {
+    let pitch = if dense { 62.0 * 0.8 } else { 62.0 };
+    125.0 + shown as f32 * pitch + 5.0
+}
+
+/// A long level with no selected member opens where Desktop opened it: at the tenth member, or
+/// four before its last when that comes first (15 to 42 members, D29-D32).
+#[test]
+fn decomposition_levels_open_on_desktops_window() {
+    let obs = decomp_obs();
+    for c in obs["windows"]["cases"].as_array().unwrap() {
+        let (total, shown) = (
+            c["total"].as_u64().unwrap() as usize,
+            c["shown"].as_u64().unwrap() as usize,
+        );
+        let dense = c["density"] == "dense";
+        let nodes: Vec<Value> = (0..total)
+            .map(|i| json!([format!("M{i:02}"), 100.0 + i as f64]))
+            .collect();
+        let options = if dense {
+            json!({"tree": {"density": "dense"}})
+        } else {
+            json!({})
+        };
+        let d = json!({"analyze": 0, "root": 900.0, "options": options,
+            "levels": [{"column": 1, "nodes": nodes, "total": total, "selected": null}]});
+        let lay = decomp::layout(&d, 630.0, fitting(shown, dense).max(341.0));
+        assert_eq!(lay.levels[1].nodes.len(), shown, "{}", c["tree"]);
+        assert_eq!(lay.levels[1].start as u64, c["start"], "{}", c["tree"]);
+    }
+}
+
+/// A long level with no selected member opens on Desktop's window, and each click on its arrows
+/// shows the next or previous window as Desktop did (a full window, kept inside the level).
+#[test]
+fn decomposition_levels_open_and_scroll_as_desktop() {
+    let obs = decomp_obs();
+    let tree = |total: usize, height: f32, start: Value, dense: bool| {
+        let nodes: Vec<Value> = (0..total)
+            .map(|i| json!([format!("M{i:02}"), 100.0 + i as f64]))
+            .collect();
+        let options = if dense {
+            json!({"tree": {"density": "dense"}})
+        } else {
+            json!({})
+        };
+        let d = json!({"status": "ok",
+            "columns": [{"name": "Total", "role": "Analyze", "kind": "measure"},
+                        {"name": "Product", "role": "ExplainBy", "kind": "column", "data_type": "string"}],
+            "rows": [],
+            "decomp": {"analyze": 0, "root": 900.0, "options": options,
+                       "levels": [{"column": 1, "nodes": nodes, "total": total, "selected": null, "start": start}]}});
+        let v = json!({"name": "dt", "type": "decompositionTreeVisual", "x": 0, "y": 0, "width": 640, "height": height + 10.0, "data": d,
+            "fields": [{"role": "Analyze", "kind": "measure", "table": "Sales", "name": "Total"},
+                       {"role": "ExplainBy", "kind": "column", "table": "Sales", "name": "Product"}]});
+        snap(json!([v]))
+    };
+    for c in obs["scroll"]["cases"].as_array().unwrap() {
+        let (total, shown) = (
+            c["total"].as_u64().unwrap() as usize,
+            c["shown"].as_u64().unwrap() as usize,
+        );
+        let dense = c["tree"] == "X14";
+        let height = fitting(shown, dense);
+        let mut s = tree(total, height, Value::Null, dense);
+        let lay_of = |s: &Value| {
+            decomp::layout(
+                &s["report"]["pages"][0]["visuals"][0]["data"]["decomp"],
+                630.0,
+                height,
+            )
+        };
+        let lay = lay_of(&s);
+        assert_eq!(lay.bars, shown, "{}", c["tree"]);
+        assert_eq!(lay.levels[1].start as u64, c["start"], "{} opens", c["tree"]);
+        for click in c["clicks"].as_array().unwrap() {
+            let lay = lay_of(&s);
+            let l1 = &lay.levels[1];
+            let down = click["click"] == "down";
+            let y = if down { lay.arrow_down } else { lay.arrow_up };
+            let img = render_hits(&s);
+            let a = action_at(&img, l1.x + lay.bar_w / 2.0 - 2.0 + 5.0, y + 5.0, false).unwrap();
+            assert_eq!(a["action"], "decomp_scroll");
+            s = tree(total, height, a["start"].clone(), dense);
+            assert_eq!(
+                lay_of(&s).levels[1].start as u64,
+                click["start"],
+                "{} after {}",
+                c["tree"],
+                click["click"]
+            );
+        }
+    }
+}
+
+/// A bar's tooltip lists the tooltip fields after the level's member and the analysed measure,
+/// as Desktop 2.161.732.0 did.
+#[test]
+fn decomposition_bar_tooltips_list_the_tooltip_fields() {
+    let obs = decomp_obs();
+    let d = json!({"status": "ok",
+        "columns": [{"name": "Total", "role": "Analyze", "kind": "measure"},
+                    {"name": "Region", "role": "ExplainBy", "kind": "column", "data_type": "string"},
+                    {"name": "Margin %", "role": "Tooltips", "kind": "measure", "data_type": "double"}],
+        "rows": [[900.0, null, null], [null, "Central", 0.461], [null, "East", 0.5]],
+        "decomp": {"analyze": 0, "root": 900.0, "options": {},
+                   "levels": [{"column": 1, "nodes": [["Central", 41223.0], ["East", 119903.0]], "total": 2, "selected": null}]}});
+    let v = json!({"name": "dt", "type": "decompositionTreeVisual", "x": 0, "y": 0, "width": 640, "height": 360, "data": d,
+        "fields": [{"role": "Analyze", "kind": "measure", "table": "Sales", "name": "Total"},
+                   {"role": "ExplainBy", "kind": "column", "table": "Sales", "name": "Region"},
+                   {"role": "Tooltips", "kind": "measure", "table": "Sales", "name": "Margin %"}]});
+    let img = render_hits(&snap(json!([v])));
+    let want: Vec<String> = obs["tooltip"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r[0].as_str().unwrap().to_string())
+        .collect();
+    let tip = img
+        .hits
+        .iter()
+        .find(|h| h.tip.first().is_some_and(|r| r.1 == "Central"))
+        .map(|h| h.tip.clone())
+        .unwrap();
+    let names: Vec<String> = tip.iter().map(|r| r.0.clone()).collect();
+    assert_eq!(names, want, "{tip:?}");
+    assert!(tip[2].1.contains("46"), "{tip:?}");
+}
+
 /// Bulleted and numbered paragraphs draw their marker before the text (M11.20).
 #[test]
 fn text_box_lists_draw_their_markers() {
@@ -2842,11 +3035,14 @@ fn a_waterfall_legend_at_the_bottom_stays_under_the_category_labels() {
     }
 }
 
-/// A waterfall with a breakdown splits each category's step into the change of each breakdown
-/// item, the largest first, the five largest shown and the rest summed into "Other"; the
-/// category's label stays under its steps and each step selects its category.
+/// A waterfall with a breakdown draws its first category as a column, then steps from each
+/// category to the next by the breakdown items' changes, the five largest by size and the rest
+/// summed into "Other", in decreasing order of their change, then the next category's column; no
+/// total at the end. Each step selects its category and has its own label (Power BI Desktop
+/// 2.161.732.0, rendertest.json `fluent2_layout.waterfall_labels`): the item under a change, the
+/// category under its column.
 #[test]
-fn a_waterfall_breakdown_splits_each_step_by_item() {
+fn a_waterfall_breakdown_steps_by_the_items_changes() {
     let d = data(
         json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
                {"name": "Item", "role": "Breakdown", "kind": "column", "data_type": "string"},
@@ -2879,47 +3075,680 @@ fn a_waterfall_breakdown_splits_each_step_by_item() {
             .unwrap_or_default()
     };
     let items: Vec<String> = steps.iter().map(|(h, _)| item(h)).collect();
-    // North: g f e d c, then a + b as Other; South: x then y (z changes nothing)
-    assert_eq!(items, ["g", "f", "e", "d", "c", "Other", "x", "y"], "{steps:?}");
+    // North's column; South's changes from North: g -7, f -6, e -5, x +5, d -4 the largest, the
+    // rest (c -3, b -2, y -2, a -1) as Other, largest change first; South's column
+    assert_eq!(items, ["", "x", "d", "e", "f", "g", "Other", ""], "{steps:?}");
     let other = steps
         .iter()
         .find(|(h, _)| item(h) == "Other")
         .map(|(h, a)| (h.tip.clone(), a["point"].clone()));
     let (tip, point) = other.unwrap_or_default();
-    assert!(tip.contains(&("Total".to_string(), "3".to_string())), "{tip:?}");
-    assert_eq!(point, json!([{"c": 0, "v": "North"}]));
-    // each step's height follows its change: g (7) is the tallest, y the shortest
+    assert!(tip.contains(&("Total".to_string(), "-8".to_string())), "{tip:?}");
+    assert_eq!(point, json!([{"c": 0, "v": "South"}]));
+    // each step's height follows its change: Other (-8) is the tallest step, d (-4) the shortest
     let h = |k: usize| steps.get(k).map_or(0.0, |(h, _)| h.shape.bounds().3);
-    assert!(h(0) > h(1) && h(1) > h(4) && h(7) < h(6), "{steps:?}");
-    // the category labels, each centred under its steps, and the total's
+    assert!(h(6) > h(5) && h(5) > h(1) && h(2) < h(1), "{steps:?}");
+    // every step's label under its bar: the categories under their columns, the items under
+    // their changes; no total
     let runs = texts(&s);
     let row = runs.iter().find(|r| r.text == "North").map_or(0.0, |r| r.y);
-    // on the category labels' row (the legend also says "Total")
-    let x_of = |t: &str| {
+    let on_row: Vec<&canvas::TextRun> = runs.iter().filter(|r| (r.y - row).abs() < 1.0).collect();
+    let want = ["North", "x", "d", "e", "f", "g", "Other", "South"];
+    let got: Vec<&str> = on_row.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(got, want, "{runs:?}");
+    for (k, (r, (h, _))) in on_row.iter().zip(&steps).enumerate() {
+        let (x, _, w, _) = h.shape.bounds();
+        assert!(
+            (r.x + r.w / 2.0 - (x + w / 2.0)).abs() < 1.5,
+            "label {k} {:?} at {}, its bar at {}",
+            r.text,
+            r.x + r.w / 2.0,
+            x + w / 2.0
+        );
+    }
+}
+
+/// Total by Region with Product as breakdown, from the render test report's data (the
+/// generator's `wave_amount`, xtask/src/oracles): the regions in Desktop's order, each with its
+/// products' totals.
+fn wave_breakdown_rows() -> Value {
+    let regions = ["North", "South", "East", "West", "Central"];
+    let products = [
+        ["Road Bike", "City Bike"],
+        ["Jersey", "Gloves"],
+        ["Helmet", "Lights"],
+    ];
+    let r2 = |x: f64| (x * 100.0).round() / 100.0;
+    let mut rows = Vec::new();
+    for (ri, r) in regions.iter().enumerate() {
+        for (ci, ps) in products.iter().enumerate() {
+            for (pi, p) in ps.iter().enumerate() {
+                let total: f64 = (1..=12)
+                    .map(|m| {
+                        let (ri, ci, m) = (ri as f64, ci as f64, f64::from(m));
+                        let wave = r2(1000.0 * (5.0 - ri) * (1.0 + ci * 0.6)
+                            + 300.0 * (m * 0.7 + ri).sin()
+                            + 40.0 * m);
+                        r2(wave * if pi == 0 { 0.6 } else { 0.4 })
+                    })
+                    .sum();
+                rows.push(json!([r, p, total]));
+            }
+        }
+    }
+    // Desktop sorted the regions by name
+    rows.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+    Value::Array(rows)
+}
+
+/// A waterfall with a breakdown draws Desktop 2.161.732.0's steps for `maxBreakdowns` unset, 2 and
+/// 10 (rendertest.json `fluent2_layout.waterfall_breakdown`): a total-coloured column (T) for
+/// each region, between two the products' increases (+) and decreases (-) and the Other step
+/// (O, #FDCFB4), in Desktop's order.
+#[test]
+fn a_waterfall_breakdown_draws_desktops_steps() {
+    let (_, th) = fluent2_rec();
+    let wb = &fluent2_layout()["waterfall_breakdown"];
+    let other = rec_color(&wb["other"]);
+    for case in wb["cases"].as_array().unwrap() {
+        let d = data(
+            json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                   {"name": "Product", "role": "Breakdown", "kind": "column", "data_type": "string"},
+                   {"name": "Total", "role": "Y", "kind": "measure"}]),
+            wave_breakdown_rows(),
+        );
+        // wide enough for Desktop to show the 29 steps without a scroll bar
+        let mut wf = vis("wf", "waterfallChart", 0.0, 1240.0, d);
+        wf["height"] = json!(340);
+        wf["fields"] = json!([{"role": "Category", "kind": "column", "table": "Sales", "name": "Region"},
+                              {"role": "Breakdown", "kind": "column", "table": "Sales", "name": "Product"},
+                              {"role": "Y", "kind": "measure", "table": "Sales", "name": "Total"}]);
+        if let Some(m) = case["max"].as_u64() {
+            wf["format"] = json!({"waterfall": {"max_breakdowns": m}});
+        }
+        let mut s = fluent2_snap(&th, json!([wf]), true);
+        s["report"]["pages"][0]["width"] = json!(1280);
+        let img = render_hits(&s);
+        let steps = selects(&img, "wf");
+        // a step's kind from its tip: a region's column names no product
+        let tip = |h: &hits::Hit, k: &str| h.tip.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        let kind = |h: &hits::Hit| match tip(h, "Product").as_deref() {
+            None => 'T',
+            Some("Other") => 'O',
+            Some(_) if tip(h, "Total").is_some_and(|v| v.starts_with('-')) => '-',
+            Some(_) => '+',
+        };
+        let seq: String = steps.iter().map(|(h, _)| kind(h)).collect();
+        if let Some(want) = case["sequence"].as_str() {
+            assert_eq!(seq, want, "max {}", case["max"]);
+            assert_eq!(steps.len() as u64, case["bars"].as_u64().unwrap());
+            assert!(
+                count_color(&render(&s), other) > 50,
+                "max {}: the Other step's colour",
+                case["max"]
+            );
+        }
+        // the products' order from a region to the next
+        for (key, region) in [
+            ("order_east_to_north", "North"),
+            ("order_north_to_south", "South"),
+        ] {
+            let Some(want) = case[key].as_array() else {
+                continue;
+            };
+            let order: Vec<Value> = steps
+                .iter()
+                .filter(|(_, a)| a["point"][0]["v"] == region)
+                .filter_map(|(h, _)| tip(h, "Product").map(|v| json!(v)))
+                .collect();
+            assert_eq!(&order, want, "max {}: {key}", case["max"]);
+        }
+    }
+}
+
+/// A waterfall breakdown's steps take Desktop 2.161.732.0's bands on the eleven recorded plots
+/// (rendertest.json `fluent2_layout.waterfall_labels`): every step while they fit
+/// `⌊plot / 20 − 0.6⌋`, else that many at Desktop's step, 10 px bars and a scroll bar.
+#[test]
+fn waterfall_breakdown_steps_take_desktops_bands() {
+    let wl = &fluent2_layout()["waterfall_labels"];
+    let min = wl["min_category"].as_f64().unwrap() as f32;
+    for case in wl["cases"].as_array().unwrap() {
+        let f = |k: &str| case[k].as_f64().unwrap() as f32;
+        let total = case["steps"].as_u64().unwrap() as usize;
+        let b = axes::Bands::stepped(total, f("plot"), 0.5, min, true);
+        let key = &case["key"];
+        assert_eq!(b.n as u64, case["shown"].as_u64().unwrap(), "{key}: steps shown");
+        assert_eq!(b.scrolls(), case["shown"] != case["steps"], "{key}: scroll bar");
+        assert!(
+            (b.step - f("step")).abs() < 0.1,
+            "{key}: step {} for {}",
+            b.step,
+            f("step")
+        );
+        assert!(
+            (b.bar - f("bar")).abs() < 0.1,
+            "{key}: bar {} for {}",
+            b.bar,
+            f("bar")
+        );
+        // the first bar 0.4 step into the plot
+        assert!(
+            (b.x(0) - 0.4 * f("step")).abs() < 0.1,
+            "{key}: first bar at {}",
+            b.x(0)
+        );
+    }
+}
+
+/// A waterfall breakdown's labels lie flat when they fit their steps, turn 35° when every step
+/// fits the plot and 90° over a scroll bar when not, as Power BI Desktop 2.161.732.0 drew Total
+/// by Region and Category at 1,240 px, by Category and Region at 600 px and by Region and
+/// Product at 400 px (rendertest.json `fluent2_layout.waterfall_labels`); the value axis leaves
+/// zero out when every step is above it.
+#[test]
+fn a_waterfall_breakdown_turns_its_labels_as_desktop() {
+    let (_, th) = fluent2_rec();
+    // the products' totals, summed by category when the breakdown is Category
+    let rows = wave_breakdown_rows();
+    let cat_of = |p: &str| match p {
+        "Road Bike" | "City Bike" => "Bikes",
+        "Jersey" | "Gloves" => "Clothing",
+        _ => "Accessories",
+    };
+    let mut by_cat: Vec<(String, String, f64)> = Vec::new();
+    for r in rows.as_array().unwrap() {
+        let (region, c) = (r[0].as_str().unwrap(), cat_of(r[1].as_str().unwrap()));
+        let x = r[2].as_f64().unwrap();
+        match by_cat.iter_mut().find(|e| e.0 == region && e.1 == c) {
+            Some(e) => e.2 += x,
+            None => by_cat.push((region.into(), c.into(), x)),
+        }
+    }
+    let draw = |cat: &str, bd: &str, width: f64| {
+        let flip = cat == "Category";
+        let rows: Vec<Value> = if bd == "Product" {
+            rows.as_array().unwrap().clone()
+        } else {
+            by_cat
+                .iter()
+                .map(|(r, c, x)| if flip { json!([c, r, x]) } else { json!([r, c, x]) })
+                .collect()
+        };
+        let mut rows = rows;
+        rows.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+        let d = data(
+            json!([{"name": cat, "role": "Category", "kind": "column", "data_type": "string"},
+                   {"name": bd, "role": "Breakdown", "kind": "column", "data_type": "string"},
+                   {"name": "Total", "role": "Y", "kind": "measure"}]),
+            Value::Array(rows),
+        );
+        let mut wf = vis("wf", "waterfallChart", 0.0, width, d);
+        wf["height"] = json!(330);
+        wf["fields"] = json!([{"role": "Category", "kind": "column", "table": "Sales", "name": cat},
+                              {"role": "Breakdown", "kind": "column", "table": "Sales", "name": bd},
+                              {"role": "Y", "kind": "measure", "table": "Sales", "name": "Total"}]);
+        let mut s = fluent2_snap(&th, json!([wf]), true);
+        s["report"]["pages"][0]["width"] = json!(1280);
+        let bars = selects(&render_hits(&s), "wf").len();
+        (texts(&s), bars)
+    };
+    let items = [
+        "Bikes",
+        "Clothing",
+        "Accessories",
+        "Road Bike",
+        "City Bike",
+        "Jersey",
+        "Gloves",
+        "Helmet",
+        "Lights",
+        "Other",
+    ];
+    // the legend's flat "Other" is not a step's label (these flat cases have no Other step)
+    let labels = |runs: &[canvas::TextRun]| -> Vec<(String, f32)> {
         runs.iter()
-            .find(|r| r.text == t && (r.y - row).abs() < 1.0)
-            .map(|r| r.x + r.w / 2.0)
+            .filter(|r| !(r.text == "Other" && r.rotate == 0.0))
+            .filter(|r| {
+                items.contains(&r.text.as_str())
+                    || ["North", "East", "West", "Central", "South"].contains(&r.text.as_str())
+            })
+            .map(|r| (r.text.clone(), r.rotate))
+            .collect()
     };
-    let (north, south, total) = (x_of("North"), x_of("South"), x_of("Total"));
-    let (Some(north), Some(south), Some(total)) = (north, south, total) else {
-        panic!("labels: {runs:?}");
-    };
-    let mid = |a: usize, b: usize| {
-        let (x0, _, _, _) = steps[a].0.shape.bounds();
-        let (x1, _, w1, _) = steps[b].0.shape.bounds();
-        (x0 + x1 + w1) / 2.0
-    };
-    assert!(
-        (north - mid(0, 5)).abs() < 2.0,
-        "North at {north}, its steps at {}",
-        mid(0, 5)
+    // 17 steps on a wide plot: every label flat, one per step
+    let (runs, bars) = draw("Region", "Category", 1240.0);
+    let l = labels(&runs);
+    assert_eq!(bars, 17);
+    assert_eq!(l.len(), 17, "{l:?}");
+    assert!(l.iter().all(|(_, r)| *r == 0.0), "{l:?}");
+    // 13 steps on 600 px: every step shown, the labels turned 35°
+    let (runs, bars) = draw("Category", "Region", 600.0);
+    let l = labels(&runs);
+    assert_eq!(bars, 13);
+    assert_eq!(l.len(), 13, "{l:?}");
+    assert!(l.iter().all(|(_, r)| (*r + 35.0).abs() < 0.1), "{l:?}");
+    // 29 steps on 400 px: the first ones shown, turned 90°, over a scroll bar
+    let (runs, bars) = draw("Region", "Product", 400.0);
+    let l = labels(&runs);
+    assert!(bars < 29 && bars > 10, "{bars} steps shown");
+    assert_eq!(l.len(), bars, "{l:?}");
+    assert!(l.iter().all(|(_, r)| (*r + 90.0).abs() < 0.1), "{l:?}");
+    // the value axis spans the steps, not zero: steps between 197 and 205 draw no "0" tick, and
+    // the columns are cut at the plot's bottom
+    let d = data(
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Item", "role": "Breakdown", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Y", "kind": "measure"}]),
+        json!([
+            ["A", "x", 100.0],
+            ["A", "y", 100.0],
+            ["B", "x", 105.0],
+            ["B", "y", 97.0]
+        ]),
     );
-    assert!(
-        (south - mid(6, 7)).abs() < 2.0,
-        "South at {south}, its steps at {}",
-        mid(6, 7)
+    let mut wf = vis("wf", "waterfallChart", 0.0, 400.0, d);
+    wf["height"] = json!(330);
+    wf["fields"] = json!([{"role": "Category", "kind": "column", "table": "Sales", "name": "Region"},
+                          {"role": "Breakdown", "kind": "column", "table": "Sales", "name": "Item"},
+                          {"role": "Y", "kind": "measure", "table": "Sales", "name": "Total"}]);
+    let s = fluent2_snap(&th, json!([wf]), true);
+    let runs = texts(&s);
+    let ticks: Vec<&str> = runs
+        .iter()
+        .filter(|r| r.text.chars().all(|c| c.is_ascii_digit() || c == ','))
+        .map(|r| r.text.as_str())
+        .collect();
+    assert!(!ticks.is_empty() && !ticks.contains(&"0"), "{ticks:?}");
+}
+
+/// A waterfall breakdown with 35° labels moves its plot right when its first label does not fit,
+/// to 45 px past the plot box's left edge unless its value axis takes more, and cuts that label to the room
+/// left of its bar, as Power BI Desktop 2.161.732.0 drew 24 waterfalls 480 to 720 px wide
+/// (rendertest.json `fluent2_layout.waterfall_labels.first_turned`). The labels are measured in
+/// BIcraft's own font, so the test reads the room Desktop's rule gives, not Desktop's texts.
+#[test]
+fn a_waterfall_moves_its_plot_for_its_first_turned_label() {
+    let (_, th) = fluent2_rec();
+    let ft = &fluent2_layout()["waterfall_labels"]["first_turned"];
+    let regions: Vec<&str> = ft["regions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let cats: Vec<&str> = ft["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    // the plot box starts this far into the visual (its padding)
+    let pad = 16.23f32;
+    let cos = 35f32.to_radians().cos();
+    let (mut differ, mut shifted) = (Vec::new(), 0);
+    for case in ft["cases"].as_array().unwrap() {
+        let key = &case["key"];
+        let f = |k: &str| case[k].as_f64().unwrap() as f32;
+        let scale = case["scale"].as_f64().unwrap();
+        let first = case["first"].as_str().unwrap();
+        let mut rows = Vec::new();
+        for (r, amounts) in ft["amounts"].as_array().unwrap().iter().enumerate() {
+            let region = if r == 0 { first } else { regions[r - 1] };
+            for (k, a) in amounts.as_array().unwrap().iter().enumerate() {
+                rows.push(json!([region, cats[k], a.as_f64().unwrap() * scale]));
+            }
+        }
+        let d = data(
+            json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                   {"name": "Category", "role": "Breakdown", "kind": "column", "data_type": "string"},
+                   {"name": "Total", "role": "Y", "kind": "measure"}]),
+            Value::Array(rows),
+        );
+        let mut wf = vis("wf", "waterfallChart", 0.0, f("width") as f64, d);
+        wf["height"] = json!(330);
+        wf["fields"] = json!([{"role": "Category", "kind": "column", "table": "Sales", "name": "Region"},
+                              {"role": "Breakdown", "kind": "column", "table": "Sales", "name": "Category"},
+                              {"role": "Y", "kind": "measure", "table": "Sales", "name": "Total"}]);
+        let mut s = fluent2_snap(&th, json!([wf]), true);
+        s["report"]["pages"][0]["width"] = json!(1280);
+        let bar = selects(&render_hits(&s), "wf")
+            .iter()
+            .map(|(h, _)| h.shape.bounds().0)
+            .fold(f32::INFINITY, f32::min);
+        let Some(label) = texts(&s).into_iter().find(|r| (r.rotate + 35.0).abs() < 0.1) else {
+            differ.push(format!("{key}: no turned label"));
+            continue;
+        };
+        // Desktop's room for the label's run across: its bar's centre less 9.06 px from the box
+        let room = (f("bar_left") + f("bar") / 2.0 - 9.06) / cos;
+        // a label cut as Desktop's was, to about the same room; one whole in BIcraft's font fits
+        // that room
+        let cut = case["label"].as_str().unwrap().ends_with('…');
+        let fits = label.w <= room + 1.0;
+        let ok = if label.text.ends_with('…') {
+            cut && fits && label.w > room - 14.0
+        } else {
+            label.text == first && fits
+        };
+        if !ok {
+            differ.push(format!(
+                "{key}: first label {:?} {} px wide for {room} px, Desktop's {}",
+                label.text, label.w, case["label"]
+            ));
+        }
+        // a cut label's plot moved as Desktop's did
+        if cut && f("plot_left") == 45.0 {
+            shifted += 1;
+            let at = pad + f("bar_left");
+            if (bar - at).abs() >= 1.5 {
+                differ.push(format!("{key}: first bar at {bar}, Desktop's at {at}"));
+            }
+        }
+    }
+    assert!(shifted >= 15, "{shifted}");
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+/// A waterfall whose steps scroll draws Desktop 2.161.732.0's scroll bar under Fluent 2
+/// (rendertest.json `fluent2_layout.waterfall_labels`): 8 px thick, its track and thumb at
+/// Desktop's colours and opacities.
+#[test]
+fn a_waterfall_breakdown_scrolls_over_desktops_bar() {
+    let (_, th) = fluent2_rec();
+    let wl = &fluent2_layout()["waterfall_labels"];
+    let px = wl["scroll_bar_px"].as_f64().unwrap() as f32;
+    // a colour at its opacity over white, and the thumb over the track
+    let over = |c: &Value, under: [f32; 3]| -> [f32; 3] {
+        let rgb = Rgb::parse(c["color"].as_str().unwrap()).unwrap();
+        let a = c["opacity"].as_f64().unwrap() as f32;
+        let ch = [rgb.0, rgb.1, rgb.2];
+        [0, 1, 2].map(|i| ch[i] as f32 * a + under[i] * (1.0 - a))
+    };
+    let track = over(&wl["scroll_track"], [255.0; 3]);
+    let thumb = over(&wl["scroll_thumb"], track);
+    let d = data(
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Product", "role": "Breakdown", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Y", "kind": "measure"}]),
+        wave_breakdown_rows(),
     );
-    assert!(north < south && south < total);
+    let mut wf = vis("wf", "waterfallChart", 0.0, 400.0, d);
+    wf["height"] = json!(330);
+    wf["fields"] = json!([{"role": "Category", "kind": "column", "table": "Sales", "name": "Region"},
+                          {"role": "Breakdown", "kind": "column", "table": "Sales", "name": "Product"},
+                          {"role": "Y", "kind": "measure", "table": "Sales", "name": "Total"}]);
+    let s = fluent2_snap(&th, json!([wf]), true);
+    let fonts = FontBook::bundled_only();
+    let o = RenderOptions { scale: 4.0, ..opts() };
+    let img = render_page(&s, 0, &HashMap::<String, Vec<u8>>::new(), &fonts, &o).unwrap();
+    let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+    // the longest run of one pixel column drawn in `want`, in report pixels (a gridline may
+    // take the track's grey too)
+    let rows = |x: f32, want: [f32; 3]| -> f32 {
+        let (mut run, mut best) = (0u32, 0u32);
+        for y in 0..pm.height() {
+            let p = pm.pixel((x * img.scale) as u32, y).unwrap();
+            let hit = [p.red(), p.green(), p.blue()]
+                .iter()
+                .zip(want)
+                .all(|(c, w)| (*c as f32 - w).abs() < 2.0);
+            run = if hit { run + 1 } else { 0 };
+            best = best.max(run);
+        }
+        best as f32 / img.scale
+    };
+    // the thumb near the plot's left, the bare track at its right end
+    for (x, want, what) in [(120.0, thumb, "thumb"), (380.0, track, "track")] {
+        let h = rows(x, want);
+        assert!((h - px).abs() <= 0.3, "{what}: {h} px for {px}");
+    }
+}
+
+/// The `scroll_view` region of visual `name` drawn with the reader's first item `first`, and
+/// the texts drawn.
+fn scrolled_view(page: &Value, name: &str, first: Option<usize>) -> (Value, Vec<String>) {
+    let o = RenderOptions {
+        text_dump: true,
+        hits: true,
+        scroll: first
+            .map(|f| HashMap::from([(name.to_string(), f)]))
+            .unwrap_or_default(),
+        ..opts()
+    };
+    let img = render_page(
+        page,
+        0,
+        &HashMap::<String, Vec<u8>>::new(),
+        &FontBook::bundled_only(),
+        &o,
+    )
+    .unwrap();
+    let view = img.hits.iter().find_map(|h| match &h.action {
+        hits::HitAction::Menu(m) if m["kind"] == "scroll_view" && h.visual == name => Some(m.clone()),
+        _ => None,
+    });
+    let text: Vec<String> = img.texts.into_iter().map(|r| r.text).collect();
+    (view.unwrap_or(Value::Null), text)
+}
+
+#[test]
+fn a_scrolled_chart_draws_its_categories_from_the_readers_category() {
+    // #35: 60 categories in a 300 px column, bar or combo chart scroll (lines and areas fit
+    // every category); the reader's first category (`RenderOptions::scroll`) is the first one
+    // drawn, the thumb moves along, a bar chart's bar runs down and the others' sideways, and
+    // one past the end shows the last categories
+    let rows = Value::Array(
+        (0..60)
+            .map(|i| json!([format!("C{i:02}"), 10 + i, 70 - i]))
+            .collect(),
+    );
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"},
+                      {"name": "Cost", "role": "Y2", "kind": "measure"}]);
+    for ty in [
+        "clusteredColumnChart",
+        "clusteredBarChart",
+        "lineClusteredColumnComboChart",
+    ] {
+        let mut v = vis("c", ty, 10.0, 300.0, data(cols.clone(), rows.clone()));
+        v["format"] = json!({"legend": {"show": false}});
+        let page = snap(json!([v]));
+        let (view, text) = scrolled_view(&page, "c", None);
+        assert_eq!(view["first"], 0, "{ty}: {view}");
+        assert_eq!(view["across"], ty != "clusteredBarChart", "{ty}");
+        assert!(text.contains(&"C00".into()), "{ty}: {text:?}");
+        let (moved, text) = scrolled_view(&page, "c", Some(20));
+        assert_eq!(moved["first"], 20, "{ty}: {moved}");
+        assert!(
+            text.contains(&"C20".into()) && !text.contains(&"C00".into()),
+            "{ty}: {text:?}"
+        );
+        assert!(
+            moved["thumb_at"].as_f64() > view["thumb_at"].as_f64(),
+            "{ty}: {moved}"
+        );
+        // the last category the chart reads (a bar chart reads 40)
+        let last = format!("C{:02}", view["count"].as_u64().unwrap_or(0).saturating_sub(1));
+        let (end, text) = scrolled_view(&page, "c", Some(1000));
+        assert!(text.contains(&last), "{ty}: {last} {text:?}");
+        assert!(
+            end["thumb_at"].as_f64() > moved["thumb_at"].as_f64(),
+            "{ty}: {end}"
+        );
+    }
+}
+
+#[test]
+fn a_chart_scrolls_through_every_category_the_snapshot_holds() {
+    // #35: 300 categories (more than a bar chart read before, 40, a column chart 60, a combo
+    // 400 would hold): the scroll range is every category given and the last one is reached
+    let rows = Value::Array(
+        (0..300)
+            .map(|i| json!([format!("C{i:03}"), 10 + i, 400 - i]))
+            .collect(),
+    );
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"},
+                      {"name": "Cost", "role": "Y2", "kind": "measure"}]);
+    for ty in [
+        "clusteredColumnChart",
+        "clusteredBarChart",
+        "lineClusteredColumnComboChart",
+    ] {
+        let mut v = vis("c", ty, 10.0, 300.0, data(cols.clone(), rows.clone()));
+        v["format"] = json!({"legend": {"show": false}});
+        let page = snap(json!([v]));
+        let (view, _) = scrolled_view(&page, "c", None);
+        assert_eq!(view["count"], 300, "{ty}: {view}");
+        let (_, text) = scrolled_view(&page, "c", Some(1000));
+        assert!(text.contains(&"C299".into()), "{ty}: {text:?}");
+    }
+    // a waterfall's breakdown steps reach the last of 100 categories (it read 60)
+    let d = data(
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Product", "role": "Breakdown", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Y", "kind": "measure"}]),
+        Value::Array(
+            (0..100)
+                .map(|i| json!([format!("C{i:03}"), "P", 10 + i]))
+                .collect(),
+        ),
+    );
+    let mut wf = vis("wf", "waterfallChart", 0.0, 400.0, d);
+    wf["fields"] = json!([{"role": "Category", "kind": "column", "table": "Sales", "name": "Region"},
+                          {"role": "Breakdown", "kind": "column", "table": "Sales", "name": "Product"},
+                          {"role": "Y", "kind": "measure", "table": "Sales", "name": "Total"}]);
+    let (_, text) = scrolled_view(&snap(json!([wf])), "wf", Some(10_000));
+    assert!(text.contains(&"C099".into()), "{text:?}");
+}
+
+#[test]
+fn a_scrolled_waterfall_draws_its_steps_from_the_readers_step() {
+    // #35: a breakdown's steps scroll, classic and Fluent 2: the reader's first step is the
+    // first one drawn and the thumb moves along
+    let (_, th) = fluent2_rec();
+    let d = data(
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Product", "role": "Breakdown", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Y", "kind": "measure"}]),
+        wave_breakdown_rows(),
+    );
+    let mut wf = vis("wf", "waterfallChart", 0.0, 400.0, d);
+    wf["height"] = json!(330);
+    wf["fields"] = json!([{"role": "Category", "kind": "column", "table": "Sales", "name": "Region"},
+                          {"role": "Breakdown", "kind": "column", "table": "Sales", "name": "Product"},
+                          {"role": "Y", "kind": "measure", "table": "Sales", "name": "Total"}]);
+    for fluent2 in [false, true] {
+        let page = fluent2_snap(&th, json!([wf.clone()]), fluent2);
+        let (view, text) = scrolled_view(&page, "wf", None);
+        assert_eq!(view["first"], 0, "{fluent2}: {view}");
+        assert_eq!(view["across"], true);
+        let (moved, scrolled) = scrolled_view(&page, "wf", Some(6));
+        assert_eq!(moved["first"], 6, "{fluent2}: {moved}");
+        assert!(
+            moved["thumb_at"].as_f64() > view["thumb_at"].as_f64(),
+            "{fluent2}: {moved}"
+        );
+        // the first steps' labels are gone, later ones drawn
+        assert!(
+            text.iter().any(|t| !scrolled.contains(t)) && scrolled.iter().any(|t| !text.contains(t)),
+            "{fluent2}: {text:?} {scrolled:?}"
+        );
+    }
+}
+
+#[test]
+fn a_scrolled_multi_row_card_draws_its_cards_from_the_readers_card() {
+    // #35: classic and Fluent 2, 40 cards in 200 px: the reader's first card
+    // (`RenderOptions::scroll`) is the first one drawn and its region says so; one past the end
+    // shows the last cards
+    let cards = data(
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Values", "kind": "measure"}]),
+        Value::Array((0..40).map(|i| json!([format!("C{i:02}"), i])).collect()),
+    );
+    for theme in [Value::Null, json!({"name": "F", "fluent2": true})] {
+        let mut page = snap(json!([vis("mr", "multiRowCard", 10.0, 300.0, cards.clone())]));
+        page["report"]["theme"] = theme.clone();
+        let draw = |first: Option<usize>| {
+            let o = RenderOptions {
+                text_dump: true,
+                hits: true,
+                scroll: first
+                    .map(|f| HashMap::from([("mr".to_string(), f)]))
+                    .unwrap_or_default(),
+                ..opts()
+            };
+            let img = render_page(
+                &page,
+                0,
+                &HashMap::<String, Vec<u8>>::new(),
+                &FontBook::bundled_only(),
+                &o,
+            )
+            .unwrap();
+            let view = img.hits.iter().find_map(|h| match &h.action {
+                hits::HitAction::Menu(m) if m["kind"] == "scroll_view" => Some(m.clone()),
+                _ => None,
+            });
+            let text: Vec<String> = img.texts.into_iter().map(|r| r.text).collect();
+            (view.unwrap_or(Value::Null), text)
+        };
+        let (view, text) = draw(None);
+        assert!(text.contains(&"C00".into()), "{theme}: {text:?}");
+        assert_eq!(
+            (view["first"].clone(), view["count"].clone()),
+            (json!(0), json!(40)),
+            "{theme}"
+        );
+        let (scrolled, text) = draw(Some(10));
+        assert!(
+            text.contains(&"C10".into()) && !text.contains(&"C09".into()),
+            "{theme}: {text:?}"
+        );
+        assert_eq!(scrolled["first"], 10, "{theme}");
+        assert!(
+            scrolled["thumb_at"].as_f64() > view["thumb_at"].as_f64(),
+            "{theme}: {scrolled}"
+        );
+        let (_, text) = draw(Some(1000));
+        assert!(text.contains(&"C39".into()), "{theme}: {text:?}");
+    }
+}
+
+#[test]
+fn a_classic_slicers_tiles_past_its_width_scroll_sideways() {
+    // #35: 30 tiles in a 400 px horizontal slicer: a bar under them runs sideways, the reader's
+    // first tile (`RenderOptions::scroll`) is the first one drawn, the thumb moves
+    // along, and a tile past the end shows the last tiles
+    let rows = Value::Array((0..30).map(|i| json!([format!("T{i:02}")])).collect());
+    let d = data(
+        json!([{"name": "Region", "role": "Values", "kind": "column", "data_type": "string"}]),
+        rows,
+    );
+    let mut s = vis("s", "slicer", 10.0, 400.0, d);
+    s["height"] = json!(80);
+    s["slicer"] = json!({"mode": "tile"});
+    let page = snap(json!([s]));
+    let (view, text) = scrolled_view(&page, "s", None);
+    assert_eq!(view["first"], 0, "{view}");
+    assert_eq!(view["across"], true, "{view}");
+    assert_eq!(view["count"], 30, "{view}");
+    assert!(
+        text.contains(&"T00".into()) && !text.contains(&"T20".into()),
+        "{text:?}"
+    );
+    let (moved, text) = scrolled_view(&page, "s", Some(10));
+    assert_eq!(moved["first"], 10, "{moved}");
+    assert!(
+        text.contains(&"T10".into()) && !text.contains(&"T00".into()),
+        "{text:?}"
+    );
+    assert!(moved["thumb_at"].as_f64() > view["thumb_at"].as_f64(), "{moved}");
+    let (end, text) = scrolled_view(&page, "s", Some(1000));
+    assert!(text.contains(&"T29".into()), "{text:?}");
+    assert!(end["thumb_at"].as_f64() > moved["thumb_at"].as_f64(), "{end}");
 }
 
 #[test]
@@ -4635,4 +5464,1177 @@ fn a_gauges_maximum_beside_its_end_stays_whole() {
     let runs = texts(&s);
     let max = runs.iter().find(|r| r.text == "100.0%").unwrap();
     assert!(max.x + max.w <= 460.0 && !max.clipped, "{max:?}");
+}
+
+/// What Power BI Desktop 2.161.732.0 drew of the render test report's layout under the Fluent 2
+/// base theme (tests/desktop/rendertest.json `fluent2_layout`, docs/render.md).
+fn fluent2_layout() -> Value {
+    rendertest_rec()["fluent2_layout"].clone()
+}
+
+/// Columns and bars under Fluent 2 take Desktop's measured bar width and category step: on 3,
+/// 5 and 6 categories and plots from 229 to 1,169 px, columns, bars, a combo's and a
+/// waterfall's.
+#[test]
+fn fluent2_bars_take_desktops_width_and_step() {
+    let bars = &fluent2_layout()["bars"];
+    let inner = bars["inner"].as_f64().unwrap() as f32;
+    for case in bars["cases"].as_array().unwrap() {
+        let n = case["n"].as_u64().unwrap() as usize;
+        let plot = case["plot"].as_f64().unwrap() as f32;
+        let b = crate::axes::Bands::laid(n, plot, inner, crate::axes::MIN_CATEGORY, true);
+        let (bar, step) = (
+            case["bar"].as_f64().unwrap() as f32,
+            case["step"].as_f64().unwrap() as f32,
+        );
+        assert!((b.bar - bar).abs() < 0.5, "{case}: bar {}", b.bar);
+        assert!((b.step - step).abs() < 0.5, "{case}: step {}", b.step);
+        // the label at the band's centre, the bar left aligned in the band
+        assert!(b.mid(0) - b.x(0) >= b.bar / 2.0, "{case}");
+    }
+}
+
+/// The base theme's category gap (half the band) reaches the drawing through the format:
+/// clustered series under Fluent 2 are parted by a tenth of a bar, as Desktop drew them, and
+/// touch in the classic look.
+#[test]
+fn fluent2_clustered_bars_are_parted_by_desktops_gap() {
+    let (_, mut th) = fluent2_rec();
+    let gap = fluent2_layout()["bars"]["series_gap"].as_f64().unwrap() as f32;
+    th["fills"] = json!(["#000000", "#660000"]);
+    let fills: Vec<Rgb> = th["fills"].as_array().unwrap().iter().map(rec_color).collect();
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"},
+                      {"name": "Cost", "role": "Y", "kind": "measure"}]);
+    let rows = json!([
+        ["a", 323, 411],
+        ["b", 407, 353],
+        ["c", 380, 300],
+        ["d", 300, 390],
+        ["e", 350, 350],
+        ["f", 330, 410]
+    ]);
+    for fluent2 in [true, false] {
+        let s = fluent2_snap(
+            &th,
+            json!([{"name": "c", "type": "clusteredColumnChart", "x": 0, "y": 0, "width": 600, "height": 330,
+                "format": {"title": {"show": false}, "x_axis": {"inner_padding": 50}},
+                "data": data(cols.clone(), rows.clone())}]),
+            fluent2,
+        );
+        let meet = segment_meetings(&render(&s), &fills, false);
+        assert!(meet.len() > 20, "{meet:?}");
+        let parted = meet.iter().filter(|l| **l > 0.1).count();
+        assert_eq!(
+            parted == meet.len(),
+            fluent2,
+            "fluent2 {fluent2} (gap {gap}): {meet:?}"
+        );
+        assert_eq!(parted == 0, !fluent2, "fluent2 {fluent2}: {meet:?}");
+    }
+}
+
+/// A donut under Fluent 2 writes the total of its values in its hole, as Desktop did ("910K",
+/// 28 px semibold in the foreground); the classic look writes none.
+#[test]
+fn a_fluent2_donut_writes_its_total_in_the_hole() {
+    let (_, th) = fluent2_rec();
+    let d = &fluent2_layout()["donut"];
+    let cols = json!([{"name": "Category", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"}]);
+    let rows = json!([
+        ["Accessories", 411349.0],
+        ["Bikes", 195349.0],
+        ["Clothing", 303349.0]
+    ]);
+    for fluent2 in [true, false] {
+        let s = fluent2_snap(
+            &th,
+            json!([{"name": "d", "type": "donutChart", "x": 0, "y": 0, "width": 400, "height": 330,
+                "format": {"title": {"show": false}, "pie": {"inner_radius": 80}},
+                "data": data(cols.clone(), rows.clone())}]),
+            fluent2,
+        );
+        let runs = texts(&s);
+        let total = runs.iter().find(|r| r.text == d["total_text"]);
+        assert_eq!(total.is_some(), fluent2, "fluent2 {fluent2}: {runs:?}");
+        if let Some(t) = total {
+            assert_eq!(t.size, d["total_px"].as_f64().unwrap() as f32, "{t:?}");
+            assert_eq!(u64::from(t.weight), d["total_weight"].as_u64().unwrap(), "{t:?}");
+            assert_eq!(t.color, rec_color(&d["total_color"]), "{t:?}");
+        }
+    }
+}
+
+/// Fluent 2 pie and donut labels as Desktop 2.161.732.0 drew them on the render test report's
+/// pies: 9.5 pt, percentages with up to two decimals ("(45.2%)"), wrapped or moved so that none is
+/// cut by the visual's edge beside a legend at the right ("(26.51%)" was cut before).
+#[test]
+fn fluent2_pie_labels_take_desktops_size_and_stay_whole() {
+    let (_, th) = fluent2_rec();
+    let pl = &fluent2_layout()["pie_labels"];
+    let px = pl["font_px"].as_f64().unwrap() as f32;
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"}]);
+    let regions = json!([
+        ["Central", 65160.0],
+        ["East", 181600.0],
+        ["North", 299600.0],
+        ["South", 241300.0],
+        ["West", 122400.0]
+    ]);
+    let categories = json!([
+        ["Accessories", 411349.0],
+        ["Bikes", 195349.0],
+        ["Clothing", 303349.0]
+    ]);
+    // fields, so that the automatic title and subtitle ("Total", "by Region") take their room
+    let fields = json!([{"role": "Category", "kind": "column", "table": "Sales", "name": "Region"},
+                        {"role": "Y", "kind": "measure", "table": "Sales", "name": "Total"}]);
+    let visual = |name: &str, ty: &str, x: i64, rows: &Value| {
+        json!({"name": name, "type": ty, "x": x, "y": 0, "width": 400, "height": 330, "fields": fields,
+            "format": {"legend": {"show": true, "position": "Right"},
+                       "labels": {"label_style": "Data value, percent of total"}},
+            "data": data(cols.clone(), rows.clone())})
+    };
+    let s = fluent2_snap(
+        &th,
+        json!([
+            visual("p", "pieChart", 0, &regions),
+            visual("d", "donutChart", 420, &categories)
+        ]),
+        true,
+    );
+    let runs = texts(&s);
+    let labels: Vec<_> = runs
+        .iter()
+        .filter(|r| r.text.contains('K') || r.text.contains('%'))
+        .collect();
+    // the donut's total is the only larger text
+    let labels: Vec<_> = labels.into_iter().filter(|r| r.size < 20.0).collect();
+    assert!(labels.len() >= 8, "{runs:?}");
+    for r in &labels {
+        assert!((r.size - px).abs() < 0.01, "{r:?}");
+        assert!(!r.clipped && !r.text.contains('…'), "{r:?}");
+    }
+    assert!(labels.iter().any(|r| r.text.contains("(45.2%)")), "{labels:?}");
+    assert!(labels.iter().any(|r| r.text.contains("(26.51%)")), "{labels:?}");
+}
+
+/// A legend at the left or the right is a column of items one line and 8 px apart, as Desktop
+/// drew it (12 px items 24 px apart on a column chart), its title first: at a top legend's row
+/// for a chart, centred on a pie; the plot keeps the rest of the width.
+#[test]
+fn side_legends_are_columns_as_desktop_draws_them() {
+    let (_, th) = fluent2_rec();
+    let lg = &fluent2_layout()["legends"];
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Category", "role": "Series", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"}]);
+    let rows = json!([
+        ["East", "Bikes", 10],
+        ["East", "Clothing", 20],
+        ["East", "Gloves", 5],
+        ["West", "Bikes", 12],
+        ["West", "Clothing", 8],
+        ["West", "Gloves", 9]
+    ]);
+    let names = ["Bikes", "Clothing", "Gloves"];
+    let snap = |side: &str| {
+        fluent2_snap(
+            &th,
+            json!([{"name": "c", "type": "columnChart", "x": 0, "y": 0, "width": 400, "height": 330,
+                "format": {"title": {"show": false}, "legend": {"show": true, "position": side}},
+                "data": data(cols.clone(), rows.clone())}]),
+            true,
+        )
+    };
+    // a top legend's row: a side column starts at its height
+    let top = texts(&snap("Top"));
+    let top_y = top.iter().find(|r| r.text == "Bikes").unwrap().y;
+    for side in ["Left", "Right"] {
+        let runs = texts(&snap(side));
+        let items: Vec<_> = names
+            .iter()
+            .map(|n| runs.iter().find(|r| r.text == *n).unwrap())
+            .collect();
+        let pitch = lg["chart"]["pitch"].as_f64().unwrap() as f32;
+        for w in items.windows(2) {
+            assert!((w[0].x - w[1].x).abs() < 0.5, "{side}: one column {items:?}");
+            let dy = (w[1].y + w[1].h / 2.0) - (w[0].y + w[0].h / 2.0);
+            assert!((dy - pitch).abs() < 1.0, "{side}: {dy} apart");
+        }
+        let east = runs.iter().find(|r| r.text == "East").unwrap();
+        if side == "Left" {
+            assert!(
+                items[0].x < 30.0 && east.x > items[1].x + items[1].w,
+                "{side}: {items:?} {east:?}"
+            );
+        } else {
+            assert!(
+                items[0].x > 300.0 && east.x + east.w < items[0].x,
+                "{side}: {items:?} {east:?}"
+            );
+        }
+        // the legend's title heads the column, at the top row's height, its items below
+        let head = runs
+            .iter()
+            .find(|r| r.text == "Category" && r.x + 13.0 > items[0].x && r.x < items[0].x)
+            .unwrap();
+        assert!((head.y - top_y).abs() < 1.5, "{side}: at {top_y} {head:?}");
+        assert!(
+            (items[0].y - head.y - pitch).abs() < 1.0,
+            "{side}: {head:?} {items:?}"
+        );
+    }
+    // a pie's legend at the right: centred on its height, in the legend's own text size
+    let pie = fluent2_snap(
+        &th,
+        json!([{"name": "p", "type": "pieChart", "x": 0, "y": 0, "width": 400, "height": 330,
+            "format": {"title": {"show": false}, "legend": {"show": true, "position": "Right", "font_size": 10.5}},
+            "data": data(json!([{"name": "Category", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Total", "role": "Y", "kind": "measure"}]),
+                         json!([["Bikes", 10], ["Clothing", 20], ["Gloves", 5]]))}]),
+        true,
+    );
+    let runs = texts(&pie);
+    let items: Vec<_> = names
+        .iter()
+        .map(|n| runs.iter().find(|r| r.text == *n && r.x > 250.0).unwrap())
+        .collect();
+    let px = lg["pie"]["text_px"].as_f64().unwrap() as f32;
+    assert!(items.iter().all(|r| (r.size - px).abs() < 0.01), "{items:?}");
+    // the column, its title first, centred on the visual's height
+    let head = runs.iter().find(|r| r.text == "Category" && r.x > 250.0).unwrap();
+    let mid = (head.y + items[2].y + items[2].h) / 2.0;
+    assert!((mid - 165.0).abs() < 6.0, "centred: {mid} {head:?} {items:?}");
+    let pitch = lg["pie"]["pitch"].as_f64().unwrap() as f32;
+    assert!((items[1].y - items[0].y - pitch).abs() < 1.0, "{items:?}");
+}
+
+/// A KPI under Fluent 2 writes its value 28 px semibold and its goal and distance 16.8 px
+/// regular, as Desktop did; other looks keep their own sizes.
+#[test]
+fn a_fluent2_kpi_takes_desktops_value_and_goal_sizes() {
+    let (_, th) = fluent2_rec();
+    let k = &fluent2_layout()["kpi"];
+    let kpi = json!([{"name": "k", "type": "kpi", "x": 0, "y": 0, "width": 440, "height": 250,
+        "fields": [{"role": "Indicator", "kind": "measure", "table": "Sales", "name": "Total"},
+                   {"role": "TrendLine", "kind": "column", "table": "Sales", "name": "Month"},
+                   {"role": "Goal", "kind": "measure", "table": "Sales", "name": "Goal"}],
+        "data": data(json!([{"name": "Month", "role": "TrendLine", "kind": "column", "data_type": "string"},
+                            {"name": "Total", "role": "Indicator", "kind": "measure"},
+                            {"name": "Goal", "role": "Goal", "kind": "measure"}]),
+                     json!([["a", 70000.0, 70000.0], ["b", 78273.69, 74360.0]]))}]);
+    for fluent2 in [true, false] {
+        let runs = texts(&fluent2_snap(&th, kpi.clone(), fluent2));
+        let value = runs.iter().find(|r| r.text.starts_with("78")).unwrap();
+        let goal = runs.iter().find(|r| r.text.starts_with("Goal")).unwrap();
+        let want = (
+            k["value_px"].as_f64().unwrap() as f32,
+            k["goal_px"].as_f64().unwrap() as f32,
+            k["goal_weight"].as_u64().unwrap() as u16,
+        );
+        assert_eq!(
+            (value.size, goal.size, goal.weight) == want,
+            fluent2,
+            "fluent2 {fluent2}: {value:?} {goal:?}"
+        );
+        if fluent2 {
+            assert_eq!(u64::from(value.weight), k["value_weight"].as_u64().unwrap());
+            let dy = (goal.y + goal.h / 2.0) - (value.y + value.h / 2.0);
+            // measured to the pixel on three KPIs (the third reading)
+            let g = &fluent2_layout()["kpi_goal"];
+            let want = g["centre_dy"].as_f64().unwrap() as f32;
+            assert!((dy - want).abs() <= 0.5, "{dy} against {want}");
+        }
+    }
+}
+
+/// A KPI's title under Fluent 2 takes Desktop's 22 px line, so its body starts as high as
+/// Desktop's: a divider under the title marks the line's end. Other looks keep their own line.
+#[test]
+fn a_fluent2_kpi_title_takes_desktops_line() {
+    let (_, th) = fluent2_rec();
+    let g = &fluent2_layout()["kpi_goal"];
+    let num = |v: &Value| v.as_f64().unwrap() as f32;
+    let divider = Rgb(0x84, 0x84, 0x84);
+    let mut kpi = json!({"name": "k", "type": "kpi", "x": 0, "y": 0, "width": 440, "height": 250,
+        "fields": [{"role": "Indicator", "kind": "measure", "table": "Sales", "name": "Total"},
+                   {"role": "TrendLine", "kind": "column", "table": "Sales", "name": "Month"},
+                   {"role": "Goal", "kind": "measure", "table": "Sales", "name": "Goal"}],
+        "data": data(json!([{"name": "Month", "role": "TrendLine", "kind": "column", "data_type": "string"},
+                            {"name": "Total", "role": "Indicator", "kind": "measure"},
+                            {"name": "Goal", "role": "Goal", "kind": "measure"}]),
+                     json!([["a", 70000.0, 70000.0], ["b", 78273.69, 74360.0]]))});
+    kpi["format"] = json!({"title": {"show": true, "font_size": num(&g["title_px"]) * 0.75},
+        "subtitle": {"show": false}, "border": {"show": false},
+        "divider": {"show": true, "color": "#848484", "width": 1}});
+    for fluent2 in [true, false] {
+        let s = fluent2_snap(&th, json!([kpi.clone()]), fluent2);
+        let title = texts(&s)
+            .into_iter()
+            .find(|r| r.text.starts_with("Total"))
+            .unwrap();
+        assert_eq!(title.size, num(&g["title_px"]), "fluent2 {fluent2}");
+        let pm = tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap();
+        let row = (0..pm.height()).find(|y| {
+            let p = pm.pixel(220, *y).unwrap();
+            Rgb(p.red(), p.green(), p.blue()) == divider
+        });
+        let line = row.map(|y| y as f32);
+        assert_eq!(
+            line == Some(num(&g["title_line"])),
+            fluent2,
+            "fluent2 {fluent2}: the divider at {line:?}"
+        );
+    }
+    // the other measured sizes (12 to 32 px): the divider's centre half a pixel under the line
+    // Desktop drew, by the ink of a pixel column clear of the title's text
+    for pair in g["title_lines"].as_array().unwrap() {
+        let (px, want) = (num(&pair[0]), num(&pair[1]));
+        kpi["format"]["title"]["font_size"] = json!(px * 0.75);
+        let s = fluent2_snap(&th, json!([kpi.clone()]), true);
+        let pm = tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap();
+        let (mut ink, mut at) = (0.0f32, 0.0f32);
+        for y in 0..(want as u32 + 6) {
+            let p = pm.pixel(430, y).unwrap();
+            let dark = 255.0 - (f32::from(p.red()) + f32::from(p.green()) + f32::from(p.blue())) / 3.0;
+            ink += dark;
+            at += dark * (y as f32 + 0.5);
+        }
+        let centre = at / ink.max(1.0);
+        assert!(
+            (centre - (want + 0.5)).abs() < 0.25,
+            "{px} px title: the divider's centre at {centre}, Desktop's line {want}"
+        );
+    }
+}
+
+/// Under Fluent 2 a lone area is filled with its line's colour at Desktop's 40 % (#A0D1FF over
+/// white for #118DFF), and a text box's text without a set size is Desktop's 14 px
+/// (rendertest.json `fluent2_layout.fluent2_details`); the classic look keeps its own.
+#[test]
+fn fluent2_areas_and_text_boxes_take_desktops_defaults() {
+    let (_, th) = fluent2_rec();
+    let fd = &fluent2_layout()["fluent2_details"];
+    let d = data(
+        json!([{"name": "Month", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Y", "kind": "measure"}]),
+        json!([["a", 2.0], ["b", 10.0], ["c", 8.0], ["d", 9.0]]),
+    );
+    let mut area = vis("ar", "areaChart", 0.0, 400.0, d);
+    area["height"] = json!(300);
+    area["fields"] = json!([{"role": "Category", "kind": "column", "table": "Sales", "name": "Month"},
+                            {"role": "Y", "kind": "measure", "table": "Sales", "name": "Total"}]);
+    area["format"] = json!({"title": {"show": false}, "legend": {"show": false}});
+    let tb = json!({"name": "tx", "type": "textbox", "x": 420, "y": 10, "width": 200, "height": 80,
+                    "text": {"paragraphs": [{"runs": [{"text": "Plain text box"}]}]}});
+    let want = Rgb::from_value(&fd["area_fill_on_white"]).unwrap();
+    for fluent2 in [true, false] {
+        let s = fluent2_snap(&th, json!([area.clone(), tb.clone()]), fluent2);
+        // the area's fill: a large patch of the colour Desktop drew
+        let filled = count_color(&render(&s), want);
+        assert_eq!(
+            filled > 5000,
+            fluent2,
+            "fluent2 {fluent2}: {filled} px of {want:?}"
+        );
+        let run = texts(&s)
+            .into_iter()
+            .find(|r| r.text.starts_with("Plain"))
+            .unwrap();
+        let px = fd["text_box_px"].as_f64().unwrap() as f32;
+        assert_eq!(
+            (run.size - px).abs() < 0.01,
+            fluent2,
+            "fluent2 {fluent2}: {}",
+            run.size
+        );
+    }
+}
+
+/// A frameless visual (as the Fluent 2 base theme leaves the new card) of `ty` at the origin.
+fn frameless(ty: &str, w: f64, h: f64, cols: Value, rows: Value) -> Value {
+    json!({"name": "v", "type": ty, "x": 0, "y": 0, "width": w, "height": h,
+        "format": {"background": {"show": false}, "border": {"show": false},
+                   "padding": {"top": 0, "bottom": 0, "left": 0, "right": 0}},
+        "data": data(cols, rows)})
+}
+
+/// The new card under Fluent 2 lays its tiles as Desktop did on four sizes: in a row, whole
+/// pixels wide and 8 px apart, the label 17 px in from the tile's left and the label and value
+/// at Desktop's heights, sizes and colours; the classic look keeps its own tiles.
+#[test]
+fn a_fluent2_new_card_draws_desktops_tiles() {
+    let (_, th) = fluent2_rec();
+    let nc = &fluent2_layout()["new_card"];
+    let num = |v: &Value| v.as_f64().unwrap() as f32;
+    let names = ["Total", "Units", "Margin %"];
+    for case in nc["cases"].as_array().unwrap() {
+        let n = case["n"].as_u64().unwrap() as usize;
+        let cols: Vec<Value> = names
+            .iter()
+            .take(n)
+            .map(|m| json!({"name": m, "role": "Data", "kind": "measure"}))
+            .collect();
+        let row: Vec<Value> = (0..n).map(|k| json!(910000.0 + k as f64)).collect();
+        let v = frameless(
+            "cardVisual",
+            case["width"].as_f64().unwrap(),
+            case["height"].as_f64().unwrap(),
+            json!(cols),
+            json!([row]),
+        );
+        for fluent2 in [true, false] {
+            let runs = texts(&fluent2_snap(&th, json!([v.clone()]), fluent2));
+            let labels: Vec<_> = names
+                .iter()
+                .take(n)
+                .filter_map(|m| runs.iter().find(|r| r.text.starts_with(&m[..3])))
+                .collect();
+            let values: Vec<_> = runs.iter().filter(|r| r.text.starts_with("91")).collect();
+            let at_desktops = labels.len() == n
+                && values.len() == n
+                && labels.iter().zip(&values).enumerate().all(|(k, (l, v))| {
+                    let x = k as f32 * num(&case["step"]) + num(&nc["inset"]);
+                    // line-box centres (Desktop's boxes are 4/3 of the size tall)
+                    let mid = |r: &canvas::TextRun| r.y + r.h / 2.0;
+                    let at = |top: &str, px: &str| num(&case[top]) + num(&nc[px]) * 2.0 / 3.0;
+                    (l.x - x).abs() < 0.6
+                        && (mid(l) - at("label_top", "label_px")).abs() < 1.0
+                        && (mid(v) - at("value_top", "value_px")).abs() < 1.0
+                        && (l.size, v.size, v.weight) == (num(&nc["label_px"]), num(&nc["value_px"]), 600)
+                        && format!("#{:02X}{:02X}{:02X}", l.color.0, l.color.1, l.color.2)
+                            == nc["label_color"].as_str().unwrap()
+                });
+            assert_eq!(
+                at_desktops, fluent2,
+                "fluent2 {fluent2} {case}: {labels:?} {values:?}"
+            );
+        }
+    }
+}
+
+/// The multi-row card under Fluent 2 writes Desktop's text: titles 16 px regular in the first
+/// data colour, values and names 16.8 px, at Desktop's line pitch and card pitch, 12 px after
+/// the rule; the classic look keeps its own.
+#[test]
+fn a_fluent2_multi_row_card_takes_desktops_text() {
+    let (_, th) = fluent2_rec();
+    let m = &fluent2_layout()["multi_row_card"];
+    let num = |v: &Value| v.as_f64().unwrap() as f32;
+    let hex = |c: Rgb| format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2);
+    let v = frameless(
+        "multiRowCard",
+        600.0,
+        230.0,
+        json!([{"name": "Category", "role": "Values", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Values", "kind": "measure"},
+               {"name": "Units", "role": "Values", "kind": "measure"}]),
+        json!([["Accessories", 411349.0, 1710.0], ["Bikes", 195349.0, 1663.0]]),
+    );
+    for fluent2 in [true, false] {
+        let runs = texts(&fluent2_snap(&th, json!([v.clone()]), fluent2));
+        let find = |t: &str| runs.iter().find(|r| r.text == t).unwrap();
+        let (t1, t2) = (find("Accessories"), find("Bikes"));
+        let value = runs.iter().find(|r| r.text.starts_with("411")).unwrap();
+        let name = runs.iter().find(|r| r.text == "Total").unwrap();
+        let mid = |r: &canvas::TextRun| r.y + r.h / 2.0;
+        let as_desktop = (t1.size, t1.weight) == (num(&m["title_px"]), 400)
+            && hex(t1.color) == m["title_color"].as_str().unwrap()
+            && (value.size, name.size) == (num(&m["value_px"]), num(&m["name_px"]))
+            && hex(value.color) == m["value_color"].as_str().unwrap()
+            && hex(name.color) == m["name_color"].as_str().unwrap()
+            && (t1.x - num(&m["text_x"])).abs() < 0.6
+            && (value.x - t1.x).abs() < 0.6
+            && ((mid(t2) - mid(t1)) - num(&m["pitch"])).abs() < 0.6
+            // title centre to value centre: half the title line, the gap, half a line
+            && ((mid(value) - mid(t1)) - (num(&m["items_dy"]) + num(&m["line"]) / 2.0 - num(&m["title_line"]) / 2.0)).abs() < 0.6
+            && ((mid(name) - mid(value)) - num(&m["line"])).abs() < 0.6;
+        assert_eq!(
+            as_desktop, fluent2,
+            "fluent2 {fluent2}: {t1:?} {value:?} {name:?}"
+        );
+    }
+}
+
+/// Inside pie labels under Fluent 2 as Desktop drew them: two white lines at Desktop's pitch on a
+/// light half-transparent box, clear of each other; those with no room are left out ("inside") or
+/// drawn outside in the label colour ("prefer inside"). The classic look keeps its dark boxes.
+#[test]
+fn a_fluent2_pie_draws_desktops_inside_labels() {
+    let (_, th) = fluent2_rec();
+    let pi = &fluent2_layout()["pie_inside"];
+    let num = |v: &Value| v.as_f64().unwrap() as f32;
+    let hex = |c: Rgb| format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2);
+    let names = [
+        "Alder", "Birch", "Cedar", "Elm", "Fir", "Hazel", "Larch", "Maple", "Oak", "Pine",
+    ];
+    let rows: Vec<Value> = names
+        .iter()
+        .enumerate()
+        .map(|(k, n)| json!([n, 300000.0 - 30000.0 * k as f64 + 15000.0 * (k / 9) as f64]))
+        .collect();
+    let cols = json!([{"name": "Name", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Amt", "role": "Y", "kind": "measure"}]);
+    // the snapshot writes the position in lower case
+    for pos in ["inside", "preferinside"] {
+        let mut v = frameless("pieChart", 600.0, 300.0, cols.clone(), json!(rows));
+        v["format"]["title"] = json!({"show": false});
+        v["format"]["labels"] = json!({"position": pos});
+        for fluent2 in [true, false] {
+            let s = fluent2_snap(&th, json!([v.clone()]), fluent2);
+            let runs = texts(&s);
+            let pm = tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap();
+            let white: Vec<_> = runs.iter().filter(|r| hex(r.color) == pi["color"]).collect();
+            let mid = |r: &canvas::TextRun| r.y + r.h / 2.0;
+            let line = num(&pi["line"]);
+            // each label: its two lines at Desktop's pitch, on a box lighter than half its slice
+            let pairs: Vec<_> = white.chunks(2).collect();
+            let boxed = !pairs.is_empty()
+                && pairs.iter().all(|p| {
+                    let [a, b] = p else { return false };
+                    let top = mid(a) - line / 2.0 - num(&pi["pad_y"]) + 1.0;
+                    let x = (a.x + a.w / 2.0).round() as u32;
+                    let px = pm.pixel(x, top.round() as u32).unwrap();
+                    (mid(b) - mid(a) - line).abs() < 0.3
+                        && (a.size - num(&pi["font_px"])).abs() < 0.01
+                        && px.red().min(px.green()).min(px.blue()) >= 0x70
+                });
+            // the labels' blocks clear of each other
+            let clear = pairs.iter().enumerate().all(|(i, p)| {
+                pairs.iter().skip(i + 1).all(|q| {
+                    let (t0, t1) = (p[0].y, p[p.len() - 1].y + p[p.len() - 1].h);
+                    let (u0, u1) = (q[0].y, q[q.len() - 1].y + q[q.len() - 1].h);
+                    t1 <= u0 || u1 <= t0 || p[0].x + p[0].w <= q[0].x || q[0].x + q[0].w <= p[0].x
+                })
+            });
+            let outside = runs.iter().filter(|r| hex(r.color) == "#616161").count();
+            let as_desktop =
+                boxed && clear && pairs.len() < names.len() && (outside > 0) == (pos == "preferinside");
+            assert_eq!(
+                as_desktop,
+                fluent2,
+                "{pos} fluent2 {fluent2}: boxed {boxed} clear {clear} {} labels, {outside} outside: {runs:?}",
+                pairs.len()
+            );
+        }
+    }
+}
+
+/// A gauge under Fluent 2 writes its ends and target 16.8 px and its callout in the light face
+/// and the secondary text colour, as Desktop did; other looks keep their own.
+#[test]
+fn a_fluent2_gauge_takes_desktops_label_size_and_light_callout() {
+    let (_, th) = fluent2_rec();
+    let g = &fluent2_layout()["gauge"];
+    let gauge = json!([{"name": "g", "type": "gauge", "x": 0, "y": 0, "width": 440, "height": 250,
+        "format": {"gauge": {"min": 0, "max": 2000000, "target": 865000}},
+        "data": data(json!([{"name": "Total", "role": "Y", "kind": "measure"}]), json!([[910000.0]]))}]);
+    let hex = |c: Rgb| format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2);
+    for fluent2 in [true, false] {
+        let mut s = fluent2_snap(&th, gauge.clone(), fluent2);
+        // the base theme's secondary text class, as the engine writes it
+        s["report"]["theme"]["color_classes"] = json!({"foreground_neutral_secondary": g["label_color"]});
+        let runs = texts(&s);
+        let ends: Vec<_> = runs.iter().filter(|r| r.text == "0M" || r.text == "2M").collect();
+        let target = runs.iter().find(|r| r.text == "865K").unwrap();
+        let callout = runs.iter().find(|r| r.text.starts_with("910")).unwrap();
+        assert_eq!(ends.len(), 2, "{runs:?}");
+        let want_px = g["label_px"].as_f64().unwrap() as f32;
+        let sized = ends.iter().chain([&target]).all(|r| r.size == want_px);
+        let light = u64::from(callout.weight) == g["callout_weight"].as_u64().unwrap()
+            && hex(callout.color) == g["callout_color"].as_str().unwrap();
+        assert_eq!(
+            (sized, light),
+            (fluent2, fluent2),
+            "fluent2 {fluent2}: {ends:?} {target:?} {callout:?}"
+        );
+        if fluent2 {
+            assert!(
+                ends.iter()
+                    .all(|r| hex(r.color) == g["label_color"].as_str().unwrap())
+            );
+            assert!(runs.iter().all(|r| !r.clipped), "{runs:?}");
+        }
+    }
+}
+
+/// A treemap under Fluent 2 labels its tiles 14 px regular and draws its legend when shown.
+#[test]
+fn a_fluent2_treemap_takes_desktops_labels_and_legend() {
+    let (_, th) = fluent2_rec();
+    let t = &fluent2_layout()["treemap"];
+    let tm = json!([{"name": "t", "type": "treemap", "x": 0, "y": 0, "width": 400, "height": 330,
+        "format": {"title": {"show": false}, "legend": {"show": true, "position": "Bottom", "font_size": 10.5}},
+        "data": data(json!([{"name": "Region", "role": "Group", "kind": "column", "data_type": "string"},
+                            {"name": "Total", "role": "Values", "kind": "measure"}]),
+                     json!([["North", 300.0], ["South", 240.0], ["East", 180.0]]))}]);
+    for fluent2 in [true, false] {
+        let runs = texts(&fluent2_snap(&th, tm.clone(), fluent2));
+        let north: Vec<_> = runs.iter().filter(|r| r.text == "North").collect();
+        // the tile's label and the legend's item
+        assert_eq!(north.len(), 2, "{runs:?}");
+        let label = north.iter().min_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        assert_eq!(
+            label.size == t["label_px"].as_f64().unwrap() as f32
+                && u64::from(label.weight) == t["label_weight"].as_u64().unwrap(),
+            fluent2,
+            "fluent2 {fluent2}: {label:?}"
+        );
+    }
+}
+
+/// A title's divider under Fluent 2 runs across the whole visual in Desktop's colour.
+#[test]
+fn a_fluent2_divider_runs_across_the_visual() {
+    let (_, th) = fluent2_rec();
+    let d = &fluent2_layout()["divider"];
+    let c = rec_color(&d["color"]);
+    for fluent2 in [true, false] {
+        let s = fluent2_snap(
+            &th,
+            json!([{"name": "c", "type": "clusteredColumnChart", "x": 0, "y": 0, "width": 400, "height": 330,
+                "title": "Total",
+                "format": {"title": {"show": true}, "divider": {"show": true},
+                           "padding": {"left": 16, "right": 16, "top": 14, "bottom": 16}},
+                "data": cat_val()}]),
+            fluent2,
+        );
+        let pm = tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap();
+        // the divider's row: the row with the most pixels of its colour
+        let row = (0..120)
+            .max_by_key(|y| {
+                (0..400)
+                    .filter(|x| {
+                        let p = pm.pixel(*x, *y).unwrap();
+                        Rgb(p.red(), p.green(), p.blue()) == c
+                    })
+                    .count()
+            })
+            .unwrap();
+        let at = |x: u32| {
+            let p = pm.pixel(x, row).unwrap();
+            Rgb(p.red(), p.green(), p.blue()) == c
+        };
+        // inside the border's pixel and the padding on both sides
+        assert_eq!(at(4) && at(395), fluent2, "fluent2 {fluent2}, row {row}");
+    }
+}
+
+/// A log value axis ends at the end the report sets, its ticks the powers of ten inside, as
+/// Desktop drew an axis from 1,000 to 30,000.
+#[test]
+fn a_log_axis_ends_at_its_set_end() {
+    let a = &fluent2_layout()["axes"];
+    let ax = crate::data::Axis {
+        log: true,
+        min: a["log_min"].as_f64(),
+        max: a["log_max"].as_f64(),
+        ..crate::data::Axis::default()
+    };
+    let tk = crate::charts::value_scale(1000.0, 300_000.0, 5, Some(&ax));
+    assert!((tk.hi - a["log_max"].as_f64().unwrap()).abs() < 1e-6, "{tk:?}");
+    let want: Vec<f64> = a["log_ticks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    assert_eq!(tk.ticks.len(), want.len(), "{tk:?}");
+    for (t, w) in tk.ticks.iter().zip(&want) {
+        assert!((t - w).abs() < 1e-6, "{tk:?}");
+    }
+    assert!((tk.f(a["log_max"].as_f64().unwrap()) - 1.0).abs() < 1e-6);
+}
+
+/// With its value axis off, a chart under Fluent 2 draws no gridlines, as Desktop; the classic
+/// look keeps them.
+#[test]
+fn a_fluent2_chart_without_its_value_axis_draws_no_gridlines() {
+    let (_, th) = fluent2_rec();
+    // gridline pixels: red, or red blended over white where the line is thin
+    let reds = |img: &PageImage| {
+        let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+        pm.pixels()
+            .iter()
+            .filter(|p| p.red() > p.green().saturating_add(60) && p.red() > p.blue().saturating_add(60))
+            .count()
+    };
+    for (fluent2, show, want) in [(true, false, false), (true, true, true), (false, false, true)] {
+        let s = fluent2_snap(
+            &th,
+            json!([{"name": "c", "type": "clusteredColumnChart", "x": 0, "y": 0, "width": 400, "height": 330,
+                "format": {"title": {"show": false}, "y_axis": {"show": show, "gridline_color": "#FF0000"}},
+                "data": cat_val()}]),
+            fluent2,
+        );
+        assert_eq!(reds(&render(&s)) > 50, want, "fluent2 {fluent2}, axis {show}");
+    }
+}
+
+/// A ribbon chart under Fluent 2 draws its value axis and gridlines, as Desktop 2.161.732.0 drew
+/// the render test report's; the classic look keeps Desktop 2.158's ribbon without them.
+#[test]
+fn a_fluent2_ribbon_draws_its_value_axis_and_gridlines() {
+    let (_, th) = fluent2_rec();
+    let rib = &fluent2_layout()["ribbon"];
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Category", "role": "Series", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"}]);
+    let rows = json!([
+        ["North", "Bikes", 300.0],
+        ["North", "Parts", 120.0],
+        ["South", "Bikes", 180.0],
+        ["South", "Parts", 260.0]
+    ]);
+    for fluent2 in [true, false] {
+        let s = fluent2_snap(
+            &th,
+            json!([{"name": "r", "type": "ribbonChart", "x": 0, "y": 0, "width": 500, "height": 330,
+                "format": {"title": {"show": false}, "legend": {"show": false},
+                           "y_axis": {"gridline_color": "#FF0000"}},
+                "data": data(cols.clone(), rows.clone())}]),
+            fluent2,
+        );
+        let img = render(&s);
+        // the value labels: numbers left of the plot
+        let runs = texts(&s);
+        let labels = runs
+            .iter()
+            .filter(|r| r.text.parse::<f64>().is_ok() && r.x < 60.0)
+            .count();
+        assert_eq!(
+            labels >= 2,
+            fluent2 && rib["value_axis"] == true,
+            "fluent2 {fluent2}: {runs:?}"
+        );
+        let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+        let reds = pm
+            .pixels()
+            .iter()
+            .filter(|p| p.red() > p.green().saturating_add(60) && p.red() > p.blue().saturating_add(60))
+            .count();
+        assert_eq!(
+            reds > 100,
+            fluent2 && rib["gridlines"] == true,
+            "fluent2 {fluent2}: {reds}"
+        );
+    }
+}
+
+/// A treemap with details nests them in their group's block and colours them by their group, each
+/// detail's name at its tile's bottom left (12.67 px under Fluent 2), as Desktop 2.161.732.0 drew
+/// the render test report's treemap with details.
+#[test]
+fn treemap_details_are_grouped_and_coloured_by_their_group() {
+    let (_, th) = fluent2_rec();
+    let t = &fluent2_layout()["treemap"];
+    assert_eq!(t["details_coloured_by"], "group");
+    let cols = json!([{"name": "Category", "role": "Group", "kind": "column", "data_type": "string"},
+                      {"name": "Product", "role": "Details", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Values", "kind": "measure"}]);
+    let rows = json!([
+        ["Bikes", "Road", 300.0],
+        ["Parts", "Chains", 150.0],
+        ["Bikes", "Mountain", 200.0],
+        ["Parts", "Tyres", 120.0],
+        ["Clothing", "Jerseys", 90.0]
+    ]);
+    for fluent2 in [true, false] {
+        let s = fluent2_snap(
+            &th,
+            json!([{"name": "t", "type": "treemap", "x": 0, "y": 0, "width": 500, "height": 340,
+                "format": {"title": {"show": false}, "legend": {"show": false}},
+                "data": data(cols.clone(), rows.clone())}]),
+            fluent2,
+        );
+        let runs = texts(&s);
+        let pm = tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap();
+        let run = |name: &str| {
+            runs.iter()
+                .find(|r| r.text == name)
+                .unwrap_or_else(|| panic!("fluent2 {fluent2}: {name} not drawn: {runs:?}"))
+        };
+        // the tile's colour just left of its label
+        let fill = |name: &str| {
+            let r = run(name);
+            let p = pm.pixel((r.x - 4.0) as u32, (r.y + r.h / 2.0) as u32).unwrap();
+            Rgb(p.red(), p.green(), p.blue())
+        };
+        assert_eq!(fill("Road"), fill("Mountain"), "fluent2 {fluent2}");
+        assert_eq!(fill("Chains"), fill("Tyres"), "fluent2 {fluent2}");
+        assert_ne!(fill("Road"), fill("Chains"), "fluent2 {fluent2}");
+        // the group's name over its block, the detail's at its tile's bottom
+        assert!(
+            run("Road").y > run("Bikes").y + run("Bikes").h,
+            "fluent2 {fluent2}: {runs:?}"
+        );
+        let road = run("Road");
+        assert_eq!(
+            road.size == t["detail_px"].as_f64().unwrap() as f32,
+            fluent2,
+            "fluent2 {fluent2}: {road:?}"
+        );
+    }
+}
+
+/// Small multiples under Fluent 2 are parted by Desktop's 1 px #D1D1D1 rules, 12 px after a
+/// panel in the 25 px between two panels, their titles 12 px and 5 px into the panel; the classic
+/// look draws no rules.
+#[test]
+fn a_fluent2_small_multiples_are_parted_by_desktops_rules() {
+    let (_, th) = fluent2_rec();
+    let sm = &fluent2_layout()["small_multiples_rules"];
+    let num = |v: &Value| v.as_f64().unwrap() as f32;
+    let rule = rec_color(&sm["rule_color"]);
+    let mut v = frameless(
+        "clusteredColumnChart",
+        610.0,
+        330.0,
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Year", "role": "SmallMultiples", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Y", "kind": "measure"}]),
+        json!([
+            ["North", "A", 20.0],
+            ["South", "A", 10.0],
+            ["North", "B", 25.0],
+            ["South", "B", 12.0],
+            ["North", "C", 18.0],
+            ["South", "C", 15.0]
+        ]),
+    );
+    v["format"]["title"] = json!({"show": false});
+    v["format"]["legend"] = json!({"show": false});
+    v["format"]["small_multiples"] = json!({"column": 1, "rows": 1, "columns": 3});
+    for fluent2 in [true, false] {
+        let s = fluent2_snap(&th, json!([v.clone()]), fluent2);
+        let pm = tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap();
+        // pixel columns that are a rule over most of the panels' height
+        let rules: Vec<u32> = (0..pm.width())
+            .filter(|x| {
+                (0..pm.height())
+                    .filter(|y| {
+                        let p = pm.pixel(*x, *y).unwrap();
+                        Rgb(p.red(), p.green(), p.blue()) == rule
+                    })
+                    .count()
+                    > 200
+            })
+            .collect();
+        // where Desktop puts them: the panels as wide as the visual less two gaps, over three
+        let pw = (610.0 - 2.0 * num(&sm["panel_gap"])) / 3.0;
+        let at = |k: f32| k * (pw + num(&sm["panel_gap"])) - num(&sm["panel_gap"]) + num(&sm["rule_after"]);
+        let placed = rules.len() == 2
+            && rules
+                .iter()
+                .zip([at(1.0), at(2.0)])
+                .all(|(x, want)| (*x as f32 - want).abs() <= 1.0);
+        let runs = texts(&s);
+        let title = runs.iter().find(|r| r.text == "A").unwrap();
+        let titled = (title.x - num(&sm["title_inset"])).abs() < 0.6
+            && (title.size - num(&sm["title_px"])).abs() < 0.01;
+        assert_eq!(
+            placed && titled,
+            fluent2,
+            "fluent2 {fluent2}: rules at {rules:?}, {title:?}"
+        );
+    }
+}
+
+/// Fluent 2 small multiples of columns end their rules where Desktop did: a rule beside a panel
+/// runs from 11 px above the panel's title to 11 px under its plot, leaving the category labels
+/// out, and every panel turns its region names upright (-90 degrees). The classic look keeps the
+/// panel's full height and its own turn.
+#[test]
+fn fluent2_small_multiples_rules_end_and_labels_stand_as_desktops() {
+    let (_, th) = fluent2_rec();
+    let sm = &fluent2_layout()["small_multiples_rules"];
+    let num = |v: &Value| v.as_f64().unwrap() as f32;
+    let rule = rec_color(&sm["rule_color"]);
+    let bar = rec_color(&th["fills"][0]);
+    let regions = ["Central", "East", "North", "South", "West"];
+    let rows: Vec<Value> = ["A", "B", "C", "D"]
+        .iter()
+        .enumerate()
+        .flat_map(|(k, p)| {
+            regions
+                .iter()
+                .enumerate()
+                .map(move |(i, r)| json!([r, p, 10.0 + (i + k) as f64]))
+        })
+        .collect();
+    let mut v = frameless(
+        "clusteredColumnChart",
+        400.0,
+        360.0,
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Panel", "role": "SmallMultiples", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Y", "kind": "measure"}]),
+        Value::Array(rows),
+    );
+    v["format"]["title"] = json!({"show": false});
+    v["format"]["legend"] = json!({"show": false});
+    v["format"]["small_multiples"] = json!({"column": 1, "rows": 2, "columns": 2});
+    for fluent2 in [true, false] {
+        let s = fluent2_snap(&th, json!([v.clone()]), fluent2);
+        let pm = tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap();
+        let at = |x: u32, y: u32| {
+            let p = pm.pixel(x, y).unwrap();
+            Rgb(p.red(), p.green(), p.blue())
+        };
+        // the rule beside the left panels: the pixel column with the most rule pixels
+        let x = (0..pm.width())
+            .max_by_key(|x| (0..pm.height()).filter(|y| at(*x, *y) == rule).count())
+            .unwrap();
+        // the rule's runs of pixels down that column (the rule between the rows crosses it)
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+        for y in (0..pm.height()).filter(|y| at(x, *y) == rule) {
+            match spans.last_mut() {
+                Some(r) if r.1 + 1 == y => r.1 = y,
+                _ => spans.push((y, y)),
+            }
+        }
+        spans.retain(|r| r.1 > r.0 + 2);
+        // each row's plot bottom: the lowest pixel of a column of its left panel (the second
+        // row starts at its title, "C")
+        let runs = texts(&s);
+        let title_b = runs.iter().find(|r| r.text == "C").unwrap();
+        let lowest = |rows: std::ops::Range<u32>| {
+            rows.filter(|y| (0..x).any(|i| at(i, *y) == bar))
+                .max()
+                .unwrap_or(0)
+        };
+        let mid = title_b.y as u32;
+        let bottoms = [lowest(0..mid), lowest(mid..pm.height())];
+        let over = num(&sm["rule_over"]);
+        let ends_as_desktop = spans.len() == 2
+            && spans
+                .iter()
+                .zip(&bottoms)
+                .all(|(span, b)| (span.1 as f32 - (*b as f32 + over)).abs() <= 1.5)
+            && (spans[1].0 as f32 - (title_b.y - over)).abs() <= 1.5;
+        // every panel's region names (cut to the labels' room or not) turned upright
+        let names: Vec<f32> = runs
+            .iter()
+            .filter(|r| {
+                let t = r.text.trim_end_matches('…');
+                !t.is_empty() && r.text.len() > 1 && regions.iter().any(|g| g.starts_with(t))
+            })
+            .map(|r| r.rotate)
+            .collect();
+        let upright = names.len() == 4 * regions.len()
+            && names
+                .iter()
+                .all(|a| (*a - num(&sm["column_label_angle"])).abs() < 0.1);
+        assert_eq!(
+            (ends_as_desktop, upright),
+            (fluent2, fluent2),
+            "fluent2 {fluent2}: rule at {x}, spans {spans:?}, plot bottoms {bottoms:?}, title {title_b:?}, angles {names:?}"
+        );
+    }
+}
+
+/// A treemap group's name under Fluent 2 sits where Desktop put it, its line box 5 px from its
+/// block's left and 3.66 px under its top; the classic look keeps its own place.
+#[test]
+fn a_fluent2_treemap_group_label_sits_where_desktop_put_it() {
+    let (_, th) = fluent2_rec();
+    let at = &fluent2_layout()["treemap_group_label"];
+    let num = |v: &Value| v.as_f64().unwrap() as f32;
+    let mut v = frameless(
+        "treemap",
+        500.0,
+        340.0,
+        json!([{"name": "Category", "role": "Group", "kind": "column", "data_type": "string"},
+               {"name": "Product", "role": "Details", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Values", "kind": "measure"}]),
+        json!([
+            ["Bikes", "Road", 300.0],
+            ["Parts", "Chains", 150.0],
+            ["Bikes", "Mountain", 200.0]
+        ]),
+    );
+    v["format"]["title"] = json!({"show": false});
+    v["format"]["legend"] = json!({"show": false});
+    for fluent2 in [true, false] {
+        let runs = texts(&fluent2_snap(&th, json!([v.clone()]), fluent2));
+        // the largest group's block starts at the plot's top left
+        let g = runs.iter().find(|r| r.text == "Bikes").unwrap();
+        let mid = g.y + g.h / 2.0;
+        let as_desktop =
+            (g.x - num(&at["dx"])).abs() < 0.6 && (mid - (num(&at["dy"]) + g.size * 2.0 / 3.0)).abs() < 0.6;
+        assert_eq!(as_desktop, fluent2, "fluent2 {fluent2}: {g:?}");
+    }
+}
+
+/// The gradient legend under Fluent 2 takes Desktop's 72 x 18 px bar, 3 px from each value, and
+/// its 12 px #616161 values; the classic look keeps its own smaller bar.
+#[test]
+fn a_fluent2_gradient_legend_takes_desktops_bar_and_text() {
+    let (_, th) = fluent2_rec();
+    let g = &fluent2_layout()["gradient_legend"];
+    let gb = &fluent2_layout()["gradient_legend_bar"];
+    let num = |v: &Value| v.as_f64().unwrap() as f32;
+    let hex = |c: Rgb| format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2);
+    let mut d = data(
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Y", "kind": "measure"}]),
+        json!([["North", 300000.0], ["South", 241000.0], ["Central", 70000.0]]),
+    );
+    d["gradient_legend"] =
+        json!({"min": 70000.0, "max": 300000.0, "colors": ["#DEEFFF", "#75A1C6", "#0B5394"]});
+    for fluent2 in [true, false] {
+        let s = fluent2_snap(
+            &th,
+            json!([{"name": "c", "type": "clusteredColumnChart", "x": 0, "y": 0, "width": 400, "height": 330,
+                "format": {"title": {"show": false}, "legend": {"position": g["position"].as_str().unwrap()}},
+                "data": d.clone()}]),
+            fluent2,
+        );
+        let runs = texts(&s);
+        let north = runs.iter().find(|r| r.text == "North").unwrap();
+        let ends: Vec<_> = runs
+            .iter()
+            .filter(|r| r.y > north.y + north.h && r.text.ends_with('M'))
+            .collect();
+        let [a, z] = ends[..] else {
+            panic!("fluent2 {fluent2}: {runs:?}")
+        };
+        // the bar's height: the pixels off the background in its middle pixel column
+        let pm = tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap();
+        let x = ((a.x + a.w + z.x) / 2.0) as u32;
+        let bg = rec_color(&th["background"]);
+        let bar = (0..pm.height())
+            .filter(|y| {
+                let p = pm.pixel(x, *y).unwrap();
+                Rgb(p.red(), p.green(), p.blue()) != bg && (*y as f32 - (a.y + a.h / 2.0)).abs() < 20.0
+            })
+            .count() as f32;
+        let as_desktop = ((z.x - a.x - a.w) - (num(&gb["bar_w"]) + 2.0 * num(&gb["gap"]))).abs() < 1.0
+            && (bar - num(&gb["bar_h"])).abs() <= 1.0
+            && a.size == num(&gb["text_px"])
+            && hex(a.color) == gb["text_color"].as_str().unwrap();
+        assert_eq!(as_desktop, fluent2, "fluent2 {fluent2}: bar {bar} {a:?} {z:?}");
+    }
+}
+
+/// Small multiples share one value scale and draw its labels once, beside the row's first panel,
+/// as Desktop 2.161.732.0 drew the render test report's small multiples; before, each panel
+/// scaled its own values.
+#[test]
+fn small_multiples_share_their_value_axis() {
+    let sm = &fluent2_layout()["small_multiples"];
+    let (_, th) = fluent2_rec();
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Year", "role": "SmallMultiples", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"}]);
+    // the second panel's values ten times the first's
+    let rows = json!([
+        ["North", "A", 20.0],
+        ["South", "A", 10.0],
+        ["North", "B", 200.0],
+        ["South", "B", 100.0]
+    ]);
+    for fluent2 in [true, false] {
+        let s = fluent2_snap(
+            &th,
+            json!([{"name": "s", "type": "clusteredColumnChart", "x": 0, "y": 0, "width": 600, "height": 330,
+                "format": {"title": {"show": false}, "legend": {"show": false},
+                           "small_multiples": {"column": 1, "rows": 1, "columns": 2}},
+                "data": data(cols.clone(), rows.clone())}]),
+            fluent2,
+        );
+        let fill = rec_color(&th["fills"][0]);
+        let pm = tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap();
+        // the tallest column of each half: the pixels of the data colour in its fullest pixel column
+        let tallest = |x0: u32, x1: u32| {
+            (x0..x1)
+                .map(|x| {
+                    (0..pm.height())
+                        .filter(|y| {
+                            let p = pm.pixel(x, *y).unwrap();
+                            Rgb(p.red(), p.green(), p.blue()) == fill
+                        })
+                        .count()
+                })
+                .max()
+                .unwrap_or(0) as f32
+        };
+        let (a, b) = (tallest(0, 300), tallest(300, 600));
+        assert_eq!(sm["shared_value_axis"], true);
+        assert!(b > a * 5.0, "fluent2 {fluent2}: {a} {b}");
+        // the value labels once, left of the first panel
+        let runs = texts(&s);
+        let numbers: Vec<_> = runs.iter().filter(|r| r.text.parse::<f64>().is_ok()).collect();
+        assert!(!numbers.is_empty(), "fluent2 {fluent2}: {runs:?}");
+        assert_eq!(sm["value_labels_once"], true);
+        assert!(
+            numbers.iter().all(|r| r.x < 100.0),
+            "fluent2 {fluent2}: {numbers:?}"
+        );
+    }
+}
+
+/// A column chart coloured by a gradient draws a legend under its plot: the lowest value, the
+/// gradient's bar and the highest value, as Desktop 2.161.732.0 drew the render test report's
+/// ("0,07M ▭ 0,3M"); none without the engine's `gradient_legend`.
+#[test]
+fn a_gradient_coloured_column_chart_draws_its_gradient_legend() {
+    let (_, th) = fluent2_rec();
+    let g = &fluent2_layout()["gradient_legend"];
+    let (lo, hi) = (rec_color(&json!("#DEEFFF")), rec_color(&json!("#0B5394")));
+    let mut d = data(
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Y", "kind": "measure"}]),
+        json!([["North", 300000.0], ["South", 241000.0], ["Central", 70000.0]]),
+    );
+    for gradient in [true, false] {
+        if gradient {
+            d["gradient_legend"] =
+                json!({"min": 70000.0, "max": 300000.0, "colors": ["#DEEFFF", "#75A1C6", "#0B5394"]});
+        } else if let Some(o) = d.as_object_mut() {
+            o.remove("gradient_legend");
+        }
+        let s = fluent2_snap(
+            &th,
+            json!([{"name": "c", "type": "clusteredColumnChart", "x": 0, "y": 0, "width": 400, "height": 330,
+                "format": {"title": {"show": false}, "legend": {"position": g["position"].as_str().unwrap()}},
+                "data": d.clone()}]),
+            true,
+        );
+        let runs = texts(&s);
+        // the two ends in the visual's culture, under the category labels
+        let north = runs.iter().find(|r| r.text == "North").unwrap();
+        let ends: Vec<_> = runs
+            .iter()
+            .filter(|r| r.y > north.y + north.h && r.text.ends_with('M'))
+            .collect();
+        assert_eq!(
+            ends.len() == g["texts"].as_array().unwrap().len(),
+            gradient,
+            "{gradient}: {runs:?}"
+        );
+        if !gradient {
+            continue;
+        }
+        let (a, z) = (ends[0], ends[1]);
+        assert!(a.x + a.w < z.x, "{ends:?}");
+        assert_ne!(a.text, z.text, "{ends:?}");
+        // between them, the bar from the lowest colour to the highest
+        let pm = tiny_skia::Pixmap::decode_png(&render(&s).png).unwrap();
+        let y = (a.y + a.h / 2.0) as u32;
+        let px = |x: f32| {
+            let p = pm.pixel(x as u32, y).unwrap();
+            Rgb(p.red(), p.green(), p.blue())
+        };
+        let near =
+            |c: Rgb, w: Rgb| c.0.abs_diff(w.0) < 12 && c.1.abs_diff(w.1) < 12 && c.2.abs_diff(w.2) < 12;
+        let row: Vec<Rgb> = ((a.x + a.w) as u32..z.x as u32).map(|x| px(x as f32)).collect();
+        assert!(
+            row.iter().any(|c| near(*c, lo)) && row.iter().any(|c| near(*c, hi)),
+            "{row:?}"
+        );
+    }
 }

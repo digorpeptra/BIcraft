@@ -20,10 +20,11 @@ everything below is tested against BIcraft's fake Fabric REST, TDS and Kusto ser
 | Lakehouse | `Lakehouse.Contents(options?)` | `HierarchicalNavigation`, `EnableVorder` (default true), `OutputMetadataRefresh` (default true) | Runs (family `sqlserver`); `OutputMetadataRefresh = true` refused |
 | KQL Database | `AzureDataExplorer.KqlDatabase(cluster?, database?, tableOrQuery?, options?)` | the Azure Data Explorer options (`MaxRows`, `MaxSize`, `NoTruncate`, `AdditionalSetStatements`, `Timeout`, `ClientRequestIdPrefix`, `CaseInsensitive`, `ForceUseContains`) | Runs with a cluster (the database's Query URI) and a database (family `kusto`); the discovery mode without them is refused |
 | Azure Synapse Analytics SQL | `Sql.Database(server, database?, options?)` | the SQL Server options | Already ran (the SQL Server connector) |
-| Azure Synapse Analytics workspace | `Synapse.Contents(option?)` | no option documented | Not run: Learn says workspaces are found through Azure role-based access control but names no API |
+| Azure Synapse Analytics workspace | `Synapse.Contents(option?)` | no option documented | Runs since 2026-12-17 (family `synapse`): workspaces and SQL pools listed through Azure Resource Manager, then the pools' databases over TDS ([synapse-workspace.md](synapse-workspace.md)) |
 | SQL database in Fabric | `FabricSql.Contents(options?)` | `HierarchicalNavigation` | Runs (family `sqlserver`), imported |
 | Fabric SQL analytics endpoint | `OneLake.SqlAnalytics(workspace, database, artifactType, options?)` | `workspace` a workspace id, `database` the item's name, `artifactType` the item type (Learn's sample `Lakehouse`), options sample `[ConnectionTimeout = 0]` | Runs for `Lakehouse` and `Warehouse` (family `sqlserver`), imported; other item types refused by name |
 | OneLake Files | `OneLake.Contents(path, options?)` | `path` sample `/workspaceId/artifactId/partial/path`, options sample `[ConnectionTimeout = 0]` | Runs over OneLake's Data Lake Storage endpoint (family `azurestorage`, [azure-storage.md](azure-storage.md#onelake-files)); no Get data entry yet |
+| Datamarts (Power BI datamarts) | `PowerBI.Datamarts(server?)` | `server` a datamart's TDS endpoint (sample `abcyz.xxxx-datamart.pbidedicated.windows.net`) | Runs with a server since 2026-12-17 (family `sqlserver`), imported; without one refused ([below](#power-bi-datamarts)) |
 
 Learn names both Warehouse and Lakehouse as Import only, signed in with a Microsoft Entra ID
 account. Its pages for SQL database in Fabric and the SQL analytics endpoint (both Preview, data
@@ -113,6 +114,40 @@ workspace, database, artifact_type}` list one item's tables with their queries.
   `FabricSql.Contents` and `OneLake.SqlAnalytics` under the `sqlserver` source
   `api.fabric.microsoft.com`.
 
+## Power BI datamarts
+
+Sources: Microsoft Learn, Power Query connector page *Datamarts* (`power-bi-datamarts`, read
+2026-12-17). No datamart or Desktop session was used: tested against BIcraft's fake TDS server
+only.
+
+- Learn: entry point `PowerBI.Datamarts`, data source kind `PowerBIDatamarts`, Preview, category
+  Fabric, DirectQuery only, Microsoft Entra ID. One optional parameter, `server` (*ServerName*,
+  nullable text): "a Datamart TDS endpoint to connect directly to single Datamart tables", sample
+  `abcyz.xxxx-datamart.pbidedicated.windows.net`. The page gives no connect dialog, Navigator,
+  M sample or database name.
+- **With a server**, BIcraft reads the endpoint over TDS as `Sql.Databases` reads a server, signed
+  in with a Microsoft Entra token only (the Warehouse entry's rule: a SQL Server or Windows login
+  is refused before anything is sent). The Navigator lists the databases the login reaches
+  (`sys.databases`, `Kind` `Database`), then each one's tables and views as `Sql.Database`
+  lists them, so no database name is guessed; each table's query is
+  `Source = PowerBI.Datamarts(server)`, `{[Name=<database>,Kind="Database"]}[Data]`, then
+  `{[Name=<table>,Kind="Table"]}[Data]`. These levels are BIcraft's own, not compared with
+  Desktop. Steps fold into one `SELECT` as for `Sql.Database`. Imported (BIcraft has no
+  DirectQuery to it).
+- **Without a server** Desktop lists the account's datamarts. No public API gives a datamart's
+  TDS endpoint (the Power BI REST API has no datamarts group; the Fabric admin
+  `items?type=Datamart` listing gives no connection string), so BIcraft refuses that form and asks
+  for the endpoint.
+- The token: the endpoint's own `sqlserver` credential (`source.sign_in {kind: sqlserver, server:
+  <endpoint>}`, the Azure SQL scope by default; the resource Learn's datamarts take was not
+  confirmed). Privacy levels and Data source settings name the source by the endpoint (`sqlserver`).
+- `source.navigate {kind: datamarts, server}` lists the tables of every database with their
+  queries.
+- Get data's *Power BI datamarts* entry (G58, 2026-12-17): the server, then the shared *Sign in
+  with Microsoft Entra ID* section for that endpoint (`{kind: sqlserver, server}`); Connect runs
+  `source.navigate {kind: datamarts, server}` and the Navigator shows each database as a folder
+  of its tables. Tested with egui_kittest against the fake TDS server.
+
 ## KQL Database
 
 A KQL database's Query URI (copied from the database in Fabric; Learn's notebook sample has the
@@ -125,7 +160,6 @@ takes, so BIcraft refuses that form and asks for the Query URI and the database.
 
 ## Left
 
-- `Synapse.Contents` (workspace discovery through Azure resource management, not named by Learn).
 - `AzureDataExplorer.KqlDatabase`'s discovery mode.
 - `OutputMetadataRefresh = true` (the SQL analytics endpoint's metadata synchronization).
 - Joins across tables folded into one `SELECT`.

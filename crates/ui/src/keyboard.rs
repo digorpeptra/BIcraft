@@ -280,7 +280,9 @@ fn context_key(app: &mut App, ctx: &Context) {
     let shift_f10 =
         ctx.input(|i| i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(Key::F10));
     let menu_key = ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Menu));
-    if (shift_f10 || menu_key) && app.keyboard.dialogs.is_empty() {
+    // in a dialog (the Power Query editor's window), only the focused control's own menu
+    let in_dialog = !app.keyboard.dialogs.is_empty();
+    if (shift_f10 || menu_key) && (!in_dialog || ctx.memory(|mem| mem.focused()).is_some()) {
         ctx.input_mut(|i| {
             if shift_f10 {
                 i.consume_key(egui::Modifiers::SHIFT, Key::F10);
@@ -299,11 +301,11 @@ fn context_key(app: &mut App, ctx: &Context) {
             .visual
             .clone()
             .filter(|_| app.tab == crate::app::Tab::Report);
-        let page = app.keyboard.page;
-        let on_visual = focus.is_some_and(|f| crate::visual_focus::is_visual(app, f));
+        let page = app.keyboard.page.filter(|_| !in_dialog);
+        let on_visual = !in_dialog && focus.is_some_and(|f| crate::visual_focus::is_visual(app, f));
         let target = match (focus, page) {
-            (Some(f), Some(p)) if f == p || on_visual => visual_center(app, visual.as_ref()).map(|c| (p, c)),
-            (None, Some(p)) => visual_center(app, visual.as_ref()).map(|c| (p, c)),
+            (Some(f), Some(p)) if f == p || on_visual => menu_at(app, ctx, visual.as_ref()).map(|c| (p, c)),
+            (None, Some(p)) => menu_at(app, ctx, visual.as_ref()).map(|c| (p, c)),
             _ => None,
         }
         .or_else(|| {
@@ -320,6 +322,19 @@ fn context_key(app: &mut App, ctx: &Context) {
         }
     }
     set_key_menu(ctx, m);
+}
+
+/// Where Shift+F10 opens the selected visual's menu: at its data point focused from the keyboard
+/// ([`crate::point_keys`]; a table's or matrix's value gets its copy items there), else at its
+/// centre.
+fn menu_at(app: &App, ctx: &Context, sel: Option<&crate::ribbon::VisualSel>) -> Option<egui::Pos2> {
+    let point = sel.and_then(|s| {
+        let (visual, i) = crate::point_keys::focus(ctx).filter(|(v, _)| *v == s.visual)?;
+        let (x, y, w, h) = crate::point_keys::targets(app, &visual).get(i)?.bounds;
+        let placed = app.placed?;
+        Some(placed.rect.min + egui::vec2(x + w / 2.0, y + h / 2.0) * placed.zoom)
+    });
+    point.or_else(|| visual_center(app, sel))
 }
 
 /// The selected visual's centre on the screen, when it is on the page shown.

@@ -553,6 +553,107 @@ fn the_well_menu_shows_items_with_no_data() {
     assert!(h.query_by_label("Show items with no data").is_none());
 }
 
+/// A well's field: right click (or Shift+F10 on the focused field) > Remove field sends
+/// `visual.unbind` on its role, as the field's × does.
+#[test]
+fn the_well_menu_removes_the_field() {
+    let mut h = open();
+    let chart = visual_named(&h, "clusteredColumnChart");
+    select(&mut h, &chart);
+    let at = center(&h, "Category in X-axis");
+    super::backstage_tests::right_click(&mut h, at);
+    steps(&mut h, 2);
+    click(&mut h, "Remove field");
+    let (id, p) = last_sent(&h);
+    assert_eq!(id, "visual.unbind");
+    assert_eq!(p["role"], "Category", "{p}");
+    assert!(
+        !fields(&h, &chart).iter().any(|(r, _)| r == "Category"),
+        "{:?}",
+        fields(&h, &chart)
+    );
+    // the keyboard: Shift+F10 on the focused field opens the same menu
+    h.get_by_label("Total in Y-axis").focus();
+    steps(&mut h, 2);
+    for pressed in [true, false] {
+        h.event_modifiers(
+            Event::Key {
+                key: Key::F10,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+            },
+            Modifiers::SHIFT,
+        );
+        h.step();
+    }
+    steps(&mut h, 3);
+    click(&mut h, "Remove field");
+    let (id, p) = last_sent(&h);
+    assert_eq!((id, p["role"].clone()), ("visual.unbind", json!("Y")), "{p}");
+}
+
+/// A well's field: Move up and Move down reorder it in its role (`visual.move_field`), greyed at
+/// the well's ends (G166).
+#[test]
+fn the_well_menu_moves_the_field_up_and_down() {
+    let mut h = open();
+    let chart = visual_named(&h, "clusteredColumnChart");
+    select(&mut h, &chart);
+    crate::panes::exec(
+        h.state_mut(),
+        "visual.bind",
+        json!({"page": chart.page, "visual": chart.visual, "role": "Category", "field": "Sales[Product]"}),
+    );
+    steps(&mut h, 4);
+    let category = |h: &Harness<'_, App>| -> Vec<String> {
+        fields(h, &chart)
+            .into_iter()
+            .filter(|(r, _)| r == "Category")
+            .map(|(_, f)| f)
+            .collect()
+    };
+    let before = category(&h);
+    assert_eq!(before.len(), 2, "{before:?}");
+    let at = center(&h, "Category in X-axis");
+    super::backstage_tests::right_click(&mut h, at);
+    steps(&mut h, 2);
+    assert!(
+        h.get_by_label("Move up").accesskit_node().is_disabled(),
+        "the first field cannot move up"
+    );
+    click(&mut h, "Move down");
+    let (id, p) = last_sent(&h);
+    assert_eq!(
+        (id, p["to_index"].clone()),
+        ("visual.move_field", json!(1)),
+        "{p}"
+    );
+    let after = category(&h);
+    assert_eq!(after, before.iter().rev().cloned().collect::<Vec<_>>());
+    // and back up, from the keyboard: Shift+F10 on the focused field
+    h.get_by_label("Category in X-axis").focus();
+    steps(&mut h, 2);
+    for pressed in [true, false] {
+        h.event_modifiers(
+            Event::Key {
+                key: Key::F10,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+            },
+            Modifiers::SHIFT,
+        );
+        h.step();
+    }
+    steps(&mut h, 3);
+    assert!(h.get_by_label("Move down").accesskit_node().is_disabled());
+    click(&mut h, "Move up");
+    assert_eq!(category(&h), before);
+}
+
 /// The Filters pane draws the same frames in the desktop and the browser shells: nothing
 /// selected, a visual selected with a card open, light and dark.
 #[test]
@@ -956,4 +1057,87 @@ fn a_long_field_name_is_elided_on_its_card_and_shown_whole_on_hover() {
         h.query_all_by_label(NAME).next().is_some(),
         "the whole name shows on hover"
     );
+}
+
+/// The shop with two categories excluded from the column chart (one Exclude card, two points)
+/// and one included (an Include card).
+fn included_and_excluded_session() -> Session {
+    let mut s = shop_session();
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let chart = s.report.as_ref().unwrap().pages[0]
+        .visuals
+        .iter()
+        .find(|v| v.visual_type.as_deref() == Some("clusteredColumnChart"))
+        .unwrap()
+        .name
+        .clone();
+    for (id, v) in [
+        ("visual.exclude", "Wheels"),
+        ("visual.exclude", "Toys"),
+        ("visual.include", "Games"),
+    ] {
+        s.execute(
+            id,
+            &json!({"page": page, "visual": chart, "point": [{"c": 0, "v": v}]}),
+        )
+        .unwrap();
+    }
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+/// Include and Exclude cards have no field: the pane titles them with their type and number of
+/// points and lists the points read-only (no filter type, no eraser), as Desktop's Filters pane
+/// does; Lock and Remove act on the card by its name (`card`).
+#[test]
+fn include_and_exclude_cards_list_their_points_and_go_by_their_name() {
+    let mut app = App::new(
+        "en-US",
+        engine_shell(Caps::DESKTOP, included_and_excluded_session),
+    )
+    .with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1600.0, 900.0));
+    for _ in 0..200 {
+        h.step();
+        if h.state().shown.is_some() && h.state().placed.is_some() {
+            break;
+        }
+    }
+    steps(&mut h, 2);
+    let chart = visual_named(&h, "clusteredColumnChart");
+    assert_eq!(categories(&h, &chart), vec!["Games"]);
+    select(&mut h, &chart);
+    let card = "Excluded (2) Wheels (Category), Toys (Category)";
+    h.get_by_label("Included (1) Games (Category)");
+    click(&mut h, card);
+    h.get_by_label("Toys (Category)");
+    assert!(h.query_by_label("Filter type of Excluded (2)").is_none());
+    assert!(h.query_by_label("Clear filter on Excluded (2)").is_none());
+    let name = visual(&h, &chart)["filters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["type"] == "exclude")
+        .unwrap()["name"]
+        .clone();
+    click(&mut h, "Lock filter on Excluded (2)");
+    let (id, p) = last_sent(&h);
+    assert_eq!(
+        (id, &p["card"], &p["locked"]),
+        ("visual.filter", &name, &json!(true))
+    );
+    assert!(p.get("field").is_none(), "{p}");
+    click(&mut h, "Remove filter on Excluded (2)");
+    let (id, p) = last_sent(&h);
+    assert_eq!((id, &p["card"]), ("visual.clear_filters", &name));
+    assert!(
+        visual(&h, &chart)["filters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["type"] != "exclude")
+    );
+    h.get_by_label("Included (1) Games (Category)");
 }

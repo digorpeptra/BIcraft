@@ -427,6 +427,45 @@ fn lower(s: &str) -> String {
     s.to_lowercase()
 }
 
+/// The model's queries in the Power Query editor's order: those `PBI_QueryOrder` lists, in its
+/// order, then the others in model order (the tables loaded by M, then the shared expressions).
+pub(crate) fn query_order(m: &SemanticModel) -> Vec<String> {
+    let all = queries(m);
+    let listed: Vec<String> = m
+        .annotations
+        .iter()
+        .find(|a| a.name == QUERY_ORDER)
+        .and_then(|a| serde_json::from_str(&a.value).ok())
+        .unwrap_or_default();
+    let mut out: Vec<String> = Vec::with_capacity(all.len());
+    for n in listed.iter().chain(all.iter().map(|(n, _)| n)) {
+        let Some((actual, _)) = all.iter().find(|(a, _)| a.eq_ignore_ascii_case(n)) else {
+            continue;
+        };
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(actual)) {
+            out.push(actual.clone());
+        }
+    }
+    out
+}
+
+/// Writes `PBI_QueryOrder` as `names` (the annotation added when the model has none).
+pub(crate) fn write_query_order(m: &mut SemanticModel, names: &[String]) -> Result<(), String> {
+    let value = serde_json::to_string(names).map_err(|e| format!("internal: {e}"))?;
+    match m.annotations.iter_mut().find(|a| a.name == QUERY_ORDER) {
+        Some(a) => {
+            if a.value != value {
+                a.value = value;
+            }
+        }
+        None => m.annotations.push(Annotation {
+            name: QUERY_ORDER.into(),
+            value,
+        }),
+    }
+    Ok(())
+}
+
 /// Updates `PBI_QueryOrder` from the queries before the command to those of `m`.
 fn sync_query_order(id: &str, before: &[(String, Option<String>)], m: &mut SemanticModel) {
     let after = queries(m);

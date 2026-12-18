@@ -181,6 +181,112 @@ fn odbc_connection_string() {
     smoke::run("odbc_connection_string", &seeds, dict, 3000, odbc_exercise);
 }
 
+/// The local SQL engine (SQLite and DuckDB views, `Odbc.Query`) over one statement: parsed in
+/// both dialects and run over its built-in tables, rows or an error, never a panic.
+fn local_sql_exercise(data: &[u8]) {
+    bicraft_data::m::local_sql::fuzz::exercise(&String::from_utf8_lossy(data));
+}
+
+/// The seeds of the local SQL engine, shared with the cargo-fuzz target `local_sql`.
+const LOCAL_SQL_SEEDS: &[&str] = &[
+    "SELECT * FROM t",
+    "SELECT DISTINCT t.*, b AS x FROM t WHERE a > 1 AND b LIKE 'A%' ORDER BY 1 DESC NULLS FIRST",
+    "SELECT a, count(*) AS n, sum(c) AS s, avg(d) AS m, min(b), max(e) FROM t GROUP BY a HAVING count(*) > 0",
+    "SELECT t.a, u.b FROM t LEFT JOIN u ON u.a = t.a INNER JOIN v ON v.a = t.a",
+    "SELECT a FROM t UNION ALL SELECT a FROM u ORDER BY a LIMIT 2 OFFSET 1",
+    "SELECT a + 1, a * 2 - 3 / 4 % 5, a // 2, -a, b || 'x' || a FROM t",
+    "SELECT CASE WHEN a > 1 THEN 'y' WHEN a IS NULL THEN NULL ELSE 'n' END AS k, CASE b WHEN 'Ann' THEN 1 END FROM t",
+    "SELECT CAST(a AS TEXT), CAST(b AS INTEGER), CAST(c AS DECIMAL(9,2)), d::DOUBLE, CAST(e AS VARCHAR) FROM t",
+    "SELECT lower(b), upper(b), length(b), substr(b, 2, -1), abs(c), round(d, 1), coalesce(b, 'z'), ifnull(a, 0), nullif(a, 1) FROM t",
+    "SELECT a FROM t WHERE a IN (1, 2, NULL) OR a NOT BETWEEN 0 AND 9 OR b ILIKE '_o%' OR NOT (c IS NOT NULL)",
+    "SELECT * FROM w",
+    "SELECT * FROM loop",
+    "SELECT * FROM bad",
+    "SELECT 9223372036854775807 + 1, 1 / 0, 7 % 0, 0.1 + 0.2, 1e308 * 10",
+    "SELECT [a], `b`, \"c\" FROM main.t AS x",
+    "CREATE VIEW s.v (x, y) AS SELECT a, b FROM t",
+    "WITH x AS (SELECT 1) SELECT * FROM x",
+    "SELECT ((((a)))) FROM t WHERE (a = '1') = TRUE",
+    "SELECT a, (SELECT max(c) FROM u WHERE u.a = t.a) AS m FROM t WHERE a IN (SELECT a FROM u) AND NOT EXISTS (SELECT 1 FROM v WHERE v.a = t.a)",
+    "SELECT x.a, x.n FROM (SELECT a, count(*) AS n FROM t GROUP BY a) AS x JOIN (SELECT a FROM u) y ON y.a = x.a",
+    "WITH p AS (SELECT a, b FROM t), q (k) AS MATERIALIZED (SELECT a FROM p WHERE a > (SELECT min(a) FROM u)) SELECT * FROM q",
+    "SELECT a, row_number() OVER (PARTITION BY b ORDER BY a DESC NULLS LAST), rank() OVER (ORDER BY c), ntile(3) OVER (), lag(b, 1, 'z') OVER (ORDER BY a), sum(a) OVER (ORDER BY a ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING), last_value(d) OVER (ORDER BY a RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM t",
+    "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r) SELECT * FROM r",
+    "SELECT \"select\" + 1, -0, -.5, -0.0, 00012, 1e3, 5., - -1, +a, NOT a, a > 1 AND b = 'x' AND c < 2 OR a <> 3, TRUE, b NOT ILIKE 'a', a NOT BETWEEN 1 AND 2, CAST(a AS INT1), CAST(d AS NUMERIC(5)), CASE a WHEN 1 THEN 'i''s' END, count(*) OVER () FROM t",
+    "SELECT trim(b), ltrim(b, 'A'), rtrim(b, NULL), replace(b, 'o', 'oo'), instr(b, 'o'), strpos(b, ''), concat(a, b, d, e), sign(c), floor(d), ceil(c), ceiling(a), greatest(a, 1, 300), least(d, 2), max(a, b), min(1, 1.0), typeof(b) FROM t",
+    "SELECT date('2024-01-31', '+1 month', 'start of month', 'weekday 0', '-3 days'), time(a, 'unixepoch'), datetime(b, '+9999999999 years'), strftime('%Y %m %d %H %M %S %f %j %w %u %W %U %e %k %l %I %p %P %F %R %T %s %%', '2024-02-29 23:59:59.999'), date_trunc('week', e), year(e), month(e), day(e), strftime(e, '%a %A %b %B %-d %-m %y %-j %g %f %Q') FROM t",
+];
+
+#[test]
+fn local_sql_statement() {
+    let seeds: Vec<Vec<u8>> = LOCAL_SQL_SEEDS.iter().map(|s| s.as_bytes().to_vec()).collect();
+    let dict: &[&[u8]] = &[
+        b"SELECT ",
+        b" FROM ",
+        b" WHERE ",
+        b" GROUP BY ",
+        b" HAVING ",
+        b" ORDER BY ",
+        b" LIMIT ",
+        b" UNION ALL ",
+        b" JOIN ",
+        b" LEFT JOIN ",
+        b" ON ",
+        b" AND ",
+        b" OR ",
+        b" NOT ",
+        b" IS NULL",
+        b" IN (",
+        b" BETWEEN ",
+        b" LIKE ",
+        b"CASE WHEN ",
+        b" THEN ",
+        b" END",
+        b"CAST(",
+        b" AS ",
+        b"::",
+        b"//",
+        b"||",
+        b"(",
+        b")",
+        b",",
+        b"'",
+        b"\"",
+        b"count(*)",
+        b"sum(",
+        b"DISTINCT ",
+        b" NULLS LAST",
+        b"(SELECT ",
+        b" EXISTS ",
+        b"WITH ",
+        b" OVER (",
+        b"PARTITION BY ",
+        b" ROWS BETWEEN ",
+        b" PRECEDING",
+        b" FOLLOWING",
+        b"row_number()",
+        b"win",
+        b"trim(",
+        b"replace(",
+        b"concat(",
+        b"greatest(",
+        b"date(",
+        b"strftime(",
+        b"date_trunc(",
+        b"'%Y-%m-%d'",
+        b"'+1 month'",
+        b"'unixepoch'",
+        b"9223372036854775807",
+        b"-",
+        b"t",
+        b"u",
+        b"v",
+        b"w",
+        b"loop",
+    ];
+    smoke::run("local_sql", &seeds, dict, 3000, local_sql_exercise);
+}
+
 /// The OLE DB connection-string parser and provider map over one input: `Ok` or `Err`, never a
 /// panic.
 fn oledb_exercise(data: &[u8]) {

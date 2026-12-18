@@ -1187,6 +1187,8 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
         fields,
         ..Default::default()
     };
+    // a visual Desktop adds takes the report's "Drilling filters other visuals" (2.161.851.0)
+    new_visual_drill_filter(&mut visual, r);
     // a Spec visual starts with visual.spec_template's spec for its fields
     if let (Some(kind), Some(o)) = (
         crate::spec_visual::default_spec(&mut visual)?,
@@ -1205,6 +1207,16 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     page_at_mut(r, pi)?.visuals.push(visual);
     s.report_dirty = true;
     Ok(out)
+}
+
+/// A new visual's "Apply drill down filters to": Power BI Desktop 2.161.851.0 writes
+/// `drillFilterOtherVisuals: true` on every visual it adds while the report setting "Drilling
+/// filters other visuals" is on, and nothing while it is off (docs/formats/drill-desktop.md).
+pub(crate) fn new_visual_drill_filter(v: &mut Visual, r: &Report) {
+    if crate::interact::drill_filters_default(r) {
+        v.visual_extra
+            .insert("drillFilterOtherVisuals".into(), json!(true));
+    }
 }
 
 pub(crate) fn visual_set_position(s: &mut Session, p: &Value) -> Result<Value, String> {

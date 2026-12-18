@@ -15,7 +15,8 @@
 //! appear in no message, log or error.
 //!
 //! Every exchange is bounded: one deadline for the whole statement, each page's bytes, the
-//! number of pages. No proxy and no redirect: requests go to the server the call names.
+//! number of pages. No proxy and no redirect: requests go to the server the call names, under its
+//! path prefix when the URL has one (an Elasticsearch cluster behind a proxy, [`Client::with_prefix`]).
 //!
 //! Role: connect connector
 
@@ -46,11 +47,11 @@ impl Dialect {
     }
 }
 /// Most bytes of an error body read.
-const ERROR_BYTES: u64 = 64 << 10;
+pub(crate) const ERROR_BYTES: u64 = 64 << 10;
 /// Most rows of one page.
-const MAX_PAGE_ROWS: usize = 1_000_000;
+pub(crate) const MAX_PAGE_ROWS: usize = 1_000_000;
 /// Longest wait for a cursor to close.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The AWS service name of OpenSearch Service domains.
 pub const SERVICE: &str = "es";
 
@@ -80,6 +81,24 @@ pub fn region_of(host: &str) -> Option<String> {
     ok.then(|| region.to_string())
 }
 
+/// One request's method (`POST` or `DELETE`), path (under the client's prefix) and query
+/// parameters.
+pub(crate) struct Target<'a> {
+    pub(crate) method: &'static str,
+    pub(crate) path: &'a str,
+    pub(crate) query: &'a [(&'a str, &'a str)],
+}
+
+impl<'a> Target<'a> {
+    pub(crate) fn post(path: &'a str, query: &'a [(&'a str, &'a str)]) -> Self {
+        Self {
+            method: "POST",
+            path,
+            query,
+        }
+    }
+}
+
 /// A cluster's address and how it is reached.
 #[derive(Debug)]
 pub(crate) struct Client {
@@ -89,9 +108,11 @@ pub(crate) struct Client {
     /// Lower case, an IPv6 address without brackets.
     host: String,
     port: u16,
-    timeout: Duration,
-    max_page_bytes: u64,
-    max_pages: usize,
+    /// The path every request goes under: empty, or `/segment[/segment…]` without a trailing `/`.
+    prefix: String,
+    pub(crate) timeout: Duration,
+    pub(crate) max_page_bytes: u64,
+    pub(crate) max_pages: usize,
     credentials_over_http: bool,
 }
 
@@ -125,11 +146,19 @@ impl Client {
             tls,
             host: host.to_ascii_lowercase(),
             port,
+            prefix: String::new(),
             timeout: settings.request_timeout,
             max_page_bytes: settings.max_page_bytes,
             max_pages: settings.max_pages,
             credentials_over_http: settings.credentials_over_http,
         }
+    }
+
+    /// Sends every request under `prefix` (checked by the caller: empty, or `/segment…` without
+    /// a trailing `/`, no `.` or `..` segment).
+    pub(crate) fn with_prefix(mut self, prefix: &str) -> Self {
+        self.prefix = prefix.to_string();
+        self
     }
 
     /// `host[:port]`, the port when it is not the scheme's (the `Host` header's value).
@@ -193,7 +222,8 @@ impl Client {
                 ));
             }
             let (path, query) = self.dialect.sql_path();
-            let bytes = self.post(credential, path, query, &body, deadline, self.max_page_bytes)?;
+            let target = Target::post(path, query);
+            let bytes = self.send(credential, &target, &body, deadline, self.max_page_bytes)?;
             let p = answer::read_page_of(self.dialect, &bytes, MAX_PAGE_ROWS)?;
             let cursor = p.cursor.clone();
             let flow = page(p);
@@ -220,10 +250,9 @@ impl Client {
             .checked_add(CLOSE_TIMEOUT)
             .unwrap_or_else(Instant::now);
         let body = serde_json::json!({ "cursor": cursor }).to_string();
-        let _ = self.post(
+        let _ = self.send(
             credential,
-            self.dialect.close_path(),
-            &[],
+            &Target::post(self.dialect.close_path(), &[]),
             &body,
             deadline,
             ERROR_BYTES,
@@ -234,6 +263,7 @@ impl Client {
     fn headers(
         &self,
         credential: &Credential,
+        method: &str,
         path: &str,
         query: &[(&str, &str)],
         body: &str,
@@ -297,7 +327,7 @@ impl Client {
                     key,
                     &scope,
                     &Request {
-                        method: "POST",
+                        method,
                         path,
                         query,
                         headers: &signed,
@@ -323,12 +353,12 @@ impl Client {
         })
     }
 
-    /// One `POST` of `body` (JSON) to `path`, reading at most `max_bytes` of a successful answer.
-    fn post(
+    /// One request of `body` (JSON) to `target` under the prefix, reading at most `max_bytes` of
+    /// a successful answer.
+    pub(crate) fn send(
         &self,
         credential: &Credential,
-        path: &str,
-        query: &[(&str, &str)],
+        target: &Target<'_>,
         body: &str,
         deadline: Instant,
         max_bytes: u64,
@@ -337,16 +367,20 @@ impl Client {
         if remaining.is_zero() {
             return Err(self.timed_out());
         }
+        let (method, query) = (target.method, target.query);
+        let path = format!("{}{}", self.prefix, target.path);
         let mut url = format!("{}{path}", self.origin());
         let q = bicraft_sigv4::canonical_query(query);
         if !q.is_empty() {
             url.push('?');
             url.push_str(&q);
         }
-        let headers = self.headers(credential, path, query, body)?;
-        let mut req = self
-            .agent
-            .post(&url)
+        let headers = self.headers(credential, method, &path, query, body)?;
+        let req = match method {
+            "DELETE" => self.agent.delete(&url).force_send_body(),
+            _ => self.agent.post(&url),
+        };
+        let mut req = req
             .config()
             .timeout_global(Some(remaining))
             .build()

@@ -233,6 +233,54 @@ fn local_pairs_match_desktop() {
     assert!(failures.is_empty(), "differences with Desktop in {failures:?}");
 }
 
+/// Desktop saves a group member's position relative to its group, in PBIR and in the legacy
+/// layout alike (the committed `groups` case: a group at (20, 30) inside one at (100, 50), cards
+/// at (10, 10) and (10, 140) in the inner one). Both open with every visual at its page position,
+/// and PBIR saved back keeps Desktop's numbers (G188).
+#[test]
+fn desktops_group_members_open_at_their_page_positions() {
+    let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/layout-oracle/groups");
+    let pbir = bicraft_pbir::read_dir(&case.join("desktop")).unwrap();
+    let text = std::fs::read_to_string(case.join("legacy/groups.Report/report.json")).unwrap();
+    let legacy = bicraft_layout::read_layout(text.trim_start_matches('\u{feff}')).unwrap();
+    for report in [&pbir, &legacy] {
+        let page = report.page("ReportSection60a160f56722").unwrap();
+        let at = |name: &str| {
+            let p = page.visual(name).unwrap().position;
+            (p.x, p.y)
+        };
+        assert_eq!(at("7b8bdeb828afbf3059da"), (100.0, 50.0), "outer group");
+        assert_eq!(at("b746ad405822c9c6122e"), (120.0, 80.0), "inner group");
+        assert_eq!(
+            at("02343e60a1d293022f28"),
+            (130.0, 90.0),
+            "card in the inner group"
+        );
+        assert_eq!(
+            at("d7668d13188b50c991fd"),
+            (130.0, 220.0),
+            "card in the inner group"
+        );
+        assert_eq!(
+            at("e4640d4020e2e7da53cd"),
+            (440.0, 50.0),
+            "chart in the outer group"
+        );
+        assert_eq!(at("7b42a738199474a7079d"), (900.0, 10.0), "card on the page");
+    }
+    let desktop = documents(&case.join("desktop"));
+    let mut seen = 0;
+    for (path, bytes) in bicraft_pbir::write_documents(&pbir) {
+        if !path.ends_with("/visual.json") {
+            continue;
+        }
+        let ours: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(ours["position"], desktop[&path]["position"], "{path}");
+        seen += 1;
+    }
+    assert_eq!(seen, 8);
+}
+
 /// A small PBIR document set of our own: a page with a group and a member.
 fn sample_docs() -> BTreeMap<String, Value> {
     let page = "definition/pages/p1";

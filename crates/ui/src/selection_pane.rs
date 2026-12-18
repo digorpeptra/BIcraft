@@ -1,7 +1,8 @@
 //! The Selection pane, as Power BI Desktop's (ROADMAP M11.23): the visuals of the page shown
 //! from front to back, groups nested and foldable, with an eye that shows or hides a visual, a
 //! click that selects it on the canvas (Ctrl or Shift adds it), a double click that renames a
-//! group (`visual.rename_group`), and the layer and tab-order moves at the bottom. Every edit is
+//! group (`visual.rename_group`), a right-click menu on a row (`row_menu`: Group, Ungroup, Hide
+//! or Show), and the layer and tab-order moves at the bottom. Every edit is
 //! an engine command (one undo step, [`crate::panes::exec`]); the pane is pure view state
 //! otherwise (folded groups, the tab-order mode, the rename being typed).
 
@@ -333,6 +334,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             });
         });
 
+    let states: HashMap<&'static str, Result<(), String>> =
+        ROW_MENU.iter().map(|id| (*id, ribbon::state(app, id))).collect();
     let mut renaming = app.selection.renaming.take();
     let focus = app.selection.focus;
     app.selection.focus = false;
@@ -408,6 +411,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         if resp.double_clicked() && row.group && rename_ok {
                             start_rename = Some((row.name.clone(), row.label.clone()));
                         }
+                        // a right click selects the row, as a click does, unless it is selected
+                        if resp.secondary_clicked() && !row.selected {
+                            select = Some((row.name.clone(), false));
+                        }
+                        if let Some(picked) = crate::keyboard::context_menu(&resp, |ui| {
+                            row_menu(ui, l, &states, &page, row, &sel)
+                        })
+                        .and_then(|r| r.inner)
+                        {
+                            act = Some(picked);
+                        }
                         resp.on_hover_text(&row.name);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -456,4 +470,65 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     if let Some((id, params)) = act {
         exec(app, id, params);
     }
+}
+
+/// The commands of a row's right-click menu (the menu coverage test reads them).
+pub const ROW_MENU: &[&str] = &["visual.group", "visual.ungroup", "visual.set_hidden"];
+
+/// A row's right-click menu, as Desktop's Selection pane has: Group (the selection, when the row
+/// is in it and it holds two visuals or more), Ungroup (a group), Hide or Show. Returns the
+/// command picked with its parameters; each item is greyed with the reason when it cannot run.
+fn row_menu(
+    ui: &mut Ui,
+    l: Lang,
+    states: &HashMap<&'static str, Result<(), String>>,
+    page: &str,
+    row: &Row,
+    sel: &[String],
+) -> Option<(&'static str, Value)> {
+    ui.set_min_width(160.0);
+    let state = |id: &str, why: Option<&str>| -> Result<(), String> {
+        let st = states
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| Err(l.t("not available", "indisponible").into()));
+        match (st, why) {
+            (Ok(()), Some(w)) => Err(w.to_string()),
+            (st, _) => st,
+        }
+    };
+    let in_sel = sel.iter().any(|s| s.eq_ignore_ascii_case(&row.name));
+    let group = if in_sel && sel.len() >= 2 {
+        None
+    } else {
+        Some(l.t("select two visuals or more", "sélectionnez au moins deux visuels"))
+    };
+    let ungroup = (!row.group).then(|| l.t("not a group", "ce n'est pas un groupe"));
+    let mut picked = None;
+    if crate::menus::item(ui, l.t("Group", "Grouper"), &state("visual.group", group), l) {
+        picked = Some(("visual.group", json!({"page": page, "visuals": sel})));
+    }
+    if crate::menus::item(
+        ui,
+        l.t("Ungroup", "Dissocier"),
+        &state("visual.ungroup", ungroup),
+        l,
+    ) {
+        picked = Some(("visual.ungroup", json!({"page": page, "visual": row.name})));
+    }
+    let hide = if row.hidden {
+        l.t("Show", "Afficher")
+    } else {
+        l.t("Hide", "Masquer")
+    };
+    if crate::menus::item(ui, hide, &state("visual.set_hidden", None), l) {
+        picked = Some((
+            "visual.set_hidden",
+            json!({"page": page, "visual": row.name, "hidden": !row.hidden}),
+        ));
+    }
+    if picked.is_some() {
+        ui.close();
+    }
+    picked
 }

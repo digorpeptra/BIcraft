@@ -447,6 +447,9 @@ struct State {
     views: Mutex<HashMap<String, Arc<readview::Views>>>,
     /// The viewer's browser logins.
     logins: Mutex<viewer::Logins>,
+    /// The embed tokens an owner revoked (docs/embedding.md), kept beside the logins when they
+    /// are kept on disk.
+    embed_revoked: Mutex<bicraft_auth::embed::RevokedIds>,
     /// Viewer event streams open now.
     viewer_streams: AtomicUsize,
     /// The last revision of each workspace's closed sessions ([`State::revision_floor`]).
@@ -556,11 +559,19 @@ impl HttpServer {
         }
         let metrics = metrics::Metrics::new(config.metrics_workspace_label);
         let (logins, logins_error) = viewer::Logins::restore(config.logins_dir.clone());
+        let (embed_revoked, revoked_error) = match &config.logins_dir {
+            Some(d) => match logins::load_revoked(d) {
+                Ok(r) => (r, None),
+                Err(e) => (bicraft_auth::embed::RevokedIds::default(), Some(e)),
+            },
+            None => (bicraft_auth::embed::RevokedIds::default(), None),
+        };
         let state = Arc::new(State {
             metrics,
             metrics_stop: AtomicBool::new(false),
             views: Mutex::new(HashMap::new()),
             logins: Mutex::new(logins),
+            embed_revoked: Mutex::new(embed_revoked),
             rate: config.rate_limit.map(ratelimit::Buckets::new),
             failures: config.auth_failure_limit.map(ratelimit::Buckets::new),
             viewer_streams: AtomicUsize::new(0),
@@ -586,6 +597,15 @@ impl HttpServer {
                 "warn",
                 "viewer",
                 &format!("bicraft serve: the kept viewer logins could not be read (starting with none): {e}"),
+            );
+        }
+        if let Some(e) = revoked_error {
+            state.log(
+                "warn",
+                "viewer",
+                &format!(
+                    "bicraft serve: the revoked embed tokens could not be read (starting with none): {e}"
+                ),
             );
         }
         let tokens_watch = match (&state.config.auth, state.config.tokens_poll) {

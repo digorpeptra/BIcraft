@@ -1,0 +1,1 @@
+SELECT a, (SELECT max(c) FROM u WHERE u.a = t.a) AS m FROM t WHERE a IN (SELECT a FROM u) AND NOT EXISTS (SELECT 1 FROM v WHERE v.a = t.a)

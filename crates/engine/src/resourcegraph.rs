@@ -10,12 +10,17 @@
 //! `BICRAFT_RESOURCE_GRAPH_TOKEN`. It is read when the first request runs. See
 //! docs/formats/resource-graph.md.
 //!
+//! The Azure Cost Management connector (`allow_connectors: ["costmanagement"]`) shares that
+//! token and settings, and `source.navigate {kind: costmanagement}` lists its tables
+//! (docs/formats/cost-management.md).
+//!
 //! Role: connect connector
 
 use std::sync::{Arc, Mutex};
 
 use bicraft_data::connect::Arg;
 use bicraft_data::{Limits, SourceOptions};
+use bicraft_resourcegraph::cost::{self, CostManagementConnector};
 use bicraft_resourcegraph::{ResourceGraphConnector, Settings, Token};
 use serde_json::{Value, json};
 
@@ -63,7 +68,7 @@ pub(crate) fn key() -> String {
 }
 
 /// The token: the session's, else its sign-in's access token, else the environment's.
-fn token(store: &ResourceGraphTokens, sign_ins: &crate::signin::SignIns) -> Result<Token, String> {
+pub(crate) fn token(store: &ResourceGraphTokens, sign_ins: &crate::signin::SignIns) -> Result<Token, String> {
     if let Some(t) = store.get() {
         return Ok(t);
     }
@@ -190,6 +195,95 @@ pub(crate) fn navigate(s: &Session, p: &Value) -> Result<Value, String> {
         "items": [{"name": item.name, "kind": item.kind, "m": item.m, "hidden": item.hidden, "columns": columns}],
         "truncated": false,
         "allow_connectors": ["resourcegraph"],
+    }))
+}
+
+/// The Azure Cost Management connector of the session (`allow_connectors: ["costmanagement"]`):
+/// the same settings and token as Resource Graph's, both Microsoft Entra tokens for Azure
+/// Resource Manager (docs/formats/cost-management.md).
+pub(crate) fn cost_connector(s: &Session) -> Result<Arc<CostManagementConnector>, String> {
+    crate::sandbox::require_network(s, "the Azure Cost Management connector")?;
+    let settings = settings(s)?;
+    let store = s.resourcegraph_tokens.clone();
+    let sign_ins = s.sign_ins.clone();
+    Ok(Arc::new(CostManagementConnector::new(
+        Arc::new(move || token(&store, &sign_ins)),
+        settings,
+    )))
+}
+
+/// The Cost Management source's name as privacy levels key it.
+pub(crate) fn cost_key() -> String {
+    bicraft_data::privacy::normalize("costmanagement", cost::SOURCE)
+}
+
+/// `source.navigate {kind: costmanagement, scope, scope_value, months, start_date?,
+/// end_date?}`: the tables Learn lists for the scope's level, each item's `m`
+/// `AzureCostManagement.Tables(…){[Key=…]}[Data]` with its columns. Nothing is read.
+pub(crate) fn navigate_cost(_: &Session, p: &Value) -> Result<Value, String> {
+    allow(
+        p,
+        &["kind", "scope", "scope_value", "months", "start_date", "end_date"],
+    )?;
+    let scope = str_param(p, "scope")?;
+    let value = str_param(p, "scope_value")?;
+    let months = match p.get("months").and_then(Value::as_u64) {
+        Some(m) => u32::try_from(m).map_err(|_| "`months` is too large".to_string())?,
+        None => {
+            return Err(
+                "`months` is required: a whole number of months, 0 for start_date and end_date".into(),
+            );
+        }
+    };
+    let date = |k: &str| -> Result<Option<(i32, u8, u8)>, String> {
+        match opt_str(p, k)? {
+            None => Ok(None),
+            Some(t) => cost::parse_date(t)
+                .map(Some)
+                .ok_or_else(|| format!("`{k}` is a date written YYYY-MM-DD")),
+        }
+    };
+    let (start, end) = (date("start_date")?, date("end_date")?);
+    let as_arg =
+        |d: Option<(i32, u8, u8)>| d.map_or(Arg::Null, |(year, month, day)| Arg::Date { year, month, day });
+    let mut args = vec![
+        Arg::Text(scope.to_string()),
+        Arg::Text(value.to_string()),
+        Arg::Number(f64::from(months)),
+    ];
+    if start.is_some() || end.is_some() {
+        args.push(Arg::Record(vec![
+            ("startDate".into(), as_arg(start)),
+            ("endDate".into(), as_arg(end)),
+        ]));
+    }
+    // the connector's own checks, before anything is written
+    let call = cost::arguments(&args, cost::today()).map_err(|e| e.message)?;
+    let source = bicraft_data::m::navigate::cost_management_source(
+        cost::scope_name(scope).unwrap_or(scope),
+        value.trim(),
+        months,
+        start.zip(end),
+    );
+    let items: Vec<Value> = cost::tables(call.scope.level)
+        .map(|t| {
+            let columns: Vec<&str> = t.columns.iter().map(|(n, _)| *n).collect();
+            json!({
+                "name": t.name,
+                "kind": "Table",
+                "key": t.key(),
+                "m": bicraft_data::m::navigate::cost_management_item(&source, t.name, &t.key()),
+                "hidden": false,
+                "columns": columns,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "kind": "costmanagement",
+        "source": cost::SOURCE,
+        "items": items,
+        "truncated": false,
+        "allow_connectors": ["costmanagement"],
     }))
 }
 

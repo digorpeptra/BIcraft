@@ -98,6 +98,12 @@ pub(super) fn row_key(r: &[V]) -> Vec<Option<Key>> {
     r.iter().map(V::key).collect()
 }
 
+/// A row as the engine identifies stored rows (`DISTINCT`, grouping, `INTERSECT`, `EXCEPT`): blank
+/// is `None`, texts are one value when `keys` stores them as one (en-US: ASCII case only).
+pub(super) fn stored_row_key(r: &[V], keys: &bicraft_vertipaq::system::TextStorage) -> Vec<Option<Key>> {
+    r.iter().map(|v| v.stored_key(keys)).collect()
+}
+
 /// DAX sort order: blank first, then numbers (and dates), text (without case), booleans.
 pub(super) fn sort_cmp(a: &V, b: &V) -> Ordering {
     let rank = |v: &V| match v {
@@ -183,6 +189,51 @@ struct GroupCol {
 }
 
 impl Engine<'_, '_> {
+    /// The rows `INTERSECT` keeps of `t1` (`out`) spelled as `t2` spells their texts, in the
+    /// columns neither table has from the model: the engine gives both tables one dictionary,
+    /// filled from the second table first (Desktop 2.161.732.0: `INTERSECT(<"apple", "Apple">,
+    /// {"ω", "APPLE"})` gave `APPLE` twice, while a model column keeps its own spelling).
+    fn second_spelling(
+        &mut self,
+        t1: &Tab,
+        t2: &Tab,
+        right: &[Vec<V>],
+        out: &mut Tab,
+        keys: &bicraft_vertipaq::system::TextStorage,
+    ) {
+        let (c1, c2) = (self.tab_cols(t1), self.tab_cols(t2));
+        let fix: Vec<usize> = (0..c1.len())
+            .filter(|i| {
+                c1.get(*i).is_some_and(|c| c.lin.is_none()) && c2.get(*i).is_some_and(|c| c.lin.is_none())
+            })
+            .collect();
+        let Tab::Tuples { rows, .. } = out else {
+            return;
+        };
+        if fix.is_empty() || rows.is_empty() {
+            return;
+        }
+        let mut first: Vec<HashMap<bicraft_vertipaq::system::EquivalenceKey, &str>> =
+            vec![HashMap::new(); fix.len()];
+        for r in right {
+            for (m, i) in first.iter_mut().zip(&fix) {
+                if let Some(V::Text(t)) = r.get(*i) {
+                    m.entry(keys.equivalence_key(t)).or_insert(t.as_str());
+                }
+            }
+        }
+        for r in Arc::make_mut(rows).iter_mut() {
+            for (m, i) in first.iter().zip(&fix) {
+                if let Some(V::Text(t)) = r.get_mut(*i)
+                    && let Some(sp) = m.get(&keys.equivalence_key(t))
+                    && *sp != t.as_str()
+                {
+                    *t = (*sp).to_string();
+                }
+            }
+        }
+    }
+
     /// The table functions of this module; `None` for the others.
     pub(super) fn table_function(
         &mut self,
@@ -206,7 +257,7 @@ impl Engine<'_, '_> {
                 let mut all = scope;
                 all.extend(new.iter().cloned());
                 self.check_names(&all, f)?;
-                let vals = match self.each_direct_items(&t, &items, s)? {
+                let mut vals = match self.each_direct_items(&t, &items, s)? {
                     Some(v) => v,
                     None => self.each_with(&t, s, |eng, inner| {
                         items
@@ -215,6 +266,12 @@ impl Engine<'_, '_> {
                             .collect::<Result<Vec<V>, Fail>>()
                     })?,
                 };
+                // a computed column holds one spelling per stored value, the first met (Desktop
+                // 2.161.732.0 wrote `IF(…, UPPER("apple"), "apple")` as `apple` after `apple`)
+                let keys = self.text_keys();
+                for i in 0..items.len() {
+                    super::one_spelling(&mut vals, i, &keys);
+                }
                 let src = t.clone();
                 let out = extend(t, new, vals);
                 let exprs: Vec<&Expr> = items.iter().map(|(_, e)| *e).collect();
@@ -259,12 +316,20 @@ impl Engine<'_, '_> {
                 }
                 self.check_names(&cols, f)?;
                 let t = self.level_view_of(t, &exprs)?;
-                let rows = self.each_with(&t, s, |eng, inner| {
+                let mut rows = self.each_with(&t, s, |eng, inner| {
                     exprs
                         .iter()
                         .map(|e| eng.scalar(e, inner))
                         .collect::<Result<Vec<V>, Fail>>()
                 })?;
+                // a computed column holds one spelling per stored value, the first met (Desktop
+                // 2.161.732.0 wrote `SWITCH(…, "apple", "Apple")` as `apple` twice)
+                let keys = self.text_keys();
+                for (i, c) in cols.iter().enumerate() {
+                    if c.lin.is_none() {
+                        super::one_spelling(&mut rows, i, &keys);
+                    }
+                }
                 Tab::tuples(cols, rows)
             }
             "SUMMARIZE" => self.summarize(args, s)?,
@@ -423,6 +488,14 @@ impl Engine<'_, '_> {
                     rows.extend(self.tab_values(t)?.iter().cloned());
                     self.cap_rows(rows.len(), f)?;
                 }
+                // a column without lineage holds one spelling per stored value, the first met
+                // (Desktop 2.161.732.0: `UNION({"apple"}, {"APPLE"})` gave `apple` twice)
+                let storage = self.text_keys();
+                for (i, c) in cols.iter().enumerate() {
+                    if c.lin.is_none() {
+                        super::one_spelling(&mut rows, i, &storage);
+                    }
+                }
                 let mut out = Tab::tuples(cols, rows);
                 if marked && let Tab::Tuples { levels, .. } = &mut out {
                     *levels = Some(super::levels::composed(&keys, read, whole));
@@ -435,17 +508,23 @@ impl Engine<'_, '_> {
                 if self.tab_cols(&t1).len() != self.tab_cols(&t2).len() {
                     return dax_error(format!("{f}(): the tables have different numbers of columns"));
                 }
+                let keys = self.text_keys();
+                let right_rows = self.tab_values(&t2)?;
                 let right: HashSet<Vec<Option<Key>>> =
-                    self.tab_values(&t2)?.iter().map(|r| row_key(r)).collect();
+                    right_rows.iter().map(|r| stored_row_key(r, &keys)).collect();
                 let left = self.tab_values(&t1)?;
                 let keep = up == "INTERSECT";
                 let picked: Vec<usize> = left
                     .iter()
                     .enumerate()
-                    .filter(|(_, r)| right.contains(&row_key(r)) == keep)
+                    .filter(|(_, r)| right.contains(&stored_row_key(r, &keys)) == keep)
                     .map(|(i, _)| i)
                     .collect();
-                subset(&t1, &picked)
+                let mut out = subset(&t1, &picked);
+                if keep {
+                    self.second_spelling(&t1, &t2, &right_rows, &mut out, &keys);
+                }
+                out
             }
             "CALENDAR" => {
                 let lo = self.day_arg(need(args, 0, f)?, s)?;
@@ -532,11 +611,12 @@ impl Engine<'_, '_> {
             return Ok(t);
         }
         let vals = self.tab_values(&t)?;
+        let keys = self.text_keys();
         let mut seen = HashSet::new();
         let picked: Vec<usize> = vals
             .iter()
             .enumerate()
-            .filter(|(_, r)| seen.insert(row_key(r)))
+            .filter(|(_, r)| seen.insert(stored_row_key(r, &keys)))
             .map(|(i, _)| i)
             .collect();
         Ok(subset(&t, &picked))
@@ -768,6 +848,7 @@ impl Engine<'_, '_> {
         // with ROLLUP, each level's rows come in the order of the values' first rows, the last
         // group-by column of the table first (Desktop 2.160)
         let mut ranks: Vec<HashMap<Option<Key>, usize>> = vec![HashMap::new(); groups.len()];
+        let text_keys = self.text_keys();
         // the group-by columns in the summarized table's column order (not the order written:
         // `ROLLUPGROUP(Sales[Product], Sales[Region])` sorts by Product first, as Region comes
         // first in Sales); related columns after them
@@ -778,7 +859,7 @@ impl Engine<'_, '_> {
             for k in &keys {
                 for (m, v) in ranks.iter_mut().zip(k) {
                     let n = m.len();
-                    m.entry(v.key()).or_insert(n);
+                    m.entry(v.stored_key(&text_keys)).or_insert(n);
                 }
             }
         }
@@ -803,7 +884,7 @@ impl Engine<'_, '_> {
                         }
                     })
                     .collect();
-                let id = row_key(&kv);
+                let id = stored_row_key(&kv, &text_keys);
                 match index.get(&id) {
                     Some(at) => {
                         if let Some((_, m)) = found.get_mut(*at) {
@@ -818,7 +899,12 @@ impl Engine<'_, '_> {
             }
             self.cap_rows(out_rows.len().saturating_add(found.len()), f)?;
             if rolled_from.is_some() {
-                let rank = |gi: usize, v: &V| ranks.get(gi).and_then(|m| m.get(&v.key())).copied();
+                let rank = |gi: usize, v: &V| {
+                    ranks
+                        .get(gi)
+                        .and_then(|m| m.get(&v.stored_key(&text_keys)))
+                        .copied()
+                };
                 found.sort_by(|(a, _), (b, _)| {
                     for gi in by_place.iter().rev().copied() {
                         let o = rank(gi, a.get(gi).unwrap_or(&V::Blank))

@@ -80,6 +80,20 @@ impl Client {
         body: String,
         max_rows: usize,
     ) -> Result<RemoteRows, ConnectError> {
+        self.call_with(credential, action, body, |bytes| {
+            answer::read_answer(bytes, max_rows)
+        })
+    }
+
+    /// Sends the envelope `body` of the method `action` and reads its answer with `read`, which
+    /// gives a SOAP fault or an exception as a `DataSource` error.
+    pub(crate) fn call_with<T>(
+        &self,
+        credential: &Credential,
+        action: &str,
+        body: String,
+        read: impl Fn(&[u8]) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
         let mut req = self
             .agent
             .post(&self.url)
@@ -154,9 +168,9 @@ impl Client {
             }
         })?;
         match status {
-            200..=299 => answer::read_answer(&bytes, max_rows),
+            200..=299 => read(&bytes),
             // a SOAP fault comes with 500; another body is the server's own error page
-            500 => match answer::read_answer(&bytes, max_rows) {
+            500 => match read(&bytes) {
                 Err(e) if e.kind == ConnectErrorKind::DataSource => Err(e),
                 _ => Err(net(format!("{PRODUCT}: {} answered HTTP 500", self.url))),
             },

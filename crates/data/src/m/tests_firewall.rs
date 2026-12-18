@@ -596,6 +596,15 @@ fn the_fabric_entries_are_the_fabric_apis_source() {
     }
 }
 
+/// `SDMX.Contents` reads its data query URL anonymously: a web source named by that URL, so a
+/// level set for the service's web address applies to it.
+#[test]
+fn sdmx_is_a_web_source_named_by_its_url() {
+    let url = "https://stats.example.org/rest/data/F/A..";
+    let (kind, name) = firewall::connector_source("sdmx", "SDMX.Contents", Some(url));
+    assert_eq!((kind.as_str(), name.as_str()), ("web", url));
+}
+
 /// `OneLake.Contents` names a path, not a server: its source is OneLake's Data Lake Storage
 /// endpoint, an Azure Storage source normalized as the `onelake` account its credential is kept
 /// under, whatever the path.

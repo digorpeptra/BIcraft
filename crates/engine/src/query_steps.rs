@@ -3,11 +3,15 @@
 //! - `query.list`: the model's queries (tables loaded by an M partition, shared M expressions)
 //!   with their M;
 //! - `query.steps`: a query's applied steps (the variables of its `let`);
-//! - `query.apply_step`, `query.edit_step`, `query.remove_step`: one step added after another
-//!   (a transform of the editor's ribbon written as Power Query writes it), a step's formula or
-//!   name changed, a step removed. They take the query's M (`expression`, the editor's draft) or
-//!   a query of the model (`name`) and return the new M; they change nothing in the model, as
-//!   the editor's steps stay in the editor until Close & Apply;
+//! - `query.apply_step`, `query.edit_step`, `query.remove_step`, `query.move_step`: one step
+//!   added after another (a transform of the editor's ribbon written as Power Query writes it), a
+//!   step's formula or name changed, a step removed (or it and the steps after it), a step
+//!   moved. They take the query's M (`expression`, the editor's draft) or a query of the model
+//!   (`name`) and return the new M; they change nothing in the model, as the editor's steps stay
+//!   in the editor until Close & Apply;
+//! - `query.extract_previous`, `query.convert_parameter`, `query.create_function`: a step's
+//!   Extract previous (the steps before it become a new query the query reads), a query's
+//!   Convert to parameter and back, and its Create function, also on the editor's drafts;
 //! - `query.apply` (Close & Apply): the edited queries written back and their tables reloaded,
 //!   as one edit (one undo step), all or nothing.
 //!
@@ -47,17 +51,21 @@ fn query_text(s: &Session, p: &Value) -> Result<(&'static str, String, String), 
 }
 
 /// The steps of an answer.
-fn steps_json(st: &Steps) -> Value {
+fn steps_json(st: &Steps, movable: &[(bool, bool)]) -> Value {
     json!(
         st.steps
             .iter()
             .take(MAX_LISTED)
-            .map(|x| {
+            .enumerate()
+            .map(|(i, x)| {
                 // the step settings gear: the transform that wrote the step, when it reads back
                 let settings = bicraft_data::m::transform_parse::settings(&x.expression, &limits())
                     .map_or(Value::Null, |(_, v)| v);
+                // Move up and Move down: whether `query.move_step` takes the step there
+                let (up, down) = movable.get(i).copied().unwrap_or_default();
                 json!({"name": x.name, "expression": x.expression, "function": x.function,
-                    "settings": settings})
+                    "settings": settings, "move_up": up, "move_down": down,
+                    "description": x.description})
             })
             .collect::<Vec<_>>()
     )
@@ -65,12 +73,13 @@ fn steps_json(st: &Steps) -> Value {
 
 fn answer(s: &Session, name: &str, text: String, step: Option<&str>) -> Result<Value, String> {
     let st = steps::steps(&text, &limits())?;
+    let movable = steps::movable(&text, &limits())?;
     let connectors = crate::query_folding::needed_connectors(s, &text);
     Ok(json!({
         "name": name,
         "expression": text,
         "is_let": st.is_let,
-        "steps": steps_json(&st),
+        "steps": steps_json(&st, &movable),
         "result": st.result,
         "result_step": st.last().map(|x| x.name.clone()),
         "step": step,
@@ -94,6 +103,7 @@ pub(crate) fn query_list(s: &Session, p: &Value) -> Result<Value, String> {
             "expression": m,
             "partition": part.name,
             "partitions": t.partitions.len(),
+            "description": t.description,
             "hidden": t.is_hidden,
             "group": crate::query_groups::table_group(t),
             "parameter": false,
@@ -111,6 +121,7 @@ pub(crate) fn query_list(s: &Session, p: &Value) -> Result<Value, String> {
             "expression": e.expression,
             "partition": Value::Null,
             "partitions": 0,
+            "description": e.description,
             "hidden": false,
             "group": e.extra.get("queryGroup").cloned().unwrap_or(Value::Null),
             "parameter": e.expression.contains("IsParameterQuery=true")
@@ -119,6 +130,15 @@ pub(crate) fn query_list(s: &Session, p: &Value) -> Result<Value, String> {
             "include_in_refresh": Value::Null,
         }));
     }
+    // in the editor's order (`PBI_QueryOrder`, `query.move`); a query it does not list last
+    let order = crate::mquery::query_order(model);
+    out.sort_by_key(|q| {
+        let n = q.get("name").and_then(Value::as_str).unwrap_or_default();
+        order
+            .iter()
+            .position(|o| o.eq_ignore_ascii_case(n))
+            .unwrap_or(usize::MAX)
+    });
     Ok(json!({
         "queries": out,
         "groups": crate::query_groups::groups(model),
@@ -521,6 +541,7 @@ pub(crate) fn query_edit_step(s: &Session, p: &Value) -> Result<Value, String> {
             "formula",
             "new_name",
             "settings",
+            "description",
         ],
     )?;
     let (_, name, text) = query_text(s, p)?;
@@ -535,8 +556,15 @@ pub(crate) fn query_edit_step(s: &Session, p: &Value) -> Result<Value, String> {
         None => opt_str(p, "formula")?.map(str::to_string),
     };
     let new_name = opt_str(p, "new_name")?;
-    if formula.is_none() && new_name.is_none() {
-        return Err("query.edit_step needs `formula`, `settings` or `new_name`".into());
+    // the step's Properties: a text, or null (none)
+    let description = match p.get("description") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(d)) => Some(Some(d.as_str())),
+        Some(_) => return Err("parameter `description` must be a string or null".into()),
+    };
+    if formula.is_none() && new_name.is_none() && description.is_none() {
+        return Err("query.edit_step needs `formula`, `settings`, `new_name` or `description`".into());
     }
     let formula = formula.as_deref();
     let mut out = text;
@@ -550,6 +578,9 @@ pub(crate) fn query_edit_step(s: &Session, p: &Value) -> Result<Value, String> {
     if let Some(n) = new_name {
         out = steps::rename_step(&out, &current, n, &limits())?;
         current = n.to_string();
+    }
+    if let Some(d) = description {
+        out = steps::set_description(&out, &current, d, &limits())?;
     }
     answer(s, &name, out, Some(&current))
 }
@@ -580,13 +611,45 @@ fn from_settings(text: &str, step: &str, settings: &Value) -> Result<String, Str
     t.m(&input)
 }
 
-/// `query.remove_step`.
+/// `query.remove_step` (`until_end`: Delete until end, the step and every step after it).
 pub(crate) fn query_remove_step(s: &Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["name", "partition", "expression", "step"])?;
+    allow(p, &["name", "partition", "expression", "step", "until_end"])?;
     let (_, name, text) = query_text(s, p)?;
     let step = str_param(p, "step")?;
-    let out = steps::remove_step(&text, step, &limits())?;
+    let out = if opt_bool(p, "until_end")?.unwrap_or(false) {
+        steps::remove_until_end(&text, step, &limits())?
+    } else {
+        steps::remove_step(&text, step, &limits())?
+    };
     answer(s, &name, out, None)
+}
+
+/// `query.move_step`: a step moved `to` a place (`up`, `down` or its index, 0 the first).
+pub(crate) fn query_move_step(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["name", "partition", "expression", "step", "to"])?;
+    let (_, name, text) = query_text(s, p)?;
+    let step = str_param(p, "step")?;
+    let st = steps::steps(&text, &limits())?;
+    let at = st
+        .find(step)
+        .ok_or_else(|| format!("the query has no step `{step}`"))?;
+    let to = match p.get("to") {
+        Some(Value::String(d)) if d == "up" => at
+            .checked_sub(1)
+            .ok_or_else(|| format!("step `{step}` is the first step"))?,
+        Some(Value::String(d)) if d == "down" => at
+            .checked_add(1)
+            .filter(|t| *t < st.steps.len())
+            .ok_or_else(|| format!("step `{step}` is the last step"))?,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("`to` must be up, down or a step's index (0 is the first)")?,
+        _ => return Err("`to` must be up, down or a step's index (0 is the first)".into()),
+    };
+    let out = steps::move_step(&text, step, to, &limits())?;
+    let moved = st.steps.get(at).map(|x| x.name.as_str());
+    answer(s, &name, out, moved)
 }
 
 /// The M of query `name` at step `step` (`query.preview {step}`).
@@ -651,7 +714,18 @@ pub(crate) fn query_new(s: &Session, p: &Value) -> Result<Value, String> {
             if p.get("of").is_some_and(|v| !v.is_null()) {
                 return Err("a blank query is not made `of` another".into());
             }
-            (free_query_name(&taken, None)?, BLANK.to_string())
+            // a query pasted: its text, which must be M
+            let m = match opt_str(p, "expression")? {
+                Some(x) => {
+                    if x.len() > MAX_EXPRESSION {
+                        return Err(format!("the query is longer than {MAX_EXPRESSION} bytes"));
+                    }
+                    steps::steps(x, &limits())?;
+                    x.to_string()
+                }
+                None => BLANK.to_string(),
+            };
+            (free_query_name(&taken, None)?, m)
         }
         "duplicate" | "reference" => {
             let of = str_param(p, "of")?;
@@ -684,6 +758,146 @@ pub(crate) fn query_new(s: &Session, p: &Value) -> Result<Value, String> {
         }
     };
     Ok(json!({"name": name, "expression": m, "kind": kind}))
+}
+
+/// A new query's name: `new_name` when given (refused when taken), else Query1, Query2…
+fn new_query_name(taken: &[String], p: &Value) -> Result<String, String> {
+    match opt_str(p, "new_name")? {
+        Some(n) => {
+            check_name("query", n)?;
+            if is_taken(taken, n) {
+                return Err(format!("a query or table named `{n}` already exists"));
+            }
+            Ok(n.to_string())
+        }
+        None => free_query_name(taken, None),
+    }
+}
+
+/// `query.extract_previous` (a step's Extract previous): the steps before `step` become a new
+/// query, and the query starts from a reference to it. Nothing in the model changes.
+pub(crate) fn query_extract_previous(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(
+        p,
+        &["name", "partition", "expression", "step", "new_name", "names"],
+    )?;
+    let (_, name, text) = query_text(s, p)?;
+    let step = str_param(p, "step")?;
+    let mut taken = taken_names(s, p)?;
+    taken.push(name.clone());
+    let new_name = new_query_name(&taken, p)?;
+    let (head, rest) = steps::extract_previous(&text, step, &new_name, &limits())?;
+    let mut v = answer(s, &name, rest, None)?;
+    v["extracted"] = json!({"name": new_name, "expression": head});
+    Ok(v)
+}
+
+/// `query.convert_parameter {…, to: parameter | query}` (Convert to parameter, Convert to
+/// query): a query whose value is one literal written as a parameter, or a parameter's value
+/// alone. Nothing in the model changes.
+pub(crate) fn query_convert_parameter(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["name", "partition", "expression", "to"])?;
+    let (_, name, text) = query_text(s, p)?;
+    let to = str_param(p, "to")?;
+    let out = match to {
+        "parameter" => bicraft_data::m::sources::to_parameter(&text).ok_or(
+            "the query's value is not one literal (a text, a number, true or false, a date, time \
+             or duration written as #date(…) and the like): it cannot become a parameter",
+        )?,
+        "query" => bicraft_data::m::sources::to_query(&text)
+            .ok_or_else(|| format!("query `{name}` is not a parameter"))?,
+        other => return Err(format!("unknown `to` `{other}` (expected parameter or query)")),
+    };
+    let mut v = answer(s, &name, out, None)?;
+    v["parameter"] = json!(to == "parameter");
+    Ok(v)
+}
+
+/// The M type a function parameter takes for a parameter of `Type` `ty`.
+fn m_type(ty: Option<&str>) -> &'static str {
+    match ty.map(str::to_ascii_lowercase).as_deref() {
+        Some("text") => "text",
+        Some("number") => "number",
+        Some("logical") => "logical",
+        Some("date") => "date",
+        Some("datetime") => "datetime",
+        Some("datetimezone") => "datetimezone",
+        Some("time") => "time",
+        Some("duration") => "duration",
+        Some("binary") => "binary",
+        _ => "any",
+    }
+}
+
+/// `query.create_function` (a query's Create function): a function query whose parameters are
+/// the parameters the query reads, in the order it first reads them, and whose body is the
+/// query. Nothing in the model changes.
+pub(crate) fn query_create_function(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(
+        p,
+        &["name", "partition", "expression", "new_name", "names", "queries"],
+    )?;
+    let (_, name, text) = query_text(s, p)?;
+    if bicraft_data::m::sources::parameter_info(&text).is_some() {
+        return Err(format!(
+            "query `{name}` is a parameter: a function is made from a query"
+        ));
+    }
+    let a = bicraft_data::m::analyze(&text, &limits());
+    if let Some(e) = &a.syntax {
+        return Err(format!("the query does not parse: {}", e.message));
+    }
+    if a.result_type == Some("Function") {
+        return Err(format!("query `{name}` is a function already"));
+    }
+    // the parameters: the editor's drafts, then the model's queries they do not name
+    let drafts = match p.get("queries") {
+        None | Some(Value::Null) => &[][..],
+        Some(_) => objects(p, "queries")?,
+    };
+    if drafts.len() > MAX_QUERIES * 10 {
+        return Err("`queries` holds too many queries".into());
+    }
+    let mut known: Vec<(String, String)> = Vec::new();
+    for (i, q) in drafts.iter().enumerate() {
+        allow(q, &["name", "expression"]).map_err(|e| format!("queries[{i}]: {e}"))?;
+        let n = str_param(q, "name").map_err(|e| format!("queries[{i}]: {e}"))?;
+        let m = str_param(q, "expression").map_err(|e| format!("queries[{i}]: {e}"))?;
+        known.push((n.to_string(), m.to_string()));
+    }
+    let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
+    for e in &model.expressions {
+        if !known.iter().any(|(n, _)| n == &e.name) {
+            known.push((e.name.clone(), e.expression.clone()));
+        }
+    }
+    let mut args: Vec<(String, &'static str)> = Vec::new();
+    for r in &a.references {
+        if args.iter().any(|(n, _)| n == &r.name) {
+            continue;
+        }
+        let ty = known
+            .iter()
+            .find(|(n, _)| n == &r.name)
+            .and_then(|(_, m)| bicraft_data::m::sources::parameter_info(m));
+        if let Some(info) = ty {
+            args.push((r.name.clone(), m_type(info.declared_type.as_deref())));
+        }
+    }
+    let list: Vec<String> = args
+        .iter()
+        .map(|(n, ty)| format!("{} as {ty}", bicraft_data::m::transform::ident(n)))
+        .collect();
+    let m = format!("({}) => {}", list.join(", "), text.trim());
+    if m.len() > MAX_EXPRESSION {
+        return Err(format!("the query is longer than {MAX_EXPRESSION} bytes"));
+    }
+    steps::steps(&m, &limits())?;
+    let mut taken = taken_names(s, p)?;
+    taken.push(name.clone());
+    let new_name = new_query_name(&taken, p)?;
+    let names: Vec<&str> = args.iter().map(|(n, _)| n.as_str()).collect();
+    Ok(json!({"name": new_name, "expression": m, "of": name, "parameters": names}))
 }
 
 /// `query.rename`: a query renamed in the editor's drafts, the references of the other drafts
@@ -837,6 +1051,8 @@ pub(crate) fn query_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
             "moves",
             "loads",
             "includes",
+            "order",
+            "descriptions",
         ],
     )?;
     let renamed = renames(p)?;
@@ -856,7 +1072,7 @@ pub(crate) fn query_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
     if (list.is_empty() && !others) || list.len() > MAX_QUERIES {
         return Err(format!(
             "`queries` holds 1 to {MAX_QUERIES} queries (or name `renamed`, `removed`, `groups`, \
-             `moves`, `loads` or `includes`)"
+             `moves`, `loads`, `includes`, `order` or `descriptions`)"
         ));
     }
     let refresh = opt_bool(p, "refresh")?.unwrap_or(true);
@@ -922,12 +1138,16 @@ pub(crate) fn query_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
         for r in &removed {
             remove_query(s, r).map_err(|e| format!("deleting `{r}`: {e}"))?;
         }
+        // the descriptions and the order last: they name the queries as they are now
+        organize.descriptions_and_order(s)?;
         v["renamed"] = json!(done);
         v["removed"] = json!(removed);
         v["groups"] = json!(organize.groups.len());
         v["moves"] = json!(organize.moves.len());
         v["loads"] = json!(organize.loads.len());
         v["includes"] = json!(organize.includes.len());
+        v["order"] = json!(organize.order.is_some());
+        v["descriptions"] = json!(organize.descriptions.len());
         Ok(v)
     };
     match run(s) {

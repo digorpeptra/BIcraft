@@ -767,6 +767,7 @@ pub(crate) fn table_rows(s: &Session, p: &Value) -> Result<Value, String> {
     let limits = PreviewLimits {
         rows_per_visual: 0,
         top_rows: false,
+        offset: 0,
         table_rows: MAX_TABLE_ROWS,
         fallback_rows: MAX_TABLE_ROWS,
         budget: BUDGET,

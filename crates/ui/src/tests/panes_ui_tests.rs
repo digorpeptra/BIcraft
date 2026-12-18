@@ -776,3 +776,394 @@ fn the_data_pane_menus_delete_add_columns_and_mark_date_tables() {
     assert_eq!(sent.get("name"), Some(&json!("Calc")));
     assert!(h.query_by_label("Calc").is_none(), "the table is gone");
 }
+
+/// Shift+F10 on the focused node labelled `label`: its menu opens.
+fn shift_f10(h: &mut Harness<'_, App>, label: &str) {
+    h.get_all_by_label(label)
+        .max_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x))
+        .unwrap_or_else(|| panic!("no node `{label}`"))
+        .focus();
+    steps(h, 2);
+    for pressed in [true, false] {
+        h.event_modifiers(
+            Event::Key {
+                key: Key::F10,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+            },
+            Modifiers::SHIFT,
+        );
+        h.step();
+    }
+    steps(h, 3);
+}
+
+/// The last call sent with id `id`, waited for.
+fn sent_last(h: &mut Harness<'_, App>, id: &str) -> Value {
+    for _ in 0..200 {
+        h.step();
+        if h.state().calls_pending() == 0 {
+            break;
+        }
+    }
+    steps(h, 3);
+    let c = h.state().sent.iter().rev().find(|c| c.id == id).cloned();
+    c.map(|c| c.params)
+        .unwrap_or_else(|| panic!("`{id}` was not sent"))
+}
+
+/// The first page's filter cards: (field, how created).
+fn page_cards(h: &Harness<'_, App>) -> Vec<(String, String)> {
+    let snap = h.state().loaded.as_ref().unwrap().snap.clone();
+    snap["report"]["pages"][0]["filters"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|c| {
+            (
+                c["field"].as_str().unwrap_or("").to_string(),
+                c["how_created"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
+/// A Data pane field's Add to filters (G166): a column goes to the page shown (an empty card),
+/// to every page or to the selected visual; a measure only to the visual, greyed while none is
+/// selected. A column's Add to drillthrough adds it to the page shown, which becomes a
+/// drillthrough page, and is greyed there once the page drills through on it.
+#[test]
+fn the_data_pane_adds_a_field_to_filters_and_to_drillthrough() {
+    let mut h = open(false);
+    expand_sales(&mut h);
+    let page = visual_named(&h, "card").page;
+    // a column: This page, from the keyboard
+    shift_f10(&mut h, "Category");
+    h.get_by_label("Add to filters").click();
+    steps(&mut h, 3);
+    assert!(
+        h.get_by_label("This visual").accesskit_node().is_disabled(),
+        "no visual selected"
+    );
+    h.get_by_label("This page").click();
+    let p = sent_last(&mut h, "page.filter");
+    assert_eq!(p, json!({"page": page, "field": "Sales[Category]"}));
+    assert!(
+        page_cards(&h).iter().any(|(f, _)| f == "Sales[Category]"),
+        "the page has a card on the column: {:?}",
+        page_cards(&h)
+    );
+    // All pages
+    data_menu(&mut h, "Category");
+    h.get_by_label("Add to filters").click();
+    steps(&mut h, 3);
+    h.get_by_label("All pages").click();
+    assert_eq!(
+        sent_last(&mut h, "report.filter"),
+        json!({"field": "Sales[Category]"})
+    );
+    // a measure: the selected visual only
+    let chart = visual_named(&h, "clusteredColumnChart");
+    select(&mut h, &chart);
+    data_menu(&mut h, "Total");
+    h.get_by_label("Add to filters").click();
+    steps(&mut h, 3);
+    assert!(
+        h.query_by_label("This page").is_none(),
+        "a measure filters a visual"
+    );
+    assert!(h.query_by_label("Add to drillthrough").is_none());
+    h.get_by_label("This visual").click();
+    assert_eq!(
+        sent_last(&mut h, "visual.filter"),
+        json!({"page": chart.page, "visual": chart.visual, "field": "[Total]"})
+    );
+    // Add to drillthrough: the page shown becomes a drillthrough page on Sales[Amount]
+    data_menu(&mut h, "Amount");
+    h.get_by_label("Add to drillthrough").click();
+    steps(&mut h, 3);
+    let this = label_with(&h, egui::accesskit::Role::Button, &["(this page)"]);
+    h.get_by_label(&this).click();
+    let p = sent_last(&mut h, "page.set_type");
+    assert_eq!(
+        p,
+        json!({"page": page, "type": "drillthrough", "fields": ["Sales[Amount]"]})
+    );
+    let snap = h.state().loaded.as_ref().unwrap().snap.clone();
+    assert_eq!(snap["report"]["pages"][0]["page_type"], "drillthrough");
+    assert!(
+        page_cards(&h).contains(&("Sales[Amount]".into(), "Drillthrough".into())),
+        "{:?}",
+        page_cards(&h)
+    );
+    data_menu(&mut h, "Amount");
+    h.get_by_label("Add to drillthrough").click();
+    steps(&mut h, 3);
+    let this = label_with(&h, egui::accesskit::Role::Button, &["(this page)"]);
+    assert!(
+        h.get_by_label(&this).accesskit_node().is_disabled(),
+        "the page drills through on the column already"
+    );
+}
+
+/// A Data pane table's Unhide all shows its hidden columns and measures again, Collapse all and
+/// Expand all fold and unfold the pane's tree, and Edit query opens the Power Query editor on the
+/// table's query (G166); the menu opens by right click and by Shift+F10.
+#[test]
+fn the_data_pane_table_menu_unhides_all_folds_the_tree_and_edits_the_query() {
+    let mut h = open(false);
+    run_and_wait(
+        &mut h,
+        "column.set",
+        json!({"table": "Sales", "name": "Amount", "hidden": true}),
+    );
+    run_and_wait(
+        &mut h,
+        "measure.set",
+        json!({"table": "Sales", "name": "Total", "hidden": true}),
+    );
+    h.get_by_label("Sales").click();
+    steps(&mut h, 3);
+    assert!(h.query_by_label("Category").is_some(), "Sales is unrolled");
+    assert!(
+        h.query_by_label("Total").is_none(),
+        "hidden measures are left out"
+    );
+    data_menu(&mut h, "Sales");
+    h.get_by_label("Unhide all").click();
+    let _ = sent_last(&mut h, "column.set");
+    let _ = sent_last(&mut h, "measure.set");
+    let snap = h.state().loaded.as_ref().unwrap().snap.clone();
+    let table = &snap["model"]["tables"][0];
+    for kind in ["columns", "measures"] {
+        for o in table[kind].as_array().unwrap() {
+            assert_ne!(o["hidden"], json!(true), "{kind}: {o}");
+        }
+    }
+    assert!(h.query_by_label("Amount").is_some(), "the column is listed again");
+    // nothing left hidden: no Unhide all
+    data_menu(&mut h, "Sales");
+    assert!(h.query_by_label("Unhide all").is_none());
+    h.get_by_label("Collapse all").click();
+    steps(&mut h, 3);
+    assert!(h.state().panes.open.is_empty());
+    assert!(h.query_by_label("Amount").is_none(), "the tree is folded");
+    shift_f10(&mut h, "Sales");
+    h.get_by_label("Expand all").click();
+    steps(&mut h, 3);
+    assert!(h.state().panes.open.contains("t:Sales"));
+    assert!(h.query_by_label("Amount").is_some(), "the tree is unfolded");
+    data_menu(&mut h, "Sales");
+    h.get_by_label("Edit query").click();
+    let on_sales = |a: &App| {
+        a.cmd.pq.as_ref().is_some_and(|e| {
+            e.selected
+                .and_then(|i| e.queries.get(i))
+                .is_some_and(|q| q.name == "Sales")
+        })
+    };
+    for _ in 0..200 {
+        h.step();
+        if on_sales(h.state()) {
+            break;
+        }
+    }
+    assert!(
+        on_sales(h.state()),
+        "the Power Query editor opens on Sales' query"
+    );
+}
+
+/// A table's value in its well: Conditional formatting opens the dialog on that series, in the
+/// Format visual tab; on a chart the item is greyed (its formats are the Format pane's fx
+/// buttons); New quick measure opens the quick measure dialog with the field as its base (G166).
+#[test]
+fn the_well_menu_opens_conditional_formatting_and_a_quick_measure() {
+    let mut h = open(false);
+    let page = visual_named(&h, "card").page;
+    run_and_wait(
+        &mut h,
+        "visual.add",
+        json!({"page": page, "visual_type": "tableEx", "x": 900, "y": 20, "width": 300,
+               "height": 200, "fields": [{"role": "Values", "field": "Sales[Category]"},
+                                         {"role": "Values", "field": "[Total]"}]}),
+    );
+    let table = visual_named(&h, "tableEx");
+    select(&mut h, &table);
+    let total = item(&h, "Total", "Columns");
+    let at = center(&h, &total);
+    super::backstage_tests::right_click(&mut h, at);
+    steps(&mut h, 2);
+    h.get_by_label("Conditional formatting").click();
+    steps(&mut h, 3);
+    h.get_by_label("Background color").click();
+    for _ in 0..100 {
+        h.step();
+        if h.state().panes.format.cf.is_some() {
+            break;
+        }
+    }
+    assert_eq!(h.state().panes.format.tab, crate::format_pane::Tab::Format);
+    let d = h
+        .state()
+        .panes
+        .format
+        .cf
+        .as_ref()
+        .expect("the conditional formatting dialog opens");
+    assert_eq!((d.target, d.series.as_str()), ("background", "[Total]"));
+    h.state_mut().panes.format.cf = None;
+    h.state_mut().panes.format.tab = crate::format_pane::Tab::Build;
+    steps(&mut h, 3);
+    // New quick measure, from the keyboard
+    let total = item(&h, "Total", "Columns");
+    shift_f10(&mut h, &total);
+    h.get_by_label("New quick measure").click();
+    steps(&mut h, 3);
+    let q = h
+        .state()
+        .cmd
+        .quick
+        .as_ref()
+        .expect("the quick measure dialog opens");
+    assert_eq!(q.fields.get("base"), Some(&json!("[Total]")));
+    h.state_mut().cmd.quick = None;
+    steps(&mut h, 2);
+    // a chart's value: greyed
+    let chart = visual_named(&h, "clusteredColumnChart");
+    select(&mut h, &chart);
+    let y = label_with(&h, egui::accesskit::Role::Button, &["Total", " in "]);
+    let at = center(&h, &y);
+    super::backstage_tests::right_click(&mut h, at);
+    steps(&mut h, 2);
+    assert!(
+        h.get_by_label("Conditional formatting")
+            .accesskit_node()
+            .is_disabled()
+    );
+}
+
+/// Properties on a table, a column and a measure of the Data pane (G166): the Model view, with
+/// the object selected alone and its Properties pane on it; by right click and Shift+F10.
+#[test]
+fn the_data_pane_properties_show_the_object_in_the_model_view() {
+    use crate::model_view::Sel;
+    let mut h = open(false);
+    let properties = |h: &mut Harness<'_, App>| {
+        h.get_all_by_label("Properties")
+            .max_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
+            .expect("the menu's Properties")
+            .click();
+        steps(h, 4);
+    };
+    let back = |h: &mut Harness<'_, App>| {
+        h.state_mut().show_tab(crate::app::Tab::Report);
+        steps(h, 4);
+    };
+    data_menu(&mut h, "Sales");
+    properties(&mut h);
+    assert_eq!(h.state().tab, crate::app::Tab::Model);
+    assert_eq!(h.state().model_view.selection(), [Sel::Table("Sales".into())]);
+    back(&mut h);
+    h.get_by_label("Sales").click();
+    steps(&mut h, 3);
+    shift_f10(&mut h, "Category");
+    properties(&mut h);
+    assert_eq!(h.state().tab, crate::app::Tab::Model);
+    assert_eq!(
+        h.state().model_view.selection(),
+        [Sel::Column {
+            table: "Sales".into(),
+            name: "Category".into()
+        }]
+    );
+    back(&mut h);
+    data_menu(&mut h, "Total");
+    properties(&mut h);
+    assert_eq!(
+        h.state().model_view.selection(),
+        [Sel::Measure {
+            table: "Sales".into(),
+            name: "Total".into()
+        }]
+    );
+}
+
+/// A display folder's menu in the Data pane (G166): Rename opens a name field in the tree
+/// (Escape cancels, Enter renames: every object inside follows, its subfolders too), Unhide all
+/// shows its hidden objects, Delete folder moves its objects up to where it was (the table's root
+/// here); one `column.set` or `measure.set` per object; by right click and by Shift+F10.
+#[test]
+fn the_data_pane_folder_menu_renames_unhides_and_deletes_the_folder() {
+    let mut h = open(false);
+    run_and_wait(
+        &mut h,
+        "column.set",
+        json!({"table": "Sales", "name": "Amount", "display_folder": "Money"}),
+    );
+    run_and_wait(
+        &mut h,
+        "measure.set",
+        json!({"table": "Sales", "name": "Total", "display_folder": "Money\\Raw", "hidden": true}),
+    );
+    h.get_by_label("Sales").click();
+    steps(&mut h, 3);
+    let folder = |h: &Harness<'_, App>, kind: &str, name: &str| -> Value {
+        let snap = h.state().loaded.as_ref().unwrap().snap.clone();
+        snap["model"]["tables"][0][kind]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["name"] == name)
+            .map(|o| o["display_folder"].clone())
+            .unwrap_or(Value::Null)
+    };
+    let field = |h: &Harness<'_, App>| {
+        h.query_by(|n| {
+            n.role() == egui::accesskit::Role::TextInput && n.label().as_deref() == Some("Folder name")
+        })
+        .is_some()
+    };
+    // Rename, then Escape: nothing sent
+    data_menu(&mut h, "Money");
+    h.get_by_label("Rename").click();
+    steps(&mut h, 3);
+    assert!(field(&h), "the name field is in the tree");
+    let sent = h.state().sent.len();
+    h.key_press(Key::Escape);
+    steps(&mut h, 3);
+    assert!(!field(&h));
+    assert_eq!(h.state().sent.len(), sent);
+    // Rename from the keyboard, Enter: the folder's objects follow
+    shift_f10(&mut h, "Money");
+    h.get_by_label("Rename").click();
+    steps(&mut h, 3);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.get_by(|n| n.role() == egui::accesskit::Role::TextInput && n.label().as_deref() == Some("Folder name"))
+        .type_text("Cash");
+    steps(&mut h, 2);
+    h.key_press(Key::Enter);
+    let p = sent_last(&mut h, "measure.set");
+    assert_eq!(p["display_folder"], "Cash\\Raw");
+    let p = sent_last(&mut h, "column.set");
+    assert_eq!(
+        (&p["name"], &p["display_folder"]),
+        (&json!("Amount"), &json!("Cash"))
+    );
+    assert_eq!(folder(&h, "columns", "Amount"), "Cash");
+    assert_eq!(folder(&h, "measures", "Total"), "Cash\\Raw");
+    // Unhide all: the hidden measure inside
+    data_menu(&mut h, "Cash");
+    h.get_by_label("Unhide all").click();
+    let p = sent_last(&mut h, "measure.set");
+    assert_eq!((&p["name"], &p["hidden"]), (&json!("Total"), &json!(false)));
+    // Delete folder: Amount to the table's root, Total's subfolder up a level
+    data_menu(&mut h, "Cash");
+    h.get_by_label("Delete folder").click();
+    let _ = sent_last(&mut h, "measure.set");
+    assert_eq!(folder(&h, "columns", "Amount"), Value::Null);
+    assert_eq!(folder(&h, "measures", "Total"), "Raw");
+}

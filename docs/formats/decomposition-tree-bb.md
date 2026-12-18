@@ -7,7 +7,8 @@ snapshot's `data.decomp`) and `crates/render/src/decomp.rs` (the drawing and its
 Sources: the public visualConfiguration schema (`ExpansionState`, `LevelExpansionState`,
 `AILevelInformation`, `AIDecompositionMethod`), the public report theme schema (the visual's
 formatting objects and their enumerations), and black-box tests against Power BI Desktop
-2.159.1231.0 (Store edition, UI fr-FR, 2026-11-04): reports BIcraft generated, opened in Desktop,
+2.159.1231.0 (Store edition, UI fr-FR, 2026-11-04) and 2.161.732.0 (2026-12-17, the geometry
+below): reports BIcraft generated, opened in Desktop,
 the rendered page read through its WebView2 DevTools port (visible text, element classes,
 ARIA labels, SVG geometry), Desktop's own UI driven by mouse events, the files Desktop saved read
 back. Every source is listed, dated, in
@@ -73,20 +74,25 @@ No `sortDefinition` is written; one written by hand is honoured (test D07).
 ## Drawing
 
 Measured in Desktop's SVG (report pixels: its CSS pixels at the 103 % zoom of the tests divided
-by 1.029; the body is the visual less 5 px of padding on each side):
+by 1.029; the body is the visual less 5 px of padding on each side). Geometry of Desktop
+2.161.732.0 (D01–D33, 2026-12-17), 2.159's in brackets:
 
 | What | Value |
 |---|---|
-| Bars | 130 × 9.7 px, background `#EFEFEF`, fill the first theme colour; length proportional to the level's largest absolute value (`dataBars.dataBarScalingType` `levelMaximum`; `parentNode`: to the parent's value, D11; `topNode`: to the root's) |
+| Bars | 130 × 10 px (9.7), background `#EFEFEF`, fill the first theme colour; length proportional to the level's largest absolute value (`dataBars.dataBarScalingType` `levelMaximum`; `parentNode`: to the parent's value, D11; `topNode`: to the root's) |
+| Negative values | a level holding a negative value puts zero in the middle of the bar: positive bars grow right from it, negative ones left, the largest absolute value filling half the bar; a level with none keeps zero at the left; negative bars `#12239E` (the default theme's second colour) unless `negativeBarColor` is set; the value shows its minus sign (2.161.732.0, X01, X13) |
+| `axisStart` / `axisEnd` | the range maps onto the bar's length; a bar runs from zero to its value, both kept inside the range, the root included: with a range from 0 it is filled for `value / axisEnd` (2.161.732.0, X03, X04), from −5 000 to 15 000 zero sits a quarter into the bar, positive bars grow right and negative ones left from it (D26) |
+| Colours | `positiveBarColor` colours the positive bars and the root (X02); given by a measure, it is the measure's value at the tree's total, one colour for every positive bar and the root (D27); a `dataBarColor` given by a measure (a field-value colour) leaves the bars in the default colour (X05) |
+| Tooltip | a bar's tooltip lists the level's field and member, the analysed measure, then each Tooltips field, formatted as the model formats it (2.161.732.0, X06: Region, Total, Margin %); a column field shows its aggregation, a text column's Min named "First" (D28: "Somme de Cost", "Premier Category") |
 | Columns | root bar at x = 24.3; levels every 180 px (dense 162, sparse 216) |
-| Rows | bars every 59.33 px (dense 47.47, sparse 71.2); the root and the bar area centred on `(h + 22.33) / 2`, a body under 319 px laid out as if 319 px high (D18) |
-| Bars that fit | `floor((h − 104) / pitch)` (D02, D11, D18–D22); `tree.barsPerLevel` does not change it (D08: 6 asked, 4 shown; D22: 3 asked, 6 shown) |
+| Rows | bars every 62 px (dense 49.6, sparse 74.4; 59.33); the root and the bar area centred on `(h + 16.2) / 2` (`+ 22.33`), a body under 341 px laid out as if 341 px high (319; D18, D33); the tree's element starts 8.6 px into the body |
+| Bars that fit | `floor((h − 125) / pitch)` (`h − 104`; D02, D11, D18–D22, D29–D33); `tree.barsPerLevel` does not change it (D08: 6 asked, 4 shown; D22: 3 asked, 6 shown) |
 | Children | centred on their parent's bar, kept inside the bar area (D03, D06) |
-| Window | a level longer than the bars that fit shows `n` of them: with a selected member, that member in the middle (`start = sel − floor(n/2)`, clamped; D03, D05, D06, D12, D21, D23); without one, the window ends four members before the last (`start = max(0, total − n − 4)`; D02, D08, D14–D17, D19, D20, D22: an empirical fit of every case seen); scroll arrows above and below |
+| Window | a level longer than the bars that fit shows `n` of them: with a selected member, that member in the middle (`start = sel − floor(n/2)`, clamped; D03, D05, D06, D12, D21, D23); without one, the window ends at the tenth member, or four members before the last when that comes first (`start = max(0, min(total − 4, 10) − n)`; D02, D08, D14–D17, D19, D20, D22, on 2.161.732.0 X01, X03, X07–X12, X14 with 3 to 13 bars and D29–D32 with 15, 28 and 42 members); scroll arrows above and below, centred 27 px above the first bar's centre and 60 px below the last's (57 on 2.159; at 300 px high below the visual's edge, D18, D33); a click on an arrow shows the next or previous `n` members, the start kept between 0 and `total − n` (2.161.732.0, X01, X03, X07–X11, X14) |
 | Width | levels that do not fit are clipped on the right (D21) |
 | Labels | member 12 px at bar centre + 14, value 12 px at + 27.6, 4.9 px from the bar's left; members on the path in bold, their bar background with a 1 px `#C8C8C8` border |
 | Links | from the parent bar's right end to each child bar's left end, a cubic curve with both control points at mid-x (`tree.connectorType` `round`: the first at the start, D11); the link to the selected child 1.5 px in the accent colour (dotted when an AI split selected it, D13), the others 1 px `#EFEFEF` |
-| Headers | a 56.4 px band; field name 16 px at y 19.9, an accent underline (2 px at y 29.1) as wide as the bars, a remove cross (×) at the right end, the selected member 12 px at y 41.8 when a level is shown below it; the AI lightbulb (accent colour) left of the name |
+| Headers | a 66.2 px band (56.4); field name 16 px at y 29.7 (19.9), an accent underline (2 px at y 38.9; 29.1) as wide as the bars, a remove cross (×) at the right end, the selected member 12 px at y 51.6 (41.8) when a level is shown below it; the AI lightbulb (accent colour) left of the name |
 | "+" | right of each bar of the last level (and of the root alone) while Explain-by fields are left; its menu lists the two AI splits (Microsoft Learn's *Create and View Decomposition Tree Visuals in Power BI* names them "High Value" and "Low Value"; Desktop showed its French texts) when `analysis.aiEnabled` is not false, then the free fields |
 | Values | the measure's format string; `dataLabels.dataLabelDisplayUnits` / `dataLabelPrecision` apply (D11: `593,3K`); no automatic display units |
 
@@ -108,18 +114,20 @@ Observed in Desktop (test `save`):
 |---|---|
 | save | one tree (`Total` by Region, Category, Channel, Segment, Product) expanded in Desktop's UI: Region, "High value" under South, a click on East, Segment under Store, "Low value" under Retail; saved after each step and read back |
 | D01–D23 | `cargo xtask oracle-gen decomp`: one tree per page with a written expansion state (see `xtask/src/oracles/decomp.rs` for each page's note), opened in Desktop and read (`xtask/decomposition-tree-oracle/read.mjs`); the corpus is `testsupport/decomp_oracle/corpus.json` |
+| X01–X14 | 2026-12-17, Desktop 2.161.732.0: trees of ours on the same model (negative values, `axisStart`/`axisEnd`, bar colours, a Tooltips field, long levels at heights from 300 to 960 px), read the same way, the scroll arrows clicked and a bar hovered; the values are in `crates/render/tests/desktop/decomp_tree.json` |
+| D01–D33 on 2.161 | 2026-12-17, Desktop 2.161.732.0: D01–D23 recorded again and D24–D33 added (negatives under parent and root scaling, an axis range around zero, a measure on `positiveBarColor`, column Tooltips fields, levels of 15 to 42 members, a 300 px tree), with the scroll arrows' places and D28's tooltip; `testsupport/decomp_oracle/corpus.json`, the 2.159.1231.0 recording kept as `corpus-2.159.json` |
 
 ## Unknowns
 
-- Why a long level with no selected member starts where it does: the rule above fits the nine
-  cases seen, no more.
-- The layout of bodies under 319 px: one case (D18).
-- Negative values, `dataBarScalingType` `topNode`, `axisStart`/`axisEnd`, conditional colours of
-  bars: not tested.
+- The window rule (the tenth member, or four before the last) fits every case seen, 5 to 42
+  members; levels longer than 42 members were not tried.
+- At 300 px high (X12, D18, D33) the down arrow sits under the visual's lower edge; a click there
+  did nothing.
+- The layout of bodies under 341 px: two cases (D18, D33).
+- A `negativeBarColor` given by a measure: not tested.
 - Ties between AI candidates: the first field in Explain-by order is kept (one tie seen, in
   Desktop's favour of the earlier field).
 - `defaultClickAction: 'toggle'`: not observed in Desktop. BIcraft follows the public theme
   schema's description ("Collapse": a click on an intermediate member of the selected path
   collapses the tree instead of filtering): the levels below that member are removed.
-- How far Desktop's scroll arrows move a level, and how it scrolls a tree wider than the visual:
-  not recorded (BIcraft moves by one window and by one level).
+- How Desktop scrolls a tree wider than the visual: not recorded (BIcraft moves by one level).

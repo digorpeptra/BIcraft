@@ -91,7 +91,23 @@ static SHARED: &[Entry] = &[
     ("query.apply_step", crate::query_steps::query_apply_step, &[]),
     ("query.edit_step", crate::query_steps::query_edit_step, &[]),
     ("query.remove_step", crate::query_steps::query_remove_step, &[]),
+    ("query.move_step", crate::query_steps::query_move_step, &[]),
     ("query.new", crate::query_steps::query_new, &[]),
+    (
+        "query.extract_previous",
+        crate::query_steps::query_extract_previous,
+        &[],
+    ),
+    (
+        "query.convert_parameter",
+        crate::query_steps::query_convert_parameter,
+        &[],
+    ),
+    (
+        "query.create_function",
+        crate::query_steps::query_create_function,
+        &[],
+    ),
     ("query.rename", crate::query_steps::query_rename, &[]),
     ("source.navigate", crate::get_data::source_navigate, &[]),
     ("source.settings", crate::source_settings::source_settings, &[]),
@@ -140,6 +156,7 @@ static SHARED: &[Entry] = &[
     ("visual.export_data", crate::export_data::visual_export_data, &[]),
     ("visual.props", crate::visual_props::visual_props, &[]),
     ("visual.records", crate::see_records::visual_records, &[]),
+    ("visual.rows", crate::visual_rows::visual_rows, &[]),
     ("visual.analyze", crate::visual_analyze::visual_analyze, &[]),
     (
         "visual.explain_anomaly",

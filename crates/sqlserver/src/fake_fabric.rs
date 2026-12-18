@@ -6,8 +6,12 @@
 //! `properties.sqlEndpointProperties`, a SQL database's `properties.serverFqdn` and
 //! `databaseName`, the latter `<displayName>-<id>`), a few
 //! entries per page with a `continuationToken` naming the next one. A request without the
-//! script's bearer token gets HTTP 401 with an `errorCode`. Written for these tests; no Fabric
-//! service is involved.
+//! script's bearer token gets HTTP 401 with an `errorCode`. It also answers the Azure Resource
+//! Manager listings `Synapse.Contents` calls (`GET /subscriptions`, a subscription's
+//! `Microsoft.Synapse/workspaces`, a workspace's `sqlPools`, each with an `api-version`), a few
+//! entries per page with a `nextLink` naming the next one, and ARM's `{"error": {code, message}}`
+//! errors. Written for these tests; no Fabric
+//! or Azure service is involved.
 //!
 //! Role: serve connector (test)
 
@@ -56,6 +60,12 @@ pub struct Script {
     pub page_size: usize,
     /// Every page names a next one, forever.
     pub endless: bool,
+    /// Azure Resource Manager: the subscription ids it lists.
+    pub subscriptions: Vec<String>,
+    /// Azure Resource Manager: the Synapse workspaces it lists.
+    pub synapse: Vec<SynapseWorkspace>,
+    /// The host a `nextLink` names instead of the request's own (a link elsewhere).
+    pub next_host: Option<String>,
 }
 
 impl Script {
@@ -69,8 +79,24 @@ impl Script {
             items,
             page_size: 2,
             endless: false,
+            subscriptions: Vec::new(),
+            synapse: Vec::new(),
+            next_host: None,
         }
     }
+}
+
+/// An Azure Synapse Analytics workspace of the fake's Azure Resource Manager listings.
+#[derive(Debug, Clone)]
+pub struct SynapseWorkspace {
+    pub subscription: String,
+    pub group: String,
+    pub name: String,
+    /// `connectivityEndpoints.sql` and `.sqlOnDemand`.
+    pub sql: String,
+    pub serverless: String,
+    /// Dedicated SQL pools: (name, `properties.status`).
+    pub pools: Vec<(String, String)>,
 }
 
 /// What the server saw.
@@ -92,6 +118,11 @@ impl FakeFabric {
     /// The API base URL clients use: `http://127.0.0.1:<port>/v1`.
     pub fn api(&self) -> String {
         format!("http://127.0.0.1:{}/v1", self.port)
+    }
+
+    /// The Azure Resource Manager base URL clients use: `http://127.0.0.1:<port>`.
+    pub fn arm(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
     }
 
     pub fn seen(&self) -> Seen {
@@ -171,6 +202,103 @@ fn listing(script: &Script, path: &str) -> Option<Vec<Value>> {
     }
 }
 
+/// The entries of an Azure Resource Manager listing at `path`, or `None` for an unknown path.
+fn arm_listing(script: &Script, path: &str) -> Option<Vec<Value>> {
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match parts.as_slice() {
+        ["subscriptions"] => Some(
+            script
+                .subscriptions
+                .iter()
+                .map(|s| json!({"id": format!("/subscriptions/{s}"), "subscriptionId": s, "displayName": s, "state": "Enabled"}))
+                .collect(),
+        ),
+        ["subscriptions", s, "providers", "Microsoft.Synapse", "workspaces"] => Some(
+            script
+                .synapse
+                .iter()
+                .filter(|w| w.subscription == *s)
+                .map(|w| {
+                    json!({
+                        "id": format!("/subscriptions/{s}/resourceGroups/{}/providers/Microsoft.Synapse/workspaces/{}", w.group, w.name),
+                        "name": w.name,
+                        "type": "Microsoft.Synapse/workspaces",
+                        "location": "westeurope",
+                        "properties": {"connectivityEndpoints": {"dev": format!("https://{}.dev.azuresynapse.net", w.name),
+                            "sql": w.sql, "sqlOnDemand": w.serverless}, "provisioningState": "Succeeded"}
+                    })
+                })
+                .collect(),
+        ),
+        ["subscriptions", s, "resourceGroups", g, "providers", "Microsoft.Synapse", "workspaces", n, "sqlPools"] => {
+            let w = script
+                .synapse
+                .iter()
+                .find(|w| w.subscription == *s && w.group == *g && w.name == *n)?;
+            Some(
+                w.pools
+                    .iter()
+                    .map(|(name, status)| {
+                        json!({"id": format!("{}/sqlPools/{name}", path.trim_end_matches("/sqlPools")), "name": name,
+                               "type": "Microsoft.Synapse/workspaces/sqlPools", "sku": {"name": "DW100c"},
+                               "properties": {"status": status, "provisioningState": "Succeeded"}})
+                    })
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// An Azure Resource Manager answer to `path?query`: 401 without the token, else a page of the
+/// listing from `$skipToken`, its `nextLink` on `host` (or the script's `next_host`).
+fn arm(script: &Script, signed: bool, host: &str, path: &str, query: &str) -> (u16, Value) {
+    let error = |code: &str, message: &str| json!({"error": {"code": code, "message": message}});
+    if !signed {
+        return (
+            401,
+            error("InvalidAuthenticationToken", "The access token is invalid."),
+        );
+    }
+    let param = |k: &str| {
+        query
+            .split('&')
+            .find_map(|p| p.strip_prefix(k).and_then(|v| v.strip_prefix('=')))
+    };
+    let Some(version) = param("api-version") else {
+        return (
+            400,
+            error(
+                "MissingApiVersionParameter",
+                "The api-version query parameter is required.",
+            ),
+        );
+    };
+    let Some(all) = arm_listing(script, path) else {
+        return (404, error("ResourceNotFound", "The resource was not found."));
+    };
+    let start: usize = param("$skipToken")
+        .and_then(|t| t.strip_prefix('p'))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    let size = script.page_size.max(1);
+    let end = start.saturating_add(size).min(all.len());
+    let values: Vec<Value> = all.get(start.min(end)..end).unwrap_or_default().to_vec();
+    let next = if script.endless {
+        Some(start.saturating_add(size))
+    } else {
+        (end < all.len()).then_some(end)
+    };
+    let mut v = json!({"value": values});
+    if let Some(n) = next {
+        let host = script.next_host.as_deref().unwrap_or(host);
+        v["nextLink"] = json!(format!(
+            "http://{host}{path}?api-version={version}&$skipToken=p{n}"
+        ));
+    }
+    (200, v)
+}
+
 fn serve(conn: TcpStream, script: &Script, seen: &Mutex<Seen>) -> std::io::Result<()> {
     conn.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut out = conn.try_clone()?;
@@ -180,7 +308,7 @@ fn serve(conn: TcpStream, script: &Script, seen: &Mutex<Seen>) -> std::io::Resul
         return Ok(());
     }
     let target = line.split_whitespace().nth(1).unwrap_or("").to_string();
-    let mut auth = String::new();
+    let (mut auth, mut host) = (String::new(), String::new());
     for _ in 0..100 {
         let mut l = String::new();
         if r.read_line(&mut l)? == 0 || l.trim().is_empty() {
@@ -190,6 +318,10 @@ fn serve(conn: TcpStream, script: &Script, seen: &Mutex<Seen>) -> std::io::Resul
             && n.trim().eq_ignore_ascii_case("authorization")
         {
             auth = v.trim().to_string();
+        } else if let Some((n, v)) = l.split_once(':')
+            && n.trim().eq_ignore_ascii_case("host")
+        {
+            host = v.trim().to_string();
         }
     }
     let signed = auth == format!("Bearer {}", script.token);
@@ -198,7 +330,9 @@ fn serve(conn: TcpStream, script: &Script, seen: &Mutex<Seen>) -> std::io::Resul
         s.signed.push(signed);
     }
     let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
-    let (status, body) = if !signed {
+    let (status, body) = if path.starts_with("/subscriptions") {
+        arm(script, signed, &host, path, query)
+    } else if !signed {
         (
             401,
             json!({"requestId": "fake", "errorCode": "TokenExpired", "message": "Access token has expired, resubmit with a new access token"}),

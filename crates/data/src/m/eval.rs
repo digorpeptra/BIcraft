@@ -559,7 +559,7 @@ impl Interp {
                     a => self.op_error("or", &a, &Value::Null),
                 }
             }
-            Expr::Binary(BinOp::Coalesce, a, b) => match self.eval(a, env)? {
+            Expr::Binary(BinOp::Coalesce, a, b) => match self.eval(a, env).and_then(|v| self.read(v))? {
                 Value::Null => self.eval(b, env),
                 v => Ok(v),
             },
@@ -747,11 +747,17 @@ impl Interp {
     fn call_inner(&mut self, func: &Func, mut args: Vec<Value>) -> Res<Value> {
         self.tick(1)?;
         // a library function called back with a query read through `#shared` (`List.Transform`
-        // over its values): the function gets the query's value
-        if args.iter().any(|v| matches!(v, Value::QueryRef(_))) {
+        // over its values): the function gets the query's value. A connector's deferred record (an
+        // OData navigation column) is read for a library function; a closure gets it unread, read
+        // where its body uses it as a record (`[Name]`, an operator, a library call), so a step
+        // that only tests its type (`v is record`) sends no request
+        let closure = matches!(func, Func::Closure { .. });
+        let unread =
+            |v: &Value| matches!(v, Value::QueryRef(_)) || (!closure && matches!(v, Value::Deferred(_)));
+        if args.iter().any(unread) {
             for a in &mut args {
-                if let Value::QueryRef(_) = a {
-                    let r = self.resolve(std::mem::replace(a, Value::Null));
+                if unread(a) {
+                    let r = self.read(std::mem::replace(a, Value::Null));
                     *a = Value::store(r)?;
                 }
             }
@@ -829,6 +835,7 @@ impl Interp {
                 Func::Native(
                     super::value::Native::Typed(t, _) | super::value::Native::ScalarVector(t, _),
                 ) => t.ext().sig.map_or(0, |s| s.params.len()),
+                Func::Native(super::value::Native::Remote(f)) => f.ty.ext().sig.map_or(0, |s| s.params.len()),
                 Func::Native(_) => 1,
                 Func::Connector(_) => 3,
                 Func::Library(_) => 0,
@@ -841,6 +848,10 @@ impl Interp {
         if let Value::Remote(_) | Value::Lazy(_) = v {
             let t = super::remote::force_value(self, v.clone())?;
             return self.field(&t, name, opt);
+        }
+        if let Value::Deferred(d) = v {
+            let r = d.force(self)?;
+            return self.field(&r, name, opt);
         }
         match v {
             Value::Record(r) => match r.get(name) {
@@ -872,6 +883,10 @@ impl Interp {
         if let Value::Remote(_) | Value::Lazy(_) = v {
             let t = super::remote::force_value(self, v.clone())?;
             return self.project(&t, names, opt);
+        }
+        if let Value::Deferred(d) = v {
+            let r = d.force(self)?;
+            return self.project(&r, names, opt);
         }
         match v {
             Value::Record(r) => {
@@ -1037,8 +1052,8 @@ impl Interp {
 
     pub fn binary(&mut self, op: BinOp, a: Value, b: Value) -> Res<Value> {
         use Value as V;
-        let a = super::remote::force_value(self, a)?;
-        let b = super::remote::force_value(self, b)?;
+        let a = super::remote::force_value(self, a).and_then(|v| self.read(v))?;
+        let b = super::remote::force_value(self, b).and_then(|v| self.read(v))?;
         let sym = match op {
             BinOp::Add => "+",
             BinOp::Sub => "-",

@@ -695,7 +695,6 @@ no-role crates/vertipaq/src/system/attribute.rs
 no-role crates/vertipaq/src/system/collation.rs
 no-role crates/vertipaq/src/system/mod.rs
 no-role crates/vertipaq/src/system/relationship.rs
-no-role crates/vertipaq/src/system/tailoring.rs
 no-role crates/vertipaq/src/system/user_hierarchy.rs
 no-role crates/view/build.rs
 no-role crates/view/src/contrast.rs

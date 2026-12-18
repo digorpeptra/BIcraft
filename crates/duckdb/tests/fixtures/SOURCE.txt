@@ -23,4 +23,104 @@ the same shell for the ALP and ALPRD reader.
   holds four full 1,024-value vectors and a last one of 904. pragma_storage_info, as make.sql
   prints it: a.x, a.f, del.x ALP; rd.x, rd.f ALPRD; the n columns BitPacking; validity
   Uncompressed for the columns with NULLs, Constant for the others.
-- newer.duckdb: storage version 65 (STORAGE_VERSION 'v1.2.0'), which the reader refuses.
+- newer.duckdb: storage version 65 (STORAGE_VERSION 'v1.2.0'), one table of one row; the tests
+  patch its version to 69 to see it refused.
+- nested.duckdb (added 2026-12-17 by the same shell): table kinds, 2,300 rows in two row groups
+  (ROW_GROUP_SIZE 2048) with DuckDB's default compressions: ENUM columns of 3 and of 300 values
+  (one- and two-byte indexes), INTERVAL, UUID, TIMESTAMP_NS, INTEGER[], VARCHAR[], INTEGER[][],
+  STRUCT(a INTEGER, b VARCHAR), STRUCT(k VARCHAR, v INTEGER[])[], MAP(VARCHAR, INTEGER),
+  INTEGER[3] and UNION(i INTEGER, t VARCHAR), with NULLs at every level; table edge, three
+  written rows: the largest and smallest UUIDs, infinite and pre-1970 TIMESTAMP_NS, negative
+  intervals, empty lists, structs of NULL fields, and a BIT[] column the reader refuses.
+  pragma_storage_info, as make.sql prints it: list ends in RLE, element and field columns in
+  Uncompressed, Constant, RLE, BitPacking, Dictionary and FSST.
+- bitpacking128.duckdb (added 2026-12-17 by the same shell, default 256 KiB blocks, which
+  128-bit BitPacking needs): table h, 8,192 rows in four 2,048-row groups, a HUGEINT and a
+  UHUGEINT column forced to BitPacking: a constant, a constant step, values spread over more
+  than 64 bits from a negative frame, and rising values with noise; every 11th UHUGEINT NULL.
+- chimp.duckdb (added 2026-12-17 by DuckDB's command-line shell v0.9.2, MIT licence, the last
+  release that writes Chimp and Patas, from make-v0.9.2.sql; storage version 64, default
+  256 KiB blocks): table c forced to Chimp, table p (a copy) to Patas, 5,000 rows each (four
+  full 1,024-value groups and one of 904): x DOUBLE with NULLs, repeated values, small
+  integers, infinity, -0.0 and NaN; y FLOAT with NULLs and repeats; z DOUBLE with full
+  mantissas and varying exponents, so that some groups hold an even count of leading-zero
+  blocks. pragma_storage_info, as the script prints it: c.x, c.y, c.z Chimp; p.x, p.y, p.z
+  Patas; validity Uncompressed for x and y, Constant for z.
+- storage65.duckdb to storage68.duckdb (added 2026-12-17 by the v1.5.6 shell, 16 KiB blocks,
+  ROW_GROUP_SIZE 2048): the same tables in storage versions 65 to 68 (STORAGE_VERSION 'v1.2.0',
+  'v1.3.0', 'v1.4.0', 'v1.5.0'), default compressions: table t, 3,000 rows in two row groups,
+  with colour (three values, NULLs), customer (700 long values, NULLs), label (unique, no
+  NULLs), e (NULLs and empty strings) and a DOUBLE; schema sales with table orders; views v
+  (SELECT * FROM t) and sales.big. From version 66 every string column is DictFSST: colour and e
+  as a plain dictionary, customer FSST-encoded, label one entry per row, and the columns with
+  NULLs have an Empty NULL mask (pragma_storage_info, as make.sql prints it).
+- roaring.duckdb (added 2026-12-17 by the v1.5.6 shell, 16 KiB blocks, STORAGE_VERSION 'v1.5.0'):
+  table r, 5,000 rows (two full 2,048-row Roaring containers and one of 904), NULL masks and
+  BOOLEAN columns forced to Roaring: few_nulls and some_nulls (lists of NULL rows, under and
+  over 8 per container), few_values and some_values (lists of rows with a value), many_runs and
+  few_runs (runs of NULLs, over and under 4 per container, some ending with their container),
+  scattered (bitmaps); BOOLEANs rare (a list), mixed (bitmaps) and striped (runs).
+- zstd.duckdb (added 2026-12-17 by the v1.5.6 shell, 16 KiB blocks, STORAGE_VERSION 'v1.5.0'):
+  table z, 5,000 rows in one row group (vectors of 2,048, 2,048 and 904 strings), VARCHAR
+  columns forced to ZSTD: h (24 to 40 pseudo-random letters, NULLs and empty strings), s (50
+  repeated values, NULLs) and big (three 60,000-letter strings, NULL elsewhere), whose frames
+  run on over two and three blocks and whose later vectors start on those blocks; table small,
+  10 rows in two ZSTD columns whose segments share a block (the second at offset 120).
+- wal.duckdb and wal.duckdb.wal (added 2026-12-17 by the v1.5.6 shell, 16 KiB blocks,
+  STORAGE_VERSION 'v1.5.0', ROW_GROUP_SIZE 2048, closed without a checkpoint): table t, 3,000
+  rows in the file; in the .wal, 10 rows added, rows deleted in the file and among the added
+  ones, names and DECIMALs updated (some to NULL), schema s with table n (LIST, STRUCT, DATE,
+  UUID, MAP, ENUM, HUGEINT, INTERVAL, ARRAY, three rows), view old_view and table gone dropped,
+  view v created, a sequence, a macro and an index, a rolled-back insert, and table bulk (5,000
+  rows) written to the file as row groups the .wal names.
+- walalter.duckdb and walalter.duckdb.wal (the same day and shell): table a, 3 rows, then an
+  ALTER TABLE ADD COLUMN left in the .wal.
+- walschema.duckdb and walschema.duckdb.wal (added 2026-12-17 by the v1.5.6 shell, 16 KiB blocks,
+  STORAGE_VERSION 'v1.5.0', ROW_GROUP_SIZE 2048, closed without a checkpoint): table p, 3,000
+  rows in the file; in the .wal, 5 rows added, names and a DECIMAL updated, columns k (VARCHAR
+  DEFAULT 'kk'), n (INTEGER) and big (BIGINT DEFAULT 7) added, a sixth row added, the types of
+  i, b, d, n and big changed (BIGINT, VARCHAR, DECIMAL(18,4), BIGINT, VARCHAR), column s
+  dropped, k renamed kind and updated, the table renamed q and a seventh row added, a default
+  and NOT NULL set and dropped, a comment, view vv created and renamed vw, one added row
+  deleted. DuckDB reads 3,006 rows, sum(i) 4,516,520 (make.sql prints them).
+- walusing.duckdb, walfield.duckdb and walcast.duckdb with their .wal (the same day and shell):
+  a 3-row table and one ALTER left in the .wal that BIcraft refuses: ALTER COLUMN TYPE with a
+  USING expression, ADD COLUMN of a STRUCT field, and a VARCHAR column changed to INTEGER.
+- walstruct.duckdb and walstruct.duckdb.wal (the same day and shell, ROW_GROUP_SIZE 2048, closed
+  without a checkpoint): table s, 3,000 rows in the file, with st STRUCT(a INTEGER, b VARCHAR,
+  c STRUCT(x BIGINT, y VARCHAR)), NULL in every 100th row from 5, a name and st2 STRUCT(p BIGINT,
+  q BOOLEAN); in the .wal, 3 rows added, st replaced, set to NULL, made valid with NULL fields,
+  changed by struct_update twice, st2 and name updated together, then name dropped. DuckDB reads
+  3,003 rows, 2,973 st not NULL (make.sql prints them).
+- cpheader.duckdb, cptruncate.duckdb with their .wal, and cpsrc.duckdb.wal (the same day and
+  shell): table t, 100 rows in the file, then in the .wal row 100 added and row 3 deleted, and a
+  CHECKPOINT the shell stopped with `SET debug_checkpoint_abort`: 'before_header' (the file
+  keeps its old header, the checkpoint did not finish) and 'before_truncate' (the header is
+  written, the .wal not emptied); each .wal ends with the checkpoint marker and its flush. DuckDB
+  reads 100 rows, sum(i) 5,047, from either. cpsrc.duckdb.wal holds an UPDATE of row 100 and an
+  INSERT of row 101 for the same table: the tests build a .wal.checkpoint from its framed entries
+  (checksums included) after cpheader's or cptruncate's own version entry, its checkpoint count
+  raised by one, since the shell never commits while it checkpoints.
+- localsql.duckdb (added 2026-12-17 by the v1.5.6 shell, 16 KiB blocks, default storage
+  version), for BIcraft's SQL subset (crates/data, m/tests_local_sql.rs): tables people (six
+  written rows over INTEGER, VARCHAR, DOUBLE, DATE, BOOLEAN, TINYINT, BIGINT, DECIMAL(9,2),
+  FLOAT, TIMESTAMP and ENUM columns, NULLs, accented names, the BIGINT maximum), orders, nums
+  (UTINYINT, HUGEINT and SMALLINT extremes) and sales.regions; views adults, per_city,
+  adult_names (a column list), order_lines (a join), sales.region_list (an unqualified name in
+  schema sales), recent (UNION ALL, ORDER BY, LIMIT), labels (CASE), unnamed (expressions
+  without AS) and ranked (a window function).
+- localsql-queries.sql and localsql-answers.json (the same day and shell): the test statements,
+  one per line, and DuckDB's answer to each on localsql.duckdb, one JSON object per line: the
+  statement, its columns' names and types (`DESCRIBE <statement>`) and its rows exactly as
+  `duckdb -json -readonly localsql.duckdb -c <statement>` printed them (numbers as written), or
+  the first line of the error the shell printed.
+- localsql-queries2.sql (written 2026-12-17 by hand, BIcraft's SQL subset stage 2: subqueries,
+  WITH and window functions), one statement per line over localsql.duckdb.
+- localsql-answers2.json (recorded 2026-12-17 by the official v1.5.6 Windows shell,
+  `duckdb_cli-windows-amd64.zip` from DuckDB's GitHub releases): DuckDB's answers to
+  localsql-queries2.sql, recorded as localsql-answers.json was (the same commands, each row as
+  the `-json` mode printed it, numbers as written; one error). Recording localsql-queries.sql
+  again with the same commands gave localsql-answers.json unchanged.
+- localsql-queries3.sql and localsql-answers3.json (written by hand and recorded the same day
+  and the same way with the same shell, BIcraft's SQL subset stage 3): result columns without
+  AS, whose names are DuckDB's printing of each expression, and the functions stage 3 adds.

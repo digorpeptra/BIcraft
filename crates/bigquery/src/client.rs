@@ -22,6 +22,7 @@ use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn};
 use serde_json::{Value, json};
 
 use crate::reply::{self, Answer, RowSink};
+use crate::sts::Exchange;
 use crate::{Settings, Token, TokenProvider};
 
 fn net(message: impl Into<String>) -> ConnectError {
@@ -68,18 +69,27 @@ enum Method<'a> {
     Post(&'a Value),
 }
 
+/// Where a source's Google access token comes from.
+pub(crate) enum Auth {
+    /// A Google token as given (`GoogleBigQuery.Database`).
+    Google(TokenProvider),
+    /// A Microsoft Entra token exchanged at Google's STS (`GoogleBigQueryAad.Database`).
+    Entra(TokenProvider, Exchange),
+}
+
 /// The API as one connector call reaches it.
 pub(crate) struct Client {
     agent: ureq::Agent,
     root: String,
-    provider: TokenProvider,
-    token: Mutex<Option<Token>>,
+    auth: Auth,
+    /// The Google token, with when an exchanged one is to be exchanged again.
+    token: Mutex<Option<(Token, Option<Instant>)>>,
     settings: Settings,
 }
 
 impl Client {
     /// A client of `settings.api_root` (already checked by [`crate::api_root`]).
-    pub(crate) fn new(provider: TokenProvider, settings: &Settings) -> Self {
+    pub(crate) fn new(auth: Auth, settings: &Settings) -> Self {
         let https = settings.api_root.to_ascii_lowercase().starts_with("https://");
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -93,23 +103,33 @@ impl Client {
         Self {
             agent,
             root: settings.api_root.clone(),
-            provider,
+            auth,
             token: Mutex::new(None),
             settings: settings.clone(),
         }
     }
 
-    /// The token, asked of the provider at the first request.
+    /// The token, asked of the provider at the first request (for an Entra source, exchanged
+    /// at the STS, and again when the exchanged token is about to expire).
     fn token(&self) -> Result<Token, ConnectError> {
         let mut slot = match self.token.lock() {
             Ok(t) => t,
             Err(p) => p.into_inner(),
         };
-        if let Some(t) = slot.as_ref() {
+        if let Some((t, renew_at)) = slot.as_ref()
+            && renew_at.is_none_or(|at| Instant::now() < at)
+        {
             return Ok(t.clone());
         }
-        let t = (self.provider)().map_err(|e| ConnectError::new(ConnectErrorKind::Credentials, e))?;
-        *slot = Some(t.clone());
+        let asked = |p: &TokenProvider| p().map_err(|e| ConnectError::new(ConnectErrorKind::Credentials, e));
+        let (t, renew_at) = match &self.auth {
+            Auth::Google(p) => (asked(p)?, None),
+            Auth::Entra(p, exchange) => {
+                let x = exchange.run(&asked(p)?)?;
+                (x.token, x.renew_at)
+            }
+        };
+        *slot = Some((t.clone(), renew_at));
         Ok(t)
     }
 

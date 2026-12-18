@@ -124,14 +124,27 @@ fn stream(
     errors_as_null: bool,
     mut sink: Option<CountSink<'_>>,
 ) -> Result<Outcome, Error> {
+    // the source's structured columns are not asked for: a model load leaves them out
+    let (r, left_out) = match remote::without_structured(r) {
+        Ok(narrowed) => narrowed,
+        Err(f) => return super::finish_table(Err(f)).map(Outcome::Whole),
+    };
     let mut b = Builder::new(errors_as_null);
-    let read = remote::stream(interp, r, &mut |interp, got| {
-        b.chunk(interp, r, got, &mut sink).map_err(Flow::Fatal)
+    // asked before the read: the source is busy while it hands the rows over
+    b.durations = remote::durations(&r).map_err(|e| Error::Connector(e.message))?;
+    let read = remote::stream(interp, &r, &mut |interp, got| {
+        b.chunk(interp, &r, got, &mut sink).map_err(Flow::Fatal)
     });
     if let Err(f) = read {
         return super::finish_table(Err(f)).map(Outcome::Whole);
     }
-    b.finish(&mut sink)
+    Ok(match b.finish(&mut sink)? {
+        Outcome::Streamed(mut t, rows) => {
+            t.set_left_out(left_out);
+            Outcome::Streamed(t, rows)
+        }
+        whole => whole,
+    })
 }
 
 /// The first error of a column: before or during the coercion, its row (1-based), the message.
@@ -162,6 +175,9 @@ struct Builder {
     started: bool,
     /// The columns' types once values were coerced.
     types: Option<Vec<DataType>>,
+    /// The source's duration columns ([`crate::connect::Source::durations`]), until the
+    /// columns are known.
+    durations: Vec<String>,
 }
 
 impl Builder {
@@ -180,12 +196,17 @@ impl Builder {
             first: 0,
             started: false,
             types: None,
+            durations: Vec::new(),
         }
     }
 
-    fn start(&mut self, columns: &[RemoteColumn]) -> Result<(), Error> {
-        for c in columns {
-            let c = remote::column_of(c);
+    /// The columns' types, `durations` (columns of no type of their own) typed `duration`.
+    fn start(&mut self, columns: &[RemoteColumn], durations: &[String]) -> Result<(), Error> {
+        for rc in columns {
+            let mut c = remote::column_of(rc);
+            if rc.ty == crate::connect::RemoteType::Any && durations.contains(&rc.name) {
+                c.ty = super::value::MType::prim(Kind::Duration).nullable();
+            }
             self.declared
                 .push(super::column_type(&c.ty).map_err(Error::UnsupportedSource)?);
             self.kinds.push(match c.ty.kind {
@@ -241,7 +262,8 @@ impl Builder {
                 Handed::Rows(rows) => rows.columns.as_slice(),
                 Handed::Columns(c) => c.columns(),
             };
-            self.start(columns)?;
+            let durations = std::mem::take(&mut self.durations);
+            self.start(columns, &durations)?;
         }
         match got {
             Handed::Rows(rows) => self.rows_of(interp, r, rows.rows)?,

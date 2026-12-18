@@ -46,22 +46,26 @@ pub const MAX_PRIVACY: usize = 1000;
 /// again in each local session; a browser keeps none.
 /// The kinds a privacy level is kept under: the engine's `source.privacy` kinds
 /// (`bicraft_engine::PRIVACY_KINDS`, which a test compares with this list).
-pub(crate) const PRIVACY_KINDS: [&str; 37] = [
+pub(crate) const PRIVACY_KINDS: [&str; 42] = [
     "web",
     "sqlserver",
     "postgresql",
     "mysql",
     "mariadb",
     "vertica",
+    "datavirtuality",
     "db2",
     "informix",
     "saphana",
     "clickhouse",
     "kusto",
     "analysisservices",
+    "atscale",
     "azurestorage",
     "cosmosdb",
     "resourcegraph",
+    "costmanagement",
+    "synapse",
     "activedirectory",
     "amazons3",
     "amazonathena",
@@ -73,6 +77,7 @@ pub(crate) const PRIVACY_KINDS: [&str; 37] = [
     "bigquery",
     "googlesheets",
     "googleanalytics",
+    "smartsheet",
     "salesforce",
     "starburst",
     "opensearch",

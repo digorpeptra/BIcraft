@@ -113,12 +113,8 @@ fn tables(s: &Session) -> Vec<Value> {
         .iter()
         .filter(|t| crate::storage_mode::is_direct_query(m, t))
         .map(|t| {
-            let expr = t
-                .partitions
-                .first()
-                .and_then(|p| p.expression.as_deref())
-                .unwrap_or_default();
-            let needed = crate::query_folding::needed_connectors(s, expr);
+            let expr = source_query(t).unwrap_or_default();
+            let needed = crate::query_folding::needed_connectors(s, &expr);
             match runnable(s, t) {
                 Ok(()) => json!({"table": t.name, "connectors": needed, "queried": true}),
                 Err(reason) => {
@@ -129,22 +125,41 @@ fn tables(s: &Session) -> Vec<Value> {
         .collect()
 }
 
+/// The M query that reads table `t`'s rows: its partition's, or with several partitions their
+/// queries combined (`Table.Combine({…})`, a `UNION ALL` when they fold at one source); `None`
+/// when a partition has no query.
+pub(crate) fn source_query(t: &bicraft_model::Table) -> Option<String> {
+    let mut queries: Vec<&str> = Vec::with_capacity(t.partitions.len());
+    for p in &t.partitions {
+        queries.push(p.expression.as_deref()?);
+    }
+    match queries.as_slice() {
+        [] => None,
+        [one] => Some((*one).to_string()),
+        many => {
+            let items: Vec<String> = many.iter().map(|q| format!("(\n{q}\n)")).collect();
+            Some(format!("Table.Combine({{\n{}\n}})", items.join(",\n")))
+        }
+    }
+}
+
 /// Whether the session may query DirectQuery table `t`'s source now; `Err`: why not.
 pub(crate) fn runnable(s: &Session, t: &bicraft_model::Table) -> Result<(), String> {
-    let [part] = t.partitions.as_slice() else {
-        return Err(format!(
-            "BIcraft queries a DirectQuery table with one partition; this one has {}",
-            t.partitions.len()
-        ));
-    };
-    if !part.source_type.eq_ignore_ascii_case("m") {
+    if t.partitions.is_empty() {
+        return Err("it has no partition".into());
+    }
+    if let Some(part) = t
+        .partitions
+        .iter()
+        .find(|p| !p.source_type.eq_ignore_ascii_case("m"))
+    {
         return Err(format!(
             "its partition's source is `{}`, not a Power Query query",
             part.source_type
         ));
     }
-    let expr = part.expression.as_deref().unwrap_or_default();
-    let needed = crate::query_folding::needed_connectors(s, expr);
+    let expr = source_query(t).unwrap_or_default();
+    let needed = crate::query_folding::needed_connectors(s, &expr);
     if needed.is_empty() {
         return Err("its query calls no connector BIcraft runs".into());
     }

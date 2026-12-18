@@ -315,6 +315,48 @@ fn field_of(
     Ok(Some(f))
 }
 
+/// `visual.filter {card, hidden?, locked?}` and `visual.clear_filters {card}`: the visual's card
+/// named `card`, whether it has a field or not (an Include or Exclude card has none): its lock
+/// and eye, or (`remove`) the card taken away.
+pub(crate) fn named_card(s: &mut Session, p: &Value, remove: bool) -> Result<Value, String> {
+    let name = p
+        .get("card")
+        .and_then(Value::as_str)
+        .ok_or("parameter `card` must be a string (a filter card's name)")?
+        .to_string();
+    let hidden = flag(p, "hidden")?;
+    let locked = flag(p, "locked")?;
+    let scope = Scope::Visual;
+    with_cfg(s, p, scope, |cfg, _, _| {
+        let mut list = containers(cfg, scope.owner())?;
+        let i = list
+            .iter()
+            .position(|c| c.get("name").and_then(Value::as_str) == Some(name.as_str()))
+            .ok_or_else(|| format!("{} filters have no card named `{name}`", scope.owner()))?;
+        let mut changes = Vec::new();
+        if remove {
+            list.remove(i);
+            changes.push(format!("filter card {name} removed"));
+        } else {
+            let o = list.get_mut(i).and_then(Value::as_object_mut).ok_or_else(|| {
+                format!(
+                    "a filter of {} is not an object; it cannot be edited",
+                    scope.owner()
+                )
+            })?;
+            for (key, value) in [("isHiddenInViewMode", hidden), ("isLockedInViewMode", locked)] {
+                let Some(b) = value else { continue };
+                if o.get(key).and_then(Value::as_bool).unwrap_or(false) != b {
+                    insert_ordered(o, key, json!(b), ORDER);
+                    changes.push(format!("filter card {name}: {key} {b}"));
+                }
+            }
+        }
+        put(cfg, list);
+        Ok(changes)
+    })
+}
+
 /// An empty filter card (no condition): `*.filter {field}` without `in`, `op`, `conditions` or
 /// `top`.
 pub(crate) fn filter_card(s: &mut Session, p: &Value, scope: Scope) -> Result<Value, String> {
@@ -620,7 +662,12 @@ fn sort_key(c: &Value) -> String {
         Some(FieldRef::Measure { measure, .. }) => measure.to_lowercase(),
         Some(FieldRef::Aggregation { column, .. }) => column.to_lowercase(),
         Some(f) => field_text(&f).to_lowercase(),
-        None => String::new(),
+        // Include and Exclude have no field: Desktop sorts them by their title
+        None => match c.get("type").and_then(Value::as_str) {
+            Some("Exclude") => "excluded".into(),
+            Some("Include") => "included".into(),
+            _ => String::new(),
+        },
     }
 }
 

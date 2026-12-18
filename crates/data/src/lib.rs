@@ -261,6 +261,10 @@ pub struct TableData {
     /// a duration (M loads only; empty otherwise).
     /// Not part of equality: it describes the source, not the data.
     date_kinds: Vec<Option<DateKind>>,
+    /// The columns of the query that an M load left out, unread: a connector's structured
+    /// values (OData navigation, complex, collection and duration properties, G69). Not part of
+    /// equality either.
+    left_out: Vec<String>,
 }
 
 impl PartialEq for TableData {
@@ -333,6 +337,7 @@ impl TableData {
             columns,
             rows,
             date_kinds: Vec::new(),
+            left_out: Vec::new(),
         })
     }
 
@@ -343,6 +348,16 @@ impl TableData {
 
     pub(crate) fn set_date_kinds(&mut self, kinds: Vec<Option<DateKind>>) {
         self.date_kinds = kinds;
+    }
+
+    /// The columns of the query an M load left out without reading them: a connector's
+    /// structured values (OData navigation, complex, collection and duration properties).
+    pub fn left_out(&self) -> &[String] {
+        &self.left_out
+    }
+
+    pub(crate) fn set_left_out(&mut self, names: Vec<String>) {
+        self.left_out = names;
     }
 
     /// The columns, in order.

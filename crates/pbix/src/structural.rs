@@ -444,6 +444,22 @@ impl DataModelEditor {
             .map_err(|e| structural(format!("'{table}'[{column}]: {e}")))
     }
 
+    /// The distinct values of a stored column in the sort order its attribute hierarchy holds
+    /// (the `H$` table's `POS_TO_ID`, blank included): the order the engine sorts the column in
+    /// until it loads the table itself (docs/formats/export-data.md, "A stored text column's own
+    /// sort").
+    pub fn column_sort_order(&self, table: &str, column: &str) -> Result<Vec<CellValue>, Error> {
+        let abf = bicraft_abf::Abf::parse(&self.abf)?;
+        let sqlitedb = abf.metadata_sqlitedb().ok_or(Error::NoMetadata)?;
+        let t = md::tables_from_sqlitedb_all(sqlitedb)?;
+        let overlay = HashMap::new();
+        let store = Store::new(&t, &abf, &overlay);
+        let s = store.column(table, column).map_err(structural)?;
+        let members = store.hierarchy_members(table, column).map_err(structural)?;
+        ids_to_values(&members, s.dictionary.as_ref(), s.encoding)
+            .map_err(|e| structural(format!("'{table}'[{column}]: {e}")))
+    }
+
     /// Writes `model` with `data` into a new `DataModel` part (see the module documentation).
     pub fn write(&self, model: &SemanticModel, data: &StructuralData) -> Result<Vec<u8>, Error> {
         self.write_at(model, data, None)

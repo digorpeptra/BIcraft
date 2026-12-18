@@ -5,6 +5,7 @@
 //! bicraft --server URL --workspace ID [--lang TAG]          a BIcraft server (token: BICRAFT_SERVER_TOKEN)
 //! bicraft --register | --unregister                         Windows: per-user Start menu entry and Open with
 //! bicraft [FILE] --control PORT [--control-file F]          the UI control channel (docs/desktop.md)
+//! bicraft [FILE] --renderer wgpu|gl                         the window's renderer (default wgpu)
 //! bicraft [FILE] --render OUT.png [--size WxH] [--scale N] [--set JSON]
 //!                                                           the window drawn with no window
 //! bicraft --help | --version
@@ -13,6 +14,12 @@
 //! A Windows GUI program (no console window): `--register`, `--help` and `--version` print to
 //! standard output when it is redirected (`bicraft --register | more`) and answer with
 //! their exit code.
+//!
+//! When wgpu cannot open the window (no adapter, a lost device, no surface: eframe returns its
+//! error before the app is created, so before the first frame), the app starts itself again once
+//! with `--renderer gl` and ends with that run's exit code (G133). The app, its file, the control
+//! channel and the recovery journal are made only once the window is there, so the failed start
+//! leaves nothing behind.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![deny(
     clippy::unwrap_used,
@@ -23,8 +30,10 @@
     clippy::unreachable
 )]
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use bicraft_ui::source::Server;
@@ -44,6 +53,9 @@ Usage: bicraft [FILE] [--lang TAG]
                     BICRAFT_CONTROL_PORT), its token in an owner-only file (docs/desktop.md)
   --control-file F  that file (also BICRAFT_CONTROL_FILE; default: control.json next to the
                     settings file)
+  --renderer R      how the window is drawn: wgpu (the default: Direct3D 12, Metal or Vulkan) or
+                    gl (OpenGL; also BICRAFT_RENDERER). When wgpu cannot open the window, the app
+                    starts again once with gl by itself
   --render OUT.png  draws the window with no window, no GPU and no display, once the file is
                     open, its data computed and its page drawn, then quits (docs/desktop.md)
   --size WxH        the window's size in points for --render (default 1366x860)
@@ -69,6 +81,8 @@ enum Startup {
         /// The control channel's port (`--control`) and token file.
         control: Option<u16>,
         control_file: Option<PathBuf>,
+        /// `--renderer` (else `BICRAFT_RENDERER`, else wgpu).
+        renderer: Option<Renderer>,
     },
     /// `--render OUT`: the window drawn offscreen.
     Render {
@@ -79,6 +93,55 @@ enum Startup {
     },
 }
 
+/// How the window is drawn: eframe's wgpu renderer or its OpenGL one (glow).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Renderer {
+    Wgpu,
+    Gl,
+}
+
+impl Renderer {
+    fn parse(s: &str) -> Result<Renderer, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "wgpu" => Ok(Renderer::Wgpu),
+            "gl" | "opengl" => Ok(Renderer::Gl),
+            _ => Err(format!("the renderer is wgpu or gl, not `{s}`")),
+        }
+    }
+
+    /// The renderer of `--renderer`, else of `BICRAFT_RENDERER` (`env`; blank: unset), else wgpu.
+    fn chosen(flag: Option<Renderer>, env: Option<&str>) -> Result<Renderer, String> {
+        match (flag, env.filter(|s| !s.trim().is_empty())) {
+            (Some(r), _) => Ok(r),
+            (None, Some(v)) => Renderer::parse(v).map_err(|e| format!("BICRAFT_RENDERER: {e}")),
+            (None, None) => Ok(Renderer::Wgpu),
+        }
+    }
+
+    fn eframe(self) -> eframe::Renderer {
+        match self {
+            Renderer::Wgpu => eframe::Renderer::Wgpu,
+            Renderer::Gl => eframe::Renderer::Glow,
+        }
+    }
+}
+
+/// Whether a failed start of the window runs the app again with OpenGL: wgpu's own error
+/// (`wgpu_error`: adapter, device or surface) before the app was created, so before its first
+/// frame. Never after an OpenGL start, so the restarted run (`--renderer gl`) cannot loop, and
+/// never once the app ran: a later error ends the app as before.
+fn falls_back(renderer: Renderer, wgpu_error: bool, app_created: bool) -> bool {
+    renderer == Renderer::Wgpu && wgpu_error && !app_created
+}
+
+/// The restarted run's arguments: this run's, then `--renderer gl` (the last `--renderer` wins).
+fn gl_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut v: Vec<OsString> = args.into_iter().collect();
+    v.push("--renderer".into());
+    v.push("gl".into());
+    v
+}
+
 fn startup(args: impl IntoIterator<Item = String>) -> Result<Startup, String> {
     let mut file = None;
     let mut url = None;
@@ -86,6 +149,7 @@ fn startup(args: impl IntoIterator<Item = String>) -> Result<Startup, String> {
     let mut lang = None;
     let mut control = None;
     let mut control_file = None;
+    let mut renderer = None;
     let mut render = None;
     let mut opts = bicraft_desktop::headless::Options::default();
     let mut render_opt = false;
@@ -102,6 +166,10 @@ fn startup(args: impl IntoIterator<Item = String>) -> Result<Startup, String> {
             "--workspace" => workspace = Some(value("--workspace")?),
             "--control" => control = Some(port(&value("--control")?)?),
             "--control-file" => control_file = Some(PathBuf::from(value("--control-file")?)),
+            "--renderer" => {
+                renderer =
+                    Some(Renderer::parse(&value("--renderer")?).map_err(|e| format!("--renderer: {e}"))?)
+            }
             "--render" => render = Some(PathBuf::from(value("--render")?)),
             "--size" => {
                 opts.size = bicraft_desktop::headless::size(&value("--size")?)?;
@@ -142,8 +210,8 @@ fn startup(args: impl IntoIterator<Item = String>) -> Result<Startup, String> {
         return Err("give a FILE or a --server, not both".into());
     }
     if let Some(out) = render {
-        if server.is_some() || control.is_some() || control_file.is_some() {
-            return Err("--render draws a FILE: no --server or --control".into());
+        if server.is_some() || control.is_some() || control_file.is_some() || renderer.is_some() {
+            return Err("--render draws a FILE: no --server, --control or --renderer".into());
         }
         return Ok(Startup::Render {
             file,
@@ -161,6 +229,7 @@ fn startup(args: impl IntoIterator<Item = String>) -> Result<Startup, String> {
         lang,
         control,
         control_file,
+        renderer,
     })
 }
 
@@ -178,7 +247,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let (file, server, lang, control, control_file) = match start {
+    let (file, server, lang, control, control_file, renderer) = match start {
         Startup::Help => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -207,7 +276,15 @@ fn main() -> ExitCode {
             lang,
             control,
             control_file,
-        } => (file, server, lang, control, control_file),
+            renderer,
+        } => (file, server, lang, control, control_file, renderer),
+    };
+    let renderer = match Renderer::chosen(renderer, bicraft_env::var("BICRAFT_RENDERER").ok().as_deref()) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("bicraft: {e}");
+            return ExitCode::from(2);
+        }
     };
     // the control channel: the flag, else BICRAFT_CONTROL_PORT
     let control = match control.map(Ok).or_else(|| {
@@ -234,30 +311,6 @@ fn main() -> ExitCode {
     bicraft_engine::set_local_clock(bicraft_engine::LocalClock::Zone(std::sync::Arc::new(
         bicraft_locale::calendar::machine_offset_minutes,
     )));
-    // the system's high contrast: the window starts in the high-contrast theme until a theme is
-    // chosen, and follows the setting while it runs (a repaint once the window is there)
-    let window: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
-    let mut shell = bicraft_desktop::shell(bicraft_desktop::prefs::default_path());
-    shell.system_high_contrast = bicraft_desktop::contrast::system_high_contrast();
-    let w = Arc::clone(&window);
-    shell.system_contrast = Some(bicraft_desktop::contrast::watch(
-        shell.system_high_contrast,
-        Arc::new(move || {
-            if let Some(ctx) = w.get() {
-                ctx.request_repaint();
-            }
-        }),
-    ));
-    let mut app = bicraft_desktop::App::new(&lang, shell);
-    if let Some(f) = file {
-        app.open_path(&f);
-    } else if let Some((url, workspace)) = server {
-        app.open_server(Server {
-            url,
-            workspace,
-            token: bicraft_env::var("BICRAFT_SERVER_TOKEN").unwrap_or_default(),
-        });
-    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("BIcraft")
         .with_app_id(if cfg!(windows) {
@@ -273,32 +326,108 @@ fn main() -> ExitCode {
     }
     let mut options = eframe::NativeOptions {
         viewport,
+        renderer: renderer.eframe(),
         ..Default::default()
     };
     graphics(&mut options);
-    // the control channel listens before the window opens; requests wait for its first frame
-    let _control = match control {
-        None => None,
-        Some(p) => match start_control(&mut app, p, control_file.as_deref(), &window) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                eprintln!("bicraft: control channel: {e}");
-                return ExitCode::FAILURE;
-            }
-        },
-    };
+    if control.is_some() && control_file.is_none() {
+        eprintln!("bicraft: control channel: no place for the token file: give --control-file");
+        return ExitCode::FAILURE;
+    }
+    // the app (its settings, its file or server, the recovery journal) and the control channel
+    // are made once the window and its renderer are there, before the first frame: a start that
+    // fails earlier, and runs again with OpenGL, has opened nothing and bound no port
+    let created = Arc::new(AtomicBool::new(false));
+    let made = Arc::clone(&created);
     let r = eframe::run_native(
         "BIcraft",
         options,
         Box::new(move |cc| {
+            made.store(true, Ordering::SeqCst);
+            let window: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
             let _ = window.set(cc.egui_ctx.clone());
-            Ok(Box::new(App(app)))
+            let mut app = new_app(&lang, file, server, &window);
+            let control = match control {
+                None => None,
+                Some(p) => Some(
+                    start_control(&mut app, p, control_file.as_deref(), &window)
+                        .map_err(|e| format!("control channel: {e}"))?,
+                ),
+            };
+            Ok(Box::new(App {
+                ui: app,
+                _control: control,
+            }))
         }),
     );
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            let wgpu = matches!(e, eframe::Error::Wgpu(_));
+            if falls_back(renderer, wgpu, created.load(Ordering::SeqCst)) {
+                return restart_with_gl(&e);
+            }
             eprintln!("bicraft: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The app in the native shell, in `lang`, with `file` or `server` open; the system's high
+/// contrast sets its first theme and is followed while it runs (a repaint of `window`).
+fn new_app(
+    lang: &str,
+    file: Option<PathBuf>,
+    server: Option<(String, String)>,
+    window: &Arc<OnceLock<egui::Context>>,
+) -> bicraft_ui::App {
+    let mut shell = bicraft_desktop::shell(bicraft_desktop::prefs::default_path());
+    shell.system_high_contrast = bicraft_desktop::contrast::system_high_contrast();
+    let w = Arc::clone(window);
+    shell.system_contrast = Some(bicraft_desktop::contrast::watch(
+        shell.system_high_contrast,
+        Arc::new(move || {
+            if let Some(ctx) = w.get() {
+                ctx.request_repaint();
+            }
+        }),
+    ));
+    let mut app = bicraft_desktop::App::new(lang, shell);
+    if let Some(f) = file {
+        app.open_path(&f);
+    } else if let Some((url, workspace)) = server {
+        app.open_server(Server {
+            url,
+            workspace,
+            token: bicraft_env::var("BICRAFT_SERVER_TOKEN").unwrap_or_default(),
+        });
+    }
+    app
+}
+
+/// wgpu could not open the window (`wgpu`): runs this program again with the same arguments and
+/// `--renderer gl`, and ends with its exit code (1 when it has none, a signal). winit makes one
+/// event loop per process, so OpenGL needs a new process.
+fn restart_with_gl(wgpu: &eframe::Error) -> ExitCode {
+    eprintln!("bicraft: wgpu could not open the window ({wgpu}); starting again with OpenGL (--renderer gl)");
+    let run = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .args(gl_args(std::env::args_os().skip(1)))
+            .status()
+    });
+    match run {
+        Ok(s) if s.success() => ExitCode::SUCCESS,
+        Ok(s) => {
+            eprintln!("bicraft: the OpenGL run ended with {s}; wgpu had failed with: {wgpu}");
+            ExitCode::from(
+                s.code()
+                    .and_then(|c| u8::try_from(c).ok())
+                    .filter(|c| *c != 0)
+                    .unwrap_or(1),
+            )
+        }
+        Err(e) => {
+            eprintln!("bicraft: cannot start again with OpenGL: {e}; wgpu had failed with: {wgpu}");
             ExitCode::FAILURE
         }
     }
@@ -397,14 +526,18 @@ fn report(r: Result<Vec<String>, String>, verb: &str) -> ExitCode {
     }
 }
 
-struct App(bicraft_ui::App);
+/// The app, and its control channel while it runs.
+struct App {
+    ui: bicraft_ui::App,
+    _control: Option<bicraft_desktop::control::Server>,
+}
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.0.logic(ctx);
+        self.ui.logic(ctx);
     }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.0.ui(ui);
+        self.ui.ui(ui);
     }
 }
 
@@ -429,6 +562,7 @@ mod tests {
                 lang: Some("fr".into()),
                 control: None,
                 control_file: None,
+                renderer: None,
             })
         );
         assert!(matches!(
@@ -472,5 +606,68 @@ mod tests {
         assert!(args(&["a.pbix", "--render", "o.png", "--size", "800"]).is_err());
         assert!(args(&["a.pbix", "--render", "o.png", "--set", "[1]"]).is_err());
         assert!(args(&["a.pbix", "--render", "o.png", "--control", "0"]).is_err());
+        assert!(args(&["a.pbix", "--render", "o.png", "--renderer", "gl"]).is_err());
+    }
+
+    #[test]
+    fn the_renderer_comes_from_the_flag_then_the_variable() {
+        let renderer = |a: &[&str]| match args(a) {
+            Ok(Startup::Run { renderer, .. }) => Ok(renderer),
+            other => Err(format!("{other:?}")),
+        };
+        assert_eq!(renderer(&["x.pbix"]), Ok(None));
+        assert_eq!(renderer(&["--renderer", "gl"]), Ok(Some(Renderer::Gl)));
+        assert_eq!(renderer(&["--renderer", "OpenGL"]), Ok(Some(Renderer::Gl)));
+        assert_eq!(
+            renderer(&["--renderer", "wgpu", "x.pbix"]),
+            Ok(Some(Renderer::Wgpu))
+        );
+        assert!(args(&["--renderer"]).is_err());
+        assert!(args(&["--renderer", "vulkan"]).is_err());
+        // the flag over the variable, the variable over the default; a blank variable is unset
+        let gl = Some(Renderer::Gl);
+        assert_eq!(Renderer::chosen(gl, Some("wgpu")), Ok(Renderer::Gl));
+        assert_eq!(Renderer::chosen(None, Some(" gl ")), Ok(Renderer::Gl));
+        assert_eq!(Renderer::chosen(None, Some(" ")), Ok(Renderer::Wgpu));
+        assert_eq!(Renderer::chosen(None, None), Ok(Renderer::Wgpu));
+        let bad = Renderer::chosen(None, Some("dx9"));
+        assert!(
+            bad.as_ref().is_err_and(|e| e.contains("BICRAFT_RENDERER")),
+            "{bad:?}"
+        );
+        // the flag wins even over a variable that would be refused
+        assert_eq!(Renderer::chosen(gl, Some("dx9")), Ok(Renderer::Gl));
+    }
+
+    #[test]
+    fn only_a_wgpu_error_before_the_app_runs_starts_again_with_opengl_once() {
+        // wgpu fails before the first frame (no adapter, a lost device, no surface): restart
+        assert!(falls_back(Renderer::Wgpu, true, false));
+        // the restarted run is OpenGL: its failure ends the app, no second restart
+        assert!(!falls_back(Renderer::Gl, true, false));
+        assert!(!falls_back(Renderer::Gl, false, false));
+        // a wgpu error once the app was created (after its first frame): no restart
+        assert!(!falls_back(Renderer::Wgpu, true, true));
+        // another error (the event loop, the app's own start): no restart
+        assert!(!falls_back(Renderer::Wgpu, false, false));
+        // the restart keeps the arguments and asks for OpenGL, over an earlier --renderer wgpu
+        let first = ["Sales.pbip", "--renderer", "wgpu", "--control", "0"];
+        let again: Vec<String> = gl_args(first.iter().map(OsString::from))
+            .into_iter()
+            .filter_map(|a| a.into_string().ok())
+            .collect();
+        let Ok(Startup::Run {
+            file,
+            control,
+            renderer,
+            ..
+        }) = startup(again)
+        else {
+            panic!("the restart's arguments do not parse")
+        };
+        assert_eq!(file, Some(PathBuf::from("Sales.pbip")));
+        assert_eq!(control, Some(0));
+        assert_eq!(renderer, Some(Renderer::Gl));
+        assert!(!falls_back(Renderer::Gl, true, false));
     }
 }

@@ -465,8 +465,12 @@ fn continuous_axes_follow_the_renderer() {
     );
     assert!(line.contains("for (const i of order) {"));
     let bar = function(js, "barChart");
-    assert!(bar.contains("bands = ca ? contBands(ca, r - l, ip) : mkBands(n, r - l, ip, minw);"));
-    assert!(bar.contains("const bands = ca ? contBands(ca, bb - t0, ip) : mkBands(n, bb - t0, ip, minw)"));
+    assert!(
+        bar.contains("bands = ca ? contBands(ca, r - l, ip) : scrolledBands(mkBands(n, r - l, ip, minw));")
+    );
+    assert!(bar.contains(
+        "const bands = ca ? contBands(ca, bb - t0, ip) : scrolledBands(mkBands(n, bb - t0, ip, minw))"
+    ));
     for chart in ["barChart", "lineChart"] {
         assert!(
             function(js, chart).contains("contAxis(cd, ds.cols, F, v && v.drill)"),
@@ -860,8 +864,8 @@ fn drill_header_icons_follow_the_app() {
     for (action, can) in [
         ("drill_up", "'can_up'"),
         ("drill_mode", "null"),
-        ("drill_next", "'can_down'"),
-        ("drill_expand", "'can_down'"),
+        ("drill_next", "'can_next'"),
+        ("drill_expand", "'can_expand'"),
     ] {
         assert!(
             js.contains(&format!("['{action}', {can}, [")),
@@ -1175,7 +1179,7 @@ fn panels_scatter_waterfall_and_matrix_points_follow_the_renderer() {
     assert!(!js.contains("IXB.off"));
     // scatter points, waterfall steps and matrix value cells are data points
     assert!(function(js, "scatterChart").contains("g.append(ixMark(svg('circle'"));
-    assert!(function(js, "waterfallChart").contains("ixMark(bar, v, cdPoint(cd, i, null)"));
+    assert!(function(js, "waterfallChart").contains("ixMark(bar, v, cdPoint(cd, st.cat, null)"));
     assert!(function(js, "matrixBody").contains("lay.cellHits = cellHits"));
     assert!(function(js, "gridTable").contains("for (const [i, pt, tip] of lay.cellHits[kk] || [])"));
 }
@@ -1311,4 +1315,271 @@ fn high_contrast_tokens_meet_the_contrast_ratios() {
             assert!(r >= 3.0, "{line} on {surface}: {r:.2}");
         }
     }
+}
+
+// --- the page's charts drawn by node (#35) ------------------------------------------------------
+
+/// A minimal DOM for the page's drawing code, and a driver that draws each case's visual
+/// (`buildRendered`) with the reader's scroll position set, then reports the text drawn (in
+/// order), the scroll bars (their attributes), and the thumbs and tracks drawn (their rects).
+const DRAW_HARNESS: &str = r#"
+const fs = require('fs');
+class Node { constructor() { this.childNodes = []; this.parentNode = null; }
+  append(...k) { for (const c of k) { const n = typeof c === 'string' ? new Text(c) : c; n.parentNode = this; this.childNodes.push(n); } }
+  get textContent() { return this.childNodes.map(c => c.textContent).join(''); }
+  remove() { const p = this.parentNode; if (p) p.childNodes = p.childNodes.filter(c => c !== this); this.parentNode = null; } }
+class Text extends Node { constructor(t) { super(); this.t = String(t); } get textContent() { return this.t; } }
+class Element extends Node {
+  constructor(tag) { super(); this.tagName = tag; this.attrs = {}; this.style = { setProperty(k, v) { this[k] = v; } }; this.dataset = {};
+    this.classList = { add() {}, remove() {}, toggle() {}, contains: () => false }; }
+  setAttribute(k, v) { this.attrs[k] = String(v); } getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; } removeAttribute(k) { delete this.attrs[k]; }
+  get attributes() { return Object.entries(this.attrs).map(([name, value]) => ({ name, value })); }
+  addEventListener() {} replaceChildren(...k) { this.childNodes = []; this.append(...k); }
+  all() { const out = []; const walk = n => { for (const c of n.childNodes) if (c instanceof Element) { out.push(c); walk(c); } }; walk(this); return out; }
+  querySelectorAll(sel) { const m = sel.split(',').map(s => s.trim()); return this.all().filter(e => m.some(s => s === e.tagName || (s.startsWith('.') && (e.attrs.class || '').split(' ').includes(s.slice(1))))); }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 0, height: 0 }; } focus() {} contains() { return false; } }
+class SVGElement extends Element {}
+const document = { createElement: t => new Element(t), createElementNS: (ns, t) => new SVGElement(t), createTextNode: t => new Text(t),
+  addEventListener() {}, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+  body: new Element('body'), documentElement: new Element('html'), activeElement: null };
+const window = { addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }), location: { search: '', pathname: '/', href: 'http://localhost/' } };
+Object.assign(globalThis, { Node, Text, Element, SVGElement, document, window, location: window.location, matchMedia: window.matchMedia, requestAnimationFrame: () => 0 });
+Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true });
+eval(fs.readFileSync(process.argv[2], 'utf8'));
+const out = [];
+for (const c of JSON.parse(fs.readFileSync(process.argv[3], 'utf8'))) {
+  P.S.snap = { revision: 1, model: { culture: 'en-US', tables: [] }, report: { theme: null, pages: [{ name: 'p1', visuals: [c.visual] }] } };
+  P.SCROLLED.clear();
+  if (c.scroll) P.SCROLLED.set('p1/' + c.visual.name, c.scroll);
+  const el = P.buildRendered(c.visual, c.kind, P.renderCtx(), 'p1').el, all = el.all();
+  out.push({ texts: all.filter(e => e.tagName === 'span').map(e => e.textContent),
+    bars: all.filter(e => e.attrs.role === 'scrollbar').map(e => e.attrs),
+    thumbs: all.filter(e => e.tagName === 'rect' && e.attrs.fill === '#c4c4c4').map(e => e.attrs),
+    tracks: all.filter(e => e.tagName === 'rect' && e.attrs.fill === '#f4f4f4').map(e => e.attrs) });
+}
+fs.writeFileSync(process.argv[4], JSON.stringify(out));
+"#;
+
+/// Draws each case (`{kind, visual, scroll}`) with the page's own code under node; `None` (and a
+/// note) when node is not on the PATH.
+fn draw_with_node(cases: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    let node = std::process::Command::new("node").arg("--version").output();
+    if !node.is_ok_and(|o| o.status.success()) {
+        eprintln!("note: node is not on the PATH; the page's charts are not drawn (development check)");
+        return None;
+    }
+    let anchor = "render();\nconnect();";
+    assert_eq!(
+        script().matches(anchor).count(),
+        1,
+        "the page no longer starts with {anchor:?}"
+    );
+    let js = script().replace(
+        anchor,
+        "globalThis.P = { S, buildRendered, renderCtx, SCROLLED };",
+    );
+    let dir = std::env::temp_dir().join(format!(
+        "bicraft-view-page-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (page, harness, input, output) = (
+        dir.join("page.js"),
+        dir.join("draw.js"),
+        dir.join("cases.json"),
+        dir.join("out.json"),
+    );
+    std::fs::write(&page, js).unwrap();
+    std::fs::write(&harness, DRAW_HARNESS).unwrap();
+    std::fs::write(&input, cases.to_string()).unwrap();
+    let o = std::process::Command::new("node")
+        .arg(&harness)
+        .arg(&page)
+        .arg(&input)
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let out: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&output).unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    Some(out.as_array().cloned().unwrap_or_default())
+}
+
+/// A chart of 80 categories `C00`…`C79` titled "Sales", the values falling from 80 to 1.
+fn many_categories(ty: &str) -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = (0..80)
+        .map(|i| serde_json::json!([format!("C{i:02}"), 80 - i]))
+        .collect();
+    serde_json::json!({"name": "c", "type": ty, "title": "Sales", "x": 0, "y": 0, "width": 400, "height": 300,
+        "data": {"status": "ok", "columns": [
+            {"name": "Category", "role": "Category", "kind": "column", "data_type": "string"},
+            {"name": "Amount", "role": "Y", "kind": "measure", "data_type": "double"}], "rows": rows},
+        "fields": [{"role": "Category", "kind": "column", "table": "T", "name": "Category"},
+            {"role": "Y", "kind": "measure", "table": "T", "name": "Amount"}]})
+}
+
+/// The category labels (`C..`) a drawing shows, in order.
+fn categories(drawn: &serde_json::Value) -> Vec<String> {
+    drawn["texts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str())
+        .filter(|t| t.len() == 3 && t.starts_with('C'))
+        .map(str::to_string)
+        .collect()
+}
+
+fn attr(drawn: &serde_json::Value, list: &str, key: &str) -> f64 {
+    drawn[list][0][key]
+        .as_str()
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(f64::NAN)
+}
+
+#[test]
+fn column_bar_and_combo_charts_scroll_to_their_last_category() {
+    let kinds = [
+        ("clusteredColumnChart", "col"),
+        ("clusteredBarChart", "bar"),
+        ("lineClusteredColumnComboChart", "combo"),
+    ];
+    let cases: Vec<serde_json::Value> = kinds
+        .iter()
+        .flat_map(|(ty, kind)| {
+            [0, 1_000_000].map(
+                |scroll| serde_json::json!({"kind": kind, "visual": many_categories(ty), "scroll": scroll}),
+            )
+        })
+        .collect();
+    let Some(out) = draw_with_node(&serde_json::Value::Array(cases)) else {
+        return;
+    };
+    for (k, (_, kind)) in kinds.iter().enumerate() {
+        let (top, end) = (&out[2 * k], &out[2 * k + 1]);
+        let (first, last) = (categories(top), categories(end));
+        assert_eq!(
+            first.first().map(String::as_str),
+            Some("C00"),
+            "{kind}: {first:?}"
+        );
+        assert!(
+            !first.contains(&"C79".to_string()),
+            "{kind} shows every category: {first:?}"
+        );
+        // scrolled to the end: the last categories, the last one at the end
+        assert_eq!(last.last().map(String::as_str), Some("C79"), "{kind}: {last:?}");
+        assert!(!last.contains(&"C00".to_string()), "{kind}: {last:?}");
+        // the scroll bar: its role, named after the chart, its value at its end
+        let bar = &end["bars"][0];
+        assert!(
+            bar["aria-label"].as_str().unwrap_or_default().contains("Sales"),
+            "{kind}: {bar}"
+        );
+        assert_eq!(bar["aria-valuenow"], bar["aria-valuemax"], "{kind}: {bar}");
+        assert_ne!(bar["aria-valuenow"], top["bars"][0]["aria-valuenow"], "{kind}");
+        // the value axis keeps the range of every category read: the largest value (80, the first
+        // category's) still fits under the top tick when only the small ones show
+        let ticks = |d: &serde_json::Value| -> f64 {
+            d["texts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t.as_str()?.parse::<f64>().ok())
+                .fold(f64::NAN, f64::max)
+        };
+        assert!(
+            ticks(end) >= 80.0 && ticks(end) == ticks(top),
+            "{kind}: {} vs {}",
+            ticks(end),
+            ticks(top)
+        );
+    }
+}
+
+#[test]
+fn a_waterfalls_breakdown_scrolls_to_its_last_step() {
+    // 30 months × 3 regions: each month after the first steps by the regions' changes
+    let mut rows = Vec::new();
+    for m in 0..30 {
+        for (k, region) in ["North", "South", "East"].iter().enumerate() {
+            rows.push(serde_json::json!([
+                format!("M{m:02}"),
+                region,
+                (m * 7 + k * 5) % 17 + m
+            ]));
+        }
+    }
+    let visual = serde_json::json!({"name": "w", "type": "waterfallChart", "title": "Bridge", "x": 0, "y": 0, "width": 500, "height": 300,
+        "data": {"status": "ok", "columns": [
+            {"name": "Month", "role": "Category", "kind": "column", "data_type": "string"},
+            {"name": "Region", "role": "Breakdown", "kind": "column", "data_type": "string"},
+            {"name": "Amount", "role": "Y", "kind": "measure", "data_type": "double"}], "rows": rows}, "fields": []});
+    let cases = serde_json::json!([{"kind": "waterfall", "visual": visual, "scroll": 0}, {"kind": "waterfall", "visual": visual, "scroll": 1_000_000}]);
+    let Some(out) = draw_with_node(&cases) else { return };
+    let months = |d: &serde_json::Value| -> Vec<String> {
+        d["texts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str())
+            .filter(|t| t.len() == 3 && t.starts_with('M'))
+            .map(str::to_string)
+            .collect()
+    };
+    let (top, end) = (months(&out[0]), months(&out[1]));
+    assert_eq!(top.first().map(String::as_str), Some("M00"), "{top:?}");
+    assert!(!top.contains(&"M29".to_string()), "every step shows: {top:?}");
+    // the last step drawn is the last month's own column
+    assert_eq!(end.last().map(String::as_str), Some("M29"), "{end:?}");
+    assert!(!end.contains(&"M00".to_string()), "{end:?}");
+    let bar = &out[1]["bars"][0];
+    assert!(
+        bar["aria-label"].as_str().unwrap_or_default().contains("Bridge"),
+        "{bar}"
+    );
+    assert_eq!(bar["aria-valuenow"], bar["aria-valuemax"], "{bar}");
+}
+
+#[test]
+fn a_charts_thumb_follows_the_category_range() {
+    let cases: Vec<serde_json::Value> = [0, 30, 1_000_000]
+        .iter()
+        .map(|scroll| serde_json::json!({"kind": "col", "visual": many_categories("clusteredColumnChart"), "scroll": scroll}))
+        .collect();
+    let Some(out) = draw_with_node(&serde_json::Value::Array(cases)) else {
+        return;
+    };
+    let x = |k: usize| attr(&out[k], "thumbs", "x");
+    let (start, track, w) = (
+        attr(&out[0], "tracks", "x"),
+        attr(&out[0], "tracks", "width"),
+        attr(&out[0], "thumbs", "width"),
+    );
+    // the thumb's length is the share of the categories shown, of all 80
+    let shown = categories(&out[0]).len() as f64;
+    assert!(
+        (w - track * shown / 80.0).abs() < 1.0,
+        "thumb {w} on {track}, {shown} shown"
+    );
+    // it starts at the track's start, moves with the reader's place and ends at the track's end
+    assert!(
+        (x(0) - start).abs() < 0.5 && x(0) < x(1) && x(1) < x(2),
+        "{} {} {}",
+        x(0),
+        x(1),
+        x(2)
+    );
+    assert!(
+        (x(2) + w - (start + track)).abs() < 0.5,
+        "thumb ends at {}, track at {}",
+        x(2) + w,
+        start + track
+    );
 }

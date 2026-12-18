@@ -1,15 +1,16 @@
 //! Ribbon chart (`ribbonChart`): per category a column whose segments are stacked by rank (the
 //! largest value on top), and between adjacent columns a translucent band (ribbon) per series
 //! joining its two segments with horizontal-tangent curves. Layout measured on Desktop 2.158
-//! (`tools/render-oracle`): no value axis or gridlines by default, the vertical layout and value
-//! scale of the stacked column chart, columns about 35 % of the category step with 40 % of a
-//! step before the first and after the last column, ribbons at 70 % opacity under the columns.
+//! (`tools/render-oracle`): no value axis or gridlines by default (under a Fluent 2 base theme,
+//! Desktop 2.161.732.0 draws both), the vertical layout and value scale of the stacked column
+//! chart, columns about 35 % of the category step with 40 % of a step before the first and after
+//! the last column, ribbons at 70 % opacity under the columns.
 //! A date category is a continuous axis: columns sit at their dates.
 
 use crate::canvas::{Anchor, Canvas, Rgb};
 use crate::charts::{
-    Bx, ICON_BAR, axis_title, blank_visual, cat_axis, draw_cat_axis, fit, items, nice_ticks, place_legend,
-    tw, tx, value_scale, want_legend,
+    Bx, ICON_BAR, axis_title, blank_visual, cat_axis, draw_cat_axis, fit, grid_of, items, nice_ticks,
+    place_legend, side_legend, tick_fmt, tw, tx, value_scale, want_legend,
 };
 use crate::data::{Ctx, Dataset, Fmt, chart_data, fin, get};
 use crate::hits;
@@ -20,6 +21,27 @@ const COL_FILL: f32 = 0.35;
 const OUTER: f32 = 0.4;
 /// The same for a continuous (date) axis.
 const OUTER_DATE: f32 = 0.25;
+/// Under the Fluent 2 base theme, Power BI Desktop 2.161.732.0 laid a ribbon chart's columns as
+/// a column chart's with an inner padding of 60 % (docs/render.md "Third reading"): the centres
+/// `plot / (n + 2 · OUTER − 0.6)` apart, each column `0.4 · plot / (n + 2 · OUTER)` wide, the
+/// first column's left edge `OUTER` step into the plot.
+const FLUENT2_INNER: f32 = 0.6;
+
+/// The columns along a plot of `len` px with `n` categories: the step between centres, the
+/// columns' width and the first centre's offset from the plot's start.
+fn columns(len: f32, n: usize, continuous: bool, fluent2: bool) -> (f32, f32, f32) {
+    let k = n.saturating_sub(1) as f32;
+    if fluent2 && !continuous {
+        let step = len / (k + 1.0 + 2.0 * OUTER - FLUENT2_INNER).max(0.1);
+        let cw = len * (1.0 - FLUENT2_INNER) / (k + 1.0 + 2.0 * OUTER).max(0.1);
+        return (step, cw, step * OUTER + cw / 2.0);
+    }
+    let outer = if continuous { OUTER_DATE } else { OUTER };
+    // n - 1 steps between column centres, a column and the two outer spaces
+    let step = len / (k + COL_FILL + 2.0 * outer).max(0.1);
+    let cw = step * COL_FILL;
+    (step, cw, step * outer + cw / 2.0)
+}
 /// Ribbon opacity (Desktop's default ribbon transparency is 30 %).
 const RIBBON_ALPHA: f32 = 0.7;
 
@@ -205,6 +227,13 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
     }
     let px = ctx.chart_px;
     let lpx = px * 0.92;
+    if want_legend(f, &cd)
+        && side_legend(cv, ctx, f, &items(ser), &cd.legend_name, b, false, |cv, b, f| {
+            ribbon_chart(cv, ds, b, f, ctx)
+        })
+    {
+        return;
+    }
     let (lt, lb) = if want_legend(f, &cd) {
         place_legend(cv, ctx, f, &items(ser), &cd.legend_name, b)
     } else {
@@ -250,8 +279,24 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
     let show_lab = f.labels == Some(true);
     let ctitle = axis_title(&f.x, &cd.cat_name);
     let x_th = if ctitle.is_empty() { 0.0 } else { px * 1.5 };
-    // Desktop hides the value axis of a ribbon chart: the plot spans the whole body
-    let (l, r) = (0.0f32, b.w);
+    // Desktop 2.158 hid the value axis of a ribbon chart (the plot spans the whole body); under
+    // a Fluent 2 base theme Desktop 2.161.732.0 draws it, with its gridlines, as a column
+    // chart's (docs/render.md "Desktop capture of the render test report")
+    let vpx = f.y.px.unwrap_or(px);
+    let axis = crate::charts::fluent2_bars(ctx) && f.y.show;
+    let tl: Vec<String> = if axis {
+        let cf = ser.first().map(|s| s.col.cf()).unwrap_or_default();
+        let af = tick_fmt(&tk, &cf, ctx, f.y.units);
+        tk.ticks.iter().map(|t| af(*t)).collect()
+    } else {
+        Vec::new()
+    };
+    let l = if axis {
+        tl.iter().map(|t| tw(ctx, t, vpx)).fold(0.0f32, f32::max) + 10.0
+    } else {
+        0.0
+    };
+    let r = b.w;
     let tpx = totals.as_ref().and_then(|t| t.px).unwrap_or(lpx);
     let t0 = lt
         + if totals.is_some() {
@@ -262,12 +307,8 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             px
         };
     let (pos, continuous) = positions(&cd.raw, n, cd.cat_date);
-    let outer = if continuous { OUTER_DATE } else { OUTER };
-    // the step: n - 1 steps between column centres, a column and the two outer spaces
-    let steps = (n.saturating_sub(1)) as f32 + COL_FILL + 2.0 * outer;
-    let step = (r - l) / steps.max(0.1);
-    let cw = step * COL_FILL;
-    let first = l + step * outer + cw / 2.0;
+    let (step, cw, first) = columns(r - l, n, continuous, crate::charts::fluent2_bars(ctx));
+    let first = l + first;
     let centre_span = step * (n.saturating_sub(1)) as f32;
     let cx = |i: usize| first + pos.get(i).copied().unwrap_or(0.0) * centre_span;
     let band = if n > 1 { centre_span / (n - 1) as f32 } else { step };
@@ -281,6 +322,26 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         return;
     }
     let y = |v: f64| bb - tk.f(v) * (bb - t0);
+    if axis {
+        for (k, t) in tk.ticks.iter().enumerate() {
+            if f.y.gridlines {
+                let (gc, gw, gd) = grid_of(&f.y, ctx);
+                cv.line(l, y(*t), r, y(*t), gc, gw, gd);
+            }
+            if let Some(s) = tl.get(k).filter(|s| !s.is_empty()) {
+                tx(
+                    cv,
+                    ctx,
+                    l - 10.0,
+                    y(*t),
+                    s,
+                    vpx,
+                    f.y.color.unwrap_or(ctx.muted),
+                    Anchor::End,
+                );
+            }
+        }
+    }
     // ribbons first, under the columns
     for i in 1..n {
         if !rf.show {
@@ -508,6 +569,24 @@ mod tests {
         let step = w / (1.0 + COL_FILL + 2.0 * OUTER);
         let c0 = step * OUTER + step * COL_FILL / 2.0;
         (cv, c0, c0 + step)
+    }
+
+    /// Under Fluent 2 the columns take Desktop's width, step and first offset on its recorded
+    /// ribbon chart (`fluent2_layout.ribbon_bands`); the classic look keeps its own.
+    #[test]
+    fn fluent2_columns_take_desktops_inner_padding() {
+        let all: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/desktop/rendertest.json")).unwrap();
+        let rb = &all["fluent2_layout"]["ribbon_bands"];
+        let f = |k: &str| rb[k].as_f64().unwrap() as f32;
+        let n = rb["n"].as_u64().unwrap() as usize;
+        for fluent2 in [true, false] {
+            let (step, cw, first) = columns(f("plot"), n, false, fluent2);
+            let as_desktop = (step - f("step")).abs() < 0.05
+                && (cw - f("bar")).abs() < 0.05
+                && ((first - cw / 2.0) - OUTER * step).abs() < 0.05;
+            assert_eq!(as_desktop, fluent2, "fluent2 {fluent2}: {step} {cw} {first}");
+        }
     }
 
     fn pixel(cv: &Canvas, x: f32, y: f32) -> (u8, u8, u8, u8) {

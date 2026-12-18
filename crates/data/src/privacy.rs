@@ -163,9 +163,9 @@ pub fn normalize(kind: &str, source: &str) -> String {
                 trimmed.to_string()
             }
         }
-        // an Analysis Services HTTP endpoint (the URL of msmdpump.dll): as a web URL, without the
-        // scheme's default port (as bicraft_xmla::key)
-        "analysisservices" => {
+        // an Analysis Services HTTP endpoint (the URL of msmdpump.dll) or an AtScale XMLA endpoint: as a
+        // web URL, without the scheme's default port (as bicraft_xmla::key)
+        "analysisservices" | "atscale" => {
             let url = normalize("web", t);
             match url.split_once("//") {
                 Some((scheme, rest)) => {

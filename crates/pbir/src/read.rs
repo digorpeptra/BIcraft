@@ -333,6 +333,8 @@ fn read_page(
         }
         page.visuals.push(visual);
     }
+    // The files hold group members' positions relative to their group; the model, page positions.
+    bicraft_report::groups::positions_to_page(&mut page);
     Ok(page)
 }
 

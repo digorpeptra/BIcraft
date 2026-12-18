@@ -15,6 +15,11 @@
 //! - BigQuery's types mapped to M types ([`types`]); API errors become catchable
 //!   `DataSource.Error`s ("BigQuery: Not found: Table …"), a refused token a credentials error.
 //!
+//! It also runs `GoogleBigQueryAad.Database(billingProject[, options])` (Learn, *Google BigQuery
+//! (Microsoft Entra ID)*) over the same client, when the caller gives it a Microsoft Entra token
+//! provider ([`BigQueryConnector::with_entra`]): the Entra token is exchanged for a Google one at
+//! Google's Security Token Service ([`sts`]) before the first API request.
+//!
 //! Every statement is bounded as a whole: one deadline (the command timeout) over the query,
 //! its polls and its pages, a cap on the pages, on each response's bytes and on all of them, and
 //! the caller's row cap. No real BigQuery project has been reached yet: the API is implemented
@@ -35,6 +40,7 @@
 mod client;
 pub mod reply;
 pub mod sql;
+pub mod sts;
 pub mod types;
 
 #[cfg(feature = "fake-server")]
@@ -64,8 +70,20 @@ pub const FUNCTION: &str = "GoogleBigQuery.Database";
 /// server, so a session has one BigQuery source.
 pub const SOURCE: &str = "GoogleBigQuery";
 
+/// The M function of BigQuery signed in with Microsoft Entra ID.
+pub const FUNCTION_AAD: &str = "GoogleBigQueryAad.Database";
+
+/// The one source of every `GoogleBigQueryAad.Database` call (the data source kind Learn names).
+pub const SOURCE_AAD: &str = "GoogleBigQueryAad";
+
+/// The environment variable that sends the token exchange elsewhere (tests).
+pub const STS_URL_ENV: &str = "BICRAFT_BIGQUERY_STS_URL";
+
 /// The root of Google's BigQuery REST API v2.
 pub const DEFAULT_API_ROOT: &str = "https://bigquery.googleapis.com/bigquery/v2/";
+
+/// Google's Security Token Service, where an Entra token is exchanged.
+pub const DEFAULT_STS_URL: &str = "https://sts.googleapis.com/v1/token";
 
 /// An OAuth access token. Its `Debug` output hides it; it has no `Display`.
 #[derive(Clone)]
@@ -104,6 +122,9 @@ pub struct Settings {
     /// The API's root URL, ending with `/`: Google's ([`DEFAULT_API_ROOT`]) unless
     /// `BICRAFT_BIGQUERY_API_ROOT` names another (HTTPS, or plain HTTP on a loopback address).
     pub api_root: String,
+    /// The token exchange's URL: Google's STS ([`DEFAULT_STS_URL`]) unless
+    /// `BICRAFT_BIGQUERY_STS_URL` names another (HTTPS, or plain HTTP on a loopback address).
+    pub sts_url: String,
     pub connect_timeout: Duration,
     /// Longest time one statement may take: the query, its polls and every page of its answer
     /// (the query's `CommandTimeout` overrides it).
@@ -127,6 +148,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             api_root: DEFAULT_API_ROOT.to_string(),
+            sts_url: DEFAULT_STS_URL.to_string(),
             connect_timeout: Duration::from_secs(15),
             command_timeout: Duration::from_secs(10 * 60),
             request_timeout: Duration::from_secs(120),
@@ -141,7 +163,7 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// The defaults with `BICRAFT_BIGQUERY_API_ROOT` applied.
+    /// The defaults with `BICRAFT_BIGQUERY_API_ROOT` and `BICRAFT_BIGQUERY_STS_URL` applied.
     pub fn from_env() -> Result<Self, String> {
         let mut s = Self::default();
         if let Ok(v) = bicraft_env::var(API_ROOT_ENV)
@@ -149,8 +171,23 @@ impl Settings {
         {
             s.api_root = api_root(&v).map_err(|e| format!("{API_ROOT_ENV}: {e}"))?;
         }
+        if let Ok(v) = bicraft_env::var(STS_URL_ENV)
+            && !v.trim().is_empty()
+        {
+            s.sts_url = sts_url(&v).map_err(|e| format!("{STS_URL_ENV}: {e}"))?;
+        }
         Ok(s)
     }
+}
+
+/// A token exchange URL, checked as [`api_root`] checks a root (no `/` added).
+pub fn sts_url(text: &str) -> Result<String, String> {
+    let root = api_root(text)?;
+    Ok(if text.trim().ends_with('/') {
+        root
+    } else {
+        root.strip_suffix('/').unwrap_or(&root).to_string()
+    })
 }
 
 /// An API root as requests use it (ending with `/`): `https://…`, or `http://` to a loopback
@@ -190,38 +227,54 @@ fn unsupported(message: impl Into<String>) -> ConnectError {
     ConnectError::new(ConnectErrorKind::Unsupported, message)
 }
 
+/// What an options record names besides the timeouts.
+#[derive(Default)]
+struct Named {
+    billing: Option<String>,
+    audience: Option<String>,
+}
+
 /// The options record of `GoogleBigQuery.Database` (Learn: `BillingProject`, `UseStorageApi`,
-/// `ConnectionTimeout`, `CommandTimeout`, and `Implementation`).
-fn options(fields: &[(String, Arg)], settings: &mut Settings) -> Result<Option<String>, ConnectError> {
-    let mut billing = None;
+/// `ConnectionTimeout`, `CommandTimeout`, and `Implementation`), or with `aad` of
+/// `GoogleBigQueryAad.Database` (the same without `BillingProject`, with `BYOID_AudienceUri`,
+/// which Learn's prose also calls `AudienceUri`).
+fn options(fields: &[(String, Arg)], settings: &mut Settings, aad: bool) -> Result<Named, ConnectError> {
+    let function = if aad { FUNCTION_AAD } else { FUNCTION };
+    let mut named = Named::default();
     let seconds = |name: &str, v: &Arg| -> Result<Option<Duration>, ConnectError> {
         match v {
             Arg::Null => Ok(None),
             Arg::Number(n) if n.fract() == 0.0 && (1.0..=86_400.0).contains(n) => {
                 Ok(Some(Duration::from_secs(*n as u64)))
             }
-            Arg::Duration(_) => bicraft_data::wire::duration(FUNCTION, name, v).map(Some),
+            Arg::Duration(_) => bicraft_data::wire::duration(function, name, v).map(Some),
             _ => Err(unsupported(format!(
-                "{FUNCTION}: {name} must be a duration (or a number of seconds from 1 to 86400)"
+                "{function}: {name} must be a duration (or a number of seconds from 1 to 86400)"
             ))),
         }
     };
     for (name, v) in fields {
         match name.as_str() {
-            "BillingProject" => match v {
+            "BillingProject" if !aad => match v {
                 Arg::Null => {}
                 Arg::Text(t) if t.trim().is_empty() => {}
                 Arg::Text(t) if t.len() <= 1024 && !t.chars().any(char::is_control) => {
-                    billing = Some(t.trim().to_string());
+                    named.billing = Some(t.trim().to_string());
                 }
-                _ => return Err(unsupported(format!("{FUNCTION}: BillingProject must be text"))),
+                _ => return Err(unsupported(format!("{function}: BillingProject must be text"))),
+            },
+            "BYOID_AudienceUri" | "AudienceUri" if aad => match v {
+                Arg::Null => {}
+                Arg::Text(t) if t.trim().is_empty() => {}
+                Arg::Text(t) => named.audience = Some(sts::audience(t).map_err(unsupported)?),
+                _ => return Err(unsupported(format!("{function}: {name} must be text"))),
             },
             // The rows are the same through the REST API; the Storage API is not implemented.
             "UseStorageApi" => match v {
                 Arg::Null | Arg::Logical(_) => {}
                 _ => {
                     return Err(unsupported(format!(
-                        "{FUNCTION}: UseStorageApi must be a logical"
+                        "{function}: UseStorageApi must be a logical"
                     )));
                 }
             },
@@ -239,28 +292,44 @@ fn options(fields: &[(String, Arg)], settings: &mut Settings) -> Result<Option<S
             "Implementation" => match v {
                 Arg::Null => {}
                 Arg::Text(t) if t == "2.0" => {}
-                _ => return Err(unsupported(format!("{FUNCTION}: Implementation must be \"2.0\""))),
+                _ => return Err(unsupported(format!("{function}: Implementation must be \"2.0\""))),
             },
             _ => {
+                let known = if aad {
+                    "BYOID_AudienceUri, UseStorageApi, ConnectionTimeout, CommandTimeout, Implementation"
+                } else {
+                    "BillingProject, UseStorageApi, ConnectionTimeout, CommandTimeout, Implementation"
+                };
                 return Err(unsupported(format!(
-                    "{FUNCTION}: option `{name}` is not supported by bicraft (BillingProject, UseStorageApi, \
-                     ConnectionTimeout, CommandTimeout, Implementation)"
+                    "{function}: option `{name}` is not supported by bicraft ({known})"
                 )));
             }
         }
     }
-    Ok(billing)
+    Ok(named)
 }
 
 /// The BigQuery connector ([`Connector`] named `bigquery`).
 pub struct BigQueryConnector {
     token: TokenProvider,
+    /// The Microsoft Entra token of `GoogleBigQueryAad.Database`, when the caller gives one.
+    entra: Option<TokenProvider>,
     settings: Settings,
 }
 
 impl BigQueryConnector {
     pub fn new(token: TokenProvider, settings: Settings) -> Self {
-        Self { token, settings }
+        Self {
+            token,
+            entra: None,
+            settings,
+        }
+    }
+
+    /// Also runs `GoogleBigQueryAad.Database`, exchanging the Entra token `entra` gives.
+    pub fn with_entra(mut self, entra: TokenProvider) -> Self {
+        self.entra = Some(entra);
+        self
     }
 }
 
@@ -270,21 +339,60 @@ impl Connector for BigQueryConnector {
     }
 
     fn handles(&self, function: &str) -> bool {
-        function == FUNCTION
+        function == FUNCTION || (function == FUNCTION_AAD && self.entra.is_some())
     }
 
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
-        if args.len() > 1 {
-            return Err(unsupported(format!("{function} takes at most 1 argument")));
-        }
         let mut settings = self.settings.clone();
-        let billing = match args.first() {
-            None | Some(Arg::Null) => None,
-            Some(Arg::Record(fields)) => options(fields, &mut settings)?,
-            Some(_) => return Err(unsupported(format!("{function}: the options must be a record"))),
+        let (auth, billing) = if function == FUNCTION_AAD {
+            let entra = self.entra.as_ref().ok_or_else(|| {
+                unsupported(format!(
+                    "{function} needs a Microsoft Entra sign-in, which this caller does not give"
+                ))
+            })?;
+            if args.is_empty() || args.len() > 2 {
+                return Err(unsupported(format!(
+                    "{function} takes a billing project and an optional options record"
+                )));
+            }
+            let billing = match args.first() {
+                Some(Arg::Text(t))
+                    if !t.trim().is_empty() && t.len() <= 1024 && !t.chars().any(char::is_control) =>
+                {
+                    t.trim().to_string()
+                }
+                _ => {
+                    return Err(unsupported(format!(
+                        "{function}: billingProject must be a project's text"
+                    )));
+                }
+            };
+            let named = match args.get(1) {
+                None | Some(Arg::Null) => Named::default(),
+                Some(Arg::Record(fields)) => options(fields, &mut settings, true)?,
+                Some(_) => return Err(unsupported(format!("{function}: the options must be a record"))),
+            };
+            let exchange = sts::Exchange {
+                url: sts_url(&settings.sts_url).map_err(unsupported)?,
+                audience: named.audience,
+                billing: billing.clone(),
+                connect_timeout: settings.connect_timeout,
+                request_timeout: settings.request_timeout,
+            };
+            (client::Auth::Entra(Arc::clone(entra), exchange), Some(billing))
+        } else {
+            if args.len() > 1 {
+                return Err(unsupported(format!("{function} takes at most 1 argument")));
+            }
+            let billing = match args.first() {
+                None | Some(Arg::Null) => None,
+                Some(Arg::Record(fields)) => options(fields, &mut settings, false)?.billing,
+                Some(_) => return Err(unsupported(format!("{function}: the options must be a record"))),
+            };
+            (client::Auth::Google(Arc::clone(&self.token)), billing)
         };
         settings.api_root = api_root(&settings.api_root).map_err(unsupported)?;
-        let client = client::Client::new(Arc::clone(&self.token), &settings);
+        let client = client::Client::new(auth, &settings);
         Ok(Box::new(BqSource {
             client: Arc::new(client),
             billing,

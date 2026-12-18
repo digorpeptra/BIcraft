@@ -88,6 +88,9 @@ pub struct Popup {
     pub period: String,
     /// Opened this frame: the click that opened it does not close it.
     pub fresh: bool,
+    /// Opened from the keyboard (a dropdown slicer's Ctrl+Right, `crate::slicer_items`): its
+    /// first item takes the focus, and Escape gives the focus back to the visual.
+    pub keys: bool,
 }
 
 impl Popup {
@@ -126,6 +129,7 @@ impl Popup {
             duration,
             period,
             fresh: true,
+            keys: false,
         }
     }
 
@@ -236,6 +240,8 @@ pub enum Then {
     SelectPasted,
     /// The answer of one of the Data view's commands ([`crate::data_view::answer`]).
     Data(crate::data_view::Step),
+    /// A window of a table's rows past the snapshot's ([`crate::visual_rows::answer`]).
+    Rows(crate::visual_rows::Step),
     /// The answer of a Get data, Navigator or Enter data command ([`crate::get_data::answer`]).
     GetData(crate::get_data::Step),
     /// The answer of a Data source settings command ([`crate::source_settings::answer`]).
@@ -464,6 +470,13 @@ pub struct App {
     /// The reader's view of each Gantt, by visual name: the lines scrolled and the time line's
     /// zoom (view state, never in the file; [`crate::gantt_ui`]).
     pub gantt: crate::pages::GanttViews,
+    /// The first item (a grid's row or column, a multi-row card's card, a chart's category) the
+    /// reader scrolled each visual to, by visual name (view state, never in the file;
+    /// [`crate::visual_scroll`]).
+    pub scroll: crate::pages::Scrolls,
+    /// The rows of the page's tables read past the snapshot's, as the reader scrolls them (view
+    /// state; [`crate::visual_rows`]).
+    pub rows: crate::visual_rows::Rows,
     /// The status bar's zoom (fit page, fit width, actual size, a percentage): a view setting
     /// of this window over the page's View › Page view; `None` follows the page.
     pub view_zoom: Option<ViewZoom>,
@@ -570,6 +583,8 @@ impl App {
             placed: None,
             pointer: None,
             gantt: crate::pages::GanttViews::new(),
+            scroll: crate::pages::Scrolls::new(),
+            rows: crate::visual_rows::Rows::default(),
             view_zoom: None,
             popup: None,
             model_view: ModelView::default(),
@@ -1057,6 +1072,7 @@ impl App {
                 self.seq = self.seq.saturating_add(1);
                 l.seq = self.seq;
                 let first = self.loaded.is_none() && l.snap.get("model").is_some_and(Value::is_object);
+                crate::visual_scroll::searched(self, &l.snap);
                 self.loaded = Some(l);
                 // a cross-report drillthrough waiting for this report
                 crate::drill::cross_ready(self);
@@ -1151,6 +1167,7 @@ impl App {
                     }
                     (Then::Formula(step), r) => crate::formula::answer(self, step, r),
                     (Then::Data(step), r) => crate::data_view::answer(self, step, r),
+                    (Then::Rows(step), r) => crate::visual_rows::answer(self, step, r),
                     (Then::Rich(step), r) => crate::rich::answer(self, step, r),
                     (Then::Perf(id), r) => crate::perf_pane::answer(self, id, r),
                     (Then::VisualCalc, r) => crate::viscalc_dialog::answer(self, r),
@@ -2983,6 +3000,18 @@ impl App {
             return;
         }
         if esc && self.panes.renaming.is_none() && !crate::formula::has_focus(ui.ctx()) {
+            // a slicer's list opened from the keyboard gives the focus back to the slicer
+            // (crate::slicer_items), which the focus selects again
+            if let Some(v) = self
+                .popup
+                .as_ref()
+                .filter(|p| p.keys)
+                .and_then(|p| p.spec.get("visual"))
+                .and_then(Value::as_str)
+            {
+                let id = crate::visual_focus::id(v);
+                ui.ctx().memory_mut(|m| m.request_focus(id));
+            }
             self.popup = None;
             self.cmd.visual = None;
             if self.tab == Tab::Model {
@@ -3379,21 +3408,26 @@ impl App {
             .or_else(|| crate::mobile::view_key(self))
             .unwrap_or(0);
         let pointer = self.pointer.clone();
+        // the tables' rows past the snapshot's: the windows the reader scrolled to (#35)
+        let further = crate::visual_rows::update(self, page);
         let key = Key::new(loaded.seq, page, scale)
             .with_view(view)
             .with_contrast(self.prefs.report_contrast)
             .with_pointer(pointer.as_ref())
             .with_gantt(&self.gantt)
+            .with_scroll(&self.scroll)
+            .with_rows(&further)
             .with_today(self.today_serial())
             .with_grid(crate::canvas::grid_under(
                 self,
                 scale / ui.ctx().pixels_per_point(),
             ));
         let gantt = self.gantt.clone();
+        let scroll = self.scroll.clone();
         let got = self
             .pages
             .as_mut()
-            .and_then(|p| p.get_at(loaded, key, pointer.as_ref(), &gantt));
+            .and_then(|p| p.get_at(loaded, key, pointer.as_ref(), &gantt, &scroll, &further));
         if let Some(r) = got {
             self.shown = Some(r);
         }
@@ -3469,6 +3503,14 @@ impl App {
         self.popup = Some(Popup::new(spec, at));
     }
 
+    /// Opens popup `spec` at screen point `at` from the keyboard ([`Popup::keys`]).
+    pub(crate) fn open_popup_from_keys(&mut self, spec: Value, at: Pos2) {
+        self.popup = Some(Popup {
+            keys: true,
+            ..Popup::new(spec, at)
+        });
+    }
+
     /// A click at a report position (report pixels): what the viewer would do. Returns the
     /// action sent, if any.
     pub fn click_report(&mut self, x: f32, y: f32, ctrl: bool, screen: Pos2) -> Option<Value> {
@@ -3527,6 +3569,10 @@ impl App {
         let on_icon = crate::optimize_ui::slicer_apply(self, ui, rect, zoom) || on_icon;
         // a Gantt's expand/collapse icons, scroll bar and time line zoom (G99)
         let on_icon = crate::gantt_ui::controls(self, ui, rect, zoom) || on_icon;
+        // a slicer's items as check boxes or radio buttons, walked from the keyboard (G173)
+        crate::slicer_items::controls(self, ui, rect, zoom);
+        // the scroll bar of a table, matrix or multi-row card: thumb, track and wheel (#35)
+        let on_icon = crate::visual_scroll::controls(self, ui, rect, zoom) || on_icon;
         let hovered = resp
             .hover_pos()
             .and_then(|p| self.hit_at_screen(p))
@@ -3596,6 +3642,12 @@ impl App {
 
     fn popup_ui(&mut self, ctx: &egui::Context) {
         let l = self.lang;
+        // a dropdown slicer's list is a group named after the slicer (G173)
+        let slicer_name = self.popup.as_ref().and_then(|p| {
+            let v = p.spec.get("visual").and_then(Value::as_str)?;
+            let (_, stops) = crate::visual_focus::order(self)?;
+            Some(stops.into_iter().find(|s| s.name == v)?.label)
+        });
         let Some(p) = &mut self.popup else { return };
         let mut send: Option<Value> = None;
         let mut close = false;
@@ -3614,32 +3666,59 @@ impl App {
                         .to_string();
                     match kind.as_str() {
                         "dropdown" => {
+                            // single select: radio buttons
+                            let single = p.spec.get("single").and_then(Value::as_bool).unwrap_or(false);
+                            let group = egui::UiBuilder::new()
+                                .accessibility_role(if single {
+                                    egui::accesskit::Role::RadioGroup
+                                } else {
+                                    egui::accesskit::Role::Group
+                                })
+                                .accessibility_label(slicer_name.clone().unwrap_or_default());
+                            // opened from the keyboard: the first item takes the focus
+                            let mut first: Option<egui::Response> = None;
                             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                                if let Some(sa) = p.spec.get("select_all").filter(|s| s.is_object()) {
-                                    let mut on = sa.get("on").and_then(Value::as_bool).unwrap_or(false);
-                                    let label =
-                                        sa.get("label").and_then(Value::as_str).unwrap_or("Select all");
-                                    if ui.checkbox(&mut on, clip(label, 120)).clicked() {
-                                        send = Some(p.action("slicer_select_all", json!({})));
+                                ui.scope_builder(group, |ui| {
+                                    if let Some(sa) = p.spec.get("select_all").filter(|s| s.is_object()) {
+                                        let mut on = sa.get("on").and_then(Value::as_bool).unwrap_or(false);
+                                        let label =
+                                            sa.get("label").and_then(Value::as_str).unwrap_or("Select all");
+                                        let r = ui.checkbox(&mut on, clip(label, 120));
+                                        if r.clicked() {
+                                            send = Some(p.action("slicer_select_all", json!({})));
+                                        }
+                                        first.get_or_insert(r);
                                     }
-                                }
-                                let items = p
-                                    .spec
-                                    .get("items")
-                                    .and_then(Value::as_array)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                for it in items.iter().take(500) {
-                                    let mut on = it.get("on").and_then(Value::as_bool).unwrap_or(false);
-                                    let label = it.get("label").and_then(Value::as_str).unwrap_or("");
-                                    if ui.checkbox(&mut on, clip(label, 120)).clicked() {
-                                        let v = it.get("value").cloned().unwrap_or(Value::Null);
-                                        send = Some(
-                                            p.action("slicer_toggle", json!({"value": v, "ctrl": ctrl})),
-                                        );
+                                    let items = p
+                                        .spec
+                                        .get("items")
+                                        .and_then(Value::as_array)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    for it in items.iter().take(500) {
+                                        let mut on = it.get("on").and_then(Value::as_bool).unwrap_or(false);
+                                        let label = it.get("label").and_then(Value::as_str).unwrap_or("");
+                                        let r = if single {
+                                            ui.radio(on, clip(label, 120))
+                                        } else {
+                                            ui.checkbox(&mut on, clip(label, 120))
+                                        };
+                                        if r.clicked() {
+                                            let v = it.get("value").cloned().unwrap_or(Value::Null);
+                                            send = Some(
+                                                p.action("slicer_toggle", json!({"value": v, "ctrl": ctrl})),
+                                            );
+                                        }
+                                        first.get_or_insert(r);
                                     }
-                                }
+                                });
                             });
+                            if p.keys
+                                && fresh_now
+                                && let Some(r) = first
+                            {
+                                r.request_focus();
+                            }
                         }
                         "range" => {
                             let is_date = p.spec.get("is_date").and_then(Value::as_bool).unwrap_or(false);
@@ -3781,6 +3860,9 @@ impl App {
         }
         let (form, picked) = (self.model_view.form.take(), self.model_view.picked.take());
         self.explorer_form(form, picked);
+        if let Some(x) = self.model_view.extra.take() {
+            crate::object_menus::run_extra(self, x);
+        }
     }
 
     /// A Model explorer gesture's or a property's command, with all its values: sent as it is
@@ -3823,6 +3905,11 @@ impl App {
         if let Some((id, picked)) = picked
             && let Some(c) = crate::registry::find(id)
         {
+            // Hide, Mark as date table, New column, Edit query, a relationship's Properties
+            if crate::object_menus::owns(c.id, &picked) {
+                crate::object_menus::run(self, c.id, picked);
+                return;
+            }
             let mut p = crate::ribbon::prefill(self, c, None);
             // the object picked in the item's submenu (a hierarchy, a query, a role…)
             if let (Some(p), Some(o)) = (p.as_object_mut(), picked.as_object()) {

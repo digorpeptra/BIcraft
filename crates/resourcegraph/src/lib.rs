@@ -25,6 +25,10 @@
 //! reached yet: the REST API is implemented from Microsoft Learn and tested against the fake
 //! server of [`fake`]. See `docs/formats/resource-graph.md`.
 //!
+//! The same client, bounds and token run Azure Cost Management's `AzureCostManagement.Tables`
+//! ([`cost`], connector `costmanagement`), over the Microsoft.Consumption REST API. See
+//! `docs/formats/cost-management.md`.
+//!
 //! Role: connect connector
 
 #![deny(
@@ -39,6 +43,7 @@
 pub mod answer;
 mod call;
 mod client;
+pub mod cost;
 
 #[cfg(feature = "fake-server")]
 pub mod fake;
@@ -102,7 +107,9 @@ impl Token {
         Ok(Self(t.into()))
     }
 
-    fn text(&self) -> &str {
+    /// The token itself, for a connector that sends it to Azure Resource Manager on its own (the
+    /// Azure Synapse Analytics workspace listings); never shown.
+    pub fn text(&self) -> &str {
         &self.0
     }
 }

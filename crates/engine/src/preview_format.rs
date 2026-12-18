@@ -565,6 +565,40 @@ impl Rules {
         out
     }
 
+    /// `data.gradient_legend` of a chart whose data colours follow a gradient (`data_color`):
+    /// `{min, max, colors}`, the lowest and highest value of the rule's field over every row and
+    /// the gradient's colour at the lowest, the middle and the highest, for the legend Power BI
+    /// Desktop draws under such a chart. `None` without such a rule or values.
+    pub(super) fn gradient_legend(
+        &self,
+        rows: &[Vec<Out>],
+        pos: &dyn Fn(&FieldRef, usize) -> Option<usize>,
+    ) -> Option<Value> {
+        let (rule, stops) = self.rules.iter().find_map(|r| match (&r.slot, &r.kind) {
+            (Slot::Fill, Kind::Gradient { stops, .. }) => Some((r, stops)),
+            _ => None,
+        })?;
+        let src = match &rule.field {
+            Some(f) => pos(f, 0)?,
+            None => pos(rule.series.as_ref()?, rule.occurrence)?,
+        };
+        let (lo, hi) = rows
+            .iter()
+            .filter_map(|r| r.get(src).and_then(out_num))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
+                (a.min(x), b.max(x))
+            });
+        if !lo.is_finite() || !hi.is_finite() {
+            return None;
+        }
+        let colors: Vec<Value> = [lo, (lo + hi) / 2.0, hi]
+            .iter()
+            .filter_map(|x| gradient(stops, lo, hi, *x))
+            .map(|c| json!(color_text(c)))
+            .collect();
+        Some(json!({"min": lo, "max": hi, "colors": colors}))
+    }
+
     /// `data.row_colors`: `{"object.property": ["#RRGGBB" | null, …]}` for the first `cap` rows,
     /// each the measure's text when it is a colour. `pos(f, k)` finds a field's cell in a row.
     pub(super) fn row_colors(

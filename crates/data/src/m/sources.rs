@@ -71,6 +71,9 @@ impl Role {
 /// Central online's API.
 pub const BUSINESS_CENTRAL: &str = "https://api.businesscentral.dynamics.com/";
 
+/// The web source of every `MicrosoftGraphCalendar` call, which names no URL: Microsoft Graph.
+pub const MICROSOFT_GRAPH: &str = "https://graph.microsoft.com/";
+
 /// The login URL of a `Salesforce.Data` or `Salesforce.Reports` call that names none:
 /// production's (Microsoft Learn, *Salesforce.Data*).
 pub const SALESFORCE_LOGIN: &str = "https://login.salesforce.com";
@@ -84,6 +87,11 @@ pub const FABRIC_API: &str = "api.fabric.microsoft.com";
 /// Storage endpoint (Microsoft Learn, *OneLake access with APIs*), an Azure Storage source whose
 /// account is `onelake`.
 pub const ONELAKE: &str = "onelake.dfs.fabric.microsoft.com";
+
+/// The source of a `Synapse.Contents` call, which names no server: the Azure Synapse Analytics
+/// workspaces the account reaches (Learn's data source kind `Synapse`,
+/// docs/formats/synapse-workspace.md).
+pub const SYNAPSE: &str = "Synapse";
 
 /// The source functions and the roles of their leading arguments.
 const FUNCTIONS: &[(&str, &[Role])] = &[
@@ -105,6 +113,8 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     ("Sql.Database", &[Role::Server, Role::Database]),
     ("Sql.Databases", &[Role::Server]),
     ("CommonDataService.Database", &[Role::Server]),
+    // a Power BI datamart's TDS endpoint
+    ("PowerBI.Datamarts", &[Role::Server]),
     // no server: the workspaces of the signed-in account (FABRIC_API)
     ("Fabric.Warehouse", &[]),
     ("Lakehouse.Contents", &[]),
@@ -113,6 +123,8 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     ("OneLake.SqlAnalytics", &[]),
     // a path in OneLake (/workspace/item/…): the endpoint is OneLake's (ONELAKE)
     ("OneLake.Contents", &[]),
+    // no server: the Synapse workspaces of the signed-in account (SYNAPSE)
+    ("Synapse.Contents", &[]),
     ("PostgreSQL.Database", &[Role::Server, Role::Database]),
     ("MySQL.Database", &[Role::Server, Role::Database]),
     ("AzurePostgreSQL.Database", &[Role::Server, Role::Database]),
@@ -122,6 +134,7 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     ("SingleStoreODBC.Contents", &[Role::Server, Role::Database]),
     ("AmazonRedshift.Database", &[Role::Server, Role::Database]),
     ("Vertica.Database", &[Role::Server, Role::Database]),
+    ("DataVirtuality.Database", &[Role::Server, Role::Database]),
     ("Netezza.Database", &[Role::Server, Role::Database]),
     ("DB2.Database", &[Role::Server, Role::Database]),
     ("Informix.Database", &[Role::Server, Role::Database]),
@@ -150,9 +163,13 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     ("AzureHiveLLAP.Database", &[Role::Server, Role::Database]),
     ("AnalysisServices.Database", &[Role::Server, Role::Database]),
     ("AnalysisServices.Databases", &[Role::Server]),
+    // an AtScale XMLA endpoint: its URL (Microsoft Learn, *AtScale cubes*)
+    ("AtScale.Cubes", &[Role::Server]),
     ("Snowflake.Databases", &[Role::Server, Role::Warehouse]),
     // no server: one BigQuery source per session (the engine names it `GoogleBigQuery`)
     ("GoogleBigQuery.Database", &[]),
+    // its billing project is no server: one source too (`GoogleBigQueryAad`)
+    ("GoogleBigQueryAad.Database", &[]),
     ("Databricks.Catalogs", &[Role::Host, Role::HttpPath]),
     ("Databricks.Contents", &[Role::Host, Role::HttpPath]),
     ("Databricks.Query", &[Role::Host, Role::HttpPath]),
@@ -166,6 +183,10 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     ("Dynamics365BusinessCentralOnPremises.Contents", &[Role::Url]),
     // the Intune Data Warehouse's OData feed URL
     ("IntuneV2.Contents", &[Role::Url]),
+    // a CDF project name or a service URL, then a CDF API URL: neither is rebased
+    ("Cognite.Contents", &[]),
+    // no URL: Microsoft Graph (MICROSOFT_GRAPH), the signed-in user's Outlook calendars
+    ("MicrosoftGraphCalendar.Contents", &[]),
     ("SharePoint.Files", &[Role::Url]),
     ("SharePoint.Contents", &[Role::Url]),
     ("SharePoint.Tables", &[Role::Url]),
@@ -183,6 +204,8 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     // no server: one Azure Resource Graph source per session (the engine names it
     // `AzureResourceGraph`); the first argument is the query
     ("AzureResourceGraph.Query", &[]),
+    // no server either: one Azure Cost Management source per session (`AzureCostManagement`)
+    ("AzureCostManagement.Tables", &[]),
     // the forest root domain (docs/formats/active-directory.md)
     ("ActiveDirectory.Domains", &[Role::Server]),
     // the bucket's (or folder's) URL; none: the access key's buckets, one source (`AmazonS3`)
@@ -201,6 +224,10 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     ("GoogleSheets.Contents", &[Role::Url]),
     // no account: one Google Analytics source per session (the engine names it `GoogleAnalytics`)
     ("GoogleAnalytics.Accounts", &[]),
+    // a region, not a server: one Smartsheet source per session (the engine names it `Smartsheet`)
+    ("SmartsheetGlobal.Contents", &[]),
+    // the SDMX REST data query URL (docs/formats/sdmx.md)
+    ("SDMX.Contents", &[Role::Url]),
     ("Odbc.DataSource", &[Role::ConnectionString]),
     ("Odbc.Query", &[Role::ConnectionString]),
     ("OleDb.DataSource", &[Role::ConnectionString]),
@@ -702,6 +729,63 @@ pub fn parameter_info(text: &str) -> Option<ParamInfo> {
         declared_type,
         allowed,
     })
+}
+
+/// The `Type` a parameter of literal `text` takes (`Text`, `Number`, `Logical`, `Date`,
+/// `DateTime`, `DateTimeZone`, `Time`, `Duration`); `None` when `text` is not one literal (a
+/// `#date(…)`-like call counts when its arguments are numbers).
+fn literal_type(text: &str) -> Option<&'static str> {
+    let toks = tokenize(text, &Limits::default()).ok()?;
+    let toks = toks.get(..toks.len().checked_sub(1)?)?;
+    match toks {
+        [t] => match &t.tok {
+            Tok::Text(_) => Some("Text"),
+            Tok::Number(_) => Some("Number"),
+            Tok::Ident(w) if w == "true" || w == "false" => Some("Logical"),
+            _ => None,
+        },
+        [m, t] if is_punct(Some(m), "-") && matches!(t.tok, Tok::Number(_)) => Some("Number"),
+        [h, args @ ..] => {
+            let ty = match &h.tok {
+                Tok::Hash(w) if w == "#date" => "Date",
+                Tok::Hash(w) if w == "#datetime" => "DateTime",
+                Tok::Hash(w) if w == "#datetimezone" => "DateTimeZone",
+                Tok::Hash(w) if w == "#time" => "Time",
+                Tok::Hash(w) if w == "#duration" => "Duration",
+                _ => return None,
+            };
+            let [open, inner @ .., close] = args else {
+                return None;
+            };
+            let plain = inner
+                .iter()
+                .all(|t| matches!(t.tok, Tok::Number(_) | Tok::Punct("," | "-")));
+            (is_punct(Some(open), "(") && is_punct(Some(close), ")") && plain).then_some(ty)
+        }
+        _ => None,
+    }
+}
+
+/// Convert to parameter: a query whose value is one literal, written alone or as a `let` of one
+/// step it returns, as the parameter the editor writes: `value meta [IsParameterQuery=true,
+/// Type="…", IsParameterQueryRequired=true]`. `None` when the query is not one literal.
+pub fn to_parameter(text: &str) -> Option<String> {
+    let s = super::steps::steps(text, &Limits::default()).ok()?;
+    let value = match s.steps.as_slice() {
+        [one] if !s.is_let || s.result_step == Some(0) => one.expression.trim(),
+        _ => return None,
+    };
+    let ty = literal_type(value)?;
+    Some(format!(
+        "{value} meta [IsParameterQuery=true, Type=\"{ty}\", IsParameterQueryRequired=true]"
+    ))
+}
+
+/// Convert to query: a parameter's value alone, its metadata dropped; `None` when `text` is not
+/// a parameter.
+pub fn to_query(text: &str) -> Option<String> {
+    let p = parameter_info(text)?;
+    text.get(p.value_start..p.value_end).map(str::to_string)
 }
 
 /// `s` as an M text literal: quotes doubled, control characters and `#(` escaped.

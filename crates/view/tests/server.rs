@@ -1028,3 +1028,86 @@ fn pages_are_drawn_in_high_contrast() {
     assert_eq!(get(addr, "/api/drawn/1").status, 404);
     assert_eq!(get(addr, "/api/drawn/x").status, 400);
 }
+
+/// #35, G175: a drawing route draws the page from the reader's scroll positions (the query's
+/// `s`, `<visual index>.<first>[.<across>]` joined by `-`), its hit map carries the scroll bar's
+/// region and each slicer item's check, a drawing is kept per position, and malformed or
+/// out-of-range positions are refused.
+#[test]
+fn drawn_pages_scroll_from_the_readers_positions() {
+    let rows: Vec<Value> = (0..30).map(|i| json!([format!("A{i:02}")])).collect();
+    let snap = json!({
+        "revision": 1,
+        "model": {"culture": "en-US", "tables": []},
+        "report": {"theme": null, "pages": [{"name": "p1", "display_name": "Overview", "width": 400, "height": 300,
+            "visuals": [{"name": "s", "type": "slicer", "x": 10, "y": 10, "width": 200, "height": 150,
+                "slicer": {"mode": "list"},
+                "data": {"status": "ok", "columns": [{"name": "Region", "role": "Values", "kind": "column", "data_type": "string"}], "rows": rows},
+                "fields": [{"role": "Values", "kind": "column", "table": "Sales", "name": "Region"}]}]}]}
+    });
+    let view = start();
+    let addr = view.addr();
+    view.publish(snap);
+    // the scroll bar's region and the first item drawn, from a drawing's hits
+    let drawn = |path: &str| {
+        let r = get(addr, path);
+        assert_eq!(r.status, 200, "{path}: {}", r.text());
+        let body = json_body(&r);
+        let hits = body["hits"].as_array().cloned().unwrap_or_default();
+        let bar = hits
+            .iter()
+            .find_map(|h| h.get("scroll").cloned())
+            .unwrap_or(Value::Null);
+        let item = hits
+            .iter()
+            .find_map(|h| h.get("check").cloned())
+            .unwrap_or(Value::Null);
+        (body["asset"].as_str().unwrap_or_default().to_string(), bar, item)
+    };
+    let (top_id, bar, item) = drawn("/api/contrast/0");
+    assert_eq!(
+        (bar["key"].as_str(), bar["first"].as_u64(), bar["count"].as_u64()),
+        (Some("s"), Some(0), Some(30)),
+        "{bar}"
+    );
+    assert_eq!(
+        (
+            item["label"].as_str(),
+            item["index"].as_u64(),
+            item["count"].as_u64()
+        ),
+        (Some("A00"), Some(0), Some(30)),
+        "{item}"
+    );
+    let (moved_id, bar, item) = drawn("/api/contrast/0?s=0.10");
+    assert_eq!(bar["first"].as_u64(), Some(10), "{bar}");
+    assert_eq!(
+        (item["label"].as_str(), item["index"].as_u64()),
+        (Some("A10"), Some(10)),
+        "{item}"
+    );
+    assert_ne!(moved_id, top_id);
+    assert_ne!(
+        get(addr, &format!("/api/asset/{moved_id}")).body,
+        get(addr, &format!("/api/asset/{top_id}")).body
+    );
+    // kept per position; a position past the end shows the last items
+    assert_eq!(drawn("/api/contrast/0?s=0.10").0, moved_id);
+    assert_eq!(drawn("/api/contrast/0").0, top_id);
+    let (_, end, _) = drawn("/api/contrast/0?s=0.999999");
+    assert!(
+        end["first"].as_u64() > Some(10) && end["first"].as_u64() < Some(30),
+        "{end}"
+    );
+    // the tooltip route takes them too
+    assert_eq!(drawn("/api/drawn/0?s=0.10").1["first"].as_u64(), Some(10));
+    // hostile positions
+    let many = vec!["0.1"; 65].join("-");
+    for bad in ["1.1", "0.x", "0.", "0.1.2.3", "0.1000001", "0.-1", "x", &many] {
+        assert_eq!(
+            get(addr, &format!("/api/contrast/0?s={bad}")).status,
+            400,
+            "{bad}"
+        );
+    }
+}

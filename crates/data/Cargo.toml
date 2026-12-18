@@ -56,6 +56,9 @@ webpki-roots = { version = "1", optional = true }
 rusqlite.workspace = true
 # the fuzz smoke test reads BICRAFT_FUZZ_* (tests/fuzz_smoke.rs)
 bicraft-env.workspace = true
+# DuckDB's recorded answers hold doubles that must read back to the same bits
+# (m/tests_local_sql.rs); serde_json's default reader may miss by one unit in the last place
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [lints]
 workspace = true

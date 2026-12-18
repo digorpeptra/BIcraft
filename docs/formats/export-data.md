@@ -99,14 +99,162 @@ both ways and `ORDER BY`. The answers are recorded as `crates/engine/tests/deskt
   column and in a table constructor alike (`Apple`, `APPLE` came back as `apple`; 110 distinct
   values of 118), while Greek, Cyrillic and `Ǆ` kept their spellings.
 
+Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-17, same method on a second model we
+generated (`cargo xtask oracle-gen daxcase`: one imported table `Words` of 322 texts, the 118
+above plus each letter with the other accents and its capital, `ı`, `İ`, a decomposed accent,
+Greek and Cyrillic case pairs). The answers are recorded as
+`crates/engine/tests/desktop/dax_text_case.json`.
+
+- Accents on one letter compare, after the letters, in this order: acute, grave, dot, circumflex,
+  diaeresis, caron, breve, macron, tilde, ring, ogonek, double acute (`ax` < `áx` < `àx` < `âx` <
+  `äx` < `ăx` < `āx` < `ãx` < `åx` < `ąx`; `ex` < `éx` < `èx` < `ėx` < `êx`), cedilla after caron
+  and tilde (`čx` < `çx`, `ñx` < `ņx`), stroke last (`őx` < `øx`, `ļx` < `łx`, `ďx` < `đx`).
+  `ı` sorts between `i` and `í`, `İ` as `i` with a dot (between `ì` and `î`). A letter followed by
+  a combining acute equals the precomposed letter under `=`. `ά` sorts next to `α` (`α` < `ά` <
+  `αβγ`), `ς` equals `σ` and `Σ`; `ё` sorts next to `е` (`еж` < `ёж` < `жук`), `ґ` after `г`,
+  `і` and `ї` between `и` and `й`. `MINX`, `MAXX` and `ORDER BY` follow the same order.
+- Texts a query computes take one spelling per stored value, the first met, in every column it
+  builds: `SELECTCOLUMNS(…, SWITCH(…, "apple", "Apple"))`, `IF(…, UPPER("apple"), "apple")` and
+  `UNION({"apple"}, {"APPLE"})` came back as `apple` twice; Greek and Cyrillic kept their case.
+  `INTERSECT` of two computed tables spelled the rows it kept as the second table spells them
+  (`INTERSECT(<"apple", "Apple">, {"ω", "APPLE"})` gave `APPLE` twice), a model column its own.
+- A model column compared with a constant (a literal, a variable holding one, `"ЖуК" & ""`)
+  by `=`, `==`, `<>` or `IN` matches texts as the column stores them (en-US: equal up to ASCII
+  case only), in `FILTER`, a filter argument of `CALCULATETABLE` and a row context alike:
+  `Words[Word] = "ωmega"` kept `ωmega` and not `Ωmega`, `= "STRAßE"` kept `straße` and not
+  `strasse`, `= "Ñandu"` nothing; `CONTAINS`, `CONTAINSROW`, `"x" IN VALUES(Words[Word])` and
+  `LOOKUPVALUE` with a constant did the same. `TREATAS` and `INTERSECT` always did (also with a
+  value read from a row). A value that is not a constant (`[W]` of an outer row,
+  `MINX(…)`, `SELECTEDVALUE(…)`), a computed text on the column's side (`UPPER(Words[Word])`,
+  `Words[Word] & ""`), a computed table (`"ω" IN {"Ω"}`, `CONTAINS` of a `SELECTCOLUMNS`) and
+  ranges (`>=`, `<=`) compare by `=`, case ignored in every script. `TOPN`'s ties are `=`'s
+  (`TOPN(1, …)` over `ω`, `Ω`, `ωa` gave `ω` and `Ω`).
+- `VALUES` of a table expression is refused.
+
+Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-17, same method on a third model we
+generated (`cargo xtask oracle-gen daxmore`: table `Words` of 164 texts, each of 29 combining
+marks after `a`, `c` and `e` before the same tail, 39 precomposed letters of those bases, several
+marks on one letter in both orders, accents on two letters of one text, marks after no letter;
+table `Pairs` of ten rows of two text columns). The answers are recorded as
+`crates/engine/tests/desktop/dax_text_more.json`.
+
+- A combining mark weighs on the letter before it, in this order: acute, grave, dot,
+  circumflex, diaeresis, caron, breve, macron, tilde, ring, ogonek, cedilla, double acute, short
+  stroke and long solidus overlays, hook above, double grave, inverted breve, horn, dot below,
+  diaeresis below, ring below, comma below, circumflex below, tilde below, macron below,
+  perispomeni, ypogegrammeni, the same on `a`, `c` and `e`; so cedilla comes after ring
+  (`åx` < `a` + U+0327 `x`, `c` + U+030A `x` < `çx`). U+034F counts for nothing (`a` U+034F `x` =
+  `ax`).
+- Several marks on one letter weigh as the sum of their weights, in either order: `ǻ` = `a` +
+  U+030A + U+0301 = `å` + U+0301; `a` + U+0301 + U+0327 = `a` + U+0327 + U+0301; `ḉ` = `ç` +
+  U+0301; `e` + U+0302 + U+0301 = `ế` = `e` + U+0335; `ê` + U+0323 after `e` + U+0331. These sums
+  fall among the single marks (`ǻ` and `ḉ` between the long solidus and the hook above).
+- The precomposed letters equal their decomposed forms (`ǎ`, `ȧ`, `ȁ`, `ȃ`, `ḁ`, `ȩ`, `ẽ`, `ẹ`,
+  `ȅ`, `ȇ`, `ḙ`, `ḛ`), except `ả` and `ẻ` (right after the letter with U+0309), `ạ` (equal to `a`
+  + U+0324, while `ẹ` equals `e` + U+0323) and `ệ` (after `ê` + U+0323).
+- Accents on two letters compare from the left: `ca` < `cá` < `cå` < `ca` + U+0327 < `ća` <
+  `ćå` < `čå` < `c` + U+030A `a` < `ça` < `çå`. A mark after no letter weighs in a place of its
+  own: `x` < `x` + U+0301 < `-` + U+0301 `x` < U+0301 `x` < `xx`; a digit carries a mark as a
+  letter does.
+- The stored column keeps a decomposed text apart from its precomposed one (161 values of 164:
+  only texts differing by ASCII case were one), and compared with a constant matches it as
+  stored: compared with `éx` it kept `éx` only, with `e` + U+0301 `x` it kept `e` + U+0301 `x`
+  and `E` + U+0301 `x`; `Words[Word] & ""` compared by `=` kept all three.
+- `ORDER BY Words[Word]` in this run (and in the `daxcase` run) sorted otherwise than `<`, but
+  that order was not Desktop's: the model was a file BIcraft wrote, opened without loading the
+  tables again, and the engine sorted the column by the order the file held, BIcraft's writer's
+  (see the next run).
+- Tuples on the left of `IN` follow the one-column rule when every item does: `(Pairs[A],
+  Pairs[B]) IN {("X", "y")}` matched texts as the columns store them (`("Ω", "Ж")` matched no row
+  holding `Ω`, `ж`), in `FILTER` and `CALCULATETABLE` alike, as did `("Ω", "Ж") IN
+  SUMMARIZE(Pairs, Pairs[A], Pairs[B])`, `CONTAINS` over two columns and `TREATAS`. One
+  computed item made the whole tuple compare by `=` (`(UPPER(Pairs[A]), Pairs[B]) IN {("Ω",
+  "Ж")}` kept `ω, Ж` and `Ω, ж`), as did an outer row's values (`{([p], [q])}`) and constants on
+  both sides (`("ω", "Ж") IN {("Ω", "ж")}`, `("straße", "y") IN {("STRASSE", "Y")}`).
+- A variable counts as a constant only when its own expression is one: `VAR v = UPPER("ω")`
+  matched the column's `Ω` only, while `VAR v = UPPER(Pairs[A])` in a row context, `VAR v =
+  MAXX(FILTER(Pairs, …), Pairs[A])` and `VAR v = UPPER(MAXX(…))` compared by `=` (`ω` and `Ω`;
+  `straße` and `strasse`), in `FILTER`, `CALCULATETABLE`, `IN` and `CONTAINS` alike.
+- `VALUES`, `ALL` and `ALLNOBLANKROW` refused every table expression and a variable holding a
+  table, and took a table's name, a query table's or a column
+  ([dax-functions.md](dax-functions.md#values-all-and-allnoblankrow-take-a-reference)).
+
+#### A stored text column's own sort (Desktop 2.161.732.0)
+
+Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-17, on a fourth model we generated
+(`cargo xtask oracle-gen daxcol`: table `Words` of 1,409 texts, the `daxmore` and `daxcase` ones,
+`o` with each of 28 combining marks, with every ordered pair of two different marks and five
+sets of three in every order, each mark after a capital and after no letter, U+034F in several
+places, marks after `-`, `'`, a space and a digit; two pages with a table visual of the column
+sorted ascending and descending). The report was opened in Desktop, the model loaded again by a
+full refresh through the public ADOMD.NET client (`xtask/interaction-oracle/refresh.ps1`), then
+`ORDER BY Words[Word]` both ways, `MIN`, `MAX`, `MINX`, `MAXX`, `TOPN` and a sorted
+`CONCATENATEX` over the column and over twelve pairs of its values ran (`replay.ps1 -Queries`),
+and each page was exported with Export data (`tools/render-oracle/export.mjs`). The answers are
+recorded as `crates/engine/tests/desktop/dax_text_col.json`, with the order the same queries gave
+before the refresh.
+
+- Before the refresh the column sorted in the order BIcraft's PBIX writer stored then, for
+  every one of the 1,383 values: the engine reads a column's sort order from the file until it
+  loads the table itself. The earlier runs' column sorts were that order.
+- 2026-12-17, same Desktop: the model written again once BIcraft's writer stored the order below
+  (`written_*` in the same file), opened without a refresh. `ORDER BY` both ways, both visuals
+  and their exports gave exactly the order the file holds, the blank first ascending and last
+  descending, which is the after-refresh order up to texts equal under `=`. `MIN`, `MAX`,
+  `MINX`, `MAXX` and `TOPN` over the column and the pairs differed from their after-refresh
+  answers only between such texts (`''` and U+034F, `ax` and `a` U+034F `x`, `Úx` and `úx`),
+  following the stored order.
+- After the refresh `ORDER BY` ascending, the visual sorted ascending and its export gave one
+  order, and the descending ones its exact reverse. It is `<`'s order: texts equal under `=`
+  (`ax` and `a` U+034F `x`, `Úx` and `U` + U+0301 `x`) sit together, in an order that changed
+  between two loads of the same file. Greek and Cyrillic sort as `<` does (`α` < `ά` < `Ά` <
+  `αβγ`; `иод` < `і` < `ї` < `йод`), the Latin Extended letters next to their base letters.
+- Two or three marks on one letter weigh as the sum of the single marks' weights, so the pairs
+  interleave with the single marks and with each other (`ǫ` + U+0301 among the pairs of two
+  marks above, `o` + U+0302 + U+0323 among those of a mark above and one below). The sums fit
+  one set of weights: ogonek as acute + grave, cedilla as acute + dot, double acute as grave +
+  dot, the overlays above the double acute, horn + hook above as perispomeni; `ø` sorts in one run
+  with the pairs of marks above of the same sum (`ǒ` + U+0300, `ö` + U+0307, `ŏ` + U+0301 and
+  `Ø` interleaved with it).
+- A mark after no letter sorts after the same mark on a letter; at the start of a text after
+  one following `-` or `'` (`x` < `x` U+0301 < `-` U+0301 `x` < U+0301 `x` < `xx`).
+- `MIN`, `MAX`, `MINX`, `MAXX`, `TOPN` and a sorted `CONCATENATEX` over the column's values
+  follow that order, ties included: of two values equal under `=`, `MIN` and `MAX` gave
+  different ones and `TOPN(1)` one row.
+
 `bicraft_locale::collation::compare_without_case` is that comparison (the sort key without its
 code-point level), and the DAX evaluator's `<`, `=`, `MIN`, `MAX`, `TOPN` and `ORDER BY` use
-it. A column the DAX evaluator builds from a table constructor, and a calculated column it
-computes, keep one spelling per value as a stored column does (`TextStorage` of the model's
-culture: en-US, ASCII case only), the first met; `SELECTCOLUMNS` and the other functions copy
-those values. Left: the order of accents other than acute, grave, circumflex and diaeresis was
-not observed, nor the spelling of texts that differ only by ASCII case when a DAX function
-computes them in a query (`SELECTCOLUMNS(T, "x", UPPER(…))`); BIcraft keeps those as computed.
+it. The columns the DAX evaluator builds (a table constructor, `SELECTCOLUMNS` and `ADDCOLUMNS`
+columns that are not a model column's, `UNION`'s), and a calculated column it computes, keep one
+spelling per value as a stored column does (`TextStorage` of the model's culture: en-US, ASCII
+case only), the first met; `INTERSECT` takes the second table's spelling where neither column is
+a model column's. `DISTINCT` and `VALUES` of a table, the groups of `SUMMARIZE` and `GROUPBY`,
+the rows `INTERSECT` and `EXCEPT` match, the values `TREATAS` and a table of values used as a
+filter look up in a column, and a model column against a constant (`=`, `==`, `<>`, `IN`,
+`CONTAINS`, `CONTAINSROW`, `LOOKUPVALUE`) go by that same storage identity
+(`TextStorage::equivalence_key`); every other comparison by `=`. A tuple on the left of `IN`
+decides item by item, and a variable counts as a constant only when its expression reads no
+column, measure, table or such variable. The collation weighs combining marks as above, several
+on one letter adding up, and the DAX validator refuses `VALUES`, `ALL` and `ALLNOBLANKROW` of a
+table expression. The weights are those the `daxcol` run fits (the hook above, double grave,
+inverted breve, horn and the marks below weigh from one base, which any value from 139 to 149
+fits; 144 is BIcraft's pick), and a mark after no letter
+weighs above every mark on a letter, more at the start of the text. A stored column's own sort
+(`ORDER BY` a model column, a visual sorted by it, its export, `MIN` and `MAX`, in the storage
+engine and the general evaluator alike)
+is that order with texts equal under `=` ordered by code point (`bicraft_locale::collation::
+sort_key`), where Desktop's order of such texts changed between loads. BIcraft's reading where
+nothing was observed: the other combining marks after the observed ones, a `VAR` nested in a
+variable's expression taken as reading data. Left: over a column's values equal under `=`, `TOPN` keeps
+both and `MINX`, `MAXX` and a sorted `CONCATENATEX` keep them in the order met, where Desktop
+ranked them by the column's own order.
+
+BIcraft's PBIX writer stores that same order as a column's sort order (`bicraft_collation`'s
+default collation; the DAX functions above are its sort key), so a file it writes sorts in
+Desktop, before and after a refresh, as Desktop sorts the column itself, up to texts equal under
+`=`. Whether the 2.160 export above came from a refreshed model was not recorded; its 84 texts
+sit in the same order under the writer's earlier order, the earlier DAX order and this one, so
+the list holds either way.
 
 `visual.export_data` writes CSV this way (`bicraft_locale::vb::format_ungrouped`); an
 aggregation of a column (Sum, Average, Min, Max…) takes the column's format string, counts take

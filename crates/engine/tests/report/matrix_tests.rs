@@ -354,10 +354,14 @@ fn plus_on_a_member_writes_desktops_expansion_state_and_undoes() {
     assert!(s.report_dirty);
     let v = stored(&s, &m);
     assert_eq!(active(&v, "Rows"), json!([true, true, false]));
+    // the levels above the deepest name their column (`identityKeys`), as Desktop 2.161.851.0
+    // saved them (tests/desktop/drill_g51.json `matrix_member`)
     assert_eq!(
         v.visual_extra["expansionStates"],
         json!([{"roles": ["Rows"],
-                "levels": [{"queryRefs": ["Sales.Region"], "isCollapsed": true, "isPinned": true},
+                "levels": [{"queryRefs": ["Sales.Region"], "isCollapsed": true,
+                            "identityKeys": [{"Column": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Region"}}],
+                            "isPinned": true},
                            {"queryRefs": ["Sales.Category"], "isCollapsed": true, "isPinned": true}],
                 "root": {"children": [{"identityValues": [{"Literal": {"Value": "'North'"}}], "isToggled": true}]}}])
     );
@@ -427,13 +431,10 @@ fn entire_level_all_and_the_header_steps_edit_the_report() {
         data(&s, &m)["row_expansion"],
         json!({"open": [true, false], "toggled": []})
     );
-    // Collapse > All: the top level only
+    // Collapse > All: the top level only, the levels under it inactive (Desktop 2.161.851.0,
+    // tests/desktop/drill_g51.json `matrix_collapse_all`)
     expand(&mut s, &page, &m, json!({"all": true, "collapse": true}));
-    assert_eq!(
-        data(&s, &m)["row_expansion"],
-        json!({"open": [false, false], "toggled": []})
-    );
-    expand(&mut s, &page, &m, json!({"step": "up"}));
+    assert!(data(&s, &m).get("row_expansion").is_none());
     assert_eq!(active(&stored(&s, &m), "Rows"), json!([true, false, false]));
     // Go to the next level: Category alone (drilled), no expansion state left
     expand(&mut s, &page, &m, json!({"step": "next"}));
@@ -443,9 +444,19 @@ fn entire_level_all_and_the_header_steps_edit_the_report() {
     // Bikes 650 (North 350 + South 300), Toys 110: the leaf rows at the Category level
     let rows = data(&s, &m)["rows"].as_array().cloned().unwrap_or_default();
     assert_eq!(rows.len(), 2, "{rows:?}");
-    // Expand all down one level: Category and Product, every Category open
+    // Expand all down one level is greyed after next level skipped Region (Desktop 2.161.851.0,
+    // tests/desktop/drill_g51.json); from the top level it shows Region and Category, every
+    // region open
+    assert!(
+        s.execute(
+            "visual.expand",
+            &json!({"page": page, "visual": m, "step": "expand_all"})
+        )
+        .is_err()
+    );
+    expand(&mut s, &page, &m, json!({"step": "up"}));
     expand(&mut s, &page, &m, json!({"step": "expand_all"}));
-    assert_eq!(active(&stored(&s, &m), "Rows"), json!([false, true, true]));
+    assert_eq!(active(&stored(&s, &m), "Rows"), json!([true, true, false]));
     assert_eq!(
         data(&s, &m)["row_expansion"],
         json!({"open": [true, false], "toggled": []})

@@ -74,9 +74,12 @@ auth.allowedHosts (the public URL's host is added by the controller itself). */}
 {{- range .Values.imagePullSecrets -}}
 {{- $secrets = append $secrets .name -}}
 {{- end -}}
-{{- $pod := dict "shutdownGraceSeconds" (int $w.pod.shutdownGraceSeconds) "maxUploadBytes" (toString $w.pod.maxUploadBytes) "allowedOrigins" $w.pod.allowedOrigins "extraArgs" $w.pod.extraArgs "extraEnv" $w.pod.extraEnv "nodeSelector" $w.pod.nodeSelector "tolerations" $w.pod.tolerations "priorityClassName" $w.pod.priorityClassName "imagePullSecrets" $secrets "annotations" $w.pod.annotations "runAsUser" (int .Values.podSecurityContext.runAsUser) "runAsGroup" (int .Values.podSecurityContext.runAsGroup) "fsGroup" (int .Values.podSecurityContext.fsGroup) "maxViewsPerUser" (int $w.pod.maxViewsPerUser) "maxViews" (int $w.pod.maxViews) "viewIdleSeconds" (int $w.pod.viewIdleSeconds) "allowAutosave" $w.pod.allowAutosave "localOffset" (toString $w.pod.localOffset) -}}
+{{- $pod := dict "shutdownGraceSeconds" (int $w.pod.shutdownGraceSeconds) "maxUploadBytes" (toString $w.pod.maxUploadBytes) "allowedOrigins" $w.pod.allowedOrigins "extraArgs" $w.pod.extraArgs "extraEnv" $w.pod.extraEnv "nodeSelector" $w.pod.nodeSelector "tolerations" $w.pod.tolerations "priorityClassName" $w.pod.priorityClassName "imagePullSecrets" $secrets "annotations" $w.pod.annotations "runAsUser" (int .Values.podSecurityContext.runAsUser) "runAsGroup" (int .Values.podSecurityContext.runAsGroup) "fsGroup" (int .Values.podSecurityContext.fsGroup) "maxViewsPerUser" (int $w.pod.maxViewsPerUser) "maxViews" (int $w.pod.maxViews) "viewIdleSeconds" (int $w.pod.viewIdleSeconds) "allowAutosave" $w.pod.allowAutosave "localOffset" (toString $w.pod.localOffset) "embedOrigins" $w.pod.embed.origins -}}
 {{- with $w.pod.viewerControl.existingSecret -}}
 {{- $_ := set $pod "viewerControl" (dict "name" . "key" $w.pod.viewerControl.key) -}}
+{{- end -}}
+{{- with $w.pod.embed.existingSecret -}}
+{{- $_ := set $pod "embedSecret" (dict "name" . "key" $w.pod.embed.key) -}}
 {{- end -}}
 {{- $recovery := dict "enabled" $w.recovery.enabled "volumeSize" (toString $w.recovery.volumeSize) "storageClass" $w.recovery.storageClass -}}
 {{- $labels := dict "app.kubernetes.io/name" "bicraft-controller" "app.kubernetes.io/instance" .Release.Name -}}

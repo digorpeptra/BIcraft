@@ -1,0 +1,2221 @@
+{
+ "source": "Power BI Desktop 2.161.851.0 (Microsoft Store, French UI), 2026-12-17: what Desktop showed and saved for a synthetic report built by `bicraft-cli run` from `build` (G51). Desktop was driven through its report view's DevTools protocol (input events; the header icons found by their data-testid, the +/- buttons and context menus by position) and read from the page DOM (accessible names, cell texts, aria-disabled); the file was saved with the report view's Save button and its PBIR read back. `do` is each gesture written as the view.interact action BIcraft plays for it; `expect` holds Desktop's values (axis labels and values, header icons enabled, card totals, table rows, a matrix's row headers with their Total, its column headers); `saved` names what the saved file held after that step. Our own observations: no Desktop text or timing is kept. The file Desktop opened was written before BIcraft gave new visuals the report's setting, so none of its visuals carried `drillFilterOtherVisuals` (a drill filtered only its own visual); the last `build` steps remove the property to rebuild that file.",
+ "desktop": "2.161.851.0",
+ "ui_culture": "fr-FR",
+ "recorded": "2026-12-17",
+ "build": [
+  {
+   "command": "model.new",
+   "params": {
+    "name": "DrillShop"
+   }
+  },
+  {
+   "command": "table.add",
+   "params": {
+    "name": "Sales",
+    "partition": {
+     "source_type": "m",
+     "expression": "#table({\"Year\", \"Quarter\", \"Month\", \"Category\", \"Product\", \"Amount\"}, {{2024, \"Q1\", 1, \"Toys\", \"Ball\", 5}, {2024, \"Q1\", 2, \"Toys\", \"Kite\", 7}, {2024, \"Q2\", 4, \"Wheels\", \"Bike\", 100}, {2024, \"Q3\", 8, \"Wheels\", \"Car\", 1000}, {2024, \"Q4\", 11, \"Garden\", \"Hose\", 30}, {2025, \"Q1\", 3, \"Garden\", \"Rake\", 21}, {2025, \"Q2\", 5, \"Wheels\", \"Bike\", 50.5}, {2025, \"Q2\", 6, \"Toys\", \"Ball\", 3}, {2025, \"Q4\", 12, \"Garden\", \"Seeds\", 4}, {2025, \"Q4\", 10, \"Wheels\", \"Car\", 200}})"
+    }
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Sales",
+    "name": "Year",
+    "data_type": "int64"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Sales",
+    "name": "Quarter",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Sales",
+    "name": "Month",
+    "data_type": "int64"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Sales",
+    "name": "Category",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Sales",
+    "name": "Product",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Sales",
+    "name": "Amount",
+    "data_type": "double"
+   }
+  },
+  {
+   "command": "measure.add",
+   "params": {
+    "table": "Sales",
+    "name": "Total",
+    "expression": "SUM(Sales[Amount])"
+   }
+  },
+  {
+   "command": "hierarchy.add",
+   "params": {
+    "table": "Sales",
+    "name": "Calendar",
+    "levels": [
+     "Year",
+     "Quarter",
+     "Month"
+    ]
+   }
+  },
+  {
+   "command": "hierarchy.add",
+   "params": {
+    "table": "Sales",
+    "name": "Products",
+    "levels": [
+     "Category",
+     "Product"
+    ]
+   }
+  },
+  {
+   "command": "report.new",
+   "params": {}
+  },
+  {
+   "command": "report.apply",
+   "params": {
+    "prune": "all",
+    "spec": {
+     "active_page": "Main",
+     "pages": [
+      {
+       "name": "Main",
+       "display_name": "Main",
+       "width": 1280,
+       "height": 720,
+       "visuals": [
+        {
+         "name": "d_col",
+         "type": "clusteredColumnChart",
+         "x": 20,
+         "y": 20,
+         "width": 600,
+         "height": 320
+        },
+        {
+         "name": "d_mat",
+         "type": "pivotTable",
+         "x": 640,
+         "y": 20,
+         "width": 620,
+         "height": 320
+        },
+        {
+         "name": "d_tbl",
+         "type": "tableEx",
+         "x": 20,
+         "y": 360,
+         "width": 400,
+         "height": 320,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "Sales[Category]"
+          },
+          {
+           "role": "Values",
+           "field": "[Total]"
+          }
+         ]
+        },
+        {
+         "name": "d_card",
+         "type": "card",
+         "x": 440,
+         "y": 360,
+         "width": 200,
+         "height": 120,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "[Total]"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Source",
+       "display_name": "Source",
+       "width": 1280,
+       "height": 720,
+       "visuals": [
+        {
+         "name": "s_col",
+         "type": "clusteredColumnChart",
+         "x": 20,
+         "y": 20,
+         "width": 600,
+         "height": 320
+        },
+        {
+         "name": "s_card",
+         "type": "card",
+         "x": 640,
+         "y": 20,
+         "width": 200,
+         "height": 120,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "[Total]"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "name": "KeepOn",
+       "display_name": "KeepOn",
+       "width": 1280,
+       "height": 720,
+       "visuals": [
+        {
+         "name": "k_card",
+         "type": "card",
+         "x": 20,
+         "y": 120,
+         "width": 200,
+         "height": 120,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "[Total]"
+          }
+         ]
+        },
+        {
+         "name": "k_tbl",
+         "type": "tableEx",
+         "x": 240,
+         "y": 120,
+         "width": 400,
+         "height": 320,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "Sales[Year]"
+          },
+          {
+           "role": "Values",
+           "field": "Sales[Quarter]"
+          },
+          {
+           "role": "Values",
+           "field": "[Total]"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "name": "KeepOff",
+       "display_name": "KeepOff",
+       "width": 1280,
+       "height": 720,
+       "visuals": [
+        {
+         "name": "f_card",
+         "type": "card",
+         "x": 20,
+         "y": 120,
+         "width": 200,
+         "height": 120,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "[Total]"
+          }
+         ]
+        },
+        {
+         "name": "f_tbl",
+         "type": "tableEx",
+         "x": 240,
+         "y": 120,
+         "width": 400,
+         "height": 320,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "Sales[Year]"
+          },
+          {
+           "role": "Values",
+           "field": "Sales[Quarter]"
+          },
+          {
+           "role": "Values",
+           "field": "[Total]"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "command": "visual.bind_hierarchy",
+   "params": {
+    "page": "Main",
+    "visual": "d_col",
+    "role": "Category",
+    "table": "Sales",
+    "hierarchy": "Calendar"
+   }
+  },
+  {
+   "command": "visual.bind",
+   "params": {
+    "page": "Main",
+    "visual": "d_col",
+    "role": "Y",
+    "field": "[Total]"
+   }
+  },
+  {
+   "command": "visual.bind_hierarchy",
+   "params": {
+    "page": "Main",
+    "visual": "d_mat",
+    "role": "Rows",
+    "table": "Sales",
+    "hierarchy": "Products"
+   }
+  },
+  {
+   "command": "visual.bind_hierarchy",
+   "params": {
+    "page": "Main",
+    "visual": "d_mat",
+    "role": "Columns",
+    "table": "Sales",
+    "hierarchy": "Calendar",
+    "levels": [
+     "Year",
+     "Quarter"
+    ]
+   }
+  },
+  {
+   "command": "visual.bind",
+   "params": {
+    "page": "Main",
+    "visual": "d_mat",
+    "role": "Values",
+    "field": "[Total]"
+   }
+  },
+  {
+   "command": "visual.format",
+   "params": {
+    "page": "Main",
+    "visual": "d_mat",
+    "objects": [
+     {
+      "object": "rowHeaders",
+      "property": "showExpandCollapseButtons",
+      "value": true
+     }
+    ]
+   }
+  },
+  {
+   "command": "visual.bind_hierarchy",
+   "params": {
+    "page": "Source",
+    "visual": "s_col",
+    "role": "Category",
+    "table": "Sales",
+    "hierarchy": "Products"
+   }
+  },
+  {
+   "command": "visual.bind",
+   "params": {
+    "page": "Source",
+    "visual": "s_col",
+    "role": "Y",
+    "field": "[Total]"
+   }
+  },
+  {
+   "command": "visual.filter",
+   "params": {
+    "page": "Source",
+    "visual": "s_col",
+    "field": "Sales[Year]",
+    "in": [
+     2025
+    ]
+   }
+  },
+  {
+   "command": "page.filter",
+   "params": {
+    "page": "Source",
+    "field": "Sales[Quarter]",
+    "in": [
+     "Q1",
+     "Q2",
+     "Q3"
+    ]
+   }
+  },
+  {
+   "command": "page.set_type",
+   "params": {
+    "page": "KeepOn",
+    "type": "drillthrough",
+    "fields": [
+     "Sales[Category]"
+    ],
+    "keep_all_filters": true,
+    "back_button": true
+   }
+  },
+  {
+   "command": "page.set_type",
+   "params": {
+    "page": "KeepOff",
+    "type": "drillthrough",
+    "fields": [
+     "Sales[Category]"
+    ],
+    "keep_all_filters": false,
+    "back_button": true
+   }
+  },
+  {
+   "command": "visual.drill_filter",
+   "params": {
+    "page": "Main",
+    "visual": "d_col",
+    "apply_to": "default"
+   }
+  },
+  {
+   "command": "visual.drill_filter",
+   "params": {
+    "page": "Main",
+    "visual": "d_mat",
+    "apply_to": "default"
+   }
+  },
+  {
+   "command": "visual.drill_filter",
+   "params": {
+    "page": "Main",
+    "visual": "d_tbl",
+    "apply_to": "default"
+   }
+  },
+  {
+   "command": "visual.drill_filter",
+   "params": {
+    "page": "Main",
+    "visual": "d_card",
+    "apply_to": "default"
+   }
+  },
+  {
+   "command": "visual.drill_filter",
+   "params": {
+    "page": "Source",
+    "visual": "s_col",
+    "apply_to": "default"
+   }
+  },
+  {
+   "command": "visual.drill_filter",
+   "params": {
+    "page": "Source",
+    "visual": "s_card",
+    "apply_to": "default"
+   }
+  },
+  {
+   "command": "visual.drill_filter",
+   "params": {
+    "page": "KeepOn",
+    "visual": "k_card",
+    "apply_to": "default"
+   }
+  },
+  {
+   "command": "visual.drill_filter",
+   "params": {
+    "page": "KeepOn",
+    "visual": "k_tbl",
+    "apply_to": "default"
+   }
+  },
+  {
+   "command": "visual.drill_filter",
+   "params": {
+    "page": "KeepOff",
+    "visual": "f_card",
+    "apply_to": "default"
+   }
+  },
+  {
+   "command": "visual.drill_filter",
+   "params": {
+    "page": "KeepOff",
+    "visual": "f_tbl",
+    "apply_to": "default"
+   }
+  }
+ ],
+ "scenarios": [
+  {
+   "id": "chart.mode",
+   "note": "drill mode on, then clicks on the column chart (the header's drill-mode icon)",
+   "steps": [
+    {
+     "id": "on",
+     "do": [
+      {
+       "action": "drill_mode",
+       "on": true,
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Year"
+       ],
+       "points": [
+        [
+         2024,
+         1142
+        ],
+        [
+         2025,
+         278.5
+        ]
+       ],
+       "header": {
+        "up": false,
+        "next": true,
+        "expand": true
+       }
+      }
+     }
+    },
+    {
+     "id": "click_2024",
+     "do": [
+      {
+       "action": "select",
+       "point": [
+        {
+         "c": 0,
+         "v": 2024
+        }
+       ],
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Year",
+        "Quarter"
+       ],
+       "points": [
+        [
+         "Q1",
+         12
+        ],
+        [
+         "Q2",
+         100
+        ],
+        [
+         "Q3",
+         1000
+        ],
+        [
+         "Q4",
+         30
+        ]
+       ],
+       "header": {
+        "up": true,
+        "next": true,
+        "expand": true
+       }
+      },
+      "d_card": 1420.5,
+      "d_tbl": [
+       [
+        "Garden",
+        55
+       ],
+       [
+        "Toys",
+        15
+       ],
+       [
+        "Wheels",
+        1350.5
+       ]
+      ]
+     }
+    },
+    {
+     "id": "click_q2",
+     "do": [
+      {
+       "action": "select",
+       "point": [
+        {
+         "c": 0,
+         "v": 2024
+        },
+        {
+         "c": 1,
+         "v": "Q2"
+        }
+       ],
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Year",
+        "Quarter",
+        "Month"
+       ],
+       "points": [
+        [
+         4,
+         100
+        ]
+       ],
+       "header": {
+        "up": true,
+        "next": false,
+        "expand": false
+       }
+      }
+     }
+    },
+    {
+     "id": "mode_lowest",
+     "note": "at the lowest level a click in drill mode neither drills nor selects",
+     "do": [
+      {
+       "action": "select",
+       "point": [
+        {
+         "c": 0,
+         "v": 2024
+        },
+        {
+         "c": 1,
+         "v": "Q2"
+        },
+        {
+         "c": 2,
+         "v": 4
+        }
+       ],
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Year",
+        "Quarter",
+        "Month"
+       ],
+       "points": [
+        [
+         4,
+         100
+        ]
+       ],
+       "selected": false
+      },
+      "d_card": 1420.5,
+      "d_tbl": [
+       [
+        "Garden",
+        55
+       ],
+       [
+        "Toys",
+        15
+       ],
+       [
+        "Wheels",
+        1350.5
+       ]
+      ]
+     }
+    },
+    {
+     "id": "mode_off_click",
+     "note": "drill mode off: the click selects and filters the table and the card",
+     "do": [
+      {
+       "action": "drill_mode",
+       "on": false,
+       "page": "Main",
+       "visual": "d_col"
+      },
+      {
+       "action": "select",
+       "point": [
+        {
+         "c": 0,
+         "v": 2024
+        },
+        {
+         "c": 1,
+         "v": "Q2"
+        },
+        {
+         "c": 2,
+         "v": 4
+        }
+       ],
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "selected": true
+      },
+      "d_card": 100,
+      "d_tbl": [
+       [
+        "Wheels",
+        100
+       ]
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "chart.header",
+   "note": "the header's next level, drill up and expand all on the column chart",
+   "steps": [
+    {
+     "id": "next",
+     "do": [
+      {
+       "action": "drill_next",
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Quarter"
+       ],
+       "points": [
+        [
+         "Q1",
+         33
+        ],
+        [
+         "Q2",
+         153.5
+        ],
+        [
+         "Q3",
+         1000
+        ],
+        [
+         "Q4",
+         234
+        ]
+       ],
+       "header": {
+        "up": true,
+        "next": true,
+        "expand": false
+       }
+      }
+     }
+    },
+    {
+     "id": "next2",
+     "do": [
+      {
+       "action": "drill_next",
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Month"
+       ],
+       "points": [
+        [
+         1,
+         5
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         3,
+         21
+        ],
+        [
+         4,
+         100
+        ],
+        [
+         5,
+         50.5
+        ],
+        [
+         6,
+         3
+        ],
+        [
+         8,
+         1000
+        ],
+        [
+         10,
+         200
+        ],
+        [
+         11,
+         30
+        ],
+        [
+         12,
+         4
+        ]
+       ],
+       "header": {
+        "up": true,
+        "next": false,
+        "expand": false
+       }
+      }
+     }
+    },
+    {
+     "id": "up",
+     "do": [
+      {
+       "action": "drill_up",
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Quarter"
+       ],
+       "header": {
+        "up": true,
+        "next": true,
+        "expand": false
+       }
+      }
+     }
+    },
+    {
+     "id": "up2",
+     "do": [
+      {
+       "action": "drill_up",
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Year"
+       ],
+       "points": [
+        [
+         2024,
+         1142
+        ],
+        [
+         2025,
+         278.5
+        ]
+       ],
+       "header": {
+        "up": false,
+        "next": true,
+        "expand": true
+       }
+      }
+     }
+    },
+    {
+     "id": "expand",
+     "do": [
+      {
+       "action": "drill_expand",
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Year",
+        "Quarter"
+       ],
+       "points": [
+        [
+         "Q1",
+         12
+        ],
+        [
+         "Q2",
+         100
+        ],
+        [
+         "Q3",
+         1000
+        ],
+        [
+         "Q4",
+         30
+        ],
+        [
+         "Q1",
+         21
+        ],
+        [
+         "Q2",
+         53.5
+        ],
+        [
+         "Q4",
+         204
+        ]
+       ],
+       "header": {
+        "up": true,
+        "next": false,
+        "expand": true
+       }
+      }
+     }
+    },
+    {
+     "id": "expand2",
+     "do": [
+      {
+       "action": "drill_expand",
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Year",
+        "Quarter",
+        "Month"
+       ],
+       "points": [
+        [
+         1,
+         5
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         4,
+         100
+        ],
+        [
+         8,
+         1000
+        ],
+        [
+         11,
+         30
+        ],
+        [
+         3,
+         21
+        ],
+        [
+         5,
+         50.5
+        ],
+        [
+         6,
+         3
+        ],
+        [
+         10,
+         200
+        ],
+        [
+         12,
+         4
+        ]
+       ],
+       "header": {
+        "up": true,
+        "next": false,
+        "expand": false
+       }
+      }
+     }
+    },
+    {
+     "id": "up3",
+     "do": [
+      {
+       "action": "drill_up",
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Year",
+        "Quarter"
+       ],
+       "header": {
+        "up": true,
+        "next": false,
+        "expand": true
+       }
+      }
+     }
+    },
+    {
+     "id": "up4",
+     "do": [
+      {
+       "action": "drill_up",
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Year"
+       ],
+       "points": [
+        [
+         2024,
+         1142
+        ],
+        [
+         2025,
+         278.5
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "id": "chart.next_after_drill",
+   "note": "drill into 2024, then next level, then drill up twice",
+   "steps": [
+    {
+     "id": "drill_2024",
+     "do": [
+      {
+       "action": "drill_down",
+       "point": [
+        {
+         "c": 0,
+         "v": 2024
+        }
+       ],
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Year",
+        "Quarter"
+       ],
+       "points": [
+        [
+         "Q1",
+         12
+        ],
+        [
+         "Q2",
+         100
+        ],
+        [
+         "Q3",
+         1000
+        ],
+        [
+         "Q4",
+         30
+        ]
+       ],
+       "header": {
+        "up": true,
+        "next": true,
+        "expand": true
+       }
+      }
+     },
+     "saved": "chart_drill"
+    },
+    {
+     "id": "next",
+     "do": [
+      {
+       "action": "drill_next",
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Month"
+       ],
+       "points": [
+        [
+         1,
+         5
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         4,
+         100
+        ],
+        [
+         8,
+         1000
+        ],
+        [
+         11,
+         30
+        ]
+       ],
+       "header": {
+        "up": true,
+        "next": false,
+        "expand": false
+       }
+      }
+     }
+    },
+    {
+     "id": "up",
+     "do": [
+      {
+       "action": "drill_up",
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Quarter"
+       ],
+       "points": [
+        [
+         "Q1",
+         12
+        ],
+        [
+         "Q2",
+         100
+        ],
+        [
+         "Q3",
+         1000
+        ],
+        [
+         "Q4",
+         30
+        ]
+       ],
+       "header": {
+        "up": true,
+        "next": true,
+        "expand": true
+       }
+      }
+     },
+     "saved": "chart_next_up"
+    },
+    {
+     "id": "up2",
+     "do": [
+      {
+       "action": "drill_up",
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Year"
+       ],
+       "points": [
+        [
+         2024,
+         1142
+        ],
+        [
+         2025,
+         278.5
+        ]
+       ],
+       "header": {
+        "up": false,
+        "next": true,
+        "expand": true
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "id": "chart.expand_saved",
+   "note": "expand all down one level, then the file saved",
+   "steps": [
+    {
+     "id": "expand",
+     "do": [
+      {
+       "action": "drill_expand",
+       "page": "Main",
+       "visual": "d_col"
+      }
+     ],
+     "expect": {
+      "d_col": {
+       "levels": [
+        "Year",
+        "Quarter"
+       ]
+      }
+     },
+     "saved": "chart_expand"
+    }
+   ]
+  },
+  {
+   "id": "matrix",
+   "note": "the matrix's +/- icons, Expand / Collapse in the row header menu, the header icons on Rows, drill mode",
+   "steps": [
+    {
+     "id": "plus_garden",
+     "do": [
+      {
+       "action": "matrix_expand",
+       "role": "Rows",
+       "path": [
+        "Garden"
+       ],
+       "page": "Main",
+       "visual": "d_mat"
+      }
+     ],
+     "expect": {
+      "d_mat": {
+       "rows": [
+        [
+         "Garden",
+         55
+        ],
+        [
+         "Hose",
+         30
+        ],
+        [
+         "Rake",
+         21
+        ],
+        [
+         "Seeds",
+         4
+        ],
+        [
+         "Toys",
+         15
+        ],
+        [
+         "Wheels",
+         1350.5
+        ]
+       ]
+      }
+     }
+    },
+    {
+     "id": "plus_2024",
+     "do": [
+      {
+       "action": "matrix_expand",
+       "role": "Columns",
+       "path": [
+        2024
+       ],
+       "page": "Main",
+       "visual": "d_mat"
+      }
+     ],
+     "expect": {
+      "d_mat": {
+       "columns": [
+        [
+         2024,
+         "Q1"
+        ],
+        [
+         2024,
+         "Q2"
+        ],
+        [
+         2024,
+         "Q3"
+        ],
+        [
+         2024,
+         "Q4"
+        ],
+        [
+         2025
+        ]
+       ]
+      }
+     },
+     "saved": "matrix_member"
+    },
+    {
+     "id": "entire_level",
+     "do": [
+      {
+       "action": "matrix_expand",
+       "role": "Rows",
+       "level": 0,
+       "page": "Main",
+       "visual": "d_mat"
+      }
+     ],
+     "expect": {
+      "d_mat": {
+       "rows": [
+        [
+         "Garden",
+         55
+        ],
+        [
+         "Hose",
+         30
+        ],
+        [
+         "Rake",
+         21
+        ],
+        [
+         "Seeds",
+         4
+        ],
+        [
+         "Toys",
+         15
+        ],
+        [
+         "Ball",
+         8
+        ],
+        [
+         "Kite",
+         7
+        ],
+        [
+         "Wheels",
+         1350.5
+        ],
+        [
+         "Bike",
+         150.5
+        ],
+        [
+         "Car",
+         1200
+        ]
+       ]
+      }
+     }
+    },
+    {
+     "id": "minus_toys",
+     "do": [
+      {
+       "action": "matrix_collapse",
+       "role": "Rows",
+       "path": [
+        "Toys"
+       ],
+       "page": "Main",
+       "visual": "d_mat"
+      }
+     ],
+     "expect": {
+      "d_mat": {
+       "rows": [
+        [
+         "Garden",
+         55
+        ],
+        [
+         "Hose",
+         30
+        ],
+        [
+         "Rake",
+         21
+        ],
+        [
+         "Seeds",
+         4
+        ],
+        [
+         "Toys",
+         15
+        ],
+        [
+         "Wheels",
+         1350.5
+        ],
+        [
+         "Bike",
+         150.5
+        ],
+        [
+         "Car",
+         1200
+        ]
+       ]
+      }
+     },
+     "saved": "matrix_level_toys"
+    },
+    {
+     "id": "collapse_all",
+     "do": [
+      {
+       "action": "matrix_collapse",
+       "role": "Rows",
+       "all": true,
+       "page": "Main",
+       "visual": "d_mat"
+      }
+     ],
+     "expect": {
+      "d_mat": {
+       "rows": [
+        [
+         "Garden",
+         55
+        ],
+        [
+         "Toys",
+         15
+        ],
+        [
+         "Wheels",
+         1350.5
+        ]
+       ],
+       "columns": [
+        [
+         2024,
+         "Q1"
+        ],
+        [
+         2024,
+         "Q2"
+        ],
+        [
+         2024,
+         "Q3"
+        ],
+        [
+         2024,
+         "Q4"
+        ],
+        [
+         2025
+        ]
+       ],
+       "header": {
+        "up": false,
+        "next": true,
+        "expand": true
+       }
+      }
+     },
+     "saved": "matrix_collapse_all"
+    },
+    {
+     "id": "header_expand",
+     "do": [
+      {
+       "action": "drill_expand",
+       "role": "Rows",
+       "page": "Main",
+       "visual": "d_mat"
+      }
+     ],
+     "expect": {
+      "d_mat": {
+       "rows": [
+        [
+         "Garden",
+         55
+        ],
+        [
+         "Hose",
+         30
+        ],
+        [
+         "Rake",
+         21
+        ],
+        [
+         "Seeds",
+         4
+        ],
+        [
+         "Toys",
+         15
+        ],
+        [
+         "Ball",
+         8
+        ],
+        [
+         "Kite",
+         7
+        ],
+        [
+         "Wheels",
+         1350.5
+        ],
+        [
+         "Bike",
+         150.5
+        ],
+        [
+         "Car",
+         1200
+        ]
+       ],
+       "header": {
+        "up": true,
+        "next": false,
+        "expand": false
+       }
+      }
+     }
+    },
+    {
+     "id": "header_up",
+     "do": [
+      {
+       "action": "drill_up",
+       "role": "Rows",
+       "page": "Main",
+       "visual": "d_mat"
+      }
+     ],
+     "expect": {
+      "d_mat": {
+       "rows": [
+        [
+         "Garden",
+         55
+        ],
+        [
+         "Toys",
+         15
+        ],
+        [
+         "Wheels",
+         1350.5
+        ]
+       ]
+      }
+     }
+    },
+    {
+     "id": "mode_click_toys",
+     "note": "drill mode on Rows, a click on the Toys row header: Toys stays as an expanded parent row",
+     "do": [
+      {
+       "action": "drill_mode",
+       "role": "Rows",
+       "on": true,
+       "page": "Main",
+       "visual": "d_mat"
+      },
+      {
+       "action": "select",
+       "point": [
+        {
+         "c": 0,
+         "v": "Toys"
+        }
+       ],
+       "page": "Main",
+       "visual": "d_mat"
+      }
+     ],
+     "expect": {
+      "d_mat": {
+       "rows": [
+        [
+         "Toys",
+         15
+        ],
+        [
+         "Ball",
+         8
+        ],
+        [
+         "Kite",
+         7
+        ]
+       ],
+       "header": {
+        "up": true,
+        "next": false,
+        "expand": false
+       }
+      }
+     },
+     "saved": "matrix_drill"
+    },
+    {
+     "id": "up",
+     "do": [
+      {
+       "action": "drill_up",
+       "role": "Rows",
+       "page": "Main",
+       "visual": "d_mat"
+      }
+     ],
+     "expect": {
+      "d_mat": {
+       "rows": [
+        [
+         "Garden",
+         55
+        ],
+        [
+         "Toys",
+         15
+        ],
+        [
+         "Wheels",
+         1350.5
+        ]
+       ],
+       "header": {
+        "up": false,
+        "next": true,
+        "expand": true
+       }
+      }
+     }
+    },
+    {
+     "id": "next",
+     "do": [
+      {
+       "action": "drill_next",
+       "role": "Rows",
+       "page": "Main",
+       "visual": "d_mat"
+      }
+     ],
+     "expect": {
+      "d_mat": {
+       "rows": [
+        [
+         "Ball",
+         8
+        ],
+        [
+         "Bike",
+         150.5
+        ],
+        [
+         "Car",
+         1200
+        ],
+        [
+         "Hose",
+         30
+        ],
+        [
+         "Kite",
+         7
+        ],
+        [
+         "Rake",
+         21
+        ],
+        [
+         "Seeds",
+         4
+        ]
+       ],
+       "header": {
+        "up": true,
+        "next": false,
+        "expand": false
+       }
+      }
+     },
+     "saved": "matrix_next"
+    }
+   ]
+  },
+  {
+   "id": "drillthrough",
+   "note": "drill through on Wheels from the Source page (visual filter Year = 2025, page filter Quarter in Q1-Q3) to KeepOn (Keep all filters on) and KeepOff",
+   "steps": [
+    {
+     "id": "source",
+     "do": [
+      {
+       "action": "page",
+       "page": "Source"
+      }
+     ],
+     "expect": {
+      "s_col": {
+       "levels": [
+        "Category"
+       ],
+       "points": [
+        [
+         "Garden",
+         21
+        ],
+        [
+         "Toys",
+         3
+        ],
+        [
+         "Wheels",
+         50.5
+        ]
+       ]
+      },
+      "s_card": 1186.5
+     }
+    },
+    {
+     "id": "keep_on",
+     "do": [
+      {
+       "action": "drillthrough",
+       "page": "Source",
+       "visual": "s_col",
+       "point": [
+        {
+         "c": 0,
+         "v": "Wheels"
+        }
+       ],
+       "target": "KeepOn"
+      }
+     ],
+     "expect": {
+      "k_card": 50.5,
+      "k_tbl": [
+       [
+        2025,
+        "Q2",
+        50.5
+       ]
+      ]
+     }
+    },
+    {
+     "id": "keep_off",
+     "do": [
+      {
+       "action": "back"
+      },
+      {
+       "action": "drillthrough",
+       "page": "Source",
+       "visual": "s_col",
+       "point": [
+        {
+         "c": 0,
+         "v": "Wheels"
+        }
+       ],
+       "target": "KeepOff"
+      }
+     ],
+     "expect": {
+      "f_card": 1350.5,
+      "f_tbl": [
+       [
+        2024,
+        "Q2",
+        100
+       ],
+       [
+        2024,
+        "Q3",
+        1000
+       ],
+       [
+        2025,
+        "Q2",
+        50.5
+       ],
+       [
+        2025,
+        "Q4",
+        200
+       ]
+      ]
+     }
+    }
+   ]
+  }
+ ],
+ "saved": {
+  "chart_drill": {
+   "visual": "d_col",
+   "active": {
+    "Category": [
+     true,
+     true,
+     false
+    ]
+   },
+   "drill_filters": [
+    [
+     "Year",
+     "2024L"
+    ]
+   ]
+  },
+  "chart_next_up": {
+   "visual": "d_col",
+   "active": {
+    "Category": [
+     false,
+     true,
+     false
+    ]
+   },
+   "drill_filters": [
+    [
+     "Year",
+     "2024L"
+    ]
+   ]
+  },
+  "chart_expand": {
+   "visual": "d_col",
+   "active": {
+    "Category": [
+     true,
+     true,
+     false
+    ]
+   },
+   "drill_filters": []
+  },
+  "matrix_member": {
+   "visual": "d_mat",
+   "active": {
+    "Rows": [
+     true,
+     true
+    ],
+    "Columns": [
+     true,
+     true
+    ]
+   },
+   "drill_filters": [],
+   "expansionStates": [
+    {
+     "roles": [
+      "Rows"
+     ],
+     "levels": [
+      {
+       "queryRefs": [
+        "Sales.Products.Category"
+       ],
+       "isCollapsed": true,
+       "identityKeys": [
+        {
+         "Column": {
+          "Expression": {
+           "SourceRef": {
+            "Entity": "Sales"
+           }
+          },
+          "Property": "Category"
+         }
+        }
+       ],
+       "isPinned": true
+      },
+      {
+       "queryRefs": [
+        "Sales.Products.Product"
+       ],
+       "isCollapsed": true,
+       "isPinned": true
+      }
+     ],
+     "root": {
+      "children": [
+       {
+        "identityValues": [
+         {
+          "Literal": {
+           "Value": "'Garden'"
+          }
+         }
+        ],
+        "isToggled": true
+       }
+      ]
+     }
+    },
+    {
+     "roles": [
+      "Columns"
+     ],
+     "levels": [
+      {
+       "queryRefs": [
+        "Sales.Calendar.Year"
+       ],
+       "isCollapsed": true,
+       "identityKeys": [
+        {
+         "Column": {
+          "Expression": {
+           "SourceRef": {
+            "Entity": "Sales"
+           }
+          },
+          "Property": "Year"
+         }
+        }
+       ],
+       "isPinned": true
+      },
+      {
+       "queryRefs": [
+        "Sales.Calendar.Quarter"
+       ],
+       "isCollapsed": true,
+       "isPinned": true
+      }
+     ],
+     "root": {
+      "children": [
+       {
+        "identityValues": [
+         {
+          "Literal": {
+           "Value": "2024L"
+          }
+         }
+        ],
+        "isToggled": true
+       }
+      ]
+     }
+    }
+   ]
+  },
+  "matrix_level_toys": {
+   "visual": "d_mat",
+   "active": {
+    "Rows": [
+     true,
+     true
+    ],
+    "Columns": [
+     true,
+     true
+    ]
+   },
+   "drill_filters": [],
+   "expansionStates": [
+    {
+     "roles": [
+      "Rows"
+     ],
+     "levels": [
+      {
+       "queryRefs": [
+        "Sales.Products.Category"
+       ],
+       "identityKeys": [
+        {
+         "Column": {
+          "Expression": {
+           "SourceRef": {
+            "Entity": "Sales"
+           }
+          },
+          "Property": "Category"
+         }
+        }
+       ],
+       "isPinned": true
+      },
+      {
+       "queryRefs": [
+        "Sales.Products.Product"
+       ],
+       "isCollapsed": true,
+       "isPinned": true
+      }
+     ],
+     "root": {
+      "children": [
+       {
+        "identityValues": [
+         {
+          "Literal": {
+           "Value": "'Toys'"
+          }
+         }
+        ],
+        "isToggled": true
+       }
+      ]
+     }
+    }
+   ]
+  },
+  "matrix_collapse_all": {
+   "visual": "d_mat",
+   "active": {
+    "Rows": [
+     true,
+     false
+    ],
+    "Columns": [
+     true,
+     true
+    ]
+   },
+   "drill_filters": [],
+   "expansionStates": [
+    {
+     "roles": [
+      "Rows"
+     ],
+     "levels": [
+      {
+       "queryRefs": [
+        "Sales.Products.Category"
+       ],
+       "isCollapsed": true,
+       "identityKeys": [
+        {
+         "Column": {
+          "Expression": {
+           "SourceRef": {
+            "Entity": "Sales"
+           }
+          },
+          "Property": "Category"
+         }
+        }
+       ],
+       "isPinned": true
+      },
+      {
+       "queryRefs": [
+        "Sales.Products.Product"
+       ],
+       "isCollapsed": true,
+       "isPinned": true
+      }
+     ],
+     "root": {}
+    }
+   ]
+  },
+  "matrix_drill": {
+   "visual": "d_mat",
+   "active": {
+    "Rows": [
+     true,
+     true
+    ],
+    "Columns": [
+     true,
+     true
+    ]
+   },
+   "drill_filters": [
+    [
+     "Category",
+     "'Toys'"
+    ]
+   ],
+   "expansionStates": [
+    {
+     "roles": [
+      "Rows"
+     ],
+     "levels": [
+      {
+       "queryRefs": [
+        "Sales.Products.Category"
+       ],
+       "identityKeys": [
+        {
+         "Column": {
+          "Expression": {
+           "SourceRef": {
+            "Entity": "Sales"
+           }
+          },
+          "Property": "Category"
+         }
+        }
+       ],
+       "isPinned": true
+      },
+      {
+       "queryRefs": [
+        "Sales.Products.Product"
+       ],
+       "isCollapsed": true,
+       "isPinned": true
+      }
+     ],
+     "root": {}
+    }
+   ]
+  },
+  "matrix_next": {
+   "visual": "d_mat",
+   "active": {
+    "Rows": [
+     false,
+     true
+    ],
+    "Columns": [
+     true,
+     true
+    ]
+   },
+   "drill_filters": []
+  }
+ },
+ "new_visuals": {
+  "note": "visual types added from the Visualizations pane and saved: with report.json settings.defaultDrillFilterOtherVisuals true each holds drillFilterOtherVisuals: true; with the setting false (Desktop then omits it from report.json) the new clusteredColumnChart holds none",
+  "setting_on": [
+   "clusteredColumnChart",
+   "lineChart",
+   "pieChart",
+   "cardVisual",
+   "slicer",
+   "tableEx",
+   "pivotTable"
+  ],
+  "setting_off": [
+   "clusteredColumnChart"
+  ]
+ },
+ "drillthrough_saved": {
+  "note": "saved on KeepOn after the drill through: the page's Drillthrough filter holds Category = 'Wheels' and pages.json names KeepOn active; the filters Keep all filters carried (Year, Quarter) are not saved",
+  "page": "KeepOn",
+  "value": "'Wheels'"
+ }
+}

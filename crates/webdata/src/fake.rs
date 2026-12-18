@@ -2,12 +2,18 @@
 //! answered by a handler and recorded. [`shop`] is a small synthetic site and OData v4 service
 //! (JSON and CSV files, an HTML page, a 404, entity sets `Products` and `Categories` with
 //! `$select`, `$filter` on whole-number comparisons, `$orderby`, `$top` and server-driven paging
-//! two entities a page), written for these tests. [`hdfs`] is a synthetic WebHDFS name node and
+//! two entities a page, and a second service `/sales/` with navigation, complex, collection and
+//! duration properties), written for these tests. [`hdfs`] is a synthetic WebHDFS name node and
 //! data node; [`google_drive`] a synthetic Google Drive API export of a workbook the test gives;
 //! [`google_analytics`] a synthetic Google Analytics 4 Admin and Data API; [`intune`] a synthetic
-//! Intune Data Warehouse feed.
+//! Intune Data Warehouse feed; [`cognite`] a synthetic Cognite Data Fusion OData service; [`outlook`] a
+//! synthetic Microsoft Graph (Outlook calendars and events);
+//! [`smartsheet`] a synthetic Smartsheet REST API; [`sdmx`] a synthetic SDMX REST data service
+//! answering SDMX-CSV.
 
 pub mod google_analytics;
+pub mod sdmx;
+pub mod smartsheet;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -80,6 +86,8 @@ pub struct Reply {
     pub status: u16,
     pub content_type: String,
     pub body: Vec<u8>,
+    /// More response headers (`Retry-After`).
+    pub headers: Vec<(String, String)>,
 }
 
 impl Reply {
@@ -88,6 +96,7 @@ impl Reply {
             status,
             content_type: content_type.into(),
             body: body.into(),
+            headers: Vec::new(),
         }
     }
 
@@ -174,7 +183,9 @@ fn reason(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Status",
     }
 }
@@ -228,6 +239,9 @@ fn serve(conn: TcpStream, h: &Handler, seen: &Mutex<Vec<Request>>, base: &str) -
     if (300..400).contains(&reply.status) {
         head.push_str(&format!("Location: {}\r\n", String::from_utf8_lossy(&reply.body)));
     }
+    for (n, v) in &reply.headers {
+        head.push_str(&format!("{n}: {v}\r\n"));
+    }
     head.push_str("\r\n");
     out.write_all(head.as_bytes())?;
     out.write_all(&reply.body)?;
@@ -246,7 +260,6 @@ pub const SHOP_METADATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
         <Property Name="Price" Type="Edm.Decimal"/>
         <Property Name="InStock" Type="Edm.Boolean"/>
         <Property Name="Released" Type="Edm.Date"/>
-        <NavigationProperty Name="Category" Type="Shop.Category"/>
       </EntityType>
       <EntityType Name="Category">
         <Key><PropertyRef Name="ID"/></Key>
@@ -279,7 +292,29 @@ fn product(p: &(i64, &str, &str, bool, &str)) -> serde_json::Value {
     })
 }
 
-/// One `Col op n` comparison of a `$filter` (whole numbers, `null`), `and`ed.
+/// A date (`YYYY-MM-DD`) or a date-time offset (`YYYY-MM-DDThh:mm[:ss[.f…]]` then `Z` or
+/// `±hh:mm`) as milliseconds since 1970-01-01 UTC, the way OData compares them.
+fn instant(s: &str) -> Option<i64> {
+    let (d, t) = s.split_once('T').unwrap_or((s, ""));
+    let (y, m, dd) = crate::odata::date(d)?;
+    let day = bicraft_locale::calendar::days_from_civil(i64::from(y), i64::from(m), i64::from(dd));
+    let (t, offset) = if t.is_empty() {
+        ("00:00", 0)
+    } else if let Some(t) = t.strip_suffix('Z') {
+        (t, 0)
+    } else {
+        let at = t.rfind(['+', '-'])?;
+        let (t, o) = t.split_at(at);
+        let (h, mm) = o.get(1..)?.split_once(':')?;
+        let minutes = h.parse::<i64>().ok()? * 60 + mm.parse::<i64>().ok()?;
+        (t, if o.starts_with('-') { -minutes } else { minutes })
+    };
+    let ms = i64::from(crate::odata::time(t)?);
+    Some(day * 86_400_000 + ms - offset * 60_000)
+}
+
+/// One `Col op n` comparison of a `$filter` (whole numbers, dates and date-time offsets,
+/// `null`), `and`ed.
 fn keep(e: &serde_json::Value, filter: &str) -> bool {
     filter.split(" and ").all(|c| {
         let c = c.trim_matches(|x| x == '(' || x == ')' || x == ' ');
@@ -288,7 +323,7 @@ fn keep(e: &serde_json::Value, filter: &str) -> bool {
             return false;
         };
         let v = e.get(col).and_then(|v| match v {
-            serde_json::Value::String(s) => s.parse::<f64>().ok(),
+            serde_json::Value::String(s) => s.parse::<f64>().ok().or_else(|| instant(s).map(|i| i as f64)),
             other => other.as_f64(),
         });
         if lit == "null" {
@@ -298,7 +333,8 @@ fn keep(e: &serde_json::Value, filter: &str) -> bool {
                 _ => false,
             };
         }
-        let (Some(v), Ok(n)) = (v, lit.parse::<f64>()) else {
+        let n = lit.parse::<f64>().ok().or_else(|| instant(lit).map(|i| i as f64));
+        let (Some(v), Some(n)) = (v, n) else {
             return op == "ne";
         };
         match op {
@@ -340,7 +376,9 @@ fn entity_set_at(r: &Request, base: &str, context: &str, all: Vec<serde_json::Va
         rows.truncate(t);
     }
     if let Some(sel) = r.query("$select") {
-        let keep: Vec<&str> = sel.split(',').collect();
+        // the navigation properties `$expand` asks for are kept too
+        let expand = r.query("$expand").unwrap_or_default();
+        let keep: Vec<&str> = sel.split(',').chain(expand.split(',')).collect();
         for e in &mut rows {
             if let Some(o) = e.as_object_mut() {
                 // a property's annotations (`name@…`) go with it
@@ -368,7 +406,9 @@ fn entity_set_at(r: &Request, base: &str, context: &str, all: Vec<serde_json::Va
 }
 
 /// The `$metadata` of [`shop`]'s OData v3 services (`/atom/`, `/verbose/`): the same entity
-/// sets, `Released` an `Edm.DateTime` as v3 has no date type.
+/// sets, `Released` an `Edm.DateTime` as v3 has no date type; the function imports
+/// `ProductsAbove(Price)` (the products dearer than `Price`) and `ProductCount()`, read with
+/// `GET`, and `Discontinue(ID)`, an action.
 pub const SHOP_METADATA_V3: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <edmx:Edmx Version="1.0" xmlns:edmx="http://schemas.microsoft.com/ado/2007/06/edmx">
   <edmx:DataServices m:DataServiceVersion="3.0" xmlns:m="http://schemas.microsoft.com/ado/2007/08/dataservices/metadata">
@@ -389,6 +429,13 @@ pub const SHOP_METADATA_V3: &str = r#"<?xml version="1.0" encoding="utf-8"?>
       <EntityContainer Name="Container" m:IsDefaultEntityContainer="true">
         <EntitySet Name="Products" EntityType="Shop.Product"/>
         <EntitySet Name="Categories" EntityType="Shop.Category"/>
+        <FunctionImport Name="ProductsAbove" ReturnType="Collection(Shop.Product)" EntitySet="Products" m:HttpMethod="GET">
+          <Parameter Name="Price" Type="Edm.Decimal" Mode="In"/>
+        </FunctionImport>
+        <FunctionImport Name="ProductCount" ReturnType="Edm.Int32" m:HttpMethod="GET"/>
+        <FunctionImport Name="Discontinue" ReturnType="Edm.Int32">
+          <Parameter Name="ID" Type="Edm.Int32" Mode="In"/>
+        </FunctionImport>
       </EntityContainer>
     </Schema>
   </edmx:DataServices>
@@ -427,7 +474,19 @@ fn xml_escape(s: &str) -> String {
 /// An entity set of [`shop`]'s v3 services, as an Atom feed (`atom`) or verbose JSON: `$filter`
 /// (whole numbers), `$top`, `$select` and paging two entities a page.
 fn legacy_set(r: &Request, base: &str, prefix: &str, name: &str, atom: bool) -> Reply {
-    let mut rows: Vec<serde_json::Value> = if name == "Products" {
+    // the function import `ProductsAbove?Price=…M`: a decimal literal carries its `M`
+    let above = if name == "ProductsAbove" {
+        match r
+            .query("Price")
+            .and_then(|p| p.strip_suffix('M').and_then(|n| n.parse::<f64>().ok()))
+        {
+            Some(p) => Some(p),
+            None => return Reply::status(400),
+        }
+    } else {
+        None
+    };
+    let mut rows: Vec<serde_json::Value> = if name == "Products" || above.is_some() {
         PRODUCTS
             .iter()
             .map(|p| serde_json::json!({"ID": p.0, "Name": p.1, "Price": p.2, "InStock": p.3, "Released": p.4}))
@@ -438,6 +497,14 @@ fn legacy_set(r: &Request, base: &str, prefix: &str, name: &str, atom: bool) -> 
             serde_json::json!({"ID": 2, "Name": null}),
         ]
     };
+    if let Some(min) = above {
+        rows.retain(|e| {
+            e.get("Price")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|p| p.parse::<f64>().ok())
+                .is_some_and(|p| p > min)
+        });
+    }
     if let Some(f) = r.query("$filter") {
         rows.retain(|e| keep(e, &f));
     }
@@ -537,6 +604,9 @@ fn legacy_set(r: &Request, base: &str, prefix: &str, name: &str, atom: bool) -> 
 /// service at `/odata/`, and the same entity sets from OData v3 services that answer in Atom XML
 /// (`/atom/`) and in verbose JSON (`/verbose/`), whatever the request accepts.
 pub fn shop(r: &Request, base: &str) -> Reply {
+    if r.path() == "/sales" || r.path().starts_with("/sales/") {
+        return sales(r, base);
+    }
     match r.path() {
         "/tables.html" => Reply::new(200, "text/html; charset=utf-8", SHOP_TABLES_PAGE),
         "/atom" | "/atom/" => Reply::new(
@@ -557,6 +627,10 @@ pub fn shop(r: &Request, base: &str) -> Reply {
         "/atom/Categories" => legacy_set(r, base, "/atom/", "Categories", true),
         "/verbose/Products" => legacy_set(r, base, "/verbose/", "Products", false),
         "/verbose/Categories" => legacy_set(r, base, "/verbose/", "Categories", false),
+        "/verbose/ProductsAbove" => legacy_set(r, base, "/verbose/", "ProductsAbove", false),
+        "/verbose/ProductCount" => {
+            Reply::json(serde_json::json!({"d": {"ProductCount": PRODUCTS.len()}}).to_string())
+        }
         "/data.json" => {
             Reply::json(r#"[{"id": 1, "name": "Ann", "score": 9.5}, {"id": 2, "name": "Bob", "score": 7}]"#)
         }
@@ -600,6 +674,435 @@ pub fn shop(r: &Request, base: &str) -> Reply {
 /// A server running [`shop`].
 pub fn start_shop() -> std::io::Result<FakeHttp> {
     start(Arc::new(shop))
+}
+
+/// The `$metadata` of [`shop`]'s second OData v4 service, `/sales/` (G69): customers with a
+/// complex `Address` (itself holding a complex `Geo`), a collection of texts `Tags`, a collection
+/// of complex `Visits`, an `Edm.Duration` `Wait`, a collection-valued navigation property
+/// `Orders` and a single-valued one `Manager`; orders with a single-valued `Customer` (so
+/// `Orders` and `Customer` link back and forth without end); the singleton `Me` (customer 1);
+/// the function imports `TopCustomers(Count)`, `CustomerByName(Name)`, `OrderTotal(Customer)`
+/// and its overload `OrderTotal(Customer, Min)`, `AddressOf(Customer)`, `AllTags()`,
+/// `AverageWait()`, and the action import `Reset`.
+pub const SALES_METADATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+  <edmx:DataServices>
+    <Schema Namespace="Sales" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+      <ComplexType Name="Point">
+        <Property Name="Lat" Type="Edm.Double"/>
+        <Property Name="Lon" Type="Edm.Double"/>
+      </ComplexType>
+      <ComplexType Name="Address">
+        <Property Name="City" Type="Edm.String"/>
+        <Property Name="Zip" Type="Edm.String"/>
+        <Property Name="Geo" Type="Sales.Point"/>
+      </ComplexType>
+      <EntityType Name="Customer">
+        <Key><PropertyRef Name="ID"/></Key>
+        <Property Name="ID" Type="Edm.Int32" Nullable="false"/>
+        <Property Name="Name" Type="Edm.String"/>
+        <Property Name="Address" Type="Sales.Address"/>
+        <Property Name="Tags" Type="Collection(Edm.String)"/>
+        <Property Name="Visits" Type="Collection(Sales.Address)"/>
+        <Property Name="Wait" Type="Edm.Duration"/>
+        <NavigationProperty Name="Orders" Type="Collection(Sales.Order)" Partner="Customer"/>
+        <NavigationProperty Name="Manager" Type="Sales.Customer"/>
+      </EntityType>
+      <EntityType Name="Order">
+        <Key><PropertyRef Name="ID"/></Key>
+        <Property Name="ID" Type="Edm.Int32" Nullable="false"/>
+        <Property Name="Amount" Type="Edm.Decimal"/>
+        <NavigationProperty Name="Customer" Type="Sales.Customer" Nullable="false" Partner="Orders"/>
+      </EntityType>
+      <Function Name="TopCustomers">
+        <Parameter Name="Count" Type="Edm.Int32" Nullable="false"/>
+        <ReturnType Type="Collection(Sales.Customer)"/>
+      </Function>
+      <Function Name="CustomerByName">
+        <Parameter Name="Name" Type="Edm.String"/>
+        <ReturnType Type="Sales.Customer"/>
+      </Function>
+      <Function Name="OrderTotal">
+        <Parameter Name="Customer" Type="Edm.Int32" Nullable="false"/>
+        <ReturnType Type="Edm.Decimal"/>
+      </Function>
+      <Function Name="OrderTotal">
+        <Parameter Name="Customer" Type="Edm.Int32" Nullable="false"/>
+        <Parameter Name="Min" Type="Edm.Decimal" Nullable="false"/>
+        <ReturnType Type="Edm.Decimal"/>
+      </Function>
+      <Function Name="AddressOf">
+        <Parameter Name="Customer" Type="Edm.Int32" Nullable="false"/>
+        <ReturnType Type="Sales.Address"/>
+      </Function>
+      <Function Name="AllTags">
+        <ReturnType Type="Collection(Edm.String)"/>
+      </Function>
+      <Function Name="AverageWait">
+        <ReturnType Type="Edm.Duration"/>
+      </Function>
+      <Function Name="Orders" IsBound="true">
+        <Parameter Name="c" Type="Sales.Customer"/>
+        <ReturnType Type="Collection(Sales.Order)"/>
+      </Function>
+      <Action Name="Reset"/>
+      <EntityContainer Name="Container">
+        <EntitySet Name="Customers" EntityType="Sales.Customer">
+          <NavigationPropertyBinding Path="Orders" Target="Orders"/>
+          <NavigationPropertyBinding Path="Manager" Target="Customers"/>
+        </EntitySet>
+        <EntitySet Name="Orders" EntityType="Sales.Order">
+          <NavigationPropertyBinding Path="Customer" Target="Customers"/>
+        </EntitySet>
+        <Singleton Name="Me" Type="Sales.Customer">
+          <NavigationPropertyBinding Path="Orders" Target="Orders"/>
+        </Singleton>
+        <FunctionImport Name="TopCustomers" Function="Sales.TopCustomers" EntitySet="Customers"/>
+        <FunctionImport Name="CustomerByName" Function="Sales.CustomerByName" EntitySet="Customers"/>
+        <FunctionImport Name="OrderTotal" Function="Sales.OrderTotal"/>
+        <FunctionImport Name="AddressOf" Function="Sales.AddressOf"/>
+        <FunctionImport Name="AllTags" Function="Sales.AllTags"/>
+        <FunctionImport Name="AverageWait" Function="Sales.AverageWait"/>
+        <ActionImport Name="Reset" Action="Sales.Reset"/>
+      </EntityContainer>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>"#;
+
+/// The customers of [`SALES_METADATA`]: `(ID, Name, Manager)`; customer 3's orders are a page
+/// whose next link is itself.
+const SALES_CUSTOMERS: &[(i64, &str, Option<i64>)] =
+    &[(1, "Ann", Some(2)), (2, "Bob", None), (3, "Cy", Some(1))];
+/// `(ID, Amount, Customer)`.
+const SALES_ORDERS: &[(i64, &str, i64)] = &[(10, "12.50", 1), (11, "7", 1), (12, "3.25", 2)];
+
+fn sales_customer(id: i64) -> Option<serde_json::Value> {
+    let (id, name, _) = SALES_CUSTOMERS.iter().find(|c| c.0 == id)?;
+    Some(match id {
+        1 => serde_json::json!({
+            "ID": 1, "Name": name,
+            "Address": {"City": "Lyon", "Zip": "69001", "Geo": {"Lat": 45.75, "Lon": 4.85}},
+            "Tags": ["vip", "eu"],
+            "Visits": [{"City": "Paris", "Zip": null, "Geo": null}],
+            "Wait": "PT1H30M",
+        }),
+        2 => {
+            serde_json::json!({"ID": 2, "Name": name, "Address": null, "Tags": [], "Visits": [], "Wait": "P1DT0.5S"})
+        }
+        _ => {
+            serde_json::json!({"ID": id, "Name": name, "Address": {"City": null, "Zip": null, "Geo": null}, "Tags": ["new"], "Visits": [], "Wait": null})
+        }
+    })
+}
+
+fn sales_order(id: i64) -> Option<serde_json::Value> {
+    let (id, amount, _) = SALES_ORDERS.iter().find(|o| o.0 == id)?;
+    Some(serde_json::json!({"ID": id, "Amount": amount}))
+}
+
+/// What a `/sales/` path names: one entity (or none: 204), or a collection and its entity type.
+enum SalesTarget {
+    Customer(i64),
+    Order(i64),
+    NoEntity,
+    Customers(Vec<i64>),
+    Orders(Vec<i64>),
+}
+
+fn sales_orders_of(customer: i64) -> Vec<i64> {
+    SALES_ORDERS
+        .iter()
+        .filter(|o| o.2 == customer)
+        .map(|o| o.0)
+        .collect()
+}
+
+/// Walks `Customers(1)/Orders(10)/Customer/Manager`… (OData v4 *Part 2: URL Conventions*, §4.3).
+fn sales_walk(path: &str) -> Option<SalesTarget> {
+    let mut at: Option<SalesTarget> = None;
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        let (name, key) = match seg.split_once('(') {
+            Some((n, k)) => (n, Some(k.strip_suffix(')')?.parse::<i64>().ok()?)),
+            None => (seg, None),
+        };
+        let all_customers = || SALES_CUSTOMERS.iter().map(|c| c.0).collect::<Vec<_>>();
+        let next = match (at.take(), name) {
+            (None, "Customers") => SalesTarget::Customers(all_customers()),
+            (None, "Me") => SalesTarget::Customer(1),
+            (None, "Orders") => SalesTarget::Orders(SALES_ORDERS.iter().map(|o| o.0).collect()),
+            (Some(SalesTarget::Customer(c)), "Orders") => SalesTarget::Orders(sales_orders_of(c)),
+            (Some(SalesTarget::Customer(c)), "Manager") => SALES_CUSTOMERS
+                .iter()
+                .find(|x| x.0 == c)
+                .and_then(|x| x.2)
+                .map_or(SalesTarget::NoEntity, SalesTarget::Customer),
+            (Some(SalesTarget::Order(o)), "Customer") => {
+                SalesTarget::Customer(SALES_ORDERS.iter().find(|x| x.0 == o)?.2)
+            }
+            _ => return None,
+        };
+        at = Some(match (next, key) {
+            (SalesTarget::Customers(ids), Some(k)) => ids.contains(&k).then_some(SalesTarget::Customer(k))?,
+            (SalesTarget::Orders(ids), Some(k)) => ids.contains(&k).then_some(SalesTarget::Order(k))?,
+            (n, None) => n,
+            _ => return None,
+        });
+    }
+    at
+}
+
+/// The entities `$expand` asks for, added to `e` (a customer or an order).
+fn sales_expand(
+    r: &Request,
+    base: &str,
+    e: &mut serde_json::Value,
+    customer: Option<i64>,
+    order: Option<i64>,
+) {
+    if let Some(expand) = r.query("$expand") {
+        sales_expand_with(&expand, base, e, customer, order);
+    }
+}
+
+/// `text` split at `sep` outside parentheses.
+fn split_top(text: &str, sep: char) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut start) = (0usize, 0usize);
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            c if c == sep && depth == 0 => {
+                out.push(text.get(start..i).unwrap_or(""));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(text.get(start..).unwrap_or(""));
+    out
+}
+
+/// [`sales_expand`] of the `$expand` value `expand`: each item `Nav` or `Nav(options)`, its
+/// options (`;`-separated) a nested `$expand` and a `$select` of the expanded entities
+/// (OData v4 *Part 2: URL Conventions*, §5.1.3).
+fn sales_expand_with(
+    expand: &str,
+    base: &str,
+    e: &mut serde_json::Value,
+    customer: Option<i64>,
+    order: Option<i64>,
+) {
+    for item in split_top(expand, ',') {
+        let item = item.trim();
+        let (nav, options) = match item.split_once('(') {
+            Some((n, o)) => (n.trim(), o.strip_suffix(')').unwrap_or(o)),
+            None => (item, ""),
+        };
+        let mut nested = "";
+        let mut select: Option<Vec<&str>> = None;
+        for o in split_top(options, ';') {
+            if let Some(x) = o.strip_prefix("$expand=") {
+                nested = x;
+            } else if let Some(x) = o.strip_prefix("$select=") {
+                select = Some(x.split(',').collect());
+            }
+        }
+        // one expanded entity: its own expansions, then its selected properties
+        let shape = |mut x: serde_json::Value, c: Option<i64>, o: Option<i64>| {
+            if !nested.is_empty() {
+                sales_expand_with(nested, base, &mut x, c, o);
+            }
+            if let (Some(sel), Some(obj)) = (&select, x.as_object_mut()) {
+                let expanded = split_top(nested, ',')
+                    .into_iter()
+                    .map(|n| n.split('(').next().unwrap_or(n).trim());
+                let kept: Vec<&str> = sel.iter().copied().chain(expanded).collect();
+                obj.retain(|k, _| kept.contains(&k.as_str()));
+            }
+            x
+        };
+        let v = match (nav, customer, order) {
+            ("Orders", Some(c), _) => {
+                if c == 3 && nested.is_empty() {
+                    // an expansion whose next link goes round in a loop
+                    e["Orders@odata.nextLink"] =
+                        serde_json::json!(format!("{base}/sales/Customers(3)/Orders"));
+                }
+                serde_json::Value::Array(
+                    sales_orders_of(c)
+                        .into_iter()
+                        .filter_map(|o| Some(shape(sales_order(o)?, None, Some(o))))
+                        .collect(),
+                )
+            }
+            ("Manager", Some(c), _) => SALES_CUSTOMERS
+                .iter()
+                .find(|x| x.0 == c)
+                .and_then(|x| x.2)
+                .and_then(|m| Some(shape(sales_customer(m)?, Some(m), None)))
+                .unwrap_or(serde_json::Value::Null),
+            ("Customer", _, Some(o)) => SALES_ORDERS
+                .iter()
+                .find(|x| x.0 == o)
+                .and_then(|x| Some(shape(sales_customer(x.2)?, Some(x.2), None)))
+                .unwrap_or(serde_json::Value::Null),
+            _ => continue,
+        };
+        e[nav] = v;
+    }
+}
+
+/// A function import of `/sales/` called as `Name(p=v,…)`: its answer (`None`: no such function
+/// or arguments).
+fn sales_function(base: &str, r: &Request, segment: &str) -> Option<Reply> {
+    let (name, args) = segment.strip_suffix(')')?.split_once('(')?;
+    let args = decode(args);
+    let mut given: Vec<(&str, &str)> = Vec::new();
+    for a in args.split(',').filter(|a| !a.is_empty()) {
+        given.push(a.split_once('=')?);
+    }
+    let int = |k: &str| given.iter().find(|(n, _)| *n == k)?.1.parse::<i64>().ok();
+    let context = format!("{base}/sales/$metadata");
+    let value = |ty: &str, v: serde_json::Value| {
+        Reply::json(serde_json::json!({"@odata.context": format!("{context}#{ty}"), "value": v}).to_string())
+    };
+    Some(match (name, given.len()) {
+        ("TopCustomers", 1) => {
+            let n = usize::try_from(int("Count")?).ok()?;
+            let all = SALES_CUSTOMERS
+                .iter()
+                .take(n)
+                .filter_map(|c| sales_customer(c.0))
+                .collect();
+            entity_set_at(r, base, &format!("{context}#Customers"), all)
+        }
+        ("CustomerByName", 1) => {
+            let want = given.first()?.1;
+            match SALES_CUSTOMERS.iter().find(|c| format!("'{}'", c.1) == want) {
+                Some(c) => {
+                    let mut e = sales_customer(c.0)?;
+                    e["@odata.context"] = serde_json::json!(format!("{context}#Customers/$entity"));
+                    Reply::json(e.to_string())
+                }
+                None => Reply::status(204),
+            }
+        }
+        ("OrderTotal", 1 | 2) => {
+            let c = int("Customer")?;
+            let min: f64 = match given.iter().find(|(n, _)| *n == "Min") {
+                Some((_, m)) => m.parse().ok()?,
+                None => f64::MIN,
+            };
+            let total: f64 = SALES_ORDERS
+                .iter()
+                .filter(|o| o.2 == c)
+                .filter_map(|o| o.1.parse::<f64>().ok())
+                .filter(|a| *a >= min)
+                .sum();
+            value("Edm.Decimal", serde_json::json!(total))
+        }
+        ("AddressOf", 1) => {
+            let mut a = sales_customer(int("Customer")?)?.get("Address")?.clone();
+            if a.is_null() {
+                return Some(Reply::status(204));
+            }
+            a["@odata.context"] = serde_json::json!(format!("{context}#Sales.Address"));
+            Reply::json(a.to_string())
+        }
+        ("AllTags", 0) => value("Collection(Edm.String)", serde_json::json!(["vip", "eu", "new"])),
+        ("AverageWait", 0) => value("Edm.Duration", serde_json::json!("PT45M")),
+        _ => return None,
+    })
+}
+
+/// [`shop`]'s `/sales/` service ([`SALES_METADATA`]): its service document, `$metadata`, the
+/// entity sets and any navigation path from them, single entities answered alone (204 for a
+/// customer without manager), collections through the same `$filter`, `$select`, `$top` and
+/// paging as `/odata/`, `$expand` of `Orders`, `Manager` and `Customer` inline. Customer 3's
+/// orders are an empty page whose next link is itself.
+fn sales(r: &Request, base: &str) -> Reply {
+    let path = r.path().strip_prefix("/sales").unwrap_or("");
+    match path {
+        "" | "/" => {
+            return Reply::new(
+                200,
+                "application/json;odata.metadata=minimal",
+                serde_json::json!({
+                    "@odata.context": format!("{base}/sales/$metadata"),
+                    "value": [
+                        {"name": "Customers", "kind": "EntitySet", "url": "Customers"},
+                        {"name": "Orders", "kind": "EntitySet", "url": "Orders"},
+                        {"name": "Me", "kind": "Singleton", "url": "Me"},
+                    ],
+                })
+                .to_string(),
+            );
+        }
+        "/$metadata" => return Reply::new(200, "application/xml", SALES_METADATA),
+        "/Reset" | "/Reset()" => return Reply::status(405),
+        "/Customers(3)/Orders" => {
+            return Reply::json(
+                serde_json::json!({
+                    "@odata.context": format!("{base}/sales/$metadata#Orders"),
+                    "value": [],
+                    "@odata.nextLink": format!("{base}/sales/Customers(3)/Orders"),
+                })
+                .to_string(),
+            );
+        }
+        _ => {}
+    }
+    let context = format!("{base}/sales/$metadata");
+    if let Some(segment) = path.strip_prefix('/').filter(|p| !p.contains('/'))
+        && segment.contains('(')
+        && !segment.starts_with("Customers(")
+        && !segment.starts_with("Orders(")
+    {
+        return sales_function(base, r, segment).unwrap_or_else(|| Reply::status(404));
+    }
+    match sales_walk(path) {
+        Some(SalesTarget::NoEntity) => Reply::status(204),
+        Some(SalesTarget::Customer(c)) => match sales_customer(c) {
+            Some(mut e) => {
+                sales_expand(r, base, &mut e, Some(c), None);
+                e["@odata.context"] = serde_json::json!(format!("{context}#Customers/$entity"));
+                Reply::json(e.to_string())
+            }
+            None => Reply::status(404),
+        },
+        Some(SalesTarget::Order(o)) => match sales_order(o) {
+            Some(mut e) => {
+                sales_expand(r, base, &mut e, None, Some(o));
+                e["@odata.context"] = serde_json::json!(format!("{context}#Orders/$entity"));
+                Reply::json(e.to_string())
+            }
+            None => Reply::status(404),
+        },
+        Some(SalesTarget::Customers(ids)) => {
+            let all = ids
+                .into_iter()
+                .filter_map(|c| {
+                    let mut e = sales_customer(c)?;
+                    sales_expand(r, base, &mut e, Some(c), None);
+                    Some(e)
+                })
+                .collect();
+            entity_set_at(r, base, &format!("{context}#Customers"), all)
+        }
+        Some(SalesTarget::Orders(ids)) => {
+            let all = ids
+                .into_iter()
+                .filter_map(|o| {
+                    let mut e = sales_order(o)?;
+                    sales_expand(r, base, &mut e, None, Some(o));
+                    Some(e)
+                })
+                .collect();
+            entity_set_at(r, base, &format!("{context}#Orders"), all)
+        }
+        None => Reply::status(404),
+    }
 }
 
 /// The bearer token [`sharepoint`] accepts.
@@ -924,7 +1427,8 @@ pub const BC_TOKEN: &str = "bc-test-token";
 pub const BC_CRONUS: &str = "11111111-aaaa-bbbb-cccc-000000000001";
 
 /// The `$metadata` of [`dynamics`]'s Dataverse Web API: `accounts` (a choice field `industrycode`,
-/// a status `statuscode`, a lookup `_parentaccountid_value`) and `contacts`, in the
+/// a status `statuscode`, a lookup `_parentaccountid_value` and its navigation properties
+/// `parentaccountid` and `Account_ParentAccount`) and `contacts`, in the
 /// `Microsoft.Dynamics.CRM` namespace with its `mscrm` alias, as the Web API names them.
 pub const DV_METADATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
@@ -940,6 +1444,8 @@ pub const DV_METADATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
         <Property Name="industrycode" Type="Edm.Int32"/>
         <Property Name="createdon" Type="Edm.DateTimeOffset"/>
         <Property Name="_parentaccountid_value" Type="Edm.Guid"/>
+        <NavigationProperty Name="parentaccountid" Type="mscrm.account" Partner="Account_ParentAccount"/>
+        <NavigationProperty Name="Account_ParentAccount" Type="Collection(mscrm.account)" Partner="parentaccountid"/>
       </EntityType>
       <EntityType Name="contact" BaseType="mscrm.crmbaseentity">
         <Key><PropertyRef Name="contactid"/></Key>
@@ -1290,6 +1796,7 @@ pub const INTUNE_METADATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
         <Property Name="deviceKey" Type="Edm.Int64" Nullable="false"/>
         <Property Name="deviceName" Type="Edm.String"/>
         <Property Name="isDeleted" Type="Edm.Boolean"/>
+        <Property Name="rowLastModifiedDateTimeUTC" Type="Edm.DateTimeOffset"/>
       </EntityType>
       <EntityContainer Name="Warehouse">
         <EntitySet Name="dates" EntityType="Warehouse.date"/>
@@ -1299,11 +1806,29 @@ pub const INTUNE_METADATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   </edmx:DataServices>
 </edmx:Edmx>"#;
 
+/// Whether a `$filter` is one the Intune Data Warehouse accepts (Learn, Intune Data Warehouse API
+/// endpoint): `DateKey` or `RowLastModifiedDateTimeUTC` (any case) compared with `lt le eq ge
+/// gt`, conditions joined by `and`.
+fn intune_filter(filter: &str) -> bool {
+    filter.split(" and ").all(|c| {
+        let c = c.trim_matches(|x| x == '(' || x == ')' || x == ' ');
+        let parts: Vec<&str> = c.split(' ').collect();
+        let [col, op, _] = parts.as_slice() else {
+            return false;
+        };
+        ["DateKey", "RowLastModifiedDateTimeUTC"]
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(col))
+            && ["lt", "le", "eq", "ge", "gt"].contains(op)
+    })
+}
+
 /// A synthetic Intune Data Warehouse feed at [`INTUNE_FEED`], written for these tests from the
 /// public Intune Data Warehouse API reference: every request needs `api-version=v1.0` (else a
-/// 400) and the bearer [`INTUNE_TOKEN`] (else a 401); a service document, `$metadata`
-/// ([`INTUNE_METADATA`]), `dates` (five days, the last `maxhistorydays` of them when the query
-/// gives it) and `devices`, two entities a page.
+/// 400) and the bearer [`INTUNE_TOKEN`] (else a 401); a `$filter` on another property than
+/// `DateKey` or `RowLastModifiedDateTimeUTC`, or with another operator than `lt le eq ge gt` and
+/// `and`, is a 400; a service document, `$metadata` ([`INTUNE_METADATA`]), `dates` (five days,
+/// the last `maxhistorydays` of them when the query gives it) and `devices`, two entities a page.
 pub fn intune(r: &Request, base: &str) -> Reply {
     let Some(rest) = r.path().strip_prefix(INTUNE_FEED) else {
         return Reply::status(404);
@@ -1313,6 +1838,9 @@ pub fn intune(r: &Request, base: &str) -> Reply {
     }
     if r.query("api-version").as_deref() != Some("v1.0") {
         return odata_error(400, "BadRequest", "The api-version query parameter is required.");
+    }
+    if r.query("$filter").is_some_and(|f| !intune_filter(&f)) {
+        return odata_error(400, "BadRequest", "The filter is not supported.");
     }
     let feed = format!("{base}{INTUNE_FEED}/");
     match rest {
@@ -1334,8 +1862,9 @@ pub fn intune(r: &Request, base: &str) -> Reply {
             base,
             &format!("{feed}$metadata#devices"),
             vec![
-                serde_json::json!({"deviceKey": 1, "deviceName": "LAPTOP-01", "isDeleted": false}),
-                serde_json::json!({"deviceKey": 2, "deviceName": "PHONE-02", "isDeleted": true}),
+                serde_json::json!({"deviceKey": 1, "deviceName": "LAPTOP-01", "isDeleted": false, "rowLastModifiedDateTimeUTC": "2025-01-02T08:30:00Z"}),
+                serde_json::json!({"deviceKey": 2, "deviceName": "PHONE-02", "isDeleted": true, "rowLastModifiedDateTimeUTC": "2025-01-04T23:15:00.5Z"}),
+                serde_json::json!({"deviceKey": 3, "deviceName": "TABLET-03", "isDeleted": false, "rowLastModifiedDateTimeUTC": null}),
             ],
         ),
         _ => odata_error(404, "NotFound", "The entity collection does not exist."),
@@ -1345,6 +1874,277 @@ pub fn intune(r: &Request, base: &str) -> Reply {
 /// A server running [`intune`].
 pub fn start_intune() -> std::io::Result<FakeHttp> {
     start(Arc::new(intune))
+}
+
+/// The bearer token [`cognite`] accepts.
+pub const COGNITE_TOKEN: &str = "cognite-test-token";
+/// The CDF project [`cognite`] serves.
+pub const COGNITE_PROJECT: &str = "publicdata";
+/// The path of [`cognite`]'s data model service, after the project's.
+pub const COGNITE_MODEL: &str = "/models/spaces/demo/datamodels/Cities/versions/1";
+
+/// The `$metadata` of [`cognite`]'s project service: two entity sets of BIcraft's own, named after
+/// the asset-centric tables Cognite's OData reference lists (their properties are not Cognite's).
+const COGNITE_METADATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+  <edmx:DataServices>
+    <Schema Namespace="Cdf" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+      <EntityType Name="Asset">
+        <Key><PropertyRef Name="Id"/></Key>
+        <Property Name="Id" Type="Edm.Int64" Nullable="false"/>
+        <Property Name="Name" Type="Edm.String"/>
+        <Property Name="ParentId" Type="Edm.Int64"/>
+      </EntityType>
+      <EntityType Name="Event">
+        <Key><PropertyRef Name="Id"/></Key>
+        <Property Name="Id" Type="Edm.Int64" Nullable="false"/>
+        <Property Name="Type" Type="Edm.String"/>
+      </EntityType>
+      <EntityContainer Name="Cdf">
+        <EntitySet Name="Assets" EntityType="Cdf.Asset"/>
+        <EntitySet Name="Events" EntityType="Cdf.Event"/>
+      </EntityContainer>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>"#;
+
+/// The `$metadata` of [`cognite`]'s data model service: one view, `City`.
+const COGNITE_MODEL_METADATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+  <edmx:DataServices>
+    <Schema Namespace="Model" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+      <EntityType Name="City">
+        <Key><PropertyRef Name="externalId"/></Key>
+        <Property Name="externalId" Type="Edm.String" Nullable="false"/>
+        <Property Name="name" Type="Edm.String"/>
+      </EntityType>
+      <EntityContainer Name="Model">
+        <EntitySet Name="City" EntityType="Model.City"/>
+      </EntityContainer>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>"#;
+
+/// A synthetic CDF OData service written for these tests from Cognite's public OData reference:
+/// the project [`COGNITE_PROJECT`] at `/odata/{apiVersion}/projects/{project}` (`v1` or
+/// `20230821`), with `Assets` (three, two a page) and `Events`, and its data model service at
+/// [`COGNITE_MODEL`] after it, with `City`. Every request needs the bearer [`COGNITE_TOKEN`] (else
+/// a 401); any other path is a 404.
+pub fn cognite(r: &Request, base: &str) -> Reply {
+    let Some((version, rest)) = r.path().strip_prefix("/odata/").and_then(|p| p.split_once('/')) else {
+        return Reply::status(404);
+    };
+    let Some(rest) = rest.strip_prefix(&format!("projects/{COGNITE_PROJECT}")) else {
+        return Reply::status(404);
+    };
+    if !matches!(version, "v1" | "20230821") {
+        return Reply::status(404);
+    }
+    if r.header("Authorization") != Some(format!("Bearer {COGNITE_TOKEN}").as_str()) {
+        return odata_error(401, "Unauthorized", "The user is not authorized.");
+    }
+    let project = format!("{base}/odata/{version}/projects/{COGNITE_PROJECT}");
+    if let Some(rest) = rest.strip_prefix(COGNITE_MODEL) {
+        let root = format!("{project}{COGNITE_MODEL}");
+        return match rest {
+            "" | "/" => service_document(&format!("{root}/$metadata"), &["City"]),
+            "/$metadata" => Reply::new(200, "application/xml", COGNITE_MODEL_METADATA),
+            "/City" => entity_set_at(
+                r,
+                base,
+                &format!("{root}/$metadata#City"),
+                vec![
+                    serde_json::json!({"externalId": "osl", "name": "Oslo"}),
+                    serde_json::json!({"externalId": "brg", "name": "Bergen"}),
+                ],
+            ),
+            _ => odata_error(404, "NotFound", "The view does not exist."),
+        };
+    }
+    match rest {
+        "" | "/" => service_document(&format!("{project}/$metadata"), &["Assets", "Events"]),
+        "/$metadata" => Reply::new(200, "application/xml", COGNITE_METADATA),
+        "/Assets" => entity_set_at(
+            r,
+            base,
+            &format!("{project}/$metadata#Assets"),
+            vec![
+                serde_json::json!({"Id": 1, "Name": "Plant", "ParentId": null}),
+                serde_json::json!({"Id": 2, "Name": "Pump 1", "ParentId": 1}),
+                serde_json::json!({"Id": 3, "Name": "Pump 2", "ParentId": 1}),
+            ],
+        ),
+        "/Events" => entity_set_at(
+            r,
+            base,
+            &format!("{project}/$metadata#Events"),
+            vec![serde_json::json!({"Id": 10, "Type": "maintenance"})],
+        ),
+        _ => odata_error(404, "NotFound", "The resource does not exist."),
+    }
+}
+
+/// A server running [`cognite`].
+pub fn start_cognite() -> std::io::Result<FakeHttp> {
+    start(Arc::new(cognite))
+}
+
+/// The bearer token [`outlook`] accepts.
+pub const OUTLOOK_TOKEN: &str = "outlook-test-token";
+/// The path of [`outlook`]'s Graph root (`ODataConnector::with_graph_root`).
+pub const GRAPH_ROOT: &str = "/graph/v1.0/";
+/// The id of [`outlook`]'s first calendar (a `/` and a `+`, so it must be sent encoded).
+pub const OUTLOOK_CALENDAR_ID: &str = "AAMk/cal+1=";
+
+/// The events of [`outlook`]: (calendar index, id, subject, start).
+const OUTLOOK_EVENTS: &[(usize, &str, &str, &str)] = &[
+    (0, "e1", "Planning", "2026-12-01T09:00:00.0000000"),
+    (0, "e2", "Review", "2026-12-02T14:30:00.0000000"),
+    (0, "e3", "Retrospective", "2026-12-03T16:00:00.0000000"),
+    (1, "e4", "Ada's birthday", "2026-12-10T00:00:00.0000000"),
+];
+
+fn outlook_event(i: usize, (cal, id, subject, start): &(usize, &str, &str, &str)) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "subject": subject,
+        "start": {"dateTime": start, "timeZone": "UTC"},
+        "end": {"dateTime": start, "timeZone": "UTC"},
+        "isAllDay": *cal == 1,
+        "isCancelled": false,
+        "categories": if i == 0 { serde_json::json!(["Blue category", "Team"]) } else { serde_json::json!([]) },
+        "importance": "normal",
+        "sensitivity": "normal",
+        "showAs": "busy",
+        "type": "singleInstance",
+        "webLink": format!("https://outlook.example.com/calendar/item/{id}"),
+        "location": {"displayName": format!("Room {}", i + 1), "locationType": "default"},
+        "organizer": {"emailAddress": {"name": "Ada", "address": "ada@example.com"}},
+        "attendees": [{"type": "required", "status": {"response": "accepted", "time": "2026-11-20T08:00:00Z"},
+                       "emailAddress": {"name": "Grace", "address": "grace@example.com"}}],
+        "createdDateTime": "2026-11-20T08:15:30.1234567Z",
+        "lastModifiedDateTime": "2026-11-21T10:00:00.5+01:00",
+        "reminderMinutesBeforeStart": 15,
+        "hasAttachments": false,
+        "bodyPreview": format!("About {subject}"),
+        "body": {"contentType": "html", "content": format!("<p>About {subject}</p>")},
+    })
+}
+
+/// A page of `all` as Graph answers it: the properties `$select` names, `$top` items (at most
+/// two) from `$skip`, and an absolute `@odata.nextLink` with the same query when more follow.
+fn graph_page(r: &Request, base: &str, all: Vec<serde_json::Value>) -> Reply {
+    let select: Option<Vec<String>> = r
+        .query("$select")
+        .map(|s| s.split(',').map(str::to_string).collect());
+    let top = r
+        .query("$top")
+        .and_then(|t| t.parse::<usize>().ok())
+        .unwrap_or(10)
+        .clamp(1, 2);
+    let skip = r
+        .query("$skip")
+        .and_then(|t| t.parse::<usize>().ok())
+        .unwrap_or(0);
+    let value: Vec<serde_json::Value> = all
+        .iter()
+        .skip(skip)
+        .take(top)
+        .map(|e| match (&select, e.as_object()) {
+            (Some(names), Some(o)) => serde_json::Value::Object(
+                o.iter()
+                    .filter(|(k, _)| names.iter().any(|n| n == *k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            ),
+            _ => e.clone(),
+        })
+        .collect();
+    let mut page = serde_json::json!({ "value": value });
+    if skip + top < all.len() {
+        let mut q = Vec::new();
+        if let Some(s) = r.query("$select") {
+            q.push(format!("$select={s}"));
+        }
+        q.push(format!("$top={top}"));
+        q.push(format!("$skip={}", skip + top));
+        page["@odata.nextLink"] = serde_json::json!(format!("{base}{}?{}", r.path(), q.join("&")));
+    }
+    Reply::json(page.to_string())
+}
+
+/// A synthetic Microsoft Graph v1.0 at [`GRAPH_ROOT`], written for these tests from Graph's
+/// public REST reference: every request needs the bearer [`OUTLOOK_TOKEN`] (else a 401 with
+/// Graph's JSON error); the first `throttled` requests are answered 429 with `Retry-After:
+/// <retry_after>`; `me/calendars` lists three calendars (`Calendar`, id [`OUTLOOK_CALENDAR_ID`],
+/// `Birthdays` and the empty `Holidays`), and `me/events` and `me/calendars/{id}/events` their events, every list
+/// honouring `$select`, `$top` (at most two a page) and `$skip` in its `@odata.nextLink`.
+pub fn outlook(throttled: usize, retry_after: &'static str) -> Handler {
+    let count = Arc::new(Mutex::new(0usize));
+    Arc::new(move |r: &Request, base: &str| {
+        let n = match count.lock() {
+            Ok(mut c) => {
+                *c += 1;
+                *c
+            }
+            Err(_) => 0,
+        };
+        if n <= throttled {
+            let mut reply = odata_error(429, "TooManyRequests", "Please retry again later.");
+            reply.headers.push(("Retry-After".into(), retry_after.into()));
+            return reply;
+        }
+        if r.header("Authorization") != Some(format!("Bearer {OUTLOOK_TOKEN}").as_str()) {
+            return odata_error(
+                401,
+                "InvalidAuthenticationToken",
+                "Access token is empty or invalid.",
+            );
+        }
+        let Some(rest) = r.path().strip_prefix(GRAPH_ROOT) else {
+            return Reply::status(404);
+        };
+        let ids = [OUTLOOK_CALENDAR_ID, "cal-2", "cal-3"];
+        let events = |cal: Option<usize>| -> Vec<serde_json::Value> {
+            OUTLOOK_EVENTS
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| cal.is_none_or(|c| e.0 == c))
+                .map(|(i, e)| outlook_event(i, e))
+                .collect()
+        };
+        match rest {
+            "me/calendars" => graph_page(
+                r,
+                base,
+                vec![
+                    serde_json::json!({"id": ids[0], "name": "Calendar", "color": "auto"}),
+                    serde_json::json!({"id": ids[1], "name": "Birthdays", "color": "lightBlue"}),
+                    serde_json::json!({"id": ids[2], "name": "Holidays", "color": "lightGreen"}),
+                ],
+            ),
+            "me/events" => graph_page(r, base, events(None)),
+            other => {
+                let id = other
+                    .strip_prefix("me/calendars/")
+                    .and_then(|x| x.strip_suffix("/events"))
+                    .map(decode);
+                match id.and_then(|id| ids.iter().position(|x| *x == id)) {
+                    Some(c) => graph_page(r, base, events(Some(c))),
+                    None => odata_error(
+                        404,
+                        "ErrorItemNotFound",
+                        "The specified object was not found in the store.",
+                    ),
+                }
+            }
+        }
+    })
+}
+
+/// A server running [`outlook`] without throttling.
+pub fn start_outlook() -> std::io::Result<FakeHttp> {
+    start(outlook(0, "0"))
 }
 
 /// The spreadsheet id the fake Drive ([`google_drive`]) exports.

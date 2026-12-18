@@ -62,6 +62,11 @@ pub const CLASSIC_TITLE_PX: f32 = 12.0;
 /// Label size of a report without a theme: Desktop 2.158 draws axis labels, legends, table and
 /// matrix cells and data labels at 8 pt (10.67 px; its DOM's computed styles).
 pub const CLASSIC_LABEL_PT: f64 = 8.0;
+
+/// A title's divider under a Fluent 2 base theme: Power BI Desktop 2.161.732.0 drew it 1 px,
+/// #848484, across the visual's whole width inside its border (docs/render.md "Matrices,
+/// slicers and dividers").
+pub const FLUENT2_DIVIDER: Rgb = Rgb(0x84, 0x84, 0x84);
 /// Desktop's palette for reports without a theme (Desktop 2.158).
 pub const CLASSIC_COLORS: [Rgb; 20] = [
     Rgb(0x01, 0xb8, 0xaa),
@@ -211,6 +216,11 @@ pub struct Ctx<'a> {
     pub scroll_track: Rgb,
     pub scroll_thumb: Rgb,
     pub scroll_thumb_bare: Rgb,
+    /// The scroll bar of a waterfall's steps under Fluent 2: its track and thumb, drawn at the
+    /// opacities of `axes::stepped_scroll_bar` (Desktop 2.161.732.0: #E1E1E1 at 50 %, black at
+    /// 24 %).
+    pub step_scroll_track: Rgb,
+    pub step_scroll_thumb: Rgb,
     pub accent: Rgb,
     pub font: String,
     /// Label font size (px).
@@ -261,6 +271,12 @@ pub struct Ctx<'a> {
     pub pointer: Option<crate::states::Pointer>,
     /// The reader's view of each Gantt, by visual name (`RenderOptions::gantt`).
     pub gantt: HashMap<String, crate::gantt::View>,
+    /// The first item the reader scrolled each visual to, by visual name
+    /// (`RenderOptions::scroll`).
+    pub scroll: HashMap<String, usize>,
+    /// The visuals whose rows past those given the app reads as the reader scrolls
+    /// (`RenderOptions::read_further`).
+    pub read_further: std::collections::HashSet<String>,
     /// The reader's today, a serial day (`RenderOptions::today`).
     pub today: Option<f64>,
     /// The theme's `good` and `bad` sentiment colours (`theme.good`, `theme.bad`), when it sets
@@ -349,6 +365,25 @@ pub fn safe_font(v: &str) -> String {
 }
 
 impl<'a> Ctx<'a> {
+    /// The first item the reader scrolled the visual being drawn to (`RenderOptions::scroll`;
+    /// 0 when not scrolled).
+    pub fn scrolled_to(&self) -> usize {
+        self.scroll.get(&self.ix.page_visual().1).copied().unwrap_or(0)
+    }
+
+    /// Whether the app reads the rows of the visual being drawn past those given
+    /// (`RenderOptions::read_further`, #35).
+    pub fn reads_further(&self) -> bool {
+        self.read_further.contains(&self.ix.page_visual().1)
+    }
+
+    /// The first column the reader scrolled the grid being drawn to sideways
+    /// (`RenderOptions::scroll` under [`crate::hits::across_key`]; 0 when not scrolled).
+    pub fn scrolled_across(&self) -> usize {
+        let key = crate::hits::across_key(&self.ix.page_visual().1);
+        self.scroll.get(&key).copied().unwrap_or(0)
+    }
+
     /// `culture`: the formatting culture (numbers, dates, automatic titles); `None` is the
     /// snapshot's model culture (Desktop formats in it, whatever the translation shown), en-US
     /// when absent. The single place where a culture enters the renderer (localisation: M10).
@@ -440,6 +475,8 @@ impl<'a> Ctx<'a> {
             ix: crate::hits::Ix::default(),
             pointer: None,
             gantt: HashMap::new(),
+            scroll: HashMap::new(),
+            read_further: std::collections::HashSet::new(),
             today: None,
             theme_good: Rgb::from_value(get(t, "good")),
             theme_bad: Rgb::from_value(get(t, "bad")),
@@ -474,6 +511,8 @@ impl<'a> Ctx<'a> {
             scroll_track: Rgb(0xf4, 0xf4, 0xf4),
             scroll_thumb: Rgb(0xc4, 0xc4, 0xc4),
             scroll_thumb_bare: Rgb(0x70, 0x70, 0x70),
+            step_scroll_track: Rgb(0xe1, 0xe1, 0xe1),
+            step_scroll_thumb: Rgb(0, 0, 0),
             accent,
             colors,
             font: safe_font(sk(t, "font_family")),
@@ -557,6 +596,12 @@ impl<'a> Ctx<'a> {
             .get(i % self.colors.len().max(1))
             .copied()
             .unwrap_or(DEFAULT_COLORS[0])
+    }
+
+    /// Fluent 2's secondary text (`foregroundNeutralSecondary`): the class a theme file sets,
+    /// else the #616161 Power BI Desktop 2.161.732.0 drew for new-card labels and pie labels.
+    pub fn fluent2_secondary(&self) -> Rgb {
+        self.classes.secondary.unwrap_or(Rgb(0x61, 0x61, 0x61))
     }
 }
 
@@ -1051,6 +1096,9 @@ pub struct Dataset {
     pub col_level_totals: Vec<LevelTotal>,
     /// Rows of the whole result (`data.total_rows`), more than `rows` when truncated.
     pub total_rows: Option<usize>,
+    /// The whole result's rows before `rows`: a window read past the snapshot's rows
+    /// (`data.offset`, `visual.rows`, #35); 0 for the snapshot's own.
+    pub offset: usize,
     /// `data.highlights`: the highlighted part of each row (a selection in another visual).
     pub hl: Option<Vec<Vec<Value>>>,
     /// `data.row_colors`: colours a conditional format sets row by row on a property of
@@ -1058,6 +1106,27 @@ pub struct Dataset {
     pub row_colors: std::collections::BTreeMap<String, Vec<Option<String>>>,
     /// `data.error_bars`: each error bar's series column and its bounds per row.
     pub errs: Vec<ErrRows>,
+    /// `data.gradient_legend`: the range and colours of a chart's gradient data colours.
+    pub gradient: Option<GradientLegend>,
+}
+
+/// A chart's gradient data colours (`data.gradient_legend`): the rule field's lowest and highest
+/// value and the gradient's colours from the lowest to the highest (two to eight).
+#[derive(Debug, Clone)]
+pub struct GradientLegend {
+    pub min: f64,
+    pub max: f64,
+    pub colors: Vec<Rgb>,
+}
+
+fn gradient_legend(v: &Value) -> Option<GradientLegend> {
+    let colors: Vec<Rgb> = arr(get(v, "colors"))
+        .iter()
+        .take(8)
+        .filter_map(Rgb::from_value)
+        .collect();
+    let (min, max) = (fin(get(v, "min"))?, fin(get(v, "max"))?);
+    (colors.len() >= 2 && min <= max).then_some(GradientLegend { min, max, colors })
 }
 
 /// One error bar's bounds (`data.error_bars` entry): per row, the upper and lower value.
@@ -1286,7 +1355,12 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
                     .as_u64()
                     .and_then(|n| usize::try_from(n).ok())
                     .map(|n| n.min(1_000_000)),
+                offset: get(d, "offset")
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .map_or(0, |n| n.min(1_000_000)),
                 errs: err_rows(d),
+                gradient: gradient_legend(get(d, "gradient_legend")),
                 row_colors: crate::bvis::fills_of(get(d, "row_colors")),
                 hl: get(d, "highlights").as_array().map(|a| {
                     // as many rows as BIcraft's own visuals read
@@ -1675,6 +1749,15 @@ pub struct Axis {
     /// `datetime'…'` literal), an OLE serial, or milliseconds since 1970 (above 1e8).
     pub min_date: Option<f64>,
     pub max_date: Option<f64>,
+    /// A small multiple's value axis: the range of every panel's values, which each panel's
+    /// scale takes in, so the panels share one scale.
+    pub shared: Option<(f64, f64)>,
+    /// A small multiple's value axis whose labels a neighbouring panel draws: its labels are not
+    /// drawn, their room is kept, so its plot lines up with the panel that draws them.
+    pub bare: bool,
+    /// A small multiple's category axis whose labels, when they turn, stand upright (−90°) in
+    /// every panel, as Desktop draws column panels under Fluent 2.
+    pub upright: bool,
 }
 
 /// A date bound of a continuous category axis as an OLE serial.
@@ -1722,6 +1805,9 @@ fn axis_of(a: &Value) -> Axis {
         },
         min_date: date_bound(get(a, "min")),
         max_date: date_bound(get(a, "max")),
+        shared: None,
+        bare: false,
+        upright: false,
     }
 }
 
@@ -1790,6 +1876,8 @@ pub struct Fmt {
     pub legend_text: String,
     /// The legend's text colour (`legend.labelColor`) when the report sets one.
     pub legend_color: Option<Rgb>,
+    /// The legend's text size (`legend.fontSize`, pt, in px) when the report or theme sets one.
+    pub legend_px: Option<f32>,
     pub x: Axis,
     pub y: Axis,
     /// The secondary value axis (combo, line and area charts).
@@ -1906,7 +1994,11 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
         },
         divider: (
             get(dv, "show") == &Value::Bool(true),
-            Rgb::from_value(get(dv, "color")).unwrap_or(ctx.grid),
+            Rgb::from_value(get(dv, "color")).unwrap_or(if ctx.fluent2 && !ctx.classic {
+                FLUENT2_DIVIDER
+            } else {
+                ctx.grid
+            }),
             clampf(nk(dv, "width", 1.0) as f32, 1.0, 12.0),
             if dstyle == "dashed" || dstyle == "dotted" {
                 dstyle
@@ -1937,6 +2029,7 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
         legend_title: get(lg, "title").as_bool(),
         legend_text: clip(sk(lg, "title_text"), 200),
         legend_color: Rgb::from_value(get(lg, "labels_color")),
+        legend_px: fin(get(lg, "font_size")).map(|p| clampf(p as f32, 6.0, 40.0) * PT),
         x: axis_of(get(f, "x_axis")),
         y: axis_of(get(f, "y_axis")),
         y2: axis_of(get(f, "y2_axis")),
@@ -1972,6 +2065,13 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
         },
     };
     visual_styles(&mut fmt, get(get(v, "data"), "visual_styles"));
+    // Fluent 2: no value-axis gridlines while that axis is off, unless the report turns them on
+    // (Power BI Desktop 2.161.732.0, docs/render.md "Axes, legends and small multiples")
+    let grid = get(get(f, "y_axis"), "gridlines");
+    let grid_on = grid == &Value::Bool(true) || get(grid, "show") == &Value::Bool(true);
+    if ctx.fluent2 && !ctx.classic && !fmt.y.show && !grid_on {
+        fmt.y.gridlines = false;
+    }
     fmt
 }
 

@@ -347,3 +347,72 @@ fn sign_in_refusals_name_what_is_missing() {
             .is_err()
     );
 }
+
+/// FHIR: `source.sign_in {kind: fhir, url}` asks for a token whose audience is the server's base
+/// URL (scope `<base URL>/user_impersonation`, Learn's FHIR connector page); once signed in, the
+/// connector sends that token to that server, and none to another server read anonymously.
+#[test]
+fn fhir_sign_in_asks_for_the_servers_audience_and_sends_its_token_there_only() {
+    use bicraft_engine::FhirSettings;
+    use bicraft_fhir::fake as fhir_fake;
+    let p = Arc::new(fake_provider::start().unwrap());
+    let patients = || vec![json!({"resourceType": "Patient", "id": "a", "gender": "female"})];
+    let signed = fhir_fake::start(fhir_fake::Script::new(None, &["Patient"], patients())).unwrap();
+    let other = fhir_fake::start(fhir_fake::Script::new(None, &["Patient"], patients())).unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let mut s = session(&store);
+    s.fhir_settings = Some(FhirSettings {
+        encrypt: false,
+        page_size: None,
+        ..FhirSettings::default()
+    });
+    let url = signed.url();
+    let started = run(
+        &mut s,
+        "source.sign_in",
+        sign_in_params(&p, json!({"kind": "fhir", "url": format!("{url}/")})),
+    );
+    assert_eq!(
+        (started["kind"].as_str(), started["source"].as_str()),
+        (Some("fhir"), Some(url.as_str())),
+        "{started}"
+    );
+    assert_eq!(
+        fake_provider::browse(started["authorize_url"].as_str().unwrap()).unwrap(),
+        200
+    );
+    let r = settled(&mut s, "fhir", &url);
+    assert_eq!(
+        (r["sign_in"]["state"].as_str(), r["credential"].as_str()),
+        (Some("signed_in"), Some("organizational")),
+        "{r}"
+    );
+    let read = |s: &mut Session, url: &str| {
+        run(
+            s,
+            "query.preview",
+            json!({
+                "expression": format!("Fhir.Contents(\"{url}\", null){{[Name=\"Patient\"]}}[Data]"),
+                "allow_connectors": ["fhir"],
+            }),
+        )
+    };
+    assert_eq!(read(&mut s, &url)["rows"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        read(&mut s, &other.url())["rows"].as_array().map(Vec::len),
+        Some(1)
+    );
+    // the token's audience is the server's base URL, and it went to that server only
+    let scope = format!("{url}/user_impersonation");
+    let asked = signed.requests();
+    assert!(
+        !asked.is_empty()
+            && asked
+                .iter()
+                .all(|q| q.token.as_deref().is_some_and(|t| p.valid(t, &scope))),
+        "{asked:?}"
+    );
+    assert!(other.requests().iter().all(|q| !q.bearer));
+    let shown = format!("{started} {r} {:?}", s.sign_ins);
+    assert!(p.issued().iter().all(|t| !shown.contains(t.as_str())));
+}

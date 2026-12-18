@@ -1052,6 +1052,49 @@ fn table_references_are_not_table_expressions() {
     accepts(M, "CALCULATE(1, ALLEXCEPT(Sales, Sales[Channel]))");
 }
 
+/// `VALUES`, `ALL` and `ALLNOBLANKROW` take a table's name or a column, never a table expression
+/// or a variable, even one holding a model table: Power BI Desktop 2.161.732.0 refused each form
+/// below and answered `DISTINCT` of the same (crates/engine/tests/desktop/dax_text_more.json).
+#[test]
+fn values_and_all_take_a_table_or_column_reference_only() {
+    for f in ["VALUES", "ALL", "ALLNOBLANKROW"] {
+        for arg in [
+            "FILTER(Sales, TRUE())",
+            "ALL(Sales)",
+            "ALL(Sales[Channel])",
+            "SUMMARIZE(Sales, Sales[Channel])",
+            "VALUES(Sales[Channel])",
+            "DISTINCT(Sales[Channel])",
+            "CALCULATETABLE(Sales)",
+            "TOPN(1, Sales, Sales[Quantity])",
+            "{1, 2, 2}",
+            "SELECTCOLUMNS(Sales, \"C\", Sales[Channel])",
+        ] {
+            // a constructor is no reference either
+            let code = if arg.starts_with('{') {
+                "column-ref-expected"
+            } else {
+                "table-ref-expected"
+            };
+            rejects(M, &format!("COUNTROWS({f}({arg}))"), code);
+            accepts(M, &format!("COUNTROWS(DISTINCT({arg}))"));
+        }
+        rejects(
+            M,
+            &format!("VAR t = Sales RETURN COUNTROWS({f}(t))"),
+            "table-ref-expected",
+        );
+        rejects(
+            M,
+            &format!("VAR t = FILTER(Sales, TRUE()) RETURN COUNTROWS({f}(t))"),
+            "table-ref-expected",
+        );
+        accepts(M, &format!("COUNTROWS({f}(Sales))"));
+        accepts(M, &format!("COUNTROWS({f}('Sales'))"));
+        accepts(M, &format!("COUNTROWS({f}(Sales[Channel]))"));
+    }
+}
+
 #[test]
 fn constant_filters_and_measure_parameters() {
     rejects(M, "CALCULATE(1, \"a\")", "filter-without-column");

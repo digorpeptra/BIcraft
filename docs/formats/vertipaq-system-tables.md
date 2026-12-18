@@ -182,14 +182,22 @@ the child count of every row; Power BI stores value + 1 and −1 child counts on
    variants stay apart, width and kana variants merge, supplementary characters merge, and
    symbol order differs (older sort tables). BIcraft does not model these.
 
-**BIcraft** (`Collation`): `Linguistic { french_accents }` (from `Collation::for_culture`)
-builds a four-level key — primary weights from an explicit punctuation table (observed order),
-digit and Latin letter weights with accent decomposition for Latin-1 and Latin Extended-A,
-script blocks in the observed order elsewhere; accent weights in the observed order (acute <
-grave < dot < circumflex < diaeresis < caron < breve < macron < tilde < ring < ogonek <
-double acute < cedilla < stroke …); width/kana variants third; word-sort characters fourth —
-and breaks remaining ties by UTF-16 code units, so it is a total order. `Ordinal` compares code
-units. Equivalence = equal key and equal UTF-16 length.
+**BIcraft** (`Collation`, crate `bicraft-collation`, shared with the DAX evaluator):
+`Linguistic { french_accents, tailoring }` (from `Collation::for_culture`) builds a four-level
+key — primary weights from an explicit punctuation table (observed order), digit and Latin letter
+weights with accent decomposition, script blocks in the observed order elsewhere; accent weights
+(acute < grave < dot < circumflex < diaeresis < caron < breve < macron < tilde < ring < ogonek <
+cedilla < double acute < the overlays < stroke < eth < hook above < … < the marks below), several
+marks on one letter adding up, a mark after no letter in a place of its own; width/kana variants
+third; word-sort characters fourth; then whether a ligature stands for its letters — and breaks
+remaining ties by UTF-16 code units, so it is a total order. `Ordinal` compares code units.
+Equivalence = equal key and equal UTF-16 length. Since 2026-12-17 the accent weights, the Latin
+Extended-B and Additional letters, Greek tonos and dialytika, Cyrillic `ё`, `ї`, `ґ`, `і` and the
+marks after no letter are those Power BI Desktop 2.161.732.0 sorted a column of 1,409 texts by
+once it had loaded it itself ([`export-data.md`](export-data.md#a-stored-text-columns-own-sort-desktop-21617320)):
+the writer's `H$` order of a default-culture model is that order, which Desktop shows before
+the model is refreshed. Before, those texts were stored in an order of BIcraft's own that Desktop
+showed until a refresh.
 
 Exactness: identical to the engine on every real-file column and on all probe pairs except
 (fr-FR) 12 of ~580 adjacent pairs: 9 engine ties of point 4, plus `ß`/`ſ`, `þ`/`ŧ` and one

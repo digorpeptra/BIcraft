@@ -94,6 +94,7 @@ pub(crate) fn function_type(f: &Func) -> MType {
             returns: MType::any(),
         }),
         Func::Native(Native::Typed(t, _) | Native::ScalarVector(t, _)) => (**t).clone(),
+        Func::Native(Native::Remote(f)) => (*f.ty).clone(),
         Func::Native(_) | Func::Connector(_) => MType::prim(Kind::Function),
     }
 }

@@ -1,8 +1,11 @@
 //! An OData service's `$metadata` (CSDL XML, OData v4 *CSDL XML Representation*; the v2/v3
-//! `edmx` documents have the same elements): its entity sets and the structural properties of
-//! their entity types, base types first. Properties whose type has no M column here (complex
-//! types, collections, streams, geography, durations) are left out, as are navigation
-//! properties (docs/formats/odata.md).
+//! `edmx` documents have the same elements): its entity sets and the properties of their entity
+//! types, base types first: the structural ones (primitive, complex, collection, duration), then
+//! the navigation properties (v4 `NavigationProperty Type`, v2/v3 through their `Association`).
+//! Streams and geography properties are left out (docs/formats/odata.md). The entity container's
+//! singletons (v4), function imports (v4 `FunctionImport` of an unbound `Function`, v2/v3 a
+//! `FunctionImport` read with `GET`) and action imports (v4 `ActionImport`, v2/v3 the other
+//! function imports) are read too.
 
 use std::collections::HashMap;
 
@@ -13,33 +16,141 @@ const MAX_NODES: u32 = 4_000_000;
 /// Deepest base-type chain followed.
 const MAX_BASES: usize = 32;
 
-/// A structural property with an M column.
+/// How a property's value reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shape {
+    /// A primitive value of the property's [`Property::ty`].
+    Primitive,
+    /// An `Edm.Duration` (v4) or an `Edm.Time` (v2/v3): a duration.
+    Duration,
+    /// A value of the complex type of that qualified name: a record of its properties
+    /// ([`Metadata::complex`]).
+    Complex(String),
+    /// A collection: a list of values of the item property.
+    Collection(Box<Property>),
+    /// A navigation property to the entity type `target` (qualified name): one entity (a
+    /// record) or, `many`, a collection of them (a table).
+    Navigation { target: String, many: bool },
+}
+
+/// A property with an M column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Property {
     pub name: String,
-    /// The EDM type name (`Edm.Int32`, or `Edm.String` for an enumeration).
+    /// The EDM type name (`Edm.Int32`, or `Edm.String` for an enumeration, the qualified name of
+    /// a complex or entity type, `Collection(…)`).
     pub edm: String,
     pub ty: RemoteType,
+    pub shape: Shape,
+}
+
+impl Property {
+    /// A property of the EDM primitive type `edm` (`None`: no column).
+    pub fn primitive(name: &str, edm: &str) -> Option<Self> {
+        Some(Self {
+            name: name.to_string(),
+            edm: edm.to_string(),
+            ty: edm_type(edm)?,
+            shape: Shape::Primitive,
+        })
+    }
+
+    /// Whether this is a navigation property.
+    pub fn is_navigation(&self) -> bool {
+        matches!(self.shape, Shape::Navigation { .. })
+    }
 }
 
 /// An entity set and the columns of its rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntitySet {
     pub name: String,
+    /// The qualified name of its entity type.
+    pub entity_type: String,
     pub columns: Vec<Property>,
+}
+
+/// An entity type: its columns (structural properties, then navigation properties, base types
+/// first) and its key properties.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntityType {
+    pub columns: Vec<Property>,
+    pub key: Vec<String>,
+}
+
+/// A singleton of the entity container (v4): one entity of `entity_type`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Singleton {
+    pub name: String,
+    pub entity_type: String,
+}
+
+/// A parameter of a function import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parameter {
+    pub name: String,
+    /// The EDM type name, resolved (an enumeration is `Edm.String`).
+    pub edm: String,
+    /// Its M type; `None` for a type BIcraft does not send (complex, collection, entity).
+    pub ty: Option<RemoteType>,
+    /// `Nullable="false"` not given.
+    pub nullable: bool,
+    /// Annotated `Core.OptionalParameter` (OData v4.01).
+    pub optional: bool,
+}
+
+/// What a function import returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Returns {
+    /// Entities of the entity type `target`: one (a record) or, `many`, a table.
+    Entities { target: String, many: bool },
+    /// A structural value: a primitive, a duration, a complex value or a collection of them,
+    /// read as the property named after the function.
+    Value(Property),
+    /// No return type, or one BIcraft does not read: the call is refused.
+    Unknown(String),
+}
+
+/// A function import: an unbound function the service runs on `GET`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionImport {
+    pub name: String,
+    pub params: Vec<Parameter>,
+    pub returns: Returns,
+    /// The entity set its entities belong to (`EntitySet`), when the metadata names one.
+    pub entity_set: Option<String>,
 }
 
 /// What `$metadata` says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Metadata {
     pub sets: Vec<EntitySet>,
+    /// Entity types by qualified name.
+    pub entities: HashMap<String, EntityType>,
+    /// Complex types by qualified name: their structural properties, base types first.
+    pub complex: HashMap<String, Vec<Property>>,
+    pub singletons: Vec<Singleton>,
+    /// The function imports, each overload of a v4 function its own entry.
+    pub functions: Vec<FunctionImport>,
+    /// The names of the action imports (and of the v2/v3 function imports that are not read
+    /// with `GET`): a query does not run them.
+    pub actions: Vec<String>,
 }
 
 impl Metadata {
     pub fn set(&self, name: &str) -> Option<&EntitySet> {
         self.sets.iter().find(|s| s.name == name)
     }
+
+    pub fn singleton(&self, name: &str) -> Option<&Singleton> {
+        self.singletons.iter().find(|s| s.name == name)
+    }
 }
+
+/// Most function imports, overloads included, read from one document.
+pub const MAX_FUNCTIONS: usize = 1_000;
+/// Most parameters a function import may take.
+pub const MAX_PARAMS: usize = 64;
 
 /// The M type of an EDM primitive type (`None`: no column).
 pub fn edm_type(name: &str) -> Option<RemoteType> {
@@ -63,9 +174,19 @@ pub fn edm_type(name: &str) -> Option<RemoteType> {
     })
 }
 
-struct Entity {
+/// A navigation property as declared: v4 gives its type, v2/v3 its association and the role it
+/// goes to.
+enum RawNav {
+    Typed(String),
+    Association { relationship: String, to_role: String },
+}
+
+#[derive(Default)]
+struct RawType {
     base: Option<String>,
     props: Vec<(String, String)>,
+    navs: Vec<(String, RawNav)>,
+    key: Vec<String>,
 }
 
 fn attr<'a>(n: &roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
@@ -106,6 +227,20 @@ pub(crate) fn shallow(xml: &str) -> bool {
     true
 }
 
+/// The element children of `n` named `name`.
+fn children<'a, 'i>(
+    n: roxmltree::Node<'a, 'i>,
+    name: &'static str,
+) -> impl Iterator<Item = roxmltree::Node<'a, 'i>> {
+    n.children()
+        .filter(move |c| c.is_element() && c.tag_name().name() == name)
+}
+
+/// The inner type of `Collection(…)`.
+fn collection_of(t: &str) -> Option<&str> {
+    t.strip_prefix("Collection(")?.strip_suffix(')')
+}
+
 /// Parses a `$metadata` document.
 pub fn parse(xml: &str) -> Result<Metadata, String> {
     if !shallow(xml) {
@@ -121,11 +256,18 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
     let doc = roxmltree::Document::parse_with_options(xml, opts)
         .map_err(|e| format!("the OData metadata is not XML: {e}"))?;
     // qualified names: Namespace.Name, and the same through the schema's Alias
-    let mut entities: HashMap<String, Entity> = HashMap::new();
+    let mut entities: HashMap<String, RawType> = HashMap::new();
+    let mut complex: HashMap<String, RawType> = HashMap::new();
     let mut enums: Vec<String> = Vec::new();
     let mut defs: HashMap<String, String> = HashMap::new();
     let mut aliases: HashMap<String, String> = HashMap::new();
+    // v2/v3 associations: their ends (role, type, multiplicity)
+    let mut associations: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
     let mut containers = Vec::new();
+    // v4 unbound functions by qualified name: (parameters (name, type, nullable, optional),
+    // return type), one per overload
+    type RawFunction = (Vec<(String, String, bool, bool)>, Option<String>);
+    let mut functions: HashMap<String, Vec<RawFunction>> = HashMap::new();
     for schema in doc
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "Schema")
@@ -142,19 +284,51 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
             };
             let q = format!("{ns}.{name}");
             match child.tag_name().name() {
-                "EntityType" => {
-                    let props = child
-                        .children()
-                        .filter(|p| p.is_element() && p.tag_name().name() == "Property")
+                kind @ ("EntityType" | "ComplexType") => {
+                    let props = children(child, "Property")
                         .filter_map(|p| Some((attr(&p, "Name")?.to_string(), attr(&p, "Type")?.to_string())))
                         .collect();
-                    entities.insert(
-                        q,
-                        Entity {
-                            base: attr(&child, "BaseType").map(str::to_string),
-                            props,
-                        },
-                    );
+                    let navs = children(child, "NavigationProperty")
+                        .filter_map(|p| {
+                            let name = attr(&p, "Name")?.to_string();
+                            let nav = match (attr(&p, "Type"), attr(&p, "Relationship"), attr(&p, "ToRole")) {
+                                (Some(t), _, _) => RawNav::Typed(t.to_string()),
+                                (None, Some(r), Some(to)) => RawNav::Association {
+                                    relationship: r.to_string(),
+                                    to_role: to.to_string(),
+                                },
+                                _ => return None,
+                            };
+                            Some((name, nav))
+                        })
+                        .collect();
+                    let key = children(child, "Key")
+                        .flat_map(|k| children(k, "PropertyRef"))
+                        .filter_map(|r| attr(&r, "Name").map(str::to_string))
+                        .collect();
+                    let t = RawType {
+                        base: attr(&child, "BaseType").map(str::to_string),
+                        props,
+                        navs,
+                        key,
+                    };
+                    if kind == "EntityType" {
+                        entities.insert(q, t);
+                    } else {
+                        complex.insert(q, t);
+                    }
+                }
+                "Association" => {
+                    let ends = children(child, "End")
+                        .filter_map(|e| {
+                            Some((
+                                attr(&e, "Role")?.to_string(),
+                                attr(&e, "Type")?.to_string(),
+                                attr(&e, "Multiplicity").unwrap_or("1").to_string(),
+                            ))
+                        })
+                        .collect();
+                    associations.insert(q, ends);
                 }
                 "EnumType" => enums.push(q),
                 "TypeDefinition" => {
@@ -163,6 +337,15 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
                     }
                 }
                 "EntityContainer" => containers.push(child),
+                "Function" if attr(&child, "IsBound") != Some("true") => {
+                    let overloads = functions.entry(q).or_default();
+                    if overloads.len() < MAX_FUNCTIONS {
+                        overloads.push((
+                            raw_params(child),
+                            children(child, "ReturnType").find_map(|r| attr(&r, "Type").map(str::to_string)),
+                        ));
+                    }
+                }
                 _ => {}
             }
         }
@@ -175,64 +358,264 @@ pub fn parse(xml: &str) -> Result<Metadata, String> {
             _ => t.to_string(),
         }
     };
+    // a structural property's column; a collection's items are never collections themselves
     let column = |name: &str, t: &str| -> Option<Property> {
-        let mut t = resolve(t);
-        for _ in 0..MAX_BASES {
-            match defs.get(&t) {
-                Some(u) => t = resolve(u),
-                None => break,
+        let primitive = |t: &str| -> Option<Property> {
+            let mut t = resolve(t);
+            for _ in 0..MAX_BASES {
+                match defs.get(&t) {
+                    Some(u) => t = resolve(u),
+                    None => break,
+                }
             }
-        }
-        let (edm, ty) = if enums.contains(&t) {
-            ("Edm.String".to_string(), RemoteType::Text)
-        } else {
-            let ty = edm_type(&t)?;
-            (t, ty)
+            let (edm, ty, shape) = if enums.contains(&t) {
+                ("Edm.String".to_string(), RemoteType::Text, Shape::Primitive)
+            } else if t == "Edm.Duration" || t == "Edm.Time" {
+                (t, RemoteType::Any, Shape::Duration)
+            } else if complex.contains_key(&t) {
+                (t.clone(), RemoteType::Record, Shape::Complex(t))
+            } else {
+                let ty = edm_type(&t)?;
+                (t, ty, Shape::Primitive)
+            };
+            Some(Property {
+                name: name.to_string(),
+                edm,
+                ty,
+                shape,
+            })
         };
+        match collection_of(t.trim()) {
+            Some(inner) if collection_of(inner.trim()).is_none() => {
+                let item = primitive(inner.trim())?;
+                Some(Property {
+                    name: name.to_string(),
+                    edm: format!("Collection({})", item.edm),
+                    ty: RemoteType::Any,
+                    shape: Shape::Collection(Box::new(item)),
+                })
+            }
+            Some(_) => None,
+            None => primitive(t.trim()),
+        }
+    };
+    let navigation = |name: &str, nav: &RawNav| -> Option<Property> {
+        let (target, many) = match nav {
+            RawNav::Typed(t) => match collection_of(t.trim()) {
+                Some(inner) => (resolve(inner.trim()), true),
+                None => (resolve(t.trim()), false),
+            },
+            RawNav::Association {
+                relationship,
+                to_role,
+            } => {
+                let ends = associations.get(&resolve(relationship))?;
+                let (_, t, m) = ends.iter().find(|(role, _, _)| role == to_role)?;
+                (resolve(t), m == "*")
+            }
+        };
+        if !entities.contains_key(&target) {
+            return None;
+        }
         Some(Property {
             name: name.to_string(),
-            edm,
-            ty,
+            edm: if many {
+                format!("Collection({target})")
+            } else {
+                target.clone()
+            },
+            ty: if many {
+                RemoteType::Table
+            } else {
+                RemoteType::Record
+            },
+            shape: Shape::Navigation { target, many },
         })
     };
+    // a type's chain, most derived first
+    fn chain_of<'a>(
+        types: &'a HashMap<String, RawType>,
+        ty: String,
+        resolve: &dyn Fn(&str) -> String,
+    ) -> Vec<&'a RawType> {
+        let mut chain: Vec<&RawType> = Vec::new();
+        let mut cur = Some(ty);
+        while let Some(t) = cur {
+            if chain.len() >= MAX_BASES {
+                break;
+            }
+            let Some(e) = types.get(&t) else { break };
+            chain.push(e);
+            cur = e.base.as_deref().map(resolve);
+        }
+        chain
+    }
+    let chain = |types, ty: &str| chain_of(types, resolve(ty), &resolve);
+    let structural = |chain: &[&RawType]| -> Vec<Property> {
+        let mut columns: Vec<Property> = Vec::new();
+        for e in chain.iter().rev() {
+            for (n, t) in &e.props {
+                if columns.iter().any(|c| c.name == *n) {
+                    continue;
+                }
+                if let Some(p) = column(n, t) {
+                    columns.push(p);
+                }
+            }
+        }
+        columns
+    };
+    let mut complex_out = HashMap::new();
+    for name in complex.keys() {
+        complex_out.insert(name.clone(), structural(&chain(&complex, name)));
+    }
+    let mut entities_out = HashMap::new();
+    for name in entities.keys() {
+        let chain = chain(&entities, name);
+        let mut columns = structural(&chain);
+        for e in chain.iter().rev() {
+            for (n, nav) in &e.navs {
+                if columns.iter().any(|c| c.name == *n) {
+                    continue;
+                }
+                if let Some(p) = navigation(n, nav) {
+                    columns.push(p);
+                }
+            }
+        }
+        // the key is declared on the root of the chain
+        let key = chain
+            .iter()
+            .rev()
+            .find(|e| !e.key.is_empty())
+            .map(|e| e.key.clone())
+            .unwrap_or_default();
+        entities_out.insert(name.clone(), EntityType { columns, key });
+    }
     let mut sets = Vec::new();
+    let mut singletons = Vec::new();
+    let mut imports = Vec::new();
+    let mut actions = Vec::new();
+    // a parameter's or a return value's type
+    let parameter = |(name, t, nullable, optional): &(String, String, bool, bool)| -> Parameter {
+        let p = column(name, t).filter(|p| matches!(p.shape, Shape::Primitive));
+        Parameter {
+            name: name.clone(),
+            edm: p.as_ref().map_or_else(|| resolve(t), |p| p.edm.clone()),
+            ty: p.map(|p| p.ty),
+            nullable: *nullable,
+            optional: *optional,
+        }
+    };
+    let returns = |name: &str, t: Option<&str>| -> Returns {
+        let Some(t) = t.map(str::trim) else {
+            return Returns::Unknown("no return type".into());
+        };
+        let (inner, many) = match collection_of(t) {
+            Some(inner) => (resolve(inner.trim()), true),
+            None => (resolve(t), false),
+        };
+        if entities_out.contains_key(&inner) {
+            return Returns::Entities { target: inner, many };
+        }
+        column(name, t).map_or_else(|| Returns::Unknown(t.to_string()), Returns::Value)
+    };
+    for c in &containers {
+        for s in children(*c, "Singleton") {
+            if let (Some(name), Some(ty)) = (attr(&s, "Name"), attr(&s, "Type")) {
+                singletons.push(Singleton {
+                    name: name.to_string(),
+                    entity_type: resolve(ty),
+                });
+            }
+        }
+        for f in children(*c, "FunctionImport") {
+            let Some(name) = attr(&f, "Name") else { continue };
+            if imports.len() >= MAX_FUNCTIONS {
+                break;
+            }
+            let entity_set = attr(&f, "EntitySet").map(str::to_string);
+            match attr(&f, "Function") {
+                // v4: the import of an unbound function, each overload an entry
+                Some(func) => {
+                    for (params, ret) in functions.get(&resolve(func)).into_iter().flatten() {
+                        imports.push(FunctionImport {
+                            name: name.to_string(),
+                            params: params.iter().take(MAX_PARAMS).map(parameter).collect(),
+                            returns: returns(name, ret.as_deref()),
+                            entity_set: entity_set.clone(),
+                        });
+                    }
+                }
+                // v2/v3: read with GET when the service says so, an action otherwise
+                None => {
+                    let get = f
+                        .attributes()
+                        .any(|a| a.name() == "HttpMethod" && a.value().eq_ignore_ascii_case("GET"))
+                        || attr(&f, "IsSideEffecting") == Some("false");
+                    if get {
+                        imports.push(FunctionImport {
+                            name: name.to_string(),
+                            params: raw_params(f).iter().take(MAX_PARAMS).map(parameter).collect(),
+                            returns: returns(name, attr(&f, "ReturnType")),
+                            entity_set,
+                        });
+                    } else {
+                        actions.push(name.to_string());
+                    }
+                }
+            }
+        }
+        for a in children(*c, "ActionImport") {
+            if let Some(name) = attr(&a, "Name") {
+                actions.push(name.to_string());
+            }
+        }
+    }
     for c in containers {
-        for s in c
-            .children()
-            .filter(|s| s.is_element() && s.tag_name().name() == "EntitySet")
-        {
+        for s in children(c, "EntitySet") {
             let (Some(name), Some(ty)) = (attr(&s, "Name"), attr(&s, "EntityType")) else {
                 continue;
             };
-            // the type chain, most derived first
-            let mut chain = Vec::new();
-            let mut cur = Some(resolve(ty));
-            while let Some(t) = cur {
-                if chain.len() >= MAX_BASES {
-                    break;
-                }
-                let Some(e) = entities.get(&t) else { break };
-                chain.push(e);
-                cur = e.base.as_deref().map(resolve);
-            }
-            let mut columns: Vec<Property> = Vec::new();
-            for e in chain.iter().rev() {
-                for (n, t) in &e.props {
-                    if columns.iter().any(|c| c.name == *n) {
-                        continue;
-                    }
-                    if let Some(p) = column(n, t) {
-                        columns.push(p);
-                    }
-                }
-            }
+            let ty = resolve(ty);
+            let columns = entities_out
+                .get(&ty)
+                .map(|e: &EntityType| e.columns.clone())
+                .unwrap_or_default();
             sets.push(EntitySet {
                 name: name.to_string(),
+                entity_type: ty,
                 columns,
             });
         }
     }
-    Ok(Metadata { sets })
+    actions.truncate(MAX_FUNCTIONS);
+    singletons.truncate(MAX_FUNCTIONS);
+    Ok(Metadata {
+        sets,
+        entities: entities_out,
+        complex: complex_out,
+        singletons,
+        functions: imports,
+        actions,
+    })
+}
+
+/// The parameters of a function or function import: (name, type, nullable, optional).
+fn raw_params(n: roxmltree::Node<'_, '_>) -> Vec<(String, String, bool, bool)> {
+    children(n, "Parameter")
+        .take(MAX_PARAMS)
+        .filter_map(|p| {
+            let optional = children(p, "Annotation")
+                .any(|a| attr(&a, "Term").is_some_and(|t| t.ends_with(".OptionalParameter")));
+            Some((
+                attr(&p, "Name")?.to_string(),
+                attr(&p, "Type")?.to_string(),
+                attr(&p, "Nullable") != Some("false"),
+                optional,
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -273,11 +656,76 @@ mod tests {
                 ("Name", RemoteType::Text),
                 ("Price", RemoteType::Decimal),
                 ("Color", RemoteType::Text),
+                ("Tags", RemoteType::Any),
                 ("Since", RemoteType::DateTimeZone),
             ]
         );
         assert_eq!(m.sets.len(), 1);
+        assert_eq!(
+            m.entities.get("Shop.Model.Product").map(|t| t.key.clone()),
+            Some(vec!["ID".to_string()])
+        );
         assert!(parse("<a><b></a>").is_err());
         assert!(parse("<!DOCTYPE x [<!ENTITY e 'x'>]><x>&e;</x>").is_err());
+    }
+
+    /// Complex, collection, duration and navigation properties (v4 types, v2/v3 associations);
+    /// a complex type that holds itself parses (its values are bounded when read).
+    #[test]
+    fn complex_collections_durations_and_navigation() {
+        let v4 = r#"<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx"><edmx:DataServices>
+  <Schema Namespace="S" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+   <ComplexType Name="Node"><Property Name="Next" Type="S.Node"/><Property Name="V" Type="Edm.Int32"/></ComplexType>
+   <EntityType Name="A"><Key><PropertyRef Name="K"/></Key>
+    <Property Name="K" Type="Edm.String"/>
+    <Property Name="N" Type="S.Node"/>
+    <Property Name="Ns" Type="Collection(S.Node)"/>
+    <Property Name="Deep" Type="Collection(Collection(Edm.Int32))"/>
+    <Property Name="D" Type="Edm.Duration"/>
+    <Property Name="Pic" Type="Edm.Stream"/>
+    <NavigationProperty Name="Many" Type="Collection(S.A)"/>
+    <NavigationProperty Name="One" Type="S.A" Nullable="false"/>
+    <NavigationProperty Name="Gone" Type="S.Missing"/>
+   </EntityType>
+   <EntityContainer Name="C"><EntitySet Name="As" EntityType="S.A"/></EntityContainer>
+  </Schema></edmx:DataServices></edmx:Edmx>"#;
+        let m = parse(v4).unwrap();
+        let shapes: Vec<(&str, &Shape)> = m
+            .set("As")
+            .unwrap()
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), &c.shape))
+            .collect();
+        let node = Shape::Complex("S.Node".into());
+        assert_eq!(shapes.len(), 6, "{shapes:?}");
+        assert_eq!(shapes[1], ("N", &node));
+        assert!(matches!(shapes[2].1, Shape::Collection(item) if item.shape == node));
+        assert_eq!(shapes[3], ("D", &Shape::Duration));
+        let nav = |target: &str, many| Shape::Navigation {
+            target: target.into(),
+            many,
+        };
+        assert_eq!(shapes[4], ("Many", &nav("S.A", true)));
+        assert_eq!(shapes[5], ("One", &nav("S.A", false)));
+        assert_eq!(m.complex.get("S.Node").map(Vec::len), Some(2));
+        let v3 = r#"<edmx:Edmx Version="1.0" xmlns:edmx="http://schemas.microsoft.com/ado/2007/06/edmx"><edmx:DataServices>
+  <Schema Namespace="T" xmlns="http://schemas.microsoft.com/ado/2009/11/edm">
+   <EntityType Name="P"><Key><PropertyRef Name="ID"/></Key><Property Name="ID" Type="Edm.Int64"/><Property Name="At" Type="Edm.Time"/>
+    <NavigationProperty Name="Cat" Relationship="T.P_C" FromRole="P" ToRole="C"/>
+   </EntityType>
+   <EntityType Name="C"><Key><PropertyRef Name="ID"/></Key><Property Name="ID" Type="Edm.Int32"/>
+    <NavigationProperty Name="Ps" Relationship="T.P_C" FromRole="C" ToRole="P"/>
+   </EntityType>
+   <Association Name="P_C"><End Type="T.P" Role="P" Multiplicity="*"/><End Type="T.C" Role="C" Multiplicity="0..1"/></Association>
+   <EntityContainer Name="X"><EntitySet Name="Ps" EntityType="T.P"/><EntitySet Name="Cs" EntityType="T.C"/></EntityContainer>
+  </Schema></edmx:DataServices></edmx:Edmx>"#;
+        let m = parse(v3).unwrap();
+        let p: Vec<&Shape> = m.set("Ps").unwrap().columns.iter().map(|c| &c.shape).collect();
+        assert_eq!(p[1], &Shape::Duration);
+        assert_eq!(p[2], &nav("T.C", false));
+        let c = &m.set("Cs").unwrap().columns[1];
+        assert_eq!(c.shape, nav("T.P", true));
+        assert_eq!(c.ty, RemoteType::Table);
     }
 }

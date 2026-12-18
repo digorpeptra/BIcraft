@@ -124,7 +124,7 @@ fn signed(key: &EmbedKey, file: &str, roles: &[&str], user: Option<&str>) -> Str
         user: user.map(str::to_string),
         ttl_secs: 600,
     };
-    embed::issue(key, &r).unwrap().0
+    embed::issue(key, &r).unwrap().token
 }
 
 #[test]
@@ -197,6 +197,7 @@ fn embed_tokens_open_their_report_for_a_reader_under_their_roles() {
         ("GET", "/w/a/view/app/"),
         ("POST", "/w/a/view/api/logout"),
         ("POST", "/w/a/view/embed-token"),
+        ("POST", "/w/a/view/embed-revoke"),
     ] {
         let r = request(a, method, path, &auth, b"");
         assert!(
@@ -274,4 +275,129 @@ fn embed_tokens_are_refused_when_forged_expired_or_out_of_scope() {
         ask_token(a, &bearer(&ow), &json!({"file": "roles.pbip"})).status,
         404
     );
+}
+
+/// `POST /w/a/view/embed-revoke` as `auth`.
+fn revoke(a: SocketAddr, auth: &str, body: &Value) -> Response {
+    request(
+        a,
+        "POST",
+        "/w/a/view/embed-revoke",
+        &format!("{auth}Content-Type: application/json\r\n"),
+        body.to_string().as_bytes(),
+    )
+}
+
+#[test]
+fn an_owner_revokes_an_embed_token_and_its_views_close() {
+    let t = tokens();
+    let ow = tokens::generate().unwrap();
+    let dir = workspace("embed-revoke");
+    let keep = TempDir::new("embed-revoke-keep");
+    let kept = || HttpConfig {
+        logins_dir: Some(keep.path().to_path_buf()),
+        ..embed_config(&t, &ow, true)
+    };
+    let server = start(&dir, kept());
+    let a = server.addr();
+    roles_shop(a, &t.editor);
+    let ask = json!({"file": "roles.pbip", "ttl_secs": 600});
+    let issue = || {
+        let r = ask_token(a, &bearer(&ow), &ask);
+        assert_eq!(r.status, 200, "{}", r.text());
+        let j = r.json();
+        (
+            j["token"].as_str().unwrap().to_string(),
+            j["id"].as_str().unwrap().to_string(),
+        )
+    };
+    let (first, first_id) = issue();
+    let (second, _) = issue();
+    let (third, third_id) = issue();
+    let p1 = embed_view(a, &first);
+    let p2 = embed_view(a, &second);
+    state(a, &bearer(&first), &p1);
+
+    // only an owner revokes, with one of the two body shapes
+    for who in [&t.editor, &t.reader] {
+        assert_eq!(revoke(a, &bearer(who), &json!({"token": first})).status, 403);
+    }
+    for bad in [
+        json!({}),
+        json!({"token": first, "id": first_id}),
+        json!({"id": "not an id"}),
+    ] {
+        assert_eq!(revoke(a, &bearer(&ow), &bad).status, 400, "{bad}");
+    }
+    let r = revoke(a, &bearer(&ow), &json!({"token": first}));
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["revoked"], true);
+    assert_eq!(r.json()["id"], first_id.as_str());
+
+    // the revoked token is refused, with a reason that names no value
+    let r = session(a, &bearer(&first));
+    assert_eq!(r.status, 401, "{}", r.text());
+    assert!(r.text().contains("revoked"), "{}", r.text());
+    assert!(!r.text().contains(&first_id), "{}", r.text());
+    assert!(r.header("www-authenticate").is_some());
+    // its view closed: not even a token of the same scope finds it
+    let gone = request(
+        a,
+        "GET",
+        &format!("/w/a/view/api/state?v={}", p1.vid),
+        &bearer(&second),
+        b"",
+    );
+    assert_eq!(gone.status, 404, "{}", gone.text());
+    // an unrevoked token keeps its view
+    state(a, &bearer(&second), &p2);
+
+    // by its id alone
+    let r = revoke(a, &bearer(&ow), &json!({"id": third_id}));
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(session(a, &bearer(&third)).status, 401);
+    drop(server);
+
+    // kept across a restart, without the tokens themselves
+    let text = std::fs::read_to_string(keep.path().join("embed-revoked.json")).unwrap();
+    assert!(text.contains(&first_id) && text.contains(&third_id), "{text}");
+    assert!(!text.contains(&first), "{text}");
+    let server = start(&dir, kept());
+    let a = server.addr();
+    assert_eq!(session(a, &bearer(&first)).status, 401);
+    assert_eq!(session(a, &bearer(&third)).status, 401);
+    assert_eq!(session(a, &bearer(&second)).status, 200);
+}
+
+#[test]
+fn a_renewed_token_takes_over_its_frames_view() {
+    let t = tokens();
+    let ow = tokens::generate().unwrap();
+    let dir = workspace("embed-renewal");
+    let server = start(&dir, embed_config(&t, &ow, true));
+    let a = server.addr();
+    let card_name = roles_shop(a, &t.editor);
+    let first = signed(&key(), "roles.pbip", &["East"], None);
+    let p = embed_view(a, &first);
+    assert_eq!(card(a, &bearer(&first), &p, &card_name), json!(150));
+
+    // a token of another scope does not reach the frame's view
+    for other in [
+        signed(&key(), "roles.pbip", &["West"], None),
+        signed(&key(), "roles.pbip", &["East"], Some("rme")),
+    ] {
+        let r = request(
+            a,
+            "GET",
+            &format!("/w/a/view/api/state?v={}", p.vid),
+            &bearer(&other),
+            b"",
+        );
+        assert_eq!(r.status, 404, "{}", r.text());
+    }
+    // a renewed token of the same scope goes on with the same view and its state
+    let renewed = signed(&key(), "roles.pbip", &["East"], None);
+    assert_eq!(card(a, &bearer(&renewed), &p, &card_name), json!(150));
+    let r = interact(a, &bearer(&renewed), &p, &json!({"action": "reset"}));
+    assert_eq!(r.status, 200, "{}", r.text());
 }

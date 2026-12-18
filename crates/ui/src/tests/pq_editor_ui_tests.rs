@@ -70,12 +70,14 @@ fn header(h: &mut Harness<'_, App>, label: &str) {
 }
 
 fn type_into(h: &mut Harness<'_, App>, label: &str, text: &str) {
-    h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some(label))
-        .click();
+    // a one-line or a multiline field
+    let field = |role: Role, name: Option<String>| {
+        matches!(role, Role::TextInput | Role::MultilineTextInput) && name.as_deref() == Some(label)
+    };
+    h.get_by(|n| field(n.role(), n.label())).click();
     steps(h, 2);
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some(label))
-        .type_text(text);
+    h.get_by(|n| field(n.role(), n.label())).type_text(text);
     steps(h, 2);
 }
 
@@ -1431,4 +1433,363 @@ fn view_step_changes_compares_the_step_shown_with_the_one_before_it() {
     click(&mut h, "Step changes");
     click(&mut h, "Kept");
     assert_eq!(count_sent(&h, "query.step_diff"), before);
+}
+
+/// The lowest widget labelled `label` (the open menu's item) clicked.
+fn click_lowest(h: &mut Harness<'_, App>, label: &str) {
+    h.get_all_by_label(label)
+        .max_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
+        .unwrap_or_else(|| panic!("no `{label}`"))
+        .click();
+    steps(h, 3);
+}
+
+/// Shift+F10 on the focused widget.
+fn menu_key(h: &mut Harness<'_, App>) {
+    for pressed in [true, false] {
+        h.event_modifiers(
+            egui::Event::Key {
+                key: Key::F10,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+            },
+            Modifiers::SHIFT,
+        );
+        h.step();
+    }
+    steps(h, 3);
+}
+
+/// A query's menu copies its M and opens the Advanced editor on it; a step's menu (a right click,
+/// or Shift+F10 on the focused step) renames it, inserts a step after it and deletes it.
+#[test]
+fn the_queries_and_the_steps_menus_copy_edit_rename_insert_and_delete() {
+    let mut h = opened("en-US", "Transform data");
+    preview_columns(&mut h);
+    let cities = editor(&h).queries[1].draft.clone();
+    h.get_by_label("Cities").click_secondary();
+    steps(&mut h, 3);
+    h.get_all_by_label("Copy")
+        .max_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
+        .expect("Copy")
+        .click();
+    h.step();
+    let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(t) => Some(t.clone()),
+        _ => None,
+    });
+    assert_eq!(copied, Some(cities.clone()));
+    steps(&mut h, 2);
+    h.get_by_label("Cities").click_secondary();
+    steps(&mut h, 3);
+    click_lowest(&mut h, "Advanced editor");
+    let e = editor(&h);
+    assert_eq!((e.selected, e.advanced), (Some(1), Some(cities)));
+    if let Some(e) = h.state_mut().cmd.pq.as_mut() {
+        e.advanced = None;
+    }
+    crate::pq_editor::select_query(h.state_mut(), 0);
+    until(&mut h, "Sales at Kept", |a| {
+        a.cmd
+            .pq
+            .as_ref()
+            .is_some_and(|e| e.selected == Some(0) && e.step.as_deref() == Some("Kept"))
+    });
+    preview_columns(&mut h);
+    // Rename on Source: shown, its name field open
+    h.get_by_label("Source").click_secondary();
+    steps(&mut h, 3);
+    click_lowest(&mut h, "Rename");
+    let e = editor(&h);
+    assert_eq!(
+        (e.step.as_deref(), e.rename.as_deref()),
+        (Some("Source"), Some("Source"))
+    );
+    if let Some(e) = h.state_mut().cmd.pq.as_mut() {
+        e.rename = None;
+    }
+    preview_columns(&mut h);
+    // Insert step after Kept, from the keyboard
+    let pane_button = h.get_by_label("Insert step after").rect();
+    h.get_by_label("Kept").focus();
+    steps(&mut h, 2);
+    menu_key(&mut h);
+    // the menu's item, not the pane's own button below the list
+    let items: Vec<_> = h.get_all_by_label("Insert step after").collect();
+    assert_eq!(items.len(), 2, "the step's menu is open");
+    items
+        .into_iter()
+        .find(|n| n.rect() != pane_button)
+        .expect("the menu's item")
+        .click();
+    steps(&mut h, 3);
+    preview_columns(&mut h);
+    assert_eq!(step_names(&h), ["Source", "Kept", "Custom"]);
+    // Delete on Custom
+    h.get_by_label("Custom").click_secondary();
+    steps(&mut h, 3);
+    click_lowest(&mut h, "Delete");
+    preview_columns(&mut h);
+    assert_eq!(last_sent(&h, "query.remove_step").unwrap()["step"], "Custom");
+    assert_eq!(step_names(&h), ["Source", "Kept"]);
+}
+
+/// A step's menu moves it up and down, greyed where it cannot go (a step that reads the first
+/// step stays below it), and deletes it with every step after it in one command; by a right
+/// click and by Shift+F10.
+#[test]
+fn the_steps_menu_moves_a_step_and_deletes_until_end() {
+    let mut h = opened("en-US", "Transform data");
+    preview_columns(&mut h);
+    // a step after Kept: Source, Kept (reads Source), Custom (reads Kept)
+    click(&mut h, "Insert step after");
+    preview_columns(&mut h);
+    assert_eq!(step_names(&h), ["Source", "Kept", "Custom"]);
+    // Kept reads Source, the first step: it cannot go above it, but it can go down
+    h.get_by_label("Kept").click_secondary();
+    steps(&mut h, 3);
+    let disabled = |h: &Harness<'_, App>, label: &str| {
+        h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some(label))
+            .accesskit_node()
+            .is_disabled()
+    };
+    assert!(disabled(&h, "Move up"));
+    assert!(!disabled(&h, "Move down"));
+    assert!(!disabled(&h, "Delete until end"));
+    // Move up on Custom: it reads Source, Kept reads it
+    h.get_by_label("Custom").click_secondary();
+    steps(&mut h, 3);
+    click_lowest(&mut h, "Move up");
+    preview_columns(&mut h);
+    assert_eq!(last_sent(&h, "query.move_step").unwrap()["to"], "up");
+    assert_eq!(step_names(&h), ["Source", "Custom", "Kept"]);
+    assert_eq!(editor(&h).step.as_deref(), Some("Custom"));
+    // Move down, from the keyboard
+    h.get_by_label("Custom").focus();
+    steps(&mut h, 2);
+    menu_key(&mut h);
+    click_lowest(&mut h, "Move down");
+    preview_columns(&mut h);
+    assert_eq!(last_sent(&h, "query.move_step").unwrap()["to"], "down");
+    assert_eq!(step_names(&h), ["Source", "Kept", "Custom"]);
+    // Delete until end on Kept: one command takes Kept and Custom
+    h.get_by_label("Kept").click_secondary();
+    steps(&mut h, 3);
+    click_lowest(&mut h, "Delete until end");
+    preview_columns(&mut h);
+    assert_eq!(count_sent(&h, "query.remove_step"), 1);
+    let p = last_sent(&h, "query.remove_step").unwrap();
+    assert_eq!((&p["step"], &p["until_end"]), (&json!("Kept"), &json!(true)));
+    assert_eq!(step_names(&h), ["Source"]);
+}
+
+/// Waits until the editor has run its last command.
+fn idle(h: &mut Harness<'_, App>) {
+    until(h, "the editor idle", |a| {
+        a.cmd.pq.as_ref().is_some_and(|e| !e.busy)
+    });
+}
+
+/// A step's Extract previous makes a query (not loaded) of the steps before it, which the query
+/// then reads; a query's Convert to parameter (greyed while it loads), Convert to query and
+/// Create function; by a right click and by Shift+F10.
+#[test]
+fn the_menus_extract_previous_convert_to_parameter_and_create_function() {
+    let mut h = opened("en-US", "Transform data");
+    preview_columns(&mut h);
+    let disabled = |h: &Harness<'_, App>, label: &str| {
+        h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some(label))
+            .accesskit_node()
+            .is_disabled()
+    };
+    // nothing comes before the first step
+    h.get_by_label("Source").click_secondary();
+    steps(&mut h, 3);
+    assert!(disabled(&h, "Extract previous"));
+    h.key_press(Key::Escape);
+    steps(&mut h, 2);
+    // Extract previous on Kept, from the keyboard
+    h.get_by_label("Kept").focus();
+    steps(&mut h, 2);
+    menu_key(&mut h);
+    click_lowest(&mut h, "Extract previous");
+    idle(&mut h);
+    assert_eq!(last_sent(&h, "query.extract_previous").unwrap()["step"], "Kept");
+    let e = editor(&h);
+    let names: Vec<&str> = e.queries.iter().map(|q| q.name.as_str()).collect();
+    assert_eq!(names, ["Sales", "Cities", "Query1"]);
+    assert!(!e.queries[2].load, "the extracted query is not loaded");
+    assert!(
+        e.queries[0].draft.contains("Source = Query1,"),
+        "{}",
+        e.queries[0].draft
+    );
+    assert_eq!(step_names(&h), ["Source", "Kept"]);
+    // a new blank query: loaded, so Convert to parameter is greyed until its load is off
+    click(&mut h, "New query");
+    idle(&mut h);
+    h.get_by_label("Query2 *").click_secondary();
+    steps(&mut h, 3);
+    assert!(disabled(&h, "Convert to parameter"));
+    h.get_by_label("Enable load").click();
+    steps(&mut h, 3);
+    h.get_by_label("Query2 *").click_secondary();
+    steps(&mut h, 3);
+    click_lowest(&mut h, "Convert to parameter");
+    idle(&mut h);
+    assert_eq!(
+        last_sent(&h, "query.convert_parameter").unwrap()["to"],
+        "parameter"
+    );
+    let q = editor(&h).queries[3].clone();
+    assert!(q.parameter, "{q:?}");
+    assert!(
+        q.draft
+            .starts_with("\"\" meta [IsParameterQuery=true, Type=\"Text\""),
+        "{}",
+        q.draft
+    );
+    // and back, from the keyboard
+    h.get_by_label("Query2 *").focus();
+    steps(&mut h, 2);
+    menu_key(&mut h);
+    click_lowest(&mut h, "Convert to query");
+    idle(&mut h);
+    let q = editor(&h).queries[3].clone();
+    assert_eq!((q.parameter, q.draft.as_str()), (false, "\"\""));
+    // Create function on Cities: a function query of no parameter, not loaded
+    h.get_by_label("Cities").click_secondary();
+    steps(&mut h, 3);
+    click_lowest(&mut h, "Create function");
+    idle(&mut h);
+    let e = editor(&h);
+    let f = e.queries.last().expect("the function");
+    assert_eq!(f.name, "Query3");
+    assert!(!f.load);
+    assert!(f.draft.starts_with("() => #table("), "{}", f.draft);
+    assert_eq!(e.selected, Some(e.queries.len() - 1));
+}
+
+/// The queries list's menu (G166): Move up and Move down among a group's queries, greyed at its
+/// ends and held until Close & Apply writes the order (`query.apply` `order`); a query's
+/// Properties (name, description, Enable load, Include in report refresh; the description goes
+/// with Close & Apply); Paste by Ctrl+V in the list, the menu's Paste greyed with how to paste
+/// where the window cannot read the clipboard; a step's Properties, its description written by
+/// `query.edit_step` and shown as the step's tooltip. By a right click and by Shift+F10.
+#[test]
+fn the_queries_menu_moves_pastes_and_shows_properties() {
+    let mut h = opened("en-US", "Transform data");
+    preview_columns(&mut h);
+    // the open menu's item: the lowest button so named (the ribbon has a Paste too)
+    let disabled = |h: &Harness<'_, App>, label: &str| {
+        h.get_all_by(|n| n.role() == Role::Button && n.label().as_deref() == Some(label))
+            .max_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
+            .unwrap_or_else(|| panic!("no `{label}`"))
+            .accesskit_node()
+            .is_disabled()
+    };
+    let names =
+        |h: &Harness<'_, App>| -> Vec<String> { editor(h).queries.iter().map(|q| q.name.clone()).collect() };
+    // Sales is the first query: Move up greyed; this shell reads no clipboard from a menu
+    h.get_all_by_label("Sales")
+        .last()
+        .expect("Sales")
+        .click_secondary();
+    steps(&mut h, 3);
+    assert!(disabled(&h, "Move up"));
+    assert!(!disabled(&h, "Move down"));
+    assert!(disabled(&h, "Paste"));
+    click_lowest(&mut h, "Move down");
+    idle(&mut h);
+    assert_eq!(names(&h), ["Cities", "Sales"]);
+    let e = editor(&h);
+    assert!(e.reordered && e.has_changes());
+    assert_eq!(e.selected, Some(1), "Sales stays selected");
+    // and back up, from the keyboard
+    h.get_all_by_label("Sales").last().expect("Sales").focus();
+    steps(&mut h, 2);
+    menu_key(&mut h);
+    assert!(disabled(&h, "Move down"), "Sales is the last query");
+    click_lowest(&mut h, "Move up");
+    idle(&mut h);
+    assert_eq!(names(&h), ["Sales", "Cities"]);
+    h.get_all_by_label("Cities")
+        .last()
+        .expect("Cities")
+        .click_secondary();
+    steps(&mut h, 3);
+    click_lowest(&mut h, "Move up");
+    idle(&mut h);
+    assert_eq!(names(&h), ["Cities", "Sales"]);
+    // Properties of Cities: its description, Enable load greyed on nothing (a shared query)
+    h.get_all_by_label("Cities").last().expect("Cities").focus();
+    steps(&mut h, 2);
+    menu_key(&mut h);
+    click_lowest(&mut h, "Properties…");
+    idle(&mut h);
+    let p = editor(&h).props.expect("the Properties panel");
+    assert_eq!((p.name.as_str(), p.load), ("Cities", false));
+    type_into(&mut h, "Description", "Where we sell");
+    click(&mut h, "OK");
+    idle(&mut h);
+    let e = editor(&h);
+    assert!(e.props.is_none());
+    assert_eq!(e.queries[0].description, "Where we sell");
+    // Escape closes it without a change
+    h.get_all_by_label("Sales")
+        .last()
+        .expect("Sales")
+        .click_secondary();
+    steps(&mut h, 3);
+    click_lowest(&mut h, "Properties…");
+    idle(&mut h);
+    type_into(&mut h, "Description", "Not kept");
+    h.key_press(Key::Escape);
+    steps(&mut h, 3);
+    let e = editor(&h);
+    assert!(e.props.is_none());
+    assert_eq!(e.queries[1].description, "");
+    // a step's Properties: its description, written in the query's M
+    idle(&mut h);
+    h.get_by_label("Kept").click_secondary();
+    steps(&mut h, 3);
+    click_lowest(&mut h, "Properties…");
+    type_into(&mut h, "Description", "Sold ones");
+    click(&mut h, "OK");
+    idle(&mut h);
+    let p = last_sent(&h, "query.edit_step").expect("the step's Properties");
+    assert_eq!(
+        (&p["step"], &p["description"]),
+        (&json!("Kept"), &json!("Sold ones"))
+    );
+    let e = editor(&h);
+    let q = e.queries.get(1).expect("Sales");
+    assert!(q.draft.contains("    // Sold ones\n    Kept ="), "{}", q.draft);
+    let kept = q.steps.clone().unwrap_or_default();
+    assert_eq!(
+        kept.iter()
+            .find(|r| r.name == "Kept")
+            .and_then(|r| r.description.clone()),
+        Some("Sold ones".to_string())
+    );
+    // Paste: Ctrl+V in the list makes a query of the text copied
+    h.get_all_by_label("Cities *").last().expect("Cities *").click();
+    idle(&mut h);
+    let pasted = "#table({\"A\"}, {{1}})";
+    h.event(egui::Event::Paste(pasted.into()));
+    idle(&mut h);
+    assert_eq!(last_sent(&h, "query.new").expect("Paste")["expression"], pasted);
+    let e = editor(&h);
+    let q = e.queries.last().expect("the query pasted");
+    assert_eq!((q.name.as_str(), q.draft.as_str()), ("Query1", pasted));
+    // Close & Apply writes the order and the description
+    click(&mut h, "Close & Apply");
+    let p = last_sent(&h, "query.apply").expect("Close & Apply");
+    assert_eq!(p["order"], json!(["Cities", "Sales", "Query1"]));
+    assert_eq!(
+        p["descriptions"],
+        json!([{"name": "Cities", "description": "Where we sell"}])
+    );
 }

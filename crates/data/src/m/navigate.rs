@@ -1264,6 +1264,22 @@ pub fn azure_mysql(server: &str, database: &str, opts: &SourceOptions) -> Result
     database_items(source, false, opts)
 }
 
+/// The source call of a Power BI datamart's TDS endpoint: `PowerBI.Datamarts(server)`
+/// (docs/formats/fabric.md, *Power BI datamarts*).
+pub fn datamarts_source(server: &str) -> String {
+    format!("PowerBI.Datamarts({})", m_literal(server))
+}
+
+/// The Navigator of a Power BI datamart's TDS endpoint (docs/formats/fabric.md, *Power BI
+/// datamarts*): the tables and views of each database the endpoint lists, named
+/// `database.table`, each with the query `Source = PowerBI.Datamarts(server)`, then the
+/// `{[Name=…,Kind="Database"]}[Data]` and `{[Name=…,Kind="Table"]}[Data]` steps. The listings run
+/// through the connector `opts.connectors` holds (it must handle `PowerBI.Datamarts`); the flag
+/// says the listing stopped at [`MAX_ITEMS`] items or [`MAX_LISTINGS`] listings.
+pub fn datamarts(server: &str, opts: &SourceOptions) -> Result<(Vec<NavItem>, bool), Error> {
+    level_items(datamarts_source(server), "Database", opts)
+}
+
 /// The Navigator of a Dataverse environment (docs/formats/tds.md, *Dataverse*): as
 /// [`sql_server`]'s, over `CommonDataService.Database(server)`, the function Power Query's
 /// Dataverse connector takes (Microsoft Learn): the environment's tables, in schema `dbo` and so
@@ -1307,6 +1323,67 @@ pub fn fabric_sql_analytics(
         m_literal(artifact_type)
     );
     database_items(source, false, opts)
+}
+
+/// The source of a database of an Azure Synapse Analytics workspace's SQL pool
+/// (docs/formats/synapse-workspace.md): `Synapse.Contents()` navigated by `Name` to the
+/// workspace, the pool (`Built-in` for the serverless one) and the database (a dedicated pool's
+/// is named after it), BIcraft's own keys (Learn gives no sample).
+pub fn synapse_source(workspace: &str, pool: &str, database: &str) -> String {
+    format!(
+        "Synapse.Contents(){{[Name={}]}}[Data]{{[Name={}]}}[Data]{{[Name={}]}}[Data]",
+        m_literal(workspace),
+        m_literal(pool),
+        m_literal(database)
+    )
+}
+
+/// The Navigator of a database of an Azure Synapse Analytics workspace's SQL pool, as
+/// [`sql_server`]'s over [`synapse_source`]. The listing runs through the connector
+/// `opts.connectors` holds (it must handle `Synapse.Contents`).
+pub fn synapse(
+    workspace: &str,
+    pool: &str,
+    database: &str,
+    opts: &SourceOptions,
+) -> Result<Vec<NavItem>, Error> {
+    database_items(synapse_source(workspace, pool, database), false, opts)
+}
+
+/// One entry of a level of `Synapse.Contents()` above a database's tables: a workspace, a SQL
+/// pool or a database ([`synapse_level`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SynapseEntry {
+    pub name: String,
+    /// `Workspace`, `ServerlessSqlPool`, `DedicatedSqlPool` or `Database`.
+    pub kind: String,
+    /// A pool's REST status (`Online`, `Paused`…); empty for the other entries and `Built-in`.
+    pub status: String,
+}
+
+/// The entries of `Synapse.Contents()` navigated by `Name` down `path` (none: the workspaces;
+/// a workspace: its pools; a workspace and a pool: the pool's databases), as the connector
+/// `opts.connectors` holds lists them (docs/formats/synapse-workspace.md, *Navigation*). At most
+/// [`MAX_ITEMS`] entries; the paths deeper than a pool are a database's tables ([`synapse`]).
+pub fn synapse_level(path: &[&str], opts: &SourceOptions) -> Result<Vec<SynapseEntry>, Error> {
+    let mut expr = "Synapse.Contents()".to_string();
+    for name in path.iter().take(2) {
+        expr.push_str(&format!("{{[Name={}]}}[Data]", m_literal(name)));
+    }
+    let t = super::load_m_with(&format!("Table.RemoveColumns({expr}, {{\"Data\"}})"), opts)?;
+    let text = |name: &str, i: usize| -> String {
+        match t.column(name).and_then(|c| c.values.get(i)) {
+            Some(crate::CellValue::Text(s)) => s.clone(),
+            _ => String::new(),
+        }
+    };
+    Ok((0..t.row_count().min(MAX_ITEMS))
+        .map(|i| SynapseEntry {
+            name: text("Name", i),
+            kind: text("Kind", i),
+            status: text("Status", i),
+        })
+        .collect())
 }
 
 /// The source call of an Amazon Redshift database: `AmazonRedshift.Database(server, database,
@@ -1729,6 +1806,28 @@ pub fn vertica(server: &str, database: &str, opts: &SourceOptions) -> Result<(Ve
     schema_items(vertica_source(server, database), opts)
 }
 
+/// The source call of a Data Virtuality virtual database: `DataVirtuality.Database(server,
+/// database)`, the function of Power Query's Data Virtuality LDW connector (Microsoft Learn).
+pub fn datavirtuality_source(server: &str, database: &str) -> String {
+    format!(
+        "DataVirtuality.Database({}, {})",
+        m_literal(server),
+        m_literal(database)
+    )
+}
+
+/// The Navigator of a Data Virtuality virtual database (docs/formats/data-virtuality.md),
+/// navigated by `Name` and `Kind` as [`vertica`]'s: the tables and views of each schema, named
+/// `schema.table`. The listings run through the connector `opts.connectors` holds (it must
+/// handle `DataVirtuality.Database`).
+pub fn datavirtuality(
+    server: &str,
+    database: &str,
+    opts: &SourceOptions,
+) -> Result<(Vec<NavItem>, bool), Error> {
+    schema_items(datavirtuality_source(server, database), opts)
+}
+
 /// The source call of an IBM Netezza database: `Netezza.Database(server, database)`, the
 /// function of Power Query's IBM Netezza connector (Microsoft Learn).
 pub fn netezza_source(server: &str, database: &str) -> String {
@@ -1924,6 +2023,38 @@ pub fn resource_graph(source: &str, opts: &SourceOptions) -> Result<(NavItem, Ve
         },
         columns,
     ))
+}
+
+/// A calendar date as (year, month, day).
+pub type CivilDate = (i32, u8, u8);
+
+/// The source call of an Azure Cost Management scope (Learn's connector page):
+/// `AzureCostManagement.Tables(scope, scopeValue, numberOfMonths)`, with the options record
+/// `[startDate = #date(…), endDate = #date(…)]` when dates (year, month, day) are given.
+pub fn cost_management_source(
+    scope: &str,
+    value: &str,
+    months: u32,
+    dates: Option<(CivilDate, CivilDate)>,
+) -> String {
+    let mut args = vec![m_literal(scope), m_literal(value), months.to_string()];
+    if let Some((s, e)) = dates {
+        let d = |(y, m, d): CivilDate| format!("#date({y}, {m}, {d})");
+        args.push(format!("[startDate = {}, endDate = {}]", d(s), d(e)));
+    }
+    format!("AzureCostManagement.Tables({})", args.join(", "))
+}
+
+/// The query of a table of an Azure Cost Management call `source`
+/// ([`cost_management_source`]): a `Source` step, then the table picked by its navigation key
+/// (`Source{[Key="riusagedetails"]}[Data]`, as Learn's sample does), named after the table.
+pub fn cost_management_item(source: &str, name: &str, key: &str) -> String {
+    let step = m_field(name);
+    let steps = vec![
+        ("Source".to_string(), source.to_string()),
+        (step.clone(), format!("Source{{[Key={}]}}[Data]", m_literal(key))),
+    ];
+    let_text(&steps, &step)
 }
 
 /// The source call of an Azure Cosmos DB account (Power BI Desktop's Azure Cosmos DB v1
@@ -2284,9 +2415,13 @@ pub fn opensearch(source: String, opts: &SourceOptions) -> Result<(Vec<NavItem>,
 }
 
 /// The source call of an Elasticsearch cluster: `ElasticSearch.Database(url)`, Microsoft Learn's
-/// required parameter (the optional `keyColumnName` is left out: no document identifiers).
-pub fn elasticsearch_source(url: &str) -> String {
-    format!("ElasticSearch.Database({})", m_literal(url))
+/// required parameter, or `ElasticSearch.Database(url, keyColumnName)` with the column that holds
+/// each document's identifier (none: the identifiers are not read).
+pub fn elasticsearch_source(url: &str, key_column: Option<&str>) -> String {
+    match key_column {
+        Some(k) => format!("ElasticSearch.Database({}, {})", m_literal(url), m_literal(k)),
+        None => format!("ElasticSearch.Database({})", m_literal(url)),
+    }
 }
 
 /// The Navigator of an Elasticsearch cluster (docs/formats/opensearch.md, *Elasticsearch*), the
@@ -2296,6 +2431,320 @@ pub fn elasticsearch_source(url: &str) -> String {
 /// `opts.connectors` holds; the flag says it stopped at [`MAX_ITEMS`] items.
 pub fn elasticsearch(source: String, opts: &SourceOptions) -> Result<(Vec<NavItem>, bool), Error> {
     hive_llap(source, opts)
+}
+
+/// The source call of an AtScale XMLA endpoint: `AtScale.Cubes(server)`, Microsoft Learn's
+/// required parameter (docs/formats/xmla.md, *AtScale*).
+pub fn atscale_source(server: &str) -> String {
+    format!("AtScale.Cubes({})", m_literal(server))
+}
+
+/// Why a cube item does not load as it is.
+const A_CUBE: &str = "a cube's rows are its views: add its dimensions and measures with Cube.Transform \
+                      (Cube.AddAndExpandDimensionColumn, Cube.AddMeasureColumn) to load it";
+
+/// The Navigator of an AtScale XMLA endpoint (docs/formats/xmla.md, *AtScale*), the source call
+/// [`atscale_source`] writes: the cubes and perspectives of each catalog (an AtScale project),
+/// named `catalog.view`, `Kind` `Cube` or `Perspective`, each with a `Source` step, a
+/// `<catalog>_Database` step navigated by `Name` and `Kind`, then the cube and the view by `Id`
+/// (BIcraft's shape; Learn shows none and Desktop's was not compared). A cube's rows are its views,
+/// so each item carries the reason it does not load until Cube.Transform picks its columns
+/// ([`atscale_view`] writes that step). The listings run through the connector `opts.connectors`
+/// holds; the flag says it stopped at [`MAX_ITEMS`] items or [`MAX_LISTINGS`] listings.
+pub fn atscale(server: &str, opts: &SourceOptions) -> Result<(Vec<CubeItem>, bool), Error> {
+    cube_items(&atscale_source(server), None, opts)
+}
+
+/// The source call of an Analysis Services endpoint: `AnalysisServices.Databases(server)`, or
+/// `AnalysisServices.Database(server, database)` for one database (docs/formats/xmla.md, *Cubes*).
+pub fn analysis_services_source(server: &str, database: Option<&str>) -> String {
+    match database {
+        Some(db) => format!(
+            "AnalysisServices.Database({}, {})",
+            m_literal(server),
+            m_literal(db)
+        ),
+        None => format!("AnalysisServices.Databases({})", m_literal(server)),
+    }
+}
+
+/// The Navigator of an Analysis Services endpoint (docs/formats/xmla.md, *Cubes*), the source call
+/// [`analysis_services_source`] writes: the cubes and perspectives of each database (of
+/// `database` alone when given), named `database.view`, as [`atscale`]'s, each carrying the reason
+/// it does not load until Cube.Transform picks its columns ([`analysis_services_view`]). With a
+/// database the cubes are the source's own rows (`Source{[Id=…]}[Data]`), without one each
+/// database is a `<database>_Database` step navigated by `Name` and `Kind`.
+pub fn analysis_services(
+    server: &str,
+    database: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<(Vec<CubeItem>, bool), Error> {
+    cube_items(&analysis_services_source(server, database), database, opts)
+}
+
+/// An item of a cube Navigator ([`atscale`], [`analysis_services`]) and the names that reach it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CubeItem {
+    pub item: NavItem,
+    /// The database (an AtScale catalog), the cube, and the view: the cube itself or one of its
+    /// perspectives.
+    pub database: String,
+    pub cube: String,
+    pub view: String,
+}
+
+/// The steps reaching the view `view` (of kind `Cube` or `Perspective`) of the cube `cube` in the
+/// database `catalog` under `source` (its own rows when `database` names it).
+fn cube_steps(
+    source: &str,
+    database: Option<&str>,
+    catalog: &str,
+    cube: &str,
+    view: &str,
+    kind: &str,
+) -> Vec<(String, String)> {
+    let by_id = |of: &str, id: &str| format!("{of}{{[Id={}]}}[Data]", m_literal(id));
+    let mut steps = vec![("Source".to_string(), source.to_string())];
+    let catalog_step = if database.is_some() {
+        "Source".to_string()
+    } else {
+        let step = m_field(&format!("{catalog}_Database"));
+        steps.push((step.clone(), nav_step("Source", catalog, "Database")));
+        step
+    };
+    let cube_step = m_field(&format!("{cube}_Cube"));
+    steps.push((cube_step.clone(), by_id(&catalog_step, cube)));
+    // the cube's own view is a step of its own name and kind
+    let view_step = m_field(&format!("{view}_{kind}"));
+    if view_step != cube_step {
+        steps.push((view_step, by_id(&cube_step, view)));
+    } else if let Some(last) = steps.last_mut() {
+        last.1 = by_id(&last.1, view);
+    }
+    steps
+}
+
+/// The cubes and perspectives under `source`: each of its databases' (`Kind` `Database`), or its
+/// own when it is the one database `database` names.
+fn cube_items(
+    source: &str,
+    database: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<(Vec<CubeItem>, bool), Error> {
+    let by_id = |of: &str, id: &str| format!("{of}{{[Id={}]}}[Data]", m_literal(id));
+    // each database: its name and its expression
+    let databases: Vec<(String, String)> = match database {
+        Some(db) => vec![(db.to_string(), source.to_string())],
+        None => nav_rows(source, opts)?
+            .into_iter()
+            .filter(|(_, k)| k == "Database")
+            .map(|(catalog, _)| {
+                let expr = nav_step(source, &catalog, "Database");
+                (catalog, expr)
+            })
+            .collect(),
+    };
+    let mut listings = 1usize;
+    let mut out = Vec::new();
+    for (catalog, catalog_expr) in databases {
+        for (cube, _) in nav_rows(&catalog_expr, opts)?.iter().filter(|(_, k)| k == "Cube") {
+            listings += 2;
+            if listings > MAX_LISTINGS {
+                return Ok((out, true));
+            }
+            for (view, kind) in nav_rows(&by_id(&catalog_expr, cube), opts)? {
+                if out.len() >= MAX_ITEMS {
+                    return Ok((out, true));
+                }
+                let steps = cube_steps(source, database, &catalog, cube, &view, &kind);
+                let last = steps.last().map(|(n, _)| n.clone()).unwrap_or_default();
+                out.push(CubeItem {
+                    item: NavItem {
+                        name: format!("{catalog}.{view}"),
+                        kind,
+                        m: let_text(&steps, &last),
+                        hidden: false,
+                        error: Some(A_CUBE.to_string()),
+                    },
+                    database: catalog.clone(),
+                    cube: cube.clone(),
+                    view,
+                });
+            }
+        }
+    }
+    Ok((out, false))
+}
+
+/// A view of a cube chosen in the Navigator ([`atscale_view`], [`analysis_services_view`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CubeView {
+    /// `Cube` (the cube itself) or `Perspective`.
+    pub kind: String,
+    /// What the cube holds, read from the source.
+    pub fields: crate::connect::CubeFields,
+    /// The query: the steps reaching the view, then a `Cube.Transform` step adding the chosen
+    /// levels and measures (none chosen: the steps alone).
+    pub m: String,
+    /// Why the query does not load: no field chosen.
+    pub error: Option<String>,
+}
+
+/// Most fields one view may add (the evaluator's cap on a cube view's columns).
+const MAX_VIEW_FIELDS: usize = 256;
+
+/// The view of the cube `cube` (or its perspective `view`) of the AtScale catalog `catalog` with
+/// the levels and measures `chosen` (unique names): see [`cube_view`].
+pub fn atscale_view(
+    server: &str,
+    catalog: &str,
+    cube: &str,
+    view: &str,
+    chosen: &[String],
+    opts: &SourceOptions,
+) -> Result<CubeView, Error> {
+    cube_view(&atscale_source(server), None, catalog, cube, view, chosen, opts)
+}
+
+/// The view of the cube `cube` (or its perspective `view`) of the database `catalog` of an
+/// Analysis Services endpoint (the Navigator of `database` alone when given, which must then be
+/// `catalog`) with the levels and measures `chosen`: see [`cube_view`].
+pub fn analysis_services_view(
+    server: &str,
+    database: Option<&str>,
+    catalog: &str,
+    cube: &str,
+    view: &str,
+    chosen: &[String],
+    opts: &SourceOptions,
+) -> Result<CubeView, Error> {
+    if database.is_some_and(|d| d != catalog) {
+        return Err(Error::UnsupportedSource(format!(
+            "the view's database `{}` is not the database `{}` the Navigator lists",
+            clip_name(catalog),
+            clip_name(database.unwrap_or_default())
+        )));
+    }
+    let source = analysis_services_source(server, database);
+    cube_view(&source, database, catalog, cube, view, chosen, opts)
+}
+
+/// At most 80 characters of a name, for a message.
+fn clip_name(s: &str) -> String {
+    let mut out: String = s.chars().take(80).collect();
+    if s.chars().nth(80).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// The fields of a cube's view, read through the connector `opts.connectors` holds, and the
+/// query of the view of the levels and measures `chosen` (unique names, each a level or a
+/// measure of the cube, in any order): the navigation steps, then `#"Added Items" =
+/// Cube.Transform(view, {…})` with one `Cube.AddAndExpandDimensionColumn` per dimension (its
+/// chosen levels in the cube's order, each column named `<dimension>.<level>` by their captions)
+/// then one `Cube.AddMeasureColumn` per measure (named by its caption), in the cube's order;
+/// column names made unique with ` (2)`, ` (3)`…. BIcraft's shape (docs/formats/xmla.md,
+/// *Navigator*); Desktop's was not compared. Two levels of one hierarchy are written as chosen:
+/// the connector refuses that view when it runs.
+fn cube_view(
+    source: &str,
+    database: Option<&str>,
+    catalog: &str,
+    cube: &str,
+    view: &str,
+    chosen: &[String],
+    opts: &SourceOptions,
+) -> Result<CubeView, Error> {
+    if chosen.len() > MAX_VIEW_FIELDS {
+        return Err(Error::LimitExceeded(format!(
+            "a cube view of more than {MAX_VIEW_FIELDS} fields"
+        )));
+    }
+    let kind = if view == cube { "Cube" } else { "Perspective" };
+    let mut steps = cube_steps(source, database, catalog, cube, view, kind);
+    let last = steps.last().map(|(n, _)| n.clone()).unwrap_or_default();
+    let fields = super::cube_fields(&let_text(&steps, &last), opts)?;
+    let known = |name: &str| {
+        fields
+            .dimensions
+            .iter()
+            .flat_map(|d| &d.hierarchies)
+            .flat_map(|h| &h.levels)
+            .any(|(n, _)| n == name)
+            || fields.measures.iter().any(|m| m.name == name)
+    };
+    if let Some(bad) = chosen.iter().find(|c| !known(c)) {
+        return Err(Error::Evaluation {
+            reason: "Expression.Error".into(),
+            message: format!(
+                "the cube `{}` has no level or measure `{}`",
+                clip_name(view),
+                clip_name(bad)
+            ),
+        });
+    }
+    if chosen.is_empty() {
+        return Ok(CubeView {
+            kind: kind.into(),
+            m: let_text(&steps, &last),
+            fields,
+            error: Some(A_CUBE.to_string()),
+        });
+    }
+    let mut used: Vec<String> = Vec::new();
+    let mut unique = |name: String| {
+        let base = if name.trim().is_empty() {
+            "Column".to_string()
+        } else {
+            name
+        };
+        let name = std::iter::once(base.clone())
+            .chain((2..=MAX_VIEW_FIELDS + 1).map(|i| format!("{base} ({i})")))
+            .find(|n| !used.contains(n))
+            .unwrap_or(base);
+        used.push(name.clone());
+        name
+    };
+    let mut parts = Vec::new();
+    for d in &fields.dimensions {
+        let mut levels = Vec::new();
+        let mut names = Vec::new();
+        for (level, caption) in d.hierarchies.iter().flat_map(|h| &h.levels) {
+            if chosen.contains(level) && !levels.contains(&m_literal(level)) {
+                levels.push(m_literal(level));
+                names.push(m_literal(&unique(format!("{}.{caption}", d.caption))));
+            }
+        }
+        if !levels.is_empty() {
+            parts.push(format!(
+                "{{Cube.AddAndExpandDimensionColumn, {}, {{{}}}, {{{}}}}}",
+                m_literal(&d.name),
+                levels.join(", "),
+                names.join(", ")
+            ));
+        }
+    }
+    for m in &fields.measures {
+        if chosen.contains(&m.name) {
+            parts.push(format!(
+                "{{Cube.AddMeasureColumn, {}, {}}}",
+                m_literal(&unique(m.caption.clone())),
+                m_literal(&m.name)
+            ));
+        }
+    }
+    let step = m_field("Added Items");
+    steps.push((
+        step.clone(),
+        format!("Cube.Transform({last}, {{{}}})", parts.join(", ")),
+    ));
+    Ok(CubeView {
+        kind: kind.into(),
+        m: let_text(&steps, &step),
+        fields,
+        error: None,
+    })
 }
 
 /// Most listings (one statement each) a Snowflake or Databricks Navigator runs.
@@ -2362,6 +2811,69 @@ pub fn bigquery(
     opts: &SourceOptions,
 ) -> Result<(Vec<NavItem>, bool), Error> {
     catalog_items(bigquery_source(billing_project), project, None, opts)
+}
+
+/// The advanced options of `GoogleBigQueryAad.Database` (Microsoft Learn, *Google BigQuery
+/// (Microsoft Entra ID)*): each written into its options record only when given.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BigQueryAadOptions {
+    /// `BYOID_AudienceUri`: the Google workforce pool provider's audience.
+    pub audience: Option<String>,
+    /// `UseStorageApi`.
+    pub use_storage_api: Option<bool>,
+    /// `ConnectionTimeout` and `CommandTimeout`, in seconds.
+    pub connection_timeout: Option<u32>,
+    pub command_timeout: Option<u32>,
+}
+
+/// An M `#duration` of `secs` seconds.
+fn m_duration(secs: u32) -> String {
+    let (d, rest) = (secs / 86_400, secs % 86_400);
+    format!(
+        "#duration({d}, {}, {}, {})",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// The source call of Google BigQuery signed in with Microsoft Entra ID:
+/// `GoogleBigQueryAad.Database(billingProject)` (Microsoft Learn, *Google BigQuery (Microsoft
+/// Entra ID)*), with an options record of the options given (`BYOID_AudienceUri`,
+/// `UseStorageApi`, `ConnectionTimeout`, `CommandTimeout`).
+pub fn bigquery_aad_source(billing_project: &str, o: &BigQueryAadOptions) -> String {
+    let mut fields = Vec::new();
+    if let Some(a) = &o.audience {
+        fields.push(format!("BYOID_AudienceUri={}", m_literal(a)));
+    }
+    if let Some(u) = o.use_storage_api {
+        fields.push(format!("UseStorageApi={u}"));
+    }
+    if let Some(t) = o.connection_timeout {
+        fields.push(format!("ConnectionTimeout={}", m_duration(t)));
+    }
+    if let Some(t) = o.command_timeout {
+        fields.push(format!("CommandTimeout={}", m_duration(t)));
+    }
+    if fields.is_empty() {
+        format!("GoogleBigQueryAad.Database({})", m_literal(billing_project))
+    } else {
+        format!(
+            "GoogleBigQueryAad.Database({}, [{}])",
+            m_literal(billing_project),
+            fields.join(", ")
+        )
+    }
+}
+
+/// [`bigquery`]'s Navigator over `GoogleBigQueryAad.Database` (the connector must handle it).
+pub fn bigquery_aad(
+    billing_project: &str,
+    options: &BigQueryAadOptions,
+    project: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<(Vec<NavItem>, bool), Error> {
+    catalog_items(bigquery_aad_source(billing_project, options), project, None, opts)
 }
 
 /// The source call of Salesforce Objects (`Salesforce.Data`) or Salesforce Reports
@@ -2891,6 +3403,26 @@ pub fn google_analytics_query(
     let_text(&steps, &last)
 }
 
+/// The query of a Smartsheet item (docs/formats/smartsheet.md): `SmartsheetGlobal.Contents(region)`,
+/// then one step per navigation level, each `previous{[Id="…"]}[Data]` and named after its item
+/// (`path`: names and ids from the root; a name already used by a step gets its id).
+pub fn smartsheet_query(region: &str, path: &[(String, String)]) -> String {
+    let mut steps = vec![(
+        "Source".to_string(),
+        format!("SmartsheetGlobal.Contents({})", m_literal(region)),
+    )];
+    let mut last = "Source".to_string();
+    for (name, id) in path {
+        let mut step = m_field(if name.is_empty() { id } else { name });
+        if steps.iter().any(|(s, _)| *s == step) {
+            step = m_field(&format!("{name} ({id})"));
+        }
+        steps.push((step.clone(), format!("{last}{{[Id={}]}}[Data]", m_literal(id))));
+        last = step;
+    }
+    let_text(&steps, &last)
+}
+
 /// The Navigator of a Google Sheets spreadsheet (Get data › Google Sheets): the spreadsheet
 /// exported as a workbook and listed as an Excel workbook is, each item
 /// `GoogleSheets.Contents(url){[Item, Kind]}[Data]` (headers promoted, types detected). The
@@ -3170,6 +3702,93 @@ pub fn intune(url: &str, max_history_days: Option<u32>, opts: &SourceOptions) ->
     web_services(intune_source(url, max_history_days), opts)
 }
 
+/// The source call of Cognite Data Fusion (OData): `Cognite.Contents(project)`, with the CDF API
+/// URL `environment` when given (docs/formats/cognite.md).
+pub fn cognite_source(project: &str, environment: Option<&str>) -> String {
+    match environment {
+        Some(e) => format!("Cognite.Contents({}, {})", m_literal(project), m_literal(e)),
+        None => format!("Cognite.Contents({})", m_literal(project)),
+    }
+}
+
+/// The Navigator of a Cognite Data Fusion OData service (docs/formats/cognite.md): its entity
+/// sets, each with the query `Source = Cognite.Contents(…)` and a step named `<set>_table`,
+/// `Source{[Name=…,Signature="table"]}[Data]`. The listing runs through the connector
+/// `opts.connectors` holds (it must handle `Cognite.Contents`).
+pub fn cognite(
+    project: &str,
+    environment: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<Vec<NavItem>, Error> {
+    web_services(cognite_source(project, environment), opts)
+}
+
+/// The source call of Microsoft Outlook Calendar: `MicrosoftGraphCalendar.Contents()`, with an
+/// options record naming what differs from Learn's defaults (`HierarchicalNavigation = false`,
+/// `ColumnView = "All"`; docs/formats/outlook.md).
+pub fn outlook_calendar_source(hierarchical: bool, all_columns: bool) -> String {
+    let mut fields = Vec::new();
+    if !hierarchical {
+        fields.push("HierarchicalNavigation = false");
+    }
+    if all_columns {
+        fields.push("ColumnView = \"All\"");
+    }
+    if fields.is_empty() {
+        "MicrosoftGraphCalendar.Contents()".to_string()
+    } else {
+        format!("MicrosoftGraphCalendar.Contents([{}])", fields.join(", "))
+    }
+}
+
+/// The Navigator of Microsoft Outlook Calendar (docs/formats/outlook.md): with `hierarchical`,
+/// the signed-in user's calendars, each with the query `Source = MicrosoftGraphCalendar.
+/// Contents(…)` and a step named by the calendar, `Source{[Name=…]}[Data]` (its events), the
+/// listing run through the connector `opts.connectors` holds; without it, one item, `Events`,
+/// whose query is the call itself (nothing is read here).
+pub fn outlook_calendar(
+    hierarchical: bool,
+    all_columns: bool,
+    opts: &SourceOptions,
+) -> Result<Vec<NavItem>, Error> {
+    let source = outlook_calendar_source(hierarchical, all_columns);
+    if !hierarchical {
+        return Ok(vec![NavItem {
+            name: "Events".into(),
+            kind: "Table".into(),
+            m: let_text(&[("Source".to_string(), source)], "Source"),
+            hidden: false,
+            error: None,
+        }]);
+    }
+    let t = super::load_m_with(&format!("Table.SelectColumns({source}, {{\"Name\"}})"), opts)?;
+    let mut out = Vec::new();
+    for i in 0..t.row_count().min(MAX_ITEMS) {
+        let Some(crate::CellValue::Text(name)) = t.column("Name").and_then(|c| c.values.get(i)) else {
+            continue;
+        };
+        let step = match m_field(name) {
+            s if s == "Source" => m_field(&format!("{name}_Calendar")),
+            s => s,
+        };
+        let steps = vec![
+            ("Source".to_string(), source.clone()),
+            (
+                step.clone(),
+                format!("Source{{[Name={}]}}[Data]", m_literal(name)),
+            ),
+        ];
+        out.push(NavItem {
+            name: name.clone(),
+            kind: "Table".into(),
+            m: let_text(&steps, &step),
+            hidden: false,
+            error: None,
+        });
+    }
+    Ok(out)
+}
+
 /// The web services the navigation table `source` lists, each a `<service>_table` step.
 fn web_services(source: String, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
     let t = super::load_m_with(&format!("Table.SelectColumns({source}, {{\"Name\"}})"), opts)?;
@@ -3204,7 +3823,7 @@ fn nav_expr(steps: &[(String, String)]) -> String {
 }
 
 /// The Navigator of an OData feed (docs/formats/odata.md, *Navigation*): the service's entity
-/// sets, each with the query `Source = OData.Feed(…)`, then the
+/// sets (not its singletons and function imports), each with the query `Source = OData.Feed(…)`, then the
 /// `{[Name = …, Signature = "table"]}[Data]` step named `name_table`; a feed that is an entity
 /// set itself is one item whose query is the source call. The listing runs through the connector
 /// `opts.connectors` holds (it must handle `OData.Feed`); nothing is previewed here.
@@ -3236,8 +3855,12 @@ pub fn odata(url: &str, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
             error: None,
         }]);
     }
+    // the tables: a singleton (a record) and a function import (a function) are reached in M
     let listing = super::load_m_with(
-        &format!("Table.SelectColumns({source}, {{\"Name\", \"Signature\", \"Kind\"}})"),
+        &format!(
+            "Table.SelectRows(Table.SelectColumns({source}, {{\"Name\", \"Signature\", \"Kind\"}}), \
+             each [Signature] = \"table\")"
+        ),
         opts,
     )?;
     let text = |name: &str, i: usize| -> String {

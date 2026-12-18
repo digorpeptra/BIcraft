@@ -153,7 +153,8 @@ BIcraft wrote in French may differ from Desktop's.
 
 ## Collation
 
-The linguistic collation of `bicraft-vertipaq` (`Collation::for_culture`) has a `Tailoring`
+The linguistic collation of `bicraft-collation` (`Collation::for_culture`, re-exported by
+`bicraft-vertipaq`) has a `Tailoring`
 per language whose alphabet orders letters on their own: es (ñ), sv/fi (å ä ö after z, ü with y,
 w with v), da (æ ø å after z, `aa` = å), nb/nn, pl, cs, sk (ch after h, č ř š ž), tr (ç ğ ı ö ş
 ü; `I` is dotless), ro, hu (cs dz dzs gy ly ny sz ty zs, ö ü), lt (y after i), lv, et (z after
@@ -166,6 +167,17 @@ probe words in each of 59 model cultures: **58 of 59 cultures in the same order,
 adjacent pairs (99.94 %)**. Pairs that differ only at the third level (`æ`/`ae`, `ß`/`ss`) are
 ties the query does not settle and are not counted (the `H$` order of `tests/system.rs` settles
 them). Left: vi-VN (no tailoring).
+
+The default collation (en-US and every culture without a tailoring) is also DAX's text order and
+the order Power BI Desktop 2.161.732.0 gave a stored column once it had loaded it (2026-12-17,
+[export-data.md](export-data.md#a-stored-text-columns-own-sort-desktop-21617320)); a tailoring
+and French accents change it only where their rules say: of the 1,382 texts of that run in
+Desktop's order, each tailored culture moves the letters its rules name (Swedish `ä` after `z`,
+Icelandic `é` after `e`, Turkish `ı` before `i`, Czech and Slovak diaeresis and dot before the
+acute…) and French cultures compare accents from the end, and leave the rest in that order. The
+59 cultures' agreement above is unchanged by the 2026-12-17 weights. Left: a tailoring matches
+precomposed letters only, so a decomposed `a` + U+0308 in sv-SE sorts as `a` with a diaeresis,
+not as `ä` after `z`; Desktop was not asked.
 
 ## Visuals: which culture
 

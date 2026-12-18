@@ -1,0 +1,1 @@
+WITH p AS (SELECT a, b FROM t), q (k) AS MATERIALIZED (SELECT a FROM p WHERE a > (SELECT min(a) FROM u)) SELECT * FROM q

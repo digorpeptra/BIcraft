@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::connect::{
     AggFn, Arg, CmpOp, ConnectError, ConnectErrorKind, Connector, Connectors, Grouping, Literal, NativeQuery,
-    NavEntry, Pred, RemoteColumn, RemoteQuery, RemoteRows, RemoteType, RemoteValue, Source,
+    NavEntry, Pred, RemoteColumn, RemoteQuery, RemoteRows, RemoteType, RemoteValue, Source, UpperKey,
 };
 use CellValue::{Bool, Decimal, Int, Null, Real, Text};
 
@@ -205,8 +205,28 @@ impl Source for FakeSource {
     }
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
         self.log.lock().unwrap().queries.push(q.clone());
-        let base = self.table(&q.table)?.clone();
-        let mut t = base.clone();
+        let mut t = self.table(&q.table)?.clone();
+        // like SQL's UNION ALL: each branch's rows where its filter holds, its columns
+        if !q.union.is_empty() {
+            let mut rows = Vec::new();
+            for b in &q.union {
+                let bt = self.table(&b.table)?.clone();
+                let idx: Vec<usize> = b
+                    .columns
+                    .iter()
+                    .map(|n| bt.columns.iter().position(|c| c.name == *n).unwrap())
+                    .collect();
+                for r in bt
+                    .rows
+                    .iter()
+                    .filter(|r| b.filter.iter().all(|p| holds(p, &bt.columns, r)))
+                {
+                    rows.push(idx.iter().map(|&i| r[i].clone()).collect());
+                }
+                t.columns = idx.iter().map(|&i| bt.columns[i].clone()).collect();
+            }
+            t.rows = rows;
+        }
         if !q.joins.is_empty() {
             // like SQL: the table's selected columns, then each LEFT JOIN's
             if let Some(names) = &q.columns {
@@ -232,8 +252,15 @@ impl Source for FakeSource {
                         .filter(|x| j.filter.iter().all(|p| holds(p, &right.columns, x)))
                         .filter(|x| {
                             j.keys.iter().all(|k| {
-                                let a = &r[at(&t.columns, &k.left)];
-                                let b = &x[at(&right.columns, &k.right)];
+                                // an upper-cased key: `UPPER([RTRIM(]key[)])` of both sides
+                                let cased = |v: &RemoteValue| match (v, k.upper) {
+                                    (RemoteValue::Text(s), Some(u)) => RemoteValue::Text(
+                                        if u.trim_end { s.trim_end_matches(' ') } else { s }.to_uppercase(),
+                                    ),
+                                    _ => v.clone(),
+                                };
+                                let a = &cased(&r[at(&t.columns, &k.left)]);
+                                let b = &cased(&x[at(&right.columns, &k.right)]);
                                 *a != RemoteValue::Null
                                     && number(a).zip(number(b)).map_or(a == b, |(a, b)| a == b)
                             })
@@ -395,6 +422,12 @@ impl Source for FakeSource {
         true
     }
     fn folds_join(&self) -> bool {
+        true
+    }
+    fn folds_upper_key(&self) -> bool {
+        true
+    }
+    fn folds_union(&self) -> bool {
         true
     }
     /// A database's node runs a native query, which names one of its tables of `sales`.
@@ -856,6 +889,8 @@ fn filters_that_do_not_fold_run_locally() {
         "Table.SelectRows($T, each [status] < \"p\")",
         "Table.SelectRows($T, each [label] = \"a\")",
         "Table.SelectRows($T, each [at] = null or [id] = 1)",
+        // a datetime literal, for a source that does not compare them (`Source::folds_datetime`)
+        "Table.SelectRows($T, each [at] >= #datetime(2026, 1, 5, 0, 0, 0))",
         "Table.SelectRows($T, each [ratio] = 0.5)",
         "Table.SelectRows($T, each Text.StartsWith([status] ?? \"\", \"o\"))",
         "Table.SelectRows(Table.FirstN($T, 2), each [id] = 2)",
@@ -1437,6 +1472,134 @@ fn left_joins_of_one_connection_fold_with_m_semantics() {
     assert_eq!(t.row_count(), 3);
 }
 
+/// Regions of the customers by a code spelt in capitals, one with trailing spaces (`North`
+/// and `South ` match `NORTH` and `south  ` upper-cased, trailing spaces dropped), and a null.
+fn regions() -> FakeTable {
+    use RemoteValue as R;
+    FakeTable {
+        name: "regions",
+        kind: "Table",
+        columns: vec![col("rcode", RemoteType::Text), col("rname", RemoteType::Text)],
+        rows: vec![
+            vec![R::Text("NORTH".into()), R::Text("Upper".into())],
+            vec![R::Text("south  ".into()), R::Text("Lower".into())],
+            vec![R::Null, R::Text("None".into())],
+        ],
+    }
+}
+
+/// [`fake`] over the customers and their [`regions`], storing text as a model does or not.
+fn fake_regions(stored_text: bool) -> (SourceOptions, Arc<Mutex<Log>>) {
+    let (mut opts, log) = fake(None);
+    let mut connectors = Connectors::new();
+    connectors.push(Arc::new(Fake {
+        tables: vec![customers(), regions()],
+        log: Arc::clone(&log),
+        fail_with: None,
+        by_column: false,
+    }));
+    opts.connectors = connectors;
+    opts.stored_text = stored_text;
+    (opts, log)
+}
+
+/// The customers joined to their regions on `Text.Upper(Text.TrimEnd(key, " "))` of both keys
+/// (`trim`, else `Text.Upper(key)`), then `after` over `Joined`; with `buffer`, both tables read
+/// here first.
+fn upper_joined(after: &str, trim: bool, buffer: bool) -> String {
+    let wrap = |t: &str| {
+        if buffer {
+            format!("Table.Buffer({t})")
+        } else {
+            t.to_string()
+        }
+    };
+    let key = |c: &str| {
+        if trim {
+            format!("Text.Upper(Text.TrimEnd([{c}], \" \"))")
+        } else {
+            format!("Text.Upper([{c}])")
+        }
+    };
+    template(
+        "customers",
+        &format!(
+            "R = Table.SelectRows(Schema, each [Name] = \"regions\"){{0}}[Data],\n    \
+             CU = Table.AddColumn({c}, \"k\", each {lk}),\n    \
+             RU = Table.AddColumn(Table.SelectRows({r}, each [rcode] <> null), \"k\", each {rk}),\n    \
+             Nested = Table.NestedJoin(CU, {{\"k\"}}, RU, {{\"k\"}}, \"r\", JoinKind.LeftOuter),\n    \
+             Joined = Table.ExpandTableColumn(Nested, \"r\", {{\"rname\"}}),\n    \
+             Result = {after}",
+            c = wrap("TableSource"),
+            r = wrap("R"),
+            lk = key("region"),
+            rk = key("rcode"),
+        ),
+    )
+}
+
+/// For stored text, a join on keys `Table.AddColumn` upper-cases on both sides folds into one
+/// query whose key pair is upper-cased ([`UpperKey`]), with the rows of the local evaluation:
+/// read whole (the added key computed here, in its place among the columns) or grouped (the key
+/// dropped). Without stored text, or with only one side upper-cased, nothing is joined at the
+/// source and the rows are the same.
+#[test]
+fn joins_on_upper_cased_text_keys_fold_for_stored_text() {
+    for (after, trim) in [
+        ("Joined", true),
+        ("Joined", false),
+        (
+            "Table.Group(Joined, {\"rname\"}, {{\"n\", each Table.RowCount(_)}, {\"s\", each List.Sum([cid])}})",
+            true,
+        ),
+    ] {
+        let (opts, log) = fake_regions(true);
+        let folded = load_m_with(&upper_joined(after, trim, false), &opts).unwrap();
+        let queries = log.lock().unwrap().queries.clone();
+        let local = load_m_with(&upper_joined(after, trim, true), &opts).unwrap();
+        assert_eq!(rows_by_value(&folded), rows_by_value(&local), "{after}");
+        assert_eq!(folded.columns().len(), local.columns().len(), "{after}");
+        assert_eq!(queries.len(), 1, "{after}: {queries:?}");
+        let key = queries[0].joins.first().and_then(|j| j.keys.first()).cloned();
+        let key = key.unwrap_or_else(|| panic!("{after}: not joined at the source: {queries:?}"));
+        assert_eq!((key.left.as_str(), key.right.as_str()), ("region", "rcode"));
+        assert_eq!(key.upper, Some(UpperKey { trim_end: trim }), "{after}");
+    }
+    // North twice under `NORTH`, South only once its trailing spaces are dropped
+    let (opts, _) = fake_regions(true);
+    let t = load_m_with(&upper_joined("Joined", true, false), &opts).unwrap();
+    let names: Vec<String> = rows_by_value(&t)
+        .into_iter()
+        .filter_map(|r| r.last().cloned())
+        .collect();
+    assert_eq!(
+        names.iter().filter(|n| n.contains("Upper")).count(),
+        2,
+        "{names:?}"
+    );
+    assert_eq!(
+        names.iter().filter(|n| n.contains("Lower")).count(),
+        1,
+        "{names:?}"
+    );
+    let one_side = upper_joined("Joined", true, false).replace(
+        "RU = Table.AddColumn(Table.SelectRows(R, each [rcode] <> null), \"k\", each Text.Upper(Text.TrimEnd([rcode], \" \")))",
+        "RU = Table.AddColumn(Table.SelectRows(R, each [rcode] <> null), \"k\", each [rcode])",
+    );
+    for (m, stored) in [(upper_joined("Joined", true, false), false), (one_side, true)] {
+        let (opts, log) = fake_regions(stored);
+        let got = load_m_with(&m, &opts).unwrap();
+        let local = m.replace(
+            "CU = Table.AddColumn(TableSource",
+            "CU = Table.AddColumn(Table.Buffer(TableSource)",
+        );
+        let local = load_m_with(&local, &opts).unwrap();
+        assert_eq!(rows_by_value(&got), rows_by_value(&local), "{m}");
+        let queries = log.lock().unwrap().queries.clone();
+        assert!(queries.iter().all(|q| q.joins.is_empty()), "{m}: {queries:?}");
+    }
+}
+
 #[test]
 fn joins_that_do_not_fold_run_locally() {
     // another connection; null right keys kept; a nested join never expanded
@@ -1465,6 +1628,88 @@ fn joins_that_do_not_fold_run_locally() {
         } else {
             assert_eq!(rows_by_value(&got), vec![vec!["3".to_string()]], "{m}");
         }
+    }
+}
+
+/// Orders combined from two tables of the connection (`orders` up to id 2 and its view
+/// `v_orders` from id 2, so order 2 twice), the second of a connector call with `args`; `after`
+/// over `Combined`; with `buffer`, every table read here first.
+fn combined(args: &str, parts: [&str; 2], after: &str, buffer: bool) -> String {
+    let wrap = |t: String| if buffer { format!("Table.Buffer({t})") } else { t };
+    let first = wrap(parts[0].replace("{t}", "TableSource"));
+    let second = wrap(parts[1].replace("{t}", "V"));
+    template(
+        "orders",
+        &format!(
+            "Source2 = Fake.Catalogs({args}),\n    \
+             V = Table.SelectRows(Source2{{[Name = Cat, Kind = \"Database\"]}}[Data]{{[Name = Sch, Kind = \"Schema\"]}}[Data], each [Name] = \"v_orders\"){{0}}[Data],\n    \
+             Combined = Table.Combine({{{first}, {second}}}),\n    \
+             Result = {after}"
+        ),
+    )
+}
+
+const PARTS: [&str; 2] = [
+    "Table.SelectRows({t}, each [id] <= 2)",
+    "Table.SelectRows({t}, each [id] >= 2)",
+];
+
+#[test]
+fn combined_tables_of_one_connection_fold_into_a_union_all() {
+    for after in [
+        "Combined",
+        "Table.SelectColumns(Combined, {\"id\", \"amount\"})",
+        "Table.Group(Table.SelectRows(Combined, each [id] <> 3), {\"status\"}, {{\"n\", each Table.RowCount(_)}, {\"s\", each List.Sum([amount])}})",
+    ] {
+        let (opts, log) = fake(None);
+        let folded = load_m_with(&combined(SAME, PARTS, after, false), &opts).unwrap();
+        let queries = log.lock().unwrap().queries.clone();
+        let local = load_m_with(&combined(SAME, PARTS, after, true), &opts).unwrap();
+        assert_eq!(rows_by_value(&folded), rows_by_value(&local), "{after}");
+        // the order present in both tables is counted twice, as Table.Combine does
+        assert!(local.row_count() >= 2, "{after}");
+        assert_eq!(queries.len(), 1, "{after}: {queries:?}");
+        let u = &queries[0].union;
+        assert_eq!(u.len(), 2, "{after}");
+        assert_eq!(u[1].table.last().map(String::as_str), Some("v_orders"));
+        // each branch keeps its own filter; a later one goes into both, the selection too
+        assert!(u.iter().all(|b| !b.filter.is_empty()), "{after}");
+        if after.contains("<> 3") {
+            assert!(u.iter().all(|b| b.filter.len() == 2), "{u:?}");
+            assert!(queries[0].filter.is_empty());
+        }
+        if after.starts_with("Table.SelectColumns") {
+            assert!(u.iter().all(|b| b.columns == ["id", "amount"]), "{u:?}");
+        }
+    }
+}
+
+#[test]
+fn combines_that_do_not_fold_run_locally() {
+    let other = "\"host2\", \"/sql/1.0/warehouses/abc\", [Catalog = null, Implementation = \"2.0\"]";
+    // another connection; columns in another order; a table limited first
+    let cases = [
+        (other, PARTS),
+        (
+            SAME,
+            [
+                "Table.SelectColumns({t}, {\"id\", \"amount\"})",
+                "Table.SelectColumns({t}, {\"amount\", \"id\"})",
+            ],
+        ),
+        (SAME, ["Table.FirstN({t}, 1)", "{t}"]),
+    ];
+    for (args, parts) in cases {
+        let (opts, log) = fake(None);
+        let got = load_m_with(&combined(args, parts, "Combined", false), &opts).unwrap();
+        let queries = log.lock().unwrap().queries.clone();
+        assert!(
+            queries.iter().all(|q| q.union.is_empty()),
+            "{parts:?}: {queries:?}"
+        );
+        let (opts, _) = fake(None);
+        let local = load_m_with(&combined(args, parts, "Combined", true), &opts).unwrap();
+        assert_eq!(rows_by_value(&got), rows_by_value(&local), "{parts:?}");
     }
 }
 

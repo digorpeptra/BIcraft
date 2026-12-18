@@ -81,22 +81,26 @@ pub(crate) fn forget_confirmation(s: &mut Session) {
 
 /// The kinds a privacy level is kept under (`source.privacy`'s `kind`): every kind a data
 /// source's level can be set for. `odata` and `sharepoint` are `web`, `folder` is `file`.
-pub const PRIVACY_KINDS: [&str; 37] = [
+pub const PRIVACY_KINDS: [&str; 42] = [
     "web",
     "sqlserver",
     "postgresql",
     "mysql",
     "mariadb",
     "vertica",
+    "datavirtuality",
     "db2",
     "informix",
     "saphana",
     "clickhouse",
     "kusto",
     "analysisservices",
+    "atscale",
     "azurestorage",
     "cosmosdb",
     "resourcegraph",
+    "costmanagement",
+    "synapse",
     "activedirectory",
     "amazons3",
     "amazonathena",
@@ -108,6 +112,7 @@ pub const PRIVACY_KINDS: [&str; 37] = [
     "bigquery",
     "googlesheets",
     "googleanalytics",
+    "smartsheet",
     "salesforce",
     "starburst",
     "opensearch",
@@ -403,6 +408,9 @@ fn source_of(function: &str, role: &str, value: &str) -> Option<(&'static str, S
         }
         "server" if function == "MariaDB.Contents" => Some(("mariadb", value.to_string())),
         "server" if function == "Vertica.Database" => Some(("vertica", value.to_string())),
+        "server" if function == bicraft_postgres::DATAVIRTUALITY_FUNCTION => {
+            Some(("datavirtuality", value.to_string()))
+        }
         "server" if function.starts_with("DB2.") => Some(("db2", value.to_string())),
         "server" if function.starts_with("Informix.") => Some(("informix", value.to_string())),
         "server" if function.starts_with("SapHana.") => Some(("saphana", value.to_string())),
@@ -413,6 +421,7 @@ fn source_of(function: &str, role: &str, value: &str) -> Option<(&'static str, S
         "server" if function.starts_with("AnalysisServices.") => {
             Some(("analysisservices", value.to_string()))
         }
+        "server" if function == bicraft_xmla::ATSCALE_FUNCTION => Some(("atscale", value.to_string())),
         "server" if function == "Exasol.Database" => Some(("exasol", value.to_string())),
         // an Active Directory forest: the domain the query names
         "server" if function == bicraft_ldap::FUNCTION => Some(("activedirectory", value.to_string())),
@@ -481,9 +490,25 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
                     e.1.push(function.to_string());
                 }
             }
-            // `GoogleBigQuery.Database` names no server: the session's one BigQuery source
-            if function == bicraft_bigquery::FUNCTION {
-                let shown = bicraft_bigquery::SOURCE.to_string();
+            // Outlook Calendar's calls name no URL: Microsoft Graph is the web source
+            if function == bicraft_webdata::outlook::FUNCTION {
+                let shown = bicraft_data::m::sources::MICROSOFT_GRAPH.to_string();
+                let e = found
+                    .entry(("web".to_string(), normalize("web", &shown)))
+                    .or_insert_with(|| (shown, Vec::new()));
+                if !e.1.iter().any(|f| f == function) {
+                    e.1.push(function.to_string());
+                }
+            }
+            // `GoogleBigQuery.Database` names no server: the session's one BigQuery source (and
+            // `GoogleBigQueryAad.Database` its one Microsoft Entra source)
+            if function == bicraft_bigquery::FUNCTION || function == bicraft_bigquery::FUNCTION_AAD {
+                let shown = if function == bicraft_bigquery::FUNCTION {
+                    bicraft_bigquery::SOURCE
+                } else {
+                    bicraft_bigquery::SOURCE_AAD
+                }
+                .to_string();
                 let e = found
                     .entry(("bigquery".to_string(), normalize("bigquery", &shown)))
                     .or_insert_with(|| (shown, Vec::new()));
@@ -496,6 +521,26 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
                 let shown = bicraft_resourcegraph::SOURCE.to_string();
                 let e = found
                     .entry(("resourcegraph".to_string(), crate::resourcegraph::key()))
+                    .or_insert_with(|| (shown, Vec::new()));
+                if e.1.is_empty() {
+                    e.1.push(function.to_string());
+                }
+            }
+            // `AzureCostManagement.Tables` names no server: the session's one Cost Management source
+            if function == bicraft_resourcegraph::cost::FUNCTION {
+                let e = found
+                    .entry(("costmanagement".to_string(), crate::resourcegraph::cost_key()))
+                    .or_insert_with(|| (bicraft_resourcegraph::cost::SOURCE.to_string(), Vec::new()));
+                if e.1.is_empty() {
+                    e.1.push(function.to_string());
+                }
+            }
+            // `Synapse.Contents` names no server: the session's one Azure Synapse Analytics
+            // workspace source (the workspaces Azure Resource Manager lists)
+            if function == bicraft_sqlserver::synapse::FUNCTION {
+                let shown = bicraft_data::m::sources::SYNAPSE.to_string();
+                let e = found
+                    .entry(("synapse".to_string(), normalize("synapse", &shown)))
                     .or_insert_with(|| (shown, Vec::new()));
                 if e.1.is_empty() {
                     e.1.push(function.to_string());
@@ -538,6 +583,16 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
                         "googleanalytics".to_string(),
                         normalize("googleanalytics", &shown),
                     ))
+                    .or_insert_with(|| (shown, Vec::new()));
+                if e.1.is_empty() {
+                    e.1.push(function.to_string());
+                }
+            }
+            // `SmartsheetGlobal.Contents` names a region: the session's one Smartsheet source
+            if function == bicraft_webdata::smartsheet::FUNCTION {
+                let shown = bicraft_webdata::smartsheet::SOURCE.to_string();
+                let e = found
+                    .entry(("smartsheet".to_string(), normalize("smartsheet", &shown)))
                     .or_insert_with(|| (shown, Vec::new()));
                 if e.1.is_empty() {
                     e.1.push(function.to_string());
@@ -633,6 +688,18 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
             .entry(("elasticsearch".to_string(), normalize("elasticsearch", &server)))
             .or_insert_with(|| (server, Vec::new()));
     }
+    // an Analysis Services or AtScale endpoint's credential entered for the session, its queries
+    // not loaded yet
+    for (kind, store) in [
+        ("analysisservices", &s.xmla_credentials),
+        ("atscale", &s.atscale_credentials),
+    ] {
+        for server in store.sources() {
+            found
+                .entry((kind.to_string(), normalize(kind, &server)))
+                .or_insert_with(|| (server, Vec::new()));
+        }
+    }
     for (prefix, _) in s.web_credentials.list() {
         found
             .entry(("web".to_string(), auth::normalize(&prefix)))
@@ -649,6 +716,11 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
             .entry(("bigquery".to_string(), normalize("bigquery", &shown)))
             .or_insert_with(|| (shown, Vec::new()));
     }
+    if s.bigquery_credentials.has_entra() {
+        found
+            .entry(("bigquery".to_string(), crate::bigquery::aad_key()))
+            .or_insert_with(|| (bicraft_bigquery::SOURCE_AAD.to_string(), Vec::new()));
+    }
     if s.resourcegraph_tokens.has() {
         found
             .entry(("resourcegraph".to_string(), crate::resourcegraph::key()))
@@ -661,6 +733,12 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
                 "googleanalytics".to_string(),
                 normalize("googleanalytics", &shown),
             ))
+            .or_insert_with(|| (shown, Vec::new()));
+    }
+    if s.smartsheet_credentials.has() {
+        let shown = bicraft_webdata::smartsheet::SOURCE.to_string();
+        found
+            .entry(("smartsheet".to_string(), normalize("smartsheet", &shown)))
             .or_insert_with(|| (shown, Vec::new()));
     }
     for (kind, name) in s.sign_ins.sources() {
@@ -689,16 +767,22 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
                 "mysql" => s.mysql_credentials.get(&shown).map(|_| "database"),
                 "mariadb" => s.mariadb_credentials.get(&shown).map(|_| "database"),
                 "vertica" => s.vertica_credentials.get(&shown).map(|_| "database"),
+                "datavirtuality" => s.datavirtuality_credentials.get(&shown).map(|_| "database"),
                 "db2" => s.db2_credentials.get(&shown).map(|_| "database"),
                 "informix" => s.informix_credentials.get(&shown).map(|_| "database"),
                 "saphana" => s.hana_credentials.get(&shown).map(|_| "database"),
                 "clickhouse" => s.clickhouse_credentials.get(&shown).map(|_| "database"),
                 "kusto" => s.kusto_tokens.get(&shown).map(|_| "token"),
                 "analysisservices" => s.xmla_credentials.get(&shown).map(|c| c.kind()),
+                "atscale" => s.atscale_credentials.get(&shown).map(|c| c.kind()),
                 "azurestorage" => s.azstorage_credentials.get(&shown).map(|c| c.kind()),
                 "cosmosdb" => s.cosmosdb_credentials.get(&shown).map(|_| "key"),
                 "activedirectory" => s.activedirectory_credentials.get(&shown).map(|_| "alternate"),
                 "resourcegraph" => s.resourcegraph_tokens.has().then_some("token"),
+                // Resource Graph's token (both reach Azure Resource Manager)
+                "costmanagement" => s.resourcegraph_tokens.has().then_some("token"),
+                // its listings' token is Resource Graph's (both reach Azure Resource Manager)
+                "synapse" => s.resourcegraph_tokens.has().then_some("token"),
                 "amazons3" => s
                     .amazons3_credentials
                     .get(&bicraft_amazons3::key(Some(&shown)))
@@ -715,9 +799,13 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
                 "exasol" => s.exasol_credentials.get(&shown).map(|_| "database"),
                 "netezza" => s.netezza_credentials.get(&shown).map(|_| "database"),
                 "oracle" => s.oracle_credentials.get(&shown).map(|_| "database"),
+                "bigquery" if key == crate::bigquery::aad_key() => {
+                    s.bigquery_credentials.has_entra().then_some("token")
+                }
                 "bigquery" => s.bigquery_credentials.has().then_some("token"),
                 "googlesheets" => s.google_sheets_credentials.has().then_some("token"),
                 "googleanalytics" => s.google_analytics_credentials.has().then_some("token"),
+                "smartsheet" => s.smartsheet_credentials.has().then_some("token"),
                 "salesforce" => s.salesforce_tokens.get(&shown).map(|_| "token"),
                 "starburst" => s.starburst_credentials.kind(&shown),
                 "opensearch" => s.opensearch_credentials.kind(&shown),
@@ -739,7 +827,13 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
                     s.sign_ins.status(&kind, &bicraft_salesforce::key(&shown))
                 }
                 "resourcegraph" if stored.is_none() => s.sign_ins.status(&kind, &key),
+                "costmanagement" | "synapse" if stored.is_none() => {
+                    s.sign_ins.status("resourcegraph", &crate::resourcegraph::key())
+                }
+                // only `GoogleBigQueryAad` signs in (Microsoft Entra ID)
+                "bigquery" if stored.is_none() => s.sign_ins.status(&kind, &key),
                 "starburst" if stored.is_none() => s.sign_ins.status(&kind, &bicraft_trino::key(&shown)),
+                "fhir" if stored.is_none() => s.sign_ins.status(&kind, &bicraft_fhir::key(&shown)),
                 "azurestorage" if stored.is_none() => {
                     s.sign_ins.status(&kind, &bicraft_azstorage::key(&shown))
                 }

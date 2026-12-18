@@ -16,6 +16,9 @@ use crate::hits;
 /// look (Desktop 2.158 DOM; DIN is not a system font, so Segoe UI stands in). Themed reports
 /// label in the theme's font.
 const LABEL_PX: f32 = 12.0;
+/// Pie and donut labels under the Fluent 2 base theme: 9.5 pt (12.67 px; Power BI Desktop
+/// 2.161.732.0, docs/render.md "Pie and donut labels").
+const FLUENT2_LABEL_PT: f32 = 9.5;
 
 fn label_face(ctx: &Ctx<'_>, px: f32) -> crate::fonts::Font {
     if ctx.classic {
@@ -68,8 +71,13 @@ struct Slice {
 /// A slice label: its parts (first line, rest) per Desktop's label style.
 fn slice_text(s: &Slice, share: f64, style: &str, f: &Fmt, ctx: &Ctx<'_>) -> (String, String) {
     let l = get(&f.raw, "labels");
-    let pp = fin(get(l, "percent_precision")).map_or(2, |p| p.clamp(0.0, 6.0) as usize);
-    let pct = || ctx.loc.percent(share, pp, pp);
+    // Fluent 2: up to two decimals, trailing zeros dropped ("(15,1%)", Desktop 2.161.732.0)
+    let (pmin, pmax) = match fin(get(l, "percent_precision")) {
+        Some(p) => (p.clamp(0.0, 6.0) as usize, p.clamp(0.0, 6.0) as usize),
+        None if crate::charts::fluent2_bars(ctx) => (0, 2),
+        None => (2, 2),
+    };
+    let pct = || ctx.loc.percent(share, pmin, pmax);
     let val = || lbl(s.v, Some(&s.col), f, ctx);
     let name = s.name.clone();
     match style.to_ascii_lowercase().as_str() {
@@ -81,6 +89,29 @@ fn slice_text(s: &Slice, share: f64, style: &str, f: &Fmt, ctx: &Ctx<'_>) -> (St
         "category, data value, percent of total" => (name, format!("{} ({})", val(), pct())),
         _ => (name, String::new()),
     }
+}
+
+/// The total in a donut's hole under a Fluent 2 base theme: Power BI Desktop 2.161.732.0 wrote
+/// it in the labels' units ("910K"), 28 px Segoe UI Semibold in the theme's foreground, centred
+/// in the hole (docs/render.md "Donut total and legends"). Left out when the hole is too narrow
+/// for it.
+const DONUT_TOTAL_PX: f32 = 28.0;
+
+fn donut_total(
+    cv: &mut Canvas,
+    ctx: &Ctx<'_>,
+    f: &Fmt,
+    hole: (f32, f32, f32),
+    total: f64,
+    col: Option<&ColFmt>,
+) {
+    let (cx, cy, ri) = hole;
+    let t = lbl(total, col, f, ctx);
+    let face = font(ctx, DONUT_TOTAL_PX).weight(600);
+    if t.is_empty() || ctx.fonts.measure(&face, &t) > ri * 1.8 || DONUT_TOTAL_PX > ri {
+        return;
+    }
+    tx_w(cv, ctx, cx, cy, &t, DONUT_TOTAL_PX, ctx.fg, Anchor::Middle, 600);
 }
 
 struct PieLabel {
@@ -151,6 +182,13 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
     let lab = get(&f.raw, "labels");
     let its: Vec<(String, Rgb)> = sl.iter().map(|x| (x.name.clone(), x.color)).collect();
     // Desktop 2.158: no legend unless the report turns it on; the labels name the slices
+    if f.legend_show == Some(true)
+        && crate::charts::side_legend(cv, ctx, f, &its, &cd.cat_name, b, true, |cv, b, f| {
+            pie_chart(cv, ds, b, f, ctx, donut)
+        })
+    {
+        return;
+    }
     let (lt, lb) = if f.legend_show == Some(true) {
         place_legend(cv, ctx, f, &its, &cd.cat_name, b)
     } else {
@@ -185,6 +223,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
     let start = fin(get(pie, "start_angle")).map_or(0.0, |a| (a.clamp(-3600.0, 3600.0) as f32).to_radians());
     let mut a = -std::f32::consts::FRAC_PI_2 + start;
     let mut mids = Vec::with_capacity(sl.len());
+    let mut arcs = Vec::with_capacity(sl.len());
     for s in &sl {
         let da = (s.v / total) as f32 * std::f32::consts::TAU;
         if da > 0.0 {
@@ -228,7 +267,11 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
             }
         }
         mids.push(a + da / 2.0);
+        arcs.push((a, da));
         a += da;
+    }
+    if donut && crate::charts::fluent2_bars(ctx) {
+        donut_total(cv, ctx, f, (cx, cy, ri), total, sl.first().map(|s| &s.col));
     }
     if !show_lab {
         return;
@@ -243,8 +286,68 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
     };
     let pos = sk(lab, "position");
     let inside = matches!(pos, "inside" | "insidecenter" | "preferinside");
-    let (lpx, lcolor, lweight) = label_font(f, LABEL_PX, ctx.muted);
+    // Fluent 2: 9.5 pt labels (12.67 px, Desktop 2.161.732.0)
+    let default_px = if crate::charts::fluent2_bars(ctx) {
+        FLUENT2_LABEL_PT * PT
+    } else {
+        LABEL_PX
+    };
+    let fluent2 = crate::charts::fluent2_bars(ctx);
+    // Fluent 2: Desktop's labels are #616161 (the third reading)
+    let default_color = if fluent2 {
+        ctx.fluent2_secondary()
+    } else {
+        ctx.muted
+    };
+    let (lpx, lcolor, lweight) = label_font(f, default_px, default_color);
     let line_h = lpx * 1.05;
+    let plot = crate::pie_labels::Plot {
+        cx,
+        cy,
+        r,
+        left: vx,
+        right: vx + vw,
+        top: vy,
+        bottom: vy + vh,
+    };
+    let slice_labels = || -> Vec<crate::pie_labels::SliceLabel> {
+        sl.iter()
+            .zip(&arcs)
+            .map(|(s, (a0, da))| {
+                let (l1, l2) = slice_text(s, s.v / total, style, f, ctx);
+                crate::pie_labels::SliceLabel {
+                    l1,
+                    l2,
+                    a0: *a0,
+                    da: *da,
+                }
+            })
+            .collect()
+    };
+    if inside && fluent2 {
+        // Fluent 2 (the third reading): white text on a light half-transparent box, at half or
+        // three quarters of the radius by turns; under "prefer inside" the labels left out go
+        // outside
+        let (_, icolor, _) = label_font(f, default_px, ctx.bg);
+        let lf = label_face(ctx, lpx).weight(lweight);
+        let measure = |t: &str| ctx.fonts.measure(&lf, t);
+        let labels = slice_labels();
+        let (placed, out) = crate::pie_labels::place_inside(&plot, ri, &labels, &measure, lpx);
+        crate::pie_labels::draw_inside(cv, ctx, &placed, &lf, icolor);
+        if pos == "preferinside" && !out.is_empty() {
+            let rest: Vec<crate::pie_labels::SliceLabel> = labels
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| out.contains(i))
+                .map(|(_, l)| l)
+                .collect();
+            let oh = lpx * crate::pie_labels::LINE;
+            let lbg = crate::axes::label_background(f);
+            let outside = crate::pie_labels::place(&plot, &rest, &measure, oh);
+            crate::pie_labels::draw(cv, ctx, &plot, &outside, &lf, lcolor, ctx.muted, oh, lbg);
+        }
+        return;
+    }
     if inside {
         // inside labels: white on a half-transparent black box at the slice's centroid
         let rc = (ri + r) / 2.0;
@@ -292,8 +395,23 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
         }
         return;
     }
-    // outside labels with leader lines: a radial segment to 1.13 r, then 13 px across
+    let line_c = if ctx.classic {
+        Rgb(0x66, 0x66, 0x66)
+    } else {
+        ctx.muted
+    };
+    let lbg = crate::axes::label_background(f);
     let lf = label_face(ctx, lpx).weight(lweight);
+    if fluent2 {
+        // Fluent 2: Desktop 2.161.732.0's placement (crate::pie_labels)
+        let labels = slice_labels();
+        let line_h = lpx * crate::pie_labels::LINE;
+        let measure = |t: &str| ctx.fonts.measure(&lf, t);
+        let placed = crate::pie_labels::place(&plot, &labels, &measure, line_h);
+        crate::pie_labels::draw(cv, ctx, &plot, &placed, &lf, lcolor, line_c, line_h, lbg);
+        return;
+    }
+    // outside labels with leader lines: a radial segment to 1.13 r, then 13 px across
     let mut labels: Vec<PieLabel> = Vec::new();
     for (s, m) in sl.iter().zip(&mids) {
         let (c, si) = (m.cos(), m.sin());
@@ -384,12 +502,6 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
             }
         }
     }
-    let line_c = if ctx.classic {
-        Rgb(0x66, 0x66, 0x66)
-    } else {
-        ctx.muted
-    };
-    let lbg = crate::axes::label_background(f);
     for l in &labels {
         let dir = if l.right { 1.0 } else { -1.0 };
         let p2 = (l.p2.0, l.y);
@@ -451,6 +563,9 @@ fn gauge_num(v: f64, scale: f64, col: Option<&ColFmt>, fmt: &Value, ctx: &Ctx<'_
     fmt_label(v, col, &ctx.loc, Some(u), Some(prec.unwrap_or(0)))
 }
 
+/// A gauge's minimum, maximum and target labels under a Fluent 2 base theme (page px).
+const FLUENT2_GAUGE_PX: f32 = 16.8;
+
 pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     // the report's gauge axis (`format.gauge`: literal min, max, target) wins over the fields
     let g = get(&f.raw, "gauge");
@@ -504,12 +619,16 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         Some(t) if show_target_label => ((r + 8.0) * ang(t).sin().abs() + 13.0 - r).max(0.0),
         _ => 0.0,
     };
-    let below = 21.0; // min / max labels under the ends
     let half = vw / 2.0;
-    let spx = 10.67 * 0.92;
+    // under a Fluent 2 base theme Desktop 2.161.732.0 writes the ends and the target in 16.8 px
+    // and the callout in a light face in its secondary text colour (docs/render.md "Gauge")
+    let fluent2 = crate::charts::fluent2_bars(ctx);
+    let spx = if fluent2 { FLUENT2_GAUGE_PX } else { 10.67 * 0.92 };
     let lab = get(&f.raw, "labels");
     let scale = lo.abs().max(hi.abs());
     let lpx = fin(get(lab, "font_size")).map_or(spx, |s| clampf(s as f32, 5.0, 40.0) * PT);
+    // min / max labels under the ends: their row's centre 13.3 px under the arc
+    let below = (13.3 + lpx * 0.6).max(21.0);
     let (lt, ht) = (
         gauge_num(lo, scale, col.as_ref(), lab, ctx),
         gauge_num(hi, scale, col.as_ref(), lab, ctx),
@@ -591,7 +710,7 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         };
         let gw = if callout.get("bold").and_then(Value::as_bool) == Some(true) {
             700
-        } else if ctx.classic {
+        } else if ctx.classic || fluent2 {
             300
         } else {
             600
@@ -603,7 +722,8 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
             6.0,
             120.0,
         );
-        let color = Rgb::from_value(get(callout, "color")).unwrap_or(ctx.fg);
+        let color =
+            Rgb::from_value(get(callout, "color")).unwrap_or(if fluent2 { ctx.muted } else { ctx.fg });
         cv.text(
             ctx.fonts,
             &Text::new(&text, font(ctx, vpx).weight(gw), color)
@@ -628,6 +748,13 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
 
 /// A classic KPI's value size without `indicator.fontSize` (page px).
 const KPI_VALUE_PX: f32 = 59.7;
+
+/// A KPI under a Fluent 2 base theme (Power BI Desktop 2.161.732.0, docs/render.md "KPI and
+/// treemap"): the value 28 px Segoe UI Semibold, the goal and distance 16.8 px regular, their
+/// centre 23 px under the value's.
+const KPI_FLUENT2_VALUE_PX: f32 = 28.0;
+const KPI_FLUENT2_GOAL_PX: f32 = 16.8;
+const KPI_FLUENT2_GOAL_DY: f32 = 23.0;
 
 pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     let cd = chart_data(ds, ctx, Some(f), false, 200);
@@ -710,6 +837,7 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         None => ctx.blank(),
     };
     let weight = if ctx.classic { 300 } else { 600 };
+    let fluent2 = crate::charts::fluent2_bars(ctx);
     // classic: a fixed 45 pt (Desktop 2.158 draws 59.7 page px in 200 x 165 to 400 x 330 KPIs
     // and lets a long value overflow); themed: fitted to the plot
     let per_px = ctx.fonts.measure(&font(ctx, 10.0).weight(weight), &text).max(1.0) / 10.0;
@@ -720,6 +848,7 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     let vpx = match size_pt {
         Some(pt) => clampf(pt as f32 * crate::data::PT, 6.0, 200.0),
         None if ctx.classic => KPI_VALUE_PX,
+        None if fluent2 => KPI_FLUENT2_VALUE_PX.min(b.w * 0.8 / per_px).max(6.0),
         None => clampf((vh * 0.19).min(b.w * 0.8 / per_px), 6.0, 72.0),
     };
     // classic: the value's box centred at 0.519 of the visual's height (-1.7 px), raised 0.12 of
@@ -765,6 +894,12 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
             cv.rect(bx - bw / 2.0, iy + gh * 0.32, bw, bw, color, 1.0);
         }
     }
+    // the goal line: Fluent 2's 16.8 px regular text, its centre 23 px under the value's
+    let (px, gweight, gdy) = if fluent2 {
+        (KPI_FLUENT2_GOAL_PX, 400, KPI_FLUENT2_GOAL_DY)
+    } else {
+        (px, 600, vpx * 0.57)
+    };
     if let Some(g) = goal
         && vh > vpx + px * 2.4
     {
@@ -798,25 +933,33 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
             );
         }
         // two runs, "Goal: …" and "(±x %)", centred together (Desktop's two text nodes)
-        let gf = font(ctx, px).weight(600);
+        let gf = font(ctx, px).weight(gweight);
         let whole = if dist.is_empty() {
             head.clone()
         } else {
             format!("{head} {dist}")
         };
-        let y = vc + vpx * 0.57;
+        // Fluent 2: 23 px under the centre of the value's line box (its baseline, drawn at
+        // `vc + 0.35 vpx`, less half its ascent over its descent), as Desktop 2.161.732.0 drew
+        // it on three sizes
+        let y = if fluent2 {
+            let (asc, desc) = ctx.fonts.metrics(&font(ctx, vpx).weight(weight));
+            vc + vpx * 0.35 - (asc - desc) / 2.0 + gdy
+        } else {
+            vc + gdy
+        };
         let full_w = ctx.fonts.measure(&gf, &whole);
         // the goal's and distance's colours (`goals.goalFontColor` / `distanceFontColor`)
         let gcolor = kpi_color("goal_color").unwrap_or(ctx.fg);
         let dcolor = kpi_color("distance_color").unwrap_or(ctx.fg);
         if dist.is_empty() || full_w > b.w - 4.0 {
             let t = ctx.fonts.fit(&gf, &whole, b.w - 4.0);
-            tx_w(cv, ctx, b.w / 2.0, y, &t, px, gcolor, Anchor::Middle, 600);
+            tx_w(cv, ctx, b.w / 2.0, y, &t, px, gcolor, Anchor::Middle, gweight);
         } else {
             let x0 = b.w / 2.0 - full_w / 2.0;
             let dx = ctx.fonts.measure(&gf, &format!("{head} "));
-            tx_w(cv, ctx, x0, y, &head, px, gcolor, Anchor::Start, 600);
-            tx_w(cv, ctx, x0 + dx, y, &dist, px, dcolor, Anchor::Start, 600);
+            tx_w(cv, ctx, x0, y, &head, px, gcolor, Anchor::Start, gweight);
+            tx_w(cv, ctx, x0 + dx, y, &dist, px, dcolor, Anchor::Start, gweight);
         }
     }
 }
@@ -1016,6 +1159,13 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
 /// Treemap: d3 v3's squarified layout (golden-ratio aspect target, rows along the shorter side,
 /// largest first), which matches the parts render oracle's treemap captures; colours follow the
 /// data's order.
+/// A treemap's tile labels under a Fluent 2 base theme: 14 px regular (Power BI Desktop
+/// 2.161.732.0, docs/render.md "KPI and treemap").
+const TREEMAP_FLUENT2_PX: f32 = 14.0;
+/// The name of a treemap's detail at its tile's bottom left under a Fluent 2 base theme: 12.67 px
+/// (Power BI Desktop 2.161.732.0, docs/render.md "Second reading").
+const TREEMAP_DETAIL_FLUENT2_PX: f32 = 12.67;
+
 pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     let cd = chart_data(ds, ctx, Some(f), true, 80);
     let Some(se) = cd.series.first() else {
@@ -1044,16 +1194,93 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     }
     // stable descending sort (d3 pops the largest of an ascending sort)
     items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    // with details (a second category column), each tile sits in its group's block, coloured by
+    // its group, the groups in descending order of their totals and the legend listing them
+    // (Power BI Desktop 2.161.732.0, docs/render.md "Second reading")
+    let groups = treemap_groups(ds, &cd, &items, ctx);
+    if let Some(gs) = &groups {
+        for (gi, g) in gs.iter().enumerate() {
+            for k in &g.2 {
+                if let Some(it) = items.get_mut(*k) {
+                    it.2 = ctx.color(gi);
+                }
+            }
+        }
+    }
+    // the legend, when shown (the Fluent 2 base theme shows it under the tiles, in their order)
+    let its: Vec<(String, Rgb)> = match &groups {
+        Some(gs) => gs
+            .iter()
+            .enumerate()
+            .map(|(gi, g)| (g.0.clone(), ctx.color(gi)))
+            .collect(),
+        None => items.iter().map(|it| (it.0.clone(), it.2)).collect(),
+    };
+    if f.legend_show == Some(true)
+        && crate::charts::side_legend(cv, ctx, f, &its, &cd.cat_name, b, false, |cv, b, f| {
+            treemap_chart(cv, ds, b, f, ctx)
+        })
+    {
+        return;
+    }
+    let (lt, lb) = if f.legend_show == Some(true) {
+        place_legend(cv, ctx, f, &its, &cd.cat_name, b)
+    } else {
+        (0.0, 0.0)
+    };
     let (vx, vy, vw, vh) = viewport(f, ctx, b);
+    let (vy, vh) = (vy + lt, (vh - lt - lb).max(1.0));
     let area = f64::from(vw) * f64::from(vh);
     for it in &mut items {
         it.3 = it.1 / total * area;
     }
-    let areas: Vec<f64> = items.iter().map(|it| it.3).collect();
-    let rects = squarify(&areas, f64::from(vx), f64::from(vy), f64::from(vw), f64::from(vh));
-    let px = 12.0;
+    // the tiles (item, x, y, w, h) and, with details, the groups' blocks (label, x, y, w, h)
+    let mut rects: Vec<(usize, f64, f64, f64, f64)> = Vec::new();
+    let mut blocks: Vec<(String, f64, f64, f64, f64)> = Vec::new();
+    // the details whose tile starts at its block's top, under the group's name
+    let mut under_name: Vec<usize> = Vec::new();
+    match &groups {
+        Some(gs) => {
+            let g_areas: Vec<f64> = gs.iter().map(|g| g.1 / total * area).collect();
+            for (gk, gx, gy, gw, gh) in squarify(
+                &g_areas,
+                f64::from(vx),
+                f64::from(vy),
+                f64::from(vw),
+                f64::from(vh),
+            ) {
+                let Some(g) = gs.get(gk) else { continue };
+                let areas: Vec<f64> = g.2.iter().map(|k| items.get(*k).map_or(0.0, |it| it.3)).collect();
+                for (j, x, y, w, h) in squarify(&areas, gx, gy, gw, gh) {
+                    if let Some(k) = g.2.get(j) {
+                        rects.push((*k, x, y, w, h));
+                        if (y - gy).abs() < 0.5 {
+                            under_name.push(*k);
+                        }
+                    }
+                }
+                blocks.push((g.0.clone(), gx, gy, gw, gh));
+            }
+        }
+        None => {
+            let areas: Vec<f64> = items.iter().map(|it| it.3).collect();
+            rects = squarify(&areas, f64::from(vx), f64::from(vy), f64::from(vw), f64::from(vh));
+        }
+    }
+    let fluent2 = crate::charts::fluent2_bars(ctx);
+    let px = if fluent2 { TREEMAP_FLUENT2_PX } else { 12.0 };
+    let dpx = if fluent2 { TREEMAP_DETAIL_FLUENT2_PX } else { px };
     let lab = get(&f.raw, "labels");
     let vcolor = Rgb::from_value(get(lab, "color"));
+    // the theme's background colour, as the inside labels of bars (`axes::inside_color`)
+    let fg = ctx.bg;
+    let lw = if ctx.classic {
+        500
+    } else if fluent2 {
+        400
+    } else {
+        600
+    };
     for (k, rx, ry, rw, rh) in rects {
         let Some(it) = items.get(k) else { continue };
         let (rx, ry, rw, rh) = (rx as f32, ry as f32, rw as f32, rh as f32);
@@ -1066,10 +1293,47 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
             (f > 0.0).then_some((rx, ry + th_ - th_ * f, tw_, th_ * f))
         });
         hits::bar_mark(cv, ctx, &cd, it.4, None, (rx, ry, tw_, th_), it.2, part);
+        if groups.is_some() {
+            // a detail's name at its tile's bottom left, its value above it, both under the
+            // group's name in the block's top tiles
+            let room = rh - if under_name.contains(&k) { px * 2.1 } else { 0.0 };
+            if rw > dpx * 3.0 && room > dpx * 1.6 {
+                let name = cd.raw_more.get(it.4).map_or_else(String::new, |xs| {
+                    xs.iter()
+                        .zip(&cd.more)
+                        .map(|(x, j)| {
+                            let t = crate::fmt::fmt_cell(
+                                x,
+                                ds.cols.get(*j).map(|c| c.cf()).as_ref(),
+                                &ctx.loc,
+                                false,
+                            );
+                            if t.is_empty() { ctx.blank() } else { t }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
+                let t = fit(ctx, &name, rw - dpx * 1.1, dpx);
+                let base = ry + rh - dpx * 0.9;
+                tx(cv, ctx, rx + px * 0.55, base, &t, dpx, fg, Anchor::Start);
+                if room > dpx * 4.0 && f.labels == Some(true) {
+                    let vpx = dpx * 0.85;
+                    let t = fit(ctx, &lbl(it.1, Some(&se.col.cf()), f, ctx), rw - dpx * 1.1, vpx);
+                    tx(
+                        cv,
+                        ctx,
+                        rx + px * 0.55,
+                        base - dpx * 1.2,
+                        &t,
+                        vpx,
+                        vcolor.unwrap_or(fg),
+                        Anchor::Start,
+                    );
+                }
+            }
+            continue;
+        }
         if rw > px * 3.0 && rh > px * 1.6 {
-            // the theme's background colour, as the inside labels of bars (`axes::inside_color`)
-            let fg = ctx.bg;
-            let lw = if ctx.classic { 500 } else { 600 };
             let t = ctx.fonts.fit(&font(ctx, px).weight(lw), &it.0, rw - px * 1.1);
             tx_w(
                 cv,
@@ -1098,6 +1362,61 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
             }
         }
     }
+    // each group's name at its block's top left; under Fluent 2 where Desktop 2.161.732.0 put it
+    // (docs/render.md "Third reading"): its line box 5 px in and 3.66 px down, the line box 4/3
+    // of the size tall
+    let fluent2 = crate::charts::fluent2_bars(ctx);
+    let (dx, dy) = if fluent2 {
+        (TREEMAP_GROUP_AT.0, TREEMAP_GROUP_AT.1 + px * 2.0 / 3.0)
+    } else {
+        (px * 0.55, px * 1.05)
+    };
+    for (name, gx, gy, gw, gh) in blocks {
+        let (gx, gy, gw, gh) = (gx as f32, gy as f32, gw as f32, gh as f32);
+        if gw > px * 3.0 && gh > px * 1.6 {
+            let t = ctx.fonts.fit(&font(ctx, px).weight(lw), &name, gw - px * 1.1);
+            tx_w(cv, ctx, gx + dx, gy + dy, &t, px, fg, Anchor::Start, lw);
+        }
+    }
+}
+
+/// Where a treemap group's name sits from its block's top left under the Fluent 2 base theme: its
+/// line box's left and top (page px).
+const TREEMAP_GROUP_AT: (f32, f32) = (5.0, 3.66);
+
+/// A treemap's groups when it has details (`ChartData::more`, a second category column): per
+/// group of the first column its label, total and items (indices into `items`, largest first),
+/// the groups largest first. `None` without details.
+fn treemap_groups(
+    ds: &Dataset,
+    cd: &crate::data::ChartData,
+    items: &[(String, f64, Rgb, f64, usize)],
+    ctx: &Ctx<'_>,
+) -> Option<Vec<(String, f64, Vec<usize>)>> {
+    if cd.more.is_empty() {
+        return None;
+    }
+    let col = cd.ci.and_then(|i| ds.cols.get(i)).map(|c| c.cf());
+    let mut groups: Vec<(String, f64, Vec<usize>, String)> = Vec::new();
+    for (k, it) in items.iter().enumerate() {
+        let raw = cd.raw.get(it.4).unwrap_or(&Value::Null);
+        let key = crate::data::key_of(raw);
+        let at = match groups.iter().position(|g| g.3 == key) {
+            Some(at) => at,
+            None => {
+                let t = crate::fmt::fmt_cell(raw, col.as_ref(), &ctx.loc, false);
+                let t = if t.is_empty() { ctx.blank() } else { t };
+                groups.push((t, 0.0, Vec::new(), key));
+                groups.len() - 1
+            }
+        };
+        if let Some(g) = groups.get_mut(at) {
+            g.1 += it.1;
+            g.2.push(k);
+        }
+    }
+    groups.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    Some(groups.into_iter().map(|g| (g.0, g.1, g.2)).collect())
 }
 
 /// `squarify` and `position` of `d3.layout.treemap`, ported from d3 v3.5.17 (`src/layout/treemap.js`

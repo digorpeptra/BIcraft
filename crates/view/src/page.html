@@ -350,6 +350,12 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
 /* a what-if slider's track and value box: keyboard focusable over the drawing */
 .tl .slh { position: absolute; pointer-events: auto; cursor: pointer; touch-action: none; }
 .tl .slh:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* a visual's scroll bar over its drawn thumb (G165, #35) and a slicer's items (G175): focusable over the drawing */
+.tl .scb { position: absolute; pointer-events: auto; touch-action: none; }
+.tl .scb:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.tl .slg { position: absolute; inset: 0; pointer-events: none; }
+.tl .sli { position: absolute; pointer-events: auto; }
+.tl .sli:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 /* a drillable visual's header icons (drill up, drill mode, next level, expand all): on hover or keyboard focus */
 .dh { position: absolute; top: 2px; right: 30px; z-index: 5; display: flex; gap: 2px; opacity: 0; pointer-events: none; }
 .vis:hover > .dh, .vis:focus-within > .dh { opacity: 1; pointer-events: auto; }
@@ -827,6 +833,7 @@ function render() {
     if (k) { e.scrollLeft = k[0]; e.scrollTop = k[1]; }
   });
   layout();
+  focusPending();
   // Whole frame (header, page, panel, layout); exposed for performance checks.
   window.bicraftViewRenderMs = Math.round((performance.now() - t0) * 10) / 10;
 }
@@ -1203,15 +1210,37 @@ function slActs() {
     send: (action, extra) => ixSend(Object.assign({ action }, base, extra || {})),
   };
 }
-// The dropdown's list: the items with their state, "Select all" first.
+// The dropdown's list: the items with their state, "Select all" first. Each is a check box, or a
+// radio button for single select, in a group named after the slicer (G175); the arrows, Home and
+// End walk them, Space or Enter selects as a click does (Ctrl+Space adds), Escape closes the list
+// back to the slicer.
 function slDropPopup(st, vals, labels, w) {
-  const A = slActs();
+  const A = slActs(), { pk, name } = IXB, radio = st.single === true;
   return e => {
+    const back = () => {
+      const b = [...document.querySelectorAll('.vis[data-ixv]')].find(x => x.dataset.ixp === pk && x.dataset.ixv === name);
+      if (b) b.focus();
+      // and again once the slicer is drawn anew with the selection
+      VIS_FOCUS = { key: pk + '/' + name, at: Date.now() };
+    };
+    const item = (on, label, send) => {
+      const el = h('div', { class: cls('it', on && 'on'), role: radio ? 'radio' : 'checkbox', 'aria-checked': String(on), tabindex: '0',
+        onclick: ev => { ixClose(); ixSend(send(ev)); } }, h('span', { class: 'bx', 'aria-hidden': 'true' }), label);
+      el.onkeydown = ev => {
+        const list = [...el.parentNode.children], i = list.indexOf(el);
+        const to = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: list.length - 1 }[ev.key];
+        if (to !== undefined) { ev.preventDefault(); ev.stopPropagation(); const t = list[clamp(to, 0, list.length - 1)]; if (t) t.focus(); }
+        else if (ev.key === ' ' || ev.key === 'Enter') { ev.preventDefault(); ev.stopPropagation(); ixClose(); ixSend(send({ ctrlKey: ev.key === ' ' && (ev.ctrlKey || ev.metaKey), metaKey: false })); back(); }
+        else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); ixClose(); back(); }
+      };
+      return el;
+    };
     const items = [];
-    if (st.selectAll && st.single !== true) items.push(h('div', { class: cls('it', !st.sel.size && 'on'), onclick: () => { ixClose(); ixSend(A.all()); } }, h('span', { class: 'bx' }), w.selectAll));
-    vals.slice(0, 500).forEach((x, k) => items.push(h('div', { class: cls('it', st.isOn(x) && 'on'),
-      onclick: ev => { ixClose(); ixSend(A.toggle(x)(ev)); } }, h('span', { class: 'bx' }), clip(labels[k], 120))));
-    ixPopup(e, items);
+    if (st.selectAll && st.single !== true) items.push(item(!st.sel.size, w.selectAll, () => A.all()));
+    vals.slice(0, 500).forEach((x, k) => items.push(item(st.isOn(x), clip(labels[k], 120), ev => A.toggle(x)(ev))));
+    ixPopup(e, [h('div', { role: radio ? 'radiogroup' : 'group', 'aria-label': st.name || w.selectAll }, items)]);
+    const first = document.querySelector('#ixpop .it');
+    if (first) first.focus();
     return null;
   };
 }
@@ -1563,7 +1592,7 @@ const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const HC_MQ = window.matchMedia ? ['(forced-colors: active)', '(prefers-contrast: more)'].map(q => window.matchMedia(q)) : [];
 HC_MQ.forEach(m => { if (m.addEventListener) m.addEventListener('change', () => { if (UI.contrast === 'auto') scheduleRender(); }); });
 const hcOn = () => UI.contrast === 'on' || (UI.contrast === 'auto' && HC_MQ.some(m => m.matches));
-const HC = { snap: null, page: -1, state: '', d: null };
+const HC = { snap: null, page: -1, s: '', state: '', d: null };
 function contrastToggle() {
   const on = hcOn();
   return h('button', {
@@ -1574,12 +1603,33 @@ function contrastToggle() {
 }
 // The page in high contrast: fetched once per snapshot and page, a note while it is drawn; null when it
 // cannot be (the page is then drawn as usual and `hcError` says why).
+// The reader's scroll positions on a page as the drawing routes take them (#35): `<visual index>.
+// <first>[.<across>]` joined by `-`, by the visual's index in the page's `visuals`.
+function scQuery(page, pk) {
+  const out = [];
+  arr(page.visuals).forEach((v, i) => {
+    const key = pk + '/' + str(obj(v).name), d = SCROLLED.get(key) || 0, a = SCROLLED.get(key + ACROSS) || 0;
+    if (str(obj(v).name) && (d || a) && out.length < 64) out.push(i + '.' + Math.min(d, 1e6) + (a ? '.' + Math.min(a, 1e6) : ''));
+  });
+  return out.join('-');
+}
+// The scroll bar or slicer item focused on the page drawn in high contrast keeps the focus when
+// the next drawing replaces it.
+function hcKeepFocus() {
+  const a = document.activeElement;
+  if (!a || !a.closest || !a.closest('.hcpage')) return;
+  const g = a.classList.contains('sli') ? a.closest('.slg') : null;
+  if (a.scKey) SC_FOCUS = { key: a.scKey, at: Date.now() };
+  else if (g && g.slNav) SLI_FOCUS = { vkey: g.slNav.vkey, index: Number(a.dataset.i), say: false, at: Date.now() };
+}
 function hcLayer(page, pi, pw, ph, pk) {
-  if (HC.snap !== S.snap || HC.page !== pi) {
-    const want = S.snap;
-    Object.assign(HC, { snap: want, page: pi, state: 'wait', d: null });
-    const done = (state, d) => { if (HC.snap === want && HC.page === pi) { Object.assign(HC, { state, d }); scheduleRender(); } };
-    fetch('api/contrast/' + pi + VQ, { cache: 'no-store', credentials: 'same-origin' })
+  const q = scQuery(page, pk);
+  if (HC.snap !== S.snap || HC.page !== pi || HC.s !== q) {
+    const want = S.snap, same = HC.snap === want && HC.page === pi && HC.state === 'ok';
+    // a new scroll position keeps the page shown until its drawing comes
+    Object.assign(HC, { snap: want, page: pi, s: q, state: same ? 'ok' : 'wait', d: same ? HC.d : null });
+    const done = (state, d) => { if (HC.snap === want && HC.page === pi && HC.s === q) { hcKeepFocus(); Object.assign(HC, { state, d }); scheduleRender(); } };
+    fetch('api/contrast/' + pi + VQ + (q ? (VQ ? '&' : '?') + 's=' + q : ''), { cache: 'no-store', credentials: 'same-origin' })
       .then(r => r.json().catch(() => null).then(b => r.status === 200 && isObj(b) && IMG_ID.test(str(b.asset)) ? done('ok', b) : done('err', obj(b))))
       .catch(() => done('err', null));
   }
@@ -2476,6 +2526,9 @@ const MID = { 'text-anchor': 'middle', 'dominant-baseline': 'central' };
 // value axis domains and ticks, category bands, category labels, data labels, line styles.
 const lineH = px => px * 1.3125;
 const OUTER_PAD = 0.4, INNER_PAD = 0.2, BAR_SLOT = 0.966, MIN_CATEGORY = 20, MAX_MARGIN = 0.25, SCROLL = 9;
+// Most categories a column, bar or combo chart reads (charts.rs `MAX_SCROLLED_CATEGORIES`): the rows
+// the snapshot gives a visual, reached by its scroll bar (#35).
+const MAX_SCROLLED_CATEGORIES = 1000;
 // d3's tick step for `span` split in about `m` intervals (1, 2, 5 × 10ⁿ).
 function d3Step(span, m) {
   if (!(Number.isFinite(span) && span > 0 && m > 0)) return 1;
@@ -2580,7 +2633,7 @@ function contScale(ca, len, inner) {
 }
 function contBands(ca, len, inner) {
   const [s, bar] = contScale(ca, len, inner), at = ca.t.map(t => 0.5 + (t - ca.lo) * s);
-  return { n: at.length, total: at.length, step: Math.max(0.1, ca.gap * s), bar, x: i => at[i], mid: i => at[i] + bar / 2, scrolls: false };
+  return { n: at.length, total: at.length, from: 0, end: () => at.length, step: Math.max(0.1, ca.gap * s), bar, x: i => at[i], mid: i => at[i] + bar / 2, scrolls: false };
 }
 const MAX_TICKS = 400;
 // Date tick steps [unit, k], finest first (minutes, hours, days, weeks, months, years).
@@ -2660,13 +2713,31 @@ function contTicks(ca, ctx, F, len, a, s, px, need) {
   return last.length ? last.slice(0, 1) : [[a, dateTickText('d', ca.lo, ca, ctx, false)]];
 }
 const tickLabels = (px, widest) => ({ mode: 'flat', h: 2.8 + lineH(px) + 5.7, len: widest, px });
-const bandsOf = (n, total, step, bar, first, half) => ({ n, total, step, bar, x: i => first + i * step, mid: i => first + i * step + half, scrolls: n < total });
+// Category i's band from `from`, the first category shown (categories before it lie before the
+// axis); `end` is one past the last shown.
+function bandsOf(n, total, step, bar, first, half) {
+  const b = { n, total, step, bar, from: 0, scrolls: n < total, end: () => Math.min(b.from + b.n, b.total) };
+  b.x = i => first + (i - b.from) * step; b.mid = i => b.x(i) + half;
+  return b;
+}
+// The same bands from the reader's first category (#35, the renderer's `Bands::scroll_to`): the
+// last categories end the axis; a small multiple's panels keep their first categories.
+const scrolledBands = b => { b.from = b.scrolls && !IXB.panel ? scFirst(false, b.total, b.n) : 0; return b; };
 const innerPad = F => F.x.inner != null ? F.x.inner : INNER_PAD;
 const minCat = F => F.x.catW != null ? F.x.catW : MIN_CATEGORY;
+// A chart's category scroll bar (the renderer's axes.rs `scroll_bar`): a light track along the
+// plot and the thumb for the categories shown, at the reader's place; `horiz` a bar chart's, down
+// its right side. The chart keeps the bar's place (`s.scSpec`) for liftText, which lays the
+// scroll bar control (scBar) over it.
 function scrollBar(s, horiz, a0, a1, at, b) {
-  const frac = b.n / Math.max(1, b.total), len = Math.max(0, a1 - a0);
+  const len = Math.max(0, a1 - a0), tl = len * b.n / Math.max(1, b.total), t0 = scThumbAt(len, tl, b.from, b.total, b.n);
   const r = (x, y, w, hh, c) => s.append(svg('rect', { x: rd(x), y: rd(y), width: rd(w), height: rd(hh), fill: c }));
-  if (horiz) { r(at, a0, SCROLL, len, '#f4f4f4'); r(at, a0, SCROLL, len * frac, '#c4c4c4'); } else { r(a0, at, len, SCROLL, '#f4f4f4'); r(a0, at, len * frac, SCROLL, '#c4c4c4'); }
+  if (horiz) { r(at, a0, SCROLL, len, '#f4f4f4'); r(at, a0 + t0, SCROLL, tl, '#c4c4c4'); } else { r(a0, at, len, SCROLL, '#f4f4f4'); r(a0 + t0, at, tl, SCROLL, '#c4c4c4'); }
+  if (IXB.panel) return;
+  const sv = obj(snapVisual(IXB.pk, IXB.name));
+  s.scSpec = Object.assign(horiz ? { x: at, y: a0, w: SCROLL, h: len } : { x: a0, y: at, w: len, h: SCROLL },
+    { across: !horiz, at: t0, len: tl, first: b.from, shown: b.n, count: b.total, all: b.total, step: b.step, unit: 'categories', key: scKey(false),
+      name: clip(str(sv.title) || autoTitle(sv) || IXB.name, 80) });
 }
 // Category labels under columns: flat when every label fits its category with a gap of 0.4 font
 // sizes (a continuous axis labels its ticks instead, `tickLabels`); else word-wrapped when every word fits (within the label room, a quarter of the
@@ -2942,19 +3013,20 @@ function drawRefLines(s, lines, at, horiz, a0, a1, px, fmt) {
   }
 }
 // Trend lines (format.reference_lines kind "trend"): the least-squares line of each series over
-// its categories (positions 0…n-1), drawn across the plot and clipped to the value axis.
-function trendFits(F, ser, n, xs) {
+// its categories `from`…n-1 (those shown, at their indices), drawn across the plot and clipped
+// to the value axis.
+function trendFits(F, ser, n, xs, from) {
   // category i at xs(i): its index, or its value on a continuous axis (from the first one)
   xs = xs || (i => i);
   let x0 = Infinity, x1 = -Infinity;
-  for (let i = 0; i < n; i++) { x0 = Math.min(x0, xs(i)); x1 = Math.max(x1, xs(i)); }
+  for (let i = from || 0; i < n; i++) { x0 = Math.min(x0, xs(i)); x1 = Math.max(x1, xs(i)); }
   const out = [];
   for (const l of F.lines) {
     if (str(l.kind) !== 'trend') continue;
     const st = str(l.style).toLowerCase();
     for (const se of ser.slice(0, 12)) {
       let k = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
-      for (let i = 0; i < n; i++) { const y = se.vals[i]; if (!finite(y)) continue; const x = xs(i) - x0; k++; sx += x; sy += y; sxx += x * x; sxy += x * y; }
+      for (let i = from || 0; i < n; i++) { const y = se.vals[i]; if (!finite(y)) continue; const x = xs(i) - x0; k++; sx += x; sy += y; sxx += x * x; sxy += x * y; }
       const d = k * sxx - sx * sx;
       if (k < 2 || !d) continue;
       const b = (k * sxy - sx * sy) / d, a = (sy - b * sx) / k - b * x0;
@@ -2986,7 +3058,7 @@ const axisTitle = (ax, fallback) => ax.title ? (ax.text || fallback) : '';
 // labels from catLabels, data labels by position with display units and precision.
 function barChart(ds, box, F, ctx, v, o) {
   const s = svgRoot(box.w, box.h, ctx);
-  const cd = chartData(ds, ctx, { F, sortDesc: true, maxCats: o.horiz ? 40 : 60 });
+  const cd = chartData(ds, ctx, { F, sortDesc: true, maxCats: MAX_SCROLLED_CATEGORIES });
   // a continuous category axis (dates, numbers): each category at its value
   const ca = contAxis(cd, ds.cols, F, v && v.drill);
   const ser = cd.series, n = cd.cats.length, m = ser.length;
@@ -3040,20 +3112,20 @@ function barChart(ds, box, F, ctx, v, o) {
     let bands = mkBands(n, 1, ip, minw), cl = null, reach = 0, ticks = [];
     for (let pass = 0; pass < 3; pass++) {
       l = yTW + (F.y.show ? Math.max(0, ...tl.map(t => tw(t, vpx))) + 10 : 2);
-      bands = ca ? contBands(ca, r - l, ip) : mkBands(n, r - l, ip, minw);
-      if (!ca && reach > l + bands.mid(0)) {
-        const k = bands.mid(0) / Math.max(1, r - l);
+      bands = ca ? contBands(ca, r - l, ip) : scrolledBands(mkBands(n, r - l, ip, minw));
+      if (!ca && reach > l + bands.mid(bands.from)) {
+        const k = bands.mid(bands.from) / Math.max(1, r - l);
         l = Math.max(l, (reach - k * r) / Math.max(0.1, 1 - k));
-        bands = mkBands(n, r - l, ip, minw);
+        bands = scrolledBands(mkBands(n, r - l, ip, minw));
       }
       let c = null;
       if (ca) {
         const [sc, bar] = contScale(ca, r - l, ip);
         ticks = contTicks(ca, ctx, F, r - l, 0.5 + bar / 2, sc, cpx, w => w + cpx * 2.3);
         if (F.x.show) c = tickLabels(cpx, Math.max(0, ...ticks.map(t => tw(t[1], cpx))));
-      } else if (F.x.show) c = catLabels(cd.cats.slice(0, bands.n), bands.step, cpx, ch, F);
+      } else if (F.x.show) c = catLabels(cd.cats.slice(bands.from, bands.end()), bands.step, cpx, ch, F);
       bb = box.h - lb - xTH - (bands.scrolls ? SCROLL : 0) - (c ? c.h : 4);
-      reach = c ? firstLabelReach(c, cd.cats[0] || '') : 0;
+      reach = c ? firstLabelReach(c, cd.cats[bands.from] || '') : 0;
       cl = c; tk = ticksFor(bb - t0 - reserve); tl = labelsOf(tk);
     }
     if (r - l < 8 || bb - t0 - reserve < 8) return s;
@@ -3077,7 +3149,7 @@ function barChart(ds, box, F, ctx, v, o) {
       labels.push({ x: x + w / 2, y: ly, text: t, anchor: 'middle', bg: st.bg, px: lp,
         color: inside && !st.bg ? insideColor(st.color, c) : st.color || ctx.muted });
     };
-    for (let i = 0; i < bands.n; i++) {
+    for (let i = bands.from; i < bands.end(); i++) {
       const x0 = l + bands.x(i), gw = bands.bar;
       if (o.stacked) {
         let p = 0, q = 0;
@@ -3110,12 +3182,12 @@ function barChart(ds, box, F, ctx, v, o) {
     drawRefLines(refs, lines, Y, false, l, r, px, fmtOf(tk));
     if (!o.stacked && !o.pct) {
       if (ca) { const [sc, bar] = contScale(ca, r - l, ip); drawTrends(refs, trendFits(F, ser, bands.n, ca.at), (t, y) => [l + 0.5 + bar / 2 + (t - ca.lo) * sc, Y(y)], tk.lo, tk.hi); }
-      else drawTrends(refs, trendFits(F, ser, bands.n), (t, y) => [l + bands.mid(0) + t * bands.step, Y(y)], tk.lo, tk.hi);
+      else drawTrends(refs, trendFits(F, ser, bands.end(), null, bands.from), (t, y) => [l + bands.mid(0) + t * bands.step, Y(y)], tk.lo, tk.hi);
     }
     s.append(bars, refs);
     drawLabels(s, ctx, labels);
     if (cl && ca) drawCatLabels(s, cl, ticks.map(t => t[1]), ticks.length, Math.min(tickRoom(ticks), r - l), ccolor, k => l + ticks[k][0], bb);
-    else if (cl) drawCatLabels(s, cl, cd.cats, bands.n, bands.step, ccolor, i => l + bands.mid(i), bb);
+    else if (cl) drawCatLabels(s, cl, cd.cats.slice(bands.from, bands.end()), bands.n, bands.step, ccolor, i => l + bands.mid(bands.from + i), bb);
     if (bands.scrolls) scrollBar(s, false, l, r, box.h - lb - xTH - SCROLL, bands);
     if (xTH) s.append(tx((l + r) / 2, box.h - lb - px * 0.55, fitText(ctitle, r - l, px), Object.assign({ fill: ctx.fg2 }, MID)));
     if (yTW) s.append(tx(0, 0, fitText(vtitle, bb - t0, px), Object.assign({ fill: ctx.fg2, transform: 'translate(' + rd(px * 0.7) + ' ' + rd((t0 + bb) / 2) + ') rotate(-90)' }, MID)));
@@ -3129,13 +3201,13 @@ function barChart(ds, box, F, ctx, v, o) {
     const hticks = ca ? contTicks(ca, ctx, F, bb - t0, ha, hs, cpx, () => lineH(cpx) * 1.6) : [];
     const cw = F.x.show ? Math.min(Math.max(0, ...(ca ? hticks.map(t => t[1]) : cd.cats.slice(0, 400)).map(c => tw(c, cpx))) + 4.4, box.w * (F.x.maxMargin != null ? F.x.maxMargin : MAX_MARGIN)) : 0;
     const l = yTW + (F.x.show ? cw + 9.5 : 2);
-    const bands = ca ? contBands(ca, bb - t0, ip) : mkBands(n, bb - t0, ip, minw), scroll = bands.scrolls ? SCROLL : 0;
+    const bands = ca ? contBands(ca, bb - t0, ip) : scrolledBands(mkBands(n, bb - t0, ip, minw)), scroll = bands.scrolls ? SCROLL : 0;
     // the room right of the bars' ends for their labels
     const reserveFor = tk => {
       if (!anyOut) return 0;
       const unit = axisUnit(tk, F.y.units);
       let w = 0;
-      for (let j = 0; j < m; j++) if (styles[j].show && posOf(j) === 'out') for (let i = 0; i < bands.n; i++) w = Math.max(w, tw(labText(j, i, unit), lpxOf(j)));
+      for (let j = 0; j < m; j++) if (styles[j].show && posOf(j) === 'out') for (let i = bands.from; i < bands.end(); i++) w = Math.max(w, tw(labText(j, i, unit), lpxOf(j)));
       return w + 19;
     };
     let r = box.w - scroll - 12, tk = ticksFor(r - l), tl = labelsOf(tk);
@@ -3168,7 +3240,7 @@ function barChart(ds, box, F, ctx, v, o) {
       labels.push({ x: lx, y: y + hh / 2, text: t, anchor, bg: st.bg, px: lp,
         color: inside && !st.bg ? insideColor(st.color, c) : st.color || ctx.muted });
     };
-    for (let i = 0; i < bands.n; i++) {
+    for (let i = bands.from; i < bands.end(); i++) {
       const y0 = t0 + bands.x(i), gh = bands.bar;
       if (o.stacked) {
         let p = 0, q = 0;
@@ -3201,14 +3273,14 @@ function barChart(ds, box, F, ctx, v, o) {
     drawRefLines(refs, lines, X, true, t0, bb, px, fmtOf(tk));
     if (!o.stacked && !o.pct) {
       if (ca) drawTrends(refs, trendFits(F, ser, bands.n, ca.at), (t, y) => [X(y), t0 + ha + (t - ca.lo) * hs], tk.lo, tk.hi);
-      else drawTrends(refs, trendFits(F, ser, bands.n), (t, y) => [X(y), t0 + bands.mid(0) + t * bands.step], tk.lo, tk.hi);
+      else drawTrends(refs, trendFits(F, ser, bands.end(), null, bands.from), (t, y) => [X(y), t0 + bands.mid(0) + t * bands.step], tk.lo, tk.hi);
     }
     s.append(bars, refs);
     drawLabels(s, ctx, labels);
     if (F.x.show && ca) for (const [at, lab] of hticks) s.append(tx(l - 9.5, t0 + at, fitText(lab, Math.max(cw - 4, cpx), cpx), { 'text-anchor': 'end', 'dominant-baseline': 'central', 'font-size': rd(cpx), fill: ccolor }));
     else if (F.x.show) {
       const every = Math.max(1, Math.ceil(lineH(cpx) * 0.8 / bands.step));
-      for (let i = 0; i < bands.n; i += every) s.append(tx(l - 9.5, t0 + bands.mid(i), fitText(cd.cats[i] || '', Math.max(cw - 4, cpx), cpx), { 'text-anchor': 'end', 'dominant-baseline': 'central', 'font-size': rd(cpx), fill: ccolor }));
+      for (let i = bands.from; i < bands.end(); i += every) s.append(tx(l - 9.5, t0 + bands.mid(i), fitText(cd.cats[i] || '', Math.max(cw - 4, cpx), cpx), { 'text-anchor': 'end', 'dominant-baseline': 'central', 'font-size': rd(cpx), fill: ccolor }));
     }
     if (bands.scrolls) scrollBar(s, true, t0, bb, box.w - SCROLL, bands);
     if (xTH) s.append(tx((l + xr) / 2, box.h - lb - px * 0.55, fitText(vtitle, xr - l, px), Object.assign({ fill: ctx.fg2 }, MID)));
@@ -3240,7 +3312,7 @@ function mergeAxes(F, a, b) {
 }
 function lineChart(ds, box, F, ctx, v, o) {
   const s = svgRoot(box.w, box.h, ctx);
-  const cd = chartData(ds, ctx, { F, sortDesc: false, maxCats: 400 });
+  const cd = chartData(ds, ctx, { F, sortDesc: false, maxCats: o.combo ? MAX_SCROLLED_CATEGORIES : 400 });
   const ca = contAxis(cd, ds.cols, F, v && v.drill);
   const n = cd.cats.length;
   if (!cd.series.length || !n) return blankVisual(box, ctx, v, s);
@@ -3299,13 +3371,13 @@ function lineChart(ds, box, F, ctx, v, o) {
   for (let pass = 0; pass < 2; pass++) {
     l = yTW + (F.y.show ? Math.max(0, ...tlL.map(t => tw(t, vpx))) + 10 : 2);
     r = box.w - (showR ? Math.max(0, ...tlR.map(t => tw(t, rpx))) + 10 : ca ? 13 : !colS.length ? px * 0.6 : 0);
-    bands = cont ? mkBands(n, 1, ip, 0) : ca ? contBands(ca, r - l, ip) : mkBands(n, r - l, ip, minw);
+    bands = cont ? mkBands(n, 1, ip, 0) : ca ? contBands(ca, r - l, ip) : scrolledBands(mkBands(n, r - l, ip, minw));
     let c = null;
     if (ca) {
       const [a, sc] = tmap(l, r);
       ticks = contTicks(ca, ctx, F, r - l, a, sc, cpx, w => w + cpx * 2.3);
       if (F.x.show) c = tickLabels(cpx, Math.max(0, ...ticks.map(t => tw(t[1], cpx))));
-    } else if (F.x.show) c = catLabels(cd.cats.slice(0, bands.n), bands.step, cpx, ch, F);
+    } else if (F.x.show) c = catLabels(cd.cats.slice(bands.from, bands.end()), bands.step, cpx, ch, F);
     bb = box.h - lb - xTH - (!cont && bands.scrolls ? SCROLL : 0) - (c ? c.h : 4);
     cl = c;
     tkL = leftTicks(bb - t0 - reserve); tlL = leftLabels(tkL);
@@ -3313,7 +3385,8 @@ function lineChart(ds, box, F, ctx, v, o) {
   }
   if (r - l < 8 || bb - t0 - reserve < 8) return s;
   const tm = ca ? tmap(l, r) : null;
-  const shown = cont ? n : bands.n, band = cont ? Math.max(0.1, ca.gap * tm[1]) : bands.step;
+  // the categories drawn: s0 (the reader's first, #35) up to s1
+  const s0 = cont ? 0 : bands.from, s1 = cont ? n : bands.end(), band = cont ? Math.max(0.1, ca.gap * tm[1]) : bands.step;
   const topL = t0 + reserve, YL = x => bb - tkL.f(x) * (bb - topL), YR = tkR ? x => bb - tkR.f(x) * (bb - t0) : YL;
   const vcolor = F.y.color || ctx.muted;
   tkL.ticks.forEach((t, k) => {
@@ -3328,11 +3401,11 @@ function lineChart(ds, box, F, ctx, v, o) {
   });
   const X = i => cont ? l + tm[0] + (ca.at(i) - ca.lo) * tm[1] : l + bands.mid(i);
   // lines join their points in value order
-  const order = ca ? ca.order().filter(i => i < shown) : Array.from({ length: shown }, (_, i) => i);
+  const order = ca ? ca.order().filter(i => i >= s0 && i < s1) : Array.from({ length: s1 - s0 }, (_, k) => s0 + k);
   const labels = [], unitL = axisUnit(tkL, F.y.units), unitR = tkR ? axisUnit(tkR, F.y2.units != null ? F.y2.units : F.y.units) : unitL;
   if (colS.length) {
     const g = svg('g'), gw = bands.bar, y0 = YL(tkL.base), m = colS.length;
-    for (let i = 0; i < shown; i++) {
+    for (let i = s0; i < s1; i++) {
       const x0 = l + bands.x(i);
       let p = 0, q = 0;
       colS.forEach((se, k) => {
@@ -3388,7 +3461,7 @@ function lineChart(ds, box, F, ctx, v, o) {
     }
     if (st.show && !o.stacked && band > lpx * 2) {
       const unit = dual ? unitR : unitL;
-      for (let i = 0; i < shown; i++) {
+      for (let i = s0; i < s1; i++) {
         const x = se.vals[i];
         if (x != null) labels.push({ x: X(i), y: Y(x) - 9 - (ls.marker || 0) * 0.5, text: labelText(x, se.col, st, unit, ctx), anchor: 'middle', bg: st.bg, px: lpx, color: st.color || ctx.muted });
       }
@@ -3397,13 +3470,13 @@ function lineChart(ds, box, F, ctx, v, o) {
   const refs = svg('g');
   drawRefLines(refs, lines, YL, false, l, r, px, lfmt(tkL));
   if (!o.stacked && !o.pct && !tkL.log) {
-    if (ca) drawTrends(refs, trendFits(F, leftS, shown, ca.at), (t, y) => [l + tm[0] + (t - ca.lo) * tm[1], YL(y)], tkL.lo, tkL.hi);
-    else drawTrends(refs, trendFits(F, leftS, shown), (t, y) => [X(0) + t * band, YL(y)], tkL.lo, tkL.hi);
+    if (ca) drawTrends(refs, trendFits(F, leftS, s1, ca.at, s0), (t, y) => [l + tm[0] + (t - ca.lo) * tm[1], YL(y)], tkL.lo, tkL.hi);
+    else drawTrends(refs, trendFits(F, leftS, s1, null, s0), (t, y) => [X(0) + t * band, YL(y)], tkL.lo, tkL.hi);
   }
   s.append(areas, linesG, marks, refs);
   drawLabels(s, ctx, labels);
   if (cl && ca) drawCatLabels(s, cl, ticks.map(t => t[1]), ticks.length, Math.min(tickRoom(ticks), r - l), F.x.color || ctx.muted, k => l + ticks[k][0], bb);
-  else if (cl) drawCatLabels(s, cl, cd.cats, shown, band, F.x.color || ctx.muted, X, bb);
+  else if (cl) drawCatLabels(s, cl, cd.cats.slice(s0, s1), s1 - s0, band, F.x.color || ctx.muted, k => X(s0 + k), bb);
   if (!cont && bands.scrolls) scrollBar(s, false, l, r, box.h - lb - xTH - SCROLL, bands);
   if (xTH) s.append(tx((l + r) / 2, box.h - lb - px * 0.55, fitText(ctitle, r - l, px), Object.assign({ fill: ctx.fg2 }, MID)));
   if (yTW) s.append(tx(0, 0, fitText(ytitle, bb - t0, px), Object.assign({ fill: ctx.fg2, transform: 'translate(' + rd(px * 0.7) + ' ' + rd((t0 + bb) / 2) + ') rotate(-90)' }, MID)));
@@ -3790,20 +3863,98 @@ function funnelChart(ds, box, F, ctx, v) {
   }
   return s;
 }
-// Waterfall: floating bars from the running total (increase / decrease colours) and a Total bar.
+// Waterfall (the renderer's charts.rs `waterfall_chart`): floating bars from the running total
+// (increase / decrease colours) and a Total bar; with a Breakdown well, each category's items'
+// changes from the previous category, then the category's own column (no Total), the steps
+// scrolling from the reader's first one (#35).
+const WATERFALL_BREAKDOWNS = 5, MAX_BREAKDOWN_ITEMS = 1000, WATERFALL_OTHER = '#fdcfb4';
+// A waterfall's breakdown (charts.rs `waterfall_breakdown`), as Desktop 2.161.732.0 draws it: for
+// each category after the first, the change of each item (the value column summed over the
+// category's rows of that item) from the previous category, items without a change left out, the
+// `max` largest by size and the rest summed into one Other step, the steps in decreasing order of
+// their change. The first category has no steps; null without a breakdown column.
+function waterfallBreakdown(ds, cd, se, ctx, max) {
+  const bi = ds.cols.findIndex(c => /^breakdown$/i.test(c.role));
+  if (bi < 0 || cd.ci < 0 || !Number.isInteger(se.j) || ds.cols.some((c, i) => i !== cd.ci && c.rc === 'cat')) return null;
+  const at = new Map(cd.raw.map((x, i) => [keyOf(x), i])), idx = new Map(), names = [];
+  // per category: each item's value (by its index in names) and the value of the items past the cap
+  const per = cd.cats.map(() => ({ items: new Map(), over: 0 }));
+  for (const r of ds.rows) {
+    const i = at.get(keyOf(r[cd.ci])), x = r[se.j];
+    if (i == null || !finite(x) || !per[i]) continue;
+    const p = per[i], y = clamp(x, -1e15, 1e15), item = r[bi] === undefined ? null : r[bi], k = keyOf(item);
+    let n = idx.get(k);
+    if (n == null) {
+      if (names.length >= MAX_BREAKDOWN_ITEMS) { p.over += y; continue; }
+      n = names.length; idx.set(k, n); names.push(fmtCell(item, ds.cols[bi], ctx, false) || BLANK());
+    }
+    p.items.set(n, (p.items.get(n) || 0) + y);
+  }
+  const other = U('other', 'Autre', 'Other'), out = [[]];
+  for (let i = 1; i < per.length; i++) {
+    const was = per[i - 1], now = per[i], val = (m, n) => m.items.get(n) || 0;
+    const changes = names.map((name, n) => [name, val(now, n) - val(was, n)]).filter(e => e[1] !== 0).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
+    const over = now.over - was.over, many = changes.length > max || over !== 0;
+    const rest = changes.slice(max).reduce((a, e) => a + e[1], 0) + over;
+    const steps = changes.slice(0, max).map(([name, d]) => ({ name, d, other: false }));
+    if (many) steps.push({ name: other, d: rest, other: true });
+    out.push(steps.sort((a, b) => b.d - a.d));
+  }
+  return out;
+}
+// A breakdown's steps (axes.rs `Bands::stepped`): all of them as mkBands lays them when they fit,
+// else the first ⌊len / minW − 0.6⌋, each bar minW · (1 − inner) wide, and a scroll bar.
+function steppedBands(total, len, inner, minW) {
+  total = Math.max(1, total); minW = Math.max(1, minW);
+  const room = Math.max(1, Math.floor(len / minW - (2 * OUTER_PAD - INNER_PAD)));
+  if (total <= room) return mkBands(total, len, inner, 0);
+  inner = clamp(inner, 0, 0.9);
+  const step = Math.max(len, 1) / (room + 2 * OUTER_PAD - inner), bar = Math.min(minW * (1 - inner), step);
+  return bandsOf(room, total, step, bar, OUTER_PAD * step, bar / 2);
+}
+// The labels under a breakdown's steps shown (axes.rs `step_labels`): flat when each fits its
+// step, else turned, never wrapped (90° when the steps scroll, 35° when they do not), cut to half
+// the chart's height.
+function stepLabels(names, b, px, chartH) {
+  const lh = lineH(px), widest = Math.max(0, ...names.slice(b.from, b.end()).map(c => tw(c, px)));
+  if (widest <= b.step - px * 0.4) return { mode: 'flat', h: 2.8 + lh + 5.7, len: widest, px };
+  const len = Math.min(widest, Math.max(chartH * 0.5, lh));
+  if (b.scrolls) return { mode: 'turn', deg: 90, h: 6 + len + 12, len, px };
+  const sn = Math.sin(35 * Math.PI / 180), cs = Math.cos(35 * Math.PI / 180);
+  return { mode: 'turn', deg: 35, h: 1.6 + len * sn + lh * cs + 15.5, len, px };
+}
 function waterfallChart(ds, box, F, ctx, v) {
   const s = svgRoot(box.w, box.h, ctx);
-  const cd = chartData(ds, ctx, { F, sortDesc: false, maxCats: 60 });
+  // a breakdown's steps scroll; without one the steps share the plot's width
+  const scrolls = ds.cols.some(c => /^breakdown$/i.test(c.role));
+  const cd = chartData(ds, ctx, { F, sortDesc: false, maxCats: scrolls ? MAX_SCROLLED_CATEGORIES : 60 });
   const se = cd.series[0];
   if (!se || !cd.cats.length) return blankVisual(box, ctx, v, s);
+  const mb = num(obj(F.raw.waterfall).max_breakdowns, NaN);
+  const parts = waterfallBreakdown(ds, cd, se, ctx, Number.isFinite(mb) ? Math.floor(clamp(mb, 1, MAX_BREAKDOWN_ITEMS)) : WATERFALL_BREAKDOWNS), broken = !!parts;
   const steps = [];
-  let run = 0, lo = 0, hi = 0;
-  cd.cats.forEach((c, i) => { const x = se.vals[i] || 0; steps.push({ name: c, a: run, b: run + x, x }); run += x; lo = Math.min(lo, run); hi = Math.max(hi, run); });
+  // with a breakdown the value axis spans the steps' ends and the columns' tops, not zero
+  let run = 0, lo = 0, hi = 0, blo = Infinity, bhi = -Infinity;
+  cd.cats.forEach((c, i) => {
+    const x = se.vals[i] || 0;
+    if (parts) {
+      for (const p of parts[i] || []) {
+        steps.push({ name: p.name, a: run, b: run + p.d, x: p.d, kind: p.other ? 'other' : 'change', cat: i });
+        blo = Math.min(blo, run); bhi = Math.max(bhi, run); run += p.d; lo = Math.min(lo, run); hi = Math.max(hi, run);
+      }
+      steps.push({ name: c, a: 0, b: x, x, kind: 'column', cat: i });
+      run = x; blo = Math.min(blo, run); bhi = Math.max(bhi, run);
+    } else { steps.push({ name: c, a: run, b: run + x, x, kind: 'change', cat: i }); run += x; }
+    lo = Math.min(lo, run); hi = Math.max(hi, run);
+  });
+  if (broken && blo <= bhi) { lo = blo; hi = bhi; }
   const total = U('total', 'Total', 'Total');
-  steps.push({ name: total, a: 0, b: run, x: run, total: true });
+  if (!broken) steps.push({ name: total, a: 0, b: run, x: run, kind: 'total', cat: cd.cats.length });
   const px = ctx.chartPx, n = steps.length;
-  // Desktop's waterfall legend: increase, decrease, total
-  const [lt] = F.legend.show !== false ? placeLegend(s, F, [{ name: U('increase', 'Augmentation', 'Increase'), color: ctx.good }, { name: U('decrease', 'Diminution', 'Decrease'), color: BAD }, { name: total, color: ctx.colors[0] }], '', box, ctx) : [0, 0];
+  // Desktop's waterfall legend: increase, decrease, total (and Other with a breakdown)
+  const legend = [{ name: U('increase', 'Augmentation', 'Increase'), color: ctx.good }, { name: U('decrease', 'Diminution', 'Decrease'), color: BAD }, { name: total, color: ctx.colors[0] }];
+  if (broken) legend.push({ name: U('other', 'Autre', 'Other'), color: WATERFALL_OTHER });
+  const [lt] = F.legend.show !== false ? placeLegend(s, F, legend, '', box, ctx) : [0, 0];
   // the renderer's waterfall_chart: the visual's own axis font sizes, catLabels, axisScale
   const vpx = F.y.px || px, cpx = F.x.px || px, names = steps.map(st => st.name);
   const t0 = lt + (F.y.show ? lineH(vpx) / 2 + 2.5 : 4), ch = Math.max(1, box.h - lt), ip = innerPad(F), r = box.w;
@@ -3811,29 +3962,34 @@ function waterfallChart(ds, box, F, ctx, v) {
   const labelsOf = t => { const af = tickFmt(t, se.col, ctx, F.y.units); return t.ticks.map(x => F.y.show ? af(x) : ''); };
   for (let pass = 0; pass < 2; pass++) {
     l = F.y.show ? Math.max(0, ...labelsOf(tk).map(t => tw(t, vpx))) + 10 : 2;
-    bands = mkBands(n, r - l, ip, 0);
-    cl = F.x.show ? catLabels(names, bands.step, cpx, ch, F) : null;
-    bb = box.h - (cl ? cl.h : 4);
+    // a breakdown's steps from the reader's first one (#35)
+    bands = broken ? scrolledBands(steppedBands(n, r - l, ip, minCat(F))) : mkBands(n, r - l, ip, 0);
+    cl = !F.x.show ? null : broken ? stepLabels(names, bands, cpx, ch) : catLabels(names, bands.step, cpx, ch, F);
+    bb = box.h - (bands.scrolls ? SCROLL : 0) - (cl ? cl.h : 4);
     tk = axisScale(lo, hi, bb - t0, true, F.y);
   }
   const tl = labelsOf(tk);
   if (r - l < 8 || bb - t0 < 8) return s;
+  // a column whose base is under the axis' start is cut at the plot's bottom (axisScale clamps)
   const Y = x => bb - tk.f(x) * (bb - t0);
   tk.ticks.forEach((t, k) => {
     if (F.y.grid) s.append(svg('line', { x1: rd(l), x2: rd(r), y1: rd(Y(t)), y2: rd(Y(t)), stroke: ctx.grid, 'stroke-width': 1 }));
     if (tl[k]) s.append(tx(l - 10, Y(t), tl[k], { 'text-anchor': 'end', 'dominant-baseline': 'central', 'font-size': rd(vpx), fill: F.y.color || ctx.muted }));
   });
-  const gw = bands.bar;
-  steps.forEach((st, i) => {
-    const ya = Y(st.a), yb = Y(st.b), x0 = l + bands.x(i);
-    const bar = svg('rect', { x: rd(x0), y: rd(Math.min(ya, yb)), width: rd(gw), height: rd(Math.max(Math.abs(ya - yb), 0.5)),
-      fill: st.total ? ctx.colors[0] : st.x >= 0 ? ctx.good : BAD });
-    // a category's step is a data point (the total is not); the selection fades the others
-    s.append(st.total ? bar : ixMark(bar, v, cdPoint(cd, i, null), cdTip(cd, i, 0, ctx)));
+  const gw = bands.bar, bcol = ds.cols.find(c => /^breakdown$/i.test(c.role));
+  for (let i = bands.from; i < bands.end(); i++) {
+    const st = steps[i], ya = Y(st.a), yb = Y(st.b), x0 = l + bands.x(i);
+    const fill = st.kind === 'total' || st.kind === 'column' ? ctx.colors[0] : st.kind === 'other' ? WATERFALL_OTHER : st.x >= 0 ? ctx.good : BAD;
+    const bar = svg('rect', { x: rd(x0), y: rd(Math.min(ya, yb)), width: rd(gw), height: rd(Math.max(Math.abs(ya - yb), 0.5)), fill });
+    // a category's step is a data point (the total is not); the selection fades the others; a
+    // breakdown step's tip: its category, its item and its change
+    const tip = broken && st.kind !== 'column' ? [[cd.catName, cd.cats[st.cat]], [bcol ? bcol.name : '', st.name], [se.name, fmtCell(st.x, se.col, ctx)]] : cdTip(cd, st.cat, 0, ctx);
+    s.append(st.kind === 'total' ? bar : ixMark(bar, v, cdPoint(cd, st.cat, null), tip));
     // connector from this bar to the next one, at this bar's end
-    if (i + 1 < n) s.append(svg('line', { x1: rd(x0), x2: rd(x0 + bands.step + gw), y1: rd(yb), y2: rd(yb), stroke: '#a6a6a6', 'stroke-width': 1 }));
-  });
-  if (cl) drawCatLabels(s, cl, names, n, bands.step, F.x.color || ctx.muted, i => l + bands.mid(i), bb);
+    if (i + 1 < bands.end()) s.append(svg('line', { x1: rd(x0), x2: rd(x0 + bands.step + gw), y1: rd(yb), y2: rd(yb), stroke: '#a6a6a6', 'stroke-width': 1 }));
+  }
+  if (cl) drawCatLabels(s, cl, names.slice(bands.from, bands.end()), bands.end() - bands.from, bands.step, F.x.color || ctx.muted, k => l + bands.mid(bands.from + k), bb);
+  if (bands.scrolls) scrollBar(s, false, l, r, box.h - SCROLL, bands);
   return s;
 }
 // Treemap (parts.rs `treemap_chart`): d3's squarified layout (golden-ratio aspect target, rows
@@ -4168,8 +4324,11 @@ function multiRowBody(ds, box, F, ctx) {
   const labelC = ctx.classic ? '#a6a6a6' : ctx.muted, barC = mix(ctx.fg, ctx.bg, 0.6);
   const overflow = total - 30 > box.h, wText = overflow ? box.w - 10 : box.w;
   const P = plane(box.w, box.h);
-  for (let n = 0; n < rows.length && n < 200; n++) {
-    const r = rows[n], c0 = first + n * cardH;
+  // the reader's scroll position (#35): the cards that fit whole, from the first one scrolled to
+  const cards = Math.min(rows.length, 200), whole = clamp(Math.floor(box.h / cardH), 1, Math.max(cards, 1));
+  const skip = overflow ? scFirst(false, cards, whole) : 0;
+  for (let n = 0; n + skip < cards; n++) {
+    const r = rows[n + skip], c0 = first + n * cardH;
     if (c0 - 20 > box.h) break;
     if (ti >= 0) pText(P, x0, c0, fitText(fmtCell(r[ti], cols[ti], ctx, false) || BLANK(), wText - x0, tpx, 600), tpx, ctx.muted, { wt: 600 });
     let last = c0;
@@ -4182,7 +4341,11 @@ function multiRowBody(ds, box, F, ctx) {
     const top = ti >= 0 ? c0 - 11.6 : c0 - 9.3;
     pRect(P, 1, top, 2, Math.max(last + 7 - top, 1), barC);
   }
-  if (overflow && total > 0) pRect(P, box.w - 7.5, 1.7, 5.5, clamp(box.h / total * box.h, 20, box.h), '#8a8886');
+  if (overflow && total > 0) {
+    const len = clamp(box.h / total * box.h, 20, box.h), at = 1.7 + scThumbAt(box.h - 1.7, len, skip, cards, whole);
+    pRect(P, box.w - 7.5, at, 5.5, len, '#8a8886');
+    scBar(P, { across: false, x: box.w - 10, y: 0, w: 10, h: box.h, at, len, first: skip, shown: whole, count: cards, step: cardH, unit: 'cards' });
+  }
   return P.el;
 }
 const additive = (c, ds) => ds.truncated !== true && (ds.fake || c.kind === 'measure' ? !fmtParts(c.fmt).pct : c.kind === 'aggregation' && /^(sum|count|countnonnull)$/i.test(c.fn));
@@ -4244,6 +4407,116 @@ const THUMB_W = 8, THUMB_C = '#afaead', SCROLL_W = 19, SORT_ROOM = 8;
 const STEP_INDENT = 10;
 const thumbLen = (len, view, content) => { const track = Math.max(len - 4, THUMB_W); return clamp(track * (view / Math.max(content, 1)), Math.min(THUMB_W, track), track); };
 const pPill = (P, x, y, w, hh) => P.s.append(svg('rect', { x: rd(x), y: rd(y), width: rd(w), height: rd(hh), rx: THUMB_W / 2, fill: THUMB_C }));
+// Scrolling (G165, issue #35), as the app does it (crates/ui/src/visual_scroll.rs): a visual whose
+// items overflow it is drawn from the reader's first item, view state only, kept by page/visual
+// (down, or along a visual's only bar) and page/visual + ACROSS (a grid's columns). Over the
+// thumb's strip lies a scroll bar (`scBar`): role scrollbar with its orientation and position, a
+// label naming what it scrolls; the thumb drags, the track pages, the wheel over the visual
+// scrolls (Shift or a sideways wheel for a bar that runs sideways; the plain wheel too when the
+// visual has no bar down) and, with its focus, the arrows, Page Up / Down, Home and End. A page
+// the server draws (high contrast) gets the positions with its request (`scQuery`).
+const SCROLLED = new Map(), ACROSS = '\u001facross';
+let SC_FOCUS = null, SC_DRAG = null;
+const scKey = across => IXB.pk + '/' + IXB.name + (across ? ACROSS : '');
+// The first item drawn when the reader asked for one: the last items end the view.
+const scFirst = (across, count, shown) => clamp(SCROLLED.get(scKey(across)) || 0, 0, Math.max(count - shown, 0));
+// A thumb `len` long on a track `track` long, `first` of `count` items scrolled past, `shown` in view.
+const scThumbAt = (track, len, first, count, shown) => { const free = Math.max(track - len, 0); return clamp(free * first / Math.max(count - shown, 1), 0, free); };
+const scSig = key => (SCROLLED.get(key) || 0) + '.' + (SCROLLED.get(key + ACROSS) || 0);
+function scSet(key, n) {
+  n = Math.max(0, Math.round(n) || 0);
+  if ((SCROLLED.get(key) || 0) === n) return false;
+  if (n) SCROLLED.set(key, n); else SCROLLED.delete(key);
+  scheduleRender();
+  return true;
+}
+function scLabel(o, all) {
+  const what = o.unit === 'items' ? T('Faire défiler', 'Scroll') + ' ' + clip(o.name || '', 80) + T(' : ', ': ') + T('éléments', 'items')
+    : o.unit === 'cards' ? T('Faire défiler les cartes : cartes', 'Scroll the cards: cards')
+      : o.unit === 'columns' ? T('Faire défiler les colonnes : colonnes', 'Scroll the columns: columns')
+        : o.unit === 'categories' && o.name ? T('Faire défiler', 'Scroll') + ' ' + clip(o.name, 80) + T(' : ', ': ') + T('catégories', 'categories')
+        : o.unit === 'categories' ? T('Faire défiler les catégories : catégories', 'Scroll the categories: categories')
+          : T('Faire défiler les lignes : lignes', 'Scroll the rows: rows');
+  return what + ' ' + (o.first + 1) + '–' + Math.min(o.first + o.shown, all) + ' / ' + all;
+}
+// o: {across, x, y, w, h: the strip in P; at, len: the thumb along it; first, shown, count (the
+// scroll range), all (the result's items), step: an item's length (the wheel's step), unit, name;
+// key: where the position is kept (default scKey(across))}.
+function scBar(P, o) {
+  const key = o.key || scKey(o.across), max = Math.max(o.count - o.shown, 0), all = Math.max(o.all || 0, o.count);
+  if (!(o.w > 0 && o.h > 0) || max <= 0) return null;
+  const el = h('div', { class: 'scb', tabindex: '0', role: 'scrollbar', 'aria-orientation': o.across ? 'horizontal' : 'vertical',
+    'aria-valuemin': '0', 'aria-valuemax': String(max), 'aria-valuenow': String(clamp(o.first, 0, max)), 'aria-label': scLabel(o, all),
+    title: scLabel(o, all), style: { left: rd(o.x) + 'px', top: rd(o.y) + 'px', width: rd(o.w) + 'px', height: rd(o.h) + 'px' } });
+  const go = n => { if (document.activeElement === el) SC_FOCUS = { key, at: Date.now() }; scSet(key, clamp(n, 0, max)); };
+  const page = Math.max(o.shown, 1);
+  // the position asked last (keys repeated before the visual is drawn again add up)
+  const cur = () => clamp(SCROLLED.get(key) || 0, 0, max);
+  el.onkeydown = e => {
+    const back = o.across ? 'ArrowLeft' : 'ArrowUp', forth = o.across ? 'ArrowRight' : 'ArrowDown', at = cur();
+    const to = { [back]: at - 1, [forth]: at + 1, PageUp: at - page, PageDown: at + page, Home: 0, End: max }[e.key];
+    if (to === undefined || e.ctrlKey || e.altKey || e.metaKey) return;
+    e.preventDefault(); e.stopPropagation();
+    go(to);
+  };
+  // the screen pixels per report pixel (the canvas is zoomed to fit), along the bar
+  const zoom = () => { const r = el.getBoundingClientRect(); return Math.max((o.across ? r.width / o.w : r.height / o.h) || 1, 1e-3); };
+  el.onpointerdown = e => {
+    if (e.button !== 0) return;
+    e.preventDefault(); e.stopPropagation();
+    el.focus();
+    const r = el.getBoundingClientRect(), k = zoom(), at = (o.across ? e.clientX - r.left : e.clientY - r.top) / k;
+    if (at < o.at) go(cur() - page);
+    else if (at > o.at + o.len) go(cur() + page);
+    else {
+      // the thumb follows the pointer: an item per (free track / items beyond the view) px
+      const per = Math.max((Math.max((o.across ? o.w : o.h) - o.len, 1) / max) * k, 1e-3);
+      SC_DRAG = { key, across: !!o.across, from: o.across ? e.clientX : e.clientY, first: o.first, per, max };
+    }
+  };
+  // the click itself sends nothing, and is not a click on the visual
+  ixHit(el, () => null, null);
+  el.onclick = e => e.stopPropagation();
+  el.scKey = key;
+  el.scBorn = Date.now();
+  P.tl.append(el);
+  // the wheel over the visual (its plane)
+  const bars = P.el.scBars || (P.el.scBars = []);
+  bars.push({ key, across: !!o.across, first: o.first, max, step: Math.max(o.step || 1, 1e-3), area: o.area || null });
+  if (!P.el.onwheel) P.el.onwheel = scWheel;
+  return el;
+}
+const SC_WHEEL = new Map();
+function scWheel(e) {
+  // the screen pixels per pixel of the drawing, and the pointer in the drawing's pixels
+  const r = this.getBoundingClientRect(), k = r.width / Math.max(this.offsetWidth || 1, 1) || 1;
+  const px = (e.clientX - r.left) / k, py = (e.clientY - r.top) / k;
+  const inside = b => !b.area || (px >= b.area[0] && px <= b.area[0] + b.area[2] && py >= b.area[1] && py <= b.area[1] + b.area[3]);
+  const bars = (this.scBars || []).filter(inside), down = bars.find(b => !b.across), side = bars.find(b => b.across);
+  const sideways = e.shiftKey || (Math.abs(e.deltaX) > Math.abs(e.deltaY));
+  const b = sideways ? side || null : down || side;
+  if (!b) return;
+  const d = sideways ? (e.deltaX || e.deltaY) : e.deltaY;
+  if (!d) return;
+  // lines and pages count as items; pixels as the item's length on screen
+  const items = e.deltaMode === 1 ? d : e.deltaMode === 2 ? d * 5 : d / (b.step * k);
+  const acc = (SC_WHEEL.get(b.key) || 0) + items, by = Math.trunc(acc);
+  const to = clamp(b.first + by, 0, b.max);
+  // at its end the visual lets the page scroll
+  if (to === b.first && by !== 0) { SC_WHEEL.delete(b.key); return; }
+  e.preventDefault(); e.stopPropagation();
+  SC_WHEEL.set(b.key, acc - by);
+  if (by !== 0) { b.first = to; scSet(b.key, to); }
+}
+window.addEventListener('pointermove', e => {
+  if (!SC_DRAG) return;
+  const d = SC_DRAG, by = Math.round(((d.across ? e.clientX : e.clientY) - d.from) / d.per);
+  SC_FOCUS = { key: d.key, at: Date.now() };
+  scSet(d.key, clamp(d.first + by, 0, d.max));
+});
+const scDrop = () => { SC_DRAG = null; };
+window.addEventListener('pointerup', scDrop);
+window.addEventListener('pointercancel', scDrop);
 // The grid (tables.rs `grid_table`): heads [{t, num, bold}], body [[{t, bold, ind, bg, fg, bar,
 // icon, url}]], total row, a matrix's column-group header rows `top` [[{t, span, bold}]]. Columns sized to
 // their content (themed: grown to the width); rows that overflow: the cut row drawn clipped and a
@@ -4299,16 +4572,28 @@ function gridTable(box, ctx, heads, body, total, top, rowHeader, lay) {
   const fitN = clamp(Math.floor(room / rowH), 0, 200);
   const nRows = Math.max(lay.rows != null ? lay.rows : body.length, body.length);
   const scrolls = nRows > fitN && (classic || lay.rowPad != null);
-  const rows = body.slice(0, scrolls ? clamp(Math.ceil(room / rowH), 0, 201) : fitN);
+  // the reader's first row (#35): the last row given ends the body at most
+  const first = scrolls ? scFirst(false, body.length, fitN) : 0;
+  const rows = body.slice(first, first + (scrolls ? clamp(Math.ceil(room / rowH), 0, 201) : fitN));
   const viewW = scrolls ? Math.max(box.w - (classic ? THUMB_W : SCROLL_W), 1) : box.w;
   // themed tables grow to the visual's width; classic ones keep their natural width
   const k = !hscroll && !classic ? viewW / sum : 1;
   const colW = lay.widths.size ? natural.map((w, i) => lay.widths.has(i) ? lay.widths.get(i) : w) : natural.map(w => w * k);
   const tableW = colW.reduce((a, b) => a + b, 0);
   const colX = []; colW.reduce((a, w) => { colX.push(a); return a + w; }, 0);
+  // the reader's first column (#35): whole columns from it, the last ones ending the grid; the
+  // columns before it lie left of the grid. A matrix's row headers stay in place while its values
+  // scroll when they take at most half the grid's width (tables.rs `grid_table`)
+  const nCols = colX.length, frozen = hscroll && !!rowHeader && nCols > 1 && colW[0] <= viewW / 2;
+  const lead = frozen ? 1 : 0, freezeW = frozen ? colW[0] : 0;
+  let lastCol = Math.max(nCols - 1, 0);
+  for (let i = lead; i < nCols; i++) if (tableW - colX[i] <= viewW - freezeW + 0.5) { lastCol = i; break; }
+  const firstCol = hscroll ? Math.min((SCROLLED.get(scKey(true)) || 0) + lead, lastCol) : 0;
+  const shift = (colX[firstCol] || 0) - freezeW;
+  for (let i = lead; i < nCols; i++) colX[i] = i < firstCol ? colX[i] - shift - freezeW : colX[i] - shift;
   const cell = (P, c, i, y, hh, cpx, wt, color, isNum) => {
     const x = colX[i] || 0, w = colW[i] || 0;
-    if (x > viewW) return;
+    if (x > viewW || x + w <= 0) return;
     if (c.bg) pRect(P, x, y, w, hh, c.bg);
     if (c.bar) pRect(P, x + w * c.bar.from, y, Math.max(w * (c.bar.to - c.bar.from), 0), hh, c.bar.color);
     const fw = c.bold ? Math.max(wt, 700) : wt, leftPad = pad + (c.ind || 0) * STEP_INDENT + (c.btn ? matrixButton(P, c, x + pad + (c.ind || 0) * STEP_INDENT, y, hh, px, color) : 0), isz = px;
@@ -4334,8 +4619,10 @@ function gridTable(box, ctx, heads, body, total, top, rowHeader, lay) {
   for (const tr of top) {
     let i = 0;
     for (const c of tr) {
-      const span = Math.max(c.span, 1), x = colX[i] || 0, w = colW.slice(i, i + span).reduce((a, b) => a + b, 0), wt = c.bold ? 700 : headW;
-      if (x <= viewW) pText(g, x + pad, y + rowH / 2, fitText(c.t, w - pad * 2, hpx, wt), hpx, fg, { wt });
+      const span = Math.max(c.span, 1), wt = c.bold ? 700 : headW, end = Math.min(i + span, nCols) - 1;
+      // a column group scrolled partly out keeps its name right of the frozen row headers
+      const x = i >= lead ? Math.max(colX[i] || 0, freezeW) : colX[i] || 0, x1 = (colX[end] || 0) + (colW[end] || 0);
+      if (x <= viewW && x1 > x) pText(g, x + pad, y + rowH / 2, fitText(c.t, x1 - x - pad * 2, hpx, wt), hpx, fg, { wt });
       i += span;
     }
     y += rowH;
@@ -4358,7 +4645,9 @@ function gridTable(box, ctx, heads, body, total, top, rowHeader, lay) {
   if (clipP) g.el.append(clipP.el);
   const tgt = clipP || g;
   let ry = clipP ? 0 : y;
-  rows.forEach((r, kk) => {
+  rows.forEach((r, k0) => {
+    // the row's place in the body (its band, its regions)
+    const kk = first + k0;
     if (kk % 2 === 1) pRect(tgt, 0, ry, tableW, rowH, ctx.band);
     MBTN.last = null;
     heads.forEach((hd, i) => { if (r[i]) cell(tgt, r[i], i, ry, rowH, px, 400, fg, hd.num); });
@@ -4375,7 +4664,7 @@ function gridTable(box, ctx, heads, body, total, top, rowHeader, lay) {
     // white veil, as a table row does)
     if (lay.cellHits && lay.v) for (const [i, pt, tip] of lay.cellHits[kk] || []) {
       const x = colX[i], w = colW[i];
-      if (!(w > 0) || x > viewW) continue;
+      if (!(w > 0) || x > viewW || x + w <= 0) continue;
       if (ptSel(lay.v, pt) === false) pRect(tgt, x, ry, w, rowH, '#ffffff', 1 - IX_DIM);
       ixRect(tgt, x, ry, w, rowH, ptAct(pt), tip);
     }
@@ -4388,8 +4677,19 @@ function gridTable(box, ctx, heads, body, total, top, rowHeader, lay) {
     y += rowH;
   }
   if (rowHeader && colW.length) pRect(g, colW[0] - 1, bodyTop, 1, y - bodyTop, classic ? ctx.accent : ctx.grid);
-  if (scrolls) pPill(P, box.w - THUMB_W, 1.5, THUMB_W, thumbLen(gridH, room, Math.max(nRows * rowH, 1)));
-  if (hscroll) pPill(P, 1.5, box.h - THUMB_W, thumbLen(box.w, viewW, tableW), THUMB_W);
+  if (scrolls) {
+    // the thumb: its length the visible share of the rows, its place the rows above
+    const len = thumbLen(gridH, room, Math.max(nRows * rowH, 1)), at = 1.5 + scThumbAt(Math.max(gridH - 4, THUMB_W), len, first, nRows, fitN);
+    pPill(P, box.w - THUMB_W, at, THUMB_W, len);
+    scBar(P, { across: false, x: viewW, y: 0, w: box.w - viewW, h: gridH, at, len, first, shown: fitN, count: body.length, all: nRows, step: rowH, unit: 'rows' });
+  }
+  if (hscroll) {
+    // its length the visible share of the columns, its place the columns left of the grid
+    const scrolling = Math.max(nCols - lead, 0), shown = Math.max(nCols - lastCol, 1), at0 = Math.max(firstCol - lead, 0);
+    const len = thumbLen(box.w, viewW - freezeW, tableW - freezeW), at = 1.5 + scThumbAt(Math.max(box.w - 4, THUMB_W), len, at0, scrolling, shown);
+    pPill(P, at, box.h - THUMB_W, len, THUMB_W);
+    scBar(P, { across: true, x: 0, y: gridH, w: box.w, h: box.h - gridH, at, len, first: at0, shown, count: scrolling, step: (tableW - freezeW) / Math.max(scrolling, 1), unit: 'columns' });
+  }
   return P.el;
 }
 function sumCol(rows, i) { let t = 0; for (const r of rows) if (finite(r[i])) t += r[i]; return t; }
@@ -4401,7 +4701,8 @@ function tableBody(ds, box, F, ctx, v) {
   const isN = cols.map((c, i) => isNumCol(c, rows, i));
   const heads = cols.map((c, i) => ({ t: c.name, num: isN[i], bold: false }));
   const sty = ds.styles && ds.styles.size ? ds.styles : null, cst = F.colStyles;
-  const body = rows.slice(0, 200).map((r, k) => cols.map((c, i) => styled(fmtCell(r[i], c, ctx, false), sty && sty.get(k + ':' + i), cst.get(i))));
+  // the rows the reader scrolls through: those the snapshot gives (#35)
+  const body = rows.slice(0, 1000).map((r, k) => cols.map((c, i) => styled(fmtCell(r[i], c, ctx, false), sty && sty.get(k + ':' + i), cst.get(i))));
   const sums = cols.map((c, i) => isN[i] && additive(c, ds));
   const word = U('total', 'Total', 'Total');
   // the engine's total row (evaluated like Desktop's, not added up) when it has one
@@ -4642,7 +4943,113 @@ const SLC = {
   header: '#000000', item: '#666666', on: '#212121', partial: '#c8c8c8', input: '#eaeaea', disabled: '#b2b2b2', chev: '#6e6e6e',
   expand: '#82807e', search: '#757575', rule: '#d7d7d7', tileOn: '#333333', newText: '#333333', btnBorder: '#aaaaaa', field: '#eaeaea', arrow: '#c2c2c2',
 };
-const MAX_SL_ITEMS = 300;
+const MAX_SL_ITEMS = 1000;
+// A list, new list or button slicer's scroll bar (slicers.rs `scrolled`, #35): when its `n` items
+// (rows of tiles for buttons) overflow the strip from `top` to the bottom, `whole` of them fitting
+// whole, each `step` px high, the items are drawn from the reader's item, a 5.5 px thumb at the
+// right and the scroll bar over it. Returns the first item drawn and the bar's width (0: they fit).
+const SL_BAR_W = 10, SL_THUMB_W = 5.5, SL_MIN_TILE_H = 32;
+function slScrolled(P, b, top, n, whole, step, st) {
+  const track = b.h - top;
+  if (n <= whole || whole === 0 || !(track > 0) || b.w <= SL_BAR_W * 2) return { first: 0, bar: 0 };
+  const first = scFirst(false, n, whole), len = clamp(whole / n * track, Math.min(20, track), track), at = scThumbAt(track, len, first, n, whole);
+  pRect(P, b.w - 2 - SL_THUMB_W, top + at, SL_THUMB_W, len, '#8a8886');
+  scBar(P, { across: false, x: b.w - SL_BAR_W, y: top, w: SL_BAR_W, h: track, at, len, first, shown: whole, count: n, step, unit: 'items', name: st.name });
+  return { first, bar: SL_BAR_W };
+}
+// A slicer's items for the keyboard and screen readers (G175, as the app's slicer_items.rs): each
+// item drawn is a check box, or a radio button for single select, named after its value as drawn,
+// with its state (mixed for a partly selected "Select all") and its place among the items, in a
+// group (radio group) named after the slicer. Ctrl+Right on the focused slicer enters its items;
+// the arrows (a button slicer's tiles in reading order), Home and End move the focus, an item past
+// the ones shown scrolls the slicer to it; Space or Enter selects as a click does, Ctrl+Space adds
+// as Ctrl+click does, and the status line says the new state; Escape goes back to the slicer. The
+// items take the focus from the keys only (tabindex -1), so Tab leaves them.
+let SLI_FOCUS = null;
+// nav: {n: the items, per: items per scroll step (a row of tiles), first: the first step drawn,
+// whole: the steps that fit, across: the bar runs sideways}
+function slGroup(P, st, nav) {
+  const g = h('div', { class: 'slg', role: st.single === true ? 'radiogroup' : 'group', 'aria-label': st.name });
+  g.slNav = Object.assign({ vkey: IXB.pk + '/' + IXB.name, skey: scKey(!!nav.across) }, nav);
+  P.tl.append(g);
+  return g;
+}
+// item: {label, state: 0 clear, 1 checked, 2 mixed, radio, index}; act: the click's action.
+function slItem(g, x, y, w, hh, item, act) {
+  if (!g || !(w > 0 && hh > 0)) return null;
+  const nav = g.slNav, checked = item.state === 2 ? 'mixed' : String(item.state === 1);
+  const el = h('div', { class: 'sli', tabindex: '-1', role: item.radio ? 'radio' : 'checkbox', 'aria-checked': checked,
+    'aria-posinset': String(item.index + 1), 'aria-setsize': String(nav.n), 'aria-label': item.label,
+    style: { left: rd(x) + 'px', top: rd(y) + 'px', width: rd(w) + 'px', height: rd(hh) + 'px' } });
+  el.onkeydown = e => {
+    const i = item.index, grid = nav.per > 1;
+    const to = { ArrowLeft: i - 1, ArrowRight: i + 1, ArrowUp: grid ? i - nav.per : i - 1, ArrowDown: grid ? i + nav.per : i + 1, Home: 0, End: nav.n - 1 }[e.key];
+    if (to !== undefined && !e.altKey) {
+      e.preventDefault(); e.stopPropagation();
+      slReach(g, clamp(to, 0, nav.n - 1));
+    } else if ((e.key === ' ' || e.key === 'Enter') && act) {
+      e.preventDefault(); e.stopPropagation();
+      if (!ixOn()) return;
+      const a = act({ ctrlKey: e.key === ' ' && (e.ctrlKey || e.metaKey), metaKey: false });
+      if (!a) return;
+      SLI_FOCUS = { vkey: nav.vkey, index: i, say: true, at: Date.now() };
+      ixSend(a);
+    } else if (e.key === 'Escape') {
+      e.preventDefault(); e.stopPropagation();
+      const box = el.closest('.vis');
+      if (box) box.focus();
+    }
+  };
+  el.dataset.i = String(item.index);
+  el.slBorn = Date.now();
+  ixHit(el, act, null);
+  g.append(el);
+  return el;
+}
+// The scroll bar or slicer item that had the focus before its visual was drawn anew gets it back
+// as soon as the new one is in the page (after each render and each batch of visuals built), so
+// no key is lost in between; a selection made from the keyboard is said in the status line once
+// the slicer shows it (a few seconds at most).
+function focusPending() {
+  // only an element drawn after the request (the old one may still be in the page)
+  const s = SC_FOCUS;
+  if (s && Date.now() - s.at > 5000) SC_FOCUS = null;
+  else if (s) {
+    const el = [...document.querySelectorAll('.scb')].find(x => x.scKey === s.key && x.scBorn >= s.at);
+    if (el) { SC_FOCUS = null; if (document.activeElement !== el) el.focus(); }
+  }
+  const f = SLI_FOCUS;
+  if (f && Date.now() - f.at > 5000) { SLI_FOCUS = null; return; }
+  if (!f) return;
+  const el = [...document.querySelectorAll('.slg')].filter(g => g.slNav && g.slNav.vkey === f.vkey)
+    .map(g => g.querySelector('.sli[data-i="' + f.index + '"]')).find(x => x && x.slBorn >= f.at);
+  if (!el) return;
+  SLI_FOCUS = null;
+  if (document.activeElement !== el) el.focus();
+  const c = el.getAttribute('aria-checked');
+  if (f.say) ixMsg(el.getAttribute('aria-label') + ' : ' + (c === 'true' ? T('sélectionné', 'selected') : c === 'mixed' ? T('sélection partielle', 'partly selected') : T('non sélectionné', 'not selected')));
+}
+// Focuses item `j` of a slicer's group, scrolling the slicer to it when it is not shown.
+function slReach(g, j) {
+  const nav = g.slNav, el = g.querySelector('.sli[data-i="' + j + '"]'), step = Math.floor(j / Math.max(nav.per, 1));
+  if (el && step >= nav.first && step < nav.first + nav.whole) { el.focus(); return; }
+  if (nav.whole <= 0) { if (el) el.focus(); return; }
+  SLI_FOCUS = { vkey: nav.vkey, index: j, say: false, at: Date.now() };
+  if (!scSet(nav.skey, step < nav.first ? step : step - nav.whole + 1)) { SLI_FOCUS = null; if (el) el.focus(); }
+}
+// Ctrl+Right on a focused slicer enters its items (its first item shown), or opens a dropdown
+// slicer's list.
+document.addEventListener('keydown', e => {
+  if (!(e.ctrlKey && e.key === 'ArrowRight')) return;
+  const box = document.activeElement;
+  if (!box || !box.classList || !box.classList.contains('vis')) return;
+  const first = box.querySelector('.sli'), dd = first ? null : box.querySelector('.sldd'), open = dd && HIT.get(dd);
+  if (first) { e.preventDefault(); first.focus(); return; }
+  if (!open) return;
+  e.preventDefault();
+  const r = dd.getBoundingClientRect();
+  open({ clientX: r.left, clientY: r.bottom - 8, ctrlKey: false, metaKey: false });
+});
 // The slicer words in Desktop's UI language: the snapshot's `ui.strings`, else (words it does
 // not carry) French or English by the UI language, else by the model culture.
 function slWords(ctx) {
@@ -4700,6 +5107,8 @@ function slicerBody(ds, box, F, ctx, v, dmode) {
     if (missing.length) { vals.push(...missing.slice(0, Math.max(MAX_SL_ITEMS - vals.length, 0))); vals.sort(cmpRaw); }
   }
   const labels = vals.map(x => fmtCell(x, col, ctx) || BLANK());
+  // the name of its scroll bar and of its items' group
+  st.name = clip(str(v.title) || (col ? col.name : '') || typeLabel(v), 80);
   const P = plane(b.w, b.h), px10 = 10 * PT;
   if (dmode === 'list' || dmode === 'tiles' || dmode === 'text') {
     // Desktop shows these visuals' title (the field name) by default: drawn here when the
@@ -4765,32 +5174,52 @@ function slList(P, ctx, b, top, st, vals, labels, hierarchy) {
   }
   const cx = hierarchy ? bx + 21.3 : bx, tx = hierarchy ? bx + 43.3 : bx + 22.7;
   const A = slActs();
-  const row = (yy, s, state, act) => {
+  // the rows: "Select all" first, then the values; those that fit whole, from the reader's row
+  // when they overflow (#35)
+  const all = st.selectAll && st.single !== true, n = vals.length + (all ? 1 : 0), room = b.h - y - bs;
+  const whole = room < 0 ? 0 : Math.floor(room / pitch) + 1;
+  const { first, bar } = slScrolled(P, b, y, n, whole, pitch, st), wi = b.w - bar;
+  const g = slGroup(P, st, { n, per: 1, first, whole });
+  const row = (yy, s, state, act, index) => {
     if (hierarchy) chevRight(P, 11.8, yy + 1.8, 4.6, 9.6, SLC.expand);
     slCheck(P, cx, yy, bs, state, p);
-    slText(P, tx, yy + 12.5, fitText(s, Math.max(b.w - tx - 2, 0), px), px, p.item);
-    ixRect(P, 0, yy - 2.8, b.w, pitch, act, null);
+    slText(P, tx, yy + 12.5, fitText(s, Math.max(wi - tx - 2, 0), px), px, p.item);
+    slItem(g, 0, yy - 2.8, wi, pitch, { label: s, state, radio: st.single === true, index }, act);
   };
-  if (st.selectAll && st.single !== true) {
-    if (y + bs > b.h) return;
-    const on = vals.filter(st.isOn).length;
-    row(y, w.selectAll, on === 0 ? 0 : on >= vals.length ? 1 : 2, A.all);
-    y += pitch;
-  }
-  for (let i = 0; i < vals.length; i++) {
+  for (let k = first; k < n; k++) {
     if (y + bs > b.h) break;
-    row(y, labels[i], st.isOn(vals[i]) ? 1 : 0, A.toggle(vals[i]));
+    if (all && k === 0) {
+      const on = vals.filter(st.isOn).length;
+      row(y, w.selectAll, on === 0 ? 0 : on >= vals.length ? 1 : 2, A.all, k);
+    } else {
+      const i = k - (all ? 1 : 0);
+      row(y, labels[i], st.isOn(vals[i]) ? 1 : 0, A.toggle(vals[i]), k);
+    }
     y += pitch;
   }
 }
 // Classic tiles (the horizontal list): as many tiles as fit at 60 px or more each.
 function slTiles(P, ctx, b, top, st, vals, labels) {
-  const p = slPal(ctx), px = 10 * PT, x0 = 18.5, x1 = Math.max(b.w - 17.5, 19.5), y0 = top + 2, th = Math.max(b.h - y0 + 1, 8);
+  const p = slPal(ctx), px = 10 * PT, x0 = 18.5, x1 = Math.max(b.w - 17.5, 19.5), y0 = top + 2;
+  let th = Math.max(b.h - y0 + 1, 8);
   const n = clamp(vals.length, 1, Math.max(Math.floor((x1 - x0) / 60), 1)), pitch = (x1 - x0) / n;
-  for (let k = 0; k < Math.min(n, vals.length); k++) {
-    const tx = x0 + k * pitch, on = st.isOn(vals[k]);
+  // tiles past the visual's width scroll sideways from the reader's tile (#35): a bar under them
+  // (slicers.rs `tiles`)
+  const total = vals.length, scrolls = total > n && th > SL_BAR_W * 2;
+  let first = 0;
+  if (scrolls) {
+    th -= SL_BAR_W;
+    first = scFirst(false, total, n);
+    const track = x1 - x0, len = clamp(n / total * track, Math.min(20, track), track), at = scThumbAt(track, len, first, total, n);
+    pRect(P, x0 + at, y0 + th + (SL_BAR_W - SL_THUMB_W) / 2, len, SL_THUMB_W, '#8a8886');
+    scBar(P, { across: true, x: x0, y: y0 + th, w: track, h: SL_BAR_W, at, len, first, shown: n, count: total, step: pitch, unit: 'items', name: st.name, key: scKey(false) });
+  }
+  // the tiles the keyboard walks: every one when they scroll
+  const g = slGroup(P, st, { n: scrolls ? total : Math.min(n, total), per: 1, first, whole: n });
+  for (let k = first; k < Math.min(first + n, total); k++) {
+    const tx = x0 + (k - first) * pitch, on = st.isOn(vals[k]);
     if (on) pRect(P, tx + 0.8, y0, pitch - 1.6, th, SLC.tileOn);
-    ixRect(P, tx + 0.8, y0, pitch - 1.6, th, slActs().toggle(vals[k]), null);
+    slItem(g, tx + 0.8, y0, pitch - 1.6, th, { label: labels[k], state: on ? 1 : 0, radio: st.single === true, index: k }, slActs().toggle(vals[k]));
     slText(P, tx + pitch / 2, y0 + th / 2 + 4.7, fitText(labels[k], Math.max(pitch - 12, 0), px), px, on ? '#ffffff' : p.item, { anchor: 'middle' });
   }
 }
@@ -4806,7 +5235,9 @@ function slDropdown(P, ctx, b, top, st, vals, labels) {
   pFrame(P, x0 + 0.5, y0 + 0.5, bw - 1, bh - 1, SLC.input);
   slText(P, x0 + 6, y0 + 20.6, fitText(text, Math.max(bw - 34, 0), px), px, p.item);
   chevDown(P, x0 + bw - 18.3, y0 + 11.6, 12, 6, SLC.chev, 1);
-  ixRect(P, x0, y0, bw, bh, slDropPopup(st, vals, labels, w), null);
+  const dd = ixRect(P, x0, y0, bw, bh, slDropPopup(st, vals, labels, w), null);
+  // Ctrl+Right on the focused slicer opens its list (G175)
+  if (dd) dd.classList.add('sldd');
 }
 // Between / before / after: two inputs side by side (sized to their text, at least 73 px), then
 // the slider (a 3 px track between 4 x 14 px handles).
@@ -4982,14 +5413,18 @@ function slRelative(P, ctx, b, top, rel, fmt) {
 function newListSlicer(P, ctx, b, st, vals, labels) {
   const px = 8 * PT, c = ctx.classic ? SLC.newText : ctx.fg, radio = st.single !== false, pitch = 34, d = 16;
   let y = 9.4;
-  for (let i = 0; i < vals.length; i++) {
+  // the rows that fit whole, from the reader's row when they overflow (#35)
+  const room = b.h - y - d, whole = room < 0 ? 0 : Math.floor(room / pitch) + 1;
+  const { first, bar } = slScrolled(P, b, 0, vals.length, whole, pitch, st), wi = b.w - bar;
+  const g = slGroup(P, Object.assign({}, st, { single: radio }), { n: vals.length, per: 1, first, whole });
+  for (let i = first; i < vals.length; i++) {
     if (y + d > b.h) break;
     const on = st.isOn(vals[i]);
-    ixRect(P, 0, y - 9, b.w, pitch, slActs().toggle(vals[i]), null);
+    slItem(g, 0, y - 9, wi, pitch, { label: labels[i], state: on ? 1 : 0, radio, index: i }, slActs().toggle(vals[i]));
     if (radio) { pCircle(P, 1 + d / 2, y + d / 2, d / 2 - 0.5, null, c, 1); if (on) pCircle(P, 1 + d / 2, y + d / 2, d / 4, c); }
     else if (on) pRR(P, 1, y, d, d, 2, c);
     else pRR(P, 1.5, y + 0.5, d - 1, d - 1, 2, null, c, 1);
-    slText(P, 25, y + d / 2 + 4.7, fitText(labels[i], Math.max(b.w - 30, 0), px), px, c);
+    slText(P, 25, y + d / 2 + 4.7, fitText(labels[i], Math.max(wi - 30, 0), px), px, c);
     y += pitch;
   }
 }
@@ -4997,13 +5432,19 @@ function newListSlicer(P, ctx, b, st, vals, labels) {
 function buttonSlicer(P, ctx, b, st, vals, labels) {
   const px = 8 * PT, c = ctx.classic ? SLC.newText : ctx.fg, n = Math.max(vals.length, 1), gap = 8;
   const cols = Math.max(Math.min(n, Math.max(Math.floor((b.w + gap) / 100), 1)), 1), rows = Math.ceil(n / cols);
-  const bw = Math.max((b.w + gap) / cols - gap, 4), bh = Math.max((b.h + gap) / rows - gap, 4);
-  for (let k = 0; k < vals.length && k < MAX_SL_ITEMS; k++) {
-    const cx = (k % cols) * (bw + gap), cy = Math.floor(k / cols) * (bh + gap);
+  // the rows share the height down to a least tile height; past it they scroll by rows of tiles
+  // from the reader's row (#35)
+  const whole = Math.min(rows, Math.max(Math.floor((b.h + gap) / (SL_MIN_TILE_H + gap)), 1));
+  const bh = Math.max((b.h + gap) / whole - gap, 4);
+  const { first, bar } = slScrolled(P, b, 0, rows, whole, bh + gap, st);
+  const bw = Math.max((b.w - bar + gap) / cols - gap, 4), skip = first * cols, count = Math.min(vals.length, MAX_SL_ITEMS);
+  const g = slGroup(P, st, { n: count, per: cols, first, whole });
+  for (let k = skip; k < count; k++) {
+    const cx = ((k - skip) % cols) * (bw + gap), cy = Math.floor((k - skip) / cols) * (bh + gap);
     if (cy >= b.h) break;
     const on = st.isOn(vals[k]);
     pRR(P, cx + 0.5, cy + 0.5, bw - 1, bh - 1, 0, on ? SLC.tileOn : null, SLC.btnBorder, 1);
-    ixRect(P, cx, cy, bw, bh, slActs().toggle(vals[k]), null);
+    slItem(g, cx, cy, bw, bh, { label: labels[k], state: on ? 1 : 0, radio: st.single === true, index: k }, slActs().toggle(vals[k]));
     slText(P, cx + 13, cy + bh / 2 + 3.7, fitText(labels[k], Math.max(bw - 26, 0), px, 600), px, on ? '#ffffff' : c, { wt: 600 });
   }
 }
@@ -5135,7 +5576,7 @@ const BODY = {
 // (same coordinates and inherited attributes) and then moved into HTML spans over the SVG.
 function liftText(s) {
   const texts = s.querySelectorAll('text');
-  if (!texts.length) return s;
+  if (!texts.length && !s.scSpec) return s;
   const layer = h('div', { class: 'tl' });
   for (const t of texts) {
     const attr = k => { for (let e = t; e && e.getAttribute; e = e.parentNode) { const x = e.getAttribute(k); if (x != null) return x; } return null; };
@@ -5157,7 +5598,10 @@ function liftText(s) {
     } }, t.textContent));
     t.remove();
   }
-  return h('div', { class: 'svw' }, s, layer);
+  const el = h('div', { class: 'svw' }, s, layer);
+  // a chart's category scroll bar (#35), named after the chart
+  if (s.scSpec) scBar({ el, tl: layer }, s.scSpec);
+  return el;
 }
 
 // Small multiples (format.small_multiples): one panel per value of the split column, in a grid,
@@ -5288,6 +5732,7 @@ function beginRenderPass(count) {
 function pumpJobs(budget) {
   const t0 = performance.now();
   while (RC.next < RC.jobs.length && performance.now() - t0 < budget) RC.jobs[RC.next++]();
+  focusPending();
   if (RC.next < RC.jobs.length) {
     if (!RC.pumping) { RC.pumping = true; requestAnimationFrame(() => { RC.pumping = false; pumpJobs(12); }); }
   } else if (RC.stats.pending) {
@@ -5297,6 +5742,9 @@ function pumpJobs(budget) {
 }
 function attachRendered(box, e) {
   box.append(e.el);
+  // a visual holding a scroll bar or slicer items is a group, so screen readers reach them (a
+  // button's content is not)
+  if (e.el.querySelector && e.el.querySelector('.scb, .sli')) box.setAttribute('role', 'group');
   if (e.reason) box.append(h('span', { class: 'nod', title: e.reason }, T('aperçu sans données', 'no data · preview')));
   if (e.note) box.append(h('span', { class: 'nod fil', title: e.note }, T('filtres ignorés', 'filters ignored')));
   if (e.pending) box.append(h('span', { class: 'nod pend', title: T('Sélection en attente : cliquez sur « Appliquer tous les segments »', 'Pending selection: click "Apply all slicers"') }, T('en attente', 'pending')));
@@ -5305,15 +5753,47 @@ function attachRendered(box, e) {
 // the renderer's image of the visual (its selection dimmed) and its hit map in the visual's
 // pixels; a click sends the hit's view.interact action (Ctrl adds), a hover shows its rows.
 const ownDrawn = v => isObj(v.drawing) && IMG_ID.test(str(v.drawing.asset));
+// A visual box to focus when it is next drawn anew (a dropdown slicer after a selection from the
+// keyboard), a few seconds at most.
+let VIS_FOCUS = null;
 function ownDrawing(v, pk) {
   IXB = { pk, name: str(v.name) };
   const d = obj(v.drawing), W = clamp(num(v.width, 1), 1, 20000), H = clamp(num(v.height, 1), 1, 20000);
   const root = h('div', { class: 'rv', style: { width: W + 'px', height: H + 'px' } });
   root.append(h('img', { class: 'rimg', src: 'api/asset/' + str(d.asset) + VQ, alt: clip(str(v.title) || typeLabel(v), 120), decoding: 'async', draggable: 'false',
     style: { objectFit: 'fill' }, onerror: e => e.target.classList.add('broken') }));
-  const s = svg('svg', { width: rd(W), height: rd(H), viewBox: '0 0 ' + rd(W) + ' ' + rd(H), style: 'position:absolute;left:0;top:0' });
-  for (const x of arr(d.hits).slice(0, 5000)) {
-    const o = obj(x), sh = obj(o.shape), a = o.action, tip = arr(o.tip).filter(r => Array.isArray(r) && r.length === 2);
+  const s = svg('svg', { width: rd(W), height: rd(H), viewBox: '0 0 ' + rd(W) + ' ' + rd(H), style: { position: 'absolute', left: '0', top: '0' } });
+  // the scroll bars (#35) and slicer items (G175) of a page the server drew, over the image
+  const tl = h('div', { class: 'tl' }), P = { el: root, tl }, groups = new Map(), hits = arr(d.hits).slice(0, 5000);
+  const views = new Map(hits.map(x => obj(obj(x).scroll)).filter(m => str(m.visual) && str(m.key) === str(m.visual)).map(m => [str(m.visual), m]));
+  const box4 = sh => { const r = arr(obj(sh).rect).map(Number); return r.length === 4 && r.every(Number.isFinite) && r[2] > 0 && r[3] > 0 ? r : null; };
+  for (const x of hits) {
+    const o = obj(x), r = box4(o.shape), m = obj(o.scroll), c = obj(o.check), a = o.action;
+    if (!r) continue;
+    if (str(m.visual) && str(m.key)) {
+      const num0 = k => Math.max(Math.round(num(m[k], 0)), 0);
+      IXB = { pk, name: str(m.visual) };
+      scBar(P, { across: m.across === true, x: r[0], y: r[1], w: r[2], h: r[3], at: num(m.thumb_at, 0), len: num(m.thumb_len, 0), first: num0('first'),
+        shown: num0('shown'), count: num0('count'), all: num0('all'), step: num(m.step, 1), unit: str(m.unit), key: pk + '/' + str(m.key),
+        name: clip(str(obj(snapVisual(pk, str(m.visual))).title) || str(m.visual), 80),
+        area: [r[0] + num(m.area_x, 0), r[1] + num(m.area_y, 0), num(m.area_w, 0), num(m.area_h, 0)] });
+      continue;
+    }
+    if (isObj(o.check) && isObj(a) && str(a.visual)) {
+      const vn = str(a.visual), view = obj(views.get(vn));
+      IXB = { pk, name: vn };
+      if (!groups.has(vn)) {
+        const per = clamp(Math.round(num(c.per_row, 1)), 1, 1000), sv = obj(snapVisual(pk, vn));
+        groups.set(vn, slGroup(P, { single: c.radio === true, name: clip(str(sv.title) || vn, 80) },
+          { n: clamp(Math.round(num(c.count, 0)), 0, 1e6), per, first: Math.round(num(view.first, 0)), whole: views.has(vn) ? Math.round(num(view.shown, 0)) : 1e6 }));
+      }
+      const act = o.ctrl === true ? e => Object.assign({}, a, { ctrl: !!(e.ctrlKey || e.metaKey) }) : () => a;
+      const st = Math.round(num(c.state, 0));
+      slItem(groups.get(vn), r[0], r[1], r[2], r[3], { label: clip(str(c.label), 200), state: st === 1 || st === 2 ? st : 0, radio: c.radio === true,
+        index: clamp(Math.round(num(c.index, 0)), 0, 1e6) }, act);
+      continue;
+    }
+    const sh = obj(o.shape), tip = arr(o.tip).filter(r => Array.isArray(r) && r.length === 2);
     const n = k => arr(sh[k]).map(Number);
     let el = null;
     if (Array.isArray(sh.rect)) { const [rx, ry, rw, rh] = n('rect'); if (rw > 0 && rh > 0) el = svg('rect', { x: rd(rx), y: rd(ry), width: rd(rw), height: rd(rh) }); }
@@ -5328,7 +5808,7 @@ function ownDrawing(v, pk) {
     const act = isObj(a) ? (o.ctrl === true ? e => Object.assign({}, a, { ctrl: !!(e.ctrlKey || e.metaKey) }) : () => a) : null;
     ixHit(el, act, tip.length ? tip.map(r => [str(r[0]), str(r[1])]) : null);
   }
-  root.append(s);
+  root.append(s, tl);
   return root;
 }
 // A drillable visual's header icons, as the app draws them (crates/ui/src/drill.rs): drill up,
@@ -5339,8 +5819,8 @@ function ownDrawing(v, pk) {
 const DRILL_ICONS = [
   ['drill_up', 'can_up', ['M8 13V3', 'M4.5 6.5L8 3l3.5 3.5']],
   ['drill_mode', null, ['M8 4.5v7', 'M5.5 9L8 11.5 10.5 9', 'M8 1.8a6.2 6.2 0 1 1 0 12.4a6.2 6.2 0 1 1 0-12.4z']],
-  ['drill_next', 'can_down', ['M5.5 3v10', 'M3.5 11l2 2 2-2', 'M10.5 3v10', 'M8.5 11l2 2 2-2']],
-  ['drill_expand', 'can_down', ['M8 2.5v4.5', 'M8 7L4 12', 'M8 7l4 5', 'M4 9v3h3', 'M12 9v3H9']],
+  ['drill_next', 'can_next', ['M5.5 3v10', 'M3.5 11l2 2 2-2', 'M10.5 3v10', 'M8.5 11l2 2 2-2']],
+  ['drill_expand', 'can_expand', ['M8 2.5v4.5', 'M8 7L4 12', 'M8 7l4 5', 'M4 9v3h3', 'M12 9v3H9']],
 ];
 let DRILL_FOCUS = null;
 function drillLabel(action, on) {
@@ -5429,8 +5909,8 @@ function ctxMenu(x, y, pk, v, point, path, back) {
   if (drill) {
     item(T('Descendre', 'Drill down'), !!point && dr.can_down === true, () => ixSend(withRole({ action: 'drill_down', point })), point ? null : pick);
     item(T('Remonter', 'Drill up'), dr.can_up === true, () => ixSend(withRole({ action: 'drill_up' })));
-    item(T('Afficher le niveau suivant', 'Show next level'), dr.can_down === true, () => ixSend(withRole({ action: 'drill_next' })));
-    item(T('Développer au niveau suivant', 'Expand to next level'), dr.can_down === true, () => ixSend(withRole({ action: 'drill_expand' })));
+    item(T('Afficher le niveau suivant', 'Show next level'), dr.can_next === true, () => ixSend(withRole({ action: 'drill_next' })));
+    item(T('Développer au niveau suivant', 'Expand to next level'), dr.can_expand === true, () => ixSend(withRole({ action: 'drill_expand' })));
   }
   if (drill && obj(v.drill).matrix === true) {
     // Selection needs a member (a row header's +/-); Entire level is that member's level
@@ -5635,7 +6115,9 @@ document.addEventListener('mousemove', e => {
 });
 function renderedBox(v, rank, pw, ph, pk, ctx) {
   const kind = isGroup(v) ? null : renderKind(v);
-  const name = str(v.name), key = pk + '/' + name, sig0 = S.sigs.get('v:' + key);
+  const name = str(v.name), key = pk + '/' + name, sig1 = S.sigs.get('v:' + key);
+  // the reader's scroll positions draw it anew (#35)
+  const sig0 = sig1 != null ? sig1 + '|' + scSig(key) : sig1;
   const sig = sig0 != null && kind === 'nav' ? sig0 + '|' + ctx.pagesId : sig0;
   const cacheable = !!kind && !!name && sig != null && !RC.used.has(key);
   if (cacheable) RC.used.add(key);
@@ -5650,6 +6132,8 @@ function renderedBox(v, rank, pw, ph, pk, ctx) {
   }
   const drawn = !isGroup(v) && !kind && ownDrawn(v);
   const box = visualShell(v, rank, pw, ph, pk, cls('r', !isGroup(v) && !kind && !drawn && 'wf'));
+  if (VIS_FOCUS && Date.now() - VIS_FOCUS.at > 5000) VIS_FOCUS = null;
+  if (VIS_FOCUS && VIS_FOCUS.key === key) { VIS_FOCUS = null; requestAnimationFrame(() => { if (box.isConnected) box.focus(); }); }
   if (isGroup(v)) return box;
   if (ixOn() && isObj(v.drill)) box.append(drillHead(v, pk));
   // One header row when the visual has both: drill icons first, then More options (Tab follows it).

@@ -1,12 +1,12 @@
-//! L0: a pure-Rust reader of DuckDB database files (storage version 64, the format DuckDB 0.9
-//! to 1.5 write by default): the headers, the catalog's schemas, tables and views, and the rows
-//! of plain tables (docs/formats/duckdb.md).
+//! L0: a pure-Rust reader of DuckDB database files (storage versions 64, the format DuckDB 0.9
+//! to 1.5 write by default, to 68, DuckDB 1.5's own): the headers, the catalog's schemas, tables
+//! and views, and the rows of plain tables (docs/formats/duckdb.md).
 //!
 //! Role: parse duckdb
 //!
 //! Input files are hostile: every length, offset and count read from the file is bounded
 //! before use, every block checksum is checked, and what this reader does not decode
-//! (compressions such as ZSTD, nested types, newer storage versions) is refused by name, never
+//! (a compression no release writes, types such as BIT, newer storage versions) is refused by name, never
 //! guessed.
 
 #![deny(
@@ -23,13 +23,17 @@
 mod alp;
 mod block;
 mod catalog;
+mod chimp;
 mod compress;
 mod fsst;
+mod roaring;
 mod serial;
 mod table;
 mod value;
+mod wal;
+mod zstd;
 
-pub use block::{Header, STORAGE_VERSION};
+pub use block::{Header, LATEST_STORAGE_VERSION, STORAGE_VERSION};
 pub use catalog::{ColumnInfo, Database, TableInfo, ViewInfo};
 pub use table::Rows;
 pub use value::{Type, Value};

@@ -123,7 +123,7 @@ const INSIDE_LABEL: &str = "an automatic inside data label takes the theme's bac
 /// report (docs/render.md, "Desktop capture of the render test report"): BIcraft keeps them, so
 /// the report looks as it does in Power BI, and the contrast check accepts them, each for its
 /// reason: (text, background, reason).
-const DESKTOP_COLOURS: [(&str, &str, &str); 5] = [
+const DESKTOP_COLOURS: [(&str, &str, &str); 6] = [
     ("#FFFFFF", "#118DFF", INSIDE_LABEL),
     ("#FFFFFF", "#E66C37", INSIDE_LABEL),
     ("#FFFFFF", "#E044A7", INSIDE_LABEL),
@@ -136,6 +136,11 @@ const DESKTOP_COLOURS: [(&str, &str, &str); 5] = [
         "#1E2130",
         "#4C6B99",
         "a dark theme's current page in a page navigator: its background on its first data colour darkened by 40 %",
+    ),
+    (
+        "#118DFF",
+        "#FFFFFF",
+        "a multi-row card's titles take the Fluent 2 theme's first data colour (the third reading)",
     ),
 ];
 

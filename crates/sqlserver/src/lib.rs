@@ -35,8 +35,12 @@
 //! And Microsoft Fabric's `Fabric.Warehouse(options?)`, `Lakehouse.Contents(options?)` and
 //! `FabricSql.Contents(options?)`: the workspaces and items listed through the Fabric REST API,
 //! then each item's tables over its TDS endpoint; and `OneLake.SqlAnalytics(workspace, database,
-//! artifactType, options?)`, one item's tables ([`fabric`]).
-//! See `docs/formats/tds.md` and `docs/formats/fabric.md`.
+//! artifactType, options?)`, one item's tables ([`fabric`]). Its [`synapse::SynapseConnector`]
+//! (named `synapse`) runs `Synapse.Contents(option?)`: the Azure Synapse Analytics workspaces
+//! Azure Resource Manager lists, their SQL pools, then a pool's databases and tables over TDS.
+//! `PowerBI.Datamarts(server)` reads a Power BI datamart's TDS endpoint as `Sql.Databases`, with a
+//! Microsoft Entra token only ([`datamarts`]).
+//! See `docs/formats/tds.md`, `docs/formats/fabric.md` and `docs/formats/synapse-workspace.md`.
 
 #![deny(
     clippy::unwrap_used,
@@ -48,12 +52,14 @@
 )]
 
 mod conn;
+pub mod datamarts;
 pub mod fabric;
 mod login;
 mod packet;
 pub mod server;
 pub mod sql;
 mod sspi;
+pub mod synapse;
 pub mod tls;
 pub mod token;
 pub mod types;
@@ -176,6 +182,8 @@ pub struct Settings {
     pub browser_timeout: Duration,
     /// The Fabric REST API's base URL ([`fabric::API`]; a loopback `http://` URL for tests).
     pub fabric_api: String,
+    /// Azure Resource Manager's base URL ([`synapse::ARM`]; a loopback `http://` URL for tests).
+    pub arm_api: String,
 }
 
 impl Default for Settings {
@@ -188,6 +196,7 @@ impl Default for Settings {
             max_value_bytes: 256 << 20,
             browser_timeout: Duration::from_secs(3),
             fabric_api: fabric::API.to_string(),
+            arm_api: synapse::ARM.to_string(),
         }
     }
 }
@@ -276,6 +285,7 @@ impl Connector for SqlServerConnector {
                 | fabric::LAKEHOUSE
                 | fabric::FABRIC_SQL
                 | fabric::SQL_ANALYTICS
+                | datamarts::FUNCTION
         )
     }
 
@@ -291,6 +301,9 @@ impl Connector for SqlServerConnector {
         }
         if function == fabric::SQL_ANALYTICS {
             return self.open_sql_analytics(args);
+        }
+        if function == datamarts::FUNCTION {
+            return self.open_datamarts(args);
         }
         let text = |i: usize, what: &str| match args.get(i) {
             Some(Arg::Text(t)) => Ok(t.clone()),
@@ -732,8 +745,21 @@ impl SqlSource {
 
     /// The statement of a folded query, with the tables it joins.
     fn select(&mut self, q: &RemoteQuery) -> Result<String, ConnectError> {
-        let name = self.table(&q.table)?;
-        let cols = self.table_columns(&name)?;
+        let mut name = self.table(&q.table)?;
+        let mut cols = self.table_columns(&name)?;
+        // a union: its branches' columns, in their order
+        if let Some(first) = q.union.first() {
+            cols = first
+                .columns
+                .iter()
+                .filter_map(|n| cols.iter().find(|c| c.name == *n).cloned())
+                .collect();
+            let mut names = Vec::with_capacity(q.union.len());
+            for b in &q.union {
+                names.push(self.table(&b.table)?);
+            }
+            name = sql::union(q, &names).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))?;
+        }
         let mut joined = Vec::with_capacity(q.joins.len());
         for j in &q.joins {
             let n = self.table(&j.table)?;
@@ -883,6 +909,14 @@ impl Source for SqlSource {
     }
 
     fn folds_join(&self) -> bool {
+        self.query.is_none()
+    }
+
+    fn folds_upper_key(&self) -> bool {
+        self.query.is_none()
+    }
+
+    fn folds_union(&self) -> bool {
         self.query.is_none()
     }
 

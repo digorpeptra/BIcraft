@@ -1,6 +1,6 @@
 # Google BigQuery connector (BigQuery's REST API, `crates/bigquery`)
 
-Status: implemented 2026-12-14 (G21), **not yet tried against real BigQuery**: no Google Cloud
+Status: implemented 2026-12-14 (G21; `GoogleBigQueryAad.Database` 2026-12-16), **not yet tried against real BigQuery**: no Google Cloud
 project was used, so the client is implemented from the sources below and tested against the
 scripted REST server of `crates/bigquery/src/fake.rs` only. `GoogleBigQuery.Database([options])` in
 BIcraft's Power Query evaluator, over BigQuery's REST API v2 with an OAuth access token. Opt-in like
@@ -130,6 +130,82 @@ names no server, so a session holds one token for every BigQuery call, and priva
 source settings use the kind `bigquery` with the one source `GoogleBigQuery`. The token is an OAuth
 2.0 access token (for example from `gcloud auth print-access-token`); BIcraft does not refresh it.
 
+## Microsoft Entra ID sign-in (`GoogleBigQueryAad.Database`)
+
+**Sources.** Microsoft Learn's page `power-query/connectors/google-bigquery-aad` (updated
+2026-12-02): data source kind `GoogleBigQueryAad`, function `GoogleBigQueryAad.Database` with a
+required text `billingProject` and an optional options record (`Implementation`, `UseStorageApi`,
+`ConnectionTimeout`, `CommandTimeout`, `BYOID_AudienceUri`, which the page's prose calls
+`AudienceUri`); Microsoft Entra ID sign-in only; the audience
+`//iam.googleapis.com/locations/global/workforcePools/<pool>/providers/azuread`, the default pool
+being `powerquery-<TenantId>`; a Google workforce pool with an OIDC provider that accepts Entra's
+JWTs. Google Cloud's public IAM documentation, read on 2026-12-16: the Security Token Service
+reference (`POST https://sts.googleapis.com/v1/token`, its request fields, the `Options` type with
+`userProject`, the OIDC JWT rules, the response fields) and *Obtain short-lived tokens for
+workforce identity federation* (the form-encoded request). RFC 8693 (OAuth 2.0 Token Exchange)
+and RFC 6749 §5.2 (the `error` and `error_description` of a refused request). The Microsoft
+identity platform's *access token claims reference* (`tid`, the tenant id). No code was read.
+
+`GoogleBigQueryAad.Database(billingProject)` or `GoogleBigQueryAad.Database(billingProject,
+[options])` runs over the same client as `GoogleBigQuery.Database`: the same Navigator (projects,
+datasets, tables and views), rows, types and folded GoogleSQL, every query in `billingProject`.
+Its options are `Implementation` (`"2.0"`), `UseStorageApi`, `ConnectionTimeout` and
+`CommandTimeout` as above, and `BYOID_AudienceUri` (or `AudienceUri`): the workforce pool
+provider's audience, text starting with `//iam.googleapis.com/`. Any other option, `BillingProject`
+included, is refused. Without an audience, BIcraft uses Learn's default with the tenant id read
+from the Entra token's `tid` claim (the token is not verified there: Google's STS verifies it), and
+says to set `BYOID_AudienceUri` when the token has none.
+
+**The exchange.** Before its first API request, the source exchanges the Microsoft Entra access
+token (a JWT whose `aud` is the client id the workforce provider names) for a Google access token,
+as RFC 8693 and Google's guide describe: `POST https://sts.googleapis.com/v1/token`, form-encoded
+(`application/x-www-form-urlencoded`), with no `Authorization` header:
+
+| Field | Value |
+|---|---|
+| `grant_type` | `urn:ietf:params:oauth:grant-type:token-exchange` |
+| `audience` | the provider's audience (above) |
+| `scope` | `https://www.googleapis.com/auth/cloud-platform` |
+| `requested_token_type` | `urn:ietf:params:oauth:token-type:access_token` |
+| `subject_token_type` | `urn:ietf:params:oauth:token-type:jwt` (an OIDC JWT; STS treats it as an ID token) |
+| `subject_token` | the Entra access token |
+| `options` | `{"userProject":"<billingProject>"}` (the workforce pool user project for quota and billing; a project id or number) |
+
+The answer carries `access_token` (Google's, at most 12 KB), `issued_token_type`, `token_type`
+(`Bearer`) and `expires_in` (seconds; Google's example shows 3 600). BIcraft keeps the Google token
+in memory for the source and exchanges again (asking for the Entra token again, which a sign-in
+renews) when it is within 60 s of `expires_in`. A refused exchange (HTTP 400, 401 or 403, with
+RFC 6749's `error` and `error_description`) is a credentials error naming the STS and its
+`error`; another status is a network error. The request is bounded like the API's (connection
+and request timeouts, an answer of at most 64 KiB), follows no redirect and uses no proxy;
+`BICRAFT_BIGQUERY_STS_URL` replaces the STS URL for tests (HTTPS, or HTTP to a loopback address).
+Neither token is put in a URL, a log or an error text.
+
+**Credentials.** The Entra token is the one `source.credentials {kind: bigquery, server:
+"GoogleBigQueryAad", token}` stored (a pasted bearer token, kept in memory), else the access
+token of the session's Microsoft Entra sign-in `source.sign_in {kind: bigquery, scope}`, whose
+`scope` is the Entra application the provider trusts (such as `api://<application id>/.default`;
+there is no default). Without either, the source fails with a credentials error before any
+request. The call has one source, `GoogleBigQueryAad`, for privacy levels and Data source
+settings (kind `bigquery`). `source.navigate {kind: bigquery_entra, billing_project, audience?,
+use_storage_api?, connection_timeout?, command_timeout?}` writes
+`GoogleBigQueryAad.Database("<billing>"[, [BYOID_AudienceUri="…", UseStorageApi=false,
+ConnectionTimeout=#duration(…), CommandTimeout=#duration(…)]])`, each option only when given
+(timeouts in whole seconds, 1 to 86 400), and the same steps as above.
+
+**In the app (2026-12-16).** Get data has a *Google BigQuery (Microsoft Entra ID)* entry, right
+after *Google BigQuery*, with the fields Learn's page lists: the billing project ID, then the
+advanced options (Audience URI, Use Storage API, Connection timeout and Command timeout in
+seconds), and a pasted Entra access token, stored with `source.credentials {kind: bigquery,
+server: GoogleBigQueryAad, token}` when typed (the field emptied, the token kept out of the command
+history). *Sign in with Microsoft Entra ID* runs `source.sign_in {kind: bigquery, scope}` with the
+scope typed (required: the Entra application the workforce pool trusts), the flow, application
+ID, tenant and authority, and follows the sign-in through `source.settings`. Learn's *Use new
+implementation* and the native query's *ProjectID* have no field (BIcraft runs one
+implementation and no native query). Tested with egui_kittest against the local OAuth provider of
+`bicraft-auth`, the fake STS (which accepts the provider's tokens for the scope) and the fake
+BigQuery server (`crates/ui/src/tests/get_data_service_ui_tests.rs`).
+
 ## Tested
 
 Against the fake server only (`crates/bigquery/tests/fake_bigquery.rs`): the bearer header and a
@@ -142,7 +218,12 @@ the byte cap); plain HTTP refused but to loopback. The answer parser is in the f
 (`crates/engine/tests/model/bigquery_tests.rs`) Get data to refresh, the billing project,
 credentials, privacy level and Data source settings; DirectQuery's grouped query equal to the
 rows' answer (`direct_query_fold_tests.rs`); the Get data entry
-(`crates/ui/src/tests/get_data_cloud_ui_tests.rs`).
+(`crates/ui/src/tests/get_data_cloud_ui_tests.rs`). `GoogleBigQueryAad.Database` against the fake STS: the
+exchange's form fields (no `Authorization` header), the Navigator and a table read with the
+exchanged token in the billing project, the default audience from the token's `tid`, a refused
+exchange (wrong audience, an unverifiable token echoed back by the server) as a credentials error
+without either token, and no request at all without an Entra token; in the engine, Get data to
+preview with a pasted Entra token, the sign-in's required scope, and Data source settings.
 
 ## Not done
 
@@ -151,6 +232,10 @@ rows' answer (`direct_query_fold_tests.rs`); the Get data entry
 - Service-account sign-in (a JSON key signing a JWT), browser sign-in and token refresh; only an
   access token typed or in `BICRAFT_BIGQUERY_TOKEN`.
 - The Storage Read API (`UseStorageApi`); retries on `rateLimitExceeded` or 5xx answers.
-- `Value.NativeQuery`; `GoogleBigQueryAad.Database` (Microsoft Entra ID sign-in).
+- `Value.NativeQuery` (and `ProjectID`, which Learn lists for native queries of the Entra ID
+  connector).
+- `GoogleBigQueryAad.Database` against Google's real STS and a workforce pool: the form-encoded
+  request and the JWT subject token type for an Entra access token are from Google's documentation,
+  unchecked.
 - Materialized views hidden as Desktop does; records and repeated fields as M records and lists.
 - The Navigator's M, the types and the nested JSON text compared with Desktop's connector.

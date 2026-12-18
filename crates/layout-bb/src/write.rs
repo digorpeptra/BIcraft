@@ -580,7 +580,7 @@ fn page_to_legacy(
                 .iter()
                 .find(|(p, n, _)| *p == page.name && *n == v.name)
                 .map(|(_, _, s)| s);
-            visual_to_legacy(v, &page.name, state, errors)
+            visual_to_legacy(page, v, state, errors)
         })
         .collect();
     s.insert("visualContainers".into(), Value::Array(containers));
@@ -645,14 +645,16 @@ fn page_to_legacy(
     s
 }
 
-fn visual_to_legacy(v: &Visual, page: &str, mobile_doc: Option<&Value>, errors: &mut Vec<String>) -> Value {
-    let at = format!("visual {page}/{}", v.name);
+/// A group member's `x`, `y` are written relative to its group (the model keeps page positions).
+fn visual_to_legacy(page: &Page, v: &Visual, mobile_doc: Option<&Value>, errors: &mut Vec<String>) -> Value {
+    let at = format!("visual {}/{}", page.name, v.name);
     let p = &v.position;
+    let (x, y) = bicraft_report::groups::file_xy(page, v);
     let mut c = Map::new();
     let mut pos = Map::new();
     for (k, x) in [
-        ("x", p.x),
-        ("y", p.y),
+        ("x", x),
+        ("y", y),
         ("z", p.z),
         ("width", p.width),
         ("height", p.height),

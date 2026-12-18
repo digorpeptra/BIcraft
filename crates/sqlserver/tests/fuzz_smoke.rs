@@ -146,6 +146,50 @@ fn fabric_answers() {
     smoke::run("fabric_answers", &seeds, dict, 20000, exercise_fabric);
 }
 
+/// Mutated Azure Resource Manager answers of `Synapse.Contents` (a listing page, its
+/// subscriptions, workspaces and SQL pools, an error body) give an error or values, never a panic;
+/// a workspace read gives its endpoints.
+fn exercise_synapse(data: &[u8]) {
+    use bicraft_sqlserver::synapse::{arm_error, page, sql_pool, subscription, workspace};
+    let _ = arm_error(403, data);
+    if let Ok(p) = page(data) {
+        for v in &p.values {
+            let _ = subscription(v);
+            if let Some(w) = workspace(v) {
+                let _ = (w.endpoint(false), w.endpoint(true));
+            }
+            let _ = sql_pool(v);
+        }
+    }
+}
+
+#[test]
+fn synapse_answers() {
+    let seeds: Vec<Vec<u8>> = [
+        r#"{"value":[{"id":"/subscriptions/s-1","subscriptionId":"s-1","displayName":"Prod","state":"Enabled"}],"nextLink":"https://management.azure.com/subscriptions?api-version=2022-12-01&$skipToken=p2"}"#,
+        r#"{"value":[{"id":"/subscriptions/s-1/resourceGroups/rg/providers/Microsoft.Synapse/workspaces/ws1","name":"ws1","type":"Microsoft.Synapse/workspaces","properties":{"connectivityEndpoints":{"dev":"https://ws1.dev.azuresynapse.net","sql":"ws1.sql.azuresynapse.net","sqlOnDemand":"ws1-ondemand.sql.azuresynapse.net"}}}]}"#,
+        r#"{"value":[{"id":"/subscriptions/s-1/resourceGroups/rg/providers/Microsoft.Synapse/workspaces/ws1/sqlPools/dw","name":"dw","sku":{"name":"DW100c"},"properties":{"status":"Paused","provisioningState":"Succeeded"}}],"nextLink":null}"#,
+        r#"{"error":{"code":"AuthorizationFailed","message":"The client does not have authorization"}}"#,
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    for s in &seeds[..3] {
+        assert!(!bicraft_sqlserver::synapse::page(s).unwrap().values.is_empty());
+    }
+    let dict: &[&[u8]] = &[
+        b"\"value\"",
+        b"\"nextLink\"",
+        b"\"properties\"",
+        b"\"connectivityEndpoints\"",
+        b"/subscriptions/",
+        b"..",
+        b"null",
+        b"\\u0000",
+    ];
+    smoke::run("synapse_answers", &seeds, dict, 20000, exercise_synapse);
+}
+
 // ------------------------------------------------------------------------------------------------
 // Deterministic mutation engine. The same block is copied into every crate's `tests/fuzz_smoke.rs`
 // (crates cannot share test code without a new crate); keep the copies identical. See

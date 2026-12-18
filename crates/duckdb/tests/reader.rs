@@ -8,10 +8,14 @@ use bicraft_duckdb::{Database, Error, Type, Value};
 
 /// A fixture, gunzipped (`gzip -9 -n` writes a 10-byte header and an 8-byte trailer).
 fn bytes(name: &str) -> Vec<u8> {
+    gunzip(&format!("{name}.duckdb.gz"))
+}
+
+fn gunzip(file: &str) -> Vec<u8> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
-        .join(format!("{name}.duckdb.gz"));
+        .join(file);
     let gz = std::fs::read(p).unwrap();
     assert_eq!(&gz[..4], &[0x1f, 0x8b, 8, 0], "a plain gzip header");
     miniz_oxide::inflate::decompress_to_vec(&gz[10..gz.len() - 8]).unwrap()
@@ -260,29 +264,66 @@ fn the_catalog_lists_schemas_tables_columns_and_views() {
         .collect();
     assert_eq!(reasons[0], ("id", None));
     assert_eq!(reasons[2], ("age", None));
-    for (name, word) in [
-        ("twice", "generated"),
-        ("feeling", "ENUM"),
-        ("tags", "LIST"),
-        ("place", "STRUCT"),
-        ("span", "INTERVAL"),
-        ("uid", "UUID"),
-    ] {
-        let why = reasons.iter().find(|(n, _)| *n == name).unwrap().1.unwrap();
-        assert!(why.contains(name) && why.contains(word), "{name}: {why}");
-    }
+    let why = reasons.iter().find(|(n, _)| *n == "twice").unwrap().1.unwrap();
+    assert!(why.contains("twice") && why.contains("generated"), "{why}");
+    assert!(
+        reasons.iter().filter(|(_, why)| why.is_some()).count() == 1,
+        "only the generated column is refused: {reasons:?}"
+    );
+    let place = |city: Value, zip: i64| Value::Struct(vec![("city".into(), city), ("zip".into(), int(zip))]);
     assert_eq!(
-        read(&db, "main", "people", &["id", "name", "age"]).unwrap(),
+        read(
+            &db,
+            "main",
+            "people",
+            &["id", "name", "age", "feeling", "tags", "place", "span", "uid"]
+        )
+        .unwrap(),
         vec![
-            vec![int(1), text("Ada"), int(36)],
-            vec![int(2), text("Bob"), Value::Null],
-            vec![int(3), text("Cy"), int(7)],
+            vec![
+                int(1),
+                text("Ada"),
+                int(36),
+                text("happy"),
+                Value::List(vec![text("a"), text("b")]),
+                place(text("Lyon"), 69001),
+                Value::Interval {
+                    months: 0,
+                    days: 3,
+                    micros: 0
+                },
+                Value::Uuid(1),
+            ],
+            vec![
+                int(2),
+                text("Bob"),
+                Value::Null,
+                text("sad"),
+                Value::List(vec![]),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
+            vec![
+                int(3),
+                text("Cy"),
+                int(7),
+                Value::Null,
+                Value::Null,
+                place(Value::Null, 1),
+                Value::Interval {
+                    months: 0,
+                    days: 0,
+                    micros: 3_600_000_000
+                },
+                Value::Null,
+            ],
         ]
     );
-    let Err(Error::Unsupported(why)) = read(&db, "main", "people", &["id", "feeling"]) else {
-        panic!("an ENUM column is refused");
+    let Err(Error::Unsupported(why)) = read(&db, "main", "people", &["id", "twice"]) else {
+        panic!("a generated column is refused");
     };
-    assert!(why.contains("ENUM"), "{why}");
+    assert!(why.contains("generated"), "{why}");
     assert_eq!(
         read(&db, "sales", "orders", &["amount"]).unwrap(),
         vec![
@@ -313,6 +354,157 @@ fn the_catalog_lists_schemas_tables_columns_and_views() {
     assert!(db.view_table(view("main", "adults")).is_none());
     assert!(db.view_table(view("main", "totals")).is_none());
     assert_eq!(view("main", "adults").columns, ["id", "name"]);
+}
+
+fn list(items: impl IntoIterator<Item = Value>) -> Value {
+    Value::List(items.into_iter().collect())
+}
+
+fn record(fields: &[(&str, Value)]) -> Value {
+    Value::Struct(fields.iter().map(|(n, v)| (n.to_string(), v.clone())).collect())
+}
+
+/// Table kinds of nested.duckdb, row `n`, as make.sql computes it.
+fn kinds_row(n: i64) -> Vec<Value> {
+    let some = |null: bool, v: Value| null_if(null, v);
+    let uuid = (0x4000u128 << 64) | (0x8000u128 << 48) | (n as u128 * 4097);
+    vec![
+        int(n),
+        some(n % 7 == 0, text(["sad", "ok", "happy"][(n % 3) as usize])),
+        text(&format!("v{}", n * 7 % 300)),
+        some(
+            n % 11 == 0,
+            Value::Interval {
+                months: (n % 5) as i32,
+                days: (n % 40) as i32,
+                micros: n * 1000 - 2_500_000,
+            },
+        ),
+        some(n % 13 == 0, Value::Uuid(uuid)),
+        some(
+            n % 17 == 0,
+            Value::TimestampNs(n * 86_400_000_000_123 - 1_000_000_000_000_000_000),
+        ),
+        some(
+            n % 5 == 0,
+            list((0..n % 4).map(|x| null_if(x == 2, int(n * 10 + x)))),
+        ),
+        some(n % 6 == 0, list((0..n % 3).map(|x| text(&format!("s{n}-{x}"))))),
+        list((0..n % 3).map(|y| list((0..y).map(|x| int(x + y))))),
+        match n % 9 {
+            0 => Value::Null,
+            1 => record(&[("a", Value::Null), ("b", Value::Null)]),
+            _ => record(&[("a", int(n)), ("b", text(&format!("b{n}")))]),
+        },
+        list((0..n % 3).map(|x| {
+            record(&[
+                ("k", text(&format!("k{x}"))),
+                ("v", list((0..x).map(|y| int(n + y)))),
+            ])
+        })),
+        some(
+            n % 8 == 0,
+            Value::Map(
+                (0..n % 3)
+                    .map(|x| (text(&format!("m{x}")), null_if(x == 1, int(n * x))))
+                    .collect(),
+            ),
+        ),
+        some(
+            n % 10 == 0,
+            list([int(n), null_if(n % 4 == 0, int(n + 1)), int(n + 2)]),
+        ),
+        match n % 12 {
+            0 => Value::Null,
+            _ if n % 2 == 0 => int(n),
+            _ => text(&format!("t{n}")),
+        },
+    ]
+}
+
+#[test]
+fn nested_and_other_types_read_with_nulls_at_every_level() {
+    let db = open("nested");
+    let t = db.table("main", "kinds").unwrap();
+    assert!(
+        t.columns.iter().all(|c| c.unsupported.is_none()),
+        "{:?}",
+        t.columns
+    );
+    let names: Vec<String> = t.columns.iter().map(|c| c.ty.name()).collect();
+    assert_eq!(names[6], "INTEGER[]");
+    assert_eq!(names[10], "STRUCT(k VARCHAR, v INTEGER[])[]");
+    assert_eq!(names[11], "MAP(VARCHAR, INTEGER)");
+    assert_eq!(names[12], "INTEGER[3]");
+    assert_eq!(names[13], "UNION(i INTEGER, t VARCHAR)");
+    let all: Vec<usize> = (0..t.columns.len()).collect();
+    let rows: Vec<Vec<Value>> = db.rows(t, &all).unwrap().map(Result::unwrap).collect();
+    assert_eq!(rows.len(), 2300);
+    for (n, row) in rows.iter().enumerate() {
+        assert_eq!(*row, kinds_row(n as i64), "row {n}");
+    }
+
+    let t = db.table("main", "edge").unwrap();
+    let bits = &t.columns[7];
+    assert!(
+        bits.unsupported
+            .as_deref()
+            .is_some_and(|w| w.contains("bits") && w.contains("BIT[]")),
+        "{:?}",
+        bits.unsupported
+    );
+    let rows: Vec<Vec<Value>> = db
+        .rows(t, &[0, 1, 2, 3, 4, 5, 6])
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                int(1),
+                Value::Uuid(u128::MAX),
+                Value::TimestampNs(i64::MAX),
+                Value::Interval {
+                    months: -12,
+                    days: -2,
+                    micros: 0
+                },
+                list([Value::Null, text(""), text("x")]),
+                record(&[
+                    ("x", list([int(1), Value::Null])),
+                    ("y", record(&[("z", text("deep"))])),
+                ]),
+                list([text("p"), Value::Null]),
+            ],
+            vec![
+                int(2),
+                Value::Uuid(0),
+                Value::TimestampNs(-i64::MAX),
+                Value::Interval {
+                    months: 0,
+                    days: 0,
+                    micros: 1
+                },
+                list([]),
+                record(&[("x", Value::Null), ("y", Value::Null)]),
+                Value::Null,
+            ],
+            vec![
+                int(3),
+                Value::Null,
+                Value::TimestampNs(-1),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                list([Value::Null, Value::Null]),
+            ],
+        ]
+    );
+    let Err(Error::Unsupported(why)) = read(&db, "main", "edge", &["k", "bits"]) else {
+        panic!("a BIT[] column is refused");
+    };
+    assert!(why.contains("BIT[]"), "{why}");
 }
 
 /// A value's bit pattern (`None` for NULL), so that floats compare bit for bit.
@@ -416,6 +608,75 @@ fn alprd_doubles_and_floats_read_bit_for_bit_with_their_nulls_and_exceptions() {
     assert_eq!(same_floats(&db, "rd", "f", f), 264);
 }
 
+/// make.sql, chimp.duckdb: the DOUBLE columns x and z and the FLOAT column y of tables c and p.
+fn xor_floats(db: &Database, table: &str) {
+    let x = |r: i64| -> Option<u64> {
+        let v = if r % 13 == 0 {
+            return None;
+        } else if r % 5 == 0 {
+            42.5
+        } else if r % 7 == 0 {
+            (r % 50) as f64
+        } else if r == 101 {
+            f64::INFINITY
+        } else if r == 102 {
+            -0.0
+        } else if r == 103 {
+            f64::NAN
+        } else {
+            r as f64 / 7.0
+        };
+        Some(v.to_bits())
+    };
+    assert_eq!(same_floats(db, table, "x", x), 385);
+    let y = |r: i64| -> Option<u64> {
+        let v = if r % 17 == 0 {
+            return None;
+        } else if r % 3 == 0 {
+            1.25
+        } else {
+            (r as f64 / 3.0) as f32
+        };
+        Some(u64::from(v.to_bits()))
+    };
+    assert_eq!(same_floats(db, table, "y", y), 295);
+    // full mantissas whose exponents vary: groups with an even count of leading-zero blocks
+    let z = |r: i64| Some((((r * 2_654_435_761) % 1_000_003) as f64 / 1_000_003.0).to_bits());
+    assert_eq!(same_floats(db, table, "z", z), 0);
+}
+
+#[test]
+fn chimp_doubles_and_floats_read_bit_for_bit_across_groups() {
+    xor_floats(&open("chimp"), "c");
+}
+
+#[test]
+fn patas_doubles_and_floats_read_bit_for_bit_across_groups() {
+    xor_floats(&open("chimp"), "p");
+}
+
+#[test]
+fn bitpacked_128_bit_values_decode_every_mode() {
+    let db = open("bitpacking128");
+    let rows = read(&db, "main", "h", &["n", "h", "u"]).unwrap();
+    assert_eq!(rows.len(), 8192);
+    for row in rows {
+        let Value::Int(n) = row[0] else { panic!("n") };
+        let h: i128 = match n / 2048 {
+            0 => 1 << 100,
+            1 => (1i128 << 100) + i128::from(n) * 12_345_678_901_234_567_890,
+            2 => -(1i128 << 90) + i128::from((n * 2_654_435_761) % 1_000_003) * (1i128 << 60),
+            _ => i128::from(n) * (1i128 << 70) + i128::from(n % 3),
+        };
+        let u = if n % 11 == 0 {
+            Value::Null
+        } else {
+            Value::UInt128((1u128 << 127) + (n as u128) * (n as u128))
+        };
+        assert_eq!(row[1..], [Value::Int128(h), u], "row {n}");
+    }
+}
+
 #[test]
 fn alp_rows_deleted_after_a_checkpoint_are_skipped() {
     let db = open("alp");
@@ -439,14 +700,14 @@ fn checksum(data: &[u8]) -> u64 {
 
 #[test]
 fn a_compression_still_refused_is_named_and_other_columns_still_read() {
-    // DuckDB 1.5 no longer writes Chimp (id 8), which older releases used for doubles: turn the
-    // ALP data pointers (field 103, compression 10) of the fixture into Chimp ones
+    // No DuckDB release writes PFOR_DELTA (id 5): turn the ALP data pointers (field 103,
+    // compression 10) of the fixture into PFOR_DELTA ones
     let mut b = bytes("alp");
     let block = 256 << 10;
     let mut patched = 0;
     for at in 3 * 4096..b.len() - 2 {
         if b[at..at + 3] == [103, 0, 10] {
-            b[at + 2] = 8;
+            b[at + 2] = 5;
             patched += 1;
         }
     }
@@ -457,18 +718,574 @@ fn a_compression_still_refused_is_named_and_other_columns_still_read() {
     }
     let db = Database::open(b).unwrap();
     let Err(Error::Unsupported(why)) = read(&db, "main", "a", &["x"]) else {
-        panic!("Chimp is refused");
+        panic!("PFOR_DELTA is refused");
     };
-    assert!(why.contains("Chimp") && why.contains('x'), "{why}");
+    assert!(why.contains("PFOR_DELTA") && why.contains('x'), "{why}");
     assert_eq!(column(&db, "a", "n").len(), 5000);
 }
 
 #[test]
-fn a_newer_storage_version_is_refused_by_name() {
-    let Err(Error::Unsupported(why)) = Database::open(bytes("newer")) else {
-        panic!("storage version 65 is refused");
+fn newer_storage_versions_read_with_dict_fsst_strings_schemas_and_views() {
+    // make.sql: the same tables written in storage versions 65 to 68; from 66 on, every string
+    // column is DictFSST in one of its three modes, NULLs recorded by the strings themselves
+    let want: Vec<Vec<Value>> = (0..3000i64)
+        .map(|r| {
+            vec![
+                int(r),
+                null_if(r % 9 == 0, text(["red", "green", "blue"][(r % 3) as usize])),
+                null_if(
+                    r % 4 == 0,
+                    text(&format!("customer {} of the northern sales region", r % 700)),
+                ),
+                text(&format!("order {r} placed on day {}", r % 365)),
+                match r % 5 {
+                    0 => Value::Null,
+                    1 => text(""),
+                    _ => text(&format!("e{}", r % 7)),
+                },
+                Value::Double(r as f64 * 0.5),
+            ]
+        })
+        .collect();
+    for (version, serialization) in [(65, 4), (66, 5), (67, 6), (68, 7)] {
+        let name = format!("storage{version}");
+        let db = open(&name);
+        assert_eq!(
+            (db.header().version, db.header().serialization),
+            (version, serialization),
+            "{name}"
+        );
+        let rows = read(&db, "main", "t", &["n", "colour", "customer", "label", "e", "x"]).unwrap();
+        assert_eq!(rows, want, "{name}");
+        let orders: Vec<Vec<Value>> = (0..10)
+            .map(|i| vec![int(i), text(&format!("item {i}"))])
+            .collect();
+        assert_eq!(
+            read(&db, "sales", "orders", &["id", "item"]).unwrap(),
+            orders,
+            "{name}"
+        );
+        let v = db.views().iter().find(|v| v.name == "v").unwrap();
+        assert_eq!(db.view_table(v).map(|t| t.name.as_str()), Some("t"), "{name}");
+        let big = db.views().iter().find(|v| v.name == "big").unwrap();
+        assert_eq!(
+            (big.schema.as_str(), big.reads.is_none()),
+            ("sales", true),
+            "{name}"
+        );
+    }
+    // the smallest file of version 65
+    assert_eq!(column(&open("newer"), "t", "a"), vec![int(1)]);
+}
+
+#[test]
+fn roaring_null_masks_and_booleans_read_in_every_container_kind() {
+    let db = open("roaring");
+    let cols = [
+        "n",
+        "few_nulls",
+        "some_nulls",
+        "few_values",
+        "some_values",
+        "many_runs",
+        "few_runs",
+        "scattered",
+        "rare",
+        "mixed",
+        "striped",
+    ];
+    let rows = read(&db, "main", "r", &cols).unwrap();
+    let hashed = |r: i64| (r * 2_654_435_761) % 1_000_003;
+    let want: Vec<Vec<Value>> = (0..5000i64)
+        .map(|r| {
+            vec![
+                int(r),
+                null_if(r % 300 == 0, int(r)),
+                null_if(r % 97 == 0, int(r)),
+                null_if(r % 300 != 1, int(r)),
+                null_if(r % 97 != 1, int(r)),
+                null_if((r / 100) % 2 == 0, int(r)),
+                null_if((r / 700) % 2 == 1, int(r)),
+                null_if(hashed(r) % 2 == 0, int(r)),
+                Value::Bool(r % 300 == 0),
+                Value::Bool(hashed(r) % 3 == 0),
+                Value::Bool((r / 100) % 2 == 0),
+            ]
+        })
+        .collect();
+    for (r, (got, want)) in rows.iter().zip(&want).enumerate() {
+        assert_eq!(got, want, "row {r}");
+    }
+    assert_eq!(rows.len(), want.len());
+}
+
+/// The letters `make.sql`'s `letters(b, n)` macro writes.
+fn letters(b: i64, n: i64) -> String {
+    (0..n)
+        .map(|k| {
+            let y = (b + k) % 1_000_003;
+            let v = ((y * y % 1_000_003 * 7919 + y * 104_729) % 1_000_003) % 26;
+            char::from(b'a' + v as u8)
+        })
+        .collect()
+}
+
+#[test]
+fn zstd_strings_read_across_vectors_and_blocks() {
+    let db = open("zstd");
+    let rows = read(&db, "main", "z", &["n", "h", "s", "big"]).unwrap();
+    let want: Vec<Vec<Value>> = (0..5000i64)
+        .map(|r| {
+            let h = if r % 97 == 5 {
+                Value::Null
+            } else if r % 89 == 7 {
+                text("")
+            } else {
+                Value::Text(letters(r * 1000, 24 + r % 17))
+            };
+            vec![
+                int(r),
+                h,
+                null_if(r % 13 == 0, Value::Text(format!("row {}", r % 50))),
+                null_if(
+                    ![1, 2, 4100].contains(&r),
+                    Value::Text(letters(r * 100_000, 60_000)),
+                ),
+            ]
+        })
+        .collect();
+    for (r, (got, want)) in rows.iter().zip(&want).enumerate() {
+        assert_eq!(got, want, "row {r}");
+    }
+    assert_eq!(rows.len(), want.len());
+    // two small segments in one block, the second at an offset past its start
+    let small: Vec<Vec<Value>> = (0..10)
+        .map(|r| {
+            vec![
+                Value::Text(format!("first {r}")),
+                Value::Text(format!("second {r}")),
+            ]
+        })
+        .collect();
+    assert_eq!(read(&db, "main", "small", &["a", "b"]).unwrap(), small);
+}
+
+/// The `wal` fixture with its `.wal` replayed.
+fn replayed() -> Database {
+    let mut db = open("wal");
+    db.replay_wal(&gunzip("wal.duckdb.wal.gz")).unwrap();
+    db
+}
+
+#[test]
+fn a_wal_replays_inserts_deletes_updates_and_catalog_changes() {
+    let db = replayed();
+    // inserted rows, rows deleted in the file and among the inserted ones, rows updated in both
+    let rows = read(&db, "main", "t", &["id", "name", "x"]).unwrap();
+    let want: Vec<Vec<Value>> = (0..3010i64)
+        .filter(|id| id % 100 != 7 && *id != 3009)
+        .map(|id| {
+            let name = if id == 3001 {
+                Value::Null
+            } else if id % 250 == 3 {
+                text(&format!("updated {id}"))
+            } else if id >= 3000 {
+                text(&format!("new {}", id - 3000))
+            } else {
+                text(&format!("name {id}"))
+            };
+            let x = match id {
+                3005 => Value::Decimal { value: -10, scale: 1 },
+                5 => Value::Null,
+                _ if id >= 3000 => Value::Null,
+                _ => Value::Decimal {
+                    value: i128::from(id) * 5,
+                    scale: 1,
+                },
+            };
+            vec![int(id), name, x]
+        })
+        .collect();
+    for (r, (got, want)) in rows.iter().zip(&want).enumerate() {
+        assert_eq!(got, want, "row {r}");
+    }
+    assert_eq!(rows.len(), want.len());
+    // a large insert DuckDB wrote to the file as row groups the log names
+    let bulk = read(&db, "main", "bulk", &["b", "label"]).unwrap();
+    let want: Vec<Vec<Value>> = (0..5000i64)
+        .map(|b| vec![int(b), Value::Text(format!("bulk {}", b % 7))])
+        .collect();
+    assert_eq!(bulk, want);
+    // a schema and a table created, with every kind of value the log writes
+    let t = db.table("s", "n").unwrap();
+    let all: Vec<usize> = (0..t.columns.len()).collect();
+    let n: Vec<Vec<Value>> = db.rows(t, &all).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(n.len(), 3);
+    assert_eq!(
+        n[0],
+        vec![
+            int(1),
+            Value::List(vec![text("a"), text("b")]),
+            Value::Struct(vec![("a".into(), int(1)), ("b".into(), text("x"))]),
+            Value::Date(19782),
+            Value::Uuid(0x0011_2233_4455_6677_8899_aabb_ccdd_eeff),
+            Value::Map(vec![(text("k"), int(1))]),
+            text("hi"),
+            Value::Int128(i128::MAX),
+            Value::Interval {
+                months: 1,
+                days: 2,
+                micros: 3_000_000
+            },
+            Value::List(vec![int(1), int(2)]),
+        ]
+    );
+    assert_eq!(
+        n[1],
+        vec![
+            int(2),
+            Value::List(vec![]),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Map(vec![]),
+            text("lo"),
+            Value::Int128(-1),
+            Value::Null,
+            Value::Null,
+        ]
+    );
+    assert_eq!(
+        n[2],
+        vec![
+            int(3),
+            Value::Null,
+            Value::Struct(vec![("a".into(), Value::Null), ("b".into(), Value::Null)]),
+            Value::Date(0),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Interval {
+                months: 0,
+                days: 0,
+                micros: 0
+            },
+            Value::List(vec![Value::Null, int(4)]),
+        ]
+    );
+    // a table and a view dropped, a view created
+    assert!(db.table("main", "gone").is_err());
+    let views: Vec<&str> = db.views().iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(views, ["v"]);
+    assert!(db.schemas().iter().any(|s| s == "s"));
+    // without the log, the file alone
+    let file = open("wal");
+    assert_eq!(read(&file, "main", "t", &["id"]).unwrap().len(), 3000);
+    assert!(file.table("main", "gone").is_ok());
+}
+
+/// A framed `.wal` CHECKPOINT entry naming the catalog at `meta` (24 bytes, so that the block
+/// checksum covers it: the pointer as a 10-byte varint, an explicit offset 0).
+fn checkpoint_entry(meta: u64) -> Vec<u8> {
+    let mut body = vec![100, 0, 99, 101, 0, 100, 0];
+    for i in 0..10 {
+        let group = ((meta >> (7 * i)) & 0x7f) as u8;
+        body.push(if i < 9 { group | 0x80 } else { group });
+    }
+    body.extend_from_slice(&[101, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+    assert_eq!(body.len(), 24);
+    let mut entry = (body.len() as u64).to_le_bytes().to_vec();
+    entry.extend_from_slice(&checksum(&body).to_le_bytes());
+    entry.extend_from_slice(&body);
+    entry
+}
+
+#[test]
+fn a_wal_applies_only_what_it_committed_and_refuses_what_it_does_not_replay() {
+    let wal = gunzip("wal.duckdb.wal.gz");
+    let count = |db: &Database| read(db, "main", "t", &["id"]).unwrap().len();
+    let full = count(&replayed());
+    assert_ne!(full, 3000, "the log adds and deletes rows");
+    // the last transaction (the bulk table) without its WAL_FLUSH, or cut inside an entry, never
+    // committed: the rest is replayed
+    for cut in [wal.len() - 21, wal.len() - 30] {
+        let mut db = open("wal");
+        db.replay_wal(&wal[..cut]).unwrap();
+        assert!(db.table("main", "bulk").is_err(), "cut at {cut}");
+        assert_eq!(count(&db), full);
+    }
+    // a damaged entry is refused
+    let mut bad = wal.clone();
+    let at = bad.len() - 40;
+    bad[at] ^= 1;
+    assert!(matches!(open("wal").replay_wal(&bad), Err(Error::Corrupt(_))));
+    // a log for another file, or for another checkpoint of this one, is refused
+    // the version entry ends with checkpoint 1 (field 103), before the first entry's size
+    let iteration = wal.windows(5).position(|w| w == [103, 0, 1, 0xff, 0xff]).unwrap() + 2;
+    assert!(iteration < 48);
+    let mut other = wal.clone();
+    other[9] ^= 1;
+    let Err(Error::Corrupt(why)) = open("wal").replay_wal(&other) else {
+        panic!("another file's log is refused");
     };
-    assert!(why.contains("storage version 65"), "{why}");
+    assert!(why.contains("another database"), "{why}");
+    let mut later = wal.clone();
+    later[iteration] = 5;
+    let Err(Error::Corrupt(why)) = open("wal").replay_wal(&later) else {
+        panic!("another checkpoint's log is refused");
+    };
+    assert!(why.contains("checkpoint 5"), "{why}");
+    // the largest checkpoint count: no overflow when it is compared with the file's
+    let mut last = wal.clone();
+    last.splice(iteration..=iteration, [0xff; 9].into_iter().chain([1]));
+    let Err(Error::Corrupt(why)) = open("wal").replay_wal(&last) else {
+        panic!("another checkpoint's log is refused");
+    };
+    assert!(why.contains(&u64::MAX.to_string()), "{why}");
+    // a checkpoint marker naming the file's catalog: the checkpoint finished, its changes are in
+    // the file; naming another catalog, it did not, and the log is replayed
+    let meta = open("wal").header().meta_block;
+    let mut db = open("wal");
+    db.replay_wal(&[wal.clone(), checkpoint_entry(meta)].concat())
+        .unwrap();
+    assert_eq!(count(&db), 3000);
+    let mut db = open("wal");
+    db.replay_wal(&[wal.clone(), checkpoint_entry(meta + 1)].concat())
+        .unwrap();
+    assert_eq!(count(&db), full);
+    // DuckDB writes a flush after the marker (the fixtures cpheader and cptruncate end so);
+    // anything else after it is an error
+    let flush = wal[wal.len() - 21..].to_vec();
+    let mut db = open("wal");
+    db.replay_wal(&[wal.clone(), checkpoint_entry(meta + 1), flush.clone()].concat())
+        .unwrap();
+    assert_eq!(count(&db), full);
+    let early = [wal.clone(), checkpoint_entry(meta + 1), flush.clone(), flush].concat();
+    assert!(matches!(open("wal").replay_wal(&early), Err(Error::Corrupt(_))));
+    // an encrypted log, and an entry kind BIcraft does not replay, are refused by name
+    let mut encrypted = wal.clone();
+    assert_eq!(&wal[3..6], &[101, 0, 2]);
+    encrypted[5] = 3;
+    let Err(Error::Unsupported(why)) = open("wal").replay_wal(&encrypted) else {
+        panic!("an encrypted log is refused");
+    };
+    assert!(why.contains("encrypted"), "{why}");
+    // ALTER statements BIcraft does not replay: a type change through a USING expression, one
+    // BIcraft does not convert, a field added to a STRUCT column
+    for (name, what) in [
+        ("walusing", "USING"),
+        ("walcast", "from VARCHAR to INTEGER"),
+        ("walfield", "ADD FIELD"),
+    ] {
+        let Err(Error::Unsupported(why)) = open(name).replay_wal(&gunzip(&format!("{name}.duckdb.wal.gz")))
+        else {
+            panic!("{what} is refused");
+        };
+        assert!(why.contains("ALTER_INFO") && why.contains(what), "{why}");
+    }
+}
+
+/// The bodies of a log's entries, after its version entry.
+fn wal_bodies(wal: &[u8]) -> Vec<Vec<u8>> {
+    let mut at = wal.windows(2).position(|w| w == [0xff, 0xff]).unwrap() + 2;
+    let mut out = Vec::new();
+    while at + 16 <= wal.len() {
+        let size = u64::from_le_bytes(wal[at..at + 8].try_into().unwrap()) as usize;
+        out.push(wal[at + 16..at + 16 + size].to_vec());
+        at += 16 + size;
+    }
+    out
+}
+
+#[test]
+fn a_wal_replays_alter_table_on_the_catalog_and_the_rows() {
+    // walschema: table p of 3,000 rows in the file, then in the log rows added and updated,
+    // three columns added (a default, none, a default changed in type later), types changed
+    // (INTEGER to BIGINT, BOOLEAN to VARCHAR, DECIMAL(9,2) to DECIMAL(18,4), BIGINT to
+    // VARCHAR), a column dropped, one renamed and updated, the table renamed, defaults, NOT
+    // NULL and a comment set and dropped, a view renamed, a row deleted; the values are those
+    // DuckDB's shell printed (make.sql)
+    let mut db = open("walschema");
+    db.replay_wal(&gunzip("walschema.duckdb.wal.gz")).unwrap();
+    assert!(db.table("main", "p").is_err());
+    let q = db.table("main", "q").unwrap();
+    let names: Vec<&str> = q.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["i", "d", "b", "kind", "n", "big"]);
+    let types: Vec<&Type> = q.columns.iter().map(|c| &c.ty).collect();
+    assert_eq!(
+        types,
+        [
+            &Type::BigInt,
+            &Type::Decimal { width: 18, scale: 4 },
+            &Type::Varchar,
+            &Type::Varchar,
+            &Type::BigInt,
+            &Type::Varchar
+        ]
+    );
+    assert_eq!(
+        db.views().iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
+        ["vw"]
+    );
+    let rows = read(&db, "main", "q", &names).unwrap();
+    let want: Vec<Vec<Value>> = (0..3007i64)
+        .filter(|&i| i != 3001)
+        .map(|i| {
+            let dec = |v: i128| Value::Decimal { value: v, scale: 4 };
+            let d = match i {
+                7 => dec(-10_000),
+                3005 => dec(15_000),
+                3006 => dec(22_500),
+                _ if i >= 3000 => dec(i128::from(i - 3000) * 10_000),
+                _ => dec(i128::from(i) * 2_500),
+            };
+            let b = match i {
+                3005 => true,
+                3006 => false,
+                _ if i >= 3000 => (i - 3000) % 2 == 0,
+                _ => i % 3 == 0,
+            };
+            let kind = match i {
+                2 => "k2",
+                3005 => "kx",
+                3006 => "k3",
+                _ => "kk",
+            };
+            let n = if i == 3005 { int(9) } else { Value::Null };
+            let big = match i {
+                3005 => "8",
+                3006 => "b",
+                _ => "7",
+            };
+            vec![int(i), d, text(&b.to_string()), text(kind), n, text(big)]
+        })
+        .collect();
+    assert_eq!(rows.len(), want.len());
+    for (got, want) in rows.iter().zip(&want) {
+        assert_eq!(got, want);
+    }
+    // walalter: a column added without a default holds NULL in the file's rows
+    let mut db = open("walalter");
+    db.replay_wal(&gunzip("walalter.duckdb.wal.gz")).unwrap();
+    assert_eq!(
+        read(&db, "main", "a", &["i", "j"]).unwrap(),
+        (0..3).map(|i| vec![int(i), Value::Null]).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_wal_refused_after_some_of_its_transactions_changes_nothing() {
+    // the fixture's log, then a transaction with an ALTER entry BIcraft does not replay (the
+    // STRUCT field walfield's log adds): the log is refused when that entry is reached, and the
+    // transactions before it are not kept
+    let mut wal = gunzip("wal.duckdb.wal.gz");
+    for body in wal_bodies(&gunzip("walfield.duckdb.wal.gz")) {
+        wal.extend(wal_entry(&body));
+    }
+    let mut db = open("wal");
+    let Err(Error::Unsupported(why)) = db.replay_wal(&wal) else {
+        panic!("ALTER is refused");
+    };
+    assert!(why.contains("ALTER_INFO"), "{why}");
+    assert_eq!(column(&db, "t", "id").len(), 3000);
+    assert!(db.table("main", "gone").is_ok());
+    assert!(db.table("main", "bulk").is_err());
+    assert_eq!(db.views().len(), 1);
+}
+
+/// DuckDB's checksum of a `.wal` entry: the block checksum, then a hash of the 1 to 7 bytes
+/// past the last 64-bit word (docs/formats/duckdb.md, *Write-ahead log*).
+fn wal_checksum(data: &[u8]) -> u64 {
+    const M: u64 = 0xc6a4_a793_5bd1_e995;
+    let rest = data.as_chunks::<8>().1;
+    let mut sum = checksum(data);
+    if !rest.is_empty() {
+        let mut h = 0xe17a_1465u64 ^ (rest.len() as u64).wrapping_mul(M);
+        for (i, &b) in rest.iter().enumerate() {
+            h ^= u64::from(b) << (8 * i);
+        }
+        h = h.wrapping_mul(M);
+        h ^= h >> 47;
+        h = h.wrapping_mul(M);
+        h ^= h >> 47;
+        sum ^= h;
+    }
+    sum
+}
+
+/// An entry framed as DuckDB writes it: its size, its checksum, its bytes.
+fn wal_entry(body: &[u8]) -> Vec<u8> {
+    let mut entry = (body.len() as u64).to_le_bytes().to_vec();
+    entry.extend_from_slice(&wal_checksum(body).to_le_bytes());
+    entry.extend_from_slice(body);
+    entry
+}
+
+#[test]
+fn a_wal_reads_constant_sequence_and_dictionary_vectors() {
+    // DuckDB's log may hold these compressed vectors (`Vector::Serialize`), though the v1.5.6
+    // shell wrote only flat ones for the fixtures: inserts into walalter's table a (one INTEGER
+    // column, rows 0 to 2), after the version entry DuckDB wrote for that file
+    let alter = gunzip("walalter.duckdb.wal.gz");
+    let head = alter.windows(2).position(|w| w == [0xff, 0xff]).unwrap() + 2;
+    let mut wal = alter[..head].to_vec();
+    // USE_TABLE main.a
+    wal.extend(wal_entry(b"\x64\x00\x19\x65\x00\x04main\x66\x00\x01a\xff\xff"));
+    // an insert of one chunk {100 rows, 101 types [INTEGER], 102 [the vector]}
+    let insert = |rows: u8, vector: &[u8]| {
+        let mut body = vec![0x64, 0, 0x1a, 0x65, 0, 0x64, 0, rows];
+        body.extend_from_slice(b"\x65\x00\x01\x64\x00\x0d\xff\xff\x66\x00\x01");
+        body.extend_from_slice(vector);
+        body.extend_from_slice(b"\xff\xff\xff\xff\xff\xff");
+        wal_entry(&body)
+    };
+    // a constant: 7 three times (kind 2, then a flat vector of one value without a NULL mask)
+    wal.extend(insert(3, b"\x5a\x00\x02\x64\x00\x00\x66\x00\x04\x07\x00\x00\x00"));
+    // a sequence: 10, 13, 16 (kind 4, 91 start, 92 increment)
+    wal.extend(insert(3, b"\x5a\x00\x04\x5b\x00\x0a\x5c\x00\x03"));
+    // a dictionary: selection 1, 0, 1, 1 into [5, NULL] (kind 3, 91 selection, 92 size, then
+    // the flat dictionary with its NULL mask)
+    wal.extend(insert(
+        4,
+        b"\x5a\x00\x03\x5b\x00\x10\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\
+          \x5c\x00\x02\x64\x00\x01\x65\x00\x08\xfd\xff\xff\xff\xff\xff\xff\xff\
+          \x66\x00\x08\x05\x00\x00\x00\x00\x00\x00\x80",
+    ));
+    wal.extend(wal_entry(b"\x64\x00\x64\xff\xff"));
+    let mut db = open("walalter");
+    db.replay_wal(&wal).unwrap();
+    let null = Value::Null;
+    assert_eq!(
+        column(&db, "a", "i"),
+        vec![
+            int(0),
+            int(1),
+            int(2),
+            int(7),
+            int(7),
+            int(7),
+            int(10),
+            int(13),
+            int(16),
+            null.clone(),
+            int(5),
+            null.clone(),
+            null
+        ]
+    );
+}
+
+#[test]
+fn a_storage_version_past_68_is_refused_by_name() {
+    let mut b = bytes("newer");
+    b[12..20].copy_from_slice(&69u64.to_le_bytes());
+    let sum = checksum(&b[8..4096]);
+    b[..8].copy_from_slice(&sum.to_le_bytes());
+    let Err(Error::Unsupported(why)) = Database::open(b) else {
+        panic!("storage version 69 is refused");
+    };
+    assert!(why.contains("storage version 69"), "{why}");
 }
 
 #[test]
@@ -480,4 +1297,165 @@ fn other_files_are_not_duckdb_databases() {
     let mut cut = bytes("types");
     cut.truncate(5000);
     assert!(matches!(Database::open(cut), Err(Error::Corrupt(_))));
+}
+
+#[test]
+fn a_wal_replays_updates_of_struct_fields_at_every_depth() {
+    // walstruct: st STRUCT(a INTEGER, b VARCHAR, c STRUCT(x BIGINT, y VARCHAR)), NULL in every
+    // 100th row from 5, and st2 STRUCT(p BIGINT, q BOOLEAN); DuckDB logs each field of an updated
+    // STRUCT apart (path [column, field + 1, …], a last 0 for a NULL mask, [column, 0] for the
+    // STRUCT's own), in rows of the file and rows the log added; then a column before st2 is
+    // dropped. Expected: what DuckDB 1.5.6 printed (make.sql)
+    let mut db = open("walstruct");
+    db.replay_wal(&gunzip("walstruct.duckdb.wal.gz")).unwrap();
+    let rows = read(&db, "main", "s", &["i", "st", "st2"]).unwrap();
+    assert_eq!(rows.len(), 3003);
+    let st = |a: Value, b: Value, c: Value| record(&[("a", a), ("b", b), ("c", c)]);
+    let c = |x: Value, y: Value| record(&[("x", x), ("y", y)]);
+    let st2 = |p: Value, q: Value| record(&[("p", p), ("q", q)]);
+    let want = |i: i64| {
+        let file_st = null_if(
+            i % 100 == 5,
+            st(
+                int(i),
+                text(&format!("v{i}")),
+                c(int(i * 2), text(&format!("deep{i}"))),
+            ),
+        );
+        let file_st2 = st2(int(i % 7), Value::Bool(i % 2 == 0));
+        match i {
+            1 | 501 | 1001 | 1501 | 2001 | 2501 => (st(int(-1), text("upd"), c(int(0), text("z"))), file_st2),
+            2 => (Value::Null, file_st2),
+            5 => (st(int(7), Value::Null, Value::Null), file_st2),
+            7 => (st(int(100), text("v7"), c(int(14), text("deep7"))), file_st2),
+            9 => (file_st, st2(int(-1), Value::Null)),
+            105 => (st(Value::Null, Value::Null, c(int(5), Value::Null)), file_st2),
+            3000 => (Value::Null, st2(int(0), Value::Bool(true))),
+            3001 => (st(int(8), text("x"), c(Value::Null, text("n"))), Value::Null),
+            3002 => (st(int(2), Value::Null, Value::Null), st2(int(-1), Value::Null)),
+            _ => (file_st, file_st2),
+        }
+    };
+    for row in &rows {
+        let Value::Int(i) = row[0] else {
+            panic!("an id");
+        };
+        assert_eq!((&row[1], &row[2]), (&want(i).0, &want(i).1), "row {i}");
+    }
+}
+
+#[test]
+fn a_wal_update_inside_a_column_that_is_not_a_struct_is_refused() {
+    // walstruct's log with its two-step update paths ([st, field]) pointed into the INTEGER
+    // column i, then past st's three fields
+    let wal = gunzip("walstruct.duckdb.wal.gz");
+    let header = &wal[..wal.windows(2).position(|w| w == [0xff, 0xff]).unwrap() + 2];
+    for (column, field) in [(0, 1), (1, 9)] {
+        let mut log = header.to_vec();
+        for mut body in wal_bodies(&wal) {
+            // {100 kind 28, 101 the path: its length, then column, field}
+            if body[2] == 28 && body[5] == 2 {
+                body[6] = column;
+                body[7] = field;
+            }
+            log.extend(wal_entry(&body));
+        }
+        match open("walstruct").replay_wal(&log) {
+            Err(Error::Unsupported(why)) if column == 0 => assert!(why.contains("INTEGER"), "{why}"),
+            Err(Error::Corrupt(why)) if column == 1 => assert!(why.contains("field 8"), "{why}"),
+            other => panic!("refused: {other:?}"),
+        }
+    }
+}
+
+/// A `.wal.checkpoint` for `name`'s database, as a checkpoint DuckDB stopped in leaves it when
+/// commits came in while it ran: the database's own `.wal` version entry with the checkpoint
+/// count raised to the next one (2), then the entries DuckDB's shell wrote to cpsrc's log for the
+/// same table (an UPDATE of row id 100 and an INSERT of row 101, each with its flush), from the
+/// `skip`th on, framed as DuckDB frames them. The shell runs one statement at a time, so it never
+/// writes such a log itself.
+fn checkpoint_log(name: &str, skip: usize) -> Vec<u8> {
+    let wal = gunzip(&format!("{name}.duckdb.wal.gz"));
+    let head = wal.windows(2).position(|w| w == [0xff, 0xff]).unwrap() + 2;
+    let mut out = wal[..head].to_vec();
+    assert_eq!(&out[head - 5..head - 2], &[103, 0, 1]);
+    out[head - 3] = 2;
+    for body in wal_bodies(&gunzip("cpsrc.duckdb.wal.gz")).iter().skip(skip) {
+        out.extend(wal_entry(body));
+    }
+    out
+}
+
+#[test]
+fn an_interrupted_checkpoint_is_recovered_as_duckdb_recovers_it() {
+    // cpheader: DuckDB stopped before writing the file's header (the checkpoint did not finish);
+    // cptruncate: after writing it, before emptying the log (it finished). Both logs add row 100
+    // and delete row 3, then end with the marker and the flush DuckDB writes after it; DuckDB
+    // reads 100 rows from either
+    let rows = |db: &Database| read(db, "main", "t", &["i", "s"]).unwrap();
+    let row = |i: i64, s: &str| vec![int(i), text(s)];
+    let mut expected: Vec<Vec<Value>> = (0..100)
+        .filter(|&i| i != 3)
+        .map(|i| row(i, &format!("row {i}")))
+        .collect();
+    expected.push(row(100, "logged"));
+    for name in ["cpheader", "cptruncate"] {
+        let mut db = open(name);
+        db.replay_wal(&gunzip(&format!("{name}.duckdb.wal.gz"))).unwrap();
+        assert_eq!(rows(&db), expected, "{name}");
+    }
+    // with the checkpoint's own log: replayed after the log of the checkpoint that did not
+    // finish, whose row 100 its UPDATE names; alone after the one that did (whose file holds
+    // that row under another id, the checkpoint having dropped row 3: only the INSERT is kept)
+    let mut db = open("cpheader");
+    let wal = gunzip("cpheader.duckdb.wal.gz");
+    db.replay_wal_with_checkpoint(&wal, &checkpoint_log("cpheader", 0))
+        .unwrap();
+    let mut both = expected.clone();
+    both.last_mut().unwrap()[1] = text("concurrent");
+    both.push(row(101, "concurrent"));
+    assert_eq!(rows(&db), both);
+    let mut db = open("cptruncate");
+    let log = checkpoint_log("cptruncate", 3);
+    db.replay_wal_with_checkpoint(&gunzip("cptruncate.duckdb.wal.gz"), &log)
+        .unwrap();
+    // a marker whose flush was cut short: DuckDB replays the .wal but not the checkpoint's log;
+    // bytes after the flush are an error
+    let mut cut = open("cpheader");
+    cut.replay_wal_with_checkpoint(&wal[..wal.len() - 3], &checkpoint_log("cpheader", 0))
+        .unwrap();
+    assert_eq!(rows(&cut), expected);
+    let after = [wal.as_slice(), &[1, 2]].concat();
+    let Err(Error::Corrupt(e)) = open("cpheader").replay_wal(&after) else {
+        panic!("bytes after the flush");
+    };
+    assert!(e.contains("marker"), "{e}");
+    expected.push(row(101, "concurrent"));
+    assert_eq!(rows(&db), expected);
+    // without a marker, the main log is all there is: a checkpoint log beside it is ignored
+    let mut db = open("wal");
+    db.replay_wal_with_checkpoint(&gunzip("wal.duckdb.wal.gz"), b"not a log")
+        .unwrap();
+    assert_eq!(column(&db, "t", "id").len(), 2978);
+    // a checkpoint log for another database, or holding a marker, or written for a checkpoint
+    // past the next, is refused, and the database stays as it was
+    let wal = gunzip("cpheader.duckdb.wal.gz");
+    let mut marked = checkpoint_log("cpheader", 0);
+    marked.extend(checkpoint_entry(open("cpheader").header().meta_block));
+    marked.extend_from_slice(&wal[wal.len() - 21..]);
+    let mut later = checkpoint_log("cpheader", 0);
+    let head = later.windows(2).position(|w| w == [0xff, 0xff]).unwrap();
+    later[head - 1] = 3;
+    for (log, why) in [
+        (checkpoint_log("cptruncate", 0), "another database"),
+        (marked, "marker"),
+        (later, "checkpoint 3"),
+    ] {
+        let mut db = open("cpheader");
+        let Err(Error::Corrupt(e)) = db.replay_wal_with_checkpoint(&wal, &log) else {
+            panic!("refused: {why}");
+        };
+        assert!(e.contains(".wal.checkpoint") && e.contains(why), "{e}");
+        assert_eq!(rows(&db)[3], row(3, "row 3"));
+    }
 }

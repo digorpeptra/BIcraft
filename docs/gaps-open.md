@@ -101,11 +101,72 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     same values as from the rows, the statements' text, hostile texts (quotes, an injection
     attempt, unicode, `#(lf)`) bound and never in a statement. A join with no column list
     (never built by the M evaluator, which names the table's columns before a join) lists each
-    joined column once on every connector (2026-12-10). Left: tables with several
-    partitions are not queried (no `UNION ALL`); both-direction, many-to-many, inactive or
-    text-keyed relationships, snowflaked dimensions (a dimension of a dimension) and richer
-    measures read the rows; a Dual table read alone still uses its imported rows; nothing
-    compared with Desktop.
+    joined column once on every connector (2026-12-10).
+  - **DirectQuery, more folding (2026-12-17).** A table of several partitions is read as
+    `Table.Combine` of their queries, which folds into one `UNION ALL` (filters in each branch)
+    when they are tables of one connection with the same columns (`folds_union`: PostgreSQL,
+    MySQL, SQL Server, Snowflake, Databricks); else each partition is read and combined here, the
+    note saying so. Snowflaked dimensions (fact → product → category → segment, at most 5 steps,
+    the only path) are joined in the same `GROUP BY`, every step's key checked unique; a visual
+    with a group whose chain breaks at a middle table reads the rows (the copy cannot give that
+    group's blank row as DAX does). Measures activating one inactive many-to-one relationship by
+    `USERELATIONSHIP` are joined on it. A Dual table read alone with no imported rows stored (a
+    cache miss) is read from its source. Tested on the five fakes: the statements' text and the
+    same values as from the rows. Left: both-direction and many-to-many relationships,
+    snowflakes with broken chains, a visual mixing `USERELATIONSHIP` measures with others, and
+    richer measures read the rows; nothing compared with Desktop.
+  - **DirectQuery, text keys (2026-12-18).** A relationship on text keys is joined at the source
+    too, the keys compared exactly or up to trailing spaces: under the column's binary or padded
+    collation, or, for a case- or accent-insensitive one (MySQL, SQL Server, Snowflake,
+    Databricks), under the explicit binary collation written on both sides of the `ON`
+    (`JoinKey::collation`), never under the case-insensitive collation itself, whose
+    equivalences are not the model's. Before the join is sent, the distinct values of both keys
+    are read at the source (at most 100 000 each, kept for the session): each value the model
+    identifies with a dimension key (its text identity) must be spelt one way, else the visual
+    reads the rows. Tested on the five fakes, whose joins now follow the column's collation: the
+    statements' `ON` and the same values as from the rows; a key the fact spells three ways is
+    left on the rows. Left: text keys spelt several ways (an `UPPER` on both sides would match
+    ASCII case variants), a MySQL key without a known collation and SQL Server text in other code
+    pages read the rows.
+  - **DirectQuery, mixed relationships and broken snowflakes (2026-12-18).** A visual mixing
+    measures that activate an inactive relationship (`USERELATIONSHIP`) with measures of the
+    active ones, or measures activating different relationships, sends one folded `GROUP BY` per
+    relationship (a pass), each over the same group keys; the model copy holds every pass's
+    groups one after the other (each pass's hidden columns blank in the others', each
+    relationship's column holding the joined key only where its pass joined it) and keeps the
+    model's relationships, each activating measure wrapped in its own `USERELATIONSHIP`, so a
+    group one pass lacks is blank for its measures, as DAX does. A `DISTINCTCOUNT` beside another
+    pass keeps the rows (the other passes' groups would count its key again in the blank row). A
+    snowflake whose chain breaks at a middle table keeps its folded `GROUP BY` for the fact, and
+    the copy holds the dimensions the visual reads as the source holds them (read whole, with the
+    filters that can be sent), since which groups take the broken rows depends on rows no group
+    names. Tested on the five fakes against the rows (`activated`, `snowflaked` in
+    `direct_query_fold_tests.rs`), each check seen failing without its change. Left: text keys
+    spelt several ways: the M join folds only keys that are columns of the joined tables
+    (`fold_nested_join`'s `join_keys`), so an `UPPER(l) = UPPER(r)` join needs a computed key
+    (`Table.AddColumn` of `Text.Upper`, ASCII values only) folded as a join key on every SQL
+    connector first; both-direction and many-to-many relationships.
+  - **DirectQuery, keys spelt several ways and both-direction relationships (2026-12-18).** The M
+    join folds a key computed by `Table.AddColumn` of `Text.Upper([k])` or
+    `Text.Upper(Text.TrimEnd([k], " "))` on both sides into `UPPER(RTRIM(k))` in the `ON`
+    (`JoinKey::upper`, `Source::folds_upper_key`: PostgreSQL, whose `UPPER` runs under
+    `COLLATE "C"`, MySQL, SQL Server, Snowflake, Databricks; under the key's explicit binary
+    collation where it has one), for DirectQuery evaluation only (`stored_text`); a table read with
+    the added column computes it here. A text key whose values are spelt several ways is joined
+    so when every distinct value of both keys is ASCII, two values have the same upper-cased text
+    without trailing spaces exactly when the model identifies them, and no two dimension keys do
+    (`text_join`); else (a value outside ASCII, a key joined through another dimension) the
+    visual reads the rows and its note says why (`direct_query.rows_because`). A both-direction
+    relationship to a dimension the visual reads directly is joined when every filter of the
+    visual is on the fact and there is one pass; a filter on another table keeps the rows, named
+    in the note when the visual's groups were built (a filter on a column the visual does not
+    show can stop them earlier, and the note then names no reason). Tested on the five fakes
+    against the rows (`text_spelt`, `both_ways` in `direct_query_fold_tests.rs`;
+    `joins_on_upper_cased_text_keys_fold_for_stored_text` in `bicraft-data`), each seen failing
+    without its change. Left: many-to-many relationships; both-direction ones under a filter on
+    another table, in a snowflake, beside another pass or for a dimension only `RELATED` reads;
+    keys spelt several ways with values outside ASCII or joined through another dimension; a
+    reason in the note for every visual that reads the rows.
   - One DirectQuery source group: limited relationships between two DirectQuery sources are not
     detected; Desktop's "minimum set" of Dual tables is approximated by every DirectQuery table
     on the one side; an Import table a PBIX stores cannot change mode (edit a PBIP).
@@ -626,6 +687,50 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     fake endpoint of `crates/xmla/src/fake.rs`. A refreshed column whose source column is named
     with its brackets (`Orders[id]`, a DAX query's column) is now read by that whole name before the
     name inside the brackets (`bicraft_data` conform).
+  - **SQL Server Analysis Services cubes (2026-12-17):** without `Query`,
+    `AnalysisServices.Database(server, database)` (and a database of `AnalysisServices.Databases`)
+    is a navigation table of the database's cubes (`MDSCHEMA_CUBES`, dimension cubes left out),
+    each a table of the cube and its perspectives by `Id` (BIcraft's shape for
+    `Source{[Id=…]}[Data]{[Id=…]}[Data]`); each is a cube (`Source::folds_cube`) whose dimensions,
+    levels and measures come from `MDSCHEMA_DIMENSIONS`, `_LEVELS` and `_MEASURES` (bounded, read
+    once). `Cube.Transform` with `Cube.AddAndExpandDimensionColumn` (a level by its unique name),
+    `Cube.AddMeasureColumn` (a measure by its unique name or name) and
+    `Cube.CollapseAndRemoveColumns` becomes one MDX query (`SELECT {measures} ON 0, NON EMPTY
+    {level.MEMBERS} * … ON 1 FROM [cube]`) asked as a multidimensional data set and read back as
+    the view (captions as text; measures typed by `DATA_TYPE` with `TypedMeasureColumns = true`,
+    numbers otherwise); an `=` or `List.Contains` filter on an attribute column narrows its level
+    with `FILTER(… MEMBER_CAPTION …)` and is applied again exactly (MDX compares captions without
+    case), the limit taken after it (`crates/xmla/src/cube.rs`,
+    [formats/xmla.md](formats/xmla.md#cubes)). The fake endpoint has a synthetic cube that
+    evaluates the MDX BIcraft writes. Left: two levels of one hierarchy in one view, member keys
+    and properties, `Cube.ApplyParameter` and the other cube functions; a comparison with
+    Desktop's navigation, column names and types; a real server. `source.navigate {kind:
+    analysisservices}` and Get data's entry came the same day (see G58), and the Navigator's choice
+    of a view's fields: `source.navigate {…, view: {database, cube, view?}, fields?}` lists a cube's
+    dimensions, hierarchies, levels and measures by display folder (`Source::cube_fields`,
+    `bicraft_xmla::cube::fields`, captions from `LEVEL_CAPTION` and `MEASURE_CAPTION`, at most
+    10 000 levels or measures) and writes the view's `Cube.Transform` step for the fields chosen
+    (`bicraft_data::m::navigate::analysis_services_view`, BIcraft's own step and column names), which
+    previews and loads ([formats/xmla.md](formats/xmla.md#cubes), *A view's fields*); tested
+    against the fake endpoint (`analysis_services_cube_fields_write_a_view_that_previews_and_loads`,
+    the hostile rowsets in `cube::tests` and the fuzz smoke test).
+  - **AtScale cubes (2026-12-17):** `AtScale.Cubes(server [, options])` (Learn's options
+    `TypedMeasureColumns`, `CommandTimeout`, `ConnectionTimeout`; any other refused) runs as a
+    dialect of `crates/xmla` (`XmlaConnector::atscale`, connector `atscale`): the endpoint
+    `https://<host>:10502/xmla/<organization>`, its catalogs (AtScale projects) then each
+    catalog's cubes and perspectives as for Analysis Services, the schema rowsets read with the
+    `SELECT … FROM $system.<rowset>` statements of AtScale's Data Catalog API (rows kept by
+    `CUBE_NAME`), a view's MDX and answer shared with SSAS. A user name and password (Basic) or
+    an AtScale API token (Bearer), over HTTPS only (`source.credentials {kind: atscale}`, else
+    `BICRAFT_ATSCALE_*`); `source.navigate {kind: atscale, server}` lists each catalog's views
+    with their query and why they load only once `Cube.Transform` picks columns; privacy kind
+    `atscale` ([formats/xmla.md](formats/xmla.md#atscale)). **No real server was available**:
+    tested against the fake endpoint's AtScale mode. The Navigator's choice of a view's dimensions
+    and measures (2026-12-17) works as Analysis Services' (`source.navigate {kind: atscale, server,
+    view, fields?}`, `atscale_cube_fields_write_a_view_of_a_perspective`), its levels and measures
+    captioned by their unique names (no caption or display folder read). Left: a real server; its
+    credential form in Data source settings; captions and display folders; the `/auth` token
+    exchange and the `/engine/xmla/…` DAX endpoints; DirectQuery.
   - **Azure Blob Storage and Azure Data Lake Storage Gen2 (2026-12-14):** `AzureStorage.Blobs`,
     `AzureStorage.DataLake`, `AzureStorage.BlobContents` and `AzureStorage.DataLakeContents` run
     over the Storage REST API (a new crate, `crates/azstorage`, layer L3, connector
@@ -714,6 +819,36 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     Get data entry (a query box, the scope and its ids) and Data source settings' token field and
     sign-in came 2026-12-15 (G58). Left: a real tenant, a Desktop comparison of the types and the
     Navigator, facets and `allowPartialScopes`.
+  - **Azure Cost Management (2026-12-17, branch `feat/g21-azure-cost-management`):**
+    `AzureCostManagement.Tables(scope, scopeValue, numberOfMonths [, options])`, Desktop's Azure
+    Cost Management connector, runs in `crates/resourcegraph` (module `cost`, connector
+    `costmanagement`) over the Microsoft.Consumption REST API (api-version 2026-06-01) with the
+    Resource Graph connector's HTTPS client, bounds and token (Microsoft Entra, Azure Resource
+    Manager). Scopes `Enrollment Number` and `Manually Input Scope` (a billing account or billing
+    profile path); `numberOfMonths` 1 to 120 counts the current month and the ones before it, 0
+    takes the options' `startDate` and `endDate` (M dates now reach connectors as
+    `bicraft_data::connect::Arg::Date`). The call is a navigation table (`Name`, `Data`, `Key`,
+    `Kind`) of the tables whose REST call Learn documents, by the scope's level: Balance summary,
+    Billing events, Budgets, Charges, Credit lots, RI recommendations (shared and single), RI
+    transactions, RI usage details and RI usage summary; each reads its list across `nextLink`
+    pages (kept on the endpoint, never the same link twice), its columns the item's `properties`
+    typed as the REST reference says; the date range sent as `startDate`/`endDate` or a
+    `properties/eventDate` or `properties/usageDate` filter where the call takes one. HTTP 429
+    retried after `Retry-After` or `x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after` when
+    short, else an error naming the wait. One source per session (`AzureCostManagement`, privacy
+    kind `costmanagement`) in privacy levels and Data source settings, its credential the
+    Resource Graph token; `source.navigate {kind: costmanagement, scope, scope_value, months,
+    start_date?, end_date?}` lists the tables with their columns and M, reading nothing. Fake
+    Cost Management endpoint (`crates/resourcegraph/src/fake/cost.rs`), crate and engine tests,
+    the answers added to the `resourcegraph_answers` fuzz target and smoke test.
+    [formats/cost-management.md](formats/cost-management.md). **No real billing account was
+    available**: tested against the fake only; the navigation keys other than `riusagedetails`,
+    the column sets and the date arithmetic of `numberOfMonths` are BIcraft's reading of Learn,
+    not compared with Desktop. Left: Usage details and Usage details amortized (no date-range
+    parameter documented for the current Usage Details API), Price sheets (an asynchronous
+    download), RI charges (retired, no REST call named), the `Billing Profile Id` scope,
+    `startBillingDataWindow`/`endBillingDataWindow`, `AzureCostManagement.Contents`, the Get data
+    entry, a real account.
   - **Active Directory (2026-12-15):** `ActiveDirectory.Domains([forestRootDomainName])` runs
     over LDAP v3 (a new crate, `crates/ldap`, layer L3, connector `activedirectory`): its own BER
     reader and writer (RFC 4511, definite lengths, bounded sizes and filter depth), a simple bind
@@ -866,11 +1001,28 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     types. Fuzz smoke `fhir_answers`. [formats/fhir.md](formats/fhir.md). **No FHIR server was
     available**: tested only against the fake server of `crates/fhir/src/fake.rs`; the
     navigation table's kind, the column order and types and `<referenceId>`'s place are BIcraft's
-    own, not compared with Desktop. Left: query folding of filters into search parameters
-    (Learn's *FHIR query folding*: `birthdate=lt1980-01-01`, `category=vital-signs`); element
-    types from FHIR's StructureDefinitions (dates as dates); Microsoft Entra sign-in in the app
-    (`source.sign_in`, audience the server's URL); a preview reads every page of the search; a
-    cargo-fuzz target; a real server. Get data's entry landed 2026-12-16 (G58).
+    own, not compared with Desktop. Get data's entry landed 2026-12-16 (G58), and
+    Microsoft Entra sign-in on 2026-12-17 (`source.sign_in {kind: fhir, url}`, scope `<base
+    URL>/user_impersonation`, the token sent to that server only; Get data's button, Data source
+    settings' Sign in…). On 2026-12-16
+    (branch `feat/g21-fhir-folding`): when the server serves `GET [base]/StructureDefinition/<Type>`,
+    the table's columns are its snapshot's top-level elements (choice elements one column per type,
+    `deceasedBoolean`), known without reading a row, those of one value typed from FHIR's
+    primitives (`date` a date, `dateTime` and `instant` a date-time with offset, `boolean`,
+    `integer`, `decimal`, text types; a partial date stays text) (`schema.rs`); a `Table.SelectRows`
+    on a typed column folds into a search parameter the CapabilityStatement declares for the type
+    under the element's name in lower case, of the matching type and defined by FHIR (`date`
+    `eq lt le gt ge`, token and string `=` and `List.Contains`, boolean, number; `and`), never an
+    undeclared one, every filter applied again to the rows read so the table is the same folded or
+    not (`fold.rs`; Learn's `birthdate=lt1980-01-01`); a query with a row limit (a preview) stops
+    following `next` links once it has its rows, asking `_count` of that size when it filters
+    nothing, and a limit of 0 reads nothing when the columns are known. Tested against the fake
+    server only (its StructureDefinition and search parameters written for the tests). Left:
+    Learn's nested `Table.MatchesAnyRows` pattern (`category=vital-signs`: the evaluator has no
+    predicate over a nested table); types when the server serves no StructureDefinition (FHIR R4's
+    published definitions not bundled); primitive extensions (`_birthDate`) as columns of a typed
+    table; `<>`, `or`, null tests (`:missing`), `_sort` and `_elements` (Learn names none of them);
+    a cargo-fuzz target; a real server.
   - **Elasticsearch (2026-12-16):** `ElasticSearch.Database(url[, keyColumnName])` runs over
     Elasticsearch's SQL API as a second dialect of `crates/opensearch` (`elastic.rs`, connector
     `elasticsearch`), which shares the OpenSearch client, answer reader, bounds and SQL writer:
@@ -880,16 +1032,27 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     none, not compared with Desktop); columns come from `SHOW COLUMNS` (an object field as its
     dotted leaves); `keyword`, `text`, `ip`, the integer and float types (`half_float`,
     `scaled_float` too), `boolean` and `datetime` are read, `nested`, `unsigned_long`, `version`,
-    `geo_point` and other types refused by name. A non-empty `keyColumnName` is refused with the
-    reason (the SQL API gives no document `_id`). Sign-in is anonymous or Basic (Learn's two kinds,
+    `geo_point` and other types refused by name. A non-empty `keyColumnName` (later the same
+    day, `search.rs`) names a column of each document's `_id`, read through the search API since
+    the SQL API gives none: a point in time on the index, `POST /_search` pages with `size`, `sort`
+    on `_shard_doc`, `search_after`, `_source: false` and `fields` (the SQL API's own way of
+    reading columns, so the same values and types; dates asked as `strict_date_optional_time`),
+    the latest `pit_id` each page, `DELETE /_pit` however the read ends; a timed-out search or a
+    failed shard is an error; with a key column no filter folds (the evaluator filters after the
+    read). A URL may carry a path prefix that every request goes under (segments of unreserved
+    characters only, no `.` or `..`, no percent-encoding). Arrays stay refused (Learn says nothing
+    about them; Elastic's `field_multi_value_leniency` returns an arbitrary first value): the SQL
+    path passes the cluster's exception on, the search path names the field and the document.
+    Sign-in is anonymous or Basic (Learn's two kinds,
     never over plain HTTP) from `source.credentials {kind: elasticsearch, url, authentication?,
     user?, password?}` (memory only, by host) or `BICRAFT_ELASTICSEARCH_USER` / `_PASSWORD`; no
     password appears in an error or `Debug`. Privacy levels (kind `elasticsearch`, by URL), Data
     source settings (edit and clear) and `source.navigate {kind: elasticsearch, url}`. Fuzz smoke
     `opensearch_answers` covers the JSON format too. [formats/opensearch.md](formats/opensearch.md#elasticsearch).
     **No cluster was available**: tested only against the fake cluster's Elasticsearch mode. Get
-    data's entry landed 2026-12-16 (G58). Left: document identifiers through the search API; a URL
-    with a path; API keys; arrays (`field_multi_value_leniency`); a real cluster.
+    data's entry landed 2026-12-16 (G58). Left: API keys; filters folded into the search's `query`
+    with a key column; a real cluster. Get data's entry has a *Key column name* field since
+    2026-12-17 (`source.navigate {kind: elasticsearch, url, key_column}`, G58).
   - **Intune Data Warehouse (v2) (2026-12-16):** `IntuneV2.Contents(dataWarehouseAsuUri [,
     [maxHistoryDays]])` runs in `crates/webdata` (`intune.rs`) as the OData connector's `Feed`
     (connector `odata`, no new client): the feed URL's query options are decoded and sent with
@@ -904,18 +1067,157 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     `web`, as for `OData.Feed`. `source.navigate {kind: intune, url, max_history_days?}`.
     [formats/intune.md](formats/intune.md). **No tenant was available**: tested only against the
     fake warehouse of `crates/webdata/src/fake.rs`, each new test seen failing with its guard
-    broken. Left: a Get data entry; folding limited to the filters the warehouse accepts (`DateKey`,
-    `RowLastModifiedDateTimeUTC`); a real tenant.
-  - **Power BI datamarts (not run, 2026-12-16):** Learn's connector page (updated 2026-10-12)
-    names `PowerBI.Datamarts(optional server)`, DirectQuery only, Microsoft Entra ID only, `server`
-    a datamart's TDS endpoint (Learn's sample `abcyz.xxxx-datamart.pbidedicated.windows.net`), so
-    it would map onto `crates/sqlserver` as `Fabric.Warehouse` does. Not done in the Intune lot:
-    Learn's page on a datamart's SQL endpoint now answers 404 (the database name to use is
-    unconfirmed), and no public API lists datamarts with their endpoint (the Power BI REST API has
-    no datamarts group; the Fabric admin `items?type=Datamart` listing gives no connection
-    string), so the Navigator without `server` has no documented source. Left:
-    `PowerBI.Datamarts(server)` over TDS once the database name is confirmed; the listing without
-    a server.
+    broken. Get data's entry and folding limited to what the warehouse accepts landed 2026-12-16
+    (G58; branch `feat/g58-get-data-intune`): a `$filter` is sent only when every condition
+    compares `DateKey` or `RowLastModifiedDateTimeUTC` with `lt le eq ge gt` joined by `and`
+    (Learn's rule; `Feed::filter_only` through a new `Source::folds_filter` hook), else the rows
+    are filtered once read; no `$orderby` (not among the warehouse's options); the fake refuses
+    any other `$filter` as the warehouse does. A `RowLastModifiedDateTimeUTC` filter folds since
+    2026-12-16 (branch `feat/g21-odata-date-literals`): every `OData.Feed` writes a `#datetimezone`
+    compared with an `Edm.DateTimeOffset` property as an OData `dateTimeOffset` literal (its
+    offset kept; v2/v3 `datetimeoffset'…'`, and a `#datetime` against a v2/v3 `Edm.DateTime` as
+    `datetime'…'`), per OASIS URL Conventions §5.1.1.14.1 and its ABNF; a `#datetime` or `#date`
+    against an `Edm.DateTimeOffset`, or a property of another or unknown type, is not folded. The
+    evaluator builds the new `Literal::DateTime` only for a source whose
+    `Source::folds_datetime` is true (the OData connector), so the SQL connectors are unchanged
+    (each refuses one by name). [formats/odata.md](formats/odata.md#folding). Tested against
+    the fake warehouse only, each new test seen failing with its guard broken. Left: a real
+    tenant (whether the warehouse types the property `Edm.DateTimeOffset` and accepts an offset
+    other than `Z`); `Edm.TimeOfDay` and `Edm.Duration` comparisons.
+  - **Power BI datamarts (2026-12-17, branch `feat/g21-cognite-datamarts`):**
+    `PowerBI.Datamarts(server)` runs in `crates/sqlserver` (`datamarts.rs`) over the TDS client and
+    the Fabric entries' Microsoft-Entra-only source (`fabric::entra_source`, connector
+    `sqlserver`, no new client): Learn's connector page (read 2026-12-17) names one optional
+    `server`, a datamart's TDS endpoint. With it, the endpoint is read as `Sql.Databases` reads a
+    server: the databases the login reaches (so no database name is guessed), then each one's
+    tables and views, steps folded into one `SELECT`; a SQL Server or Windows login is refused
+    before anything is sent; imported (Learn lists DirectQuery only). Without a server it is
+    refused by name (no public API gives the datamarts with their endpoint). Privacy kind
+    `sqlserver`, named by the endpoint; `source.navigate {kind: datamarts, server}`
+    (`navigate::datamarts`, items `database.table`). [formats/fabric.md](formats/fabric.md#power-bi-datamarts).
+    Tested against the fake TDS server only, each new test seen failing with its guard broken.
+    Left: a real datamart (the token's resource, the databases the endpoint lists); the listing
+    without a server; Desktop's Navigator compared. Get data entry *Power BI datamarts* since 2026-12-17 (G58).
+  - **Cognite Data Fusion (OData) (2026-12-17, branch `feat/g21-cognite-datamarts`):**
+    `Cognite.Contents(project[, environment])` runs in `crates/webdata` (`cognite.rs`) as the
+    OData connector's `Feed` (connector `odata`, no new client or sign-in): a project name is read
+    at `{environment}/odata/{apiVersion}/projects/{project}` (Cognite's documented service URL;
+    `environment` defaults to `https://api.cognitedata.com`, one path segment after it is the API
+    version, else `v1`: BIcraft's reading, neither Learn nor Cognite gives the rule), an http or
+    https identifier (a data model's URL) is read as given, `tenantId` after `?` is dropped and
+    any other option refused, a custom query (`$filter`…) by name. Microsoft Entra ID only
+    (`require_entra`: any other credential refused before a request). The navigation table is the
+    service document's entity sets (OData.Feed's shape). Privacy kind `web`, named by the
+    identifier; `source.navigate {kind: cognite, project, environment?}`; the fake service
+    `fake::cognite`. [formats/cognite.md](formats/cognite.md). Tested against the fake service
+    only, each new test seen failing with its guard broken. Cognite retires this connector on
+    2026-12-31 (for existing reports only). Left: a real project (the URL rule, the token's
+    resource); custom queries; Desktop's Navigator compared. Get data entry *Cognite Data Fusion (OData)* since 2026-12-17 (G58).
+  - **Microsoft Outlook Calendar (2026-12-17):** `MicrosoftGraphCalendar.Contents([options])` runs
+    in `crates/webdata` (`outlook.rs`) over the OData connector's HTTP client (connector `odata`,
+    no new client or sign-in): `HierarchicalNavigation` (default true) lists the signed-in user's
+    calendars (`GET /me/calendars`), each row's `Data` its events (`/me/calendars/{id}/events`),
+    false makes the call the events table (`/me/events`); `ColumnView` `"Basic"` gives fourteen
+    event properties (**BIcraft's choice**: Learn lists no columns), `"All"` Graph's 42, typed as
+    Graph's *event* resource says (`DateTimeOffset` as `datetimezone`, complex types as records,
+    collections as lists, at most 32 levels). `$select` on every request, `$top` on the first;
+    pages through `@odata.nextLink` on Graph's origin, within the page cap, stopping at a row
+    limit (the flat table folds its steps: `root_folds`). A 429 or 503 is retried after its
+    `Retry-After` (now read by `http::Response`) within `Settings::retry`. Microsoft Entra ID
+    only (any other credential refused before a request): `source.sign_in {kind: odata, url:
+    "https://graph.microsoft.com/"}` or a pasted token (`source.credentials {kind: web}`); the
+    privacy kind is `web`, one source `https://graph.microsoft.com/` (`sources::MICROSOFT_GRAPH`).
+    `source.navigate {kind: outlook_calendar, hierarchical?, column_view?}`.
+    [formats/outlook.md](formats/outlook.md). **No mailbox was available**: tested only against
+    the fake Graph of `crates/webdata/src/fake.rs` (bearer checked, two items a page, 429 with
+    `Retry-After`), each new test seen failing with its guard broken. Left: a real mailbox (the
+    Graph scopes BIcraft's sign-in application is granted); Desktop's Navigator and Basic columns
+    compared; the Get data gallery entry; Microsoft Outlook Mail (`MicrosoftGraphMail.Contents`):
+    Learn's page names the function but no parameter, Navigator or column, so it is not run.
+  - **Smartsheet (2026-12-17, branch `feat/g21-smartsheet`):** `SmartsheetGlobal.Contents(region
+    [, options])` runs in `crates/webdata` (`smartsheet.rs`, connector `smartsheet`) over the web
+    connectors' HTTP client, against Smartsheet's REST API 2.0 at the region's host (`"US"`
+    `api.smartsheet.com`, `"EU"` `api.smartsheet.eu`, Learn's two values; others refused; the
+    options record takes no field). The Navigator is **BIcraft's own shape** (Learn shows none):
+    the workspaces (`maxItems`/`lastKey` pages), then a `Sheets` folder (`GET /sheets`, every
+    sheet) and a `Reports` folder; a workspace or folder lists its folders, sheets and reports
+    (`…/children`, dashboards and templates left out), each row with its `Id`. A sheet or report
+    is read 1000 rows a page up to `totalRowCount` or the row limit (a short page before the end
+    is an error), its columns typed by their Smartsheet type (text and number `any`, `DATE` a
+    date, `ABSTRACT_DATETIME` a datetime, `DATETIME` a datetimezone, `CHECKBOX` logical, an
+    unticked one false, contacts, picklists, durations and predecessors text). A 429 is retried
+    within `Settings::retry`, then a catchable `DataSource.Error` naming the rate limit. A
+    pasted API access token (`source.credentials {kind: smartsheet, token}` or
+    `BICRAFT_SMARTSHEET_TOKEN`) goes as a bearer to the two API roots only; Desktop's OAuth
+    sign-in is not available. Privacy kind `smartsheet`, one source `Smartsheet`, Data source
+    settings, `source.navigate {kind: smartsheet, region?, within?}`.
+    [formats/smartsheet.md](formats/smartsheet.md). **No Smartsheet account was tried**: tested
+    against the fake API of `crates/webdata/src/fake/smartsheet.rs` (bearer checked, list pages,
+    a 2345-row sheet, a report, 429 answers), each new test seen failing with its guard broken.
+    Left: a real account; `SmartsheetGlobal.Query` (named on Learn without its parameters, so
+    refused); the Navigator, column types and contact columns compared with Desktop's;
+    multi-contact and multi-picklist values as lists (the API's `level`).
+  - **Data Virtuality LDW (2026-12-17, branch `feat/g21-data-virtuality`):**
+    `DataVirtuality.Database(server, database [, options])` runs over the PostgreSQL connector's
+    client in a Data Virtuality mode (connector `datavirtuality`,
+    `PostgresConnector::data_virtuality`), since Data Virtuality's documentation names the
+    PostgreSQL protocol for its ODBC port: default port 35433 (its TLS port), the PostgreSQL TLS
+    settings and pool, a startup with only `user`, `database` and `client_encoding`, simple
+    queries only (text results), navigation by schema then table (`Name`/`Kind`) from
+    `information_schema.tables`. Folded: column picks, filters on numbers, dates (`CAST('…' AS
+    DATE)`) and logicals, row counts (`LIMIT`); text comparisons, sorts, groupings and joins run
+    locally (the server's collation is not documented); no native query or foreign keys; the
+    options record must be empty (Learn documents none of its fields). Credentials of kind
+    `datavirtuality` (memory only, or `BICRAFT_DATAVIRTUALITY_USER` /
+    `BICRAFT_DATAVIRTUALITY_PASSWORD`), privacy kind, Data source settings, `source.navigate
+    {kind: datavirtuality, server, database}`. [formats/data-virtuality.md](formats/data-virtuality.md).
+    **No Data Virtuality server was tried**: tested against the fake PostgreSQL server
+    (`crates/postgres/tests/fake_pg/data_virtuality.rs`,
+    `data_virtuality_from_navigator_to_refresh`), each new test seen failing with its guard broken.
+    Left: a real server; Desktop's Navigator M; the options fields; DirectQuery's grouped query
+    (not folded). Get data's *Data Virtuality LDW* entry landed 2026-12-17 (G58).
+  - **Azure Synapse Analytics workspace (2026-12-17, branch `feat/g21-synapse-workspace`):**
+    `Synapse.Contents(option?)` runs in `crates/sqlserver` (`synapse.rs`, connector `synapse`).
+    Learn names the function and a Navigator of workspaces, databases and tables found through
+    Azure role-based access control; BIcraft lists them through Azure Resource Manager's public
+    REST API (*Subscriptions - List*, *Workspaces - List*, *Sql Pools - List By Workspace*, each
+    paged by `nextLink`, a link off the Azure Resource Manager URL refused before any token goes
+    there) with the Fabric entries' REST client, then reads a pool over TDS as `Sql.Database`
+    does (folding included): the serverless pool `Built-in` lists its databases, a dedicated pool
+    is one database named after it, and a pool whose REST status is not `Online` is named with
+    that status and never reached. The listings send the Azure Resource Graph token
+    (`source.sign_in {kind: resourcegraph}`), the endpoints the SQL Server sign-in of the
+    endpoint or of `sql.azuresynapse.net` (Microsoft Entra only; an endpoint outside that domain
+    gets no token). Privacy kind `synapse`, one source `Synapse`, Data source settings,
+    `source.navigate {kind: synapse_workspace, workspace, pool, database?}`.
+    [formats/synapse-workspace.md](formats/synapse-workspace.md). **No Azure tenant was tried**:
+    tested against the fake Fabric REST server's new Azure Resource Manager listings and the fake
+    TDS server, each new test seen failing with its guard broken. Left: a real tenant; the
+    Navigator's levels, keys and columns compared with Desktop's; national clouds; Spark pools as
+    such (their tables are reached through the serverless pool). Get data's *Smartsheet* entry
+    landed 2026-12-17 (G58), as did the *Azure Synapse Analytics workspace* entry, for which
+    `source.navigate {kind: synapse_workspace}` now also lists the levels above a database (the
+    workspaces, a workspace's pools, the serverless pool's databases), each with the parameters
+    that open it, a paused pool with its error.
+  - **SIS-CC SDMX (2026-12-17, branch `feat/g21-sdmx`):** `SDMX.Contents(url, option [,
+    language])` runs in `crates/webdata` (`sdmx.rs`, connector `sdmx`) over the web connectors'
+    HTTP client: one anonymous `GET` of the SDMX REST data query URL (Learn: Anonymous only) with
+    `Accept: application/vnd.sdmx.data+csv; version=1.0.0; labels=both` and the language
+    preference as `Accept-Language`. The SDMX-CSV 1.0 message (Learn: the one format read) is
+    read by `bicraft-data`'s RFC 4180 reader (delimiter `,` or `;` after `DATAFLOW`, row limit,
+    1000 columns): one row per observation, the message's columns in order, `OBS_VALUE` a number
+    (empty or `NaN` null, `,` decimals in a `;` message, other text an error), the rest text;
+    `"Show codes and labels"` keeps `FREQ: Frequency`, `"Show codes only"` the code, `"Show
+    labels only"` the label or the code when the service gave none (the language fallback is the
+    service's, per the field guide). Another format (SDMX-ML), a message without `OBS_VALUE`, two
+    columns of one name and a non-2xx status are errors. Privacy kind `web`, the source the URL;
+    family `sdmx`; no Navigator (the call is a table). [formats/sdmx.md](formats/sdmx.md). **No
+    SDMX service was tried**: tested against the fake service of `crates/webdata/src/fake/sdmx.rs`
+    (labels in English and French chosen by `Accept-Language`, a `;` message for French, a
+    missing value, an unnamed code, SDMX-ML and bad answers), each new test seen failing with its
+    guard broken. Get data entry *SIS-CC SDMX* since 2026-12-17 (G58). Left: a real SDMX service; the
+    table's columns and types compared with Desktop's; whether Desktop splits a free-text
+    attribute of the form `Word: text` (the message does not say which columns are coded).
   - **Exasol (2026-12-13):** `Exasol.Database(server, encrypted)` runs over `crates/exasol`
     (layer L3, connector `exasol`), a client of Exasol's JSON API on a WebSocket (RFC 6455, its
     own frame reader and bounded JSON parser): TLS when `encrypted` is `"Yes"` (bundled roots,
@@ -983,6 +1285,24 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     root, for tests and private endpoints. Differences in [formats/bigquery.md](formats/bigquery.md).
     **Never tried against real BigQuery**: tested only against the fake REST server of
     `crates/bigquery/src/fake.rs`.
+  - **Google BigQuery (Microsoft Entra ID) (2026-12-16):** `GoogleBigQueryAad.Database(billingProject[,
+    options])` runs over the same client (same Navigator, rows, types and folding; every query in
+    `billingProject`; options `BYOID_AudienceUri` or `AudienceUri`, `UseStorageApi`,
+    `ConnectionTimeout`, `CommandTimeout`, `Implementation`). Before its first request the source
+    exchanges the Microsoft Entra access token for a Google one at Google's Security Token Service
+    (RFC 8693, form-encoded: the workforce pool provider's audience, by default Learn's
+    `powerquery-<tid>/providers/azuread`, `cloud-platform` scope, subject token type JWT,
+    `userProject` the billing project), again when `expires_in` is near; a refused exchange is a
+    credentials error naming the STS's `error` without either token. The Entra token is the one
+    `source.credentials {kind: bigquery, server: GoogleBigQueryAad, token}` stored or the session's
+    sign-in `source.sign_in {kind: bigquery, scope}`; one source, `GoogleBigQueryAad`, for privacy
+    levels and Data source settings; `source.navigate {kind: bigquery_entra, billing_project,
+    audience?, project?, use_storage_api?, connection_timeout?, command_timeout?}` (the last three
+    added with Get data's entry, G58). `BICRAFT_BIGQUERY_STS_URL` points the exchange elsewhere
+    for tests.
+    Facts in [formats/bigquery.md](formats/bigquery.md#microsoft-entra-id-sign-in-googlebigqueryaaddatabase).
+    **Never tried against Google's STS or a real workforce pool**: tested only against the fake
+    STS of `crates/bigquery/src/fake.rs`.
   - **Starburst (2026-12-14):** `StarburstPresto.Contents(Host, Port [, options])` runs over
     `crates/trino` (layer L3, connector `starburst`), a client of Trino's HTTP client protocol
     (`POST /v1/statement`, then each page's `nextUri`): HTTPS by default (bundled roots,
@@ -1419,6 +1739,9 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     real account, service principals, Table Storage's columns compared with Desktop;
     Azure Cosmos DB: a real account, the column names and Navigator M against Desktop's;
     Azure Resource Graph: a real tenant, the column types and Navigator M against Desktop's;
+    Azure Cost Management: Usage details (and amortized), Price sheets, RI charges, the
+    `Billing Profile Id` scope, the billing data windows, the Get data entry, a real account,
+    the keys and columns against Desktop's;
     Active Directory: a real directory, Windows sign-in (Kerberos or NTLM), the Global Catalog,
     the shape against Desktop's;
     Amazon S3: a real bucket, the folder shape and Navigator M against Power BI's, `roleArn` and
@@ -1498,15 +1821,16 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     keys and columns, from a public source or a black-box observation of Desktop on a real EA or
     MCA billing account (none available).
     SQL Server Analysis Services (2026-12-15): a first run against a real server behind
-    `msmdpump.dll`; a database's cubes in the Navigator and the cube functions Desktop's Navigator
-    writes (`Cube.Transform`, `Cube.AddAndExpandDimensionColumn`, `Cube.AddMeasureColumn`, …;
-    their M not observed); Get data's *SQL Server Analysis Services database* entry; Azure Analysis
+    `msmdpump.dll`; of the cube functions (2026-12-17), two levels of one hierarchy in a view,
+    member keys and properties, parameters and the other functions, and the cube navigation,
+    the Navigator's fields and columns compared with Desktop's (their M not observed); AtScale
+    (2026-12-17): a real server, its credential form, captions and display folders; Azure Analysis
     Services and Power BI's XMLA endpoint (no documented HTTPS endpoint for XMLA), Windows
     sign-in, the TCP transport; `Culture`, `SubQueries` 0 and 1; reading the answer as it arrives
     (held whole today); the column names, types (measure columns without `TypedMeasureColumns`)
     and errors against Desktop's.
-    Fabric (2026-12-15): `Synapse.Contents` (Learn names no API for its workspace discovery),
-    `AzureDataExplorer.KqlDatabase`'s discovery mode, `OutputMetadataRefresh = true`, folded
+    Fabric (2026-12-15): `AzureDataExplorer.KqlDatabase`'s discovery mode, `OutputMetadataRefresh =
+    true`, folded
     joins, Get data's Warehouse, Lakehouse and KQL Database entries and `source.navigate`, a first
     run against a real tenant, the Navigator's M and columns against Desktop's.
     Salesforce (2026-12-15): a first run against a real org (developer.salesforce.com refused
@@ -1549,9 +1873,12 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     reasons and value encodings are from Google's REST reference, unchecked), service-account
     sign-in (a JWT signed with the JSON key), browser sign-in and token refresh, the Storage Read
     API, retries on `rateLimitExceeded` and 5xx answers, `Value.NativeQuery`,
-    `GoogleBigQueryAad.Database`, materialized views hidden as Desktop does, records and repeated
-    fields as M values, and the Navigator's M, types and nested JSON text against Desktop's
-    connector.
+    materialized views hidden as Desktop does, records and repeated fields as M values, and the
+    Navigator's M, types and nested JSON text against Desktop's connector;
+    `GoogleBigQueryAad.Database` (2026-12-16): a first exchange at Google's real STS with a real
+    workforce pool (the form-encoded request and the JWT subject token type for an Entra access
+    token are from Google's documentation, unchecked), Get data's entry for it, and its
+    Navigator's M against Desktop's.
     Azure Data Explorer (2026-12-14): a first run against a real cluster (the frames, request
     properties, error codes and management commands are from Learn, unchecked, and the token's
     acceptance by a cluster untried), `AzureDataExplorer.KqlDatabase` (Fabric),
@@ -1618,6 +1945,15 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     Google Analytics (2026-12-15): a first run against a real Google account, Google's browser
     sign-in (a token is pasted today), the other cube functions (`Cube.Dimensions`,
     `Cube.Measures`, `Cube.ApplyParameter`, …), the Navigator and its M against Desktop's.
+    Smartsheet (2026-12-17): a real account, `SmartsheetGlobal.Query`, Desktop's Navigator and
+    column types compared, multi-contact and multi-picklist lists.
+    Data Virtuality LDW (2026-12-17): a first run against a real server (the startup parameters,
+    the `information_schema.tables` listing and the simple-query results are from its public
+    documentation, unchecked), its text collation (text comparisons and sorts run locally until
+    known), the options record's fields, the Navigator's M against Desktop's, DirectQuery's
+    grouped query.
+    Azure Synapse Analytics workspace (2026-12-17): a real tenant, Desktop's Navigator compared,
+    national clouds, Spark pools as such.
     Denodo (2026-12-14, not started; checked again 2026-12-15): `Denodo.Contents` stays refused. Learn's Denodo connector
     page documents `Denodo.Contents(DSN, debug, options)` (a DSN name or a connection string
     `SERVER=…;PORT=…;DATABASE=…[;SSLmode=…]` without `Driver`, `debug` a nullable logical, the
@@ -1739,13 +2075,47 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   privacy levels as a file source; PBIX and PBIP keep the M as written. The reader gained
   `WITHOUT ROWID` tables and the committed frames of a `-wal` file
   ([formats/sqlite.md](formats/sqlite.md), *As a data source*, *WAL*).
+- **Done, SQL views and queries (2026-12-17, with G164).** SQLite
+  views and `Odbc.Query` statements run with BIcraft's own SQL subset, one parser and one
+  evaluator for both SQLite and DuckDB (`crates/data/src/m/local_sql/`): `SELECT [DISTINCT]`,
+  `*`, `t.*`, aliases, tables and views (expanded, 16 levels deep), `[INNER|LEFT] JOIN … ON`,
+  `WHERE` with comparisons, `AND/OR/NOT`, `IN (list)`, `LIKE`, `IS [NOT] NULL`, `BETWEEN`,
+  arithmetic and `||`, `CASE`, `CAST`, `COUNT/SUM/AVG/MIN/MAX` with `GROUP BY` and `HAVING`,
+  `ORDER BY` with `NULLS`, `LIMIT/OFFSET`, `UNION ALL`, and `LOWER`, `UPPER`, `LENGTH`, `SUBSTR`,
+  `ABS`, `ROUND`, `COALESCE`, `IFNULL`, `NULLIF`, each with its engine's rules where the two differ;
+  SQL outside the subset is refused naming the construct, never run approximately. Parse depth,
+  expression nodes and tree depth, view nesting and join rows are bounded; fuzz target `local_sql`
+  and a fuzz smoke test ([formats/local-sql.md](formats/local-sql.md)). Every SQLite test
+  statement also runs in SQLite itself (rusqlite) and must give the same names, storage classes and values.
+- **Done, SQL stage 2 (2026-12-17, with G164).** Subqueries (as values, the first row when
+  there are several as SQLite does; `[NOT] IN (query)` with the affinity of the subquery's
+  column; `[NOT] EXISTS`; in `FROM`), correlated or not, a correlated one run for each row and
+  an uncorrelated one once; `WITH` queries (several, each seen by the ones after it, column
+  lists, `[NOT] MATERIALIZED`); window functions (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`,
+  `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, the aggregates) with `PARTITION BY`, `ORDER BY`,
+  the default frame and `ROWS`/`RANGE` frames, rows without `ORDER BY` in the window's order as
+  SQLite gives them. Refused by name: `WITH RECURSIVE`, `RANGE` with offsets, `GROUPS`,
+  `EXCLUDE`, named windows, windows in aggregate queries, a correlated subquery in an aggregate
+  query's result, `SUM`/`AVG` of REAL values over a frame whose start moves. Every new statement
+  agrees with SQLite itself (rusqlite); queries nest at most 32 deep, a subquery's expressions
+  count toward its expression's depth, and correlated subqueries and windows spend the step
+  budget ([formats/local-sql.md](formats/local-sql.md#subqueries)).
+- **Done, SQL stage 3 (2026-12-17, with G164).** Functions: `TRIM`, `LTRIM`, `RTRIM`, `REPLACE`,
+  `INSTR` (of blobs by bytes), `CONCAT`, `SIGN`, several-argument `MAX` and `MIN` (of equal values
+  `MAX` keeps the first, `MIN` the last), `TYPEOF`, and `date`, `time`, `datetime` and `strftime`
+  over text time values and `unixepoch` integers, with whole-amount modifiers, `start of …` and
+  `weekday N`. Every new statement agrees with SQLite itself (rusqlite); a time value that reads
+  the clock (`now`, a call without one), a Julian day, a time zone, `localtime`, a fractional
+  amount, a year outside 0000 to 9999 and the other `strftime` formats are refused by name, and a
+  built text is held to 16 MiB ([formats/local-sql.md](formats/local-sql.md#functions)).
 - **Left.** The Navigator's shape and the M were not compared with Desktop: that needs a SQLite
-  ODBC driver installed on the maintainers' machine (the maintainer's OK). SQL views other than
-  `SELECT * FROM` a table are listed but not loadable, and `Odbc.Query` runs nothing else (no SQL
-  engine). A hot rollback journal (`-journal`) is not rolled back. BLOB columns, and text in a
-  number column, do not load into the model (the item says so). Relative paths resolve from the
-  first file root, where Desktop's driver uses its own working folder.
-- **Effort.** S (the Desktop check), L (a SQL subset for views and queries).
+  ODBC driver installed on the maintainers' machine (the maintainer's OK). SQL outside the subset
+  (`FLOOR` and `CEIL`, which SQLite builds include only on request; other functions and
+  modifiers; a REAL's text) is refused by name. A hot
+  rollback journal (`-journal`) is not rolled back. BLOB columns, and text in a number column, do
+  not load into the model (the item says so). Relative paths resolve from the first file root,
+  where Desktop's driver uses its own working folder.
+- **Effort.** S (the Desktop check), M (each further SQL construct, on demand).
 
 ### G162. Embedding a report in another site (2026-12-16)
 
@@ -1801,14 +2171,30 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   address, and sends it as `Authorization: Bearer`, its event stream read with `fetch`. (4) Docs:
   embedding.md, auth.md, server-mode.md, web-deployment.md, kubernetes.md, webui.md,
   threat-model.md, README.
-- **Left.** The embed page was not exercised in a browser: the app's fragment token, bearer
-  header and `fetch`-read event stream are built for wasm32 and their parsing unit-tested, the
-  server's side tested over sockets. No renewal inside the frame (the site reloads it with a new
-  token) and no list of revoked tokens (rotate the secret). The controller chart
-  (`deploy/helm/bicraft-controller`) has no embed values yet. The embed page offers no export or
-  print.
-- **Effort.** S (the controller chart's values, a browser check of the embed page); M (renewal in
-  the frame, revocation).
+- **Done (2026-12-17, branch `feat/g162-embed-renewal`).** (5) Revocation: a token carries its
+  id (`jti`, answered by `embed-token` and printed by `serve token embed`); an owner revokes one at
+  `POST /w/<id>/view/embed-revoke` (`{token}` or `{id}`; editors and readers 403), its views close
+  at once and it is refused with 401 `embed token revoked`; the server keeps the revoked ids until
+  each token's expiry, 4096 at most (`bicraft_auth::embed::RevokedIds`), in
+  `--viewer-logins-dir`'s folder when set (`embed-revoked.json`, kept across a restart), else in
+  memory. (6) Renewal in the frame: the embedding page posts `{type: "bicraft-embed-token",
+  token}` to the frame; the app (`apps/bicraft-web`, `protocol::renewal` and a thin `message`
+  listener) takes it only from its parent page at an origin the server allows to frame it (named
+  in the embed page's `bicraft-embed-origins` slot) and only for the same workspace and file,
+  answers that origin, and sends the new token on its next requests; the server lets a token of
+  the same scope (workspace, file, roles, user) take over the frame's view. (7) The controller
+  chart's `workspaces.pod.embed` values (origins, the secret from a Secret), passed to every
+  workspace pod and to the controller, whose gateway forwards the embed page without credentials
+  and an embed token once it has checked it, and names owners to the pods as owners. (8) Docs:
+  embedding.md ("Revoking a token", "Renewal in the frame" with an example page),
+  server-mode.md, kubernetes.md.
+- **Left.** The embed page and its renewal messages were not exercised in a browser: the glue is
+  built for wasm32, the message parsing and checks unit-tested, the server's and the gateway's
+  sides tested over sockets. Revocation is per server process (a `--read-only` server takes none;
+  read replicas rotate the secret). Behind the controller, asking for a workspace's embed page wakes
+  it without credentials. Tokens are issued and revoked over HTTP and the command line only (the
+  app has no owner screen for them). The embed page offers no export or print.
+- **Effort.** S (a browser check of the embed page and its renewal).
 
 ### G164. DuckDB database files as a data source (2026-12-16, issue #30)
 
@@ -1834,18 +2220,308 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   DuckDB's default settings holds only compressions the reader decodes (BitPacking, RLE, ALP,
   ALPRD, Dictionary, FSST;
   [formats/duckdb.md](formats/duckdb.md#what-duckdb-chooses-for-a-realistic-table)).
-- **Left (stage 2).** The deprecated Chimp and Patas compressions (no longer written by DuckDB
-  1.5), and ZSTD, Roaring, Empty and DictFSST (which DuckDB 1.5 does not write in storage version
-  64 files, even when forced), are refused by name; nested types (LIST, STRUCT, MAP, ARRAY,
-  UNION), ENUM, INTERVAL, UUID, BIT and TIMESTAMP_NS columns load as error cells; a `.wal` with
-  changes is refused (checkpoint first)
-  rather than replayed; storage versions 65 to 68 (files attached with a newer
-  `STORAGE_VERSION`) and encrypted files are refused. SQL views other than `SELECT * FROM` a
-  table are listed but not loadable, and `Odbc.Query` runs nothing else. The Navigator's shape and
-  the M were not compared with Desktop: that needs DuckDB's ODBC driver installed on the
+- **Done, stage 2 types (2026-12-17).** ENUM (one-, two- and four-byte indexes), INTERVAL,
+  UUID and TIMESTAMP_NS columns, and the nested LIST, STRUCT, MAP, ARRAY and UNION columns at any
+  depth, with NULLs at every level, read from DuckDB v1.5.6's layouts (list ends per row, an
+  element column, struct field columns, a union's tag); in M, lists and records (a MAP's entries
+  as `[Key, Value]` records), durations (a month as 30 days), text for UUID and ENUM, `datetime`
+  for TIMESTAMP_NS, `any` for a UNION column; BIcraft's choice, since what DuckDB's ODBC driver
+  hands Desktop for nested values was not observed. Every column of a row group is bounded to 16 M
+  values, nested ones included; an ENUM index past its dictionary, list ends that go backwards and
+  a union tag past its members are errors. A new fixture, `nested.duckdb`, two row groups with
+  DuckDB's default compressions, joins the fuzz seeds ([formats/duckdb.md](formats/duckdb.md#types)).
+- **Done, Chimp, Patas and 128-bit BitPacking (2026-12-17).** The deprecated Chimp and Patas
+  compressions, which DuckDB wrote for FLOAT and DOUBLE up to v0.9.2 and v1.5.6 still reads, are
+  read bit for bit (several 1024-value groups, NULLs, infinities, -0.0, NaN, groups whose packed
+  words DuckDB aligns on an even address), and BitPacking of HUGEINT and UHUGEINT values (all four
+  modes, widths past 64 bits). A Chimp or Patas group whose flags need more metadata than it
+  holds, a count past the type's width or a Patas value referring past its group is an error.
+  Two new fixtures, `chimp.duckdb` (written by DuckDB's v0.9.2 shell) and `bitpacking128.duckdb`,
+  join the fuzz seeds ([formats/duckdb.md](formats/duckdb.md#chimp-and-patas)).
+- **Done, storage versions 65 to 68 (2026-12-17).** Files DuckDB 1.2 to 1.5 write when a
+  database is attached with their `STORAGE_VERSION` are read: the serialization version in the
+  database header (4 to 7), the row-group and data-pointer fields those versions add or drop, the
+  views' moved column comments; DictFSST, the string compression of version 66 and later, in its
+  three modes (plain dictionary, FSST-encoded dictionary, one FSST entry per row), with the NULLs
+  its strings record and the Empty NULL mask DuckDB writes for them. A version past 68 is refused
+  by number. Four fixtures, `storage65.duckdb` to `storage68.duckdb`, read row by row; the last
+  joins the fuzz seeds ([formats/duckdb.md](formats/duckdb.md#file-layout-storage-versions-64-to-68)).
+- **Done, Roaring (2026-12-17).** NULL masks (storage versions 65 and later, chosen by default
+  for masks with few NULLs or long runs) and BOOLEAN columns (version 68) in Roaring read in every
+  container kind: bitmaps, lists of rows (as `u16`s or by 256-row part, inverted or not), lists of
+  runs (as pairs or by part, a run open at its container's end written one row longer); every
+  offset and count is checked. A new fixture, `roaring.duckdb`, joins the fuzz seeds
+  ([formats/duckdb.md](formats/duckdb.md#roaring)).
+- **Done, ZSTD (2026-12-17).** VARCHAR columns in ZSTD (storage versions 65 and later, chosen
+  by default for long strings) read: each 2048-string vector's lengths and zstd frame, decoded by
+  `ruzstd` (already the Parquet reader's), a frame running on over further blocks by the ids that
+  end each part, vectors starting on those blocks, and segments sharing a block. Metadata, frame
+  sizes, block ids and frames are checked. A new fixture, `zstd.duckdb`, joins the fuzz seeds
+  ([formats/duckdb.md](formats/duckdb.md#zstd)).
+- **Done, write-ahead log (2026-12-17).** The changes still in the `.wal` next to a database
+  (DuckDB 1.1 to 1.5's log, version 2) are applied when it is read: rows added, deleted and
+  updated (to NULL too, in the file and among the added rows), tables, views and schemas created
+  and dropped, and the row groups DuckDB writes to the file for a large insert and names in the
+  log; only committed transactions apply, a write cut short ends the log, entry checksums, the
+  database's identifier and checkpoint count are checked, and the log of a checkpoint that
+  finished is ignored. Sequences, macros, types and indexes are skipped. An entry BIcraft does not
+  replay is refused by name, never giving stale rows; the M source also refuses an interrupted
+  checkpoint's `.wal.checkpoint` or `.wal.recovery`. Two fixtures, `wal.duckdb` and
+  `walalter.duckdb` with their logs, written by DuckDB's shell closed without a checkpoint; a new
+  fuzz target, `duckdb_wal`, with its smoke test
+  ([formats/duckdb.md](formats/duckdb.md#write-ahead-log)).
+- **Done, ALTER entries in the log (2026-12-17).** ALTER TABLE in the `.wal` is replayed on the
+  catalog and the rows: columns added (with a constant default, filled into the rows the file and
+  the log already hold), dropped (with their updates) and renamed, tables and views renamed, and
+  column types changed where DuckDB's cast is exact and BIcraft computes it the same way (integers
+  to integers, FLOAT, DOUBLE, DECIMAL, BOOLEAN or VARCHAR, BOOLEAN to integers or VARCHAR, FLOAT
+  to DOUBLE, a DECIMAL to one of at least its scale), the file's values converted as they are
+  read. Defaults, NOT NULL, constraints, comments and table options change no row and are
+  skipped. A USING conversion, another type change, a default that is not a constant, a
+  generated column and a STRUCT field added, dropped or renamed are refused by name. A fixture,
+  `walschema.duckdb`, chains all of these in one log, and BIcraft reads what DuckDB reads; three
+  more (`walusing`, `walcast`, `walfield`) hold the refused ones; all join the fuzz seeds
+  ([formats/duckdb.md](formats/duckdb.md#alter-entries)).
+- **Done, STRUCT field updates in the log (2026-12-17).** DuckDB logs an updated STRUCT field by
+  field, at any depth, with each field's NULL mask and the STRUCT's own; BIcraft keeps every row's
+  changes in order and applies them as the row is read, in the file's rows and in the rows the
+  log added, to a tree whose NULL STRUCTs keep their fields until made valid. A path into a LIST,
+  ARRAY, MAP or UNION, which DuckDB logs as a delete and an insert, is refused by name. A fixture,
+  `walstruct.duckdb`, read as DuckDB reads it, joins the fuzz seeds
+  ([formats/duckdb.md](formats/duckdb.md#write-ahead-log)).
+- **Done, interrupted checkpoints (2026-12-17).** A database DuckDB stopped in the middle of a
+  checkpoint is read as DuckDB's own recovery reads it opened read-only: the `.wal` alone when it
+  holds no checkpoint marker; when it does, the `.wal.checkpoint` (the commits made while the
+  checkpoint ran) alone after a checkpoint that finished, or after the `.wal` when it did not and
+  the `.wal` ends on the flush after its marker;
+  `.wal.recovery`, a scratch copy DuckDB recreates, is never read. That log must belong to the
+  database, carry the file's checkpoint count or the next, and hold no marker. The M DuckDB source
+  reads the `.wal.checkpoint` under the same roots and byte cap and no longer refuses either file.
+  This also fixes step 3's refusal of a marker followed by its flush, the form DuckDB writes. Two
+  fixtures, `cpheader.duckdb` and `cptruncate.duckdb`, are checkpoints DuckDB's shell stopped on
+  purpose (`debug_checkpoint_abort`); since the shell never commits while it checkpoints, the
+  tests build a `.wal.checkpoint` from entries it wrote to `cpsrc.duckdb.wal`. The fuzz target
+  `duckdb_wal` now takes the `.wal.checkpoint` as a third frame
+  ([formats/duckdb.md](formats/duckdb.md#write-ahead-log)).
+- **Done, SQL views and queries (2026-12-17, with G161).** DuckDB
+  views and `Odbc.Query` statements run with BIcraft's own SQL subset, one parser and one
+  evaluator for both SQLite and DuckDB (`crates/data/src/m/local_sql/`): `SELECT [DISTINCT]`,
+  `*`, `t.*`, aliases, tables and views (expanded, 16 levels deep), `[INNER|LEFT] JOIN … ON`,
+  `WHERE` with comparisons, `AND/OR/NOT`, `IN (list)`, `LIKE`, `IS [NOT] NULL`, `BETWEEN`,
+  arithmetic and `||`, `CASE`, `CAST`, `COUNT/SUM/AVG/MIN/MAX` with `GROUP BY` and `HAVING`,
+  `ORDER BY` with `NULLS`, `LIMIT/OFFSET`, `UNION ALL`, and `LOWER`, `UPPER`, `LENGTH`, `SUBSTR`,
+  `ABS`, `ROUND`, `COALESCE`, `IFNULL`, `NULLIF`, each with its engine's rules where the two differ;
+  SQL outside the subset is refused naming the construct, never run approximately. Parse depth,
+  expression nodes and tree depth, view nesting and join rows are bounded; fuzz target `local_sql`
+  and a fuzz smoke test ([formats/local-sql.md](formats/local-sql.md)). DuckDB's own rules: `/`
+  always DOUBLE, `//`, exact DECIMAL literals and scales, integer widths and overflow errors, NULLs
+  last, `ILIKE`, casts that round, Unicode case; an unqualified name in a view is looked up in the
+  view's schema first. The answers DuckDB v1.5.6 gave to 84 statements on a new fixture,
+  `localsql.duckdb`, are recorded next to it and must match.
+- **Done, SQL stage 2 (2026-12-17, with G161).** Subqueries (values, `IN`, `EXISTS`, `FROM`;
+  correlated or not), `WITH` queries and window functions run in DuckDB's dialect too, with
+  DuckDB's types (BIGINT ranks and counts, the common type of `LAG`'s value and default), its
+  documented error for a scalar subquery of several rows, and its `NULLS LAST` in window
+  orders; the `ranked` view of `localsql.duckdb` now loads
+  ([formats/local-sql.md](formats/local-sql.md#window-functions)).
+- **Done, SQL stage 3 (2026-12-17, with G161).** DuckDB v1.5.6's answers to the stage-2
+  statements (`localsql-queries2.sql`) are recorded as `localsql-answers2.json` and in the
+  answer test; all 28 agree with BIcraft. They confirm the scalar subquery of several rows as an
+  error and the BIGINT ranks and counts; `SUM`/`AVG` of DOUBLE over a window stays refused, since
+  over 3,000 doubles DuckDB's window sums differ from row-order addition. A result column
+  without `AS` now takes the name DuckDB prints for its expression (`(id + 1)`, `lower("name")`,
+  `count_star()`, CASE and CAST spelled out, DuckDB's 489 keywords quoted), for `Odbc.Query`
+  results and the queries under them, checked against v1.5.6's answers to
+  `localsql-queries3.sql`; a window function, a subquery or a number with an exponent without
+  `AS` is still refused, naming it ([formats/local-sql.md](formats/local-sql.md#names)).
+  Functions, with DuckDB's types: `TRIM`, `LTRIM`, `RTRIM`, `REPLACE`, `STRPOS` and `INSTR`,
+  `CONCAT`, `SIGN` (TINYINT), `FLOOR`, `CEIL` and `CEILING`, `GREATEST` and `LEAST`, `year`,
+  `month`, `day`, `date_trunc` and `strftime`, each checked against v1.5.6's answers in
+  `localsql-answers3.json`; `now()` and the other clock functions, other `date_trunc` parts and
+  `strftime` formats (`%n`, which v1.5.6 prints with stray bytes) are refused by name
+  ([formats/local-sql.md](formats/local-sql.md#functions)).
+- **Left (stage 2).** TIME_NS, TIME WITH TIME ZONE, BIT, BIGNUM,
+  GEOMETRY and VARIANT columns (and nested types holding them) load as error cells; a `.wal`
+  holding an ALTER change listed as refused, an encrypted log, and one
+  written before DuckDB 1.1 are refused (checkpoint first);
+  encrypted files are refused. SQL outside BIcraft's subset (other functions, `INTERVAL`
+  arithmetic) is refused by name, and so is an `Odbc.Query` result column without `AS` that holds
+  a window function or a subquery. The integer type of `GREATEST` or `LEAST` on a row where a
+  column argument is NULL was not compared with DuckDB. The Navigator's shape and the M were not
+  compared with Desktop: that needs DuckDB's ODBC driver installed on the
   maintainers' machine (the maintainer's OK).
-- **Effort.** M (the nested types, the newer storage versions with their compressions), S (WAL
-  refusal to replay), S (the Desktop check).
+- **Effort.** S (the Desktop check).
+
+### G165. Scrolling visuals whose content overflows (2026-12-17, issue #35)
+
+- **Done (2026-12-17).** A table's or matrix's rows and a multi-row card's cards (classic and
+  Fluent 2) scroll in the app: the renderer draws from the first item the reader scrolled to
+  (`RenderOptions::scroll`, the app's view state) and records a `scroll_view` region
+  (`bicraft_render::hits::scroll_view`); `crates/ui/src/visual_scroll.rs` lays a scroll bar widget
+  there whose thumb drags, track pages, wheel scrolls and keys (arrows, Page Up / Page Down, Home,
+  End) scroll, in the Report view, focus mode, Reading view and on the phone canvas; a press on a
+  selected visual's scroll bar no longer moves it. The audit of every visual that draws a scroll
+  bar or cuts its content is in [desktop.md](desktop.md#interactions)
+  ("Which visuals scroll").
+- **Done (2026-12-17, second lot).** Scroll bars run down or sideways (`ScrollView::across`, the
+  accessibility tree's orientation, the arrows along the bar, the sideways wheel and Shift with
+  the wheel). The category scroll bars of column, bar and combo charts (`axes::scroll_bar`) and of
+  a waterfall's breakdown (`axes::stepped_scroll_bar` under Fluent 2) scroll: the chart draws its
+  categories from the reader's first one (`axes::Bands::from`, the categories keeping their
+  indices) and the wheel over the chart scrolls them; the value axis keeps the range of every
+  category read. A table's or matrix's columns wider than the visual scroll sideways by whole
+  columns (the second position `bicraft_render::hits::across_key`); a matrix's row headers scroll
+  with its values. A selected chart scrolls instead of moving. Line and area charts need no bar:
+  they fit every category.
+- **Done (2026-12-18, slicers).** The classic list slicer (with its hierarchy chevrons), the new
+  list slicer and the button slicer's rows of tiles scroll through the same mechanism
+  (`crates/render/src/slicers.rs`, `scrolled`, unit `items`): their items are drawn from the
+  reader's item with the thumb at the right, so the thumb drags, the track pages, the wheel
+  scrolls and the keys scroll with the focus; an item clicked or Ctrl+clicked after scrolling is
+  the one selected; a button slicer's tiles keep 32 px at least and scroll by rows. A slicer lists
+  up to 1,000 values (300 before). The scroll bar is named after the slicer; a new search in the
+  slicer shows its list from the top (`visual_scroll::searched`). Desktop's slicer scroll bar, its
+  step and the least tile height are not observed (BIcraft's choices). Tests:
+  `crates/ui/src/tests/slicer_scroll_ui_tests.rs`. The items are in the accessibility tree and
+  reachable from the keyboard since G173 (closed 2026-12-18).
+- **Done (2026-12-18, the rest).** A classic slicer's horizontal tiles past its width scroll
+  sideways (`slicers.rs` `tiles`): a bar under the tiles, unit `items`, so the thumb, the track,
+  the wheel (the plain wheel too: the slicer has no bar down) and the arrow keys scroll them, and
+  a tile clicked after scrolling is the one selected, and the arrow keys walking the tiles from
+  the keyboard (G173) scroll them sideways past the last tile shown (`visual_scroll::reveal` takes
+  a visual's only bar when it runs sideways); BIcraft keeps a bar where Desktop may draw arrows at
+  the sides (not observed). A matrix's row headers stay at the grid's left while its
+  values scroll sideways (`grid_table`: column 0 frozen when it takes at most half the grid's
+  width, BIcraft's choice; the sideways position then counts the columns that scroll, and a
+  column group scrolled partly out keeps its name right of the row headers); the column headers
+  already stayed on top while the rows scroll. Column, bar and combo charts and a waterfall with
+  a breakdown read up to 1,000 categories (`charts::MAX_SCROLLED_CATEGORIES`, the snapshot's rows
+  of a visual; 40, 60 and 400 before): the cap was the drawing's, not the query's, so the scroll
+  bar reaches every category the snapshot gives, and the value axis spans them all. A line or
+  area chart keeps 400 (it fits every category, no bar), a waterfall without a breakdown 60 (its
+  steps share the plot's width). Tests: `a_classic_slicers_tiles_past_its_width_scroll_sideways`,
+  `a_chart_scrolls_through_every_category_the_snapshot_holds` (`crates/render/src/tests.rs`),
+  `a_matrix_scrolled_sideways_keeps_its_row_headers_and_column_headers` (`tables_tests.rs`),
+  `a_classic_slicers_tiles_scroll_sideways` (`slicer_scroll_ui_tests.rs`),
+  `the_arrows_past_the_tiles_shown_scroll_a_horizontal_slicer_sideways`
+  (`slicer_items_ui_tests.rs`).
+- **Done (2026-12-18, the HTML viewer).** `bicraft-cli view` (`crates/view/src/page.html`)
+  scrolls a table's and matrix's rows and columns (a matrix's row headers frozen as in
+  `grid_table`), a multi-row card's cards, list, new list and button slicers and a classic
+  slicer's horizontal tiles: each bar is an element with the role `scrollbar`, its orientation,
+  its value and range and a label naming what it scrolls (the app's words); its thumb drags, its
+  track pages, the wheel over the visual scrolls (Shift or a sideways wheel for a bar that runs
+  sideways), and the arrows, Page Up / Page Down, Home and End scroll it with the focus. The
+  position is the page's view state, kept per visual across redraws. In high contrast, where the
+  server draws the page, the page sends the positions as `s` (`GET
+  api/contrast/<page>?s=<visual>.<first>[.<across>]-…`, also `api/drawn/<page>` and
+  `bicraft-cli serve`'s routes): `scroll_of` (`crates/view/src/contrast.rs`) checks them as hostile input
+  (digits only, visual index on the page, values at most 1,000,000, 64 entries; 400 otherwise)
+  and passes them to `RenderOptions::scroll`, and the hit map now carries each `scroll_view`
+  region (`Hit::to_json`, `scroll`), from which the page lays the same bars over the image, so
+  there the charts' categories and a waterfall's breakdown scroll too. Tests:
+  `drawn_pages_scroll_from_the_readers_positions` (crates/view/tests/server.rs),
+  `hits_become_json_shapes` (crates/render/src/hits.rs),
+  `a_views_tooltip_page_is_drawn_in_its_own_colours` (crates/mcp/tests/http_viewer.rs, a view's
+  scroll and a bad one); page.html's bars checked by hand in a headless browser.
+- **Done (2026-12-18, the column window).** A matrix draws every column group the snapshot gives
+  (`MAX_MATRIX_COLUMNS`, 2,000 columns of groups and their subtotals; 60 before) and scrolls
+  sideways to the last one and its total column. Past 60 groups, `matrix_body` builds the cells of
+  a window only (`tables::ColWindow`): the row headers, the columns from the reader's first one
+  through the visual's width, and the last columns, which end the scroll range; every column's
+  width comes from its header, its total and the first 8 rows (fewer past 25,000 cells; BIcraft's
+  choice: the same widths in every window, so the scroll range and the thumb span every column,
+  and a value wider than the sample is cut with an ellipsis), and `grid_table` maps each row's
+  cells to their grid columns. Totals and subtotals are read per column as before, so they are
+  right in every window. A matrix of 60 groups or fewer keeps every cell, as before. The grid's
+  body layer is cut to the visible width (a wide table's could exceed a canvas), and its header
+  keys and column-group labels are laid out in one pass. BIcraft's own numbers (test profile, a
+  loaded machine): 1,000 groups × 3 values × 200 items (5,000 rows) render in about 190 to 330 ms,
+  as fast as 60 groups from as many rows (about 230 to 360 ms); the same 1,000 groups without the
+  window took 1.85 s, and the first 60 of them under the old cap about 190 ms. Tests
+  (`tables_tests.rs`): `a_matrix_scrolls_to_its_last_column_group_past_the_first_60`,
+  `a_wide_matrixs_totals_are_right_in_every_window`,
+  `a_wide_matrixs_thumb_follows_the_whole_column_range`,
+  `a_wide_matrix_renders_no_slower_than_its_first_60_groups`.
+- **Done (2026-12-18, the HTML viewer's charts).** Audit of the charts `page.html` draws with a
+  category scroll bar, and what this lot does:
+
+  | Chart (`page.html`) | Category scroll bar before | Now |
+  |---|---|---|
+  | Column: clustered, stacked, 100 % (`barChart`) | still, the first 60 categories | scrolls, up to 1,000 categories |
+  | Bar: clustered, stacked, 100 % (`barChart`, `horiz`) | still, the first 40 | scrolls down, up to 1,000 |
+  | Combo: line and clustered or stacked column (`lineChart`, `combo`) | still, the first 400 read | scrolls, up to 1,000 |
+  | Waterfall with a Breakdown (`waterfallChart`) | none: the page read no Breakdown well and summed each category | the breakdown's steps, scrolling, up to 1,000 categories |
+  | Waterfall without a breakdown, line, area (`lineChart`) | none (every category fits) | unchanged, as the app |
+  | Column, bar or combo over a continuous axis (dates, numbers) | none (`contBands`) | unchanged, as the app |
+  | A small multiple's panels | still | still (each panel keeps its first categories; not in the app either) |
+
+  The chart draws its categories from the reader's first one (`scrolledBands`, as the renderer's
+  `Bands::scroll_to`; the bands keep the categories' indices: `from`, `end`), with their labels,
+  data labels and trend lines; the value axis keeps the range of every category read, as the
+  app's. `scrollBar` draws the thumb at the reader's place, its length the share shown, and leaves
+  its place to `liftText`, which lays the same `scBar` control as the tables' over it: role
+  `scrollbar`, horizontal (vertical for bars), its value and range, a label naming the chart
+  ("Scroll Sales: categories 21–36 / 80"; the label changes with the categories shown, not only
+  the thumb), the thumb dragging, the track paging, the wheel over the chart and the keys with its
+  focus, kept across redraws (the key the high-contrast page uses, so both share the position).
+  The waterfall's breakdown is the renderer's (`waterfallBreakdown`, `steppedBands`, `stepLabels`:
+  the items' changes, the five largest and an Other step, `waterfall.max_breakdowns`, the
+  category's own column, the value axis over the steps, 90° labels when they scroll, the item in
+  the step's tooltip); not ported: Fluent 2's thinner translucent bar under the steps and the plot
+  moved right for a first 35° label (left below). Tests (`crates/view/tests/page.rs`,
+  the page's own code drawn under node with a minimal DOM; skipped with a note without node):
+  `column_bar_and_combo_charts_scroll_to_their_last_category`,
+  `a_waterfalls_breakdown_scrolls_to_its_last_step`, `a_charts_thumb_follows_the_category_range`.
+- **Done (2026-12-18, a table's rows past the snapshot's).** A table whose result has more rows
+  than the snapshot gives (`SnapshotLimits::data_rows_per_visual`, 1,000) scrolls through all of
+  them in the app: its scroll bar's range, thumb and accessible value span the whole result
+  (`data.total_rows`), and past the rows held the app reads the rows around the scroll position
+  with the new read-only command `visual.rows {page, visual, offset?, limit?}`
+  (`crates/engine/src/visual_rows.rs`; at most 1,000 rows from an offset of at most
+  2,000,000,000, refused otherwise). The engine reads and sorts the whole result as the snapshot
+  does and leaves out the rows before the window (`PreviewLimits::offset`, `finish_data`), so
+  `total_rows`, `truncated` and the table's total row are the whole result's in every window; a
+  visual with visual calculations or "Show value as" is refused past offset 0. The app
+  (`crates/ui/src/visual_rows.rs`) keeps one window of 1,000 rows per table of the page shown,
+  from 200 rows above the first in view, dropped when the table's data in the snapshot changes or
+  the page changes, one request per table at a time; the renderer draws the window at its place
+  in the whole result (`RenderOptions::windows`, `read_further`; `tables::Layout::offset`,
+  `further`). BIcraft's own numbers: scrolling to the end of a 100,000-row table reads one
+  window, the app holding at most 1,000 rows. Tests: `a_table_of_5000_rows_scrolls_to_its_last_row_through_a_window`,
+  `a_windowed_tables_thumb_follows_the_whole_row_count` (`tables_tests.rs`),
+  `windows_read_a_tables_rows_past_the_snapshots`, `hostile_offsets_and_sizes_are_refused`
+  (`visual_rows_tests.rs`), `a_table_of_5000_rows_scrolls_to_its_last_row`,
+  `the_app_holds_one_window_of_rows_however_far_the_reader_scrolls`,
+  `the_end_of_100000_rows_reads_one_window_not_the_table` (`visual_rows_ui_tests.rs`).
+  Audit of the visuals whose rows or categories stop at the snapshot's cap:
+
+  | Visual | Stops at | Past the cap since this lot |
+  |---|---|:-:|
+  | Table: rows | the snapshot's 1,000 rows | yes (`visual.rows` windows) |
+  | Matrix: rows | the body rows built from the snapshot's 1,000 data rows | no |
+  | Matrix: column groups | the groups among the same 1,000 data rows (then `MAX_MATRIX_COLUMNS`) | no |
+  | Multi-row card: cards | the snapshot's 1,000 rows | no |
+  | Column, bar and combo charts: categories | the snapshot's 1,000 rows (`charts::MAX_SCROLLED_CATEGORIES`; fewer categories with a legend) | no |
+  | Waterfall with a breakdown: categories | the same 1,000 (`MAX_SCROLLED_CATEGORIES`) | no |
+  | Line and area charts: categories | 400 drawn (no scroll bar: they fit) | no |
+  | Slicers (list, new list, buttons, tiles): items | the snapshot's 1,000 rows (`slicers::MAX_ITEMS`) | no |
+  | Gantt: tasks | the engine's 1,000 rows (`GANTT_MAX_ROWS`) | no |
+  | HTML viewer (`page.html`): every visual above | the snapshot's rows | no |
+- **Left.** A matrix scrolls through the rows and column groups of the snapshot's 1,000 data rows,
+  charts through their 1,000 categories, slicers through 1,000 items, multi-row cards through
+  1,000 cards; Desktop reads further rows as it scrolls. They need a window of their own: a
+  matrix's rows are built from flat rows with subtotals (its window must start on a body row, not
+  a data row), a chart's categories from category × series rows with the value axis over every
+  category; `visual.rows` returns the flat rows of any visual already. A table with visual
+  calculations or "Show value as" stops at the snapshot's rows (their values read the rows before
+  a window). Under a server's own views (`bicraft-cli serve`, a reader's view state of its own),
+  `visual.rows` reads under the session's state, as `visual.records` does. The HTML viewer's
+  waterfall breakdown keeps the classic look's bar under its steps (Fluent 2's is thinner and
+  translucent) and does not move its plot right for a first 35° label, as the renderer does.
+  Not compared with Desktop: the thumb's place once scrolled, the wheel's step, how Desktop sizes
+  the columns of a wide matrix, and whether a chart's value axis follows the categories shown.
+- **Effort.** M.
 
 ## P3
 
@@ -1887,8 +2563,13 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     by the tuples' part over the columns its relationships reach (the expanded-table rule:
     `preview_eval_cross.rs`, `projection_filters`), so a fact table under two of three clicked
     tables keeps exactly the clicked pairs (test
-    `points_over_tables_no_one_table_reaches_keep_each_tables_part_of_the_tuples`). Left: no
-    oracle state clicks such points in Desktop.
+    `points_over_tables_no_one_table_reaches_keep_each_tables_part_of_the_tuples`). **Checked
+    against Power BI Desktop 2.161.851.0 (Store) on 2026-12-18**: Ctrl+click on table rows over
+    Product, Region and Channel, which no table reaches together, kept each fact's part of the
+    tuples (Sales 1 312 and Budget 312, not 3 333 and 333), in cards, filtered tables and
+    highlighted charts alike, and BIcraft shows the same values
+    ([interaction-oracle.md](interaction-oracle.md#selections-over-several-tables-points-without-data-bookmarks-groups),
+    `points_over_tables_no_one_table_reaches_as_desktop_shows_them`).
   - Points in matrices (value cells: row and column members), scatter charts (the row's grouping
     columns), waterfall steps (the category; the total is none) and small-multiple panels (the
     panel's value added) since 2026-12-01, in the app and both viewers: clicked, Ctrl+clicked,
@@ -1901,9 +2582,12 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     a multi-row card's card is a point (its grouping columns) and a new card's category row too
     (each value tile naming its measure), faded under the white veil when left out (tests
     `matrix_row_headers_select_their_member`, `multi_row_and_categorized_new_cards_select_and_fade`,
-    `a_click_on_a_matrix_row_header_selects_its_member`). Left: classic cards and gauges show one
+    `a_click_on_a_matrix_row_header_selects_its_member`). Classic cards and gauges show one
     value with no grouping column, so they have no point to select, and a KPI's trend axis is
-    drawn as a backdrop, not as points; whether Desktop selects anything there is not observed. Ribbon
+    drawn as a backdrop, not as points: Desktop 2.161.851.0 (2026-12-18) selected, dimmed and
+    filtered nothing on a click on a card's value, a gauge's arc or a KPI's trend area, and such a
+    click left another visual's selection in place, as BIcraft does
+    (`cards_gauges_and_kpis_select_nothing_as_in_desktop`). Ribbon
     charts select their segments since 2026-11-20. Drill, matrix expand and collapse,
     drillthrough and report-page tooltips are done since 2026-11-06 (G51); bookmarks are applied
     by the readers since 2026-11-18 (G55).
@@ -1927,13 +2611,20 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     The app walks a visual's points from the keyboard (Ctrl+Right, arrows, Enter or Space,
     Ctrl+Space, Escape; `crates/ui/src/point_keys.rs`, for every visual with data points). A
     data-point selection is captured in bookmarks as the container's `highlight` (public
-    bookmark schema 2.1.0) and restored by `bookmark.apply` and the readers. The viewer's page
+    bookmark schema 2.1.0) and restored by `bookmark.apply` and the readers. Since 2026-12-18 it
+    has the shape Desktop 2.161.851.0 wrote for the same selections (a chart's point one key per
+    column, a table row one `And` scope under its first column, the visual's measures as
+    `metadata`, `filterExpressionMetadata`), and the readers read both scopes
+    (`a_bookmark_holds_a_selection_as_desktop_writes_it`). The viewer's page
     draws them from the publisher's `drawing` (view-snapshot.md "BIcraft visuals"). Since
     2026-11-24 See records on a mark of several points lists the rows of every point (the hit's
     `points` reach `visual.records`, a `UNION` of one `CALCULATETABLE` per point), and the org
     chart's collapse buttons are hit regions (`view.interact` `tree_toggle`: the app saves it
-    with `visual.toggle_node`, a reader keeps it in the view state). Left: the `highlight` shape is not yet
-    compared with a bookmark Desktop writes; a mark selects at most 1,000 points; the viewer's
+    with `visual.toggle_node`, a reader keeps it in the view state). Left: a matrix cell's and a
+    scatter point's `highlight` are not observed (written per column), nor how `valueMap` shows
+    numbers and dates; the bookmark's `explorationState.version` (Desktop writes `1.3` with a
+    selection) and `options.targetVisualNames` (the visuals selected on the canvas) are not
+    written; a mark selects at most 1,000 points; the viewer's
     image is redrawn by the publisher at each snapshot (64 visuals at most) and its hover is
     not drawn there.
 - **Where.** `crates/engine/src/interact.rs`, `crates/view` (`POST /api/interact`, page),
@@ -2114,12 +2805,50 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   visual by one level (arrows on the cut sides; BIcraft's own steps, Desktop's not recorded);
   `tree.defaultClickAction: toggle` collapses the tree under an intermediate path member, as the
   public theme schema describes it.
+- **Desktop details.** On 2026-12-17 (branch `fix/g146-g34-desktop-details`,
+  [render.md](render.md#decomposition-tree-2026-11-04), "Negative bars, axis range, tooltips"):
+  fourteen trees of ours read in Desktop 2.161.732.0 (X01–X14,
+  [formats/decomposition-tree-bb.md](formats/decomposition-tree-bb.md#tests)). Drawn since:
+  negative bars from the middle of the bar in #12239E, `axisStart`/`axisEnd`, the Tooltips
+  fields in a bar's tooltip (evaluated per member, `preview_decomp::tooltip_fields`). Already
+  matching and now tested on the recorded values: the window of a long level with no selected
+  member (eleven more cases) and the scroll step (a full window per click, twenty clicks).
+  Observed: `positiveBarColor` colours the root too; a `dataBarColor` from a measure leaves the
+  default colour, as BIcraft draws it. Tests: `decomposition_bars_take_desktops_negatives_and_axis_range`,
+  `decomposition_levels_open_and_scroll_as_desktop`, `decomposition_bar_tooltips_list_the_tooltip_fields`
+  (bicraft-render), `tooltip_fields_are_evaluated_per_member` (xtask).
+- **2.161 geometry.** On 2026-12-17 (branch `fix/g146-g34-desktop-rest`,
+  [render.md](render.md#decomposition-tree-2026-11-04), "2.161 geometry, windows, measure
+  colours"): D01–D23 recorded again on Desktop 2.161.732.0 with ten new trees (D24–D33), in
+  `testsupport/decomp_oracle/corpus.json` (the 2.159.1231.0 recording kept as
+  `corpus-2.159.json`, its values still compared). Drawn since: 2.161's geometry (10 px bars
+  62 px apart, the bar area, the minimum layout height, the headers 9.8 px lower, the scroll
+  arrows 27 px above and 60 px below), the window of a long level ending at the tenth member
+  (15 to 42 members), an axis range's bars from zero, a measure on `positiveBarColor` evaluated
+  at the total (`bound_values::Slot::DecompBarColor`). Observed and matching: parent and root
+  scaling under a negative level, column tooltip fields per member, the down arrow under the
+  visual's edge at 300 px. Tests: `trees_match_desktop` (now the 2.161 corpus with arrows),
+  `trees_keep_the_2159_values`, `column_tooltip_fields_are_evaluated_per_member`,
+  `a_measure_bar_colour_is_taken_at_the_total` (xtask), `decomposition_levels_open_on_desktops_window`
+  (bicraft-render).
+- **Tooltip names.** On 2026-12-17 (branch `fix/g146-g34-desktop-third`, Desktop 2.161.732.0,
+  French UI, a synthetic report of ours): a text column's Min and Max read "Premier Product" and
+  "Dernier Product" in a tooltip, both counts "Nombre de Product"; a number column's "Min de Qty",
+  "Max de Qty", "Nombre de Qty". BIcraft names a text column's Min and Max "First …" and "Last …"
+  (French "Premier …", "Dernier …"), the column's type read from the model in the snapshot
+  (`ui_lang::UiLanguage::aggregation`; `a_text_columns_min_and_max_are_its_first_and_last`,
+  bicraft-engine, red without it: "Min of Category").
+- **Wide trees.** On 2026-12-17 (same branch and Desktop): seven trees of ours saved with two to
+  five expanded levels, 300 to 1,000 px wide (W01–W07, generated for that reading, not
+  committed), opened from the file. Desktop lays every level out at its usual pitch (185.25 px)
+  whatever the visual's width and cuts the tree at the visual's right edge; it draws no scroll bar
+  or arrow for it, no part of the visual overflows, and neither a sideways wheel nor Shift+wheel
+  over the tree moved it. BIcraft clips the same way (D21); its sideways arrows are its own reader
+  control.
 - **Left.** The live viewer's `page.html` still shows a labelled box: not planned, page.html is
-  being retired for the egui UI (docs/webui.md), which draws the tree. Not observed in Desktop,
-  so not reproduced: the window of a long level with no selected member follows an empirical
-  rule (nine cases), Desktop's scroll steps, negative bars, `axisStart`/`axisEnd`, conditional
-  bar colours and tooltip fields; a highlighted tree's blank first-level member shares the
-  root's highlight key.
+  being retired for the egui UI (docs/webui.md), which draws the tree. Not observed: whether
+  Desktop pans a wide tree when a level is added by hand (the reading opened saved trees only); a
+  highlighted tree's blank first-level member shares the root's highlight key.
 - **Effort.** S (what is left).
 
 ### G39. UI control channel (M11.6) — done, on `bicraft-cli serve` too
@@ -2470,13 +3199,39 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   `drill_drillthrough_tooltip_and_view_as_agree_with_desktop`), after one fix: a visual without
   `drillFilterOtherVisuals` no longer filters the page from the report's setting (Desktop keeps
   its drill to itself).
+  **Seen in Desktop 2.161.851.0 on 2026-12-17** (branch `fix/g51-drill-in-desktop`,
+  [formats/drill-desktop.md](formats/drill-desktop.md#drill-mode-header-icons-matrix-expansion-and-the-saved-drill-state-21618510)):
+  drill mode, the header icons and their enabled states, *next level* after a drill and drill
+  up, a matrix's +/- on rows and columns, Expand / Collapse > Entire level and All, the header's
+  expand all on Rows, a matrix drilled in drill mode, "Keep all filters" on and off, the drill and
+  expansion state Desktop saves after each, and the property Desktop's new visuals take from the
+  report's setting. Recorded as the corpus `crates/engine/tests/desktop/drill_g51.json`, played by
+  `interact_drill_desktop_tests.rs` (`drill_mode_header_icons_and_matrix_expansion_agree_with_desktop`,
+  `keep_drill_writes_what_desktop_saved`, `desktops_saved_drill_reads_back`,
+  `new_visuals_take_the_reports_drilling_filters_setting`); repeatable with
+  `xtask/interaction-oracle/drill_plan.mjs` and `drive.mjs`'s drill gestures
+  ([interaction-oracle.md](interaction-oracle.md#drill)). Fixed after it: a click in drill mode at
+  the lowest level no longer selects; *Show next level* is refused while levels are expanded and
+  *Expand all down one level* after a skipped level (`drill.can_next`, `drill.can_expand`, used by
+  both shells and page.html); *next level* hides the levels drilled into, their filter kept
+  (`drill.hidden`); a drilled matrix keeps the member drilled into as an expanded parent row;
+  Collapse > All leaves the lower levels inactive; a matrix's Rows and Columns keep their own
+  reader drill (acting on one reset the other); a drill filter Desktop saved on a `HierarchyLevel`
+  field is read back (it was skipped); `view.keep_drill` writes `identityKeys` and an empty `root`
+  as Desktop does; `visual.add` and `report.apply` write `drillFilterOtherVisuals:
+  true` while the report's "Drilling filters other visuals" is on (Desktop does it for every type
+  it adds). "Keep all filters" agreed (the source visual's filter and its page filter carried).
 - **What is left.**
-  - The 2026-12-01 Desktop round used the context menu; still not observed in Desktop: drill
-    mode, the header icons, a matrix's +/- and expansion, the drill state Desktop saves,
-    "Keep all filters" on, summarized and cross-report drillthrough, and whether Desktop's new
-    visuals take `drillFilterOtherVisuals` from the report's setting (BIcraft's `visual.add` writes
-    none). A recorded corpus (the interaction oracle's `drive.mjs` with drill steps, as G29 did
-    for clicks) would keep these checks repeatable.
+  - Not observed in Desktop: summarized and cross-report drillthrough (below), drill on a visual
+    with a legend, a hierarchy of three or more levels on a matrix axis, Collapse > Entire level's
+    saved flags, buttons and shapes added with the setting on. The drill recording has no
+    `collect` step: `readings.json` and the saved files are compared with the corpus by hand, and
+    the menu entries are picked by position (Desktop 2.161.851.0, French); the drill plan's
+    gestures were written from the recorded session and not yet replayed end to end.
+  - A bookmark captures one drill axis of a matrix (the one in drill mode, else the first); the
+    expansion `view.keep_drill` writes after Collapse > All lists the top level only (Desktop lists
+    both, collapsed). BIcraft's auto title names two categories at most where Desktop names every
+    level shown.
   - Since 2026-12-01 page.html (the web viewer) has the app's drill: the header icons (buttons
     shown on hover or keyboard focus, labelled, greyed from the drill state), the data point menu
     on right click, Shift+F10 or the context-menu key (Drill down / up, Show next level, Expand to
@@ -2511,7 +3266,10 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     header offers no Columns entries (the header's choice does). The drill icons are drawn shapes, not
     Desktop's icon font; `drillFilterOtherVisuals` is read on the drilled visual, as Desktop's
     "Apply drill down filters to" sets it (the schema's text names the target).
-  - Desktop saves the drill state with the file; BIcraft only on `view.keep_drill`.
+  - Desktop saves the drill state with the file, and a drillthrough page's value (not the
+    filters "Keep all filters" carried); BIcraft writes the drill state only on
+    `view.keep_drill` and the drillthrough value not at all (the reader's view never changes the
+    file on its own).
 - **Effort.** S–M for what is left.
 - **Depends on.** The interaction oracle's driver, for the measurement.
 
@@ -2556,12 +3314,30 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   file; the same name and bytes reused, another image of that name gets a file of its own), so
   an image visual pasted into another file keeps its picture. `visual.remove` refits a group to
   the members it keeps.
-- **Left** (each needs a Desktop observation). Lock objects is not compared with Desktop: Learn
-  says the objects cannot be moved or resized, so BIcraft still deletes, cuts and pastes.
-  Bookmarks and sync groups naming the source visuals are not copied (which bookmark or sync
-  group a pasted copy should join is not documented, so it is left open). Snapping uses
-  BIcraft's own threshold (6 screen points) and grid (8 px), not measured in Desktop; whether
-  Desktop names its guides switch Smart guides and what it turns off is not observed either.
+- **Checked in Desktop on 2026-12-18** (Power BI Desktop 2.161.851.0, Store, French UI; branch
+  `feat/g48-canvas-desktop`; our synthetic project opened and driven through its DevTools port,
+  [desktop.md](desktop.md) "Canvas editing"). Snapping: within 6 screen pixels (6 report pixels at
+  100 %, 12 at 50 %), to the other visuals' edges and centres and the page's centre line, as
+  BIcraft's `SNAP / zoom`; Snap to grid puts the corner, or a resized edge, on the nearest
+  multiple of 8, and a visual's line within reach wins over the grid, as BIcraft's `GRID` and
+  `update`. Desktop's guides switch is a global option (File › Options and settings › Options ›
+  Report settings › Visual options, on by default); off, it stops every edge and centre snap and
+  the dashed guides, as BIcraft's View › Smart guides (BIcraft keeps it on its View tab, its own
+  place). Lock objects: no handles, and a drag, a handle drag and the arrow keys move nothing,
+  while Delete, Cut, Align and Group still change the page and Gridlines and Snap to grid still
+  toggle; it is not saved in the project. BIcraft already did the same; the observations are
+  recorded in `crates/ui/tests/desktop/canvas_editing.json` and replayed by
+  `canvas_desktop_tests.rs` (`drags_land_where_desktop_puts_them`,
+  `lock_objects_stops_what_desktop_stops`). Seen on the way: Desktop writes a group member's
+  position relative to its group, which BIcraft does not (G188).
+- **Left.** Bookmarks and sync groups of pasted visuals: which bookmark or sync group a pasted
+  copy joins is not documented (Microsoft Learn's bookmark and slicer pages, read 2026-12-18, say
+  nothing of it) and could not be observed: Desktop's Copy and Paste need the Windows clipboard,
+  which the agent session that drove Desktop on 2026-12-18 could not reach (Paste stayed disabled
+  after Copy, also with the lock off). It needs a Desktop session with clipboard access: copy a
+  slicer of a sync group and a visual named in a bookmark, paste each on the same and another
+  page, save, and read the visuals' `syncGroup` and the bookmarks. Paste with Lock objects on
+  is unobserved for the same reason.
 - **Where.** `crates/ui/src/canvas.rs`, `crates/engine/src/canvas_edit.rs`.
 - **Effort.** S.
 
@@ -2809,6 +3585,105 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   `dax_texts_equal_up_to_ascii_case_take_the_first_spelling`, and
   `text_min_max_topn_and_order_by_follow_desktop` now compares the tie answers exactly and
   checks the observed `DISTINCT` count (110 of 118 words).
+  On 2026-12-16 (branch `fix/g53-distinct-ascii-case`) `DISTINCT` and `VALUES` of a table, the
+  groups of `SUMMARIZE` (and the rows of its levels) and `GROUPBY`, and the rows `INTERSECT` and
+  `EXCEPT` match key text by that same storage identity (`TextStorage::equivalence_key` of the
+  model's culture) instead of Unicode lowercase, so `Ω`/`ω` and `жук`/`ЖУК` stay two values while
+  `apple`/`Apple` are one, the first spelling kept; `DISTINCT` of the 118 words gives Desktop's
+  110 rows. `IN`, `CONTAINS`, `LOOKUPVALUE`, filters by value and `TOPN`'s ties still compare as
+  `=` does. Tests (each seen red first): engine
+  `distinct_and_grouping_tell_texts_apart_by_ascii_case_only` (storage engine on and off), and
+  `text_min_max_topn_and_order_by_follow_desktop` now runs Desktop's `DISTINCT` query.
+  On 2026-12-17 (branch `fix/g53-text-comparisons-observed`, Power BI Desktop 2.161.732.0) the
+  rest of the DAX text comparisons were run on Desktop's engine (`cargo xtask oracle-gen
+  daxcase`, new: an imported table of 322 texts, the 118 above plus every letter with the other
+  accents and its capital, Greek and Cyrillic case pairs; 74 queries through `replay.ps1`;
+  answers in `crates/engine/tests/desktop/dax_text_case.json`,
+  [formats/export-data.md](formats/export-data.md#dax-comparisons-of-text-desktop-21617320)).
+  `bicraft_locale::collation`: accents on one letter in Desktop's order (acute, grave, dot,
+  circumflex, diaeresis, caron, breve, macron, tilde, ring, ogonek, double acute, cedilla,
+  stroke), `ı` between `i` and `í`, a combining accent as its precomposed letter, and for DAX's
+  `<` and `=` Greek tonos and dialytika as accents, `ς` as `σ`, `ё` next to `е`, `ґ`, `і`, `ї` in
+  the Ukrainian alphabet's places; a column's own sort (`sort_key`) keeps Greek and the
+  Ukrainian letters in code point order, as Desktop sorted the stored column. The evaluator: the
+  columns `SELECTCOLUMNS`, `ADDCOLUMNS` and `UNION` compute keep one spelling per stored value
+  (the first met; `UPPER` in a query included), `INTERSECT` of computed tables takes the second
+  table's spelling; a model column against a constant (`=`, `==`, `<>`, `IN`, `CONTAINS`,
+  `CONTAINSROW`, `LOOKUPVALUE`, in `FILTER`, filter arguments and row contexts, compiled
+  predicates included) matches as the column stores texts, other values by `=`; the value index
+  that `TREATAS` and tables of values used as filters look values up in keys texts by that
+  storage identity (before, by Unicode lower case, which lost rows of a filter whose values
+  differ only by case outside ASCII: `CALCULATETABLE(Words, Words[Word] <> "ωmega")` counted 233
+  rows of 321); `ORDER BY` a model column sorts by the column's own order. Already as Desktop:
+  `DISTINCT`, `SUMMARIZE`, `GROUPBY`, `EXCEPT`, `TOPN`'s ties (`=`), ranges. Tests (each seen
+  red first): engine `text_order_of_other_accents_and_scripts_follows_desktop`,
+  `text_matching_and_spelling_follow_desktops_answers` (storage engine on and off).
+  Later on 2026-12-17 (branch `fix/g53-values-and-text-cases`, Power BI Desktop 2.161.732.0) the
+  cases left were run on Desktop's engine (`cargo xtask oracle-gen daxmore`: a table of 164
+  texts, 29 combining marks after `a`, `c`, `e`, precomposed letters, several marks on one
+  letter, accents on two letters; a table of two text columns; 89 queries through
+  `replay.ps1`; answers in `crates/engine/tests/desktop/dax_text_more.json`,
+  [formats/export-data.md](formats/export-data.md#dax-comparisons-of-text-desktop-21617320)).
+  The DAX validator refuses `VALUES`, `ALL` and `ALLNOBLANKROW` of a table expression or of a
+  variable (`table-ref-expected`), as Desktop did, and takes a table's name, a query table's
+  or a column ([formats/dax-functions.md](formats/dax-functions.md#values-all-and-allnoblankrow-take-a-reference));
+  no template, quick measure or query BIcraft writes used such a form (one test did and now
+  expects the refusal). `bicraft_locale::collation`: the marks' observed order (cedilla between
+  ogonek and double acute, so after ring; the overlays, hook, double grave, inverted breve,
+  horn, the marks below, perispomeni, ypogegrammeni), several marks on one letter adding up
+  (`e` + U+0302 + U+0301 = `ế` = `e` + U+0335), the precomposed Latin Extended-B and
+  Additional letters observed,
+  U+034F passed over, a mark after no letter in a place of its own. The evaluator: a tuple on
+  the left of `IN` matches texts as the columns store them when every item would alone, else by
+  `=`; a variable counts as a constant only when its expression reads no column, measure, table
+  or such variable (`Bind::C`). Already as Desktop: a stored column against a decomposed
+  constant, `CONTAINS` over two columns, `TREATAS`, constants on both sides of `IN`. Tests
+  (each seen red first, the collation, the tuple and the variable rule each reverted alone):
+  dax `values_and_all_take_a_table_or_column_reference_only`,
+  `infers_query_table_and_variable_columns`; engine
+  `text_order_of_combining_marks_follows_desktop`,
+  `combining_marks_tuples_variables_and_values_follow_desktops_answers` (storage engine on and
+  off).
+  Later on 2026-12-17 (branch `fix/g53-column-sort-marks`, Power BI Desktop 2.161.732.0) a
+  stored column's own sort was read on a model we generated (`cargo xtask oracle-gen daxcol`:
+  1,409 texts, every pair of two marks on one letter in both orders, three marks, marks after a
+  capital and after no letter, U+034F in several places; `ORDER BY` both ways, `MIN`, `MAX`,
+  `MINX`, `MAXX`, `TOPN`, `CONCATENATEX`, two table visuals sorted by the column and their Export
+  data; answers in `crates/engine/tests/desktop/dax_text_col.json`,
+  [formats/export-data.md](formats/export-data.md#a-stored-text-columns-own-sort-desktop-21617320)).
+  The earlier column sorts were the order BIcraft's PBIX writer stores, read back by an engine
+  that had not loaded the tables itself; after a refresh (`xtask/interaction-oracle/refresh.ps1`)
+  the column, the visual and its export sort as DAX's `<` does, texts equal under `=` in an
+  order that changed between loads. `bicraft_locale::collation` has one order again (the DAX
+  key without the column-only branches), with the mark weights the 1,409 texts fit (ogonek =
+  acute + grave, cedilla = acute + dot, double acute = grave + dot, the overlays after it, horn +
+  hook above = perispomeni, `ø` among the pairs above) and a mark after no letter above every
+  mark on a letter, more at the start of a text. `ORDER BY` a model column, a visual's sort and
+  its export (`preview::sort_key`), and the storage engine's ranks behind `MIN` and `MAX`
+  (`rank_table`, lower-cased code points before) use `collation::sort_key`: DAX's order, then
+  code points. Tests (each seen red before its change): engine
+  `order_by_a_stored_text_column_follows_desktops_own_sort` (storage engine on and off),
+  `a_visual_sorted_by_a_text_column_and_its_export_follow_desktop`,
+  `min_max_and_topn_of_a_stored_column_follow_desktop` (storage engine on and off). The
+  `ORDER BY Words[Word]` answers of `dax_text_case.json` and `dax_text_more.json`, BIcraft's
+  writer order, are no longer asserted.
+  Later on 2026-12-17 (branch `fix/g53-writer-sort-order`, Power BI Desktop 2.161.732.0) the PBIX
+  writer stores that order as a column's sort order. The linguistic collation and DAX's text
+  order moved, unchanged, to a new foundation crate, `bicraft-collation` (below L0, used by
+  `bicraft-vertipaq` and `bicraft-locale`), then became one order: the default collation's
+  `SortKey` carries the weights the 1,409 texts fit, and `bicraft_collation::desktop` (re-exported
+  by `bicraft_locale::collation`) is that key flattened (DAX's `=` without the ligature level,
+  then that level, then code units). The `daxcol` model written again by this writer and opened
+  without a refresh sorted, in `ORDER BY` both ways, both visuals and their exports, exactly as the
+  file holds, which is Desktop's after-refresh order up to texts equal under `=`; `MIN`, `MAX`,
+  `MINX`, `MAXX` and `TOPN` differed from their after-refresh answers only between such texts
+  (`written_*` in `dax_text_col.json`). The 59 cultures' agreement is unchanged; tailorings and
+  French accents move only the letters their rules name. The 2.160 `export_text_order.json`
+  list sits in the same order under the earlier writer order, the earlier DAX order and this one.
+  Tests (each seen red with the earlier collation): collation
+  `the_default_order_is_desktops_own_sort_of_a_stored_column`, engine
+  `the_sort_order_a_written_pbix_stores_is_desktops_own` (a written PBIX's `H$` order read back
+  by `DataModelEditor::column_sort_order`).
 - **What is left.**
   - A PAC run (Windows, not installed) and a validator run on exports of real reports; CFF faces
     are embedded whole, not subset. Print has no dialog of its own (page setup, printer): the OS's
@@ -2823,11 +3698,12 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     Values are raw
     (numbers, ISO dates in CSV) rather than with their format strings; the current layout of a
     table is the summarized table, and its matrix has no subtotals.
-  - Text order: the order of accents other than acute, grave, circumflex and diaeresis was not
-    observed, nor the spelling of texts differing only by ASCII case that a DAX function
-    computes in a query (`SELECTCOLUMNS(T, "x", UPPER(…))`, kept as computed). `DISTINCT` of a
-    table keys text by Unicode lowercase, so it also merges `Ω`/`ω`, `жук`/`ЖУК`, `Ǆ`/`ǆ`: 105
-    rows where Desktop counted 110 over the 118 words (`dax_text_order.json`). Desktop's
+  - Text order: over a column's values equal under `=`, `TOPN` keeps both and `MINX`, `MAXX`
+    and a sorted `CONCATENATEX` keep the order met, where Desktop ranked them by the column's
+    own order (whose order of such texts is not reproducible: it changed between loads).
+    A tailoring matches precomposed letters only (a decomposed `a` + U+0308 in sv-SE sorts with
+    `a`); Desktop was not asked
+    ([formats/locales.md](formats/locales.md#collation)). Desktop's
     display culture (its language) is not known to a file, so `format_culture` defaults to the
     model's culture and the app does not pass its own language. Whether a visual whose header
     hides More options should refuse a reader's export (as a reader of the Power BI service
@@ -3693,14 +4569,188 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   secrets emptied and kept out of the command history; tested with egui_kittest against
   `bicraft-opensearch`'s Elasticsearch mode and `bicraft-fhir`'s fake server. Their Navigator M
   is BIcraft's own (Desktop's category for both is not modelled: the gallery is one list). Left:
-  a `keyColumnName` field (the engine refuses one); Microsoft Entra sign-in for FHIR in the app
-  (the token is pasted); the refresh's refusal of a nested FHIR column is read from the engine's
+  a `keyColumnName` field (done 2026-12-17, below); Microsoft Entra sign-in for FHIR in the app
+  (done 2026-12-16, below); the refresh's refusal of a nested FHIR column is read from the engine's
   code (`query_preview.rs`'s fallback, `bicraft_data::m` cells), not run in a UI test (the test
   model has no file to refresh); the nested-values warning for sources other than FHIR.
+- **Intune Data Warehouse (v2) (2026-12-16, branch `feat/g58-get-data-intune`).** One more
+  service entry after FHIR (76 to 77 entries): the feed URL, the days of history (a list: not
+  set, 1 to 7, 14 or 30, Learn's `maxHistoryDays` values) and a pasted organizational access
+  token, `source.credentials {kind: web, url, authentication: organizational, token}` then
+  `{kind: intune, url, max_history_days?}`; Preview and Load with `allow_connectors: ["odata"]`.
+  The Get data window has no Microsoft Entra sign-in of its own (the OData entry has none), so
+  the note points to the sign-in to the feed's URL from the command palette, which the connector
+  uses when no token is typed. EN and FR, every field labelled, Tab from the URL to the list to
+  the token, the token emptied once sent and kept out of the command history; tested with
+  egui_kittest against `bicraft_webdata::fake::intune`. Its Navigator M is the OData feed's
+  shape, BIcraft's own, not compared with Desktop. Left: the sign-in from the entry itself (done
+  2026-12-17, below); a real tenant.
+- **Google BigQuery (Microsoft Entra ID) and Entra sign-in in Get data (2026-12-16, branch
+  `feat/g58-get-data-bigquery-entra-fhir-sign-in`).** One more service entry, right after Google
+  BigQuery (77 to 78 entries): the billing project ID, the advanced options Learn's page lists
+  (Audience URI, Use Storage API, Connection and Command timeout in seconds) and a pasted Entra
+  token, `source.credentials {kind: bigquery, server: GoogleBigQueryAad, token}` then
+  `source.navigate {kind: bigquery_entra, billing_project, audience?, use_storage_api?,
+  connection_timeout?, command_timeout?}` (the engine writes the options into
+  `GoogleBigQueryAad.Database`'s record). FHIR's and this entry have a *Sign in with Microsoft
+  Entra ID* section (`EntraSignIn`: the flow, application ID, tenant, authority, BigQuery's
+  required scope, Stay signed in): `source.sign_in {kind: fhir, url}` (new in the engine: scope
+  `<base URL>/user_impersonation`, Learn's FHIR page) or `{kind: bigquery, scope}`; the page
+  opens in the browser, the sign-in is followed through `source.settings` once a second while
+  pending, and the state shows as words with an icon. Data source settings' Sign in… now covers
+  FHIR servers too. EN and FR, every field labelled, Tab through every new field to the button;
+  tested with egui_kittest against `bicraft-auth`'s local provider, `bicraft-fhir`'s fake server
+  and `bicraft-bigquery`'s fake STS and server (the issued tokens kept out of the command
+  history), and in the engine (`fhir_sign_in_asks_for_the_servers_audience_and_sends_its_token_there_only`).
+  Left: Learn's *Use new implementation* and the native query's *ProjectID* (no field: one
+  implementation, no native query); a sign-in button for the other Entra entries (Intune, OData,
+  Fabric, Dataverse) still in the command palette and Data source settings (done 2026-12-17,
+  below); a real tenant.
+- **Entra sign-in on more entries, Elasticsearch's key column (2026-12-17, branch
+  `feat/g58-get-data-entra-buttons-es-key`).** The *Sign in with Microsoft Entra ID* section
+  (`EntraSignIn`, one function for every entry) now also shows on Intune Data Warehouse (v2),
+  OData feed, SQL database in Fabric, Fabric SQL analytics endpoint, Dataverse, Common Data
+  Service (legacy) and Dynamics 365 Business Central, each running `source.sign_in` for its own
+  source with the engine's default scope: `{kind: web, url}` for the Intune feed (Intune's API
+  on an Intune host), the Common Data Service environment's URL and
+  `https://api.businesscentral.dynamics.com/`; `{kind: odata, url}` for the OData feed; `{kind:
+  sqlserver, server}` for the Dataverse environment and, on the Fabric entries, the host picked
+  in a *Sign in to* choice (`api.fabric.microsoft.com`, which lists the items, by default, or
+  `fabric.microsoft.com`, which reads them: both are needed, one after the other). Their texts
+  point to the section instead of the command palette; picking another entry clears the sign-in
+  state shown. *Elasticsearch* gets an optional *Key column name* field after the URL:
+  `source.navigate {kind: elasticsearch, url, key_column}` (new in the engine, blank ignored,
+  over 1,024 characters or a control character refused; registry table regenerated), each item
+  writing `ElasticSearch.Database(url, "<name>")`, the identifiers read through the search API;
+  the entry's text says so instead of "not read". `ALL` stays at 78 entries. EN and FR, every
+  control labelled, Tab from the URL to the key column to the Authentication list, and through
+  the Fabric host choice and OData's sign-in to the button; tested with egui_kittest against
+  `bicraft-auth`'s local provider (OData against a shop feed that answers only the sign-in's
+  token for its host, Dataverse against the fake TDS server taking only its tokens, the issued
+  tokens kept out of the command history; the Intune, Common Data Service, Business Central and
+  Fabric params checked as sent) and the fake cluster's Elasticsearch mode, and in the engine
+  (`elasticsearch_from_navigator_to_load_with_basic_sign_in`). Left: the sign-in section on the
+  other Entra entries (Azure Data Explorer, Azure Resource Graph, the Azure Storage entries,
+  OneLake Files, Starburst (Microsoft Entra ID)), still in the command palette and Data source
+  settings; Intune's, Fabric's, Common Data Service's and Business Central's sign-ins are tested
+  as sent, not run against a fake (their fakes take one fixed token); a real tenant.
+- **Cost Management, Outlook Calendar, AtScale and Analysis Services entries; Entra sign-in on the
+  rest (2026-12-17, branch `feat/g58-get-data-new-connectors`).** Four gallery entries: *Azure
+  Cost Management* (scope *Enrollment number* or *Manually input scope*, the scope value, the
+  number of months, optional start and end dates: `source.navigate {kind: costmanagement}`),
+  *Microsoft Outlook Calendar* (*Hierarchical navigation* and the *Basic*/*All* column view:
+  `{kind: outlook_calendar}`), *AtScale cubes* (the endpoint's URL, a user name and password or
+  an API token sent by `source.credentials` and emptied once sent, never in the command
+  history: `{kind: atscale}`) and *SQL Server Analysis Services database* (the msmdpump.dll URL,
+  an optional database, a user name and password, an access token or anonymous). The engine gets
+  `source.navigate {kind: analysisservices, server, database?}`: it lists each database's cubes
+  and perspectives (`AnalysisServices.Databases` or `.Database`, the AtScale entry's shape), each
+  item carrying the message that it loads once dimensions and measures are chosen
+  (`Cube.Transform`), so the Navigator shows it with a disabled box instead of offering to load
+  it. The *Sign in with Microsoft Entra ID* section now also shows on Azure Data Explorer (the
+  cluster), Azure Resource Graph and Cost Management (Azure Resource Manager), Azure Blob
+  Storage, Azure Data Lake Storage Gen2 and Azure Table Storage (the account), OneLake Files,
+  Starburst (Microsoft Entra ID) (the server and a new *Scope* field, which the coordinator's
+  application needs), Analysis Services (the server's host) and Outlook Calendar (Microsoft
+  Graph); their texts point to it instead of the command palette. `ALL` goes from 78 to 82
+  entries (the Analysis Services entry is new too). The session gets `graph_root`, so tests point
+  the OData connector's Microsoft Graph requests at a scripted server. EN and FR, every control
+  labelled and reached by Tab; tested with egui_kittest against the Consumption fake, the
+  Outlook fake, the fake XMLA endpoint (AtScale's `$system` answers and an Analysis Services
+  cube with a perspective; the token and password kept out of the history), and in the engine
+  (`analysis_services_navigator_lists_each_database_cubes`). Left: an Outlook calendar previews
+  but does not load (its `start`, `end`, `location` and `organizer` columns are records, which the
+  model does not take: Load says so; expanding them first is not offered); the new entries' sign-ins are tested as sent,
+  not run against a provider; the Navigator's M not compared with Desktop's; real services.
+- **A cube's fields in the Navigator (2026-12-17, branch `feat/g21-cube-navigator`).** In the
+  *SQL Server Analysis Services database* and *AtScale cubes* entries' Navigator, a click on a cube
+  or a perspective asks `source.navigate {…, view}` for its fields and shows them under it as a
+  tree (`crates/ui/src/cube_tree.rs`): dimensions > hierarchies > levels, then *Measures* >
+  display folders > measures, folders closed at first, a box per level and measure. Each change
+  asks again with `fields`; the answer's query (`Cube.Transform`) becomes the item's, which is
+  then ticked for Load and previewed; unchecking every field makes it not loadable again. Arrows
+  move between rows, Right and Left open and close a folder or go to its parent, Space checks a
+  field or opens a folder, every row is a Tab stop and moves egui's focus; folders are tree items
+  with their expanded state, fields check boxes with theirs, each named `<caption>  (<kind>)`, EN
+  and FR. Tested with egui_kittest against the fake XMLA endpoint
+  (`a_cubes_fields_choose_its_view_which_previews_and_loads`,
+  `a_cubes_fields_take_tab_and_speak_french`). Left: Desktop's Navigator not compared (BIcraft's
+  own layout, step and column names); a field chosen does not say when two levels of one
+  hierarchy will be refused before the preview does.
+- **Smartsheet entry; AtScale and Analysis Services credentials in Data source settings
+  (2026-12-17, branch `feat/g58-smartsheet-entry`).** A *Smartsheet* entry after the cube ones:
+  the region (*US* or *EU*, Learn's two) and an access token, sent by `source.credentials {kind:
+  smartsheet}` when typed, emptied once sent and never in the command history, then
+  `source.navigate {kind: smartsheet, region}`; its hint says Desktop's OAuth sign-in is not
+  available and a pasted token is used. The Navigator lists the root (workspaces, then every
+  sheet and report); a workspace's row is disabled and says its sheets and reports are under
+  Sheets and Reports. Data source settings: Edit Permissions of an AtScale endpoint (a user name
+  and password or an API token) and of an Analysis Services endpoint (also anonymous access)
+  opens on the kind held, never shows the secret, sends `source.credentials {kind, server,
+  authentication}` (secrets out of the history) and Clear Permissions sends `{clear}` (it sent a
+  web clear before); an Analysis Services row signs in and out for its endpoint. The engine lists
+  an AtScale or Analysis Services endpoint as soon as its credential is entered, before any query
+  uses it. `ALL` goes from 82 to 83 entries. EN and FR, every control labelled and reached by
+  Tab; tested with egui_kittest against the fake Smartsheet API (EU region only, Navigator,
+  preview, Load) and in the engine (`endpoint_credentials_entered_for_the_session_are_listed`).
+  Left: a real Smartsheet account (the workspaces and folders open and a sheet loads under its
+  own name since the next item).
+- **Azure Synapse Analytics workspace and Data Virtuality LDW entries; containers open in the
+  Navigator (2026-12-17, branch `feat/g58-synapse-dv-entries`).** Two entries after Smartsheet.
+  *Azure Synapse Analytics workspace* has nothing to type (`Synapse.Contents()` takes no
+  parameter) and the shared *Sign in with Microsoft Entra ID* section, which signs in to Azure
+  Resource Manager (`source.sign_in {kind: resourcegraph}`, which lists the workspaces and pools)
+  or to `sql.azuresynapse.net` (`{kind: sqlserver, server}`, the pools); Connect sends no
+  credential and runs `source.navigate {kind: synapse_workspace}`, which now lists the
+  workspaces, a workspace's pools (a paused pool with an error naming its status, never opened)
+  and the serverless pool's databases, each with the `navigate` parameters that open it, then a
+  database's tables with their `Synapse.Contents()…` query. *Data Virtuality LDW* is a database
+  entry like Vertica's: server (`host[:port]`, 35433 by default) and database as Learn's dialog
+  shows them, a user name and password sent by `source.credentials {kind: datavirtuality}` only
+  when typed, the password emptied once sent and never in the command history, no SQL
+  statement. The Navigator opens any item that holds others ([`Item::open`]: a Synapse
+  workspace, pool or database, a Smartsheet workspace or folder through `within`): its check box
+  is off, its row ends with ›, a click lists the next level, *Up one level* lists the one above,
+  the path shows the way down, and the focus moves (`request_focus`) to the level's first item. A
+  Smartsheet sheet or report under the root's `Sheets` or `Reports` loads under its own name
+  (`Tasks`, not `Sheets › Tasks`). `ALL` goes from 83 to 85 entries. EN and FR, every control
+  labelled and reached by Tab; tested with egui_kittest against the fake Azure Resource Manager
+  and TDS servers (`the_synapse_workspace_entry_opens_each_level_then_previews_and_loads`,
+  `the_synapse_workspace_entry_signs_in_to_both_hosts`), the fake PostgreSQL server
+  (`the_data_virtuality_entry_writes_its_function_previews_and_loads`) and the fake Smartsheet API
+  (`the_smartsheet_navigator_opens_workspaces_and_folders`), plus Tab order and French names.
+  Left: the Navigator M and levels of both entries not compared with Desktop (BIcraft's own);
+  a real tenant and a real Data Virtuality server.
+- **SIS-CC SDMX, Cognite Data Fusion (OData) and Power BI datamarts entries (2026-12-17, branch
+  `feat/g58-sdmx-cognite-datamarts-entries`).** Three entries after Data Virtuality LDW, for the
+  connectors G21 ran the same day. *SIS-CC SDMX*: the data query URL, the display format as a
+  choice of Learn's three values (written into the call in English whatever the UI language) and
+  an optional label language preference. Its call is the table, so it follows Web's handling of
+  a URL that answers one table: a new `source.navigate {kind: sdmx, url, option, language?}`
+  checks the arguments with the connector's own check, reads the table once and answers one item
+  (`SDMX.Contents(…)`, named after the URL's dataflow id), which the dialog shows checked and
+  previewed at once; no credential, no sign-in section. *Cognite Data Fusion (OData)*: the *Data
+  source identifier* and the optional *CDF API URL*, the description saying Cognite retires the
+  connector on 2026-12-31; `source.navigate {kind: cognite, project, environment?}` lists the
+  entity sets. *Power BI datamarts*: the server (a TDS endpoint); `source.navigate {kind:
+  datamarts, server}`, whose `database.table` items show as a folder per database. Both sign in
+  with Microsoft Entra ID only through the shared section: Cognite for the origin of the host that
+  serves the project (a data model URL typed as the identifier, else the CDF API URL, else
+  `https://api.cognitedata.com`), datamarts for the endpoint (`{kind: sqlserver, server}`). `ALL`
+  goes from 85 to 88 entries. EN and FR, every control labelled and reached by Tab; tested with
+  egui_kittest against the fake SDMX service
+  (`the_sdmx_entry_writes_its_call_previews_and_loads`), the fake Cognite OData service
+  (`the_cognite_entry_lists_the_entity_sets_previews_and_loads`) and the fake TDS server
+  (`the_datamarts_entry_lists_databases_then_tables_previews_and_loads`), each writing its
+  function, previewing and loading, plus `the_cognite_and_datamarts_entries_sign_in_for_their_host`,
+  Tab order and French names, and in the engine
+  (`sdmx_navigator_gives_the_call_as_one_item_previews_and_loads`). Left: the three entries'
+  queries and table names not compared with Desktop (BIcraft's own); a real SDMX service, CDF
+  project and datamart.
 - **Left.** No other database or online connector in the gallery (beyond the Azure ones and Amazon
-  Redshift of 2026-12-12, SAP HANA, IBM Informix, Spark, Impala, Hive LLAP, Azure HDInsight Interactive Query, MariaDB, Vertica, ClickHouse and Exasol of 2026-12-13, Google BigQuery, Starburst, Azure Data Explorer, Dataverse and Hadoop File (HDFS) of 2026-12-14, Google Sheets and Google Analytics of 2026-12-15, ODBC, Dynamics NAV, PDF and the Python and R script entries of 2026-12-15, Oracle, IBM Netezza, Starburst (Microsoft Entra ID), Azure Cosmos DB v2, Business Central (on-premises), Active Directory, Amazon S3 and OLE DB of 2026-12-16, SQL database in Fabric, Fabric SQL analytics endpoint, OneLake Files, Amazon Athena, Delta Sharing, OpenSearch Project, Amazon OpenSearch Service, Elasticsearch and FHIR of 2026-12-16, their Navigator M BIcraft's own, not compared with Desktop's); Azure Blob Storage and Azure Data Lake Storage Gen2 have gallery entries (2026-12-14; their Navigator lists one container at a time as a folder, BIcraft's own shape, not compared with Desktop), and Data source settings show and change an Azure Storage account's credential kind (2026-12-15); Azure Table Storage and Azure HDInsight (HDFS) have gallery entries (2026-12-15; BIcraft's own Navigator shapes, not compared with Desktop); the SAP HANA entry's Navigator (no packages
+  Redshift of 2026-12-12, SAP HANA, IBM Informix, Spark, Impala, Hive LLAP, Azure HDInsight Interactive Query, MariaDB, Vertica, ClickHouse and Exasol of 2026-12-13, Google BigQuery, Starburst, Azure Data Explorer, Dataverse and Hadoop File (HDFS) of 2026-12-14, Google Sheets and Google Analytics of 2026-12-15, ODBC, Dynamics NAV, PDF and the Python and R script entries of 2026-12-15, Oracle, IBM Netezza, Starburst (Microsoft Entra ID), Azure Cosmos DB v2, Business Central (on-premises), Active Directory, Amazon S3 and OLE DB of 2026-12-16, SQL database in Fabric, Fabric SQL analytics endpoint, OneLake Files, Amazon Athena, Delta Sharing, OpenSearch Project, Amazon OpenSearch Service, Elasticsearch, FHIR and Intune Data Warehouse (v2) of 2026-12-16, their Navigator M BIcraft's own, not compared with Desktop's); Azure Blob Storage and Azure Data Lake Storage Gen2 have gallery entries (2026-12-14; their Navigator lists one container at a time as a folder, BIcraft's own shape, not compared with Desktop), and Data source settings show and change an Azure Storage account's credential kind (2026-12-15); Azure Table Storage and Azure HDInsight (HDFS) have gallery entries (2026-12-15; BIcraft's own Navigator shapes, not compared with Desktop); the SAP HANA entry's Navigator (no packages
   or calculation views), the Informix entry's (its Schema/Item step is BIcraft's choice) and the Hive LLAP (no entry in Desktop 2.160's gallery), MariaDB, Vertica, ClickHouse, Exasol, Google BigQuery, Starburst Azure Data Explorer, Hadoop File (HDFS), Google Sheets and Google Analytics
-  entries' (BIcraft's own shapes) not compared with Desktop's (Informix, Vertica and Starburst tried 2026-12-14: Desktop's client or driver did not get through, see above); Azure Cosmos DB and Azure Resource Graph have gallery entries and Data source settings fields (2026-12-15; BIcraft's own Navigator shapes and M, not compared with Desktop); SQL Server Analysis Services, Microsoft Fabric's Warehouse and Lakehouse and its KQL Database run in M (2026-12-15) but have no `source.navigate` kind yet, so no gallery entry (each needs its Navigator in the engine first: Analysis Services a database's statement, Fabric the workspaces and items, KQL Database `AzureDataExplorer.KqlDatabase` items), and Data source settings have no Analysis Services credential field; the Db2 entry's Navigator not compared (same reason); Get data's *Spark* entry has no hierarchical option (`source.navigate` has); the Azure and Amazon Redshift entries' Navigator queries not compared
+  entries' (BIcraft's own shapes) not compared with Desktop's (Informix, Vertica and Starburst tried 2026-12-14: Desktop's client or driver did not get through, see above); Azure Cosmos DB and Azure Resource Graph have gallery entries and Data source settings fields (2026-12-15; BIcraft's own Navigator shapes and M, not compared with Desktop); Microsoft Fabric's Warehouse and Lakehouse and its KQL Database run in M (2026-12-15) but have no `source.navigate` kind yet, so no gallery entry (each needs its Navigator in the engine first: Fabric the workspaces and items, KQL Database `AzureDataExplorer.KqlDatabase` items; SQL Server Analysis Services got its kind and entry 2026-12-17, its Data source settings credential form the same day); the Db2 entry's Navigator not compared (same reason); Get data's *Spark* entry has no hierarchical option (`source.navigate` has); the Azure and Amazon Redshift entries' Navigator queries not compared
   with Desktop's (Redshift's driver needs a certificate Windows trusts; on 2026-12-15 the prompt to
   trust a throwaway CA was not answered, [desktop-connectors.md](formats/desktop-connectors.md)); the XML Navigator's M not
   compared with what Desktop's XML Navigator writes; the Snowflake and Databricks Navigator queries not compared with
@@ -4485,6 +5535,38 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   between sessions (the server session holds them while it lives); no level
   can be set for Databricks or Snowflake sources; Desktop's global privacy options (always
   combine, always ignore) are not offered; lazy contents a source listed are read without a check.
+- **Done (2026-12-17, OData structured values).** An OData entity set's navigation properties are
+  columns: one entity a record, a collection a table, each read from its navigation link (or the
+  entity's URL and `/Nav`) only when its value is used, on the feed's origin, with its
+  credentials, headers and caps; read once per evaluation; `$expand` in the URL or in `Query`
+  (`#"$expand"`) read inline, next pages included. Complex properties are nested records,
+  collection properties lists, `Edm.Duration` and v3 `Edm.Time` durations, typed from
+  `$metadata` (v4 `NavigationProperty` `Type`, v3 `Association` ends).
+  `Table.ExpandRecordColumn` and `Table.ExpandTableColumn` expand them (ExpandTableColumn also
+  takes lazy tables, which it refused before). A navigation cycle stops at 32 links, a next-link
+  loop inside an expansion and complex values nested past 32 are limit errors, collection values
+  count toward the row cap. Fuzz seeds and smoke test cover the new payloads. A model load
+  leaves these columns out, unread, and names them in its warnings, so an entity set loads the
+  columns it loaded before (BIcraft's choice); an expanded column, or one built from them,
+  loads; the editor's preview shows them as `[Record]`, `[Table]`, `[List]`. Note:
+  [formats/odata.md](formats/odata.md#navigation-complex-and-collection-columns).
+- **Done (2026-12-18, OData singletons and function imports).** The navigation table lists, after
+  the entity sets, the service document's singletons that `$metadata` describes (`Data` the
+  entity, a record read when used, its navigation properties read from its URL; `Signature`
+  `"record"`, `Kind` `"Record"`) and the function imports of `$metadata` (v4 imports of unbound
+  functions, each overload its own row; v2/v3 imports read with `GET`): `Data` an M function
+  typed from `$metadata` (`Signature` its M function type, `Kind` `"Function"`), whose call checks
+  its arguments, then sends `Name(p=v)` (v2/v3 `Name?p=v`, suffixed literals) through the privacy
+  firewall and returns a table (pages followed, keyed under its `EntitySet`), a record, a list, a
+  duration or a value by its return type. Action imports are not listed and are refused by name
+  (`Source{[Name="Reset"]}`): a query does not change the service's data. Nested `$expand`
+  options in `Query` (`Orders($expand=Customer($select=Name))`) are read inline level by level
+  (tested), a single-valued chain read inline capped at 32 levels as links are. `Edm.Duration`
+  (v2/v3 `Edm.Time`) columns are typed `duration` and load as a decimal number of days, as Learn
+  says Power BI loads a duration. Caps: 1,000 function imports and 64 parameters read, 10,000
+  calls per feed. The Get data Navigator lists the entity sets only. Fuzz seeds and the smoke
+  test read function answers and nested expansions. Note:
+  [formats/odata.md](formats/odata.md#singletons-and-function-imports).
 - **Left.** Never run against a real service or SharePoint site (an in-process test server
   only); OAuth sign-in with Microsoft Entra ID landed 2026-12-01 (`source.sign_in`, bearer
   tokens for every URL under the signed-in prefix, [sign-in.md](sign-in.md)) but was tried only
@@ -4495,9 +5577,17 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   spanned cells repeated, the `[TextContent, Attributes]` record, the row stretch of
   `RowSelector`) are our reading of the reference, not compared with Desktop, and the HTML reader
   is not a conforming HTML5 parser (no foster parenting or adoption agency, a short list of named
-  references); no binary metadata (`Value.Metadata` of a response); OData `$expand` and
-  navigation columns, complex and collection columns, `Edm.Duration` and v3 `Edm.Time`,
-  singletons and function imports are not read, nor Atom inline expansions; no v2/v3 service
+  references); no binary metadata (`Value.Metadata` of a response); the shapes of OData singletons
+  and function imports in the navigation table (`Signature`, `Kind`, a record for a singleton) are
+  BIcraft's choice, not compared with Desktop (Learn does not describe them), `FunctionOverloads =
+  false` (one union function) is not implemented, bound functions and actions are not offered,
+  function parameters of date-and-time, binary, duration or structured types are refused, and the
+  Navigator does not list singletons and functions; Atom inline expansions and Atom navigation
+  links are not read; a model load leaves OData's navigation, complex and collection columns out
+  (BIcraft's choice: what Desktop does with them on load was not observed); collection columns are
+  typed `any`; a navigation cell's `is record` is true even when it reads as `null`;
+  navigation reads run no privacy-firewall check (same origin as the feed); `$expand` in `Query`
+  and the navigation shapes not compared with Desktop; no v2/v3 service
   was tried beyond the test server's; text comparisons are not folded (the service's collation
   is unknown); SharePoint `ApiVersion = 14` uses the version 15 endpoints,
   `DisableAppendNoteColumns` has no effect, list columns that are records (lookups, people) in
@@ -4930,16 +6020,30 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   `a_blank_listed_in_a_group_is_a_member_of_its_design_state_and_round_trips`,
   `a_date_column_takes_a_number_of_bins` (the Group data and dialog tests seen failing first)
   ([formats/groups.md](formats/groups.md) "Desktop answers (2026-12-01 …)").
-- **Left.** Desktop's Group data writes the legend field as a `GroupRef`, BIcraft a plain `Column`
-  (Desktop draws both); Desktop makes a new group column each time (named in the UI's language),
-  where BIcraft joins an existing group column of the same column. Outside a chart with an empty
-  legend, Group data still replaces the grouped field (BIcraft's choice, not observed in
-  Desktop); a visual that shows the field through a hierarchy level is left as it is, and Group
-  data on points of a group column groups that column (a group of groups). Number, date and
-  boolean values in a list group's design state follow the public literal forms, not a file
-  Desktop saved. A structural PBIX save of a day or time bin (numbers in a date/time column) is
-  not tested. The Data pane's menu says New group on a group column too (the dialog opens as
-  Edit groups).
+- **Checked in Desktop (2026-12-18, 2.161.851.0 Store), and aligned.** Group data and New group
+  on our synthetic report of two related tables (column charts by a text, a whole number, a date
+  and a true/false column, a chart by Region with Category in the legend, a table, a matrix),
+  recorded in `crates/engine/tests/desktop/group_data.json` ([formats/groups.md](formats/groups.md)
+  "Group data"). `visual.group_points` now writes what Desktop wrote: the legend field is a
+  `GroupRef`; Group data joins the group column the chart shows as a `GroupRef` of the column
+  (the chart unchanged), else makes a new `<column> (groups)`, `… 2`, … (Desktop's rule: it joins
+  only the group shown); it is refused where Desktop offers none (tables, matrices, points of two
+  columns, a group shown as a plain `Column`, true/false columns) and the menu hides it on tables
+  and matrices; a group of a group column is Desktop's too. Group columns get
+  `SummarizationSetBy = Automatic`. Whole number, decimal and date literals in the DAX and the
+  design state are the ones Desktop wrote. The snapshot and the viewer read a `GroupRef` as its
+  group column (`grouped` lists the column it groups). Tests:
+  `group_data_tests::group_data_include_and_exclude_write_what_desktop_wrote`,
+  `group_data_tests::what_desktop_saved_reads_back`, `group_data_groups_exactly_the_selected_points`.
+- **Left.** On a chart without a legend role, Group data puts the group in the column's place
+  (BIcraft's own choice, not observed in Desktop); a visual that shows the field through a
+  hierarchy level is left as it is. Desktop's `__PBI_SemanticLinks` annotation (the grouped
+  column's link to its group) is not written (Desktop reads groups without it), and a rename of a
+  group column does not follow into the visuals' `GroupRef` bindings. List groups of true/false
+  columns are BIcraft's own (Desktop makes none). A structural PBIX save of a day or time bin
+  (numbers in a date/time column) is not tested. The Data pane's menu says New group on a group
+  column too (the dialog opens as Edit groups). A group of dates is named after its days
+  (Desktop: long date texts in the machine's time zone).
 - **Effort.** S.
 
 ### G76. Quick measures left (2026-11-19)
@@ -6361,7 +7465,36 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     `bicraft --control 0` from the extracted archive through `bicraft-cli ui` (open, wait,
     screenshot, Model and Report views) and checks the app is still running and ends from its
     stop. Elsewhere both print a note and pass (seen on Windows).
+  - 2026-12-17: the first run on a Mac by hand, the v0.9.0 Intel archive on a MacBook Air (early
+    2014, macOS 10.12.6). `bicraft-cli --version` and `--help` run. `bicraft` stops at launch:
+    dyld cannot load `UniformTypeIdentifiers.framework`, which macOS adds in 11 and which `rfd`
+    and the `objc2` AppKit bindings link. The README, the archive's README, ci.md and
+    releasing.md now say the desktop app needs macOS 11 (Big Sur) or later and the command-line
+    tool also runs on older releases.
+  - 2026-12-17: the desktop app on a GPU wgpu cannot use. On the same model of MacBook Air
+    (early 2014, Intel HD Graphics 5000, Metal "GPUFamily macOS 1") with macOS 11.7.11, the v0.9.0
+    Intel archive's `bicraft --version` runs and `bicraft Retail.pbip --render out.png` (no GPU)
+    draws the report, but the window never opens: `eframe::run_native` returns at start with
+    `WGPU error: Parent device is lost` (exit 1), launched from the user's own Terminal session.
+    The app now also links eframe's OpenGL renderer (`glow`); `--renderer wgpu|gl` or
+    `BICRAFT_RENDERER` chooses it, wgpu by default. When wgpu fails before the first frame
+    (eframe's `Wgpu` error before the app is created), the app runs itself again once with the
+    same arguments and `--renderer gl`, says so on one line with wgpu's error, and ends with that
+    run's code; if OpenGL fails too, both errors are printed and the code is 1. The app, its file,
+    the recovery journal and the control channel are now made in eframe's app creator, once the
+    window is there, so the failed start opens nothing and binds no port (docs/desktop.md
+    "Building and distribution"). Tests: `the_renderer_comes_from_the_flag_then_the_variable`,
+    `only_a_wgpu_error_before_the_app_runs_starts_again_with_opengl_once`. On Windows 11 a real
+    run of `bicraft --control 0` with `WGPU_BACKEND=metal` (no backend there) printed wgpu's
+    `Failed to create surface for any enabled backend` and the restart line; the second run wrote
+    the token file with its own `pid`, answered `ui.inspect` and `ui.screenshot` through
+    `bicraft-cli ui` (the start screen drawn by OpenGL), and once that run was stopped the first
+    one ended too, with both errors printed. Without `WGPU_BACKEND` the same build opened with
+    wgpu and no restart. An OpenGL failure after a wgpu one was not reproduced (no way to make
+    OpenGL fail on this machine): the pure function covers that no third run starts.
 - **Left.**
+  - The OpenGL fallback has not run on the Mac yet: it waits for the next macOS build (the
+    archive of the next release); both macOS targets pass `cargo check` and clippy from Windows.
   - `macos_dialog` does not reproduce issue #29's abort: on GitHub's `macos-15-intel` runner
     (2026-12-16, a temporary branch of the public repository with the 0.8.0 tree and the test)
     the 0.8.0 code passed it (the dialog up, 531 wake-ups in 10 s, no abort); the Apple silicon
@@ -6372,7 +7505,9 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   - No macOS build has run yet: the private repository's Actions are off, so the first one is the
     next release tag or a manual run of the workflows on the public repository. Tests that fail
     only on macOS (case-insensitive APFS, fonts, timing) would show there first.
-  - Nobody has run the programs on a Mac by hand: the desktop app's window, its menu bar (winit's
+  - The desktop app needs macOS 11: starting on 10.12 to 10.15 would need
+    `UniformTypeIdentifiers` linked weakly and the dialogs' older calls there (not done).
+  - The desktop app has not run on a Mac by hand: its window, its menu bar (winit's
     default app menu), the file dialogs, drag and drop, HiDPI and the control channel are
     unverified.
   - Not signed with an Apple Developer ID nor notarized (no Apple developer account): Gatekeeper
@@ -7249,11 +8384,145 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     `a_scatters_last_x_label_stays_whole`, `a_gauges_maximum_beside_its_end_stays_whole`
     (bicraft-render), `a_fluent2_base_theme_gives_desktops_area_pie_shape_and_button_defaults`
     (engine), and the render checks.
+  - The capture's other differences, read again in Desktop 2.161.732.0 and drawn as measured
+    (2026-12-16, branch `fix/g146-render-desktop-diffs-2`, values in `rendertest.json`
+    `fluent2_layout`, rules in [render.md](render.md#second-reading-2026-12-16-desktop-21617320)):
+    under the Fluent 2 base theme, columns and bars with a category gap of half the band, each bar
+    `0.5 × plot / (n + 0.8)` wide and clustered series parted by a tenth of a bar (eight charts
+    within half a pixel); the donut's hole 80 % of its radius and its total in the hole (28 px
+    semibold); pie, donut and treemap legends in 14 px text, a pie's and a donut's a centred column
+    at the right, a treemap's shown under the tiles; left and right legends of every chart as a
+    column starting at a top legend's row; the KPI's value 28 px semibold and its goal and
+    distance 16.8 px regular; treemap labels 14 px regular; matrices with regular headers, no
+    banding and their + boxes; range slicer handles as 24 px white circles with a 2 px outline on
+    a 3.5 px track; the title's divider 1 px #848484 across the visual; no gridlines with the
+    value axis off. In every look, a log axis ends at its set end. The render checks listed eight new
+    cut pie and donut labels (placed as Desktop does since, below). Tests seen red without their
+    change: `fluent2_bars_take_desktops_width_and_step`,
+    `fluent2_clustered_bars_are_parted_by_desktops_gap`,
+    `a_fluent2_donut_writes_its_total_in_the_hole`, `side_legends_are_columns_as_desktop_draws_them`,
+    `a_fluent2_kpi_takes_desktops_value_and_goal_sizes`,
+    `a_fluent2_treemap_takes_desktops_labels_and_legend`,
+    `a_fluent2_divider_runs_across_the_visual`, `a_log_axis_ends_at_its_set_end`,
+    `a_fluent2_chart_without_its_value_axis_draws_no_gridlines`,
+    `a_fluent2_range_slicer_draws_desktops_round_handles` (bicraft-render),
+    `a_fluent2_base_theme_gives_desktops_bar_gap_legends_donut_and_matrix` (engine).
+  - What the second reading recorded, drawn from the recorded values alone (2026-12-16, branch
+    `fix/g146-recorded-items`, rules in
+    [render.md](render.md#second-reading-2026-12-16-desktop-21617320)): a treemap's details
+    nested in their group's block and coloured by their group, the legend listing the groups,
+    each detail's name at its tile's bottom left (12.67 px under Fluent 2); a column or bar
+    chart coloured by a gradient draws its gradient legend (lowest value, bar, highest value) in
+    its legend's row, from the engine's new `data.gradient_legend`; small multiples of columns,
+    bars, lines and areas share one value scale and draw its labels once; a scatter's automatic
+    title names its X, Y and size measures; under Fluent 2 the ribbon chart draws its value axis
+    and gridlines. The matrix's bold total header, its rules and its collapsed hierarchy were
+    already drawn so. Tests seen red without their change:
+    `treemap_details_are_grouped_and_coloured_by_their_group`,
+    `a_gradient_coloured_column_chart_draws_its_gradient_legend`,
+    `small_multiples_share_their_value_axis`,
+    `a_fluent2_ribbon_draws_its_value_axis_and_gridlines` (bicraft-render),
+    `a_gradient_data_colour_gives_its_legend_range`, `scatter_auto_titles_name_both_axes`
+    (engine).
+  - Pie and donut labels and the gauge's text as Desktop 2.161.732.0 draws them under the
+    Fluent 2 base theme (2026-12-16, branch `fix/g146-pie-labels`, four synthetic pages of pies
+    and donuts captured in Desktop, values in `rendertest.json` `fluent2_layout.pie_labels` and
+    `gauge`, rules in [render.md](render.md#pie-and-donut-labels-2026-12-16-desktop-21617320)):
+    outside labels 9.5 pt in the secondary text colour, a leader from the arc to a bend then
+    12 px across, the label's lines 17.33 px apart centred on its end; a label that does not fit
+    at its slice's middle moves to a quarter or three quarters along the slice, wraps after its
+    value, is cut with "…" (a percentage inside its parentheses) or is left out
+    (`pie_labels::place`); percentages of total show up to two decimals without trailing zeros.
+    Replayed on Desktop's 23 recorded pies, 116 of 137 labels take Desktop's place and form. The
+    gauge writes its ends and target 16.8 px and its callout in the light face in the secondary
+    text colour. The eight cut pie and donut labels are off the render checks' list. Tests seen
+    red without their change: `labels_move_wrap_and_cut_as_desktop_did`
+    (`pie_labels::tests`, red with every label at its slice's middle),
+    `fluent2_pie_labels_take_desktops_size_and_stay_whole`,
+    `a_fluent2_gauge_takes_desktops_label_size_and_light_callout` (bicraft-render), and the
+    render checks.
+  - The render test report's third Desktop reading (Power BI Desktop 2.161.732.0, 2026-12-16,
+    branch `fix/g146-render-third-reading`, four synthetic pages captured, values in
+    `rendertest.json` `fluent2_layout`, rules in
+    [render.md](render.md#third-reading-2026-12-16-desktop-21617320)), drawn under the Fluent 2
+    base theme: the new card's tiles in a row without a frame (16 px label over a 28 px semibold
+    value, 17 px in, rounded 8 px with a #E6E6E6 outline); the multi-row card's rule, #118DFF
+    16 px titles and 16.8 px values and names at Desktop's pitch; the KPI goal 23 px under the
+    value; pie labels #616161; inside pie labels two white lines on a light translucent box at
+    half or three quarters of the radius by turns from the last slice, left out when they would
+    overlap, cut at the pie's sides, and drawn outside under "prefer inside" (all 15 recorded
+    labels); small multiples 25 px apart, parted by 1 px #D1D1D1 rules, their titles 12 px and
+    5 px in; the gradient legend's 72 × 18 px bar and 12 px #616161 values, 3 px apart; a treemap
+    group's name 5 px in and 3.66 px down; the ribbon's columns at a 60 % inner padding. Tests seen
+    red without their change: `a_fluent2_new_card_draws_desktops_tiles`,
+    `a_fluent2_multi_row_card_takes_desktops_text`,
+    `a_fluent2_kpi_takes_desktops_value_and_goal_sizes`,
+    `a_fluent2_pie_draws_desktops_inside_labels`,
+    `inside_labels_take_desktops_distance_turns_and_cuts`,
+    `a_fluent2_small_multiples_are_parted_by_desktops_rules`,
+    `a_fluent2_gradient_legend_takes_desktops_bar_and_text`,
+    `a_fluent2_treemap_group_label_sits_where_desktop_put_it`,
+    `fluent2_columns_take_desktops_inner_padding` (bicraft-render) and
+    `a_fluent2_base_theme_gives_desktops_area_pie_shape_and_button_defaults` (bicraft-engine).
+  - What the third reading recorded and was left, drawn from the recorded values alone
+    (2026-12-17, branch `fix/g146-waterfall-kpi-multiples`): a waterfall with a breakdown draws
+    its first category as a column, then between two categories the items' changes, the
+    `breakdown.maxBreakdowns` largest (5 when unset; the engine now sends it as
+    `format.waterfall.max_breakdowns`) and the rest as one #FDCFB4 "Other" step, in decreasing
+    order of their change, then the category's own column, no final total, Other in the legend
+    (the three recorded cases replayed on the render test report's data give Desktop's steps
+    and order); a Fluent 2 KPI's title sits on Desktop's 22 px line, so its body starts 6 px
+    higher; Fluent 2 small multiples end the rule beside a panel 11 px above its title and 11 px
+    under its plot, and column panels turn their category labels to −90° alike. Tests seen red
+    without their change: `a_waterfall_breakdown_draws_desktops_steps`,
+    `a_waterfall_breakdown_steps_by_the_items_changes` (the former
+    `a_waterfall_breakdown_splits_each_step_by_item`, rewritten for Desktop's steps),
+    `a_fluent2_kpi_title_takes_desktops_line`,
+    `fluent2_small_multiples_rules_end_and_labels_stand_as_desktops` (bicraft-render) and
+    `waterfall_max_breakdowns_reaches_the_format` (bicraft-engine).
+  - Measured in Power BI Desktop 2.161.732.0 on a synthetic report of ours and drawn
+    (2026-12-17, branch `fix/g146-g34-desktop-details`, [render.md](render.md#waterfall-breakdown-labels-kpi-title-lines-fluent-2-details-2026-12-17-desktop-21617320)):
+    a waterfall breakdown labels every step (the item under a change, the category under its
+    column), flat when they fit, else turned −35° when every step fits the plot and −90° over a
+    scroll bar when not; past `⌊plot / 20 − 0.6⌋` steps it shows that many with 10 px bars at
+    Desktop's step (eleven recorded plots within 0.1 px); its value axis leaves zero out and its
+    automatic title names the breakdown ("Total by Region and Category"); a turned label is cut
+    at the body's left edge. Under Fluent 2 a KPI's title line follows the five measured sizes
+    (12 to 32 px), a lone area is filled at 40 % as Desktop fills every area, and a text box's
+    text without a size is 14 px. Recorded, already as BIcraft drew them: 3 px area, stacked area
+    and combo lines, areas following step and smooth lines. Tests seen red without their change:
+    `a_waterfall_breakdown_turns_its_labels_as_desktop`,
+    `a_waterfall_breakdown_steps_by_the_items_changes` (rewritten: a label per step),
+    `waterfall_breakdown_steps_take_desktops_bands` (the new layout's own test),
+    `a_fluent2_kpi_title_takes_desktops_line` (extended to the five sizes),
+    `fluent2_areas_and_text_boxes_take_desktops_defaults` (bicraft-render) and
+    `waterfall_auto_titles_name_the_breakdown` (bicraft-engine).
+  - Read again in Power BI Desktop 2.161.732.0 (2026-12-17, branch `fix/g146-g34-desktop-rest`):
+    a waterfall breakdown's steps scroll over Desktop's 8 px bar, its track #E1E1E1 at 50 % and
+    its thumb black at 24 % (`axes::stepped_scroll_bar`; test seen red without it:
+    `a_waterfall_breakdown_scrolls_over_desktops_bar`). Seven more waterfalls (480 to 720 px)
+    measured the −35° plot shift and first-label cut, and 34 more pies
+    (`rendertest.json` `pie_labels_more`) the outside labels' placing (render.md, *Waterfall
+    breakdown labels* and *Pie and donut labels*); both drawn since (next entry).
+  - Read again in Power BI Desktop 2.161.732.0 (2026-12-17, branch `fix/g146-g34-desktop-third`):
+    73 pies (the 57 of the earlier readings made again and 16 more, 377 labels, each pie's own
+    plot box) recorded in `rendertest.json` `pie_labels`, replacing `pie_labels_more`: every
+    leader is straight and every label at its slice's middle, quarter or three quarters (the
+    earlier "bent leaders" came from a wrong slice order); a label stays at the middle on one line
+    when it fits with about 7 px to spare; on a tie three quarters come before a quarter.
+    `pie_labels::place` now keeps the middle whenever it fits with 7 px to spare and tries three
+    quarters before a quarter: 322 of the 377 labels take Desktop's place and form, against 307
+    with the rule of 2026-12-16 (`labels_move_wrap_and_cut_as_desktop_did`, red at 85 % without
+    it). 24 waterfall breakdowns (480 to 720 px, value axes 19.4 to 37.3 px wide, first labels of
+    2 to 35 characters; `waterfall_labels.first_turned`): when the first −35° label does not fit,
+    the plot starts 45 px past the plot box's left edge whatever the value axis (unless the axis
+    takes more), and the label is cut to its bar's centre less 9.06 px; drawn
+    (`charts::turned_plot_left`; `a_waterfall_moves_its_plot_for_its_first_turned_label`, red
+    without it: first bars 10 px left and labels past the room).
 - **Left.**
-  - The waterfall's breakdown: `breakdown.maxBreakdowns` is not read (five, as Learn's example
-    shows; the format pane's default says 10), and the order of the steps inside a category, the
-    first category's drawing and the axis labels are BIcraft's reading of Learn, not compared
-    with Desktop; its "Other" step's colour (#FDCFB4 in Desktop) is not drawn.
+  - The waterfall breakdown's −35° labels: a 560 × 450 waterfall cut its first label shorter
+    ("Central …") than the 250 and 330 px high ones, unexplained; a waterfall without a value
+    axis starts its plot elsewhere (70.7 and 74.4 px, two cases), not drawn.
   - Under a dark theme: the report's own conditional formats (light gradient and rule fills, data bars, dark red
     font rules) under the theme's light text (a visual's own formatting comes first, as in
     Power BI), key influencers' fixed light panel and dark text, and Fluent 2's light frame
@@ -7262,15 +8531,18 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     `foreground` and axis labels and subtitles in its `foregroundNeutralSecondary` (render test
     report capture, 2026-12-16), the classes BIcraft now reads; the colours were not compared
     one by one.
-  - Differences the Desktop capture showed (2026-12-16, the table in
-    [render.md](render.md#desktop-capture-of-the-render-test-report-2026-12-16)): columns and bars
-    about twice as thick (Desktop's bar width or category gap in page pixels is needed to set it);
-    no ribbon value axis; the pie's and donut's legend in a row, not a column at the right, and no
-    total in the donut (its text, size and colour were not recorded); treemap legend, label weight
-    and the details' colours; KPI value and goal sizes; matrix header weight, banded rows and +/-
-    icons; range slicer handles; the divider's width and colour; the log
-    axis' end; gridlines with the Y axis off; left and right legends in a row; the column
-    gradient's legend; small multiples' shared axes; scatter titles. The maps were not compared:
+  - Differences the Desktop capture showed and its second reading recorded but BIcraft does not
+    draw yet (2026-12-16, the table and *Second reading* in
+    [render.md](render.md#desktop-capture-of-the-render-test-report-2026-12-16), `not_drawn` in
+    `rendertest.json`): Pie and donut labels: 55 of Desktop's 377 recorded outside labels are
+    placed otherwise: 19 labels of the 2026-12-16 pies that fit at the middle with 7 to 28 px to
+    spare were moved toward the nearer vertical or wrapped, and no reach, room, size or
+    neighbour rule separates them from the 167 kept at the middle; in crowded pies Desktop cuts
+    or leaves out labels where BIcraft finds room; where BIcraft's pie radius
+    differs from Desktop's, its plot box does (the radius rule matched Desktop's six pies given
+    Desktop's plot box). The gauge's ends and target were not placed again, only
+    sized; the classic look's labels and gauge were not observed again. The classic
+    look's bar width and gap were not observed again (it keeps its own rule). The maps were not compared:
     map visuals are turned off in that Desktop's security options (turning them on is the
     maintainers' call). The classic look was not captured. Families not in the report: Azure Maps
     and shape maps (Azure Maps needs the online service, a shape map its own TopoJSON), Gantt and
@@ -7278,8 +8550,7 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   - Fluent 2 details not drawn: Desktop's `wf_standard-font` title face (a web font named
     StandardFont, narrower than Segoe UI; not ours to ship, BIcraft draws Segoe UI); single
     select's first item in a drillthrough's "Keep all filters" and in a bookmark's captured state
-    (both read the report without it); the Sort and Filter buttons' menus; the line width of combos and area charts, the area under
-    step and smooth lines and stacked areas (not observed); the text box's 14 px default text.
+    (both read the report without it); the Sort and Filter buttons' menus.
     Desktop has no reading view, so the action band was seen in editing view only.
 - **Done (2026-12-10).** A French template is written with a `fr-FR` model culture
   (`template.new`, `Lang::culture`): the energy template's "Coûts et carbone" page wrote its axis
@@ -7799,3 +9070,32 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   comes from an AppImage integration tool or the archive's `install.sh`. x86_64 only (no arm64
   AppImage, as there is no arm64 Linux archive).
 - **Effort.** S.
+
+### G190. Right-click menus: the smaller items left (2026-12-18)
+
+What G166 ([closed](history/gaps-done.md#g166-right-click-menus-2026-12-17-closed-2026-12-18))
+left; the inventory is the table in
+[desktop.md](desktop.md#right-click-menus-inventory-2026-12-17). Every item below runs an
+existing engine command unless said otherwise.
+
+- **Left.**
+  - Canvas, a table's or matrix's value: Copy selection of several cells (the canvas has no
+    cell selection; it copies the cell right-clicked); Copy value on a table's grouping column
+    (the hit map records the row, not the cell, there).
+  - Bookmarks pane's menu: Desktop's Data, Display, Current page and All or selected visuals
+    (the pane's options for the bookmark selected).
+  - Data pane: a display folder's New folder (a display folder exists only through the
+    objects in it, so an empty one cannot be kept in the model; an object's Display folder
+    property makes one) and New measure in it (`measure.add` opens the formula bar, which
+    takes no folder); Manage aggregations; Unhide all as one undo step (the UI sends one command
+    per object, in the Data and Model views and on a display folder too). The Data view's and
+    Model view's Data panes list no display folders, so their folders have no menu.
+  - DAX query view's Data pane: column statistics, and the quick queries on a table or column
+    (BIcraft's quick queries are text the tab inserts, not commands).
+  - Power Query: Create function links nothing (Desktop's function stays tied to the query it
+    came from, BIcraft's is a separate copy); Paste reads the query's M only (BIcraft's Copy
+    copies the M, not Desktop's copy of the query with its name), so the query pasted is named
+    `Query1`, `Query2`…; the queries' order, a step's description as `//` lines and the order
+    `PBI_QueryOrder` keeps within a group are BIcraft's reading, not compared with a file Desktop
+    saved after a move or a description.
+- **Effort.** S–M.

@@ -224,11 +224,8 @@ pub(super) fn table(
 ) -> Result<Arc<Fetched>, Miss> {
     crate::direct_query::runnable(s, t)
         .map_err(|why| Miss::Unavailable(crate::storage_mode::direct_query_reason(&t.name, &why)))?;
-    let expr = t
-        .partitions
-        .first()
-        .and_then(|p| p.expression.as_deref())
-        .unwrap_or_default();
+    let expr = crate::direct_query::source_query(t).unwrap_or_default();
+    let expr = expr.as_str();
     // the model columns read: every data column, or those wanted
     let read: Vec<bicraft_model::Column> = match wanted {
         None => t.columns.clone(),
@@ -481,7 +478,8 @@ struct Src {
 
 /// The columns `t`'s query returns (a query for no rows, `Table.FirstN(…, 0)`).
 fn schema(s: &Session, model: &SemanticModel, t: &Table) -> Option<Arc<HashMap<String, Src>>> {
-    let expr = t.partitions.first()?.expression.as_deref()?;
+    let expr = crate::direct_query::source_query(t)?;
+    let expr = expr.as_str();
     let text = format!("Table.FirstN(\n{expr}\n, 0)");
     let key = key_of(s, t, &text);
     let known = cache(s).schemas.get(&key).cloned();
@@ -754,7 +752,8 @@ fn single_column(c: &Cond) -> Option<(&str, &str)> {
 /// them, from a grouping the source runs whole (`SELECT column … GROUP BY column`); `None` when
 /// it would not, or holds more than [`MAX_DISTINCT_TEXTS`].
 fn texts(s: &Session, model: &SemanticModel, t: &Table, column: &str) -> Option<Arc<Vec<String>>> {
-    let expr = t.partitions.first()?.expression.as_deref()?;
+    let expr = crate::direct_query::source_query(t)?;
+    let expr = expr.as_str();
     let cols = [column.to_string()];
     let group = format!("{{{}}}, {{}}", m_text(column));
     let text = wrap(expr, Some(&cols), &[], Some(&group));
@@ -1033,7 +1032,8 @@ pub(super) fn compute(
     let Some(model) = s.model.as_ref() else {
         return compute_visual(s, st, v, applied, limits);
     };
-    if let Some(d) = agg::compute(s, st, model, v, applied, limits) {
+    let mut why = None;
+    if let Some(d) = agg::compute(s, st, model, v, applied, limits, &mut why) {
         return d;
     }
     let wanted = if s.direct_query.every_column {
@@ -1054,6 +1054,7 @@ pub(super) fn compute(
             }
             let used = bound(s, model, v, iso.dq_used.clone());
             note(s, model, &mut d, &used, &metas);
+            rows_because(&mut d, why);
             return d;
         }
     }
@@ -1062,6 +1063,7 @@ pub(super) fn compute(
         let metas = send(s, model, &mut iso, &pushed);
         let mut d = compute_visual(s, &mut iso, v, applied, limits);
         note(s, model, &mut d, &iso.dq_used, &metas);
+        rows_because(&mut d, why);
         return d;
     }
     let before = std::mem::take(&mut st.dq_used);
@@ -1069,7 +1071,16 @@ pub(super) fn compute(
     let used = std::mem::replace(&mut st.dq_used, before);
     let used = bound(s, model, v, used);
     note(s, model, &mut d, &used, &HashMap::new());
+    rows_because(&mut d, why);
     d
+}
+
+/// The reason `why` a visual that could have been answered from groups reads the rows
+/// (`agg::compute`), in its `direct_query` note as `rows_because`.
+fn rows_because(d: &mut Value, why: Option<&str>) {
+    if let (Some(why), Some(o)) = (why, d.get_mut("direct_query").and_then(Value::as_object_mut)) {
+        o.insert("rows_because".into(), json!(why));
+    }
 }
 
 /// Reads the `pushed` tables with their conditions (and the columns `iso` reads them with) into
@@ -1278,10 +1289,11 @@ pub(super) fn note(
         .iter()
         .map(|lower| {
             let name = model_table(model, lower).map_or(lower.as_str(), |t| t.name.as_str());
+            let parts = model_table(model, lower).map_or(0, |t| t.partitions.len());
             match metas.get(lower).or_else(|| last.get(lower)) {
                 Some(m) => {
                     aggregated |= m.path == "aggregate";
-                    json!({
+                    let mut entry = json!({
                         "table": name,
                         "connectors": m.connectors,
                         "path": m.path,
@@ -1289,7 +1301,20 @@ pub(super) fn note(
                         "queries": m.queries,
                         "filters_sent": m.filters,
                         "ms": m.millis,
-                    })
+                    });
+                    // several partitions: combined by the source (one statement), or here
+                    if parts > 1 {
+                        entry["partitions"] = json!(parts);
+                        // groups come from statements the source runs whole (one per pass)
+                        entry["partitions_combined"] =
+                            json!(if m.path == "aggregate" || m.queries.len() == 1 {
+                                "at the source (UNION ALL)"
+                            } else {
+                                "here, after reading each partition's source: they are not queries of \
+                                 one connection that fold into one UNION ALL"
+                            });
+                    }
+                    entry
                 }
                 None => json!({"table": name}),
             }

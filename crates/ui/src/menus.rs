@@ -2,7 +2,8 @@
 //! canvas, and the model diagram's tables, columns, measures, relationships and background. The
 //! page tab's menu is in `page_tabs.rs` ([`crate::page_tabs::MENU`]). Each item runs its command
 //! through [`crate::ribbon::invoke`] with the object clicked as parameters, greyed with the
-//! reason when the session cannot run it.
+//! reason when the session cannot run it. A table's or matrix's value right-clicked adds Copy
+//! value and Copy selection ([`copy_items`]), which put text on the clipboard.
 //!
 //! Also the visual selection: a click on the page selects the topmost visual under the pointer
 //! (the Visual tab appears), a click on nothing clears it, Escape too.
@@ -22,6 +23,9 @@ use crate::ribbon::{self, VisualSel};
 pub const VISUAL: &[&str] = &[
     "visual.refresh",
     "visual.export_data",
+    // a data point's Include and Exclude (the engine's point_filter.rs)
+    "visual.include",
+    "visual.exclude",
     "visual.records",
     "visual.analyze",
     "visual.add_analysis",
@@ -41,6 +45,8 @@ pub const VISUAL: &[&str] = &[
     // where the visual's fields come from (`lineage_ui.rs`)
     "model.lineage",
 ];
+/// The visual menu's items shown only on a data point: Include and Exclude.
+const POINT_FILTERS: &[&str] = &["visual.include", "visual.exclude"];
 /// The empty page's menu.
 pub const EMPTY: &[&str] = &["visual.paste"];
 /// A table card's menu (a calculation group is a table).
@@ -86,6 +92,9 @@ pub fn ids() -> Vec<&'static str> {
         LAYOUT_TAB,
         crate::model_explorer::COMMANDS,
         crate::page_tabs::MENU,
+        crate::object_menus::IDS,
+        crate::selection_pane::ROW_MENU,
+        crate::bookmarks_pane::ROW_MENU,
     ]
     .concat()
 }
@@ -218,6 +227,7 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
         // the reader's drill, expand / collapse and drillthrough entries (drill.rs), Show as a
         // table and Sort axis (focus.rs)
         if let Some(v) = app.cmd.visual.as_ref().map(|s| s.visual.clone()) {
+            copy_items(app, ui, &v);
             crate::drill::menu(app, ui, &v);
             crate::focus::menu(app, ui, &v);
         }
@@ -233,6 +243,7 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
         };
         let textbox = vtype("textbox");
         let matrix = vtype("pivotTable");
+        let table = vtype("tableEx");
         let point = app.cmd.point.is_some();
         // Explain the anomaly only on a point the line's anomaly detection flags
         let anomaly = app.cmd.visual.as_ref().is_some_and(|s| {
@@ -251,12 +262,73 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
             .filter(|id| *id != "visual.analyze" || point)
             .filter(|id| *id != "visual.add_analysis" || point)
             .filter(|id| *id != "visual.explain_anomaly" || anomaly)
-            // Group data on a data point (the selection, else the point right-clicked)
-            .filter(|id| *id != "visual.group_points" || point)
+            // Group data on a chart's data point (the selection, else the point right-clicked);
+            // Desktop has none on a table's or a matrix's
+            .filter(|id| *id != "visual.group_points" || (point && !matrix && !table))
+            // Include and Exclude too
+            .filter(|id| !POINT_FILTERS.contains(id) || point)
             .collect();
         run_items_at(app, ui, &ids);
     });
     crate::export_dialog::show(app, ui.ctx());
+}
+
+/// What a table's or matrix's value right-clicked copies: the cell's text (a value cell, a
+/// matrix's row header; `None` on a table's grouping column, whose cell the hit map does not
+/// tell) and the data point (its fields' names, then their texts, as two tab-separated lines).
+/// `None` on another visual or another region.
+fn copy_texts(vtype: &str, hit: &bicraft_render::hits::Hit) -> Option<(Option<String>, String)> {
+    let matrix = vtype.eq_ignore_ascii_case("pivotTable");
+    if !(matrix || vtype.eq_ignore_ascii_case("tableEx")) || hit.tip.is_empty() {
+        return None;
+    }
+    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    let value = if matrix {
+        hit.tip.last().map(|(_, v)| clean(v))
+    } else {
+        // a table's value cell: the column of its select action's `measure`
+        hit.action_for(false)
+            .and_then(|a| a.get("measure").and_then(Value::as_u64))
+            .and_then(|m| usize::try_from(m).ok())
+            .and_then(|m| hit.tip.get(m))
+            .map(|(_, v)| clean(v))
+    };
+    let line = |f: &dyn Fn(&(String, String)) -> String| hit.tip.iter().map(f).collect::<Vec<_>>().join("\t");
+    let selection = format!("{}\n{}", line(&|(k, _)| clean(k)), line(&|(_, v)| clean(v)));
+    Some((value, selection))
+}
+
+/// Copy value and Copy selection, first in a table's or matrix's menu when the right click
+/// landed on its values ([`copy_texts`]); the status bar (a live region) says it was copied.
+fn copy_items(app: &mut App, ui: &mut Ui, visual: &str) {
+    let Some(hit) = app.drill.menu_hit.as_ref().filter(|h| h.visual == visual) else {
+        return;
+    };
+    let Some(sel) = app.cmd.visual.as_ref() else {
+        return;
+    };
+    let vtype = crate::rich::snap_visual(app, &sel.page, &sel.visual)
+        .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default();
+    let Some((value, selection)) = copy_texts(&vtype, hit) else {
+        return;
+    };
+    let l = app.lang;
+    let mut copied = None;
+    if let Some(v) = value
+        && ui.button(l.t("Copy value", "Copier la valeur")).clicked()
+    {
+        copied = Some(v);
+    }
+    if ui.button(l.t("Copy selection", "Copier la sélection")).clicked() {
+        copied = Some(selection);
+    }
+    if let Some(text) = copied {
+        ui.ctx().copy_text(text);
+        app.status = l.t("Copied", "Copié").to_string();
+        ui.close();
+    }
+    ui.separator();
 }
 
 /// Runs the item of `ids` clicked in a menu as its button does (Export data opens its dialog).
@@ -294,6 +366,8 @@ fn visual_menu(app: &mut App, ui: &mut Ui, visual: &str) {
         .iter()
         .copied()
         .filter(|id| *id != crate::optimize_ui::REFRESH_ONE || paused)
+        // Include and Exclude act on a data point: its own right click
+        .filter(|id| !POINT_FILTERS.contains(id))
         .collect();
     run_items(app, ui, &ids);
 }
@@ -445,6 +519,7 @@ pub fn model_states(app: &App) -> HashMap<&'static str, Result<(), String>> {
         MODEL,
         LAYOUT_TAB,
         crate::model_explorer::COMMANDS,
+        crate::object_menus::IDS,
     ]
     .concat()
     .into_iter()

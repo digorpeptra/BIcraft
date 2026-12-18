@@ -472,3 +472,109 @@ fn vertica_from_get_data_to_refresh() {
     assert_eq!(c["cleared"], true, "{c}");
     assert!(s.vertica_credentials.get(&server).is_none());
 }
+
+/// The fake server's answers as a Data Virtuality server: its `information_schema` listing, then
+/// the same tables, described with no rows.
+fn datavirtuality_answer(q: &str) -> Reply {
+    if q == sql::DATAVIRTUALITY_OBJECTS {
+        return Reply::rows(
+            &[
+                ("table_schema", oid::VARCHAR),
+                ("table_name", oid::VARCHAR),
+                ("table_type", oid::VARCHAR),
+            ],
+            &[
+                &[Some("public"), Some("orders"), Some("BASE TABLE")],
+                &[Some("public"), Some("recent"), Some("VIEW")],
+            ],
+        );
+    }
+    vertica_answer(q)
+}
+
+/// Data Virtuality (G21) through the session: its own credentials, `source.navigate {kind:
+/// datavirtuality}`, preview, load and refresh with `allow_connectors: ["datavirtuality"]`, its
+/// row in Data source settings, its privacy level.
+#[test]
+fn data_virtuality_from_navigator_to_refresh() {
+    let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(datavirtuality_answer))).unwrap();
+    let server = srv.server();
+    let mut s = session();
+    let browse = json!({"kind": "datavirtuality", "server": server, "database": "datavirtuality"});
+    let e = s.execute("source.navigate", &browse).unwrap_err();
+    assert!(
+        e.contains("Data Virtuality") && e.contains("source.credentials"),
+        "{e}"
+    );
+    assert!(srv.seen().logins.is_empty());
+    let c = run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "datavirtuality", "server": server, "user": USER, "password": PASSWORD}),
+    );
+    assert_eq!(c["stored"], true, "{c}");
+    assert!(!c.to_string().contains(PASSWORD));
+    assert!(s.pg_credentials.get(&server).is_none() && s.datavirtuality_credentials.get(&server).is_some());
+
+    let nav = run(&mut s, "source.navigate", browse);
+    assert_eq!(nav["allow_connectors"], json!(["datavirtuality"]));
+    let items = nav["items"].as_array().unwrap();
+    let names: Vec<&str> = items.iter().filter_map(|i| i["name"].as_str()).collect();
+    assert_eq!(names, ["public.orders", "public.recent"], "{nav}");
+    let m = items[0]["m"].as_str().unwrap().to_string();
+    assert!(
+        m.contains(&format!(
+            "Source = DataVirtuality.Database(\"{server}\", \"datavirtuality\")"
+        )),
+        "{m}"
+    );
+    let p = |c: &str| json!({"expression": m, "allow_connectors": [c]});
+    assert!(s.execute("query.preview", &p("postgresql")).is_err());
+    let preview = run(&mut s, "query.preview", p("datavirtuality"));
+    assert_eq!(preview["rows"], json!([[1, 3], [2, 5]]), "{preview}");
+
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Orders", "m": m}], "allow_connectors": ["datavirtuality"]}),
+    );
+    let dir = TempDir::new("engine-datavirtuality-save");
+    run(&mut s, "file.save_as", json!({"path": dir.join("shop.pbip")}));
+    run(
+        &mut s,
+        "model.refresh",
+        json!({"tables": ["Orders"], "allow_connectors": ["datavirtuality"]}),
+    );
+    let rows = run(&mut s, "table.rows", json!({"table": "Orders"}));
+    assert_eq!(rows["rows"].as_array().map(Vec::len), Some(2), "{rows}");
+    let seen = srv.seen();
+    assert!(seen.prepared.is_empty(), "{:?}", seen.prepared);
+    assert!(
+        seen.logins
+            .iter()
+            .all(|(u, d, tls)| u == USER && d == "datavirtuality" && *tls)
+    );
+
+    let settings = run(&mut s, "source.settings", json!({}));
+    let source = settings["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "datavirtuality")
+        .cloned()
+        .unwrap_or_else(|| panic!("{settings}"));
+    assert_eq!(source["credential"], "database", "{source}");
+    let level = run(
+        &mut s,
+        "source.privacy",
+        json!({"kind": "datavirtuality", "source": server, "level": "private"}),
+    );
+    assert_eq!(level["kind"], "datavirtuality", "{level}");
+    let c = run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "datavirtuality", "server": server, "clear": true}),
+    );
+    assert_eq!(c["cleared"], true, "{c}");
+    assert!(s.datavirtuality_credentials.get(&server).is_none());
+}

@@ -307,3 +307,280 @@ fn bounds_stop_hostile_answers() {
         );
     }
 }
+
+/// `AzureCostManagement.Tables` against the scripted Cost Management endpoint: the Navigator, a
+/// table read across pages with its typed columns, the scope and the date range in the URL, a
+/// throttled answer, refused tokens and hostile answers.
+mod cost_management {
+    use super::*;
+    use bicraft_resourcegraph::cost::{self, CostManagementConnector};
+    use bicraft_resourcegraph::fake::cost as fake_cost;
+
+    const ACCOUNT: &str = "/providers/Microsoft.Billing/billingAccounts/100";
+    const PROFILE: &str = "/providers/Microsoft.Billing/billingAccounts/a:b_2019-05-31/billingProfiles/P-1";
+
+    fn transactions(n: usize) -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                json!({"eventDate": format!("2026-01-{:02}T00:00:00Z", i + 1), "quantity": i, "billingMonth": 20260101,
+                       "description": format!("order {i}"), "amount": "12.5"})
+            })
+            .collect()
+    }
+
+    fn server(script: fake_cost::Script) -> (fake_cost::FakeServer, CostManagementConnector) {
+        let srv = fake_cost::start(script).unwrap();
+        let s = Settings {
+            endpoint: srv.url(),
+            encrypt: false,
+            max_throttle_wait: Duration::from_secs(2),
+            ..Settings::default()
+        };
+        let t = Token::new(TOKEN).unwrap();
+        (
+            srv,
+            CostManagementConnector::new(Arc::new(move || Ok(t.clone())), s),
+        )
+    }
+
+    fn dates(start: (i32, u8, u8), end: (i32, u8, u8)) -> Arg {
+        let d = |(year, month, day): (i32, u8, u8)| Arg::Date { year, month, day };
+        Arg::Record(vec![("startDate".into(), d(start)), ("endDate".into(), d(end))])
+    }
+
+    fn args(scope: &str, value: &str, months: f64, options: Arg) -> Vec<Arg> {
+        vec![t(scope), t(value), Arg::Number(months), options]
+    }
+
+    fn table(name: &str) -> RemoteQuery {
+        RemoteQuery {
+            table: vec![name.to_string()],
+            ..RemoteQuery::default()
+        }
+    }
+
+    #[test]
+    fn the_navigator_lists_learns_tables_by_scope() {
+        let (srv, c) = server(fake_cost::Script::new(TOKEN));
+        let mut s = c
+            .open(cost::FUNCTION, &args("Enrollment Number", "100", 3.0, Arg::Null))
+            .unwrap();
+        let account = s.list(&[]).unwrap();
+        let names: Vec<&str> = account.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"Balance summary") && names.contains(&"RI usage details"));
+        assert!(!names.contains(&"Charges"), "{names:?}");
+        let details = account.iter().find(|e| e.name == "RI usage details").unwrap();
+        assert_eq!(
+            details.fields,
+            vec![("Key".to_string(), "riusagedetails".to_string())]
+        );
+        let mut p = c
+            .open(
+                cost::FUNCTION,
+                &args("Manually Input Scope", PROFILE, 3.0, Arg::Null),
+            )
+            .unwrap();
+        let profile: Vec<String> = p.list(&[]).unwrap().into_iter().map(|e| e.name).collect();
+        assert!(
+            profile.contains(&"Charges".to_string()) && !profile.contains(&"Balance summary".to_string())
+        );
+        // the columns are known, and an empty preview asks nothing
+        assert!(!s.columns(&["RI transactions".to_string()]).unwrap().is_empty());
+        let none = s
+            .fetch(
+                &RemoteQuery {
+                    limit: Some(0),
+                    ..table("RI transactions")
+                },
+                10,
+            )
+            .unwrap();
+        assert!(none.rows.is_empty() && !none.columns.is_empty());
+        assert!(srv.seen().requests.is_empty());
+    }
+
+    #[test]
+    fn a_table_reads_across_pages_with_the_scope_and_range_in_the_url() {
+        let mut script = fake_cost::Script::new(TOKEN).list("reservationTransactions", transactions(5));
+        script.page_size = 2;
+        let (srv, c) = server(script);
+        let mut s = c
+            .open(
+                cost::FUNCTION,
+                &args(
+                    "Enrollment Number",
+                    "100",
+                    0.0,
+                    dates((2026, 1, 1), (2026, 1, 31)),
+                ),
+            )
+            .unwrap();
+        let rows = s.fetch(&table("RI transactions"), 100).unwrap();
+        assert_eq!(rows.rows.len(), 5);
+        let seen = srv.seen().requests;
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert!(seen.iter().all(|(target, ok)| *ok && target.starts_with(ACCOUNT)));
+        assert!(seen[0].0.contains("api-version=2026-06-01"));
+        assert!(
+            seen[0].0.contains(
+                "properties%2FeventDate%20ge%202026-01-01%20AND%20properties%2FeventDate%20le%202026-01-31"
+            ),
+            "{}",
+            seen[0].0
+        );
+        let col = |n: &str| rows.columns.iter().position(|c| c.name == n).unwrap();
+        assert_eq!(rows.columns[col("eventDate")].ty, RemoteType::DateTime);
+        let last = &rows.rows[4];
+        assert!(matches!(
+            last[col("eventDate")],
+            RemoteValue::DateTime { day: 5, .. }
+        ));
+        assert_eq!(last[col("quantity")], RemoteValue::Double(4.0));
+        assert_eq!(last[col("amount")], RemoteValue::Double(12.5));
+        assert_eq!(last[col("billingMonth")], RemoteValue::Int(20_260_101));
+        // read once: a second read and a projection ask nothing more
+        let names = s
+            .fetch(
+                &RemoteQuery {
+                    columns: Some(vec!["description".into()]),
+                    ..table("RI transactions")
+                },
+                100,
+            )
+            .unwrap();
+        assert_eq!(names.rows[0], vec![RemoteValue::Text("order 0".into())]);
+        assert_eq!(srv.seen().requests.len(), 3);
+        // a limit stops the paging once its rows are read
+        let mut s = c
+            .open(cost::FUNCTION, &args("Enrollment Number", "100", 2.0, Arg::Null))
+            .unwrap();
+        let first = s
+            .fetch(
+                &RemoteQuery {
+                    limit: Some(2),
+                    ..table("RI transactions")
+                },
+                100,
+            )
+            .unwrap();
+        assert_eq!(first.rows.len(), 2);
+        assert_eq!(srv.seen().requests.len(), 4);
+    }
+
+    #[test]
+    fn the_scope_chooses_how_the_range_is_sent() {
+        let script = fake_cost::Script::new(TOKEN)
+            .list(
+                "reservationDetails",
+                vec![json!({"usageDate": "2026-02-01", "usedHours": 3})],
+            )
+            .list(
+                "balances",
+                vec![json!({"currency": "EUR", "beginningBalance": 10})],
+            )
+            .list(
+                "budgets",
+                vec![json!({"amount": 5, "timePeriod": {"startDate": "2026-01-01"}})],
+            );
+        let (srv, c) = server(script);
+        let range = || dates((2026, 2, 1), (2026, 2, 28));
+        let mut p = c
+            .open(
+                cost::FUNCTION,
+                &args("Manually Input Scope", PROFILE, 0.0, range()),
+            )
+            .unwrap();
+        assert_eq!(p.fetch(&table("RI usage details"), 10).unwrap().rows.len(), 1);
+        let mut a = c
+            .open(cost::FUNCTION, &args("enrollment number", "100", 0.0, range()))
+            .unwrap();
+        assert_eq!(a.fetch(&table("RI usage details"), 10).unwrap().rows.len(), 1);
+        let balance = a.fetch(&table("Balance summary"), 10).unwrap();
+        assert_eq!(balance.rows.len(), 1);
+        let budgets = a.fetch(&table("Budgets"), 10).unwrap();
+        assert!(matches!(budgets.rows[0][3], RemoteValue::Record(_)));
+        let seen: Vec<String> = srv.seen().requests.into_iter().map(|(t, _)| t).collect();
+        assert!(seen[0].starts_with(PROFILE), "{}", seen[0]);
+        assert!(
+            seen[0].ends_with("&startDate=2026-02-01&endDate=2026-02-28"),
+            "{}",
+            seen[0]
+        );
+        assert!(seen[1].starts_with(ACCOUNT));
+        assert!(
+            seen[1].contains("$filter=properties%2FusageDate%20ge%202026-02-01"),
+            "{}",
+            seen[1]
+        );
+        // tables without a range send none
+        assert!(
+            !seen[2].contains("2026-02-01") && !seen[3].contains("2026-02-01"),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_throttled_answer_is_retried_or_named() {
+        let mut script = fake_cost::Script::new(TOKEN).list("budgets", vec![json!({"amount": 1})]);
+        script.throttle = Some((2, 0));
+        let (srv, c) = server(script);
+        let mut s = c
+            .open(cost::FUNCTION, &args("Enrollment Number", "100", 1.0, Arg::Null))
+            .unwrap();
+        assert_eq!(s.fetch(&table("Budgets"), 10).unwrap().rows.len(), 1);
+        assert_eq!(srv.seen().requests.len(), 3);
+        // a wait longer than the settings allow is an error naming it
+        let mut script = fake_cost::Script::new(TOKEN).list("budgets", vec![json!({"amount": 1})]);
+        script.throttle = Some((1, 600));
+        let (srv, c) = server(script);
+        let mut s = c
+            .open(cost::FUNCTION, &args("Enrollment Number", "100", 1.0, Arg::Null))
+            .unwrap();
+        let started = Instant::now();
+        let e = s.fetch(&table("Budgets"), 10).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(e.kind, ConnectErrorKind::Network);
+        assert!(
+            e.message.contains("HTTP 429") && e.message.contains("600 s"),
+            "{}",
+            e.message
+        );
+        assert_eq!(srv.seen().requests.len(), 1);
+    }
+
+    #[test]
+    fn the_token_is_in_no_error() {
+        let (_srv, c) = server(fake_cost::Script::new("another-token").list("budgets", vec![]));
+        let mut s = c
+            .open(cost::FUNCTION, &args("Enrollment Number", "100", 1.0, Arg::Null))
+            .unwrap();
+        let e = s.fetch(&table("Budgets"), 10).unwrap_err();
+        assert_eq!(e.kind, ConnectErrorKind::Credentials);
+        assert!(e.message.contains("HTTP 401"), "{}", e.message);
+        assert!(!e.message.contains(TOKEN) && !format!("{e:?}").contains(TOKEN));
+        for hostile in [
+            fake_cost::Hostile::OffBase,
+            fake_cost::Hostile::SameLink,
+            fake_cost::Hostile::Garbage,
+        ] {
+            let mut script = fake_cost::Script::new(TOKEN).list("budgets", vec![json!({"amount": 1})]);
+            script.hostile = Some(hostile);
+            let (_srv, c) = server(script);
+            let mut s = c
+                .open(cost::FUNCTION, &args("Enrollment Number", "100", 1.0, Arg::Null))
+                .unwrap();
+            let e = s.fetch(&table("Budgets"), 10).unwrap_err();
+            assert!(!e.message.contains(TOKEN), "{hostile:?}: {}", e.message);
+        }
+        // refused calls send nothing
+        let (srv, c) = server(fake_cost::Script::new(TOKEN));
+        for bad in [
+            args("Billing Profile Id", "P-1", 1.0, Arg::Null),
+            args("Manually Input Scope", "/subscriptions/x", 1.0, Arg::Null),
+            args("Enrollment Number", "100", 121.0, Arg::Null),
+        ] {
+            assert!(c.open(cost::FUNCTION, &bad).is_err(), "{bad:?}");
+        }
+        assert!(srv.seen().requests.is_empty());
+    }
+}

@@ -1537,6 +1537,24 @@ impl<'s, 'm> Checker<'s, 'm> {
             Some(ParamKind::TableOrColumnRef) => {
                 let info = self.unchecked(arg);
                 self.expect_column(fname, arg, info, true);
+                // Power BI Desktop 2.161.732.0 refused a table expression or a variable, even one
+                // holding a model table, as the argument of these three, and took a table's
+                // name, a query table's or a column (crates/engine/tests/desktop/dax_text_more.json);
+                // a constructor or a scalar is refused above
+                let expression = match arg {
+                    Expr::Call { .. } | Expr::Var { .. } => true,
+                    Expr::Name { name, .. } => self
+                        .var(name)
+                        .is_some_and(|v| !matches!(v.ty, ValueType::Scalar(_))),
+                    _ => false,
+                };
+                if expression && matches!(fname, "VALUES" | "ALL" | "ALLNOBLANKROW") {
+                    self.error(
+                        "table-ref-expected",
+                        arg.span(),
+                        format!("{fname} expects a table or column reference here, not a table expression"),
+                    );
+                }
                 info
             }
             Some(ParamKind::Filter) => {

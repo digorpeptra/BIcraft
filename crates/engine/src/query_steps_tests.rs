@@ -281,6 +281,159 @@ fn edit_rename_and_remove_steps() {
 }
 
 #[test]
+fn move_steps_and_delete_until_end() {
+    let mut s = session();
+    let v = run(
+        &mut s,
+        "query.apply_step",
+        json!({"name": "Sales", "step": {"kind": "remove_columns", "columns": ["City"]}}),
+    );
+    let m = v["expression"].clone();
+    assert_eq!(step_names(&v), ["Source", "Kept", "Removed Columns"]);
+    // Move up and Move down say where each step goes
+    let flags: Vec<(bool, bool)> = v["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| (x["move_up"] == true, x["move_down"] == true))
+        .collect();
+    assert_eq!(flags, [(false, false), (false, true), (true, false)]);
+    let v = run(
+        &mut s,
+        "query.move_step",
+        json!({"expression": m, "step": "Removed Columns", "to": "up"}),
+    );
+    assert_eq!(step_names(&v), ["Source", "Removed Columns", "Kept"]);
+    assert_eq!(v["step"], "Removed Columns");
+    assert_eq!(v["result_step"], "Kept");
+    let text = v["expression"].as_str().unwrap();
+    assert!(
+        text.contains("Table.RemoveColumns(Source,")
+            && text.contains("Table.SelectRows(#\"Removed Columns\","),
+        "{text}"
+    );
+    let back = run(
+        &mut s,
+        "query.move_step",
+        json!({"expression": v["expression"], "step": "Removed Columns", "to": 2}),
+    );
+    assert_eq!(back["expression"], m);
+    // refused: Kept reads Source, the first step; past the ends; a bad `to`
+    for bad in [
+        json!({"expression": m, "step": "Kept", "to": "up"}),
+        json!({"expression": m, "step": "Source", "to": "up"}),
+        json!({"expression": m, "step": "Removed Columns", "to": "down"}),
+        json!({"expression": m, "step": "Kept", "to": 9}),
+        json!({"expression": m, "step": "Kept", "to": "left"}),
+        json!({"expression": m, "step": "Kept"}),
+    ] {
+        assert!(s.execute("query.move_step", &bad).is_err(), "{bad}");
+    }
+    let e = s
+        .execute(
+            "query.move_step",
+            &json!({"expression": m, "step": "Kept", "to": 0}),
+        )
+        .unwrap_err();
+    assert!(e.contains("`Kept` reads `Source`"), "{e}");
+    // Delete until end: Kept and the step after it, in one call
+    let v = run(
+        &mut s,
+        "query.remove_step",
+        json!({"expression": m, "step": "Kept", "until_end": true}),
+    );
+    assert_eq!(step_names(&v), ["Source"]);
+    assert_eq!(v["result_step"], "Source");
+    assert!(
+        s.execute(
+            "query.remove_step",
+            &json!({"expression": m, "step": "Source", "until_end": true})
+        )
+        .is_err()
+    );
+    // nothing in the model changed
+    assert_eq!(partition_text(&s, "Sales"), SALES);
+}
+
+#[test]
+fn extract_previous_convert_to_parameter_and_create_function() {
+    let mut s = session();
+    // Extract previous on Kept: Source goes to Query1, which Sales then reads
+    let v = run(
+        &mut s,
+        "query.extract_previous",
+        json!({"name": "Sales", "step": "Kept"}),
+    );
+    assert_eq!(v["extracted"]["name"], "Query1");
+    assert_eq!(step_names(&v), ["Source", "Kept"]);
+    let rest = v["expression"].as_str().unwrap().to_string();
+    assert!(rest.contains("Source = Query1,"), "{rest}");
+    let head = v["extracted"]["expression"].as_str().unwrap().to_string();
+    let out = run(
+        &mut s,
+        "query.apply",
+        json!({"queries": [{"name": "Query1", "expression": head}, {"name": "Sales", "expression": rest}],
+            "loads": [{"name": "Query1", "load": false}]}),
+    );
+    assert_eq!(out["queries"][1]["rows"], 3, "{out}");
+    assert_eq!(columns(&s, "Sales"), ["Product", "Qty", "City"]);
+    assert!(
+        s.execute(
+            "query.extract_previous",
+            &json!({"name": "Sales", "step": "Source"})
+        )
+        .is_err()
+    );
+    // Convert to parameter and back
+    let v = run(
+        &mut s,
+        "query.convert_parameter",
+        json!({"expression": "let\n    Source = \"Paris\"\nin\n    Source", "to": "parameter"}),
+    );
+    let param = v["expression"].as_str().unwrap().to_string();
+    assert_eq!(
+        param,
+        "\"Paris\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]"
+    );
+    let v = run(
+        &mut s,
+        "query.convert_parameter",
+        json!({"expression": param, "to": "query"}),
+    );
+    assert_eq!(v["expression"], "\"Paris\"");
+    for bad in [
+        json!({"name": "Sales", "to": "parameter"}),
+        json!({"name": "Sales", "to": "query"}),
+        json!({"expression": "1", "to": "table"}),
+    ] {
+        assert!(s.execute("query.convert_parameter", &bad).is_err(), "{bad}");
+    }
+    // Create function: the parameter the query reads (a draft) becomes the function's
+    let q =
+        "let\n    Source = Query1,\n    Kept = Table.SelectRows(Source, each [City] = City)\nin\n    Kept";
+    let v = run(
+        &mut s,
+        "query.create_function",
+        json!({"expression": q, "queries": [{"name": "City", "expression": param}],
+            "new_name": "Of city"}),
+    );
+    assert_eq!(v["name"], "Of city");
+    assert_eq!(v["parameters"], json!(["City"]));
+    assert_eq!(v["expression"], format!("(City as text) => {q}"));
+    // no parameter read: a function of no parameter, named as a new query
+    let v = run(&mut s, "query.create_function", json!({"name": "Sales"}));
+    assert_eq!(v["name"], "Query2");
+    assert!(v["expression"].as_str().unwrap().starts_with("() => let"));
+    for bad in [
+        json!({"expression": param}),
+        json!({"expression": "(x) => x"}),
+        json!({"name": "Sales", "new_name": "Query1"}),
+    ] {
+        assert!(s.execute("query.create_function", &bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn close_and_apply_writes_reloads_and_undoes_in_one_step() {
     let mut s = session();
     let v = run(
@@ -1219,5 +1372,144 @@ fn close_and_apply_recalculates_the_calculated_tables_that_read_a_reloaded_table
             .iter()
             .any(|q| q["name"] == "Other"),
         "{out}"
+    );
+}
+
+fn query_names_of(v: &Value) -> Vec<String> {
+    v["queries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The model's `PBI_QueryOrder` annotation.
+fn query_order_annotation(s: &Session) -> Vec<String> {
+    let m = s.model.as_ref().unwrap();
+    let a = m.annotations.iter().find(|a| a.name == "PBI_QueryOrder").unwrap();
+    serde_json::from_str(&a.value).unwrap()
+}
+
+#[test]
+fn queries_move_in_their_group_and_keep_their_descriptions() {
+    let mut s = session();
+    for (n, m) in [("Rate", "1"), ("Codes", "2")] {
+        run(&mut s, "expression.add", json!({"name": n, "expression": m}));
+    }
+    let list = |s: &mut Session| query_names_of(&run(s, "query.list", json!({})));
+    assert_eq!(list(&mut s), ["Sales", "Cities", "Rate", "Codes"]);
+    // Move up: the order the editor lists, kept in PBI_QueryOrder
+    let out = run(&mut s, "query.move", json!({"name": "codes", "to": "up"}));
+    assert_eq!(
+        (out["query"].clone(), out["position"].clone()),
+        (json!("Codes"), json!(2))
+    );
+    assert_eq!(list(&mut s), ["Sales", "Cities", "Codes", "Rate"]);
+    assert_eq!(query_order_annotation(&s), list(&mut s));
+    // within a group: Rate passes Cities only, the others keep their places
+    for n in ["Cities", "Rate"] {
+        run(&mut s, "query.set_group", json!({"name": n, "group": "G"}));
+    }
+    run(&mut s, "query.move", json!({"name": "Rate", "to": 0}));
+    assert_eq!(list(&mut s), ["Sales", "Rate", "Codes", "Cities"]);
+    // one undo step
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(list(&mut s), ["Sales", "Cities", "Codes", "Rate"]);
+    run(&mut s, "query.move", json!({"name": "Cities", "to": "down"}));
+    assert_eq!(list(&mut s), ["Sales", "Rate", "Codes", "Cities"]);
+    // refused at the ends of the group, for a query the model does not have, a bad `to`
+    for bad in [
+        json!({"name": "Rate", "to": "up"}),
+        json!({"name": "Cities", "to": "down"}),
+        json!({"name": "Codes", "to": "down"}),
+        json!({"name": "Nope", "to": "up"}),
+        json!({"name": "Rate", "to": "left"}),
+        json!({"name": "Rate", "to": -1}),
+        json!({"name": "Rate"}),
+    ] {
+        assert!(s.execute("query.move", &bad).is_err(), "{bad}");
+    }
+    // Close & Apply writes the editor's order and its queries' descriptions
+    let out = run(
+        &mut s,
+        "query.apply",
+        json!({"order": ["Codes", "Sales"], "descriptions": [
+            {"name": "Sales", "description": "What was sold"},
+            {"name": "cities", "description": "Where"}]}),
+    );
+    assert_eq!(
+        (out["order"].clone(), out["descriptions"].clone()),
+        (json!(true), json!(2))
+    );
+    let v = run(&mut s, "query.list", json!({}));
+    assert_eq!(query_names_of(&v), ["Codes", "Sales", "Rate", "Cities"]);
+    let described: Vec<Value> = v["queries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["description"].clone())
+        .collect();
+    assert_eq!(
+        described,
+        [Value::Null, json!("What was sold"), Value::Null, json!("Where")]
+    );
+    run(
+        &mut s,
+        "query.apply",
+        json!({"descriptions": [{"name": "Sales", "description": null}]}),
+    );
+    assert_eq!(
+        run(&mut s, "query.list", json!({}))["queries"][1]["description"],
+        Value::Null
+    );
+    for bad in [
+        json!({"order": "Sales"}),
+        json!({"order": ["Sales", "sales"]}),
+        json!({"order": [1]}),
+        json!({"descriptions": [{"name": "Sales"}]}),
+        json!({"descriptions": [{"name": "Sales", "description": 2}]}),
+        json!({"descriptions": [{"name": "Nope", "description": "x"}]}),
+    ] {
+        assert!(s.execute("query.apply", &bad).is_err(), "{bad}");
+    }
+    // a step's description: the `//` lines above it, read and written
+    let v = run(&mut s, "query.steps", json!({"name": "Sales"}));
+    assert_eq!(v["steps"][0]["description"], "typed in");
+    assert_eq!(v["steps"][1]["description"], Value::Null);
+    let v = run(
+        &mut s,
+        "query.edit_step",
+        json!({"name": "Sales", "step": "Kept", "description": "Sold ones"}),
+    );
+    assert_eq!(v["steps"][1]["description"], "Sold ones");
+    let m = v["expression"].as_str().unwrap().to_string();
+    assert!(m.contains("\n    // Sold ones\n    Kept   ="), "{m}");
+    let v = run(
+        &mut s,
+        "query.edit_step",
+        json!({"expression": m, "step": "Kept", "description": null}),
+    );
+    assert_eq!(v["expression"], SALES);
+    assert!(
+        s.execute(
+            "query.edit_step",
+            &json!({"name": "Sales", "step": "Kept", "description": 3})
+        )
+        .is_err()
+    );
+    // Paste: a blank query with the text pasted, which must be M
+    let v = run(
+        &mut s,
+        "query.new",
+        json!({"kind": "blank", "expression": SALES, "names": ["Query1"]}),
+    );
+    assert_eq!(
+        (v["name"].clone(), v["expression"].clone()),
+        (json!("Query2"), json!(SALES))
+    );
+    assert!(
+        s.execute("query.new", &json!({"expression": "let A = in"}))
+            .is_err()
     );
 }

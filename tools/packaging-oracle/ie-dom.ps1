@@ -3,11 +3,11 @@
 # WM_HTML_GETOBJECT message, its buttons and visible text listed, and the button whose text or
 # title matches clicked. It reads and clicks what the dialog draws (the DOM), never its scripts.
 # usage: ie-dom.ps1 -ProcId 1234 -Window "Sales.csv" [-Click "Charger"] [-Text] [-Checkbox CLASS [-Toggle]]
-#        [-Radios] [-Radio TEXT] [-ClickText TEXT] [-Inputs] [-Set N (-Value V | -ValueFile FILE)] [-Checks] [-Tick TEXT]
+#        [-Radios] [-Radio TEXT] [-ClickText TEXT [-Nth N]] [-Inputs] [-Set N (-Value V | -ValueFile FILE)] [-Checks] [-Tick TEXT]
 #        [-Roles [-Pick N [-Html | -Key CODE]]]
 param([int]$ProcId, [string]$Window, [string]$Click = '', [switch]$Text, [string]$Checkbox = '', [switch]$Toggle,
   [switch]$Radios, [string]$Radio = '', [string]$ClickText = '', [switch]$Inputs, [int]$Set = -1, [string]$Value = '',
-  [string]$ValueFile = '', [switch]$Checks, [string]$Tick = '', [switch]$Roles, [int]$Pick = -1, [switch]$Html, [int]$Key = 0)
+  [string]$ValueFile = '', [switch]$Checks, [string]$Tick = '', [switch]$Roles, [int]$Pick = -1, [switch]$Html, [int]$Key = 0, [int]$Nth = -1)
 Add-Type -TypeDefinition @"
 using System; using System.Text; using System.Collections.Generic; using System.Runtime.InteropServices;
 public class OracleIe {
@@ -51,10 +51,11 @@ foreach ($s in $servers) {
 if (-not $doc) { 'no document'; exit 1 }
 if ($Text) { $doc.body.innerText }
 # -ClickText TEXT: clicks the innermost element whose text is TEXT (a list entry, a tab, a check box
-# label: what the dialog draws as plain elements rather than buttons)
+# label: what the dialog draws as plain elements rather than buttons): the last one, or with -Nth N the
+# N-th from 0 when several have that text (the Options dialog lists Report settings twice)
 if ($ClickText) {
-  $hit = $null
-  foreach ($e in $doc.all) { if ((("" + $e.innerText).Trim()) -eq $ClickText) { $hit = $e } }
+  $hit = $null; $seen = 0
+  foreach ($e in $doc.all) { if ((("" + $e.innerText).Trim()) -eq $ClickText) { if ($Nth -lt 0 -or $seen -eq $Nth) { $hit = $e }; $seen++ } }
   if (-not $hit) { "no element '$ClickText'"; exit 1 }
   $hit.click(); "clicked text '$ClickText' ($($hit.tagName))"; exit 0
 }

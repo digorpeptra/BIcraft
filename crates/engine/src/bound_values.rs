@@ -44,6 +44,11 @@ pub(crate) enum Slot {
     /// (`referenceLabelDetail.detailValue`, `true`): the snapshot's
     /// `format.card.reference_labels[k]`.
     RefLabel(usize, bool),
+    /// A decomposition tree's positive bar colour from a measure (`dataBars.positiveBarColor`):
+    /// Power BI Desktop 2.161.732.0 colours every positive bar, the root's too, with the measure's
+    /// value at the tree's total (docs/render.md, "Decomposition tree"); the snapshot's
+    /// `data.decomp.options.dataBars.positiveBarColor`.
+    DecompBarColor,
 }
 
 /// Most reference labels read on one new card.
@@ -204,6 +209,15 @@ pub(crate) fn fields(v: &Visual) -> Vec<(Slot, FieldRef)> {
             if let Some(d) = detail {
                 out.push((Slot::RefLabel(k, true), d));
             }
+        }
+    }
+    if ty.eq_ignore_ascii_case("decompositionTreeVisual") {
+        let colour = entry(objects, "dataBars", None)
+            .and_then(|e| e.get("positiveBarColor"))
+            .and_then(|c| c.get("solid"))
+            .and_then(|s| s.get("color"));
+        if let Some(f) = expr_field(colour) {
+            out.push((Slot::DecompBarColor, f));
         }
     }
     for (slot, object) in [(Slot::Title, "title"), (Slot::Subtitle, "subTitle")] {
@@ -487,6 +501,24 @@ pub(crate) fn apply(
                         .unwrap_or_else(|| field_name(f));
                     item.insert("title".into(), json!(title));
                     item.insert("value".into(), json!(text));
+                }
+            }
+            Slot::DecompBarColor => {
+                let options = o
+                    .get_mut("data")
+                    .and_then(|d| d.get_mut("decomp"))
+                    .and_then(|d| d.get_mut("options"))
+                    .and_then(Value::as_object_mut);
+                if let Some(options) = options
+                    && text.starts_with('#')
+                    && text.len() <= 9
+                {
+                    let bars = options
+                        .entry("dataBars")
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(bars) = bars.as_object_mut() {
+                        bars.insert("positiveBarColor".into(), json!(text));
+                    }
                 }
             }
             Slot::Title => {

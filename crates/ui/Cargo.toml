@@ -94,6 +94,9 @@ bicraft-athena = { workspace = true, features = ["fake-server"] }
 bicraft-deltasharing = { workspace = true, features = ["fake-server"] }
 bicraft-opensearch = { workspace = true, features = ["fake-server"] }
 bicraft-fhir = { workspace = true, features = ["fake-server"] }
+# The scripted fake XML for Analysis endpoint (Analysis Services and AtScale) of the cube entries'
+# tests (get_data_connectors_ui_tests.rs).
+bicraft-xmla = { workspace = true, features = ["fake-server"] }
 bicraft-parquet.workspace = true
 # Reads the cmaps of the app's fonts (every character of the UI has a glyph).
 skrifa = { version = "0.49", default-features = false, features = ["std"] }

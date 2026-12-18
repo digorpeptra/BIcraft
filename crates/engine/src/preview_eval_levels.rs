@@ -24,7 +24,7 @@ use std::sync::Arc;
 use bicraft_dax::ast::Expr;
 
 use super::super::Fail;
-use super::tables::row_key;
+use super::tables::stored_row_key;
 use super::{Engine, Levels, TCol, Tab, V, dax_error};
 
 /// Measures followed when deciding what an expression reads.
@@ -233,6 +233,7 @@ impl Engine<'_, '_> {
             return Ok(without_levels(t));
         }
         self.tick(rows.len())?;
+        let keys = self.text_keys();
         let mut seen = HashSet::new();
         let mut kept = Vec::new();
         for (i, row) in rows.iter().enumerate() {
@@ -244,7 +245,7 @@ impl Engine<'_, '_> {
                 })
                 .map(|(_, v)| v.clone())
                 .collect();
-            if seen.insert((lv.at.get(i).copied(), row_key(&key))) {
+            if seen.insert((lv.at.get(i).copied(), stored_row_key(&key, &keys))) {
                 kept.push(row.clone());
             }
         }

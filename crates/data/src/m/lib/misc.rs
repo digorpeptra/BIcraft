@@ -903,6 +903,7 @@ pub(crate) fn call_native(interp: &mut Interp, n: &Native, args: Vec<Value>) -> 
         Native::BinaryFormat(fmt) => return super::binfmt::call(interp, fmt, &args),
         Native::CubeMeasure(c) => return super::cube::call_measure(interp, c, &args),
         Native::ScalarVector(t, f) => return super::host::call_scalar_vector(interp, t, f, args),
+        Native::Remote(f) => return crate::m::remote::call_function(interp, f, args),
         _ => {}
     }
     let mut args = args.into_iter();

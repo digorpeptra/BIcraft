@@ -495,6 +495,16 @@ way for both; where the rows go differs (*On a PBIX* below):
   (`Name`/`Kind` steps); folded queries and DirectQuery's grouped query are written in Vertica's
   SQL (sorts not folded); `Value.NativeQuery` is refused. Tested against the fake PostgreSQL
   server's Vertica mode only, never a real Vertica server ([formats/vertica.md](formats/vertica.md)).
+- **Data Virtuality LDW.** `allow_connectors: ["datavirtuality"]` runs
+  `DataVirtuality.Database(server, database [, options])` over the PostgreSQL connector's client in
+  its Data Virtuality mode (its TLS settings; default port 35433; the options record must be
+  empty), with the user and password `source.credentials {kind: "datavirtuality"}` holds or,
+  without one, `BICRAFT_DATAVIRTUALITY_USER` and `BICRAFT_DATAVIRTUALITY_PASSWORD`;
+  `source.navigate {kind: "datavirtuality", server, database}` lists each schema's tables and
+  views (`Name`/`Kind` steps); column picks, number, date and logical filters and row counts fold,
+  text comparisons, sorts, groupings and joins run locally; `Value.NativeQuery` is refused. Tested
+  against the fake PostgreSQL server only, never a real Data Virtuality server
+  ([formats/data-virtuality.md](formats/data-virtuality.md)).
 - **ClickHouse.** `allow_connectors: ["clickhouse"]` runs `ClickHouse.Database(server, port [,
   database [, options]])` over ClickHouse's HTTP interface (HTTPS unless `SSLMode=disable` or
   `BICRAFT_CLICKHOUSE_ENCRYPT=0`; default port 8443), with the user and password
@@ -512,7 +522,13 @@ way for both; where the rows go differs (*On a PBIX* below):
   the first project listed); folded queries and DirectQuery's grouped query are written in
   GoogleSQL; `Value.NativeQuery` is refused. Privacy levels and Data source settings name the
   source `GoogleBigQuery`. `BICRAFT_BIGQUERY_API_ROOT` replaces Google's API root, for tests and
-  private endpoints. Tested against a fake REST server only, never real BigQuery
+  private endpoints. `GoogleBigQueryAad.Database(billingProject[, options])` (Microsoft Entra ID)
+  runs over the same client: its Entra access token, from `source.credentials {kind: "bigquery",
+  server: "GoogleBigQueryAad", token}` or the sign-in `source.sign_in {kind: "bigquery", scope}`,
+  is exchanged for a Google token at Google's Security Token Service (`BICRAFT_BIGQUERY_STS_URL`
+  replaces its URL for tests); `source.navigate {kind: "bigquery_entra", billing_project,
+  audience?, project?}` lists the same items with that source; privacy levels name it
+  `GoogleBigQueryAad`. Tested against a fake REST server and a fake STS only, never real BigQuery
   ([formats/bigquery.md](formats/bigquery.md)).
 - **Google Sheets.** `allow_connectors: ["googlesheets"]` runs `GoogleSheets.Contents(url)`: the
   spreadsheet (`https://docs.google.com/spreadsheets/d/<id>…`, other URLs refused) exported as a
@@ -536,6 +552,24 @@ way for both; where the rows go differs (*On a PBIX* below):
   `BICRAFT_GOOGLE_ANALYTICS_DATA_ROOT` replace Google's API roots, for tests. Tested against a
   fake API only, never a real Google account
   ([formats/google-analytics.md](formats/google-analytics.md)).
+- **Smartsheet.** `allow_connectors: ["smartsheet"]` runs `SmartsheetGlobal.Contents(region)`
+  (`"US"` or `"EU"`; the options record takes no field; `SmartsheetGlobal.Query` is refused, Learn
+  documents no parameter for it): the workspaces, then `Sheets` and `Reports` folders, each sheet
+  and report a table read page by page, its columns typed by their Smartsheet column type, with
+  the API access token `source.credentials {kind: "smartsheet", token}` holds (one per session;
+  `clear: true` drops it; Desktop's OAuth sign-in is not available) or, without one,
+  `BICRAFT_SMARTSHEET_TOKEN`, sent to the region's API host only. The rate limit (HTTP 429) is
+  retried, then a catchable `DataSource.Error`. Privacy levels and Data source settings name the
+  one source `Smartsheet`. Tested against a fake API only, never a real Smartsheet account
+  ([formats/smartsheet.md](formats/smartsheet.md)).
+- **SIS-CC SDMX.** `allow_connectors: ["sdmx"]` runs `SDMX.Contents(url, option [, language])`:
+  one anonymous `GET` of the SDMX REST data query URL asking for SDMX-CSV with labels
+  (`Accept-Language` from `language`, such as `"fr-CH, fr, en"`), read as one row per observation,
+  `OBS_VALUE` a number column; `option` is `"Show codes and labels"`, `"Show codes only"` or
+  `"Show labels only"`. Another format (SDMX-ML, SDMX-JSON) or a non-number value is an error. The
+  privacy kind is `web`, the source the URL. `source.navigate {kind: "sdmx", url, option,
+  language?}` answers the call as one item (named after the URL's dataflow id), read once; Get
+  data's *SIS-CC SDMX* entry runs it. Tested against a fake SDMX service only ([formats/sdmx.md](formats/sdmx.md)).
 - **Salesforce.** `allow_connectors: ["salesforce"]` runs `Salesforce.Data([loginUrl, options])`
   (Salesforce Objects) and `Salesforce.Reports([loginUrl, options])` (Salesforce Reports) over
   Salesforce's REST API, with an OAuth access token: the one `source.credentials {kind:
@@ -577,7 +611,12 @@ way for both; where the rows go differs (*On a PBIX* below):
   `source.credentials {kind: "analysisservices", server, authentication?: basic | token | anonymous,
   user?, password?, token?}` holds (HTTPS only), else the endpoint's sign-in (`source.sign_in {kind:
   "analysisservices", server}`), else `BICRAFT_ANALYSISSERVICES_USER` and `_PASSWORD`, else
-  `BICRAFT_ANALYSISSERVICES_TOKEN`. Tested against a fake endpoint only, never a real server
+  `BICRAFT_ANALYSISSERVICES_TOKEN`. `source.navigate {kind: "analysisservices", server,
+  database?}` lists the cubes and perspectives (and `{kind: "atscale", server}` an AtScale
+  endpoint's), each with its `view`; the same command with `view: {database, cube, view?}` lists
+  that view's dimensions, hierarchies, levels and measures (by display folder), and with `fields`
+  (unique names of levels and measures) answers the view's `Cube.Transform` query, loadable.
+  Tested against a fake endpoint only, never a real server
   ([formats/xmla.md](formats/xmla.md)).
 - **Dataverse.** `allow_connectors: ["sqlserver"]` also runs `CommonDataService.Database(server [,
   [CreateNavigationProperties]])` over the environment's TDS endpoint, signed in with Microsoft
@@ -634,6 +673,29 @@ way for both; where the rows go differs (*On a PBIX* below):
   "resourcegraph", query, scope?, subscriptions?, management_groups?, result_truncated?}` runs
   the query once and gives one item whose `m` is the call. Tested against a fake server only,
   never a real tenant ([formats/resource-graph.md](formats/resource-graph.md)).
+- **Azure Cost Management.** `allow_connectors: ["costmanagement"]` runs
+  `AzureCostManagement.Tables(scope, scopeValue, numberOfMonths [, [startDate, endDate]])` over
+  the Microsoft.Consumption REST API on Azure Resource Manager, with the Resource Graph token
+  (`source.sign_in` or `source.credentials {kind: "resourcegraph"}`) and settings: the scope
+  `Enrollment Number` or `Manually Input Scope` (a billing account or billing profile path),
+  the Navigator's tables by the scope's level, each read across its `nextLink` pages with the
+  date range where the call takes one. `source.navigate {kind: "costmanagement", scope,
+  scope_value, months, start_date?, end_date?}` lists the tables (`name`, `key`, `columns`, `m`)
+  without reading them. Usage details and Price sheets do not run yet. Tested against a fake
+  server only, never a real billing account
+  ([formats/cost-management.md](formats/cost-management.md)).
+- **Azure Synapse Analytics workspace.** `allow_connectors: ["synapse"]` runs
+  `Synapse.Contents(option?)` (no option field): the workspaces Azure Resource Manager lists in
+  every subscription, a workspace's SQL pools (`Built-in`, the serverless one, then the dedicated
+  pools with their `Status`; one that is not `Online` is named as such), a pool's databases, then
+  a database's tables read and folded as `Sql.Database` does. The listings send the Resource Graph
+  token (`source.sign_in` or `source.credentials {kind: "resourcegraph"}`), the pools the SQL
+  Server sign-in of the endpoint or of `sql.azuresynapse.net`. `source.navigate {kind:
+  "synapse_workspace", workspace?, pool?, database?}` lists one level: the workspaces, a
+  workspace's pools, the `Built-in` pool's databases (each with the `navigate` parameters that
+  open it; a paused pool with an `error` instead), or a database's tables with their `m`.
+  Tested against fake servers only, never a real tenant
+  ([formats/synapse-workspace.md](formats/synapse-workspace.md)).
 - **Active Directory.** `allow_connectors: ["activedirectory"]` runs
   `ActiveDirectory.Domains(forestRootDomainName)` over LDAP v3, LDAPS by default
   (`BICRAFT_ACTIVEDIRECTORY_SECURITY=starttls` for StartTLS): the forest's domains (`Name`,
@@ -738,6 +800,28 @@ way for both; where the rows go differs (*On a PBIX* below):
   {kind: "web", url, authentication: "bearer", token}`); `source.navigate {kind: "intune", url,
   max_history_days?}` lists the entity collections. Tested against a fake warehouse only
   ([formats/intune.md](formats/intune.md)).
+- **Cognite Data Fusion (OData).** `allow_connectors: ["odata"]` also runs
+  `Cognite.Contents(project [, environment])` over the OData client: a project name is read at
+  `<environment>/odata/<version>/projects/<project>` (`environment` default
+  `https://api.cognitedata.com`, one path segment after it the API version, else `v1`), a data
+  model URL as given; custom queries refused; Microsoft Entra ID only (`source.sign_in {kind:
+  "odata", url}` or a pasted token); `source.navigate {kind: "cognite", project, environment?}`
+  lists the entity sets. Tested against a fake CDF service only
+  ([formats/cognite.md](formats/cognite.md)).
+- **Power BI datamarts.** `allow_connectors: ["sqlserver"]` also runs `PowerBI.Datamarts(server)`
+  over the TDS client, a Microsoft Entra token only (`source.sign_in {kind: "sqlserver",
+  server}`): the endpoint's databases, then their tables; `source.navigate {kind: "datamarts",
+  server}` lists every database's tables with their queries. Tested against the fake TDS server
+  only ([formats/fabric.md](formats/fabric.md#power-bi-datamarts)).
+- **Microsoft Outlook Calendar.** `allow_connectors: ["odata"]` also runs
+  `MicrosoftGraphCalendar.Contents([HierarchicalNavigation, ColumnView])` over the OData
+  connector's client against Microsoft Graph: the calendars, then each one's events (or, with
+  `HierarchicalNavigation = false`, the user's events as one table), pages followed through
+  `@odata.nextLink`, a 429 or 503 retried after its `Retry-After` within bounds; Microsoft Entra ID
+  only (`source.sign_in {kind: "odata", url: "https://graph.microsoft.com/"}`, or a pasted token
+  through `source.credentials {kind: "web", url: "https://graph.microsoft.com/", authentication:
+  "bearer", token}`); `source.navigate {kind: "outlook_calendar", hierarchical?, column_view?}`
+  lists the calendars. Tested against a fake Graph only ([formats/outlook.md](formats/outlook.md)).
 - **IBM Informix.** `allow_connectors: ["informix"]` runs `Informix.Database(server, database [,
   [Query = …]])` over the Db2 connector's DRDA client, inside TLS on the server's DRDA port (the
   server text must name it), with the user id and password `source.credentials {kind:
@@ -1115,6 +1199,19 @@ is skipped by auto-recovery (`replay: Skip`); readers may run them, except `quer
   call's `timeout_ms` when lower), the steps read as many rows as the call. `model.refresh`
   appends it as the same lines of text after a failing import table's message, its steps read
   10 000 rows within 15 s (see *Refreshing data with BIcraft*).
+- **`visual.rows {page, visual, offset?, limit?}`** (2026-12-18, #35): a window of a visual's rows
+  past those the snapshot gives (`SnapshotLimits::data_rows_per_visual`, 1,000): its `data` as the
+  snapshot gives it (`columns`, `rows`, `total_rows`, `truncated`, `totals`, `cell_styles`, …),
+  its rows from `offset` (0 to 2,000,000,000, default 0) in the visual's order, at most `limit`
+  (1 to 1,000, default 1,000), with `data.offset`. It is evaluated as the snapshot evaluates the
+  visual, under the reader's state (slicer selections, cross-filters, View as): the whole result
+  is read and sorted and the rows before `offset` left out, so `total_rows`, `truncated` and a
+  table's `totals` are the whole result's in every window; an offset past the last row gives no
+  rows. A visual with visual calculations or "Show value as" answers `status: "unsupported"` past
+  offset 0 (they read the rows before the window). Each window is cached like the snapshot's
+  data. The app reads a table's rows with it as the reader scrolls past the first 1,000
+  (`crates/ui/src/visual_rows.rs`, [desktop.md](desktop.md#interactions)); read-only, allowed
+  under model roles (it reads the data through them, as the snapshot does).
 - **`visual.records {page, visual, point?, points?, measure?, limit?, sort?}`**: See records of a data point (the visual's
   right-click menu in the app). `point` is what the renderer's hit map gives a click, as
   `view.interact` `select` takes it (`[{c, v}]`); a mark that stands for several points (a
@@ -1326,8 +1423,16 @@ shape (`bicraft-cli describe model.get` lists every key):
   column's `group`. One undo step. `visual.group_points {page, visual, points?, point?, name?,
   group?, other?}` (Group data, the menu of a data point) groups the category values of the points
   selected in the visual (Ctrl+click), else of the point right-clicked, through `column.group`,
-  and puts the group column in the grouped column's place in the visual, in the same undo step.
-  Shapes: `docs/formats/groups.md`.
+  in the same undo step: it joins the group column the visual shows as a `GroupRef`, else it makes
+  a new one (`<column> (groups)`, `… 2`) and shows it as a `GroupRef`, in the legend of a chart
+  with none, else in the grouped column's place. As Desktop, it refuses tables, matrices, points
+  of two columns and true/false columns. Shapes: `docs/formats/groups.md`.
+- **Include and Exclude.** `visual.include` and `visual.exclude {page, visual, points?, point?}`
+  (a data point's menu) take the same points as `visual.group_points` and add one visual-level
+  filter card keeping only them (type `Include`) or leaving them out (type `Exclude`): an `In`
+  over the points' grouping columns, one row per point, so a point of several fields goes as a
+  whole. A visual keeps one card of each type: a further exclusion joins the Exclude card, a
+  further inclusion rewrites the Include card; the visual's point selection is cleared. One undo step each. Shape: `docs/formats/pbir.md`, "Include and Exclude".
 - **Quick measures.** Home › Quick measure and the Data pane's New quick measure (on a table, or
   on a field, which starts as the base value), as Desktop's Quick measures.
   `measure.quick {kind, params, table?, name?}` writes an ordinary measure from BIcraft's own DAX
@@ -1999,6 +2104,14 @@ What Home › Get data and Home › Enter data do in the app, as commands (`run_
   `["googleanalytics"]`. Needs the token `source.credentials {kind: "googleanalytics"}` holds (else
   `BICRAFT_GOOGLE_ANALYTICS_TOKEN`) and network access.
   [formats/google-analytics.md](formats/google-analytics.md).
+- **`source.navigate {kind: "smartsheet", region?, within?}`** (refused to readers): without
+  `within`, the workspaces (kind `Workspace`, each with the `within` that lists it), then every
+  sheet (`Sheets › name`) and every report (`Reports › name`) with its `m`; with `within` (the ids
+  from the root to a workspace or folder), that container's folders, sheets and reports. Each
+  sheet's or report's `m` is `SmartsheetGlobal.Contents(region)` then each level by `Id`. The
+  answer's `allow_connectors` is `["smartsheet"]`. Needs the token `source.credentials {kind:
+  "smartsheet"}` holds (else `BICRAFT_SMARTSHEET_TOKEN`) and network access.
+  [formats/smartsheet.md](formats/smartsheet.md).
 - **`source.navigate {path: "….pbids", connection?}`** (read): the Navigator of a Power BI data
   source file's connection (1-based, default 1), as Desktop opens one: a local file or folder is
   listed as above (with `pbids: {path, connection, connections, protocol}`); a database or a URL
@@ -2087,10 +2200,13 @@ commands take the query's M (`expression`, the editor's draft) or a query of the
 the model, as the editor's steps stay in the editor until Close & Apply.
 
 - **`query.list {}`** (read): the model's queries, `{queries: [{name, source: table|query,
-  expression, partition, partitions, hidden, group, parameter}], data_root}`.
+  expression, partition, partitions, description, hidden, group, parameter}], data_root}`, in
+  the editor's order: the model's `PBI_QueryOrder` annotation (`query.move`), then the queries
+  it does not list, in model order.
 - **`query.steps {name? | expression?, partition?}`** (read): the applied steps, the variables
   of the query's top-level `let` with their M as written (`steps: [{name, expression,
-  function}]`), the `in` expression (`result`) and the step it names (`result_step`). A query
+  function, description}]`; a step's `description` is the `//` lines right above its name, its
+  Properties), the `in` expression (`result`) and the step it names (`result_step`). A query
   that is not a `let` is one step `Source`; the first step added wraps it as
   `let Source = … in Source`.
 - **`query.preview {…, step}`**: the query as it is at that step (the steps up to it, then
@@ -2159,15 +2275,29 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   is text, a number,
   true/false, null, `{"date": "YYYY-MM-DD"}` or `{"datetime": "YYYY-MM-DDTHH:MM:SS"}`. The
   step that read `after` next (or the result) reads the new step.
-- **`query.edit_step {…, step, formula?, settings?, new_name?}`**: the formula bar (a leading
-  `=` is dropped), the step settings gear (`settings`: the `{kind, …}` of `query.apply_step`,
-  written anew over the step it read) or a rename; the references to a renamed step follow.
+- **`query.edit_step {…, step, formula?, settings?, new_name?, description?}`**: the formula bar
+  (a leading `=` is dropped), the step settings gear (`settings`: the `{kind, …}` of
+  `query.apply_step`, written anew over the step it read), a rename (the references to a renamed
+  step follow) or the step's Properties: `description` (text, or null to remove it) is written
+  as `//` lines right above the step's name, one per line, indented as the name (BIcraft's
+  reading of where Power Query keeps a step's description: a line comment before the step; not
+  compared with a file Desktop saved). A step moved takes its description with it.
   `query.steps` gives each step's `settings` when its M reads back as one of the transforms that
   ask values (filter rows, replace values, group by, merge, split, keep and remove rows, replace
   errors, index, merge columns, conditional column, the column operations with a value), else
   null; such a step is edited as M.
-- **`query.remove_step {…, step}`**: what read the step reads the step before it; the first step
-  goes only when no step reads it.
+- **`query.remove_step {…, step, until_end?}`**: what read the step reads the step before it; the
+  first step goes only when no step reads it. `until_end: true` (Delete until end) removes the
+  step and every step after it in one call: the step before becomes the result; refused on the
+  first step and while a step kept reads one removed.
+- **`query.move_step {…, step, to}`** (Move up, Move down): `to` is `up`, `down` or the place (0
+  the first), reached one place at a time. Where the step passed is the one the moved step reads,
+  the chain follows: the moved step reads what that step read, that step reads the moved one, and
+  what read the moved step next reads that step; steps that do not read each other just swap. A
+  move is refused, naming the steps, when a step would go before the step it reads (the step it
+  passes reads no step before it, or is the first). `query.steps` gives each step's `move_up` and
+  `move_down`, whether a move takes it there. Nothing in the model changes; returns
+  `query.steps`'s answer with `step`, the step moved.
 - **`query.apply {queries: [{name, expression}], data_root?, refresh?, groups?, moves?, loads?}`**
   (Close & Apply): writes
   the changed queries back in one undo step, all or nothing. A table loaded by one M partition is
@@ -2181,7 +2311,11 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   `moves: [{name, group}]`, `loads: [{name, load}]` (Enable load; a new query with `load:
   false` is written as a shared query) and `includes: [{name, include}]` (Include in report
   refresh, after the loads), as `query_group.*`, `query.set_group`, `query.set_load` and
-  `query.set_refresh` do; closing the editor without applying drops them.
+  `query.set_refresh` do; closing the editor without applying drops them. `descriptions:
+  [{name, description}]` (a query's Properties; null removes it) writes the table's or shared
+  query's description, as `table.set` and `expression.set` do, and `order: [name]` (the
+  queries list's order after Move up and Move down) is written last to `PBI_QueryOrder`, as
+  `query.move` writes it, the queries it does not name after, as they were.
   A table of several partitions, all M, gets the text in its first M partition and every
   partition is run (the first last, so its columns' order and types win): they must give the
   same columns, and `rows` is their sum. An incremental refresh range partition (`policyRange`)
@@ -2216,6 +2350,12 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   followed by its subgroups (those without the annotation after, in model order). One undo
   step; the app's editor holds it until Close & Apply (`groups: [{op: order, folder,
   position}]`).
+- **`query.move {name, to: up | down | place}`** (Move up, Move down of the queries list): the
+  query moves among the queries of its group (the queries in no group among themselves; `place`
+  0-based, past the end the last); the model's `PBI_QueryOrder` annotation (a JSON list of the
+  query names, which Desktop writes; added when the model has none) keeps the order, the
+  group's queries taking their new order in the places they held there. Refused at the ends.
+  One undo step; the app's editor holds it until Close & Apply (`order`).
 - **`query.set_load {name, load, data_root?}`** (Enable load): `load: false` turns a table of one
   M partition into a shared M query of the same name, text and group (the table goes; refused
   while it has measures, calculated columns, hierarchies or relationships, or DAX or the report
@@ -2230,9 +2370,30 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   undo step ([formats/data-sources.md](formats/data-sources.md), *Refresh scope*).
 - **`query.new {kind?: blank|duplicate|reference, of?, expression?, names?}`** (read): a new
   query for the editor's drafts, named as the editor names it (`Query1`; `Sales (2)` for a
-  duplicate or a reference of `Sales`), its M `let Source = "" in Source` (blank), the draft
-  (duplicate) or `let Source = Sales in Source` (reference). Nothing changes until
-  `query.apply` loads it.
+  duplicate or a reference of `Sales`), its M `let Source = "" in Source` (blank; with
+  `expression`, that text, checked as M: the editor's Paste), the draft (duplicate) or `let
+  Source = Sales in Source` (reference). Nothing changes until `query.apply` loads it.
+- **`query.extract_previous {…, step, new_name?, names?}`** (read; Extract previous): the steps
+  before `step` become a new query (`new_name`, default `Query1`, `Query2`…), its result the
+  step just before; the query then starts with a step `Source = <new query>` (the extracted
+  step's name when a step kept is named `Source`), `step` and the steps after it kept as written.
+  Refused on the first step and when a step kept reads an extracted step other than the one just
+  before. Returns `query.steps`'s answer with `extracted: {name, expression}`. The editor adds
+  the new query not loaded; nothing changes until `query.apply`.
+- **`query.convert_parameter {…, to: parameter | query}`** (read; Convert to parameter,
+  Convert to query): a query whose value is one literal (text, number, `true` or `false`,
+  `#date(…)`, `#datetime(…)`, `#datetimezone(…)`, `#time(…)` or `#duration(…)` of numbers),
+  alone or as a `let` of one step it returns, becomes `value meta [IsParameterQuery=true,
+  Type="…", IsParameterQueryRequired=true]` with the literal's type; `to: query` keeps a
+  parameter's value alone. Returns `query.steps`'s answer with `parameter`. The editor greys
+  Convert to parameter on a query that loads (a parameter is not loaded).
+- **`query.create_function {…, new_name?, names?, queries?}`** (read; Create function): a new
+  function query `(City as text, …) => <the query's M>`: each parameter the query reads (the
+  editor's drafts in `queries` first, then the model's), in the order it first reads it, becomes
+  the function's parameter of the same name, typed from its `Type` (`any` without one); a query
+  that reads none gives `() => …`. Refused on a parameter or a function. The query itself stays
+  as it is (Desktop also links the two queries; BIcraft does not). Returns `{name, expression,
+  of, parameters}`; the editor adds it not loaded.
 - **`query.rename {name, new_name, queries: [{name, expression}]}`** (read): a query renamed in
   the drafts; returns the drafts whose references follow. Nothing changes until
   `query.apply {renamed}`.

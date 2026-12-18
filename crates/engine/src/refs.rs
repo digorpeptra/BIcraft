@@ -248,6 +248,10 @@ pub(crate) fn field_text(f: &FieldRef) -> String {
             column,
             function,
         } => format!("{function}({})", dax_column(table, column)),
+        FieldRef::Other { raw } if bicraft_report::query::group_ref(raw).is_some() => {
+            let (table, column) = bicraft_report::query::group_ref(raw).unwrap_or_default();
+            dax_column(&table, &column)
+        }
         FieldRef::Other { .. } => match bicraft_report::query::visual_calc(f) {
             Some(c) => format!("visual calculation [{}]", c.name),
             None => match bicraft_report::query::sparkline(f) {
@@ -433,6 +437,8 @@ fn visit_at(
                 ("Column", SiteKind::Column),
                 ("Measure", SiteKind::Measure),
                 ("PropertyVariationSource", SiteKind::Column),
+                // Desktop's Group data field: its group column
+                ("GroupRef", SiteKind::Column),
             ] {
                 if let Some(Value::Object(inner)) = o.get_mut(key) {
                     field_site(inner, kind, scope, f);
@@ -541,10 +547,12 @@ fn find_refs_at(v: &Value, scope: &mut Vec<(String, String)>, depth: usize, f: &
             // document of the report for each viewer snapshot.
             let (mut from, mut column, mut measure, mut variation, mut entity, mut schema) =
                 (None, None, None, None, None, None);
+            let mut group = None;
             for (k, x) in o {
                 match k.as_str() {
                     "From" => from = Some(x),
                     "Column" => column = Some(x),
+                    "GroupRef" => group = Some(x),
                     "Measure" => measure = Some(x),
                     "PropertyVariationSource" => variation = Some(x),
                     "Entity" => entity = Some(x),
@@ -567,6 +575,7 @@ fn find_refs_at(v: &Value, scope: &mut Vec<(String, String)>, depth: usize, f: &
                 (column, SiteKind::Column),
                 (measure, SiteKind::Measure),
                 (variation, SiteKind::Column),
+                (group, SiteKind::Column),
             ] {
                 if let Some(Value::Object(inner)) = found
                     && let Some((entity, property, direct, extension)) = field_parts(inner, scope)

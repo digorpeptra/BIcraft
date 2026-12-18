@@ -4,8 +4,12 @@
 //! (`refresh::connectors`).
 //!
 //! `GoogleBigQuery.Database` names no server, so a session holds one token for every BigQuery
-//! call; without one it reads `BICRAFT_BIGQUERY_TOKEN`. The token is read when a source makes
-//! its first request. See docs/formats/bigquery.md.
+//! call; without one it reads `BICRAFT_BIGQUERY_TOKEN`. `GoogleBigQueryAad.Database` signs in
+//! with Microsoft Entra ID: its one source, `GoogleBigQueryAad`, takes the Entra access token
+//! `source.credentials {kind: bigquery, server: GoogleBigQueryAad, token}` stored, else the
+//! session's Entra sign-in `source.sign_in {kind: bigquery, scope}`, and the connector exchanges
+//! it for a Google token at Google's STS. Tokens are read when a source makes its first request.
+//! See docs/formats/bigquery.md.
 //!
 //! Role: connect connector
 
@@ -17,22 +21,32 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::params::{allow, opt_bool, opt_str};
 
-/// The session's BigQuery token, shared by its connectors.
+#[derive(Default)]
+struct Slots {
+    /// The Google access token of `GoogleBigQuery.Database`.
+    google: Option<Token>,
+    /// The Microsoft Entra access token of `GoogleBigQueryAad.Database`.
+    entra: Option<Token>,
+}
+
+/// The session's BigQuery tokens, shared by its connectors.
 #[derive(Clone, Default)]
-pub struct BigQueryCredentials(Arc<Mutex<Option<Token>>>);
+pub struct BigQueryCredentials(Arc<Mutex<Slots>>);
 
 impl std::fmt::Debug for BigQueryCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let said = |has: bool| if has { "a token" } else { "none" };
         write!(
             f,
-            "BigQueryCredentials({})",
-            if self.has() { "a token" } else { "none" }
+            "BigQueryCredentials(google: {}, entra: {})",
+            said(self.has()),
+            said(self.has_entra())
         )
     }
 }
 
 impl BigQueryCredentials {
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Token>> {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slots> {
         match self.0.lock() {
             Ok(m) => m,
             Err(p) => p.into_inner(),
@@ -40,20 +54,42 @@ impl BigQueryCredentials {
     }
 
     pub fn set(&self, t: Token) {
-        *self.slot() = Some(t);
+        self.slot().google = Some(t);
     }
 
     pub fn clear(&self) -> bool {
-        self.slot().take().is_some()
+        self.slot().google.take().is_some()
     }
 
     pub fn has(&self) -> bool {
-        self.slot().is_some()
+        self.slot().google.is_some()
+    }
+
+    /// Stores the Microsoft Entra access token of `GoogleBigQueryAad.Database`.
+    pub fn set_entra(&self, t: Token) {
+        self.slot().entra = Some(t);
+    }
+
+    pub fn clear_entra(&self) -> bool {
+        self.slot().entra.take().is_some()
+    }
+
+    pub fn has_entra(&self) -> bool {
+        self.slot().entra.is_some()
     }
 
     fn get(&self) -> Option<Token> {
-        self.slot().clone()
+        self.slot().google.clone()
     }
+
+    fn get_entra(&self) -> Option<Token> {
+        self.slot().entra.clone()
+    }
+}
+
+/// The name sign-ins, credentials and privacy levels key `GoogleBigQueryAad` by.
+pub(crate) fn aad_key() -> String {
+    bicraft_data::privacy::normalize("bigquery", bicraft_bigquery::SOURCE_AAD)
 }
 
 /// The session's token, else the environment's.
@@ -71,6 +107,25 @@ fn token(store: &BigQueryCredentials) -> Result<Token, String> {
         })
 }
 
+/// The Microsoft Entra token of `GoogleBigQueryAad.Database`: the session's, else its sign-in's.
+fn entra_token(store: &BigQueryCredentials, sign_ins: &crate::signin::SignIns) -> Result<Token, String> {
+    if let Some(t) = store.get_entra() {
+        return Ok(t);
+    }
+    match sign_ins.access_token("bigquery", &aad_key()) {
+        Some(t) => {
+            t.and_then(|t| Token::new(t.expose()).ok_or_else(|| "the sign-in gave an empty token".into()))
+        }
+        None => Err(format!(
+            "no Microsoft Entra token for Google BigQuery (Microsoft Entra ID): sign in with your organizational \
+             account (source.sign_in {{kind: bigquery, scope}}, the scope of the Entra application your Google \
+             workforce pool trusts) or enter an access token (source.credentials {{kind: bigquery, server: {}, \
+             token}}); tokens are kept in memory only, never stored",
+            bicraft_bigquery::SOURCE_AAD
+        )),
+    }
+}
+
 /// The connector of the session.
 pub(crate) fn connector(s: &Session) -> Result<Arc<BigQueryConnector>, String> {
     crate::sandbox::require_network(s, "the Google BigQuery connector")?;
@@ -79,28 +134,39 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<BigQueryConnector>, String> {
         None => Settings::from_env()?,
     };
     let store = s.bigquery_credentials.clone();
-    Ok(Arc::new(BigQueryConnector::new(
-        Arc::new(move || token(&store)),
-        settings,
-    )))
+    let entra = s.bigquery_credentials.clone();
+    let sign_ins = s.sign_ins.clone();
+    Ok(Arc::new(
+        BigQueryConnector::new(Arc::new(move || token(&store)), settings)
+            .with_entra(Arc::new(move || entra_token(&entra, &sign_ins))),
+    ))
 }
 
 /// `source.credentials {kind: bigquery, token?, clear?}` (`server`, when given, must be
-/// `GoogleBigQuery`: one BigQuery source per session).
+/// `GoogleBigQuery`: one BigQuery source per session), or `{kind: bigquery, server:
+/// GoogleBigQueryAad, token?, clear?}` (a Microsoft Entra access token).
 pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["kind", "server", "authentication", "token", "clear"])?;
-    if let Some(server) = opt_str(p, "server")?
-        && !server.trim().is_empty()
-        && !server.trim().eq_ignore_ascii_case(bicraft_bigquery::SOURCE)
-    {
+    let server = opt_str(p, "server")?.map(str::trim).unwrap_or("");
+    let entra = server.eq_ignore_ascii_case(bicraft_bigquery::SOURCE_AAD);
+    if !server.is_empty() && !entra && !server.eq_ignore_ascii_case(bicraft_bigquery::SOURCE) {
         return Err(format!(
-            "Google BigQuery has one source, `{}`; `server` names nothing else",
-            bicraft_bigquery::SOURCE
+            "Google BigQuery has two sources, `{}` and `{}` (Microsoft Entra ID); `server` names nothing else",
+            bicraft_bigquery::SOURCE,
+            bicraft_bigquery::SOURCE_AAD
         ));
     }
-    let source = bicraft_bigquery::SOURCE;
+    let source = if entra {
+        bicraft_bigquery::SOURCE_AAD
+    } else {
+        bicraft_bigquery::SOURCE
+    };
     if opt_bool(p, "clear")?.unwrap_or(false) {
-        let cleared = s.bigquery_credentials.clear();
+        let cleared = if entra {
+            s.bigquery_credentials.clear_entra()
+        } else {
+            s.bigquery_credentials.clear()
+        };
         return Ok(json!({"kind": "bigquery", "server": source, "stored": false, "cleared": cleared}));
     }
     match opt_str(p, "authentication")?
@@ -108,21 +174,38 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         .as_deref()
     {
         None | Some("token") | Some("organizational") => {}
+        Some("bearer") if entra => {}
         Some(other) => {
             return Err(format!(
-                "unknown `authentication` `{other}` for Google BigQuery (expected token: an OAuth access token)"
+                "unknown `authentication` `{other}` for Google BigQuery (expected token: {})",
+                if entra {
+                    "a Microsoft Entra access token"
+                } else {
+                    "an OAuth access token"
+                }
             ));
         }
     }
     let text = match p.get("token") {
         Some(Value::String(t)) => t.as_str(),
-        _ => return Err("`token` must be text (an OAuth access token)".into()),
+        _ => return Err("`token` must be text (an access token)".into()),
     };
-    // a token travels in an HTTP header: no line breaks or other control characters
+    // a token travels in an HTTP header or form: no line breaks or other control characters
     if text.len() > 8192 || text.chars().any(char::is_control) {
         return Err("`token` is longer than 8192 bytes or holds a control character".into());
     }
     let t = Token::new(text).ok_or("`token` is empty")?;
+    if entra {
+        s.bigquery_credentials.set_entra(t);
+        return Ok(json!({
+            "kind": "bigquery",
+            "server": source,
+            "authentication": "token",
+            "stored": true,
+            "note": "the Microsoft Entra token is exchanged for a Google token as given until it expires: bicraft \
+                     does not renew a token entered here (source.sign_in {kind: bigquery, scope} signs in and renews)",
+        }));
+    }
     s.bigquery_credentials.set(t);
     Ok(json!({"kind": "bigquery", "server": source, "authentication": "token", "stored": true}))
 }

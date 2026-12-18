@@ -254,6 +254,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
         let preview = PreviewLimits {
             rows_per_visual: limits.data_rows_per_visual,
             top_rows: false,
+            offset: 0,
             table_rows: preview::STORAGE_TABLE_ROWS,
             fallback_rows: limits.data_table_rows,
             budget: Duration::from_millis(limits.data_budget_ms),
@@ -1307,7 +1308,14 @@ fn page_json(
                 .get(&(p.display_name.as_str(), v.name.as_str()))
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let mut o = visual_json(v, found, limits, extras.ui, extras.captions.as_ref());
+            let mut o = visual_json(
+                v,
+                found,
+                limits,
+                extras.ui,
+                extras.captions.as_ref(),
+                extras.model,
+            );
             if let (Some(h), Some(o)) = (extras.hidden, o.as_object_mut()) {
                 o.insert("filters".into(), filter_cards(v.filter_config.as_ref(), Some(h)));
             }
@@ -1452,12 +1460,20 @@ fn visual_json(
     limits: &SnapshotLimits,
     ui: &UiLanguage,
     captions: Option<&crate::translations::Captions>,
+    model: Option<&SemanticModel>,
 ) -> Value {
     let pos = &v.position;
+    // a text column's Min and Max are named its first and last
+    let text = |t: &str, c: &str| {
+        model
+            .and_then(|m| m.table(t))
+            .and_then(|t| t.column(c))
+            .is_some_and(|c| c.data_type == bicraft_model::DataType::String)
+    };
     // Labels and the auto title name objects by their translated captions (M10.4).
     let translated = captions.and_then(|c| c.translate_visual(v));
     let titled = translated.as_ref().unwrap_or(v);
-    let labels = ui_lang::field_labels(ui, titled);
+    let labels = ui_lang::field_labels(ui, titled, &text);
     let hidden = crate::visual_calcs::hidden_fields(v);
     let refs = crate::visual_calcs::field_names(v);
     let formats = {
@@ -1501,6 +1517,21 @@ fn visual_json(
                 f["table"] = json!(t);
                 f["hierarchy"] = json!(h);
                 f["name"] = json!(l);
+            }
+            // Desktop's Group data shows its group as a `GroupRef`: the group column, which
+            // groups `grouped`
+            if let FieldRef::Other { raw } = &b.field
+                && let Some((t, c)) = bicraft_report::query::group_ref(raw)
+            {
+                f["kind"] = json!("column");
+                f["table"] = json!(t);
+                f["name"] = json!(c);
+                f["grouped"] = Value::Array(
+                    bicraft_report::query::group_ref_grouped(raw)
+                        .iter()
+                        .map(|(t, c)| json!(crate::edit::dax_column(t, c)))
+                        .collect(),
+                );
             }
             if let Some(c) = bicraft_report::query::visual_calc(&b.field) {
                 f["kind"] = json!("visual_calculation");
@@ -1556,7 +1587,7 @@ fn visual_json(
     // a hierarchical axis is titled by its displayed level ("Sales by Category", not "… and
     // Product")
     let auto_title = match preview::at_drill_level(titled) {
-        Some(d) => ui_lang::visual_auto_title(ui, &d, &ui_lang::field_labels(ui, &d)),
+        Some(d) => ui_lang::visual_auto_title(ui, &d, &ui_lang::field_labels(ui, &d, &text)),
         None => ui_lang::visual_auto_title(ui, titled, &labels),
     };
     o.insert("auto_title".into(), json!(auto_title));

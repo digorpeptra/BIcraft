@@ -1,0 +1,811 @@
+//! DuckDB's name for a result column written without `AS`: the expression printed back as DuckDB
+//! v1.5.6 prints it (operators in parentheses, `LIKE` as `~~`, keywords quoted, CASE and CAST
+//! spelled out), for the constructs whose printing its answers show; other expressions are
+//! refused by name (docs/formats/local-sql.md, *Names*).
+//!
+//! Role: format column sql
+
+use super::ast::{BinOp, Expr, TypeName};
+
+/// DuckDB v1.5.6's keywords (`duckdb_keywords()`, every category), sorted bytewise: a name that
+/// is one of them is printed in double quotes.
+const KEYWORDS: &[&str] = &[
+    "abort",
+    "absolute",
+    "access",
+    "action",
+    "add",
+    "admin",
+    "after",
+    "aggregate",
+    "all",
+    "also",
+    "alter",
+    "always",
+    "analyse",
+    "analyze",
+    "and",
+    "anti",
+    "any",
+    "array",
+    "as",
+    "asc",
+    "asof",
+    "assertion",
+    "assignment",
+    "asymmetric",
+    "at",
+    "attach",
+    "attribute",
+    "authorization",
+    "backward",
+    "before",
+    "begin",
+    "between",
+    "bigint",
+    "binary",
+    "bit",
+    "boolean",
+    "both",
+    "by",
+    "cache",
+    "call",
+    "called",
+    "cascade",
+    "cascaded",
+    "case",
+    "cast",
+    "catalog",
+    "centuries",
+    "century",
+    "chain",
+    "char",
+    "character",
+    "characteristics",
+    "check",
+    "checkpoint",
+    "class",
+    "close",
+    "cluster",
+    "coalesce",
+    "collate",
+    "collation",
+    "column",
+    "columns",
+    "comment",
+    "comments",
+    "commit",
+    "committed",
+    "compression",
+    "concurrently",
+    "configuration",
+    "conflict",
+    "connection",
+    "constraint",
+    "constraints",
+    "content",
+    "continue",
+    "conversion",
+    "copy",
+    "cost",
+    "create",
+    "cross",
+    "csv",
+    "cube",
+    "current",
+    "cursor",
+    "cycle",
+    "data",
+    "database",
+    "day",
+    "days",
+    "deallocate",
+    "dec",
+    "decade",
+    "decades",
+    "decimal",
+    "declare",
+    "default",
+    "defaults",
+    "deferrable",
+    "deferred",
+    "definer",
+    "delete",
+    "delimiter",
+    "delimiters",
+    "depends",
+    "desc",
+    "describe",
+    "detach",
+    "dictionary",
+    "disable",
+    "discard",
+    "distinct",
+    "do",
+    "document",
+    "domain",
+    "double",
+    "drop",
+    "each",
+    "else",
+    "enable",
+    "encoding",
+    "encrypted",
+    "end",
+    "enum",
+    "error",
+    "escape",
+    "event",
+    "except",
+    "exclude",
+    "excluding",
+    "exclusive",
+    "execute",
+    "exists",
+    "explain",
+    "export",
+    "export_state",
+    "extension",
+    "extensions",
+    "external",
+    "extract",
+    "false",
+    "family",
+    "fetch",
+    "filter",
+    "first",
+    "float",
+    "following",
+    "for",
+    "force",
+    "foreign",
+    "forward",
+    "freeze",
+    "from",
+    "full",
+    "function",
+    "functions",
+    "generated",
+    "glob",
+    "global",
+    "grant",
+    "granted",
+    "group",
+    "grouping",
+    "grouping_id",
+    "groups",
+    "handler",
+    "having",
+    "header",
+    "hold",
+    "hour",
+    "hours",
+    "identity",
+    "if",
+    "ignore",
+    "ilike",
+    "immediate",
+    "immutable",
+    "implicit",
+    "import",
+    "in",
+    "include",
+    "including",
+    "increment",
+    "index",
+    "indexes",
+    "inherit",
+    "inherits",
+    "initially",
+    "inline",
+    "inner",
+    "inout",
+    "input",
+    "insensitive",
+    "insert",
+    "install",
+    "instead",
+    "int",
+    "integer",
+    "intersect",
+    "interval",
+    "into",
+    "invoker",
+    "is",
+    "isnull",
+    "isolation",
+    "join",
+    "json",
+    "key",
+    "label",
+    "lambda",
+    "language",
+    "large",
+    "last",
+    "lateral",
+    "leading",
+    "leakproof",
+    "left",
+    "level",
+    "like",
+    "limit",
+    "listen",
+    "load",
+    "local",
+    "location",
+    "lock",
+    "locked",
+    "logged",
+    "macro",
+    "map",
+    "mapping",
+    "match",
+    "matched",
+    "materialized",
+    "maxvalue",
+    "merge",
+    "method",
+    "microsecond",
+    "microseconds",
+    "millennia",
+    "millennium",
+    "millisecond",
+    "milliseconds",
+    "minute",
+    "minutes",
+    "minvalue",
+    "mode",
+    "month",
+    "months",
+    "move",
+    "name",
+    "names",
+    "national",
+    "natural",
+    "nchar",
+    "new",
+    "next",
+    "no",
+    "none",
+    "not",
+    "nothing",
+    "notify",
+    "notnull",
+    "nowait",
+    "null",
+    "nullif",
+    "nulls",
+    "numeric",
+    "object",
+    "of",
+    "off",
+    "offset",
+    "oids",
+    "old",
+    "on",
+    "only",
+    "operator",
+    "option",
+    "options",
+    "or",
+    "order",
+    "ordinality",
+    "others",
+    "out",
+    "outer",
+    "over",
+    "overlaps",
+    "overlay",
+    "overriding",
+    "owned",
+    "owner",
+    "parallel",
+    "parser",
+    "partial",
+    "partition",
+    "partitioned",
+    "passing",
+    "password",
+    "percent",
+    "persistent",
+    "pivot",
+    "pivot_longer",
+    "pivot_wider",
+    "placing",
+    "plans",
+    "policy",
+    "position",
+    "positional",
+    "pragma",
+    "preceding",
+    "precision",
+    "prepare",
+    "prepared",
+    "preserve",
+    "primary",
+    "prior",
+    "privileges",
+    "procedural",
+    "procedure",
+    "program",
+    "publication",
+    "qualify",
+    "quarter",
+    "quarters",
+    "quote",
+    "range",
+    "read",
+    "real",
+    "reassign",
+    "recheck",
+    "recursive",
+    "ref",
+    "references",
+    "referencing",
+    "refresh",
+    "reindex",
+    "relative",
+    "release",
+    "rename",
+    "repeatable",
+    "replace",
+    "replica",
+    "reset",
+    "respect",
+    "restart",
+    "restrict",
+    "returning",
+    "returns",
+    "revoke",
+    "right",
+    "role",
+    "rollback",
+    "rollup",
+    "row",
+    "rows",
+    "rule",
+    "sample",
+    "savepoint",
+    "schema",
+    "schemas",
+    "scope",
+    "scroll",
+    "search",
+    "second",
+    "seconds",
+    "secret",
+    "security",
+    "select",
+    "semi",
+    "sequence",
+    "sequences",
+    "serializable",
+    "server",
+    "session",
+    "set",
+    "setof",
+    "sets",
+    "share",
+    "show",
+    "similar",
+    "simple",
+    "skip",
+    "smallint",
+    "snapshot",
+    "some",
+    "sorted",
+    "source",
+    "sql",
+    "stable",
+    "standalone",
+    "start",
+    "statement",
+    "statistics",
+    "stdin",
+    "stdout",
+    "storage",
+    "stored",
+    "strict",
+    "strip",
+    "struct",
+    "subscription",
+    "substring",
+    "summarize",
+    "symmetric",
+    "sysid",
+    "system",
+    "table",
+    "tables",
+    "tablesample",
+    "tablespace",
+    "target",
+    "temp",
+    "template",
+    "temporary",
+    "text",
+    "then",
+    "ties",
+    "time",
+    "timestamp",
+    "to",
+    "trailing",
+    "transaction",
+    "transform",
+    "treat",
+    "trigger",
+    "trim",
+    "true",
+    "truncate",
+    "trusted",
+    "try_cast",
+    "type",
+    "types",
+    "unbounded",
+    "uncommitted",
+    "unencrypted",
+    "union",
+    "unique",
+    "unknown",
+    "unlisten",
+    "unlogged",
+    "unpack",
+    "unpivot",
+    "until",
+    "update",
+    "use",
+    "user",
+    "using",
+    "vacuum",
+    "valid",
+    "validate",
+    "validator",
+    "value",
+    "values",
+    "varchar",
+    "variable",
+    "variadic",
+    "varying",
+    "verbose",
+    "version",
+    "view",
+    "views",
+    "virtual",
+    "volatile",
+    "week",
+    "weeks",
+    "when",
+    "where",
+    "whitespace",
+    "window",
+    "with",
+    "within",
+    "without",
+    "work",
+    "wrapper",
+    "write",
+    "xml",
+    "xmlattributes",
+    "xmlconcat",
+    "xmlelement",
+    "xmlexists",
+    "xmlforest",
+    "xmlnamespaces",
+    "xmlparse",
+    "xmlpi",
+    "xmlroot",
+    "xmlserialize",
+    "xmltable",
+    "year",
+    "years",
+    "yes",
+    "zone",
+];
+
+/// DuckDB's name for `e`, or the construct whose name BIcraft does not reproduce.
+pub(crate) fn duck_name(e: &Expr) -> Result<String, String> {
+    let mut out = String::new();
+    print(e, &mut out)?;
+    Ok(out)
+}
+
+/// A name as DuckDB prints it: bare when it is an ASCII identifier and no keyword, else quoted.
+fn ident(name: &str, out: &mut String) {
+    let mut chars = name.chars();
+    let plain = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && KEYWORDS
+            .binary_search(&name.to_ascii_lowercase().as_str())
+            .is_err();
+    if plain {
+        out.push_str(name);
+    } else {
+        out.push('"');
+        out.push_str(&name.replace('"', "\"\""));
+        out.push('"');
+    }
+}
+
+/// An integer literal's value as written without its leading zeros; `None` past HUGEINT's 38
+/// digits (DuckDB then reads a DOUBLE).
+fn integer(n: &str) -> Option<&str> {
+    let t = n.trim_start_matches('0');
+    match t.len() {
+        0 => Some("0"),
+        1..=38 => Some(t),
+        _ => None,
+    }
+}
+
+fn number(n: &str, negative: bool, out: &mut String) -> Result<(), String> {
+    let refused = || Err(format!("the number literal `{n}`"));
+    if !n.bytes().all(|b| b.is_ascii_digit() || b == b'.') || n.ends_with('.') {
+        return refused();
+    }
+    if !n.contains('.') {
+        let Some(v) = integer(n) else { return refused() };
+        if negative && v != "0" {
+            out.push('-');
+        }
+        out.push_str(v);
+        return Ok(());
+    }
+    // a DECIMAL literal: printed as written; a negated zero is not
+    let digits = n.bytes().filter(u8::is_ascii_digit).count();
+    if digits > 38 || (negative && !n.bytes().any(|b| (b'1'..=b'9').contains(&b))) {
+        return refused();
+    }
+    if negative {
+        out.push('-');
+    }
+    out.push_str(n);
+    Ok(())
+}
+
+/// A function's name as DuckDB prints it, for the functions BIcraft runs.
+fn function(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "lower" => "lower",
+        "lcase" => "lcase",
+        "upper" => "upper",
+        "ucase" => "ucase",
+        "length" => "length",
+        "len" => "len",
+        "char_length" => "char_length",
+        "character_length" => "character_length",
+        "substr" => "substr",
+        "substring" => "main.\"substring\"",
+        "abs" => "abs",
+        "round" => "round",
+        "coalesce" | "ifnull" => "COALESCE",
+        "nullif" => "\"nullif\"",
+        "sum" => "sum",
+        "avg" => "avg",
+        "min" => "min",
+        "max" => "max",
+        "count" => "count",
+        "trim" => "main.\"trim\"",
+        "ltrim" => "ltrim",
+        "rtrim" => "rtrim",
+        "replace" => "\"replace\"",
+        "strpos" => "strpos",
+        "instr" => "instr",
+        "concat" => "concat",
+        "sign" => "sign",
+        "floor" => "floor",
+        "ceil" => "ceil",
+        "ceiling" => "ceiling",
+        "greatest" => "greatest",
+        "least" => "least",
+        "date_trunc" => "date_trunc",
+        "strftime" => "strftime",
+        "year" => "\"year\"",
+        "month" => "\"month\"",
+        "day" => "\"day\"",
+        _ => return None,
+    })
+}
+
+/// A cast's type as DuckDB prints it, for the types BIcraft casts to.
+fn type_name(t: &TypeName, out: &mut String) -> Result<(), String> {
+    let name = match (t.name.as_str(), t.args.as_slice()) {
+        ("INTEGER" | "INT" | "INT4" | "SIGNED", []) => "INTEGER",
+        ("BIGINT" | "INT8" | "LONG", []) => "BIGINT",
+        ("SMALLINT" | "INT2" | "SHORT", []) => "SMALLINT",
+        ("TINYINT" | "INT1", []) => "\"TINYINT\"",
+        ("HUGEINT", []) => "\"HUGEINT\"",
+        ("DOUBLE" | "FLOAT8", []) => "\"DOUBLE\"",
+        ("VARCHAR" | "TEXT" | "STRING" | "BPCHAR", []) => "VARCHAR",
+        ("BOOLEAN" | "BOOL", []) => "BOOLEAN",
+        ("DATE", []) => "\"DATE\"",
+        ("DECIMAL" | "NUMERIC", []) => "DECIMAL",
+        ("DECIMAL" | "NUMERIC", [p]) => {
+            out.push_str(&format!("DECIMAL({p})"));
+            return Ok(());
+        }
+        ("DECIMAL" | "NUMERIC", [p, s]) => {
+            out.push_str(&format!("DECIMAL({p}, {s})"));
+            return Ok(());
+        }
+        _ => return Err(format!("CAST to {}", t.name)),
+    };
+    out.push_str(name);
+    Ok(())
+}
+
+fn list(items: &[Expr], out: &mut String) -> Result<(), String> {
+    for (i, x) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        print(x, out)?;
+    }
+    Ok(())
+}
+
+/// The operands of a chain of one operator (`a AND b AND c`), which DuckDB prints flat.
+fn chain<'e>(op: BinOp, e: &'e Expr, into: &mut Vec<&'e Expr>) {
+    match e {
+        Expr::Binary(o, l, r) if *o == op => {
+            chain(op, l, into);
+            chain(op, r, into);
+        }
+        _ => into.push(e),
+    }
+}
+
+fn print(e: &Expr, out: &mut String) -> Result<(), String> {
+    match e {
+        Expr::Null => out.push_str("NULL"),
+        Expr::Bool(b) => out.push_str(if *b {
+            "CAST('t' AS BOOLEAN)"
+        } else {
+            "CAST('f' AS BOOLEAN)"
+        }),
+        Expr::Number(n) => number(n, false, out)?,
+        Expr::Str(s) => {
+            out.push('\'');
+            out.push_str(&s.replace('\'', "''"));
+            out.push('\'');
+        }
+        Expr::Column { qualifier, name } => {
+            if let Some(q) = qualifier {
+                ident(q, out);
+                out.push('.');
+            }
+            ident(name, out);
+        }
+        Expr::Neg(x) => match &**x {
+            Expr::Number(n) => number(n, true, out)?,
+            Expr::Neg(_) | Expr::Pos(_) => return Err("a sign before a sign".into()),
+            x => {
+                out.push_str("-(");
+                print(x, out)?;
+                out.push(')');
+            }
+        },
+        Expr::Pos(x) => {
+            if matches!(&**x, Expr::Neg(_) | Expr::Pos(_)) {
+                return Err("a sign before a sign".into());
+            }
+            out.push_str("+(");
+            print(x, out)?;
+            out.push(')');
+        }
+        Expr::Not(x) => {
+            out.push_str("(NOT ");
+            print(x, out)?;
+            out.push(')');
+        }
+        Expr::Binary(op @ (BinOp::And | BinOp::Or), ..) => {
+            let mut parts = Vec::new();
+            chain(*op, e, &mut parts);
+            out.push('(');
+            for (i, p) in parts.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                    out.push_str(op.symbol());
+                    out.push(' ');
+                }
+                print(p, out)?;
+            }
+            out.push(')');
+        }
+        Expr::Binary(op, l, r) => {
+            out.push('(');
+            print(l, out)?;
+            out.push(' ');
+            out.push_str(match op {
+                BinOp::Ne => "!=",
+                op => op.symbol(),
+            });
+            out.push(' ');
+            print(r, out)?;
+            out.push(')');
+        }
+        Expr::IsNull { expr, not } => {
+            out.push('(');
+            print(expr, out)?;
+            out.push_str(if *not { " IS NOT NULL)" } else { " IS NULL)" });
+        }
+        Expr::InList {
+            expr,
+            list: items,
+            not,
+        } => {
+            out.push('(');
+            print(expr, out)?;
+            out.push_str(if *not { " NOT IN (" } else { " IN (" });
+            list(items, out)?;
+            out.push_str("))");
+        }
+        Expr::Between { expr, low, high, not } => {
+            out.push_str(if *not { "(NOT (" } else { "(" });
+            print(expr, out)?;
+            out.push_str(" BETWEEN ");
+            print(low, out)?;
+            out.push_str(" AND ");
+            print(high, out)?;
+            out.push_str(if *not { "))" } else { ")" });
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            insensitive,
+            not,
+        } => {
+            out.push('(');
+            print(expr, out)?;
+            out.push_str(match (not, insensitive) {
+                (false, false) => " ~~ ",
+                (true, false) => " !~~ ",
+                (false, true) => " ~~* ",
+                (true, true) => " !~~* ",
+            });
+            print(pattern, out)?;
+            out.push(')');
+        }
+        Expr::Case {
+            operand,
+            whens,
+            otherwise,
+        } => {
+            out.push_str("CASE ");
+            for (w, t) in whens {
+                out.push_str(" WHEN (");
+                match operand {
+                    Some(o) => print(&Expr::Binary(BinOp::Eq, o.clone(), Box::new(w.clone())), out)?,
+                    None => print(w, out)?,
+                }
+                out.push_str(") THEN (");
+                print(t, out)?;
+                out.push(')');
+            }
+            out.push_str(" ELSE ");
+            match otherwise {
+                Some(x) => print(x, out)?,
+                None => out.push_str("NULL"),
+            }
+            out.push_str(" END");
+        }
+        Expr::Cast(x, t) => {
+            out.push_str("CAST(");
+            print(x, out)?;
+            out.push_str(" AS ");
+            type_name(t, out)?;
+            out.push(')');
+        }
+        Expr::Func { over: Some(_), .. } => return Err("a window function".into()),
+        Expr::Func { name, star: true, .. } if name == "count" => out.push_str("count_star()"),
+        Expr::Func { name, args, star, .. } => {
+            let Some(f) = function(name).filter(|_| !star) else {
+                return Err(format!("the function {}()", name.to_ascii_uppercase()));
+            };
+            out.push_str(f);
+            out.push('(');
+            list(args, out)?;
+            out.push(')');
+        }
+        Expr::Subquery(_) | Expr::InQuery { .. } | Expr::Exists(_) => return Err("a subquery".into()),
+    }
+    Ok(())
+}

@@ -138,8 +138,9 @@ saved read back.
 - **Since 2026-11-23** `column.group` writes this annotation for a list group (items: the blank
   placeholder, one per group with its values as query literals — `'text'`, `1L`, `1D`, `1M`,
   `true`, `datetime'…'` — and Other when on; the source alias is the table name's first letter
-  in lower case, as Desktop's `s` for `Sales`). Only text values were seen in Desktop's file; the
-  other literal kinds follow the public `semanticQuery` literal forms. A group that lists a blank
+  in lower case, as Desktop's `s` for `Sales`). Text values were seen in this file; whole
+  numbers, decimals and dates were seen in Desktop 2.161.851.0's files on 2026-12-18 (see "Group
+  data"), in the forms BIcraft writes. A group that lists a blank
   holds it as an explicit member (BIcraft's form since 2026-11-27, below).
 - **A blank in a list group** (second session, same day): on a text column with a null row
   (the row loaded, its other columns binned), Desktop's Ungrouped values listed only the
@@ -202,5 +203,56 @@ Desktop drew and the PBIP files it saved were read.
   group still takes the column's place (BIcraft's own choice, not observed in Desktop).
   Desktop's field in the legend is a `GroupRef` (`{"GroupRef": {"Expression": {"SourceRef":
   {"Entity": "Sales"}}, "Property": <group column>, "GroupedColumns": [<the grouped column>]}}`);
-  BIcraft writes a plain `Column` of the group column, which Desktop also reads and draws (the
-  table visual of the synthetic report showed the group column that way).
+  BIcraft wrote a plain `Column` of the group column until 2026-12-18, which Desktop also reads
+  and draws, and now writes the `GroupRef` (next section).
+
+## Group data (2026-12-18, Power BI Desktop 2.161.851.0, Store edition)
+
+Black box: a PBIP BIcraft wrote (`Product`: Product, Category; `Sales`: Product, Region, a whole
+number Qty, a decimal Price, a date Day, a true/false Promo, Amount; `Sales[Product]` related to
+`Product[Product]`; column charts by Category, by Qty, by Day and by Promo, a chart by Region with
+Category in the legend, a table, a matrix) opened in Desktop's French UI; each step right-clicked
+a data point (after Ctrl+clicking the points when there were several) and picked Group data, then
+saved; the TMDL and `visual.json` Desktop saved were read. Recorded, with the labels in English,
+in `crates/engine/tests/desktop/group_data.json`.
+
+- **Where Desktop offers it.** The data point menu of a chart whose point is of one column (or
+  of one column and a group of it the chart shows as a `GroupRef`). It has no Group data on a
+  table's row, a matrix's row header or value, a chart's point of two columns (Region on the
+  axis and Category in the legend; Category and Product of one table), a chart whose legend shows
+  the group column as a plain `Column`, nor on a true/false column (whose Data pane menu has no
+  New group either).
+- **A new group column.** On a chart that shows no group of the column, Desktop adds a list
+  group column named `<column> (groups)` in the UI language, then `<column> (groups) 2` when the
+  name is taken (also when a group column of that column exists but is not in the chart). Its
+  one group holds the points' values in the order they were selected, named after them joined
+  with ` & `; it has the `(Blank)` placeholder and Other, the SWITCH, `GroupingMetadata` and
+  design state of the dialog's list groups, and `SummarizationSetBy = Automatic`. Desktop also
+  adds an annotation `__PBI_SemanticLinks` to the grouped column, a list of
+  `{"LinkTarget": {"TableName", "TableItemName": <group column>, "ObjectType": 4}, "LinkType":
+  "UsedInGroup"}` (BIcraft does not write it; Desktop reads groups without it).
+- **The chart.** The axis keeps the column, and the legend (`Series`) gets the group as a
+  `GroupRef` whose `GroupedColumns` lists the column; its `queryRef` is `Table.<group column>`,
+  as a column's.
+- **On a chart that shows a group of the column** (its `GroupRef` legend), Group data joins that
+  group column: one more group of the points' values (before Other), those values leaving the
+  groups that listed them (a group left empty goes: Books, alone in group `Books`, Ctrl+clicked
+  with Gear made `Books & Gear` and no `Books`); the chart is left as it is.
+- **On a chart by a group column** (the column on the axis): a new group of the group column,
+  `<group column> (groups)`, whose `GroupingMetadata` lists the group column: a group of groups.
+- **Literals.** A whole number column: `IN {1, 3}` in the DAX and `1L` in the design state; a
+  decimal (the Groups dialog's List on Price): `IN {1.5, 3.25}` and `1.5D`; a date:
+  `IN {DATE(2026, 1, 5), DATE(2026, 2, 10)}` and `datetime'2026-01-05T00:00:00'`. These are the
+  forms BIcraft writes. Desktop named the group of two dates with each date as a long date text
+  in the machine's time zone; BIcraft keeps its own day form (`2026-01-05 & 2026-02-10`), which
+  does not depend on the machine.
+
+**BIcraft since 2026-12-18.** `visual.group_points` follows these rules: it joins the group column
+the visual shows as a `GroupRef` of the points' column, else adds `<column> (groups)`, `… 2`, …;
+it shows a new group in an empty legend as a `GroupRef` (in the column's place elsewhere,
+BIcraft's own choice); it refuses tables, matrices, points of two columns and true/false columns,
+and the menu has no Group data on a table or a matrix. The snapshot lists a `GroupRef` field as
+its group column (`kind: column`, with `grouped`: the column it groups), and the viewer evaluates
+it as that column. `column.group` writes `SummarizationSetBy = Automatic`. `column.group` still
+makes list groups of true/false columns: BIcraft's own, which Desktop computes but offers no way to
+make or edit.

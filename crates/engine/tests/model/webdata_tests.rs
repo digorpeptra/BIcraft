@@ -187,6 +187,94 @@ fn odata_navigator_preview_load_and_pbix_round_trip() {
     assert!(parts.to_string().contains("OData.Feed("), "{parts}");
 }
 
+/// An entity set with navigation, complex, collection and duration properties loads from the
+/// Navigator with the columns it loaded before they were read (G69) and its durations, says
+/// which it left out, and refreshes without a navigation request; the editor's preview still
+/// shows them. The Navigator lists the service's tables, not its singleton and functions.
+#[test]
+fn odata_entity_set_with_navigation_loads_and_names_what_it_left_out() {
+    let srv = shop();
+    let mut s = session();
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"kind": "odata", "url": srv.url("/sales/")}),
+    );
+    let names: Vec<&str> = nav["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["name"].as_str())
+        .collect();
+    assert_eq!(names, ["Customers", "Orders"]);
+    let m = nav["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "Customers")
+        .and_then(|i| i["m"].as_str())
+        .unwrap()
+        .to_string();
+    // the editor's preview shows them, unread
+    let preview = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "limit": 3, "allow_connectors": ["odata"]}),
+    );
+    let cols: Vec<&str> = preview["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(
+        cols,
+        [
+            "ID", "Name", "Address", "Tags", "Visits", "Wait", "Orders", "Manager"
+        ]
+    );
+    let first = preview["rows"][0].to_string();
+    assert!(
+        first.contains("[Table]") && first.contains("[Record]") && first.contains("[List]"),
+        "{preview}"
+    );
+    let loaded = run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Customers", "m": m}], "allow_connectors": ["odata"]}),
+    );
+    let warnings = loaded["tables"][0]["warnings"].to_string();
+    for c in ["Address", "Tags", "Visits", "Orders", "Manager"] {
+        assert!(warnings.contains(c), "{loaded}");
+    }
+    // a duration column loads (as a decimal number of days)
+    assert!(!warnings.contains("Wait"), "{loaded}");
+    let dir = TempDir::new("engine-odata-nav");
+    run(
+        &mut s,
+        "file.save_as",
+        json!({"path": dir.join("sales.pbix"), "empty_tables": true}),
+    );
+    run(
+        &mut s,
+        "model.refresh",
+        json!({"tables": ["Customers"], "allow_connectors": ["odata"]}),
+    );
+    let rows = run(&mut s, "table.rows", json!({"table": "Customers"}));
+    let columns: Vec<&str> = rows["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(columns, ["ID", "Name", "Wait"]);
+    assert_eq!(rows["rows"].as_array().map(Vec::len), Some(3), "{rows}");
+    assert!(
+        srv.seen().iter().all(|r| !r.path().contains("Customers(")),
+        "no navigation request"
+    );
+}
+
 #[test]
 fn refusals() {
     let srv = shop();
@@ -390,6 +478,43 @@ fn dynamics_nav_navigator_needs_basic_then_lists_and_previews() {
     assert!(e.contains("Microsoft Entra"), "{e}");
 }
 
+/// Microsoft Outlook Calendar through source.navigate (`kind: outlook_calendar`): the flat view is
+/// one item, the call itself; listing the calendars is refused before any request without a
+/// Microsoft Entra token for Microsoft Graph; an unknown column view is refused by name.
+#[test]
+fn outlook_calendar_navigator_needs_a_sign_in() {
+    let mut s = session();
+    let flat = run(
+        &mut s,
+        "source.navigate",
+        json!({"kind": "outlook_calendar", "hierarchical": false, "column_view": "All"}),
+    );
+    assert_eq!(flat["allow_connectors"], json!(["odata"]));
+    assert_eq!(flat["source"], "https://graph.microsoft.com/");
+    let items = flat["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["name"], "Events");
+    let m = items[0]["m"].as_str().unwrap();
+    assert!(
+        m.contains("MicrosoftGraphCalendar.Contents([HierarchicalNavigation = false, ColumnView = \"All\"])"),
+        "{m}"
+    );
+    let e = s
+        .execute("source.navigate", &json!({"kind": "outlook_calendar"}))
+        .unwrap_err();
+    assert!(
+        e.contains("Microsoft Entra") && e.contains("graph.microsoft.com"),
+        "{e}"
+    );
+    let e = s
+        .execute(
+            "source.navigate",
+            &json!({"kind": "outlook_calendar", "column_view": "Some"}),
+        )
+        .unwrap_err();
+    assert!(e.contains("column_view"), "{e}");
+}
+
 /// The Intune Data Warehouse (v2) through source.navigate (`kind: intune`): refused before any
 /// request without a Microsoft Entra token, then the feed's entity collections, a preview read
 /// across pages, a load and Data source settings (the token never shown).
@@ -441,4 +566,114 @@ fn intune_navigator_needs_a_sign_in_then_lists_previews_and_loads() {
     let settings = run(&mut s, "source.settings", json!({})).to_string();
     assert!(settings.contains("IntuneV2.Contents"), "{settings}");
     assert!(!settings.contains(fake::INTUNE_TOKEN));
+}
+
+/// SIS-CC SDMX through source.navigate (`kind: sdmx`): a display format other than Learn's three
+/// is refused before any request, an SDMX-ML answer at Connect; a data query is one item named
+/// after its dataflow, whose `SDMX.Contents(url, option, language)` call previews in the language
+/// asked and loads.
+#[test]
+fn sdmx_navigator_gives_the_call_as_one_item_previews_and_loads() {
+    use bicraft_webdata::fake::sdmx::{DATA_PATH, XML_PATH, start_sdmx};
+    let srv = start_sdmx().unwrap();
+    let mut s = session();
+    let url = srv.url(DATA_PATH);
+    let e = s
+        .execute(
+            "source.navigate",
+            &json!({"kind": "sdmx", "url": url, "option": "Show everything"}),
+        )
+        .unwrap_err();
+    assert!(e.contains("Show codes only"), "{e}");
+    assert!(srv.seen().is_empty());
+    let e = s
+        .execute(
+            "source.navigate",
+            &json!({"kind": "sdmx", "url": srv.url(XML_PATH), "option": "Show codes only"}),
+        )
+        .unwrap_err();
+    assert!(e.contains("SDMX-CSV") || e.contains("DATAFLOW"), "{e}");
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"kind": "sdmx", "url": url, "option": "Show labels only", "language": "fr"}),
+    );
+    assert_eq!(nav["allow_connectors"], json!(["sdmx"]));
+    let items = nav["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["name"], "PRICES");
+    let m = items[0]["m"].as_str().unwrap().to_string();
+    assert!(
+        m.contains(&format!("SDMX.Contents(\"{url}\", \"Show labels only\", \"fr\")")),
+        "{m}"
+    );
+    let preview = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "limit": 10, "allow_connectors": ["sdmx"]}),
+    );
+    assert!(preview.to_string().contains("Fréquence"), "{preview}");
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "PRICES", "m": m}], "allow_connectors": ["sdmx"]}),
+    );
+    let folding = run(&mut s, "query.folding", json!({"name": "PRICES"}));
+    assert_eq!(folding["connectors"], json!(["sdmx"]));
+}
+
+/// Cognite Data Fusion (OData) through source.navigate (`kind: cognite`): refused before any
+/// request without a Microsoft Entra token, then the project service's entity sets at the URL
+/// built from the project and the CDF API URL, a preview read across pages and a load run by the
+/// OData connector (the token never shown).
+#[test]
+fn cognite_navigator_needs_a_sign_in_then_lists_previews_and_loads() {
+    let srv = fake::start_cognite().unwrap();
+    let mut s = session();
+    let environment = srv.url("/20230821");
+    let params = json!({"kind": "cognite", "project": fake::COGNITE_PROJECT, "environment": environment});
+    let e = s.execute("source.navigate", &params).unwrap_err();
+    assert!(e.contains("Microsoft Entra"), "{e}");
+    let e = s
+        .execute(
+            "source.navigate",
+            &json!({"kind": "cognite", "project": "publicdata?$filter=Id eq 1", "environment": environment}),
+        )
+        .unwrap_err();
+    assert!(e.contains("custom OData queries"), "{e}");
+    assert!(srv.seen().is_empty());
+    run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "web", "url": srv.url("/odata"), "authentication": "organizational", "token": fake::COGNITE_TOKEN}),
+    );
+    let nav = run(&mut s, "source.navigate", params);
+    assert_eq!(nav["kind"], "cognite");
+    assert_eq!(nav["allow_connectors"], json!(["odata"]));
+    let items = nav["items"].as_array().unwrap();
+    let names: Vec<&str> = items.iter().filter_map(|i| i["name"].as_str()).collect();
+    assert_eq!(names, ["Assets", "Events"]);
+    let m = items[0]["m"].as_str().unwrap().to_string();
+    assert!(m.contains("Cognite.Contents("), "{m}");
+    let preview = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "limit": 10, "allow_connectors": ["odata"]}),
+    );
+    assert!(preview.to_string().contains("Pump 2"), "{preview}");
+    assert!(
+        srv.seen()
+            .iter()
+            .all(|r| r.path().starts_with("/odata/20230821/projects/publicdata")),
+        "the version segment of the CDF API URL is the service's"
+    );
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Assets", "m": m}], "allow_connectors": ["odata"]}),
+    );
+    let folding = run(&mut s, "query.folding", json!({"name": "Assets"}));
+    assert_eq!(folding["connectors"], json!(["odata"]));
+    let settings = run(&mut s, "source.settings", json!({})).to_string();
+    assert!(!settings.contains(fake::COGNITE_TOKEN));
 }

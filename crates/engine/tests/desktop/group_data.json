@@ -1,0 +1,2461 @@
+{
+ "source": "Power BI Desktop 2.161.851.0 (Microsoft Store, French UI), 2026-12-18: our synthetic report (`model`, `visuals`) built by bicraft-cli as a PBIP, opened in Desktop; each step right-clicks a data point (after Ctrl+clicking points when there are several) and picks Group data, Include or Exclude, or uses the Groups dialog, then saves; the project Desktop saved is read. `columns`: the group columns the step added or changed, as Desktop saved them (DAX with whitespace collapsed, the GroupingMetadata extended property, the GroupingDesignState and SummarizationSetBy annotations); `fields`: the visual's fields after the step; `cards`: its Include and Exclude cards; `shown`: the grouping values of the points the visual drew afterwards; `offered: false`: the point's menu had no Group data. Desktop's labels in its UI language are written here in English: (groups), (Blank), Other; `<dates>` stands for the name Desktop gave a group of two dates (each date as a long date text in the machine's time zone). Steps are cumulative, in the order they were played (`t…` steps changed nothing). Our own observation; no Desktop file is kept. docs/formats/groups.md \"Group data\", docs/formats/pbir.md \"Include and Exclude\".",
+ "model": {
+  "tables": {
+   "Product": {
+    "columns": [
+     [
+      "Product",
+      "string"
+     ],
+     [
+      "Category",
+      "string"
+     ]
+    ],
+    "rows": [
+     [
+      "Alpha",
+      "Toys"
+     ],
+     [
+      "Beta",
+      "Toys"
+     ],
+     [
+      "Gamma",
+      "Gear"
+     ],
+     [
+      "Delta",
+      "Gear"
+     ],
+     [
+      "Eps",
+      "Books"
+     ]
+    ]
+   },
+   "Sales": {
+    "columns": [
+     [
+      "Product",
+      "string"
+     ],
+     [
+      "Region",
+      "string"
+     ],
+     [
+      "Qty",
+      "int64"
+     ],
+     [
+      "Price",
+      "double"
+     ],
+     [
+      "Day",
+      "dateTime"
+     ],
+     [
+      "Promo",
+      "boolean"
+     ],
+     [
+      "Amount",
+      "int64"
+     ]
+    ],
+    "rows": [
+     [
+      "Alpha",
+      "North",
+      1,
+      1.5,
+      "2026-01-05",
+      true,
+      10
+     ],
+     [
+      "Beta",
+      "North",
+      2,
+      2.5,
+      "2026-01-05",
+      false,
+      20
+     ],
+     [
+      "Gamma",
+      "South",
+      3,
+      1.5,
+      "2026-02-10",
+      true,
+      30
+     ],
+     [
+      "Delta",
+      "South",
+      1,
+      3.25,
+      "2026-02-10",
+      false,
+      40
+     ],
+     [
+      "Eps",
+      "North",
+      2,
+      2.5,
+      "2026-03-15",
+      true,
+      50
+     ],
+     [
+      "Alpha",
+      "South",
+      3,
+      3.25,
+      "2026-03-15",
+      false,
+      60
+     ],
+     [
+      "Beta",
+      "South",
+      1,
+      1.5,
+      "2026-01-05",
+      true,
+      70
+     ],
+     [
+      "Gamma",
+      "North",
+      2,
+      2.5,
+      "2026-02-10",
+      false,
+      80
+     ],
+     [
+      "Delta",
+      "North",
+      3,
+      1.5,
+      "2026-03-15",
+      true,
+      90
+     ],
+     [
+      "Eps",
+      "South",
+      1,
+      3.25,
+      "2026-01-05",
+      false,
+      100
+     ]
+    ]
+   }
+  },
+  "relationship": [
+   "Sales[Product]",
+   "Product[Product]"
+  ],
+  "measure": {
+   "table": "Sales",
+   "name": "Total",
+   "expression": "SUM(Sales[Amount])"
+  }
+ },
+ "visuals": {
+  "col": {
+   "type": "clusteredColumnChart",
+   "fields": [
+    [
+     "Category",
+     "Product[Category]"
+    ],
+    [
+     "Y",
+     "[Total]"
+    ]
+   ]
+  },
+  "leg": {
+   "type": "clusteredColumnChart",
+   "fields": [
+    [
+     "Category",
+     "Sales[Region]"
+    ],
+    [
+     "Series",
+     "Product[Category]"
+    ],
+    [
+     "Y",
+     "[Total]"
+    ]
+   ]
+  },
+  "tbl": {
+   "type": "tableEx",
+   "fields": [
+    [
+     "Values",
+     "Product[Category]"
+    ],
+    [
+     "Values",
+     "Product[Product]"
+    ],
+    [
+     "Values",
+     "[Total]"
+    ]
+   ]
+  },
+  "mtx": {
+   "type": "pivotTable",
+   "fields": [
+    [
+     "Rows",
+     "Product[Category]"
+    ],
+    [
+     "Columns",
+     "Sales[Region]"
+    ],
+    [
+     "Values",
+     "[Total]"
+    ]
+   ]
+  },
+  "qty": {
+   "type": "clusteredColumnChart",
+   "fields": [
+    [
+     "Category",
+     "Sales[Qty]"
+    ],
+    [
+     "Y",
+     "[Total]"
+    ]
+   ]
+  },
+  "day": {
+   "type": "clusteredColumnChart",
+   "fields": [
+    [
+     "Category",
+     "Sales[Day]"
+    ],
+    [
+     "Y",
+     "[Total]"
+    ]
+   ]
+  },
+  "promo": {
+   "type": "clusteredColumnChart",
+   "fields": [
+    [
+     "Category",
+     "Sales[Promo]"
+    ],
+    [
+     "Y",
+     "[Total]"
+    ]
+   ]
+  },
+  "tbl2": {
+   "type": "tableEx",
+   "fields": [
+    [
+     "Values",
+     "Sales[Qty]"
+    ],
+    [
+     "Values",
+     "Sales[Price]"
+    ],
+    [
+     "Values",
+     "Sales[Day]"
+    ],
+    [
+     "Values",
+     "Sales[Promo]"
+    ],
+    [
+     "Values",
+     "[Total]"
+    ]
+   ]
+  },
+  "c2": {
+   "type": "clusteredColumnChart",
+   "fields": [
+    [
+     "Category",
+     "Product[Category]"
+    ],
+    [
+     "Y",
+     "[Total]"
+    ]
+   ],
+   "added_before": "t7"
+  },
+  "c3": {
+   "type": "clusteredColumnChart",
+   "fields": [
+    [
+     "Category",
+     "Product[Category (groups)]"
+    ],
+    [
+     "Y",
+     "[Total]"
+    ]
+   ],
+   "added_before": "t7"
+  },
+  "c4": {
+   "type": "clusteredColumnChart",
+   "fields": [
+    [
+     "Category",
+     "Product[Category]"
+    ],
+    [
+     "Series",
+     "Product[Category (groups)]"
+    ],
+    [
+     "Y",
+     "[Total]"
+    ]
+   ],
+   "added_before": "t7"
+  },
+  "c5": {
+   "type": "clusteredColumnChart",
+   "fields": [
+    [
+     "Category",
+     "Product[Category]"
+    ],
+    [
+     "Series",
+     "Product[Product]"
+    ],
+    [
+     "Y",
+     "[Total]"
+    ]
+   ],
+   "added_before": "t7"
+  }
+ },
+ "steps": [
+  {
+   "id": "g1",
+   "visual": "col",
+   "action": "group_points",
+   "note": "one column of a chart by Category with no legend: a new group column, shown in the legend as a GroupRef",
+   "points": [
+    {
+     "Product[Category]": "Books"
+    }
+   ],
+   "offered": true,
+   "columns": {
+    "Category (groups)": {
+     "table": "Product",
+     "expression": "SWITCH( TRUE, ISBLANK('Product'[Category]), \"(Blank)\", 'Product'[Category] IN {\"Books\"}, \"Books\", \"Other\" )",
+     "GroupingMetadata": {
+      "version": 0,
+      "groupedColumns": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Entity": "Product"
+          }
+         },
+         "Property": "Category"
+        }
+       }
+      ]
+     },
+     "GroupingDesignState": {
+      "Version": 0,
+      "Sources": [
+       {
+        "Name": "p",
+        "Entity": "Product"
+       }
+      ],
+      "GroupedColumns": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Source": "p"
+          }
+         },
+         "Property": "Category"
+        }
+       }
+      ],
+      "GroupItems": [
+       {
+        "DisplayName": "(Blank)",
+        "BlankDefaultPlaceholder": true
+       },
+       {
+        "DisplayName": "Books",
+        "Expression": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "p"
+              }
+             },
+             "Property": "Category"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "'Books'"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       },
+       {
+        "DisplayName": "Other"
+       }
+      ]
+     },
+     "SummarizationSetBy": "Automatic"
+    }
+   },
+   "fields": {
+    "Category": [
+     {
+      "Column": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Product"
+        }
+       },
+       "Property": "Category"
+      }
+     }
+    ],
+    "Series": [
+     {
+      "GroupRef": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Product"
+        }
+       },
+       "Property": "Category (groups)",
+       "GroupedColumns": [
+        {
+         "Column": {
+          "Expression": {
+           "SourceRef": {
+            "Entity": "Product"
+           }
+          },
+          "Property": "Category"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    "Y": [
+     {
+      "Measure": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Sales"
+        }
+       },
+       "Property": "Total"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "g2",
+   "visual": "col",
+   "action": "group_points",
+   "note": "two columns Ctrl+clicked on the chart that shows the group in its legend: the group joins that group column, the visual is unchanged",
+   "points": [
+    {
+     "Product[Category]": "Gear",
+     "Product[Category (groups)]": "Other"
+    },
+    {
+     "Product[Category]": "Toys",
+     "Product[Category (groups)]": "Other"
+    }
+   ],
+   "offered": true,
+   "columns": {
+    "Category (groups)": {
+     "table": "Product",
+     "expression": "SWITCH( TRUE, ISBLANK('Product'[Category]), \"(Blank)\", 'Product'[Category] IN {\"Books\"}, \"Books\", 'Product'[Category] IN {\"Gear\", \"Toys\"}, \"Gear & Toys\", \"Other\" )",
+     "GroupingMetadata": {
+      "version": 0,
+      "groupedColumns": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Entity": "Product"
+          }
+         },
+         "Property": "Category"
+        }
+       }
+      ]
+     },
+     "GroupingDesignState": {
+      "Version": 0,
+      "Sources": [
+       {
+        "Name": "p",
+        "Entity": "Product"
+       }
+      ],
+      "GroupedColumns": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Source": "p"
+          }
+         },
+         "Property": "Category"
+        }
+       }
+      ],
+      "GroupItems": [
+       {
+        "DisplayName": "(Blank)",
+        "BlankDefaultPlaceholder": true
+       },
+       {
+        "DisplayName": "Books",
+        "Expression": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "p"
+              }
+             },
+             "Property": "Category"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "'Books'"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       },
+       {
+        "DisplayName": "Gear & Toys",
+        "Expression": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "p"
+              }
+             },
+             "Property": "Category"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "'Gear'"
+             }
+            }
+           ],
+           [
+            {
+             "Literal": {
+              "Value": "'Toys'"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       },
+       {
+        "DisplayName": "Other"
+       }
+      ]
+     },
+     "SummarizationSetBy": "Automatic"
+    }
+   },
+   "fields": {
+    "Category": [
+     {
+      "Column": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Product"
+        }
+       },
+       "Property": "Category"
+      }
+     }
+    ],
+    "Series": [
+     {
+      "GroupRef": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Product"
+        }
+       },
+       "Property": "Category (groups)",
+       "GroupedColumns": [
+        {
+         "Column": {
+          "Expression": {
+           "SourceRef": {
+            "Entity": "Product"
+           }
+          },
+          "Property": "Category"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    "Y": [
+     {
+      "Measure": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Sales"
+        }
+       },
+       "Property": "Total"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "t1",
+   "visual": "tbl",
+   "action": "group_points",
+   "note": "two table rows Ctrl+clicked: the menu has no Group data",
+   "points": [
+    {
+     "Product[Category]": "Gear",
+     "Product[Product]": "Delta"
+    },
+    {
+     "Product[Category]": "Toys",
+     "Product[Product]": "Alpha"
+    }
+   ],
+   "offered": false
+  },
+  {
+   "id": "t2",
+   "visual": "mtx",
+   "action": "group_points",
+   "note": "a matrix's row header: no Group data",
+   "points": [
+    {
+     "Product[Category]": "Gear"
+    }
+   ],
+   "offered": false
+  },
+  {
+   "id": "t3",
+   "visual": "mtx",
+   "action": "group_points",
+   "note": "a matrix's value: no Group data",
+   "points": [
+    {
+     "Product[Category]": "Gear",
+     "Sales[Region]": "North"
+    }
+   ],
+   "offered": false
+  },
+  {
+   "id": "t4",
+   "visual": "leg",
+   "action": "group_points",
+   "note": "a column of a chart with Region on the axis and Category in the legend (two columns, two tables): no Group data",
+   "points": [
+    {
+     "Sales[Region]": "North",
+     "Product[Category]": "Gear"
+    }
+   ],
+   "offered": false
+  },
+  {
+   "id": "g3",
+   "visual": "qty",
+   "action": "group_points",
+   "note": "two columns of a chart by a whole number",
+   "points": [
+    {
+     "Sales[Qty]": 1
+    },
+    {
+     "Sales[Qty]": 3
+    }
+   ],
+   "offered": true,
+   "columns": {
+    "Qty (groups)": {
+     "table": "Sales",
+     "expression": "SWITCH(TRUE, ISBLANK('Sales'[Qty]), \"(Blank)\", 'Sales'[Qty] IN {1, 3}, \"1 & 3\", \"Other\")",
+     "GroupingMetadata": {
+      "version": 0,
+      "groupedColumns": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Entity": "Sales"
+          }
+         },
+         "Property": "Qty"
+        }
+       }
+      ]
+     },
+     "GroupingDesignState": {
+      "Version": 0,
+      "Sources": [
+       {
+        "Name": "s",
+        "Entity": "Sales"
+       }
+      ],
+      "GroupedColumns": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Source": "s"
+          }
+         },
+         "Property": "Qty"
+        }
+       }
+      ],
+      "GroupItems": [
+       {
+        "DisplayName": "(Blank)",
+        "BlankDefaultPlaceholder": true
+       },
+       {
+        "DisplayName": "1 & 3",
+        "Expression": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "s"
+              }
+             },
+             "Property": "Qty"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "1L"
+             }
+            }
+           ],
+           [
+            {
+             "Literal": {
+              "Value": "3L"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       },
+       {
+        "DisplayName": "Other"
+       }
+      ]
+     },
+     "SummarizationSetBy": "Automatic"
+    }
+   },
+   "fields": {
+    "Category": [
+     {
+      "Column": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Sales"
+        }
+       },
+       "Property": "Qty"
+      }
+     }
+    ],
+    "Series": [
+     {
+      "GroupRef": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Sales"
+        }
+       },
+       "Property": "Qty (groups)",
+       "GroupedColumns": [
+        {
+         "Column": {
+          "Expression": {
+           "SourceRef": {
+            "Entity": "Sales"
+           }
+          },
+          "Property": "Qty"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    "Y": [
+     {
+      "Measure": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Sales"
+        }
+       },
+       "Property": "Total"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "g4",
+   "visual": "day",
+   "action": "group_points",
+   "note": "two columns of a chart by a date",
+   "points": [
+    {
+     "Sales[Day]": "2026-01-05T00:00:00"
+    },
+    {
+     "Sales[Day]": "2026-02-10T00:00:00"
+    }
+   ],
+   "offered": true,
+   "columns": {
+    "Day (groups)": {
+     "table": "Sales",
+     "expression": "SWITCH( TRUE, ISBLANK('Sales'[Day]), \"(Blank)\", 'Sales'[Day] IN {DATE(2026, 1, 5), DATE(2026, 2, 10)}, \"<dates>\", \"Other\" )",
+     "GroupingMetadata": {
+      "version": 0,
+      "groupedColumns": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Entity": "Sales"
+          }
+         },
+         "Property": "Day"
+        }
+       }
+      ]
+     },
+     "GroupingDesignState": {
+      "Version": 0,
+      "Sources": [
+       {
+        "Name": "s",
+        "Entity": "Sales"
+       }
+      ],
+      "GroupedColumns": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Source": "s"
+          }
+         },
+         "Property": "Day"
+        }
+       }
+      ],
+      "GroupItems": [
+       {
+        "DisplayName": "(Blank)",
+        "BlankDefaultPlaceholder": true
+       },
+       {
+        "DisplayName": "<dates>",
+        "Expression": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "s"
+              }
+             },
+             "Property": "Day"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "datetime'2026-01-05T00:00:00'"
+             }
+            }
+           ],
+           [
+            {
+             "Literal": {
+              "Value": "datetime'2026-02-10T00:00:00'"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       },
+       {
+        "DisplayName": "Other"
+       }
+      ]
+     },
+     "SummarizationSetBy": "Automatic"
+    }
+   },
+   "fields": {
+    "Category": [
+     {
+      "Column": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Sales"
+        }
+       },
+       "Property": "Day"
+      }
+     }
+    ],
+    "Series": [
+     {
+      "GroupRef": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Sales"
+        }
+       },
+       "Property": "Day (groups)",
+       "GroupedColumns": [
+        {
+         "Column": {
+          "Expression": {
+           "SourceRef": {
+            "Entity": "Sales"
+           }
+          },
+          "Property": "Day"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    "Y": [
+     {
+      "Measure": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Sales"
+        }
+       },
+       "Property": "Total"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "t5",
+   "visual": "promo",
+   "action": "group_points",
+   "note": "a column of a chart by a true/false column: no Group data (nor New group on that column in the Data pane)",
+   "points": [
+    {
+     "Sales[Promo]": true
+    }
+   ],
+   "offered": false
+  },
+  {
+   "id": "d1",
+   "action": "column.group",
+   "note": "the Groups dialog's List on a decimal column (New group on Price, 1.5 and 3.25 grouped)",
+   "params": {
+    "table": "Sales",
+    "column": "Price",
+    "name": "Price (groups)",
+    "kind": "list",
+    "other": true,
+    "groups": [
+     {
+      "name": "1.5 & 3.25",
+      "values": [
+       1.5,
+       3.25
+      ]
+     }
+    ]
+   },
+   "columns": {
+    "Price (groups)": {
+     "table": "Sales",
+     "expression": "SWITCH( TRUE, ISBLANK('Sales'[Price]), \"(Blank)\", 'Sales'[Price] IN {1.5, 3.25}, \"1.5 & 3.25\", \"Other\" )",
+     "GroupingMetadata": {
+      "version": 0,
+      "groupedColumns": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Entity": "Sales"
+          }
+         },
+         "Property": "Price"
+        }
+       }
+      ]
+     },
+     "GroupingDesignState": {
+      "Version": 0,
+      "Sources": [
+       {
+        "Name": "s",
+        "Entity": "Sales"
+       }
+      ],
+      "GroupedColumns": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Source": "s"
+          }
+         },
+         "Property": "Price"
+        }
+       }
+      ],
+      "GroupItems": [
+       {
+        "DisplayName": "(Blank)",
+        "BlankDefaultPlaceholder": true
+       },
+       {
+        "DisplayName": "1.5 & 3.25",
+        "Expression": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "s"
+              }
+             },
+             "Property": "Price"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "1.5D"
+             }
+            }
+           ],
+           [
+            {
+             "Literal": {
+              "Value": "3.25D"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       },
+       {
+        "DisplayName": "Other"
+       }
+      ]
+     },
+     "SummarizationSetBy": "Automatic"
+    }
+   }
+  },
+  {
+   "id": "e1",
+   "visual": "promo",
+   "action": "exclude",
+   "note": "a column of a chart by a true/false column",
+   "points": [
+    {
+     "Sales[Promo]": true
+    }
+   ],
+   "cards": [
+    {
+     "name": "dc9766245a7c19182591",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Promo"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "true"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    }
+   ],
+   "shown": [
+    [
+     false
+    ]
+   ]
+  },
+  {
+   "id": "e2",
+   "visual": "tbl2",
+   "action": "exclude",
+   "note": "a table row of a whole number, a decimal, a date and a true/false value",
+   "points": [
+    {
+     "Sales[Qty]": 1,
+     "Sales[Price]": 3.25,
+     "Sales[Day]": "2026-01-05T00:00:00",
+     "Sales[Promo]": false
+    }
+   ],
+   "cards": [
+    {
+     "name": "acad6c99cbdcbab8c645",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Qty"
+              }
+             },
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Price"
+              }
+             },
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Day"
+              }
+             },
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Promo"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "1L"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "3.25D"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "datetime'2026-01-05T00:00:00'"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "false"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    }
+   ]
+  },
+  {
+   "id": "e3",
+   "visual": "qty",
+   "action": "exclude",
+   "note": "a column of the chart by Qty whose legend shows its group (GroupRef)",
+   "points": [
+    {
+     "Sales[Qty]": 1,
+     "Sales[Qty (groups)]": "1 & 3"
+    }
+   ],
+   "cards": [
+    {
+     "name": "d087296014d63c006773",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Qty"
+              }
+             },
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Qty (groups)"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "1L"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "'1 & 3'"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    }
+   ],
+   "shown": [
+    [
+     2,
+     "Other"
+    ],
+    [
+     3,
+     "1 & 3"
+    ]
+   ]
+  },
+  {
+   "id": "e4",
+   "visual": "day",
+   "action": "include",
+   "note": "Include on a column of the chart by Day whose legend shows its group",
+   "points": [
+    {
+     "Sales[Day]": "2026-03-15T00:00:00",
+     "Sales[Day (groups)]": "Other"
+    }
+   ],
+   "cards": [
+    {
+     "name": "3ec5c7ec409d13b44c4d",
+     "type": "Include",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "s"
+              }
+             },
+             "Property": "Day"
+            }
+           },
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "s"
+              }
+             },
+             "Property": "Day (groups)"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "datetime'2026-03-15T00:00:00'"
+             }
+            },
+            {
+             "Literal": {
+              "Value": "'Other'"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Include"
+    }
+   ],
+   "shown": [
+    [
+     "2026-03-15T00:00:00",
+     "Other"
+    ]
+   ]
+  },
+  {
+   "id": "e5",
+   "visual": "leg",
+   "action": "exclude",
+   "note": "a column of a chart whose point is of two tables (Region on the axis, Category in the legend)",
+   "points": [
+    {
+     "Sales[Region]": "North",
+     "Product[Category]": "Gear"
+    }
+   ],
+   "cards": [
+    {
+     "name": "ee5b40e68600d0b7e0a2",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       },
+       {
+        "Name": "p",
+        "Entity": "Product",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Region"
+              }
+             },
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "p"
+                }
+               },
+               "Property": "Category"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "'North'"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "'Gear'"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    }
+   ]
+  },
+  {
+   "id": "e6",
+   "visual": "mtx",
+   "action": "exclude",
+   "note": "Ctrl+click on a matrix's row header (Books), then Ctrl+click on a value (Toys, North), then Exclude: Desktop kept only the value selected",
+   "points": [],
+   "clicks": [
+    {
+     "ctrl": true,
+     "point": {
+      "Product[Category]": "Books"
+     }
+    },
+    {
+     "ctrl": true,
+     "point": {
+      "Product[Category]": "Toys",
+      "Sales[Region]": "North"
+     }
+    }
+   ],
+   "cards": [
+    {
+     "name": "368323d77c1ed7555414",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "p",
+        "Entity": "Product",
+        "Type": 0
+       },
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "p"
+                }
+               },
+               "Property": "Category"
+              }
+             },
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Region"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "'Toys'"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "'North'"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    }
+   ],
+   "shown": [
+    [
+     "Books",
+     "North"
+    ],
+    [
+     "Books",
+     "South"
+    ],
+    [
+     "Gear",
+     "North"
+    ],
+    [
+     "Gear",
+     "South"
+    ],
+    [
+     "Toys",
+     "South"
+    ]
+   ]
+  },
+  {
+   "id": "e7",
+   "visual": "mtx",
+   "action": "include",
+   "note": "Include on a matrix's value",
+   "points": [
+    {
+     "Product[Category]": "Gear",
+     "Sales[Region]": "South"
+    }
+   ],
+   "cards": [
+    {
+     "name": "368323d77c1ed7555414",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "p",
+        "Entity": "Product",
+        "Type": 0
+       },
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "p"
+                }
+               },
+               "Property": "Category"
+              }
+             },
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Region"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "'Toys'"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "'North'"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    },
+    {
+     "name": "d983b22128a860612bd2",
+     "type": "Include",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "p",
+        "Entity": "Product",
+        "Type": 0
+       },
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "p"
+              }
+             },
+             "Property": "Category"
+            }
+           },
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "s"
+              }
+             },
+             "Property": "Region"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "'Gear'"
+             }
+            },
+            {
+             "Literal": {
+              "Value": "'South'"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Include"
+    }
+   ],
+   "shown": [
+    [
+     "Gear",
+     "South"
+    ]
+   ]
+  },
+  {
+   "id": "e8",
+   "visual": "mtx",
+   "action": "include",
+   "note": "Include on the matrix's row header after an Include of a value: the Include card is rewritten over the row field only",
+   "points": [
+    {
+     "Product[Category]": "Gear"
+    }
+   ],
+   "cards": [
+    {
+     "name": "368323d77c1ed7555414",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "p",
+        "Entity": "Product",
+        "Type": 0
+       },
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "p"
+                }
+               },
+               "Property": "Category"
+              }
+             },
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Region"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "'Toys'"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "'North'"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    },
+    {
+     "name": "d983b22128a860612bd2",
+     "type": "Include",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "p",
+        "Entity": "Product",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "p"
+              }
+             },
+             "Property": "Category"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "'Gear'"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Include"
+    }
+   ],
+   "shown": [
+    [
+     "Gear",
+     "North"
+    ],
+    [
+     "Gear",
+     "South"
+    ]
+   ]
+  },
+  {
+   "id": "t7",
+   "visual": "c5",
+   "action": "group_points",
+   "note": "a column of a chart by Category with Product in the legend (two columns of one table): no Group data",
+   "points": [
+    {
+     "Product[Category]": "Gear",
+     "Product[Product]": "Delta"
+    }
+   ],
+   "offered": false
+  },
+  {
+   "id": "t6",
+   "visual": "c4",
+   "action": "group_points",
+   "note": "a column of a chart by Category whose legend shows the group column as a plain Column (not a GroupRef): no Group data",
+   "points": [
+    {
+     "Product[Category]": "Gear",
+     "Product[Category (groups)]": "Gear & Toys"
+    }
+   ],
+   "offered": false
+  },
+  {
+   "id": "g5",
+   "visual": "c2",
+   "action": "group_points",
+   "note": "a column of another chart by Category, which does not show the group: a new group column, numbered",
+   "points": [
+    {
+     "Product[Category]": "Books"
+    }
+   ],
+   "offered": true,
+   "columns": {
+    "Category (groups) 2": {
+     "table": "Product",
+     "expression": "SWITCH( TRUE, ISBLANK('Product'[Category]), \"(Blank)\", 'Product'[Category] IN {\"Books\"}, \"Books\", \"Other\" )",
+     "GroupingMetadata": {
+      "version": 0,
+      "groupedColumns": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Entity": "Product"
+          }
+         },
+         "Property": "Category"
+        }
+       }
+      ]
+     },
+     "GroupingDesignState": {
+      "Version": 0,
+      "Sources": [
+       {
+        "Name": "p",
+        "Entity": "Product"
+       }
+      ],
+      "GroupedColumns": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Source": "p"
+          }
+         },
+         "Property": "Category"
+        }
+       }
+      ],
+      "GroupItems": [
+       {
+        "DisplayName": "(Blank)",
+        "BlankDefaultPlaceholder": true
+       },
+       {
+        "DisplayName": "Books",
+        "Expression": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "p"
+              }
+             },
+             "Property": "Category"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "'Books'"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       },
+       {
+        "DisplayName": "Other"
+       }
+      ]
+     },
+     "SummarizationSetBy": "Automatic"
+    }
+   },
+   "fields": {
+    "Category": [
+     {
+      "Column": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Product"
+        }
+       },
+       "Property": "Category"
+      }
+     }
+    ],
+    "Series": [
+     {
+      "GroupRef": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Product"
+        }
+       },
+       "Property": "Category (groups) 2",
+       "GroupedColumns": [
+        {
+         "Column": {
+          "Expression": {
+           "SourceRef": {
+            "Entity": "Product"
+           }
+          },
+          "Property": "Category"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    "Y": [
+     {
+      "Measure": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Sales"
+        }
+       },
+       "Property": "Total"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "g6",
+   "visual": "c3",
+   "action": "group_points",
+   "note": "a column of a chart by the group column (a plain Column on the axis): a group of the group column",
+   "points": [
+    {
+     "Product[Category (groups)]": "Books"
+    }
+   ],
+   "offered": true,
+   "columns": {
+    "Category (groups) (groups)": {
+     "table": "Product",
+     "expression": "SWITCH( TRUE, ISBLANK('Product'[Category (groups)]), \"(Blank)\", 'Product'[Category (groups)] IN {\"Books\"}, \"Books\", \"Other\" )",
+     "GroupingMetadata": {
+      "version": 0,
+      "groupedColumns": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Entity": "Product"
+          }
+         },
+         "Property": "Category (groups)"
+        }
+       }
+      ]
+     },
+     "GroupingDesignState": {
+      "Version": 0,
+      "Sources": [
+       {
+        "Name": "p",
+        "Entity": "Product"
+       }
+      ],
+      "GroupedColumns": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Source": "p"
+          }
+         },
+         "Property": "Category (groups)"
+        }
+       }
+      ],
+      "GroupItems": [
+       {
+        "DisplayName": "(Blank)",
+        "BlankDefaultPlaceholder": true
+       },
+       {
+        "DisplayName": "Books",
+        "Expression": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "p"
+              }
+             },
+             "Property": "Category (groups)"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "'Books'"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       },
+       {
+        "DisplayName": "Other"
+       }
+      ]
+     },
+     "SummarizationSetBy": "Automatic"
+    }
+   },
+   "fields": {
+    "Category": [
+     {
+      "Column": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Product"
+        }
+       },
+       "Property": "Category (groups)"
+      }
+     }
+    ],
+    "Series": [
+     {
+      "GroupRef": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Product"
+        }
+       },
+       "Property": "Category (groups) (groups)",
+       "GroupedColumns": [
+        {
+         "Column": {
+          "Expression": {
+           "SourceRef": {
+            "Entity": "Product"
+           }
+          },
+          "Property": "Category (groups)"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    "Y": [
+     {
+      "Measure": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Sales"
+        }
+       },
+       "Property": "Total"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "g7",
+   "visual": "c2",
+   "action": "group_points",
+   "note": "Ctrl+click on Books (in group Books) and Gear (in Other) of the chart that shows the group: Books leaves its group, which goes",
+   "points": [
+    {
+     "Product[Category]": "Books",
+     "Product[Category (groups) 2]": "Books"
+    },
+    {
+     "Product[Category]": "Gear",
+     "Product[Category (groups) 2]": "Other"
+    }
+   ],
+   "offered": true,
+   "columns": {
+    "Category (groups) 2": {
+     "table": "Product",
+     "expression": "SWITCH( TRUE, ISBLANK('Product'[Category]), \"(Blank)\", 'Product'[Category] IN {\"Books\", \"Gear\"}, \"Books & Gear\", \"Other\" )",
+     "GroupingMetadata": {
+      "version": 0,
+      "groupedColumns": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Entity": "Product"
+          }
+         },
+         "Property": "Category"
+        }
+       }
+      ]
+     },
+     "GroupingDesignState": {
+      "Version": 0,
+      "Sources": [
+       {
+        "Name": "p",
+        "Entity": "Product"
+       }
+      ],
+      "GroupedColumns": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Source": "p"
+          }
+         },
+         "Property": "Category"
+        }
+       }
+      ],
+      "GroupItems": [
+       {
+        "DisplayName": "(Blank)",
+        "BlankDefaultPlaceholder": true
+       },
+       {
+        "DisplayName": "Books & Gear",
+        "Expression": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "p"
+              }
+             },
+             "Property": "Category"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "'Books'"
+             }
+            }
+           ],
+           [
+            {
+             "Literal": {
+              "Value": "'Gear'"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       },
+       {
+        "DisplayName": "Other"
+       }
+      ]
+     },
+     "SummarizationSetBy": "Automatic"
+    }
+   },
+   "fields": {
+    "Category": [
+     {
+      "Column": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Product"
+        }
+       },
+       "Property": "Category"
+      }
+     }
+    ],
+    "Series": [
+     {
+      "GroupRef": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Product"
+        }
+       },
+       "Property": "Category (groups) 2",
+       "GroupedColumns": [
+        {
+         "Column": {
+          "Expression": {
+           "SourceRef": {
+            "Entity": "Product"
+           }
+          },
+          "Property": "Category"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    "Y": [
+     {
+      "Measure": {
+       "Expression": {
+        "SourceRef": {
+         "Entity": "Sales"
+        }
+       },
+       "Property": "Total"
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

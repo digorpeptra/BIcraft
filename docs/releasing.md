@@ -281,7 +281,8 @@ yet run in a full Linux desktop session.
 ## Not done
 
 - No Linux arm64 archive.
-- macOS: built and smoke-tested on GitHub's runners only, never run by hand on a Mac; not signed
-  nor notarized, no `.app` bundle, no Homebrew formula (gap G133).
+- macOS: built and smoke-tested on GitHub's runners; by hand, only the Intel command-line tool
+  has run on a Mac (the desktop app needs macOS 11 and has not); not signed nor notarized, no
+  `.app` bundle, no Homebrew formula (gap G133).
 - No code signing of the Windows binaries (SmartScreen may warn on first run).
 - No distribution package (`.deb`, `.rpm`, Flatpak): the Linux archive and its `install.sh` only.

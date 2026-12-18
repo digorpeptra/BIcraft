@@ -3,16 +3,18 @@
 # through the DevTools protocol, replays every traced query on the same engine, then closes that
 # instance (only that one) and writes DIR\raw\{instance.json, trace.jsonl, readings.json,
 # results.json}.
-# usage: record.ps1 -Dir <work-dir> [-Settle 6000] [-Only I19,I20] [-Raw raw2]
+# usage: record.ps1 -Dir <work-dir> [-Settle 6000] [-Only I19,I20] [-Raw raw2] [-Pbix drill.pbix -Fresh]
+# -Pbix names the report in DIR (default interactions.pbix); -Fresh opens a copy of it made in the
+# raw folder (a plan whose `save` steps write into the file it opened leaves DIR's report as built).
 # (several recordings, DIR\raw*, are merged by collect: a later one replaces the states it repeats)
 # Takes the Desktop lock `desktop` in $env:BICRAFT_LOCKS_DIR (default %LOCALAPPDATA%\bicraft\locks),
 # waiting while it or the priority lock ($env:BICRAFT_PRIORITY_LOCK, default `priority`) exists.
-param([string]$Dir, [int]$Settle = 6000, [string]$Only = '', [int]$DevTools = 9334, [int]$LockWait = 1800, [string]$Raw = 'raw')
+param([string]$Dir, [int]$Settle = 6000, [string]$Only = '', [int]$DevTools = 9334, [int]$LockWait = 1800, [string]$Raw = 'raw', [string]$Pbix = 'interactions.pbix', [switch]$Fresh)
 $ErrorActionPreference = 'Stop'
 $Dir = (Resolve-Path $Dir).Path
 $raw = Join-Path $Dir $Raw
 New-Item -ItemType Directory -Force $raw | Out-Null
-$pbix = Join-Path $Dir 'interactions.pbix'
+$pbix = Join-Path $Dir $Pbix
 $plan = Join-Path $Dir 'plan.json'
 foreach ($f in $pbix, $plan) { if (-not (Test-Path $f)) { "missing $f (run oracle-gen interactions, bicraft-cli run, patch first)"; exit 2 } }
 
@@ -29,6 +31,8 @@ while ((Get-Date) -lt $deadline) {
 if (-not $locked) { 'Desktop lock busy'; exit 3 }
 $inst = $null; $traceProc = $null
 try {
+    if ($Fresh) { $copy = Join-Path $raw ('opened' + [IO.Path]::GetExtension($pbix)); Copy-Item -LiteralPath $pbix $copy -Force; $pbix = $copy }
+    $env:PBC_ORACLE_FILE = $pbix
     $instFile = Join-Path $raw 'instance.json'
     & (Join-Path $PSScriptRoot 'launch.ps1') -File $pbix -DevTools $DevTools -Out $instFile | Out-Null
     if (-not (Test-Path $instFile)) { 'Desktop did not start'; exit 1 }

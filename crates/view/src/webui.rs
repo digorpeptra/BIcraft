@@ -29,7 +29,18 @@ pub const APP_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 's
 /// `frame-ancestors` naming `origins` (the server's `--embed-origin` list, already checked), or
 /// `'none'` without any. A source with anything but the characters of an origin is left out.
 pub fn embed_content_security_policy(origins: &[String]) -> String {
-    let allowed: Vec<&str> = origins
+    let allowed = origin_sources(origins);
+    let ancestors = if allowed.is_empty() {
+        "'none'".to_string()
+    } else {
+        allowed.join(" ")
+    };
+    APP_CONTENT_SECURITY_POLICY.replace("frame-ancestors 'none'", &format!("frame-ancestors {ancestors}"))
+}
+
+/// The origins of `origins` made only of an origin's characters (`scheme://host[:port]`).
+fn origin_sources(origins: &[String]) -> Vec<&str> {
+    origins
         .iter()
         .map(String::as_str)
         .filter(|o| {
@@ -37,13 +48,25 @@ pub fn embed_content_security_policy(origins: &[String]) -> String {
                 && o.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-.:/[]".contains(&b))
         })
-        .collect();
-    let ancestors = if allowed.is_empty() {
-        "'none'".to_string()
-    } else {
-        allowed.join(" ")
-    };
-    APP_CONTENT_SECURITY_POLICY.replace("frame-ancestors 'none'", &format!("frame-ancestors {ancestors}"))
+        .collect()
+}
+
+/// The embed page `page` naming the origins allowed to frame it (the server's `--embed-origin`
+/// list, those of [`embed_content_security_policy`]): the app takes a renewed embed token posted
+/// from one of them only (docs/embedding.md, "Renewal in the frame").
+pub fn with_embed_origins(page: &str, origins: &[String]) -> String {
+    let allowed = origin_sources(origins);
+    if allowed.is_empty() {
+        return page.to_string();
+    }
+    page.replacen(
+        r#"<meta name="bicraft-embed-origins" content="">"#,
+        &format!(
+            r#"<meta name="bicraft-embed-origins" content="{}">"#,
+            allowed.join(" ")
+        ),
+        1,
+    )
 }
 
 /// The answer of an app route in a build without the app.
@@ -310,6 +333,27 @@ mod tests {
         // a source that is not an origin never reaches the header
         let bad = embed_content_security_policy(&["https://a.example.com; script-src *".into(), "*".into()]);
         assert_eq!(bad, APP_CONTENT_SECURITY_POLICY);
+    }
+
+    #[test]
+    fn the_embed_page_names_the_origins_a_renewal_may_come_from() {
+        let page = app_page(None, None, None);
+        let named = with_embed_origins(
+            &page,
+            &[
+                "https://a.example.com".into(),
+                "https://b.example.com\" onload=\"x".into(),
+                "http://localhost:8080".into(),
+            ],
+        );
+        assert!(
+            named.contains(
+                r#"<meta name="bicraft-embed-origins" content="https://a.example.com http://localhost:8080">"#
+            ),
+            "{named}"
+        );
+        assert!(!named.contains("onload"));
+        assert_eq!(with_embed_origins(&page, &[]), page);
     }
 
     #[test]

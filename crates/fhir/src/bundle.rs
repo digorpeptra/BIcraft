@@ -10,8 +10,9 @@
 //! `<resourceType>/<id>` (Microsoft Learn, *FHIR relationships*). Objects are records, arrays of
 //! objects nested tables (Learn's folding examples filter `[category]` and `[coding]` with
 //! `Table.MatchesAnyRows`), other arrays lists, numbers whole numbers when they fit 64 bits (else
-//! floating point), at most [`MAX_DEPTH`] levels deep. Every column is untyped (`any`): the
-//! element types of FHIR's StructureDefinitions are not read.
+//! floating point), at most [`MAX_DEPTH`] levels deep. Every column is untyped (`any`): this is
+//! the table of a resource type whose StructureDefinition the server does not serve
+//! ([`crate::schema`] builds the typed one).
 //!
 //! Role: read response
 
@@ -249,6 +250,19 @@ pub fn value(v: Value) -> Result<RemoteValue, String> {
     value_at(v, 0)
 }
 
+/// A JSON element `depth` levels down a resource, as an M value.
+pub(crate) fn value_in(v: Value, depth: usize) -> Result<RemoteValue, String> {
+    value_at(v, depth)
+}
+
+/// A resource's `<referenceId>`: `<resourceType>/<id>`, null when either is missing.
+pub(crate) fn reference(r: &Map<String, Value>) -> RemoteValue {
+    match (r.get("resourceType"), r.get("id")) {
+        (Some(Value::String(t)), Some(Value::String(id))) => RemoteValue::Text(format!("{t}/{id}")),
+        _ => RemoteValue::Null,
+    }
+}
+
 fn value_at(v: Value, depth: usize) -> Result<RemoteValue, String> {
     Ok(match v {
         Value::Null => RemoteValue::Null,
@@ -288,13 +302,7 @@ fn value_at(v: Value, depth: usize) -> Result<RemoteValue, String> {
 
 /// The table of a search's resources: their top-level elements, then [`REFERENCE_ID`].
 pub fn rows(resources: Vec<Map<String, Value>>) -> Result<RemoteRows, String> {
-    let ids: Vec<RemoteValue> = resources
-        .iter()
-        .map(|r| match (r.get("resourceType"), r.get("id")) {
-            (Some(Value::String(t)), Some(Value::String(id))) => RemoteValue::Text(format!("{t}/{id}")),
-            _ => RemoteValue::Null,
-        })
-        .collect();
+    let ids: Vec<RemoteValue> = resources.iter().map(reference).collect();
     let mut t = table(resources, 1)?;
     if t.columns.iter().any(|c| c.name == REFERENCE_ID) {
         return Err(format!("a resource has an element named `{REFERENCE_ID}`"));

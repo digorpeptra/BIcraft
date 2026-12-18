@@ -40,6 +40,7 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(_) => return Err("Oracle SQL has no logical constant before 23ai".into()),
         Literal::Int(n) => n.to_string(),
+        Literal::DateTime { .. } => return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into()),
         Literal::Text(t) => text_literal(t)?,
         Literal::Date { year, month, day } => {
             if !(1..=9999).contains(year) {

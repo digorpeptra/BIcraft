@@ -24,11 +24,11 @@ Needs: `file` an open file; `saved_report_file` a PBIX, PBIT or PBIP file; `proj
 | Table (contextual) | Columns, Properties, Groups, Hierarchies | 8 |
 | Measure (contextual) | Properties, Structure | 2 |
 | Menu: Page tab |  | 6 |
-| Menu: Visual |  | 17 |
+| Menu: Visual |  | 19 |
 | Menu: Model object |  | 34 |
-| Menu: Power Query editor |  | 16 |
-| Palette |  | 106 |
-| **All** | | **345** |
+| Menu: Power Query editor |  | 20 |
+| Palette |  | 108 |
+| **All** | | **353** |
 
 ## Shortcuts
 
@@ -228,6 +228,8 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Menu: Page tab |  | `page.set_landing` | Set as landing page | `home` |  | report |
 | Menu: Page tab |  | `page.set_type` | Page type | `page` |  | report |
 | Menu: Visual |  | `visual.group_points` | Group data | `group` |  | model, report |
+| Menu: Visual |  | `visual.include` | Include | `filter` |  | report |
+| Menu: Visual |  | `visual.exclude` | Exclude | `close` |  | report |
 | Menu: Visual |  | `visual.export_data` | Export data | `export` |  | report, model |
 | Menu: Visual |  | `view.keep_drill` | Keep drill state | `hierarchy` |  | report |
 | Menu: Visual |  | `visual.expand` | Expand or collapse | `hierarchy` |  | report |
@@ -286,12 +288,16 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Menu: Power Query editor |  | `query.diagnose` | Query diagnostics | `play` |  | model |
 | Menu: Power Query editor |  | `query.dependencies` | Query dependencies | `model` |  | model |
 | Menu: Power Query editor |  | `query.new` | Blank query | `plus` |  | model |
+| Menu: Power Query editor |  | `query.extract_previous` | Extract previous | `layers` |  | model |
+| Menu: Power Query editor |  | `query.convert_parameter` | Convert to parameter | `settings` |  | model |
+| Menu: Power Query editor |  | `query.create_function` | Create function | `calculator` |  | model |
 | Menu: Power Query editor |  | `query.rename` | Rename draft query | `rename` |  | model |
 | Menu: Power Query editor |  | `query_group.add` | New query group | `folder` |  | model |
 | Menu: Power Query editor |  | `query_group.rename` | Rename query group | `rename` |  | model |
 | Menu: Power Query editor |  | `query_group.remove` | Delete query group | `delete` |  | model |
 | Menu: Power Query editor |  | `query_group.order` | Order query group | `sort` |  | model |
 | Menu: Power Query editor |  | `query.set_group` | Move query to group | `folder` |  | model |
+| Menu: Power Query editor |  | `query.move` | Move query | `chevron-up` |  | model |
 | Menu: Power Query editor |  | `query.set_load` | Enable load | `check` |  | model |
 | Menu: Power Query editor |  | `query.set_refresh` | Include in report refresh | `reload` |  | model |
 | Palette |  | `session.revision` | Session revision | `info` |  |  |
@@ -323,6 +329,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Palette |  | `query.apply_step` | Add step | `plus` |  | model |
 | Palette |  | `query.edit_step` | Edit step | `edit` |  | model |
 | Palette |  | `query.remove_step` | Delete a Power Query step | `delete` |  | model |
+| Palette |  | `query.move_step` | Move a Power Query step | `chevron-up` |  | model |
 | Palette |  | `query.apply` | Close & Apply (Power Query) | `check` |  | model |
 | Palette |  | `source.credentials` | Data source credentials | `lock` |  |  |
 | Palette |  | `source.sign_in` | Sign in to a data source | `lock` |  |  |
@@ -366,6 +373,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Palette |  | `icon.search` | Find icons | `icons` |  |  |
 | Palette |  | `page.format_filter_pane` | Format Filters pane | `palette` |  | report |
 | Palette |  | `visual.set_title` | Title | `edit` |  | report |
+| Palette |  | `visual.rows` | Visual rows (read) | `table` |  | model, report |
 | Palette |  | `filter.order` | Order filter cards | `sort` |  | report |
 | Palette |  | `visual.props` | Visual properties (read) | `info` |  | report |
 | Palette |  | `visual.axis` | Axes | `chart` |  | report |
@@ -406,4 +414,4 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 
 The icon names the commands use (kebab-case, drawn in code by the UI; docs/design.md §6). A name the UI does not draw yet falls back to a generic icon until it is added.
 
-`align` (1), `button` (1), `calculator` (5), `calendar` (5), `chart` (16), `check` (8), `chevron-right` (1), `close` (5), `column` (3), `compare` (4), `copy` (2), `cut` (1), `delete` (28), `duplicate` (1), `edit` (23), `export` (14), `eye` (2), `eye-off` (2), `file` (2), `filter` (4), `fit-small` (1), `fit-width` (1), `folder` (6), `format` (10), `grid` (4), `group` (4), `help` (1), `hierarchy` (6), `home` (1), `icons` (2), `image` (3), `import` (5), `info` (8), `language` (3), `layers` (3), `link` (6), `list` (18), `lock` (8), `measure` (8), `minus` (2), `mobile` (2), `model` (4), `move` (1), `open-in-desktop` (1), `page` (6), `palette` (9), `paste` (1), `pin` (2), `play` (6), `plus` (11), `print` (1), `redo` (1), `relationship` (3), `reload` (10), `rename` (11), `save` (3), `save-as` (1), `search` (4), `server` (5), `settings` (12), `shapes` (1), `sort` (5), `table` (7), `text-box` (1), `undo` (1), `ungroup` (2), `validate` (6)
+`align` (1), `button` (1), `calculator` (6), `calendar` (5), `chart` (16), `check` (8), `chevron-right` (1), `chevron-up` (2), `close` (6), `column` (3), `compare` (4), `copy` (2), `cut` (1), `delete` (28), `duplicate` (1), `edit` (23), `export` (14), `eye` (2), `eye-off` (2), `file` (2), `filter` (5), `fit-small` (1), `fit-width` (1), `folder` (6), `format` (10), `grid` (4), `group` (4), `help` (1), `hierarchy` (6), `home` (1), `icons` (2), `image` (3), `import` (5), `info` (8), `language` (3), `layers` (4), `link` (6), `list` (18), `lock` (8), `measure` (8), `minus` (2), `mobile` (2), `model` (4), `move` (1), `open-in-desktop` (1), `page` (6), `palette` (9), `paste` (1), `pin` (2), `play` (6), `plus` (11), `print` (1), `redo` (1), `relationship` (3), `reload` (10), `rename` (11), `save` (3), `save-as` (1), `search` (4), `server` (5), `settings` (13), `shapes` (1), `sort` (5), `table` (8), `text-box` (1), `undo` (1), `ungroup` (2), `validate` (6)

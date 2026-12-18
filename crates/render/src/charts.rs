@@ -50,10 +50,28 @@ const STACK_GAP: f32 = 1.0;
 
 /// The gap between stacked segments in this look ([`STACK_GAP`] under Fluent 2, else none).
 fn stack_gap(ctx: &Ctx<'_>) -> f32 {
-    if ctx.fluent2 && !ctx.classic {
-        STACK_GAP
+    if fluent2_bars(ctx) { STACK_GAP } else { 0.0 }
+}
+
+/// Bars take Fluent 2's measured widths in this look: a Fluent 2 base theme, not the classic look.
+pub(crate) fn fluent2_bars(ctx: &Ctx<'_>) -> bool {
+    ctx.fluent2 && !ctx.classic
+}
+
+/// The gap between two clustered bars of a category, in bar widths, under Fluent 2: Power BI
+/// Desktop 2.161.732.0 drew two and three series 2.3 and 0.95 px apart for bars 21.1 and 9.1 px
+/// wide (docs/render.md "Bar width and category gap").
+const CLUSTER_GAP: f32 = 0.1;
+
+/// One bar's width and the distance from one bar to the next when `m` series share a category's
+/// `group` width: edge to edge in the classic look, parted by [`CLUSTER_GAP`] under Fluent 2.
+fn cluster(group: f32, m: usize, ctx: &Ctx<'_>) -> (f32, f32) {
+    let m = m.max(1) as f32;
+    if fluent2_bars(ctx) {
+        let bw = group / (m + CLUSTER_GAP * (m - 1.0));
+        (bw, bw * (1.0 + CLUSTER_GAP))
     } else {
-        0.0
+        (group / m, group / m)
     }
 }
 
@@ -234,9 +252,18 @@ pub fn value_scale(lo: f64, hi: f64, n: usize, ax: Option<&crate::data::Axis>) -
         && ax.log
         && hi > 0.0
     {
+        // the ends: the axis' own start and end when set (Power BI Desktop 2.161.732.0 ended an
+        // axis from 1,000 to 30,000 at 30,000, its ticks the powers of ten inside), else the
+        // powers of ten round the data
         let pos = if lo > 0.0 { lo } else { hi / 1000.0 };
-        let mut a = ax.min.filter(|m| *m > 0.0).unwrap_or(pos).log10().floor();
-        let mut b = ax.max.filter(|m| *m > 0.0).unwrap_or(hi).log10().ceil();
+        let mut a = ax
+            .min
+            .filter(|m| *m > 0.0)
+            .map_or_else(|| pos.log10().floor(), f64::log10);
+        let mut b = ax
+            .max
+            .filter(|m| *m > 0.0)
+            .map_or_else(|| hi.log10().ceil(), f64::log10);
         if !a.is_finite() || !b.is_finite() {
             a = 0.0;
             b = 1.0;
@@ -247,13 +274,15 @@ pub fn value_scale(lo: f64, hi: f64, n: usize, ax: Option<&crate::data::Axis>) -
         if b - a > 30.0 {
             a = b - 30.0;
         }
-        let ticks: Vec<f64> = (0..=((b - a) as usize))
-            .map(|e| 10f64.powf(a + e as f64))
+        let (e0, e1) = ((a - 1e-9).ceil(), (b + 1e-9).floor());
+        let ticks: Vec<f64> = (0..=((e1 - e0).max(0.0) as usize))
+            .map(|e| 10f64.powf(e0 + e as f64))
+            .filter(|t| t.log10() <= b + 1e-9)
             .collect();
-        let first = ticks.first().copied().unwrap_or(1.0);
+        let first = 10f64.powf(a);
         return Ticks {
             lo: first,
-            hi: ticks.last().copied().unwrap_or(10.0),
+            hi: 10f64.powf(b),
             step: 0.0,
             ticks,
             base: first,
@@ -404,7 +433,7 @@ pub fn place_legend(
     title: &str,
     b: Bx,
 ) -> (f32, f32) {
-    let px = ctx.chart_px;
+    let px = f.legend_px.unwrap_or(ctx.chart_px);
     // Desktop 2.158: a legend row one line plus 12.7 px high (26.7 px at 8 pt), items centred,
     // 5 px dots
     let lh = crate::axes::line_h(px) + 12.7;
@@ -488,6 +517,175 @@ pub fn place_legend(
         cx += need;
     }
     if bottom { (0.0, lh) } else { (lh, 0.0) }
+}
+
+/// The gradient bar of a chart's gradient legend: its width and height (BIcraft's choice for the
+/// classic look, not measured).
+const GRADIENT_BAR: (f32, f32) = (48.0, 8.0);
+/// Under the Fluent 2 base theme, as Power BI Desktop 2.161.732.0 drew it (docs/render.md "Third
+/// reading"): a 72 x 18 px bar 3 px from each value, the values 12 px.
+const FLUENT2_GRADIENT_BAR: (f32, f32) = (72.0, 18.0);
+const FLUENT2_GRADIENT_GAP: f32 = 3.0;
+const FLUENT2_GRADIENT_PX: f32 = 12.0;
+
+/// The legend of a chart whose data colours follow a gradient, in a legend's row at the legend's
+/// position: the lowest value, a bar of the gradient's colours, the highest value, as Power BI
+/// Desktop 2.161.732.0 drew it under a column chart ("0,07M ▭ 0,3M"). Returns the room taken
+/// at the top and at the bottom, as [`place_legend`].
+pub(crate) fn gradient_legend(
+    cv: &mut Canvas,
+    ctx: &Ctx<'_>,
+    f: &Fmt,
+    g: &crate::data::GradientLegend,
+    col: &ColFmt,
+    b: Bx,
+) -> (f32, f32) {
+    let fluent2 = fluent2_bars(ctx);
+    let px = f.legend_px.unwrap_or(if fluent2 {
+        FLUENT2_GRADIENT_PX
+    } else {
+        ctx.chart_px
+    });
+    let (bw, bh) = if fluent2 {
+        FLUENT2_GRADIENT_BAR
+    } else {
+        GRADIENT_BAR
+    };
+    let lh = (crate::axes::line_h(px) + 12.7).max(bh + 4.0);
+    let bottom = f.legend_pos.contains("bottom");
+    let cy = if bottom { b.h - lh / 2.0 } else { lh / 2.0 + 0.55 };
+    let tf = crate::fmt::axis_fmt_units(
+        g.min,
+        g.max,
+        (g.max - g.min).abs(),
+        Some(col),
+        &ctx.loc,
+        f.y.units,
+    );
+    let color = f.legend_color.unwrap_or_else(|| {
+        if fluent2 {
+            ctx.fluent2_secondary()
+        } else {
+            legend_color(ctx, ctx.muted)
+        }
+    });
+    let (lo, hi) = (tf(g.min), tf(g.max));
+    let gap = if fluent2 { FLUENT2_GRADIENT_GAP } else { px * 0.4 };
+    if tw(ctx, &lo, px) + tw(ctx, &hi, px) + bw + gap * 2.0 > b.w {
+        return (0.0, 0.0);
+    }
+    tx(cv, ctx, 0.0, cy, &lo, px, color, Anchor::Start);
+    // on whole pixels, so that the slices leave no light seam between them
+    let x0 = (tw(ctx, &lo, px) + gap).round();
+    // the bar: one slice a pixel, each the gradient's colour at its place, overlapping the next
+    let segs = g.colors.len().saturating_sub(1).max(1) as f32;
+    let at = |t: f32| {
+        let k = (t * segs).floor().min(segs - 1.0).max(0.0);
+        let (a, z) = (
+            g.colors.get(k as usize).copied().unwrap_or(ctx.accent),
+            g.colors.get(k as usize + 1).copied().unwrap_or(ctx.accent),
+        );
+        a.mix(z, t * segs - k)
+    };
+    let n = bw.ceil() as usize;
+    for i in 0..n {
+        let t = (i as f32 + 0.5) / bw;
+        let w = if i + 1 < n { 2.0 } else { 1.0 };
+        cv.rect(x0 + i as f32, cy - bh / 2.0, w, bh, at(t), 1.0);
+    }
+    tx(cv, ctx, x0 + bw + gap, cy, &hi, px, color, Anchor::Start);
+    if bottom { (0.0, lh) } else { (lh, 0.0) }
+}
+
+/// The room a column legend keeps between its widest label and the plot (left) or the visual's
+/// edge (right), and the space added to a line between two items: Power BI Desktop 2.161.732.0
+/// drew 12 px items 24 px apart and 14 px ones 26 px apart, the plot 10.3 px after a left
+/// legend's widest label and a right legend's widest label 10.7 px before the edge
+/// (docs/render.md "Donut total and legends").
+const COLUMN_LEGEND_GAP: f32 = 10.5;
+const COLUMN_LEGEND_LEAD: f32 = 8.0;
+
+/// A legend at the left or the right (`left`, `right`, `leftcenter`, `rightcenter`) drawn as a
+/// column of items, as Power BI Desktop 2.161.732.0 draws it, and the rest of the visual drawn
+/// by `body` in the room beside it (its own legend off). The column starts at the height of a
+/// top legend's row, or is centred on the visual's height when `centred` (pies and donuts, whose
+/// legend Desktop centres on the plot) or the position ends in `center`. False, drawing
+/// nothing, for any other position.
+pub(crate) fn side_legend(
+    cv: &mut Canvas,
+    ctx: &Ctx<'_>,
+    f: &Fmt,
+    items: &[(String, Rgb)],
+    title: &str,
+    b: Bx,
+    centred: bool,
+    body: impl FnOnce(&mut Canvas, Bx, &Fmt),
+) -> bool {
+    let pos = f.legend_pos.as_str();
+    let left = pos.starts_with("left");
+    if !(left || pos.starts_with("right")) || items.is_empty() {
+        return false;
+    }
+    let px = f.legend_px.unwrap_or(ctx.chart_px);
+    let title = if f.legend_text.is_empty() {
+        title
+    } else {
+        f.legend_text.as_str()
+    };
+    let show_title = !title.is_empty() && f.legend_title != Some(false);
+    let room = (b.w * 0.4 - 12.0 - COLUMN_LEGEND_GAP).max(0.0);
+    let labels: Vec<String> = items
+        .iter()
+        .map(|(n, _)| fit(ctx, &crate::data::clip(n, 40), room, px))
+        .collect();
+    let title = show_title.then(|| fit(ctx, title, room + 12.0, px));
+    let widest = labels
+        .iter()
+        .map(|t| 12.0 + tw(ctx, t, px))
+        .chain(
+            title
+                .iter()
+                .map(|t| ctx.fonts.measure(&font(ctx, px).weight(600), t)),
+        )
+        .fold(0.0f32, f32::max);
+    let lw = (widest + COLUMN_LEGEND_GAP).min(b.w * 0.5);
+    let pitch = crate::axes::line_h(px) + COLUMN_LEGEND_LEAD;
+    let lines = labels.len() + usize::from(title.is_some());
+    let first = if centred || pos.ends_with("center") {
+        ((b.h - lines as f32 * pitch) / 2.0).max(0.0) + pitch / 2.0
+    } else {
+        (crate::axes::line_h(px) + 12.7) / 2.0 + 0.55
+    };
+    let x0 = if left { 0.0 } else { b.w - lw + 1.0 };
+    let mut cy = first;
+    if let Some(t) = &title {
+        let c = f.legend_color.unwrap_or_else(|| legend_color(ctx, ctx.fg2));
+        tx_w(cv, ctx, x0, cy, t, px, c, Anchor::Start, 600);
+        cy += pitch;
+    }
+    for ((_, color), label) in items.iter().zip(&labels) {
+        if cy + crate::axes::line_h(px) / 2.0 > b.h {
+            break;
+        }
+        cv.circle(x0 + 5.5, cy, 5.0, Some((*color, 1.0)), None);
+        let c = f.legend_color.unwrap_or_else(|| legend_color(ctx, ctx.muted));
+        tx(cv, ctx, x0 + 12.0, cy, label, px, c, Anchor::Start);
+        cy += pitch;
+    }
+    let rest = Bx {
+        w: (b.w - lw).max(1.0),
+        h: b.h,
+    };
+    let mut f2 = f.clone();
+    f2.legend_show = Some(false);
+    if !left {
+        // the body keeps its origin (and may still reach into the visual's padding, as pie labels do)
+        body(cv, rest, &f2);
+    } else if let Some(mut layer) = cv.layer(lw, 0.0, rest.w, rest.h) {
+        body(&mut layer, rest, &f2);
+        cv.draw(&layer, lw, 0.0, 1.0);
+    }
+    true
 }
 
 /// Legend text: #666666 in Desktop's classic look (2.158) unless the theme sets
@@ -646,11 +844,12 @@ struct Fit {
     dash: Dash,
 }
 
-/// The trend lines of the first `n` categories, category `i` at `xs(i)` (its index, or its date
-/// on a time axis).
-fn trend_fits(f: &Fmt, ser: &[Series], n: usize, xs: &dyn Fn(usize) -> f64) -> Vec<Fit> {
+/// The trend lines of the categories `shown`, category `i` at `xs(i)` (its index, or its date on
+/// a time axis).
+fn trend_fits(f: &Fmt, ser: &[Series], shown: std::ops::Range<usize>, xs: &dyn Fn(usize) -> f64) -> Vec<Fit> {
     let mut out = Vec::new();
-    let (x0, x1) = (0..n)
+    let (x0, x1) = shown
+        .clone()
         .map(xs)
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
             (a.min(x), b.max(x))
@@ -661,7 +860,7 @@ fn trend_fits(f: &Fmt, ser: &[Series], n: usize, xs: &dyn Fn(usize) -> f64) -> V
         }
         for se in ser.iter().take(12) {
             let (mut k, mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
-            for i in 0..n {
+            for i in shown.clone() {
                 let Some(y) = se.vals.get(i).copied().flatten() else {
                     continue;
                 };
@@ -1035,9 +1234,13 @@ pub struct BarOpts {
     pub pct: bool,
 }
 
+/// Most categories a column, bar or combo chart, or a waterfall with a breakdown, reads: the rows
+/// the snapshot gives a visual (`SnapshotLimits::data_rows_per_visual`, 1,000), reached by its scroll bar (#35).
+const MAX_SCROLLED_CATEGORIES: usize = 1000;
+
 pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: BarOpts) {
     use crate::axes::{self, Bands, Label, LabelPos, line_h};
-    let mut cd = chart_data(ds, ctx, Some(f), true, if o.horiz { 40 } else { 60 });
+    let mut cd = chart_data(ds, ctx, Some(f), true, MAX_SCROLLED_CATEGORIES);
     crate::timeaxis::clip_to_range(&mut cd, &ds.cols, f);
     let (ser, n, m) = (&cd.series, cd.cats.len(), cd.series.len());
     if m == 0 || n == 0 {
@@ -1046,8 +1249,19 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
     let px = ctx.chart_px;
     let cpx = f.x.px.unwrap_or(px);
     let vpx = f.y.px.unwrap_or(px);
+    if want_legend(f, &cd)
+        && side_legend(cv, ctx, f, &items(ser), &cd.legend_name, b, false, |cv, b, f| {
+            bar_chart(cv, ds, b, f, ctx, o)
+        })
+    {
+        return;
+    }
     let (lt, lb) = if want_legend(f, &cd) {
         place_legend(cv, ctx, f, &items(ser), &cd.legend_name, b)
+    } else if let Some(g) = ds.gradient.as_ref().filter(|_| f.legend_show != Some(false))
+        && let Some(s) = ser.first()
+    {
+        gradient_legend(cv, ctx, f, g, &s.col.cf(), b)
     } else {
         (0.0, 0.0)
     };
@@ -1091,6 +1305,13 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
     for l in &lines {
         hi = hi.max(l.x);
         lo = lo.min(l.x);
+    }
+    // small multiples share one scale
+    if !o.pct
+        && let Some((a, z)) = f.y.shared
+    {
+        lo = lo.min(a);
+        hi = hi.max(z);
     }
     // error bars: on a clustered bar at its value; on a stacked or 100 % bar at the top of the
     // series' segment, each bound as far from it as from the series' value (BIcraft's reading,
@@ -1252,16 +1473,18 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                 } else {
                     2.0
                 };
+            // the categories from the reader's first one (#35)
             bands = match &ta {
                 Some(ta) => Bands::time(ta, r - l, ip),
                 None if edge => Bands::edge(n, r - l, ip, minw),
-                None => Bands::new(n, r - l, ip, minw),
-            };
-            if ta.is_none() && reach > l + bands.mid(0) {
+                None => Bands::laid(n, r - l, ip, minw, fluent2_bars(ctx)),
+            }
+            .scroll_to(ctx.scrolled_to());
+            if ta.is_none() && reach > l + bands.mid(bands.from) {
                 // solve l + mid(0) = reach with mid(0) proportional to the plot width
-                let k = bands.mid(0) / (r - l).max(1.0);
+                let k = bands.mid(bands.from) / (r - l).max(1.0);
                 l = ((reach - k * r) / (1.0 - k).max(0.1)).max(l);
-                bands = Bands::new(n, r - l, ip, minw);
+                bands = Bands::laid(n, r - l, ip, minw, fluent2_bars(ctx)).scroll_to(ctx.scrolled_to());
             }
             let c = match &ta {
                 Some(ta) => {
@@ -1273,7 +1496,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                     f.x.show.then(|| axes::tick_labels(cpx, widest))
                 }
                 None => {
-                    let vis: Vec<String> = cd.cats.iter().take(bands.n).cloned().collect();
+                    let vis: Vec<String> = cd.cats.iter().skip(bands.from).take(bands.n).cloned().collect();
                     f.x.show
                         .then(|| axes::cat_labels(ctx, &vis, bands.step, cpx, ch, f))
                 }
@@ -1287,7 +1510,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             bb = b.h - lb - x_th - scroll - c.as_ref().map_or(under, |c| c.h);
             reach = c.as_ref().map_or(0.0, |c| {
                 let margin = if f.y.show { 8.0 } else { 0.0 };
-                let first = cd.cats.first().map(String::as_str).unwrap_or("");
+                let first = cd.cats.get(bands.from).map(String::as_str).unwrap_or("");
                 axes::first_label_reach(ctx, c, first, margin)
             });
             cl = c;
@@ -1299,6 +1522,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
         if r - l < 8.0 || bb - t0 - reserve < least {
             return;
         }
+        cv.plot_bottom = Some(bb);
         let top = t0 + reserve;
         let y = |x: f64| bb - tk.f(x) * (bb - top);
         for (k, t) in tk.ticks.iter().enumerate() {
@@ -1307,7 +1531,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                 let (gc, gw, gd) = grid_of(&f.y, ctx);
                 cv.line(l, y(*t), r, y(*t), gc, gw, gd);
             }
-            if let Some(s) = tl.get(k).filter(|s| !s.is_empty()) {
+            if let Some(s) = tl.get(k).filter(|s| !s.is_empty() && !f.y.bare) {
                 tx(cv, ctx, l - 10.0, y(*t), s, vpx, vcolor, Anchor::End);
             }
         }
@@ -1382,7 +1606,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             });
         };
         let gap = stack_gap(ctx);
-        for i in 0..bands.n {
+        for i in bands.shown() {
             let x0 = l + bands.x(i);
             let gw = bands.bar;
             if o.stacked {
@@ -1431,12 +1655,12 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                     push(j, i, x0, gw, ya, yb);
                 }
             } else {
-                let bw = gw / m as f32;
+                let (bw, pitch) = cluster(gw, m, ctx);
                 for j in 0..m {
                     let Some(x) = val(j, i) else { continue };
                     let yv = y(x);
                     let c = ser.get(j).map_or(ctx.accent, |s| s.ptc(i));
-                    let xj = x0 + j as f32 * bw;
+                    let xj = x0 + j as f32 * pitch;
                     let part = hits::hv(&cd, i, j).map(|h| {
                         h.filter(|h| *h != 0.0).map(|h| {
                             let yh = y(h);
@@ -1458,15 +1682,15 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             }
         }
         for e in &errs {
-            let bw = if o.stacked {
-                bands.bar
+            let (bw, pitch) = if o.stacked {
+                (bands.bar, 0.0)
             } else {
-                bands.bar / m as f32
+                cluster(bands.bar, m, ctx)
             };
             let k = if o.stacked { 0.0 } else { e.j as f32 };
-            for i in 0..bands.n {
+            for i in bands.shown() {
                 let Some((x, u, d)) = err_at(e.j, i) else { continue };
-                let c = l + bands.x(i) + k * bw + bw / 2.0;
+                let c = l + bands.x(i) + k * pitch + bw / 2.0;
                 whisker(
                     cv,
                     e,
@@ -1487,7 +1711,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                     let a = l + 0.5 + bar / 2.0;
                     draw_trends(
                         cv,
-                        &trend_fits(f, ser, bands.n, &|i| ta.at(i)),
+                        &trend_fits(f, ser, bands.shown(), &|i| ta.at(i)),
                         &|t, v| (a + ((t - ta.lo) * s) as f32, y(v)),
                         tk.lo,
                         tk.hi,
@@ -1495,7 +1719,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                 }
                 None => draw_trends(
                     cv,
-                    &trend_fits(f, ser, bands.n, &|i| i as f64),
+                    &trend_fits(f, ser, bands.shown(), &|i| i as f64),
                     &|t, v| (l + bands.mid(0) + t as f32 * bands.step, y(v)),
                     tk.lo,
                     tk.hi,
@@ -1511,7 +1735,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                     ctx,
                     cl,
                     &texts,
-                    texts.len(),
+                    0..texts.len(),
                     crate::timeaxis::tick_room(&ticks, r - l),
                     ccolor,
                     &|k| l + ticks.get(k).map_or(0.0, |t| t.0),
@@ -1523,7 +1747,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                     ctx,
                     cl,
                     &cd.cats,
-                    bands.n,
+                    bands.shown(),
                     bands.step,
                     ccolor,
                     &|i| l + bands.mid(i),
@@ -1534,7 +1758,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
         if bands.scrolls() {
             let thick = if edge { axes::SCROLL_BARE } else { axes::SCROLL };
             let at = b.h - lb - x_th - thick;
-            axes::scroll_bar(cv, ctx, false, edge, (l, r), at, &bands);
+            axes::scroll_bar(cv, ctx, false, edge, (l, r, at), &bands, (0.0, 0.0, b.w, b.h));
         }
         if x_th > 0.0 {
             let t = fit(ctx, &ctitle, r - l, px);
@@ -1571,6 +1795,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
         if bb - t0 < 8.0 {
             return;
         }
+        cv.plot_bottom = Some(bb);
         // a continuous date axis runs down, the earliest date on top, labelled at its ticks
         let ta = TimeAxis::of(&cd, &ds.cols, f);
         let (bands, ticks, ta_at) = match &ta {
@@ -1581,7 +1806,12 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                 let ticks = ta.ticks(ctx, bb - t0, a, s, cpx, &|_| lh * 1.6);
                 (Bands::time(ta, bb - t0, ip), ticks, Some((a, s)))
             }
-            None => (Bands::new(n, bb - t0, ip, minw), Vec::new(), None),
+            // the categories from the reader's first one (#35)
+            None => (
+                Bands::laid(n, bb - t0, ip, minw, fluent2_bars(ctx)).scroll_to(ctx.scrolled_to()),
+                Vec::new(),
+                None,
+            ),
         };
         let cw = if f.x.show {
             let widest = match ta {
@@ -1608,7 +1838,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             let mut w = 0.0f32;
             for j in 0..m {
                 if styles.get(j).is_some_and(|s| s.show) && pos_of(j) == LabelPos::OutsideEnd {
-                    for i in 0..bands.n {
+                    for i in bands.shown() {
                         w = w.max(tw(ctx, &lab_text(j, i, unit), lpx_of(j)));
                     }
                 }
@@ -1641,7 +1871,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                 cv.line(x(*t), t0, x(*t), bb, gc, gw, gd);
             }
             if k % every_t == 0
-                && let Some(s) = tl.get(k).filter(|s| !s.is_empty())
+                && let Some(s) = tl.get(k).filter(|s| !s.is_empty() && !f.y.bare)
             {
                 tx(
                     cv,
@@ -1726,7 +1956,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             });
         };
         let gap = stack_gap(ctx);
-        for i in 0..bands.n {
+        for i in bands.shown() {
             let y0 = t0 + bands.x(i);
             let gh = bands.bar;
             if o.stacked {
@@ -1775,12 +2005,12 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                     push(j, i, y0, gh, xa, xb);
                 }
             } else {
-                let bh = gh / m as f32;
+                let (bh, pitch) = cluster(gh, m, ctx);
                 for j in 0..m {
                     let Some(v) = val(j, i) else { continue };
                     let xv = x(v);
                     let c = ser.get(j).map_or(ctx.accent, |s| s.ptc(i));
-                    let yj = y0 + j as f32 * bh;
+                    let yj = y0 + j as f32 * pitch;
                     let part = hits::hv(&cd, i, j).map(|h| {
                         h.filter(|h| *h != 0.0).map(|h| {
                             let xh = x(h);
@@ -1802,15 +2032,15 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             }
         }
         for e in &errs {
-            let bh = if o.stacked {
-                bands.bar
+            let (bh, pitch) = if o.stacked {
+                (bands.bar, 0.0)
             } else {
-                bands.bar / m as f32
+                cluster(bands.bar, m, ctx)
             };
             let k = if o.stacked { 0.0 } else { e.j as f32 };
-            for i in 0..bands.n {
+            for i in bands.shown() {
                 let Some((v, u, d)) = err_at(e.j, i) else { continue };
-                let c = t0 + bands.x(i) + k * bh + bh / 2.0;
+                let c = t0 + bands.x(i) + k * pitch + bh / 2.0;
                 whisker(
                     cv,
                     e,
@@ -1828,14 +2058,14 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             match (&ta, ta_at) {
                 (Some(ta), Some((a, s))) => draw_trends(
                     cv,
-                    &trend_fits(f, ser, bands.n, &|i| ta.at(i)),
+                    &trend_fits(f, ser, bands.shown(), &|i| ta.at(i)),
                     &|t, v| (x(v), t0 + a + ((t - ta.lo) * s) as f32),
                     tk.lo,
                     tk.hi,
                 ),
                 _ => draw_trends(
                     cv,
-                    &trend_fits(f, ser, bands.n, &|i| i as f64),
+                    &trend_fits(f, ser, bands.shown(), &|i| i as f64),
                     &|t, v| (x(v), t0 + bands.mid(0) + t as f32 * bands.step),
                     tk.lo,
                     tk.hi,
@@ -1851,8 +2081,8 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
         } else if f.x.show {
             let lh = line_h(cpx);
             let every = ((lh * 0.8 / bands.step).ceil() as usize).max(1);
-            let mut i = 0;
-            while i < bands.n {
+            let mut i = bands.from;
+            while i < bands.shown().end {
                 let t = fit(
                     ctx,
                     cd.cats.get(i).map(String::as_str).unwrap_or(""),
@@ -1864,7 +2094,8 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             }
         }
         if bands.scrolls() {
-            axes::scroll_bar(cv, ctx, true, false, (t0, bb), b.w - axes::SCROLL, &bands);
+            let strip = (t0, bb, b.w - axes::SCROLL);
+            axes::scroll_bar(cv, ctx, true, false, strip, &bands, (0.0, 0.0, b.w, b.h));
         }
         if x_th > 0.0 {
             let t = fit(ctx, &vtitle, xr - l, px);
@@ -1904,6 +2135,32 @@ pub struct LineOpts {
     pub stacked: bool,
     pub pct: bool,
     pub combo: bool,
+}
+
+/// The value range a small multiple of kind `k` (the body kinds of `lib::draw_body`) draws on
+/// its value axis, as its chart takes it from its data: columns and bars from zero, stacked
+/// ones by their stacks, lines and areas over their values. `None` for 100 % charts (always 0
+/// to 1) and combos (two axes), which keep their own scale.
+pub(crate) fn panel_range(ds: &Dataset, f: &Fmt, ctx: &Ctx<'_>, k: &str) -> Option<(f64, f64)> {
+    let (bars, stacked) = match k {
+        "col" | "bar" => (true, false),
+        "colS" | "barS" => (true, true),
+        "line" | "area" => (false, false),
+        "areaS" => (false, true),
+        _ => return None,
+    };
+    let cd = chart_data(
+        ds,
+        ctx,
+        Some(f),
+        bars,
+        if bars { MAX_SCROLLED_CATEGORIES } else { 400 },
+    );
+    let list: Vec<&Series> = cd.series.iter().filter(|s| !s.y2).collect();
+    if list.is_empty() || cd.cats.is_empty() {
+        return None;
+    }
+    Some(range(&list, cd.cats.len(), stacked, bars))
 }
 
 fn range(list: &[&Series], n: usize, stacked: bool, zero: bool) -> (f64, f64) {
@@ -1955,13 +2212,33 @@ fn merge_axes(f: &Fmt, l: (f64, f64), r: (f64, f64)) -> bool {
 
 pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: LineOpts) {
     use crate::axes::{self, Bands, Label, LabelPos, line_h};
-    let mut cd = chart_data(ds, ctx, Some(f), false, 400);
+    let mut cd = chart_data(
+        ds,
+        ctx,
+        Some(f),
+        false,
+        if o.combo { MAX_SCROLLED_CATEGORIES } else { 400 },
+    );
     crate::timeaxis::clip_to_range(&mut cd, &ds.cols, f);
     let n = cd.cats.len();
     if cd.series.is_empty() || n == 0 {
         return blank_visual(cv, ctx, b, ICON_LINE);
     }
     let px = ctx.chart_px;
+    if want_legend(f, &cd)
+        && side_legend(
+            cv,
+            ctx,
+            f,
+            &items(&cd.series),
+            &cd.legend_name,
+            b,
+            false,
+            |cv, b, f| line_chart(cv, ds, b, f, ctx, o),
+        )
+    {
+        return;
+    }
     let (lt, lb) = if want_legend(f, &cd) {
         place_legend(cv, ctx, f, &items(&cd.series), &cd.legend_name, b)
     } else {
@@ -2132,6 +2409,13 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
     if let Some(a) = &anom {
         anomaly_range(a, &mut l0, &mut h0);
     }
+    // small multiples share one scale
+    if !o.pct
+        && let Some((a, z)) = f.y.shared
+    {
+        l0 = l0.min(a);
+        h0 = h0.max(z);
+    }
     // one value axis for both when the line values share the columns' format and range
     if dual && !o.pct && merge_axes(f, (l0, h0), (r0, r1)) {
         dual = false;
@@ -2256,11 +2540,13 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
             } else {
                 0.0
             } - if end_left { 0.0 } else { end_w };
+        // the categories from the reader's first one (#35)
         bands = match &ta {
             Some(_) if cont => Bands::new(n, 1.0, ip, 0.0),
             Some(ta) => Bands::time(ta, r - l, ip),
-            None => Bands::new(n, r - l, ip, minw),
-        };
+            None => Bands::laid(n, r - l, ip, minw, fluent2_bars(ctx)),
+        }
+        .scroll_to(ctx.scrolled_to());
         let c = match (&ta, tmap(l, r)) {
             (Some(ta), Some((a, s))) => {
                 ticks = ta.ticks(ctx, r - l, a, s, cpx, &|w| {
@@ -2270,7 +2556,7 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
                 f.x.show.then(|| axes::tick_labels(cpx, widest))
             }
             _ => {
-                let vis: Vec<String> = cd.cats.iter().take(bands.n).cloned().collect();
+                let vis: Vec<String> = cd.cats.iter().skip(bands.from).take(bands.n).cloned().collect();
                 f.x.show
                     .then(|| axes::cat_labels(ctx, &vis, bands.step, cpx, ch, f))
             }
@@ -2290,7 +2576,8 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
     if r - l < 8.0 || bb - t0 - reserve < 8.0 {
         return;
     }
-    let shown = if cont { n } else { bands.n };
+    cv.plot_bottom = Some(bb);
+    let shown = if cont { 0..n } else { bands.shown() };
     let tm = tmap(l, r);
     // the distance between two categories (on a time axis: the smallest one)
     let band = match (&ta, tm) {
@@ -2309,7 +2596,7 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
             let (gc, gw, gd) = grid_of(&f.y, ctx);
             cv.line(l, yl(*t), r, yl(*t), gc, gw, gd);
         }
-        if let Some(s) = tl_l.get(k).filter(|s| !s.is_empty()) {
+        if let Some(s) = tl_l.get(k).filter(|s| !s.is_empty() && !f.y.bare) {
             tx(cv, ctx, l - 10.0, yl(*t), s, vpx, vcolor, Anchor::End);
         }
     }
@@ -2340,8 +2627,8 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
     };
     // lines join their points in time order
     let order: Vec<usize> = match &ta {
-        Some(ta) => ta.order().into_iter().filter(|i| *i < shown).collect(),
-        None => (0..shown).collect(),
+        Some(ta) => ta.order().into_iter().filter(|i| shown.contains(i)).collect(),
+        None => shown.clone().collect(),
     };
     let mut labels: Vec<Label> = Vec::new();
     let unit_l = axes::label_unit(&tk_l, f.y.units);
@@ -2352,7 +2639,7 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
         let gw = bands.bar;
         let y0 = yl(tk_l.base);
         let m = col_s.len();
-        for i in 0..shown {
+        for i in shown.clone() {
             let x0 = l + bands.x(i);
             let (mut p, mut q) = (0.0, 0.0);
             for (k, j) in col_idx.iter().enumerate() {
@@ -2370,8 +2657,8 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
                     }
                     (x0, gw, yl(a), yl(e))
                 } else {
-                    let bw = gw / m as f32;
-                    (x0 + k as f32 * bw, bw, y0, yl(x))
+                    let (bw, pitch) = cluster(gw, m, ctx);
+                    (x0 + k as f32 * pitch, bw, y0, yl(x))
                 };
                 let part = hits::hv(&cd, i, *j).map(|h| {
                     let base = if o.stacked {
@@ -2442,17 +2729,17 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
         }
         // the columns' error bars, over the columns and under the lines
         for e in &col_errs {
-            let bw = if o.stacked { gw } else { gw / m as f32 };
+            let (bw, pitch) = if o.stacked { (gw, 0.0) } else { cluster(gw, m, ctx) };
             let k = if o.stacked {
                 0.0
             } else {
                 col_idx.iter().position(|c| *c == e.j).unwrap_or(0) as f32
             };
-            for i in 0..shown {
+            for i in shown.clone() {
                 let Some((x, u, d)) = col_err(e.j, i) else {
                     continue;
                 };
-                let c = l + bands.x(i) + k * bw + bw / 2.0;
+                let c = l + bands.x(i) + k * pitch + bw / 2.0;
                 whisker(
                     cv,
                     e,
@@ -2555,7 +2842,10 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
                                 poly_pts.push((last.0, base_y));
                                 poly_pts.push((first.0, base_y));
                             }
-                            cv.polygon(&poly_pts, se.color, 0.3);
+                            // a lone area: Desktop 2.161.732.0 fills it at 40 % under Fluent 2,
+                            // as it fills stacked areas (docs/render.md *Fluent 2 details*)
+                            let a = if fluent2_bars(ctx) { 0.4 } else { 0.3 };
+                            cv.polygon(&poly_pts, se.color, a);
                         }
                     }
                 }
@@ -2622,7 +2912,7 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
                 && band > lpx * 2.0
             {
                 let unit = if dual { unit_r } else { unit_l };
-                for i in 0..shown {
+                for i in shown.clone() {
                     if let Some(x) = se.vals.get(i).copied().flatten() {
                         labels.push(Label {
                             x: xi(i),
@@ -2685,14 +2975,14 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
         match (&ta, tm) {
             (Some(ta), Some((a, s))) => draw_trends(
                 cv,
-                &trend_fits(f, &left_owned, shown, &|i| ta.at(i)),
+                &trend_fits(f, &left_owned, shown.clone(), &|i| ta.at(i)),
                 &|t, v| (l + a + ((t - ta.lo) * s) as f32, yl(v)),
                 tk_l.lo,
                 tk_l.hi,
             ),
             _ => draw_trends(
                 cv,
-                &trend_fits(f, &left_owned, shown, &|i| i as f64),
+                &trend_fits(f, &left_owned, shown.clone(), &|i| i as f64),
                 &|t, v| (xi(0) + t as f32 * band, yl(v)),
                 tk_l.lo,
                 tk_l.hi,
@@ -2708,7 +2998,7 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
                 ctx,
                 cl,
                 &texts,
-                texts.len(),
+                0..texts.len(),
                 crate::timeaxis::tick_room(&ticks, r - l),
                 f.x.color.unwrap_or(ctx.muted),
                 &|k| l + ticks.get(k).map_or(0.0, |t| t.0),
@@ -2730,7 +3020,7 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
     }
     if !cont && bands.scrolls() {
         let at = b.h - lb - x_th - axes::SCROLL;
-        axes::scroll_bar(cv, ctx, false, false, (l, r), at, &bands);
+        axes::scroll_bar(cv, ctx, false, false, (l, r, at), &bands, (0.0, 0.0, b.w, b.h));
     }
     if x_th > 0.0 {
         let t = fit(ctx, &ctitle, r - l, px);
@@ -2764,38 +3054,49 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
 // --- waterfall, scatter (pie, donut, gauge, KPI, funnel, treemap: parts.rs) -----------------------------------------------------
 
 /// Breakdown items a waterfall shows for each category before it sums the rest into one "Other"
-/// step: the five largest contributors (Learn's waterfall chart page; `breakdown.maxBreakdowns`
-/// is not read yet).
+/// step when `breakdown.maxBreakdowns` is not set: the five largest, as Desktop 2.161.732.0 drew
+/// them (docs/render.md, *Third reading*).
 const WATERFALL_BREAKDOWNS: usize = 5;
 /// Most distinct breakdown items read per category (the rest join "Other").
 const MAX_BREAKDOWN_ITEMS: usize = 1000;
+/// A waterfall breakdown's "Other" step, whatever its sign (Desktop 2.161.732.0).
+const WATERFALL_OTHER: Rgb = Rgb(0xFD, 0xCF, 0xB4);
 
-/// A waterfall's breakdown (its `Breakdown` well): for each category, the change of each
-/// breakdown item (the value column `vcol` summed over the category's rows of that item), the
-/// largest first by size, items without a change left out, and past `max` the rest summed into
-/// one "Other" step. Empty without a breakdown column.
+/// One step of a breakdown: its item's name, its change and whether it is the "Other" step.
+type BreakdownStep = (String, f64, bool);
+
+/// A waterfall's breakdown (its `Breakdown` well), as Desktop 2.161.732.0 draws it: for each
+/// category after the first, the change of each breakdown item (the value column `vcol` summed
+/// over the category's rows of that item) from the previous category, items without a change
+/// left out, the `max` largest by size and the rest summed into one "Other" step, these steps in
+/// decreasing order of their change (Other among them by its own). The first category has no
+/// steps. `None` without a breakdown column.
 fn waterfall_breakdown(
     ds: &Dataset,
     cd: &ChartData,
     vcol: Option<usize>,
     ctx: &Ctx<'_>,
     max: usize,
-) -> Vec<Vec<(String, f64)>> {
+) -> Option<Vec<Vec<BreakdownStep>>> {
     let bi = ds
         .cols
         .iter()
         .position(|c| c.role.eq_ignore_ascii_case("breakdown"));
     let (Some(bi), Some(ci), Some(vi)) = (bi, cd.ci, vcol) else {
-        return Vec::new();
+        return None;
     };
     if !cd.more.is_empty() {
-        return Vec::new();
+        return None;
     }
     let bcf = ds.cols.get(bi).map(|c| c.cf());
     let at: std::collections::HashMap<String, usize> =
         cd.raw.iter().enumerate().map(|(i, x)| (key_of(x), i)).collect();
-    // per category: (item key, label, change) and the change of the items past the cap
-    let mut per: Vec<(Vec<(String, String, f64)>, f64)> = vec![(Vec::new(), 0.0); cd.cats.len()];
+    // every item's label, by key, in order of first appearance
+    let mut names: Vec<(String, String)> = Vec::new();
+    // per category: each item's value (by its index in `names`) and the value of the items past
+    // the cap
+    let mut per: Vec<(std::collections::HashMap<usize, f64>, f64)> =
+        vec![(std::collections::HashMap::new(), 0.0); cd.cats.len()];
     for r in &ds.rows {
         let Some(i) = r.get(ci).and_then(|x| at.get(&key_of(x))) else {
             continue;
@@ -2808,70 +3109,183 @@ fn waterfall_breakdown(
         };
         let item = r.get(bi).cloned().unwrap_or(Value::Null);
         let k = key_of(&item);
-        if let Some(e) = items.iter_mut().find(|e| e.0 == k) {
-            e.2 += x;
-        } else if items.len() < MAX_BREAKDOWN_ITEMS {
-            let t = fmt_cell(&item, bcf.as_ref(), &ctx.loc, false);
-            items.push((k, if t.is_empty() { ctx.blank() } else { t }, x));
-        } else {
-            *over += x;
-        }
-    }
-    per.into_iter()
-        .map(|(mut items, over)| {
-            items.retain(|e| e.2 != 0.0);
-            items.sort_by(|a, b| b.2.abs().total_cmp(&a.2.abs()));
-            let rest: f64 = items.iter().skip(max).map(|e| e.2).sum::<f64>() + over;
-            let many = items.len() > max || over != 0.0;
-            let mut out: Vec<(String, f64)> = items.into_iter().take(max).map(|e| (e.1, e.2)).collect();
-            if many {
-                out.push((ctx.t("other", "Other"), rest));
+        let n = match names.iter().position(|e| e.0 == k) {
+            Some(n) => n,
+            None if names.len() < MAX_BREAKDOWN_ITEMS => {
+                let t = fmt_cell(&item, bcf.as_ref(), &ctx.loc, false);
+                names.push((k, if t.is_empty() { ctx.blank() } else { t }));
+                names.len() - 1
             }
-            out
-        })
-        .collect()
+            None => {
+                *over += x;
+                continue;
+            }
+        };
+        *items.entry(n).or_insert(0.0) += x;
+    }
+    let other = ctx.t("other", "Other");
+    let mut out = vec![Vec::new()];
+    for w in per.windows(2) {
+        let [(was, was_over), (now, now_over)] = w else {
+            continue;
+        };
+        let mut changes: Vec<(String, f64)> = names
+            .iter()
+            .enumerate()
+            .map(|(n, (_, name))| {
+                let v = |m: &std::collections::HashMap<usize, f64>| m.get(&n).copied().unwrap_or(0.0);
+                (name.clone(), v(now) - v(was))
+            })
+            .filter(|e| e.1 != 0.0)
+            .collect();
+        changes.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+        let over = now_over - was_over;
+        let many = changes.len() > max || over != 0.0;
+        let rest: f64 = changes.iter().skip(max).map(|e| e.1).sum::<f64>() + over;
+        let mut steps: Vec<BreakdownStep> = changes
+            .into_iter()
+            .take(max)
+            .map(|(name, d)| (name, d, false))
+            .collect();
+        if many {
+            steps.push((other.clone(), rest, true));
+        }
+        steps.sort_by(|a, b| b.1.total_cmp(&a.1));
+        out.push(steps);
+    }
+    out.truncate(cd.cats.len());
+    Some(out)
+}
+
+/// What a waterfall step shows: an item's change, the breakdown's "Other" step, a category's own
+/// column (with a breakdown) or the final total.
+#[derive(Clone, Copy, PartialEq)]
+enum WaterfallStep {
+    Change,
+    Other,
+    Column,
+    Total,
+}
+
+/// Where Desktop 2.161.732.0's plot box starts in a chart's body under Fluent 2 (page px): 16.23 px
+/// into the visual, the body 8 px.
+const PLOT_BOX: f32 = 8.23;
+/// How far right of its bar's centre a waterfall's first 35° label keeps the plot box's left
+/// edge (page px): Desktop 2.161.732.0 cut "Central metropolitan area" so that its run across
+/// (its width times cos 35°) stayed within its bar's centre less 9.06 px (16.0 to 16.2 px past
+/// its text's anchor, on 20 cut labels of waterfalls 480 to 720 px wide; docs/render.md
+/// "Waterfall breakdown labels").
+const TURN_KEEP: f32 = 9.06;
+/// Where a waterfall's plot starts when its first 35° label does not fit, from the plot box's
+/// left edge (Desktop 2.161.732.0: 45 px on every waterfall whose first label was cut, whatever
+/// its value axis's width, unless the axis took more; a label that fitted moved nothing, and no
+/// move part of the way was seen).
+const TURN_PLOT_LEFT: f32 = 45.0;
+
+/// Where a waterfall's plot starts for its first 35° label `first`, the plot starting at `left`
+/// and the label's bar centred `mid` px into it: [`TURN_PLOT_LEFT`] when the label's run across
+/// does not fit; `None` when it fits, or for other labels.
+fn turned_plot_left(
+    ctx: &Ctx<'_>,
+    cl: &crate::axes::CatLabels,
+    first: &str,
+    left: f32,
+    mid: f32,
+) -> Option<f32> {
+    let crate::axes::CatMode::Turn(deg) = cl.mode else {
+        return None;
+    };
+    let run = tw(ctx, first, cl.px) * deg.to_radians().cos();
+    (deg < 90.0 && run > left + mid - PLOT_BOX - TURN_KEEP).then_some(PLOT_BOX + TURN_PLOT_LEFT)
 }
 
 pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
-    let cd = chart_data(ds, ctx, Some(f), false, 60);
+    // a breakdown's steps scroll; without one the steps share the plot's width
+    let scrolls = ds.cols.iter().any(|c| c.role.eq_ignore_ascii_case("breakdown"));
+    let cd = chart_data(
+        ds,
+        ctx,
+        Some(f),
+        false,
+        if scrolls { MAX_SCROLLED_CATEGORIES } else { 60 },
+    );
     let Some(se) = cd.series.first().filter(|_| !cd.cats.is_empty()) else {
         return blank_visual(cv, ctx, b, ICON_BAR);
     };
-    let parts = waterfall_breakdown(ds, &cd, se.src, ctx, WATERFALL_BREAKDOWNS);
-    // the steps (label, start, end, change, total, category), and the axis groups: a category's
-    // label under its steps (one step, or one per breakdown item), (label, first, last step)
-    let mut steps: Vec<(String, f64, f64, f64, bool, usize)> = Vec::new();
+    let max = fin(crate::data::get(
+        crate::data::get(&f.raw, "waterfall"),
+        "max_breakdowns",
+    ))
+    .map_or(WATERFALL_BREAKDOWNS, |m| {
+        m.clamp(1.0, MAX_BREAKDOWN_ITEMS as f64) as usize
+    });
+    let parts = waterfall_breakdown(ds, &cd, se.src, ctx, max);
+    let broken = parts.is_some();
+    // the steps (label, start, end, change, kind, category), and the axis groups: a category's
+    // label under its steps, (label, first, last step)
+    let mut steps: Vec<(String, f64, f64, f64, WaterfallStep, usize)> = Vec::new();
     let mut groups: Vec<(String, usize, usize)> = Vec::new();
     let (mut run, mut lo, mut hi) = (0.0f64, 0.0f64, 0.0f64);
+    // with a breakdown the value axis spans the steps' ends and the columns' tops, not zero:
+    // Desktop 2.161.732.0 drew 70K to 86K for steps between 74K and 85K, the columns cut at the
+    // plot's bottom
+    let (mut blo, mut bhi) = (f64::INFINITY, f64::NEG_INFINITY);
     for (i, c) in cd.cats.iter().enumerate() {
         let x = se.vals.get(i).copied().flatten().unwrap_or(0.0);
         let first = steps.len();
-        let changes = match parts.get(i).filter(|p| !p.is_empty()) {
-            Some(p) => p.clone(),
-            None => vec![(c.clone(), x)],
-        };
-        for (name, d) in changes {
-            steps.push((name, run, run + d, d, false, i));
-            run += d;
-            lo = lo.min(run);
-            hi = hi.max(run);
+        match &parts {
+            // with a breakdown, Desktop 2.161.732.0 steps from the previous category by the items'
+            // changes, then draws the category's own column; no total at the end
+            Some(parts) => {
+                for (name, d, other) in parts.get(i).into_iter().flatten() {
+                    let kind = if *other {
+                        WaterfallStep::Other
+                    } else {
+                        WaterfallStep::Change
+                    };
+                    steps.push((name.clone(), run, run + d, *d, kind, i));
+                    blo = blo.min(run);
+                    bhi = bhi.max(run);
+                    run += d;
+                    lo = lo.min(run);
+                    hi = hi.max(run);
+                }
+                steps.push((c.clone(), 0.0, x, x, WaterfallStep::Column, i));
+                run = x;
+                blo = blo.min(run);
+                bhi = bhi.max(run);
+            }
+            None => {
+                steps.push((c.clone(), run, run + x, x, WaterfallStep::Change, i));
+                run += x;
+            }
         }
+        lo = lo.min(run);
+        hi = hi.max(run);
         groups.push((c.clone(), first, steps.len().saturating_sub(1)));
     }
-    let total = ctx.t("total", "Total");
-    steps.push((total.clone(), 0.0, run, run, true, cd.cats.len()));
-    let last = steps.len().saturating_sub(1);
-    groups.push((total, last, last));
-    let broken = !parts.is_empty();
+    if broken && blo <= bhi {
+        (lo, hi) = (blo, bhi);
+    }
+    if !broken {
+        let total = ctx.t("total", "Total");
+        steps.push((total.clone(), 0.0, run, run, WaterfallStep::Total, cd.cats.len()));
+        let last = steps.len().saturating_sub(1);
+        groups.push((total, last, last));
+    }
     let px = ctx.chart_px;
     let n = steps.len();
     // Desktop's waterfall legend: increase, decrease, total
     let (lt, lb) = if f.legend_show != Some(false) {
-        let items = [
+        let mut items = vec![
             (ctx.t("increase", "Increase"), ctx.good()),
             (ctx.t("decrease", "Decrease"), ctx.bad(BAD)),
             (ctx.t("total", "Total"), ctx.color(0)),
         ];
+        // a breakdown's legend also lists Other, with or without an Other step
+        if broken {
+            items.push((ctx.t("other", "Other"), WATERFALL_OTHER));
+        }
         place_legend(cv, ctx, f, &items, "", b)
     } else {
         (0.0, 0.0)
@@ -2879,7 +3293,13 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
     use crate::axes::{self, Bands, line_h};
     let vpx = f.y.px.unwrap_or(px);
     let cpx = f.x.px.unwrap_or(px);
-    let names: Vec<String> = groups.iter().map(|g| g.0.clone()).collect();
+    // with a breakdown every step has its label: its item, or its category under its column
+    // (Desktop 2.161.732.0); without one, each category's label sits under its step
+    let names: Vec<String> = if broken {
+        steps.iter().map(|s| s.0.clone()).collect()
+    } else {
+        groups.iter().map(|g| g.0.clone()).collect()
+    };
     // a category's label is centred under its steps, and has the room up to its neighbours'
     // centres (one step each without a breakdown); the labels lie flat when each fits its own
     // room, else they wrap or turn to fit the smallest
@@ -2915,7 +3335,14 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
     let mut l = 0.0f32;
     let r = b.w;
     let mut bands = Bands::new(n, 1.0, ip, 0.0);
-    let mut cl = None;
+    let mut cl: Option<axes::CatLabels> = None;
+    // a breakdown's steps scroll over Desktop 2.161.732.0's thinner, translucent bar under Fluent 2
+    let stepped_bar = broken && fluent2_bars(ctx);
+    let scroll_px = if stepped_bar {
+        axes::SCROLL_STEPS
+    } else {
+        axes::SCROLL
+    };
     for _ in 0..2 {
         let af = tick_fmt(&tk, &se.col.cf(), ctx, f.y.units);
         tl = tk
@@ -2928,11 +3355,26 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         } else {
             2.0
         };
-        bands = Bands::new(n, r - l, ip, 0.0);
-        let c =
+        // with 35° labels, the plot moves right when the first label does not fit (Desktop
+        // 2.161.732.0)
+        if broken
+            && let (Some(c), Some(first)) = (&cl, names.get(bands.from))
+            && let Some(left) = turned_plot_left(ctx, c, first, l, bands.mid(bands.from))
+        {
+            l = l.max(left);
+        }
+        let c = if broken {
+            // the steps from the reader's first one (#35)
+            bands = Bands::stepped(n, r - l, ip, axes::min_cat(f), fluent2_bars(ctx))
+                .scroll_to(ctx.scrolled_to());
+            f.x.show.then(|| axes::step_labels(ctx, &names, &bands, cpx, ch))
+        } else {
+            bands = Bands::laid(n, r - l, ip, 0.0, fluent2_bars(ctx));
             f.x.show
-                .then(|| axes::cat_labels(ctx, &names, group_w(&bands), cpx, ch, f));
-        bb = b.h - lb - c.as_ref().map_or(4.0, |c| c.h);
+                .then(|| axes::cat_labels(ctx, &names, group_w(&bands), cpx, ch, f))
+        };
+        let scroll = if bands.scrolls() { scroll_px } else { 0.0 };
+        bb = b.h - lb - scroll - c.as_ref().map_or(4.0, |c| c.h);
         cl = c;
         tk = axes::scale(lo, hi, bb - t0, true, vpx, Some(&f.y));
     }
@@ -2971,25 +3413,29 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         .find(|c| c.role.eq_ignore_ascii_case("breakdown"))
         .map(|c| c.name.clone())
         .unwrap_or_default();
-    for (i, (name, a, e, x, total, cat)) in steps.iter().enumerate() {
-        let (ya, yb) = (y(*a), y(*e));
-        let c = if *total {
-            ctx.color(0)
-        } else if *x >= 0.0 {
-            ctx.good()
-        } else {
-            ctx.bad(BAD)
+    // a scrolling breakdown shows the steps from the reader's first one; a column whose base is
+    // under the axis' start is cut at the plot's bottom
+    let shown = bands.shown();
+    let clip = |v: f32| v.clamp(t0, bb);
+    for (i, (name, a, e, x, kind, cat)) in steps.iter().enumerate().skip(shown.start).take(shown.len()) {
+        let (ya, yb) = (clip(y(*a)), clip(y(*e)));
+        let total = *kind == WaterfallStep::Total;
+        let c = match kind {
+            WaterfallStep::Total | WaterfallStep::Column => ctx.color(0),
+            WaterfallStep::Other => WATERFALL_OTHER,
+            WaterfallStep::Change if *x >= 0.0 => ctx.good(),
+            WaterfallStep::Change => ctx.bad(BAD),
         };
         let x0 = l + bands.x(i);
         let (top, hh) = (ya.min(yb), (ya - yb).abs().max(0.5));
         // a category's step is a data point (the total is not); the selection fades the others
-        let pt = if *total {
+        let pt = if total {
             Vec::new()
         } else {
             crate::hits::cd_point(&cd, Some(*cat), None)
         };
         cv.rect(x0, top, gw, hh, c, ctx.ix.alpha(&pt));
-        if !*total && ctx.ix.on() {
+        if !total && ctx.ix.on() {
             let shape = crate::hits::HitShape::Rect {
                 x: x0,
                 y: top,
@@ -2997,7 +3443,7 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
                 h: hh,
             };
             // a breakdown step's tip: its category, its item and its change
-            let tip = if broken {
+            let tip = if broken && *kind != WaterfallStep::Column {
                 vec![
                     (
                         cd.cat_name.clone(),
@@ -3012,24 +3458,58 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
             cv.hit(ctx.ix.hit(shape, ctx.ix.select(&pt), tip));
         }
         // connector from this bar's start to the next bar's end, at this bar's end
-        if i + 1 < n {
+        if i + 1 < shown.end {
             cv.line(x0, yb, x0 + bands.step + gw, yb, Rgb(0xa6, 0xa6, 0xa6), 1.0, None);
         }
     }
     if let Some(cl) = &cl {
-        // each category's label centred under its steps
-        let mid = |g: usize| groups.get(g).map_or(0.0, |g| l + centre(&bands, g));
-        axes::draw_cat_labels(
-            cv,
-            ctx,
-            cl,
-            &names,
-            groups.len(),
-            group_w(&bands),
-            f.x.color.unwrap_or(ctx.muted),
-            &mid,
-            bb,
-        );
+        if broken {
+            // each step's label under its bar, the first cut to the room it has
+            let mid = |i: usize| l + bands.mid(i);
+            let mut names = names.clone();
+            if let (axes::CatMode::Turn(deg), Some(first)) = (&cl.mode, names.get_mut(shown.start))
+                && *deg < 90.0
+            {
+                let room = (mid(shown.start) - PLOT_BOX - TURN_KEEP) / deg.to_radians().cos().max(0.1);
+                if tw(ctx, first, cpx) > room {
+                    *first = fit(ctx, first, room.max(cpx), cpx);
+                }
+            }
+            axes::draw_cat_labels(
+                cv,
+                ctx,
+                cl,
+                &names,
+                shown,
+                bands.step,
+                f.x.color.unwrap_or(ctx.muted),
+                &mid,
+                bb,
+            );
+        } else {
+            // each category's label centred under its steps
+            let mid = |g: usize| groups.get(g).map_or(0.0, |g| l + centre(&bands, g));
+            axes::draw_cat_labels(
+                cv,
+                ctx,
+                cl,
+                &names,
+                0..groups.len(),
+                group_w(&bands),
+                f.x.color.unwrap_or(ctx.muted),
+                &mid,
+                bb,
+            );
+        }
+    }
+    if bands.scrolls() {
+        let at = b.h - lb - scroll_px;
+        let area = (0.0, 0.0, b.w, b.h);
+        if stepped_bar {
+            axes::stepped_scroll_bar(cv, ctx, (l, r), at, &bands, area);
+        } else {
+            axes::scroll_bar(cv, ctx, false, false, (l, r, at), &bands, area);
+        }
     }
 }
 
@@ -3103,6 +3583,14 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     // `markers.transparency` (%), else Desktop's slightly see-through dots
     let alpha =
         fin(crate::data::get(sc, "transparency")).map_or(0.85, |t| 1.0 - t.clamp(0.0, 100.0) / 100.0) as f32;
+    if !its.is_empty()
+        && f.legend_show != Some(false)
+        && side_legend(cv, ctx, f, &its, "", b, false, |cv, b, f| {
+            scatter_chart(cv, ds, b, f, ctx)
+        })
+    {
+        return;
+    }
     let (lt, lb) = if !its.is_empty() && f.legend_show != Some(false) {
         place_legend(cv, ctx, f, &its, "", b)
     } else {

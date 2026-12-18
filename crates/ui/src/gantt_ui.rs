@@ -244,7 +244,7 @@ fn toggles(app: &App) -> Vec<(String, Rect, String, Value)> {
         .collect()
 }
 
-fn focus_ring(ui: &Ui, r: Rect) {
+pub(crate) fn focus_ring(ui: &Ui, r: Rect) {
     let tokens = crate::theme::Tokens::get(ui.ctx());
     ui.painter().rect_stroke(
         r.expand(1.0),
@@ -255,7 +255,7 @@ fn focus_ring(ui: &Ui, r: Rect) {
 }
 
 /// The keys pressed this frame among `keys`, consumed (their first match).
-fn pressed(ui: &Ui, keys: &[Key]) -> Option<Key> {
+pub(crate) fn pressed(ui: &Ui, keys: &[Key]) -> Option<Key> {
     ui.ctx().input_mut(|i| {
         keys.iter()
             .copied()
@@ -484,7 +484,7 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
 
 /// Whole lines from `delta` pixels at `per_line` pixels a line, the remainder carried in the
 /// widget's memory (`id`) to the next frame.
-fn drag_lines(ui: &Ui, id: Id, delta: f32, per_line: f32) -> i64 {
+pub(crate) fn drag_lines(ui: &Ui, id: Id, delta: f32, per_line: f32) -> i64 {
     let key = id.with("acc");
     let acc: f32 = ui.ctx().data(|d| d.get_temp(key)).unwrap_or(0.0) + delta / per_line.max(1e-3);
     let whole = acc.trunc();

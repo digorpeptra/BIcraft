@@ -1,0 +1,562 @@
+{
+  "source": "Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-17: a report we generated (cargo xtask oracle-gen decomp's model and data, our own trees) opened and read through the report page's DOM (xtask/decomposition-tree-oracle/read.mjs, extended to click the scroll arrows and hover a bar). Lengths in report-page pixels; the bar is 130 px wide.",
+  "bar_width": 130,
+  "negative_bars": {
+    "note": "Net = SUM(Amount) - 1.7 * SUM(Cost) by Product from the root (X01) and under West (X13): a level holding a negative value puts zero in the middle of the bar; positive bars grow right from it, negative ones left, both scaled so the largest absolute value fills half the bar. A level without a negative (the regions of X13) keeps zero at the left. Negative bars take #12239E with no negativeBarColor set; the values show with their minus sign.",
+    "negative_color": "#12239E",
+    "levels": [
+      {
+        "tree": "X01",
+        "nodes": [
+          {
+            "label": "P00",
+            "value": 3408,
+            "bar": 18.1,
+            "from": 65
+          },
+          {
+            "label": "P01",
+            "value": 12210,
+            "bar": 65,
+            "from": 65
+          },
+          {
+            "label": "P02",
+            "value": 6861,
+            "bar": 36.5,
+            "from": 65
+          },
+          {
+            "label": "P03",
+            "value": -825,
+            "bar": 4.4,
+            "from": 60.6
+          },
+          {
+            "label": "P04",
+            "value": 428,
+            "bar": 2.3,
+            "from": 65
+          },
+          {
+            "label": "P05",
+            "value": 5603,
+            "bar": 29.8,
+            "from": 65
+          },
+          {
+            "label": "P06",
+            "value": 8806,
+            "bar": 46.9,
+            "from": 65
+          },
+          {
+            "label": "P07",
+            "value": 4237,
+            "bar": 22.6,
+            "from": 65
+          },
+          {
+            "label": "P08",
+            "value": -652,
+            "bar": 3.5,
+            "from": 61.5
+          },
+          {
+            "label": "P09",
+            "value": -1191,
+            "bar": 6.3,
+            "from": 58.7
+          },
+          {
+            "label": "P10",
+            "value": 10218,
+            "bar": 54.4,
+            "from": 65
+          },
+          {
+            "label": "P11",
+            "value": 6757,
+            "bar": 36,
+            "from": 65
+          },
+          {
+            "label": "P12",
+            "value": 1009,
+            "bar": 5.4,
+            "from": 65
+          }
+        ]
+      },
+      {
+        "tree": "X13",
+        "nodes": [
+          {
+            "label": "P00",
+            "value": -574,
+            "bar": 23.8,
+            "from": 41.2
+          },
+          {
+            "label": "P01",
+            "value": 932,
+            "bar": 38.7,
+            "from": 65
+          },
+          {
+            "label": "P02",
+            "value": 709,
+            "bar": 29.4,
+            "from": 65
+          },
+          {
+            "label": "P03",
+            "value": 369,
+            "bar": 15.3,
+            "from": 65
+          },
+          {
+            "label": "P04",
+            "value": -175,
+            "bar": 7.3,
+            "from": 57.7
+          },
+          {
+            "label": "P05",
+            "value": -145,
+            "bar": 6,
+            "from": 59
+          },
+          {
+            "label": "P06",
+            "value": 628,
+            "bar": 26.1,
+            "from": 65
+          },
+          {
+            "label": "P07",
+            "value": 308,
+            "bar": 12.8,
+            "from": 65
+          },
+          {
+            "label": "P08",
+            "value": -173,
+            "bar": 7.2,
+            "from": 57.8
+          },
+          {
+            "label": "P09",
+            "value": -856,
+            "bar": 35.5,
+            "from": 29.5
+          },
+          {
+            "label": "P10",
+            "value": 1566,
+            "bar": 65,
+            "from": 65
+          },
+          {
+            "label": "P11",
+            "value": 1118,
+            "bar": 46.4,
+            "from": 65
+          },
+          {
+            "label": "P12",
+            "value": 897,
+            "bar": 37.2,
+            "from": 65
+          }
+        ]
+      },
+      {
+        "tree": "X13 regions",
+        "nodes": [
+          {
+            "label": "Central",
+            "value": 3427,
+            "bar": 21.9,
+            "from": 0
+          },
+          {
+            "label": "East",
+            "value": 7287,
+            "bar": 46.5,
+            "from": 0
+          },
+          {
+            "label": "North",
+            "value": 17927,
+            "bar": 114.4,
+            "from": 0
+          },
+          {
+            "label": "South",
+            "value": 20367,
+            "bar": 130,
+            "from": 0
+          },
+          {
+            "label": "West",
+            "value": 4992,
+            "bar": 31.9,
+            "from": 0
+          }
+        ]
+      }
+    ]
+  },
+  "axis_range": {
+    "note": "dataBars.axisStart and axisEnd: a bar's length is (value - axisStart) / (axisEnd - axisStart) of the bar, kept between empty and full, the root included.",
+    "cases": [
+      {
+        "tree": "X03",
+        "axisStart": 0,
+        "axisEnd": 300000,
+        "nodes": [
+          {
+            "label": "Total",
+            "value": 593333,
+            "bar": 130
+          },
+          {
+            "label": "Central",
+            "value": 41223,
+            "bar": 17.9
+          },
+          {
+            "label": "East",
+            "value": 119903,
+            "bar": 52
+          },
+          {
+            "label": "North",
+            "value": 168401,
+            "bar": 73
+          },
+          {
+            "label": "South",
+            "value": 190743,
+            "bar": 82.7
+          }
+        ]
+      },
+      {
+        "tree": "X04",
+        "axisStart": 50000,
+        "axisEnd": 150000,
+        "nodes": [
+          {
+            "label": "Total",
+            "value": 593333,
+            "bar": 130
+          },
+          {
+            "label": "Central",
+            "value": 41223,
+            "bar": 0
+          },
+          {
+            "label": "East",
+            "value": 119903,
+            "bar": 90.9
+          },
+          {
+            "label": "North",
+            "value": 168401,
+            "bar": 130
+          },
+          {
+            "label": "South",
+            "value": 190743,
+            "bar": 130
+          }
+        ]
+      }
+    ]
+  },
+  "colors": {
+    "note": "X02: positiveBarColor #E66C37 colours the positive bars and the root; X05: a dataBarColor given by a measure (a field-value colour) leaves every bar in the default #118DFF. D27 (testsupport/decomp_oracle/corpus.json): positiveBarColor given by a measure (Bar colour: #E66C37 when Amount - 1.7 * Cost passes 6 000, else #6B007B) colours every positive bar and the root with the measure's value at the tree's total, also the members for which the measure gives #6B007B; negativeBarColor '#E044A7' colours the negatives.",
+    "positive_bar_color": {
+      "set": "#E66C37",
+      "root": "#E66C37",
+      "positive": "#E66C37",
+      "negative": "#12239E"
+    },
+    "measure_data_bar_color": [
+      "#118DFF"
+    ],
+    "positive_bar_measure": {
+      "tree": "D27",
+      "measure": "Bar colour",
+      "drawn": "#E66C37",
+      "negative": "#E044A7"
+    }
+  },
+  "tooltip": {
+    "note": "X06, Region by Total with Margin % in Tooltips: hovering Central shows the level's field and member, the analyzed measure, then each tooltip field, formatted as the model formats them.",
+    "hovered": "Central",
+    "rows": [
+      [
+        "Region",
+        "Central"
+      ],
+      [
+        "Total",
+        "41 223"
+      ],
+      [
+        "Margin %",
+        "46,1%"
+      ]
+    ]
+  },
+  "windows": {
+    "note": "A level with no selected member: the members shown from `start` (0-based) when the tree opens, with the bars that fit. The window ends at the tenth member, or four members before the last when that comes first: 14-member levels end four before their last (both rules agree), 15-, 28- and 42-member levels (D29-D32, Desktop 2.161.732.0, testsupport/decomp_oracle/corpus.json) at the tenth, a 5-member one starts at 0. X trees were read on 2026-12-17 for the decomp_tree observations, D trees are the corpus.",
+    "cases": [
+      {
+        "tree": "X07",
+        "total": 14,
+        "shown": 4,
+        "start": 6,
+        "density": "default"
+      },
+      {
+        "tree": "X08",
+        "total": 14,
+        "shown": 5,
+        "start": 5,
+        "density": "default"
+      },
+      {
+        "tree": "X09",
+        "total": 14,
+        "shown": 6,
+        "start": 4,
+        "density": "default"
+      },
+      {
+        "tree": "X10",
+        "total": 14,
+        "shown": 7,
+        "start": 3,
+        "density": "default"
+      },
+      {
+        "tree": "X11",
+        "total": 14,
+        "shown": 8,
+        "start": 2,
+        "density": "default"
+      },
+      {
+        "tree": "X14",
+        "total": 14,
+        "shown": 5,
+        "start": 5,
+        "density": "dense"
+      },
+      {
+        "tree": "X01",
+        "total": 14,
+        "shown": 13,
+        "start": 0,
+        "density": "default"
+      },
+      {
+        "tree": "X03",
+        "total": 5,
+        "shown": 4,
+        "start": 0,
+        "density": "default"
+      },
+      {
+        "tree": "X12",
+        "total": 5,
+        "shown": 3,
+        "start": 0,
+        "density": "default"
+      },
+      {
+        "tree": "D29",
+        "total": 15,
+        "shown": 4,
+        "start": 6,
+        "density": "default"
+      },
+      {
+        "tree": "D30",
+        "total": 28,
+        "shown": 4,
+        "start": 6,
+        "density": "default"
+      },
+      {
+        "tree": "D31",
+        "total": 42,
+        "shown": 9,
+        "start": 1,
+        "density": "default"
+      },
+      {
+        "tree": "D32",
+        "total": 28,
+        "shown": 5,
+        "start": 5,
+        "density": "default"
+      }
+    ]
+  },
+  "scroll": {
+    "note": "Each click on a level's down arrow shows the next `shown` members, its up arrow the previous ones, the start kept between 0 and total - shown: a full window per click.",
+    "cases": [
+      {
+        "tree": "X07",
+        "total": 14,
+        "shown": 4,
+        "start": 6,
+        "clicks": [
+          {
+            "click": "down",
+            "start": 10
+          },
+          {
+            "click": "up",
+            "start": 6
+          },
+          {
+            "click": "up",
+            "start": 2
+          }
+        ]
+      },
+      {
+        "tree": "X08",
+        "total": 14,
+        "shown": 5,
+        "start": 5,
+        "clicks": [
+          {
+            "click": "down",
+            "start": 9
+          },
+          {
+            "click": "up",
+            "start": 4
+          },
+          {
+            "click": "up",
+            "start": 0
+          }
+        ]
+      },
+      {
+        "tree": "X09",
+        "total": 14,
+        "shown": 6,
+        "start": 4,
+        "clicks": [
+          {
+            "click": "down",
+            "start": 8
+          },
+          {
+            "click": "up",
+            "start": 2
+          },
+          {
+            "click": "up",
+            "start": 0
+          }
+        ]
+      },
+      {
+        "tree": "X10",
+        "total": 14,
+        "shown": 7,
+        "start": 3,
+        "clicks": [
+          {
+            "click": "down",
+            "start": 7
+          },
+          {
+            "click": "up",
+            "start": 0
+          }
+        ]
+      },
+      {
+        "tree": "X11",
+        "total": 14,
+        "shown": 8,
+        "start": 2,
+        "clicks": [
+          {
+            "click": "down",
+            "start": 6
+          },
+          {
+            "click": "up",
+            "start": 0
+          }
+        ]
+      },
+      {
+        "tree": "X14",
+        "total": 14,
+        "shown": 5,
+        "start": 5,
+        "clicks": [
+          {
+            "click": "down",
+            "start": 9
+          },
+          {
+            "click": "up",
+            "start": 4
+          },
+          {
+            "click": "up",
+            "start": 0
+          }
+        ]
+      },
+      {
+        "tree": "X01",
+        "total": 14,
+        "shown": 13,
+        "start": 0,
+        "clicks": [
+          {
+            "click": "down",
+            "start": 1
+          },
+          {
+            "click": "up",
+            "start": 0
+          }
+        ]
+      },
+      {
+        "tree": "X03",
+        "total": 5,
+        "shown": 4,
+        "start": 0,
+        "clicks": [
+          {
+            "click": "down",
+            "start": 1
+          },
+          {
+            "click": "up",
+            "start": 0
+          }
+        ]
+      }
+    ]
+  },
+  "not_drawn": "At 300 px high (X12, D18, D33) the down arrow's box sits under the visual's lower edge and a click there does nothing. 2.161.732.0's geometry (bars 62 px apart, 10 px thick, centred on (body + 16.2) / 2, arrows 27 px above the first bar and 60 px below the last, headers 9.8 px lower than on 2.159) is tested on the D trees of testsupport/decomp_oracle/corpus.json; corpus-2.159.json keeps the 2.159.1231.0 recording."
+}

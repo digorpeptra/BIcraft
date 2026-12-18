@@ -2,7 +2,10 @@
 //! text, edits touch only the step changed, and each transform's step evaluates to the table the
 //! M function reference describes.
 
-use super::steps::{self, at_step, insert_step, remove_step, rename_step, set_step};
+use super::steps::{
+    self, at_step, extract_previous, insert_step, movable, move_step, remove_step, remove_until_end,
+    rename_step, set_description, set_step,
+};
 use super::transform::{Aggregate, ColumnType, FilterOp, JoinKind, Literal, Transform};
 use super::*;
 use CellValue::{Int, Null, Real, Text};
@@ -167,6 +170,125 @@ fn remove_a_step_and_its_users_read_the_one_before() {
     let q = "let A = 1, B = 2 in B";
     assert_eq!(remove_step(q, "A", &lim()).unwrap(), "let B = 2 in B");
     assert!(remove_step("let A = 1 in A", "A", &lim()).is_err());
+}
+
+#[test]
+fn move_a_step_and_the_chain_follows() {
+    // Big up: it reads what Changed Type read, Changed Type reads it, the result follows
+    let up = move_step(Q, "Big", 1, &lim()).unwrap();
+    assert_eq!(
+        up,
+        "let\r\n    // the rows\r\n    Source = #table({\"Name\", \"Qty\", \"City\"}, {{\"a\", 1, \"Paris\"}, {\"b\", 5, \"Lyon\"}, {\"c\", 3, \"Paris\"}}),\r\n    Big   =   Table.SelectRows(Source, each [Qty] > 2),\r\n    #\"Changed Type\" = Table.TransformColumnTypes(Big,{{\"Qty\", Int64.Type}}) /* typed */\r\nin\r\n    #\"Changed Type\""
+    );
+    assert_eq!(load(&up).row_count(), 2);
+    // and back down: the text the user wrote, byte for byte
+    assert_eq!(move_step(&up, "Big", 2, &lim()).unwrap(), Q);
+    // a step that reads the first step cannot go before it
+    let e = move_step(Q, "Changed Type", 0, &lim()).unwrap_err();
+    assert!(e.contains("Changed Type") && e.contains("Source"), "{e}");
+    assert_eq!(
+        movable(Q, &lim()).unwrap(),
+        [(false, false), (false, true), (true, false)]
+    );
+    // steps that do not read each other swap as they are
+    let q = "let A = 1, B = 2, C = A + B in C";
+    assert_eq!(
+        move_step(q, "B", 0, &lim()).unwrap(),
+        "let B = 2, A = 1, C = A + B in C"
+    );
+    assert!(move_step(q, "B", 3, &lim()).is_err());
+    assert!(move_step(q, "Nope", 0, &lim()).is_err());
+}
+
+#[test]
+fn delete_until_end_keeps_the_steps_before() {
+    let out = remove_until_end(Q, "Changed Type", &lim()).unwrap();
+    assert!(
+        out.ends_with("{\"c\", 3, \"Paris\"}})\r\nin\r\n    Source"),
+        "{out}"
+    );
+    assert_eq!(load(&out).row_count(), 3);
+    assert!(remove_until_end(Q, "Source", &lim()).is_err());
+    // a step kept that reads a step deleted
+    let e = remove_until_end("let A = C, B = 1, C = 2 in A", "B", &lim()).unwrap_err();
+    assert!(e.contains("`A` reads `C`"), "{e}");
+}
+
+#[test]
+fn extract_previous_starts_the_query_from_the_new_one() {
+    let (head, rest) = extract_previous(Q, "Big", "Typed", &lim()).unwrap();
+    // the new query: the steps before, as written, up to the step just before
+    assert_eq!(head, at_step(Q, "Changed Type", &lim()).unwrap());
+    assert_eq!(load(&head).row_count(), 3);
+    // this query reads it from a first step, the steps after kept as written
+    assert_eq!(
+        rest,
+        "let\r\n    // the rows\r\n    Source = Typed,\r\n    Big   =   Table.SelectRows(Source, each [Qty] > 2)\r\nin\r\n    Big"
+    );
+    // a step kept named Source: the first step keeps the extracted step's name
+    let (_, rest) = extract_previous(
+        "let A = 1, B = A + 1, Source = B * 2 in Source",
+        "Source",
+        "Q",
+        &lim(),
+    )
+    .unwrap();
+    assert_eq!(rest, "let B = Q, Source = B * 2 in Source");
+    assert!(extract_previous(Q, "Source", "Typed", &lim()).is_err());
+    // a step kept that reads a step extracted other than the one before
+    let e = extract_previous("let A = 1, B = 2, C = A + B in C", "C", "Q", &lim()).unwrap_err();
+    assert!(e.contains("reads `A`"), "{e}");
+}
+
+#[test]
+fn a_steps_description_is_the_comment_lines_above_it() {
+    let st = steps::steps(Q, &lim()).unwrap();
+    let d: Vec<Option<&str>> = st.steps.iter().map(|x| x.description.as_deref()).collect();
+    assert_eq!(d, [Some("the rows"), None, None]);
+    // a comment after the step before, on its line, is not a description
+    let st = steps::steps("let A = 1, // one\n    B = A in B", &lim()).unwrap();
+    assert_eq!(st.steps[1].description, None);
+    // set: `//` lines above the name, indented as it, the rest kept
+    let out = set_description(Q, "Big", Some("more than two\nper city"), &lim()).unwrap();
+    assert!(
+        out.contains("/* typed */,\r\n    // more than two\r\n    // per city\r\n    Big   =   Table"),
+        "{out}"
+    );
+    let st = steps::steps(&out, &lim()).unwrap();
+    assert_eq!(
+        st.steps[2].description.as_deref(),
+        Some("more than two\nper city")
+    );
+    assert_eq!(load(&out).row_count(), 2);
+    // changed, then removed: the text the user wrote, byte for byte
+    let out = set_description(&out, "Big", Some("big"), &lim()).unwrap();
+    assert_eq!(
+        steps::steps(&out, &lim()).unwrap().steps[2]
+            .description
+            .as_deref(),
+        Some("big")
+    );
+    assert_eq!(set_description(&out, "Big", None, &lim()).unwrap(), Q);
+    assert_eq!(
+        set_description(Q, "Source", Some(" "), &lim()).unwrap(),
+        Q.replace("    // the rows\r\n", "")
+    );
+    // a step moved takes its description with it
+    let moved = move_step(Q, "Source", 1, &lim());
+    assert!(moved.is_err(), "Changed Type reads Source");
+    let q = "let\n    // first\n    A = 1,\n    // second\n    B = 2\nin\n    B";
+    let out = move_step(q, "B", 0, &lim()).unwrap();
+    assert_eq!(
+        out,
+        "let\n    // second\n    B = 2,\n    // first\n    A = 1\nin\n    B"
+    );
+    // removing the first step removes its description, not the next one's
+    assert_eq!(
+        remove_step(q, "A", &lim()).unwrap(),
+        "let\n    // second\n    B = 2\nin\n    B"
+    );
+    assert!(set_description(Q, "Nope", Some("x"), &lim()).is_err());
+    assert!(set_description(Q, "Big", Some("a\u{7}b"), &lim()).is_err());
 }
 
 #[test]

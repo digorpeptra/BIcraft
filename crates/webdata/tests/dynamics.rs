@@ -3,7 +3,8 @@
 //! bicraft's M evaluator against the in-process test server `bicraft_webdata::fake::dynamics`
 //! (loopback only, never Microsoft's services): Microsoft Entra sign-in required, navigation,
 //! paging, typed tables, `_display` columns, folding and the refusals; and `IntuneV2.Contents`
-//! (the Intune Data Warehouse) against `bicraft_webdata::fake::intune`.
+//! (the Intune Data Warehouse) against `bicraft_webdata::fake::intune`; `Cognite.Contents` (Cognite
+//! Data Fusion (OData)) against `bicraft_webdata::fake::cognite`.
 
 use std::sync::Arc;
 
@@ -133,6 +134,9 @@ fn cds_entities_lists_reads_pages_and_adds_display_columns() {
             "statuscode_display",
         ]
     );
+    // the navigation properties are left out of the load, unread (G69)
+    assert_eq!(t.left_out(), ["Account_ParentAccount", "parentaccountid"]);
+    assert!(srv.seen().iter().all(|r| !r.path().contains("accounts(")));
     assert_eq!(
         column(&t, "name"),
         ["Fourth Coffee", "Litware", "Adventure Works"]
@@ -756,7 +760,7 @@ fn intune_lists_collections_and_reads_every_page_with_the_api_version() {
     assert!(items[1].m.contains("[maxHistoryDays = 7]"), "{}", items[1].m);
     assert_eq!(
         bicraft_data::m::load_m_with(&items[1].m, &o).unwrap().row_count(),
-        2
+        3
     );
 }
 
@@ -785,5 +789,305 @@ fn intune_refuses_what_it_does_not_run() {
     .unwrap_err()
     .to_string();
     assert!(e.contains("not a custom query option"), "{e}");
+    assert!(srv.seen().is_empty());
+}
+
+/// The warehouse filters on `DateKey` and `RowLastModifiedDateTimeUTC` only (`lt le eq ge gt`,
+/// `and`), and `fake::intune` refuses any other `$filter` as it does: a filter on the date key is
+/// sent; one on another column, mixed with one, or another operator is not sent but applied once
+/// the rows are read; a sort is not sent either.
+#[test]
+fn intune_sends_only_the_filters_the_warehouse_accepts() {
+    let srv = fake::start_intune().unwrap();
+    let store = Store::default();
+    intune_bearer(&store, &srv, fake::INTUNE_TOKEN);
+    let url = intune_url(&srv);
+    let table = |set: &str, step: &str| {
+        intune(
+            &url,
+            "",
+            &format!("let t = Source{{[Name=\"{set}\",Signature=\"table\"]}}[Data] in {step}"),
+        )
+    };
+    // the requests of one load, and its rows
+    let run = |m: &str, col: &str| {
+        let before = srv.seen().len();
+        let t = load(&store, &srv, m).unwrap_or_else(|e| panic!("{m}: {e}"));
+        let sent: Vec<String> = srv.seen()[before..]
+            .iter()
+            .filter(|r| r.path().ends_with("/dates") || r.path().ends_with("/devices"))
+            .map(|r| r.target.clone())
+            .collect();
+        assert!(!sent.is_empty(), "{m}");
+        (column(&t, col), sent)
+    };
+    let filter_of = |sent: &[String]| -> Vec<String> {
+        sent.iter()
+            .filter_map(|t| {
+                let q = t.split_once('?')?.1;
+                q.split('&')
+                    .find_map(|kv| {
+                        kv.strip_prefix("$filter=")
+                            .or_else(|| kv.strip_prefix("%24filter="))
+                    })
+                    .map(str::to_string)
+            })
+            .collect()
+    };
+
+    let (rows, sent) = run(
+        &table(
+            "dates",
+            "Table.SelectRows(t, each [dateKey] >= 20250103 and [dateKey] < 20250105)",
+        ),
+        "dateKey",
+    );
+    assert_eq!(rows, ["20250103", "20250104"]);
+    let f = filter_of(&sent);
+    assert!(
+        !f.is_empty()
+            && f.iter()
+                .all(|f| f.contains("dateKey") && f.contains("ge") && f.contains("lt")),
+        "the date key's filter is sent: {sent:?}"
+    );
+
+    for (step, col, want) in [
+        (
+            "Table.SelectRows(t, each [dayOfWeek] = 0)",
+            "dateKey",
+            vec!["20250105"],
+        ),
+        (
+            "Table.SelectRows(t, each [dateKey] >= 20250102 and [dayOfWeek] > 4)",
+            "dateKey",
+            vec!["20250103", "20250104"],
+        ),
+        (
+            "Table.SelectRows(t, each [dateKey] <> 20250103)",
+            "dateKey",
+            vec!["20250101", "20250102", "20250104", "20250105"],
+        ),
+        (
+            "Table.Sort(t, {{\"dateKey\", Order.Descending}})",
+            "dateKey",
+            vec!["20250105", "20250104", "20250103", "20250102", "20250101"],
+        ),
+    ] {
+        let (rows, sent) = run(&table("dates", step), col);
+        assert_eq!(rows, want, "{step}");
+        assert!(filter_of(&sent).is_empty(), "{step}: {sent:?}");
+        assert!(sent.iter().all(|t| !t.contains("orderby")), "{step}: {sent:?}");
+    }
+    let (rows, sent) = run(
+        &table("devices", "Table.SelectRows(t, each [isDeleted] = true)"),
+        "deviceName",
+    );
+    assert_eq!(rows, ["PHONE-02"]);
+    assert!(filter_of(&sent).is_empty(), "{sent:?}");
+}
+
+/// A filter comparing `RowLastModifiedDateTimeUTC` (an `Edm.DateTimeOffset`) with a
+/// `datetimezone` is sent as a `dateTimeOffset` literal in `$filter` (the warehouse's other
+/// property) and keeps the rows the same filter keeps once every row is read; a `datetime` or a
+/// `date`, which M never finds equal to a `datetimezone`, is not sent.
+#[test]
+fn intune_sends_a_last_modified_filter_as_a_date_time_offset() {
+    let srv = fake::start_intune().unwrap();
+    let store = Store::default();
+    intune_bearer(&store, &srv, fake::INTUNE_TOKEN);
+    let url = intune_url(&srv);
+    let devices = |step: &str| {
+        intune(
+            &url,
+            "",
+            &format!("let t = Source{{[Name=\"devices\",Signature=\"table\"]}}[Data] in {step}"),
+        )
+    };
+    // the decoded `$filter`s the loads of `m` sent, and its device names
+    let run = |m: &str| {
+        let before = srv.seen().len();
+        let t = load(&store, &srv, m).unwrap_or_else(|e| panic!("{m}: {e}"));
+        let filters: Vec<String> = srv.seen()[before..]
+            .iter()
+            .filter(|r| r.path().ends_with("/devices"))
+            .filter_map(|r| r.query("$filter"))
+            .collect();
+        (column(&t, "deviceName"), filters)
+    };
+    for (cond, sent) in [
+        (
+            "[rowLastModifiedDateTimeUTC] >= #datetimezone(2025, 1, 3, 0, 0, 0, 0, 0)",
+            "rowLastModifiedDateTimeUTC ge 2025-01-03T00:00:00Z",
+        ),
+        // 2025-01-04T23:15:00.5Z written with its offset, to the millisecond
+        (
+            "[rowLastModifiedDateTimeUTC] < #datetimezone(2025, 1, 5, 1, 15, 0.5, 2, 0)",
+            "rowLastModifiedDateTimeUTC lt 2025-01-05T01:15:00.500+02:00",
+        ),
+        (
+            "#datetimezone(2025, 1, 2, 3, 30, 0, -5, 0) = [rowLastModifiedDateTimeUTC]",
+            "rowLastModifiedDateTimeUTC eq 2025-01-02T03:30:00-05:00",
+        ),
+    ] {
+        let (folded, filters) = run(&devices(&format!("Table.SelectRows(t, each {cond})")));
+        assert!(
+            !filters.is_empty() && filters.iter().all(|f| f == sent),
+            "{cond}: {filters:?}"
+        );
+        let (local, none) = run(&devices(&format!(
+            "Table.SelectRows(Table.FromRecords(Table.ToRecords(t)), each {cond})"
+        )));
+        assert!(none.is_empty(), "{cond}: {none:?}");
+        assert!(!local.is_empty(), "{cond}");
+        assert_eq!(folded, local, "{cond}");
+    }
+    for cond in [
+        "[rowLastModifiedDateTimeUTC] = #datetime(2025, 1, 2, 8, 30, 0)",
+        "[rowLastModifiedDateTimeUTC] = #date(2025, 1, 2)",
+    ] {
+        let (rows, filters) = run(&devices(&format!("Table.SelectRows(t, each {cond})")));
+        assert!(rows.is_empty(), "{cond}: {rows:?}");
+        assert!(filters.is_empty(), "{cond}: {filters:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cognite.Contents, against `fake::cognite`
+
+fn cognite(args: &str, steps: &str) -> String {
+    format!("let Source = Cognite.Contents({args}) in {steps}")
+}
+
+/// The project and the fake's own URL as the CDF API URL.
+fn cognite_args(srv: &FakeHttp, environment_path: &str) -> String {
+    format!("\"{}\", \"{}\"", fake::COGNITE_PROJECT, srv.url(environment_path))
+}
+
+#[test]
+fn cognite_needs_an_entra_sign_in() {
+    let srv = fake::start_cognite().unwrap();
+    let store = Store::default();
+    let m = cognite(&cognite_args(&srv, ""), "Table.RowCount(Source)");
+    let e = load(&store, &srv, &m).unwrap_err().to_string();
+    assert!(
+        e.contains("Microsoft Entra") && e.contains("source.sign_in"),
+        "{e}"
+    );
+    store.set(
+        &srv.url("/odata"),
+        Credential::Basic {
+            user: "u".into(),
+            password: Secret::new("not-a-token"),
+        },
+    );
+    let e = load(&store, &srv, &m).unwrap_err().to_string();
+    assert!(e.contains("Microsoft Entra") && !e.contains("not-a-token"), "{e}");
+    assert!(srv.seen().is_empty());
+    // a token the service refuses is a credentials error that never shows the token
+    bearer(&store, &srv.url("/odata"), "wrong-secret-token");
+    let e = load(&store, &srv, &m).unwrap_err().to_string();
+    assert!(e.contains("401") && !e.contains("wrong-secret-token"), "{e}");
+}
+
+#[test]
+fn cognite_lists_entity_sets_and_reads_every_page_at_the_built_url() {
+    let srv = fake::start_cognite().unwrap();
+    let store = Store::default();
+    bearer(&store, &srv.url("/odata"), fake::COGNITE_TOKEN);
+    let args = cognite_args(&srv, "");
+    let listed = load(
+        &store,
+        &srv,
+        &cognite(&args, "Table.SelectColumns(Source, {\"Name\"})"),
+    )
+    .unwrap();
+    assert_eq!(column(&listed, "Name"), ["Assets", "Events"]);
+    let assets = cognite(&args, "Source{[Name=\"Assets\",Signature=\"table\"]}[Data]");
+    let t = load(&store, &srv, &assets).unwrap();
+    assert_eq!(names(&t), ["Id", "Name", "ParentId"]);
+    // three assets, two a page
+    assert_eq!(column(&t, "Name"), ["Plant", "Pump 1", "Pump 2"]);
+    let seen = srv.seen();
+    assert!(seen.iter().filter(|r| r.path().ends_with("/Assets")).count() >= 2);
+    for r in &seen {
+        assert!(
+            r.path().starts_with("/odata/v1/projects/publicdata"),
+            "{}",
+            r.target
+        );
+        assert_eq!(
+            r.header("Authorization"),
+            Some(format!("Bearer {}", fake::COGNITE_TOKEN).as_str())
+        );
+    }
+
+    // the API version after the CDF API URL, and a data model's URL as the identifier
+    let t = load(
+        &store,
+        &srv,
+        &cognite(
+            &cognite_args(&srv, "/20230821/"),
+            "Source{[Name=\"Events\",Signature=\"table\"]}[Data]",
+        ),
+    )
+    .unwrap();
+    assert_eq!(column(&t, "Type"), ["maintenance"]);
+    assert!(
+        srv.seen()
+            .iter()
+            .any(|r| r.path() == "/odata/20230821/projects/publicdata/Events")
+    );
+    let model = srv.url(&format!(
+        "/odata/20230821/projects/{}{}",
+        fake::COGNITE_PROJECT,
+        fake::COGNITE_MODEL
+    ));
+    let t = load(
+        &store,
+        &srv,
+        &cognite(
+            &format!("\"{model}?tenantId=contoso\""),
+            "Source{[Name=\"City\",Signature=\"table\"]}[Data]",
+        ),
+    )
+    .unwrap();
+    assert_eq!(column(&t, "name"), ["Oslo", "Bergen"]);
+
+    let o = opts(&store, &srv);
+    let env = srv.url("");
+    let items = bicraft_data::m::navigate::cognite(fake::COGNITE_PROJECT, Some(&env), &o).unwrap();
+    assert_eq!(
+        items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+        ["Assets", "Events"]
+    );
+    assert!(items[0].m.contains("Cognite.Contents("), "{}", items[0].m);
+    assert_eq!(
+        bicraft_data::m::load_m_with(&items[0].m, &o).unwrap().row_count(),
+        3
+    );
+}
+
+#[test]
+fn cognite_refuses_custom_queries_before_any_request() {
+    let srv = fake::start_cognite().unwrap();
+    let store = Store::default();
+    bearer(&store, &srv.url("/odata"), fake::COGNITE_TOKEN);
+    let env = srv.url("");
+    for (args, want) in [
+        (
+            format!("\"publicdata?$filter=Name eq 'x'\", \"{env}\""),
+            "custom OData queries",
+        ),
+        (
+            format!("\"publicdata\", \"{env}/a/b\""),
+            "at most the API version",
+        ),
+        ("\"publicdata\", 1".to_string(), "text or null"),
+    ] {
+        let e = load(&store, &srv, &cognite(&args, "Table.RowCount(Source)"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(want), "{args}: {e}");
+    }
     assert!(srv.seen().is_empty());
 }

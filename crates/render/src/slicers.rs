@@ -17,10 +17,17 @@ use crate::charts::Bx;
 use crate::data::{Ctx, Dataset, Fmt, PT, arr, clampf, cmp_raw, fin, get, key_of, sel_key, sk};
 use crate::fmt::{fmt_cell, is_iso_date, iso_days};
 use crate::fonts::Font;
-use crate::hits::{HitAction, HitShape};
+use crate::hits::{Check, HitAction, HitShape};
 
-/// Most items drawn (rows of a list, tiles, buttons).
-const MAX_ITEMS: usize = 300;
+/// Most items a slicer lists (rows of a list, tiles, buttons): the rows the snapshot gives a
+/// visual (`SnapshotLimits::data_rows_per_visual`, 1,000), reached by scrolling (#35).
+const MAX_ITEMS: usize = 1000;
+/// The strip of a slicer's scroll bar at the right of its items, and its thumb's width.
+const BAR_W: f32 = 10.0;
+const THUMB_W: f32 = 5.5;
+/// A button slicer's least tile height: past it the rows of tiles scroll (BIcraft's choice;
+/// Desktop's not observed).
+const MIN_TILE_H: f32 = 32.0;
 /// Most selected values read.
 const MAX_SELECTED: usize = 1000;
 /// The values a single-value slider steps through (Learn: the what-if slider shows at most
@@ -358,6 +365,51 @@ fn inset(top: f32) -> f32 {
     if top > 0.0 { 6.7 } else { 5.7 }
 }
 
+/// The first of a slicer's `n` items drawn when only `whole` fit whole in the strip from `top` to
+/// the body's bottom, each `step` px high, and the width its scroll bar takes (0: they fit). When
+/// they overflow, the items are drawn from the reader's item (`RenderOptions::scroll`, #35): the
+/// thumb is drawn at the right and the `scroll_view` region recorded, so the app lays its scroll
+/// bar there (`crates/ui/src/visual_scroll.rs`). An item is a row of a list or a row of tiles.
+fn scrolled(
+    cv: &mut Canvas,
+    ctx: &Ctx<'_>,
+    b: Bx,
+    top: f32,
+    n: usize,
+    whole: usize,
+    step: f32,
+) -> (usize, f32) {
+    let track = b.h - top;
+    if n <= whole || whole == 0 || !track.is_finite() || track <= 0.0 || b.w <= BAR_W * 2.0 {
+        return (0, 0.0);
+    }
+    let first = crate::hits::ScrollView::first_of(ctx.scrolled_to(), n, whole);
+    let len = (whole as f32 / n as f32 * track).clamp(20.0_f32.min(track), track);
+    let thumb_y = crate::hits::ScrollView::thumb_at(track, len, first, n, whole);
+    let v = crate::hits::ScrollView {
+        unit: "items",
+        across: false,
+        second: false,
+        first,
+        shown: whole,
+        count: n,
+        all: n,
+        step,
+        bar: (b.w - BAR_W, top, BAR_W, track),
+        thumb: (thumb_y, len),
+    };
+    crate::hits::scroll_view(cv, ctx, (0.0, top, b.w, track), v);
+    cv.rect(
+        b.w - 2.0 - THUMB_W,
+        top + thumb_y,
+        THUMB_W,
+        len,
+        Rgb(0x8a, 0x88, 0x86),
+        1.0,
+    );
+    (first, BAR_W)
+}
+
 // --- classic list --------------------------------------------------------------------------
 
 /// A check box: empty, filled (selected) or partial (some selected, for "Select all").
@@ -480,17 +532,42 @@ fn list(
     };
     // the text's baseline: 12.5 px under the classic box's top; centred on the Fluent 2 box
     let base = if fluent { bs / 2.0 + p.item_px * 0.35 } else { 12.5 };
-    let row = |cv: &mut Canvas, y: f32, s: &str, state: u8, act: HitAction| {
-        cv.hit(ctx.ix.hit(
-            HitShape::Rect {
-                x: 0.0,
-                y: y - (pitch - bs) / 2.0,
-                w: b.w,
-                h: pitch,
-            },
-            act,
-            Vec::new(),
-        ));
+    // the rows: "Select all" first, then the values; those that fit whole are drawn, from the
+    // reader's row when they overflow (#35)
+    let select_all = st.select_all && st.single != Some(true) && !st.strict;
+    let n = vals.len().saturating_add(usize::from(select_all));
+    let room = b.h - y - bs;
+    let whole = if room < 0.0 {
+        0
+    } else {
+        ((room / pitch).floor() as usize).saturating_add(1)
+    };
+    let (first, bar) = scrolled(cv, ctx, b, y, n, whole, pitch);
+    let w_items = b.w - bar;
+    let single = st.single == Some(true) || st.strict;
+    let row = |cv: &mut Canvas, y: f32, s: &str, state: u8, act: HitAction, index: usize| {
+        let check = Check {
+            label: s.to_string(),
+            state,
+            radio: single,
+            index,
+            count: n,
+            per_row: 1,
+        };
+        cv.hit(
+            ctx.ix
+                .hit(
+                    HitShape::Rect {
+                        x: 0.0,
+                        y: y - (pitch - bs) / 2.0,
+                        w: w_items,
+                        h: pitch,
+                    },
+                    act,
+                    Vec::new(),
+                )
+                .map(|h| h.checked(check)),
+        );
         if hierarchy {
             chevron_right(cv, 11.8, y + 1.8, 4.6, 9.6, EXPAND_C);
         }
@@ -499,41 +576,44 @@ fn list(
         } else {
             check_box(cv, cx, y, bs, state, p);
         }
-        let t = ctx.fonts.fit(&fnt, s, (b.w - tx - 2.0).max(0.0));
+        let t = ctx.fonts.fit(&fnt, s, (w_items - tx - 2.0).max(0.0));
         base_text(cv, ctx, &t, fnt.clone(), p.item, tx, y + base, Anchor::Start);
     };
-    if st.select_all && st.single != Some(true) && !st.strict {
-        if y + bs > b.h {
-            return;
-        }
-        let on = vals.iter().filter(|x| st.is_on(x)).count();
-        let state = if on == 0 {
-            0
-        } else if on >= vals.len() {
-            1
-        } else {
-            2
-        };
-        row(
-            cv,
-            y,
-            &w.select_all,
-            state,
-            ctx.ix.slicer("slicer_select_all", None),
-        );
-        y += pitch;
-    }
-    for (x, s) in vals.iter().zip(labels) {
+    for k in first..n {
         if y + bs > b.h {
             break;
         }
-        row(
-            cv,
-            y,
-            s,
-            u8::from(st.is_on(x)),
-            ctx.ix.slicer("slicer_toggle", Some(x)),
-        );
+        if select_all && k == 0 {
+            let on = vals.iter().filter(|x| st.is_on(x)).count();
+            let state = if on == 0 {
+                0
+            } else if on >= vals.len() {
+                1
+            } else {
+                2
+            };
+            row(
+                cv,
+                y,
+                &w.select_all,
+                state,
+                ctx.ix.slicer("slicer_select_all", None),
+                k,
+            );
+        } else {
+            let i = k.saturating_sub(usize::from(select_all));
+            let (Some(x), Some(s)) = (vals.get(i), labels.get(i)) else {
+                break;
+            };
+            row(
+                cv,
+                y,
+                s,
+                u8::from(st.is_on(x)),
+                ctx.ix.slicer("slicer_toggle", Some(x)),
+                k,
+            );
+        }
         y += pitch;
     }
 }
@@ -546,11 +626,46 @@ fn tiles(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, vals: &[Va
     let fnt = Font::new(&ctx.font, p.item_px);
     let (x0, x1) = (18.5f32, (b.w - 17.5).max(19.5));
     let y0 = top + 2.0;
-    let th = (b.h - y0 + 1.0).max(8.0);
+    let mut th = (b.h - y0 + 1.0).max(8.0);
     // as many tiles as fit at 60 px or more each
     let n = vals.len().clamp(1, (((x1 - x0) / 60.0).floor() as usize).max(1));
     let pitch = (x1 - x0) / n as f32;
-    for (k, (x, s)) in vals.iter().zip(labels).take(n).enumerate() {
+    // tiles past the visual's width scroll sideways from the reader's tile (#35): a bar under
+    // them (BIcraft's choice: Desktop's arrows at the sides were not observed)
+    let total = vals.len();
+    let mut first = 0;
+    // the tiles the keyboard walks (`Check`): every one when they scroll, one per scroll step
+    let mut count = n.min(total);
+    if total > n && th > BAR_W * 2.0 {
+        count = total;
+        th -= BAR_W;
+        first = crate::hits::ScrollView::first_of(ctx.scrolled_to(), total, n);
+        let track = x1 - x0;
+        let len = (n as f32 / total as f32 * track).clamp(20.0_f32.min(track), track);
+        let thumb_x = crate::hits::ScrollView::thumb_at(track, len, first, total, n);
+        let v = crate::hits::ScrollView {
+            unit: "items",
+            across: true,
+            second: false,
+            first,
+            shown: n,
+            count: total,
+            all: total,
+            step: pitch,
+            bar: (x0, y0 + th, track, BAR_W),
+            thumb: (thumb_x, len),
+        };
+        crate::hits::scroll_view(cv, ctx, (x0, y0, track, th + BAR_W), v);
+        cv.rect(
+            x0 + thumb_x,
+            y0 + th + (BAR_W - THUMB_W) / 2.0,
+            len,
+            THUMB_W,
+            Rgb(0x8a, 0x88, 0x86),
+            1.0,
+        );
+    }
+    for (k, (x, s)) in vals.iter().zip(labels).skip(first).take(n).enumerate() {
         let tx = x0 + k as f32 * pitch;
         let on = st.is_on(x);
         if on {
@@ -564,9 +679,18 @@ fn tiles(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, vals: &[Va
             w: pitch - 1.6,
             h: th,
         };
+        let check = Check {
+            label: s.clone(),
+            state: u8::from(on),
+            radio: st.single == Some(true) || st.strict,
+            index: first.saturating_add(k),
+            count,
+            per_row: 1,
+        };
         cv.hit(
             ctx.ix
-                .hit(shape, ctx.ix.slicer("slicer_toggle", Some(x)), Vec::new()),
+                .hit(shape, ctx.ix.slicer("slicer_toggle", Some(x)), Vec::new())
+                .map(|h| h.checked(check)),
         );
         let t = ctx.fonts.fit(&fnt, s, (pitch - 12.0).max(0.0));
         let c = if on { Rgb::WHITE } else { p.item };
@@ -628,14 +752,15 @@ fn dropdown(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, vals: &
         let items: Vec<Value> = vals
             .iter()
             .zip(labels)
-            .take(500)
+            .take(MAX_ITEMS)
             .map(|(x, s)| json!({"label": s, "value": x, "on": st.is_on(x)}))
             .collect();
         let select_all = (st.select_all && st.single != Some(true))
             .then(|| json!({"label": w.select_all, "on": st.sel.is_empty()}));
-        let popup = ctx
-            .ix
-            .popup("dropdown", json!({"items": items, "select_all": select_all}));
+        let popup = ctx.ix.popup(
+            "dropdown",
+            json!({"items": items, "select_all": select_all, "single": st.single == Some(true) || st.strict}),
+        );
         cv.hit(ctx.ix.hit(
             HitShape::Rect {
                 x: x0,
@@ -748,11 +873,34 @@ fn range(
             d
         }
     };
-    let (xa, xb) = (8.3f32, (b.w - 10.0).max(9.0));
+    let fluent2 = ctx.fluent2 && !ctx.classic;
+    let (xa, xb) = if fluent2 {
+        (
+            FLUENT2_RANGE_START,
+            (b.w - FLUENT2_RANGE_END).max(FLUENT2_RANGE_START + 1.0),
+        )
+    } else {
+        (8.3f32, (b.w - 10.0).max(9.0))
+    };
     let span = xb - xa;
     let fa = if mode == "before" { 0.0 } else { frac(&from, 0.0) };
     let fb = if mode == "after" { 1.0 } else { frac(&to, 1.0) };
     let (ha, hb) = (xa + fa * span, xa + fb * span);
+    if fluent2 {
+        // Fluent 2: a 3.5 px track in the text colour between round handles
+        let th = FLUENT2_RANGE_TRACK;
+        if fa > 0.0 || fb < 1.0 {
+            cv.rect(xa, ty - th / 2.0, span, th, ctx.track, 1.0);
+        }
+        cv.rect(ha, ty - th / 2.0, (hb - ha).max(0.0), th, ctx.fg, 1.0);
+        let r = FLUENT2_RANGE_HANDLE / 2.0 - 1.0;
+        for (x, on) in [(ha, mode != "before"), (hb, mode != "after")] {
+            if on {
+                cv.circle(x, ty, r, Some((ctx.bg, 1.0)), Some((ctx.fg, 2.0)));
+            }
+        }
+        return;
+    }
     if fa > 0.0 || fb < 1.0 {
         cv.rect(xa, ty - 1.5, span, 3.0, ctx.track, 1.0);
     }
@@ -764,6 +912,15 @@ fn range(
         cv.round_rect(hb - 2.25, ty - 7.5, 4.5, 15.0, 2.2, Some((ITEM_C, 1.0)), None);
     }
 }
+
+/// A range slicer's slider under a Fluent 2 base theme (Power BI Desktop 2.161.732.0, a 300 px
+/// "between" slicer; docs/render.md "Matrices, slicers and dividers"): round handles 24 px across
+/// with a 2 px outline in the text colour over the background, centred 23.5 px from the
+/// slicer's left and 15.7 px from its right, joined by a 3.5 px track in the text colour.
+const FLUENT2_RANGE_HANDLE: f32 = 24.0;
+const FLUENT2_RANGE_TRACK: f32 = 3.5;
+const FLUENT2_RANGE_START: f32 = 23.5;
+const FLUENT2_RANGE_END: f32 = 15.7;
 
 // --- single value (a what-if parameter) ------------------------------------------------------
 
@@ -1033,21 +1190,39 @@ fn new_list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, vals: &[Value], l
     let radio = st.single != Some(false);
     let (pitch, d) = (34.0f32, 16.0f32);
     let mut y = 9.4f32;
-    for (x, s) in vals.iter().zip(labels) {
+    // the rows that fit whole, from the reader's row when they overflow (#35)
+    let room = b.h - y - d;
+    let whole = if room < 0.0 {
+        0
+    } else {
+        ((room / pitch).floor() as usize).saturating_add(1)
+    };
+    let (first, bar) = scrolled(cv, ctx, b, 0.0, vals.len(), whole, pitch);
+    let w_items = b.w - bar;
+    for (k, (x, s)) in vals.iter().zip(labels).enumerate().skip(first) {
         if y + d > b.h {
             break;
         }
         let shape = HitShape::Rect {
             x: 0.0,
             y: y - 9.0,
-            w: b.w,
+            w: w_items,
             h: pitch,
+        };
+        let on = st.is_on(x);
+        let check = Check {
+            label: s.clone(),
+            state: u8::from(on),
+            radio,
+            index: k,
+            count: vals.len(),
+            per_row: 1,
         };
         cv.hit(
             ctx.ix
-                .hit(shape, ctx.ix.slicer("slicer_toggle", Some(x)), Vec::new()),
+                .hit(shape, ctx.ix.slicer("slicer_toggle", Some(x)), Vec::new())
+                .map(|h| h.checked(check)),
         );
-        let on = st.is_on(x);
         if radio {
             cv.circle(
                 1.0 + d / 2.0,
@@ -1072,7 +1247,7 @@ fn new_list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, vals: &[Value], l
                 Some((text_c, 1.0, None)),
             );
         }
-        let t = ctx.fonts.fit(&fnt, s, (b.w - 30.0).max(0.0));
+        let t = ctx.fonts.fit(&fnt, s, (w_items - 30.0).max(0.0));
         base_text(
             cv,
             ctx,
@@ -1096,9 +1271,16 @@ fn buttons(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, vals: &[Value], la
     let gap = 8.0f32;
     let cols = n.min(((b.w + gap) / 100.0).floor().max(1.0) as usize).max(1);
     let rows = n.div_ceil(cols);
-    let bw = ((b.w + gap) / cols as f32 - gap).max(4.0);
-    let bh = ((b.h + gap) / rows as f32 - gap).max(4.0);
-    for (k, (x, s)) in vals.iter().zip(labels).enumerate().take(MAX_ITEMS) {
+    // the rows share the height down to a least tile height; past it they scroll by rows of
+    // tiles from the reader's row (#35)
+    let fit = (((b.h + gap) / (MIN_TILE_H + gap)).floor() as usize).max(1);
+    let whole = rows.min(fit);
+    let bh = ((b.h + gap) / whole as f32 - gap).max(4.0);
+    let (first, bar) = scrolled(cv, ctx, b, 0.0, rows, whole, bh + gap);
+    let bw = ((b.w - bar + gap) / cols as f32 - gap).max(4.0);
+    let skip = first.saturating_mul(cols);
+    for (index, (x, s)) in vals.iter().zip(labels).enumerate().take(MAX_ITEMS).skip(skip) {
+        let k = index.saturating_sub(skip);
         let (cx, cy) = ((k % cols) as f32 * (bw + gap), (k / cols) as f32 * (bh + gap));
         if cy >= b.h {
             break;
@@ -1109,11 +1291,20 @@ fn buttons(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, vals: &[Value], la
             w: bw,
             h: bh,
         };
+        let on = st.is_on(x);
+        let check = Check {
+            label: s.clone(),
+            state: u8::from(on),
+            radio: st.single == Some(true) || st.strict,
+            index,
+            count: vals.len().min(MAX_ITEMS),
+            per_row: cols,
+        };
         cv.hit(
             ctx.ix
-                .hit(shape, ctx.ix.slicer("slicer_toggle", Some(x)), Vec::new()),
+                .hit(shape, ctx.ix.slicer("slicer_toggle", Some(x)), Vec::new())
+                .map(|h| h.checked(check)),
         );
-        let on = st.is_on(x);
         let fill = if on { Some((TILE_ON_C, 1.0)) } else { None };
         cv.round_rect(
             cx + 0.5,
@@ -1424,6 +1615,41 @@ mod tests {
             darkest(&cv, 6.0, 58.0, 11.0, 63.0) > 200,
             "no handle at the start"
         );
+    }
+
+    /// A range slicer under a Fluent 2 base theme draws Desktop's round handles (Power BI Desktop
+    /// 2.161.732.0, tests/desktop/rendertest.json `fluent2_layout.range_slicer`): down the
+    /// column through the first handle's centre, its outline above and below a light centre.
+    #[test]
+    fn a_fluent2_range_slicer_draws_desktops_round_handles() {
+        let rec: Value = serde_json::from_str(include_str!("../tests/desktop/rendertest.json")).unwrap();
+        let r = &rec["fluent2_layout"]["range_slicer"];
+        let num = |k: &str| r[k].as_f64().unwrap() as f32;
+        let col = json!({"name": "Qty", "role": "Values", "kind": "column", "data_type": "int64"});
+        let v = visual("slicer", col, json!([[3], [9], [25]]), json!({"mode": "between"}));
+        for (theme, fluent2) in [(json!({"fluent2": true}), true), (Value::Null, false)] {
+            let cv = render_in(&v, 300.0, 120.0, theme);
+            let x = num("start");
+            // the dark runs down that column, under the value boxes
+            let mut runs: Vec<(f32, f32)> = Vec::new();
+            for y in 40..120 {
+                let y = y as f32;
+                if darkest(&cv, x, y, x + 1.0, y + 1.0) < 120 {
+                    match runs.last_mut() {
+                        Some(last) if last.1 + 1.0 >= y => last.1 = y,
+                        _ => runs.push((y, y)),
+                    }
+                }
+            }
+            let ring = runs.len() == 2
+                && runs.windows(2).all(|w| {
+                    ((w[1].0 + w[1].1 - w[0].0 - w[0].1) / 2.0
+                        - (num("handle_px") - num("handle_outline_px")))
+                    .abs()
+                        < 2.0
+                });
+            assert_eq!(ring, fluent2, "fluent2 {fluent2}: {runs:?}");
+        }
     }
 
     /// G64: a what-if parameter's slicer is one value box and a slider with one handle, at the

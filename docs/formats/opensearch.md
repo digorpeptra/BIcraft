@@ -176,16 +176,21 @@ egui_kittest against the fake cluster (`crates/ui/src/tests/get_data_service_ui_
 
 ## Elasticsearch
 
-Status: implemented 2026-12-16 (G21). **It has not been tried against a real cluster or compared
-with Power BI.** It is tested only against the same scripted server in its Elasticsearch mode
-(`fake::Script::elasticsearch`).
+Status: implemented 2026-12-16 (G21); document identifiers, URL path prefixes and the array
+decision added the same day. **It has not been tried against a real cluster or compared with
+Power BI.** No cluster was available. It is tested only against the same scripted server in its
+Elasticsearch mode (`fake::Script::elasticsearch`), which also serves the search API.
 
-Sources: Microsoft Learn, *Elasticsearch* (Power Query connector page: function
-`ElasticSearch.Database`, a required `url` and an optional nullable `keyColumnName`, *Column name
-for document identifiers*, "omitted" when empty; authentication Anonymous and Basic; Preview);
-Elastic's public documentation of Elasticsearch SQL: *SQL REST API*, *Response data formats*,
-*Paginating through a large response*, *SQL limitations*, *SHOW TABLES*, *SHOW COLUMNS*. No
-Elastic source code was read.
+Sources: Microsoft Learn, *Elasticsearch* (Power Query connector page, updated 2026-10-12:
+function `ElasticSearch.Database`, a required `url` and an optional nullable `keyColumnName`,
+*Column name for document identifiers*, the name given to the column that holds the document
+identifiers, which are omitted when the field is empty or left out; authentication Anonymous and
+Basic; Preview; the page says nothing about arrays, nested fields, types or URL paths);
+Elastic's public documentation of Elasticsearch SQL: *SQL REST API* (with its
+`field_multi_value_leniency` parameter), *Response data formats*, *Paginating through a large
+response*, *SQL limitations*, *SHOW TABLES*, *SHOW COLUMNS*; and of the REST API: *Search*,
+*Paginate search results*, *Open point in time*, *Close point in time*. No Elastic source code was
+read.
 
 It runs through this crate's client, answers, statements and source in the `Elasticsearch`
 dialect (`Dialect::Elasticsearch`, `crates/opensearch/src/elastic.rs`): the exchange is the same
@@ -193,11 +198,16 @@ shape as OpenSearch's SQL plugin, so it is a dialect of that crate rather than a
 It runs only for `allow_connectors: ["elasticsearch"]`.
 
 - **The function.** `ElasticSearch.Database(url [, keyColumnName])`. `url` is `https://` or
-  `http://`, a host and an optional port (the scheme's by default), with no path, query, fragment
-  or user information. A `keyColumnName` that is null or empty is accepted, as Learn says (no
-  identifiers). A non-empty one is refused with the reason: Elastic's SQL documentation gives no
-  way to select a document's identifier (`_id`), and BIcraft reads an index only through the SQL
-  API.
+  `http://`, a host, an optional port (the scheme's by default) and an optional path, with no
+  query, fragment or user information. A `keyColumnName` that is null or empty (blank) gives no
+  identifiers, as Learn says. A non-empty one (at most 1,024 characters, no control character)
+  names the column of the document identifiers (below).
+- **A URL with a path.** The path is a prefix every request goes under, for a cluster behind a
+  proxy (`https://host/es` sends `POST /es/_sql?format=json`, `POST /es/<index>/_pit`, `DELETE
+  /es/_pit`). A trailing `/` is dropped. Its segments hold only letters, digits, `-`, `.`, `_`
+  and `~`; an empty, `.` or `..` segment and percent-encoding are refused, so no request can go
+  above the prefix. An index name in a request path is percent-encoded as one segment. Credentials
+  are still kept by host, so two clusters under one host share them.
 - **Requests.** `POST /_sql?format=json` with `{"query", "fetch_size"}` (1,000 by default; the
   size is always sent), then `{"cursor"}` for each later page until a page has none. The first
   page answers `columns` (`{name, type}`) and `rows`; later pages answer `rows` and the next
@@ -216,16 +226,45 @@ It runs only for `allow_connectors: ["elasticsearch"]`.
   sub-fields under their dotted names, as `SHOW COLUMNS` lists them. A `nested` field and its
   sub-fields, `unsigned_long`, `version`, `geo_point` and any other type are listed as `any` and
   refused by field and type name when read.
-- **Arrays.** BIcraft sends no `field_multi_value_leniency`, so the SQL API's default holds: a
-  document with several values in a field makes the query fail with Elasticsearch's error.
+- **Document identifiers (`keyColumnName`).** The SQL API gives no document `_id`, so with a key
+  column BIcraft reads an index's rows through the search API instead. The navigation, the
+  columns from `SHOW COLUMNS` and their types stay the SQL path's; the key column (text) comes
+  first, then the same fields (BIcraft's order: Learn shows none). A key column named like a field
+  of the index is refused by name. The read:
+  - `POST /<index>/_pit?keep_alive=1m` opens a point in time (Elasticsearch 7.10 or later);
+  - each page is `POST /_search` (no index in the path, as Elastic requires with a point in time)
+    with `size` (the SQL path's fetch size, 1,000 by default, or the row limit when smaller),
+    `pit {id, keep_alive: 1m}`, `sort [{_shard_doc: asc}]`, `track_total_hits: false`, `_source:
+    false` and `fields` (the fields read; dates with `format: strict_date_optional_time`, the SQL
+    API's JSON format); from the second page, `search_after` holds the last hit's `sort` values;
+  - each answer's `pit_id` is the identifier the next page uses (Elastic: always the latest);
+  - a page with fewer hits than `size` is the last;
+  - `DELETE /_pit {id}` closes the point in time however the read ends: read to the end, stopped
+    by the row limit, the row cap or an error.
+
+  Each hit gives `_id` (the key column) and `fields`. Elastic's *SQL limitations* says the SQL API
+  reads its columns through the same `fields` option, so the values are the SQL path's: an object's
+  dotted leaves, numbers, booleans, ISO 8601 dates. `fields` answers a list per field: none is
+  null and one is the value. A search that timed out or where a shard failed is an error, never a
+  partial table. The page, byte, time and row bounds are the SQL path's.
+- **Arrays.** Elastic's *SQL limitations*: the mapping does not say whether a field holds several
+  values, and the SQL API throws an exception when it meets one, unless the REST parameter
+  `field_multi_value_leniency` is true (false by default; Elastic's drivers turn it on), which
+  returns the array's first value "with no guarantee of consistent results". Learn says nothing
+  about arrays, so BIcraft keeps the refusal. Through the SQL API it sends no leniency, and the
+  cluster's exception comes back as a `DataSource.Error` in Elasticsearch's own words (whether it
+  names the field is Elasticsearch's text, which Elastic does not document). Through the search
+  API, BIcraft refuses a field with several values by its name and the document's identifier.
 - **Folding.** Names are double-quoted (a name holding `"` is refused); only null tests and the
-  row count fold, as for OpenSearch.
+  row count fold, as for OpenSearch. With a key column, no filter folds: the evaluator filters the
+  rows after the read; a row limit with no filter before it still stops the read. *View native
+  query* shows nothing then (the pages name a point in time opened when read).
 - **Sign-in.** `source.credentials {kind: elasticsearch, url, authentication: anonymous | basic,
   user, password}`, kept in memory by the URL's host, apart from OpenSearch's; else
   `BICRAFT_ELASTICSEARCH_USER` / `_PASSWORD`; else anonymous. A password goes over HTTPS only. An
   AWS key is refused. `BICRAFT_ELASTICSEARCH_CA_FILE` and `_TRUST_SERVER_CERTIFICATE` set the TLS
   trust.
-- **Engine.** `source.navigate {kind: elasticsearch, url}`; privacy levels under the kind
+- **Engine.** `source.navigate {kind: elasticsearch, url, key_column?}`; privacy levels under the kind
   `elasticsearch`, keyed by the URL (as a web URL); Data source settings list the source and edit
   or clear its credential (anonymous or Basic).
 
@@ -233,14 +272,16 @@ Get data has an *Elasticsearch* entry (2026-12-16), after the OpenSearch ones: t
 then nothing stored (the credential held, else the environment's, else anonymous) or a user name
 and password (no AWS key: Learn lists anonymous and Basic); Connect runs `source.credentials
 {kind: elasticsearch, url, authentication: basic}` when a user is typed, then `source.navigate
-{kind: elasticsearch, url}`. It has no field for the column name of document identifiers, which
-BIcraft refuses (above); the entry says so. Tested with egui_kittest against the fake cluster's
+{kind: elasticsearch, url}`. Since 2026-12-17 it has an optional *Key column name* field after
+the URL: `source.navigate {kind: elasticsearch, url, key_column}` (blank: none; over 1,024
+characters or with a control character: refused) writes `ElasticSearch.Database(url,
+"<name>")` into each item, whose rows then come through the search API with the identifiers
+first (above). Tested with egui_kittest against the fake cluster's
 Elasticsearch mode (`crates/ui/src/tests/get_data_service_ui_tests.rs`).
 
 Not done for Elasticsearch:
 
-- Document identifiers (`keyColumnName`): they would need a second reader over the search API,
-  whose hits carry `_id`.
-- A URL with a path (a cluster behind a proxy prefix).
 - API keys and other sign-ins Learn does not list.
-- `field_multi_value_leniency` (arrays read as their first value, as Elastic's drivers do).
+- Arrays: refused (above), since neither Learn nor Elastic says what Power Query shows for them.
+- Filters folded into the search's `query` with a key column (they apply after the read).
+- A real cluster.

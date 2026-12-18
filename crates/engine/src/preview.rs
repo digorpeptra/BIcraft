@@ -136,6 +136,10 @@ pub(crate) struct PreviewLimits {
     /// grouping columns only keeps the first combinations in its order while it reads the rows,
     /// instead of grouping every row ([`Eval::top_rows`]).
     pub top_rows: bool,
+    /// The visual's rows left out before the `rows_per_visual` rows given: a window of its rows
+    /// past the first (`visual.rows`, [`visual_window`]); 0 elsewhere. The whole result is still
+    /// read and sorted, so `total_rows` and the totals are the whole result's.
+    pub offset: usize,
     /// Largest table (rows) read: the storage engine's limit for the viewer's visuals
     /// ([`STORAGE_TABLE_ROWS`]), the caller's own cap elsewhere.
     pub table_rows: usize,
@@ -607,6 +611,7 @@ pub(crate) fn column_values(
     let limits = PreviewLimits {
         rows_per_visual: 0,
         top_rows: false,
+        offset: 0,
         table_rows: max_rows,
         fallback_rows: max_rows,
         budget: Duration::from_secs(60),
@@ -653,6 +658,7 @@ pub(crate) fn distinct_values(
     let limits = PreviewLimits {
         rows_per_visual: 0,
         top_rows: false,
+        offset: 0,
         table_rows: max_rows,
         fallback_rows: max_rows,
         budget: Duration::from_secs(60),
@@ -746,6 +752,7 @@ pub(crate) fn column_bounds(s: &Session, table: &str, column: &str) -> Option<(f
     let limits = PreviewLimits {
         rows_per_visual: 0,
         top_rows: false,
+        offset: 0,
         table_rows: MAX_DOMAIN_ROWS,
         fallback_rows: MAX_DOMAIN_ROWS,
         budget: Duration::from_secs(30),
@@ -931,6 +938,7 @@ pub(crate) fn dax_aggregations(s: &Session, p: &Value) -> Result<Value, String> 
         let limits = PreviewLimits {
             rows_per_visual: 0,
             top_rows: false,
+            offset: 0,
             table_rows: usize::MAX,
             fallback_rows: usize::MAX,
             budget: Duration::from_secs(3600),
@@ -1747,6 +1755,7 @@ pub(crate) fn export_rows(
     let limits = PreviewLimits {
         rows_per_visual: rows,
         top_rows: true,
+        offset: 0,
         table_rows: STORAGE_TABLE_ROWS,
         fallback_rows: crate::SnapshotLimits::default().data_table_rows,
         budget: Duration::from_secs(120),
@@ -1876,6 +1885,7 @@ pub(crate) fn visual_data(s: &Session, page: &str, v: &Visual) -> Value {
     let limits = PreviewLimits {
         rows_per_visual: defaults.data_rows_per_visual,
         top_rows: false,
+        offset: 0,
         table_rows: STORAGE_TABLE_ROWS,
         fallback_rows: defaults.data_table_rows,
         budget: Duration::from_secs(60),
@@ -1890,6 +1900,55 @@ pub(crate) fn visual_data(s: &Session, page: &str, v: &Visual) -> Value {
         Ok(d) => d,
         Err(_) => status("error", "internal error while computing the preview"),
     }
+}
+
+/// Rows `offset` to `offset + rows` of visual `v` of page `page` of `report`, in the visual's
+/// order, as the snapshot gives a visual's `data` (`visual.rows`, #35): the whole result is read
+/// and sorted and the rows before `offset` are left out, so `total_rows`, `truncated` and a
+/// table's `totals` are the whole result's. Evaluated under the snapshot's limits; cached like a
+/// visual's data.
+pub(crate) fn visual_window(
+    s: &Session,
+    report: &Report,
+    page: &bicraft_report::Page,
+    v: &Visual,
+    offset: usize,
+    rows: usize,
+) -> Value {
+    let now = filters::clock(s);
+    let defaults = crate::SnapshotLimits::default();
+    let limits = PreviewLimits {
+        rows_per_visual: rows,
+        top_rows: false,
+        offset,
+        table_rows: STORAGE_TABLE_ROWS,
+        fallback_rows: defaults.data_table_rows,
+        budget: Duration::from_millis(defaults.data_budget_ms),
+        now,
+        utc_offset: filters::utc_offset(s),
+    };
+    let applied = filters::collect(report, page, v, now);
+    let drilled = at_drill_level(v);
+    let v = drilled.as_ref().unwrap_or(v);
+    let mut st = s.preview.acquire(s);
+    let key = hash_of(&[
+        b"visual-window",
+        &st.generation.to_le_bytes(),
+        &st.model_hash(s).to_le_bytes(),
+        &visual_hash(v).to_le_bytes(),
+        &offset.to_le_bytes(),
+        &rows.to_le_bytes(),
+        &applied.hash.to_le_bytes(),
+        &clock_key(s, &limits).to_le_bytes(),
+        &[evaluator_key()],
+    ]);
+    if let Some(d) = st.results.get(&key) {
+        return d.clone();
+    }
+    let d = catch_unwind(AssertUnwindSafe(|| compute(s, &mut st, v, &applied, &limits)))
+        .unwrap_or_else(|_| status("error", "internal error while computing the preview"));
+    st.results.insert(key, d.clone());
+    d
 }
 
 /// The first item slicer `v` of page `page` of `report` shows, in its own order, under its
@@ -1907,6 +1966,7 @@ pub(crate) fn slicer_first_item(
     let limits = PreviewLimits {
         rows_per_visual: defaults.data_rows_per_visual,
         top_rows: false,
+        offset: 0,
         table_rows: STORAGE_TABLE_ROWS,
         fallback_rows: defaults.data_table_rows,
         budget: Duration::from_millis(defaults.data_budget_ms),
@@ -1970,6 +2030,7 @@ pub(crate) fn grouped_rows(
     let limits = PreviewLimits {
         rows_per_visual: rows,
         top_rows: false,
+        offset: 0,
         table_rows: STORAGE_TABLE_ROWS,
         fallback_rows: crate::SnapshotLimits::default().data_table_rows,
         budget: Duration::from_secs(60),
@@ -2470,6 +2531,17 @@ fn compute_inner(
     {
         return status("unsupported", format!("visual type `{t}` is not previewed"));
     }
+    // a window past the first rows (`visual.rows`): visual calculations and "Show value as" read
+    // the rows before it, which a window leaves out
+    if limits.offset > 0
+        && (calcs.is_some_and(viscalc::Split::has_calculations)
+            || v.fields.iter().any(|b| b.show_as.is_some()))
+    {
+        return status(
+            "unsupported",
+            "the rows of a visual with visual calculations or \"Show value as\" are read from the first row only",
+        );
+    }
     // a field parameter's binding becomes the fields its slicer chooses
     let expanded = field_params::expand(model, v, applied);
     let (v, applied) = match &expanded {
@@ -2584,7 +2656,10 @@ fn compute_inner(
             // only the rows shown: then the calculations see those)
             let rest = calcs.is_some_and(viscalc::Split::has_calculations)
                 && !v.fields.iter().any(|b| b.show_as.is_some());
-            let mut d = finish_data(&mut ctx, v, grid, used_extra, &plan, &rules, notes, &bars, rest);
+            let skip = ctx.limits.offset;
+            let mut d = finish_data(
+                &mut ctx, v, grid, used_extra, &plan, &rules, notes, &bars, rest, skip,
+            );
             if let Some(o) = d.as_object_mut() {
                 if let Some(r) = unformatted {
                     o.insert("formatting_ignored_reason".into(), json!(r));
@@ -2777,6 +2852,34 @@ impl Ctx<'_> {
         self.st.own.clone().flatten()
     }
 
+    /// Whether Dual table `t` is read from its source as a DirectQuery table: the session queries
+    /// its source (`view.set_direct_query`) and no imported rows of it are stored, neither in
+    /// the backup nor in bicraft's own snapshot. Desktop answers a Dual table from its imported
+    /// rows when it can and from the source otherwise (Microsoft Learn, "Manage storage mode in
+    /// Power BI Desktop", queries that hit or miss the cache); a table with imported rows keeps
+    /// them.
+    fn dual_from_source(&mut self, t: &bicraft_model::Table) -> bool {
+        if self.s.direct_query.allow.is_empty() || crate::storage_mode::table_mode(self.model, t) != "dual" {
+            return false;
+        }
+        let lower = t.name.to_lowercase();
+        let ok = match self.st.dq_ok.get(&lower) {
+            Some(r) => r.clone(),
+            None => {
+                let r = crate::direct_query::runnable(self.s, t);
+                self.st.dq_ok.insert(lower, r.clone());
+                r
+            }
+        };
+        if ok.is_err() {
+            return false;
+        }
+        if let Some(own) = self.own() {
+            return own.fresh(self.model, t).is_none();
+        }
+        !matches!(self.store(), Ok(Some(store)) if store.has_table(&t.name))
+    }
+
     /// The table's data from the backup (`None`: the backup does not hold it, or bicraft's own
     /// snapshot is the data to read).
     fn stored(&mut self, table: &str) -> Result<Option<Arc<VertipaqStore>>, Miss> {
@@ -2803,6 +2906,13 @@ impl Ctx<'_> {
                     &t.name, &why,
                 ))),
             };
+        }
+        // a Dual table without imported rows: from its source (`literal`)
+        if let Some(t) = model_table(self.model, table)
+            && self.dual_from_source(t)
+        {
+            self.st.dq_used.insert(t.name.to_lowercase());
+            return Ok(None);
         }
         if self.own().is_some() {
             return Ok(None);
@@ -2839,8 +2949,10 @@ impl Ctx<'_> {
         // an error under a cap below the storage engine's is not kept: it may be that cap's, and
         // the storage engine reads the table whole
         let keep_errors = self.limits.table_rows >= STORAGE_TABLE_ROWS;
-        // a DirectQuery table the session may query: its rows from the source (`preview_dq.rs`)
-        if crate::storage_mode::is_direct_query(self.model, t) {
+        // a DirectQuery table the session may query, or a Dual one without imported rows: its
+        // rows from the source (`preview_dq.rs`)
+        if crate::storage_mode::is_direct_query(self.model, t) || self.dual_from_source(t) {
+            self.st.dq_used.insert(lower.clone());
             let columns = self.st.dq_columns.get(&lower).cloned();
             let data = dq::table(self.s, self.model, t, &[], columns.as_deref()).map(|f| {
                 if columns.is_some() {
@@ -4323,8 +4435,9 @@ fn out_json(o: &Out) -> Value {
     }
 }
 
-/// Total order for sorting: blank first, then numbers, then text (in the order Desktop sorts text,
-/// case-insensitive: `bicraft_locale::collation`), then bools.
+/// Total order for sorting: blank first, then numbers, then text (in a stored column's own order,
+/// `bicraft_locale::collation::sort_key`: DAX's order, texts equal under `=` by code points), then
+/// bools.
 fn compare(a: &Out, b: &Out) -> std::cmp::Ordering {
     compare_keys(&sort_key(a), &sort_key(b))
 }
@@ -4334,7 +4447,7 @@ fn sort_key(o: &Out) -> SortKey {
     match o {
         Out::Blank | Out::Cell(CellValue::Null) => (0, 0.0, Vec::new()),
         Out::Num(x) => (1, *x, Vec::new()),
-        Out::Cell(CellValue::Text(s)) => (2, 0.0, bicraft_locale::collation::sort_key_without_case(s)),
+        Out::Cell(CellValue::Text(s)) => (2, 0.0, bicraft_locale::collation::sort_key(s)),
         Out::Cell(CellValue::Bool(b)) => (3, f64::from(u8::from(*b)), Vec::new()),
         Out::Cell(v) => (1, as_num(v).unwrap_or(0.0), Vec::new()),
     }
@@ -5942,16 +6055,24 @@ fn projections(v: &Visual) -> Vec<&Value> {
 
 /// `v` as the evaluator reads it: its raw query rebuilt from its fields when an edit left it
 /// behind (drill flags, sorts and names then line up with the fields), and its hierarchy levels
-/// (`HierarchyLevel` fields) bound as their columns, named by their level; `None` when `v` needs
-/// neither.
+/// (`HierarchyLevel` fields) bound as their columns, named by their level, and its groups
+/// (`GroupRef` fields, Desktop's Group data) bound as their group columns; `None` when `v` needs
+/// none of these.
 pub(crate) fn normalized(model: &SemanticModel, v: &Visual) -> Option<Visual> {
     let level = |f: &FieldRef| match f {
         FieldRef::Other { raw } => bicraft_report::query::hierarchy_level(raw),
         _ => None,
     };
+    let group = |f: &FieldRef| match f {
+        FieldRef::Other { raw } => bicraft_report::query::group_ref(raw),
+        _ => None,
+    };
     let raw = v.visual_extra.get("query");
     let stale = bicraft_report::query::derive(raw) != v.fields;
-    let levels = v.fields.iter().any(|b| level(&b.field).is_some());
+    let levels = v
+        .fields
+        .iter()
+        .any(|b| level(&b.field).is_some() || group(&b.field).is_some());
     if !stale && !levels {
         return None;
     }
@@ -5967,6 +6088,11 @@ pub(crate) fn normalized(model: &SemanticModel, v: &Visual) -> Option<Visual> {
         }
     }
     for b in &mut d.fields {
+        if let Some((table, column)) = group(&b.field) {
+            let table = model.table(&table).map_or(table, |t| t.name.clone());
+            b.field = FieldRef::Column { table, column };
+            continue;
+        }
         let Some((table, hierarchy, name)) = level(&b.field) else {
             continue;
         };
@@ -6784,7 +6910,8 @@ fn sort_by_cells(ctx: &mut Ctx<'_>, table: &str, column: &str) -> Option<Vec<(Va
 /// Orders the rows, applies the measure filters and conditional formatting, and builds
 /// `visual.data`. `extra`: the hidden fields the grid holds after the visual's own; `bars`: the
 /// error bars whose bounds are among them (`data.error_bars`); `rest`: the rows past the row
-/// limit go to the data too, under [`viscalc::REST_ROWS`], for the visual calculations.
+/// limit go to the data too, under [`viscalc::REST_ROWS`], for the visual calculations; `skip`:
+/// the rows left out before those given, once sorted (a window, [`PreviewLimits::offset`]).
 #[allow(clippy::too_many_arguments)]
 fn finish_data(
     ctx: &mut Ctx<'_>,
@@ -6796,6 +6923,7 @@ fn finish_data(
     mut notes: Vec<String>,
     bars: &[crate::visual_extras::ErrorBars],
     rest: bool,
+    skip: usize,
 ) -> Value {
     let shown = v.fields.len();
     let all: Vec<&FieldRef> = v.fields.iter().map(|b| &b.field).chain(extra).collect();
@@ -6828,7 +6956,10 @@ fn finish_data(
         Total::Counted(n) => Some(n.max(grid.rows.len())),
         Total::Over(_) | Total::Stopped(_) => None,
     };
-    let truncated = total.is_none_or(|t| t > cap);
+    // a window (`visual.rows`): the rows before it left out, once the whole result is sorted
+    let skip = skip.min(grid.rows.len());
+    grid.rows.drain(..skip);
+    let truncated = total.is_none_or(|t| t > skip.saturating_add(cap));
     let nth = |f: &FieldRef, k: usize| {
         all.iter()
             .enumerate()
@@ -6837,6 +6968,7 @@ fn finish_data(
             .map(|(i, _)| i)
     };
     let styles = rules.styles(&grid.rows, cap, &nth, shown);
+    let gradient_legend = rules.gradient_legend(&grid.rows, &nth);
     // Power BI hands a custom visual its measure colours row by row in the category's objects:
     // without a category bound, Desktop 2.160.1151.0 drew the static colour, so the renderer does
     // too (docs/formats/bicraft-visuals.md "Bullet chart")
@@ -6890,6 +7022,9 @@ fn finish_data(
     }
     if !styles.is_empty() {
         o.insert("cell_styles".into(), Value::Array(styles));
+    }
+    if let Some(g) = gradient_legend {
+        o.insert("gradient_legend".into(), g);
     }
     if !row_colors.is_empty() {
         o.insert("row_colors".into(), Value::Object(row_colors));

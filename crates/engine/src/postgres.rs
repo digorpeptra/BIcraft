@@ -3,14 +3,17 @@
 //! answer), and the connector `allow_connectors: ["postgresql"]` registers
 //! (`refresh::connectors`). Vertica runs over the same client ([`Flavor::Vertica`]:
 //! `source.credentials {kind: vertica}`, `allow_connectors: ["vertica"]`), with credentials of its
-//! own.
+//! own, and Data Virtuality too ([`Flavor::DataVirtuality`]: `source.credentials {kind:
+//! datavirtuality}`, `allow_connectors: ["datavirtuality"]`).
 //!
 //! A server's credentials are looked up by its normalized name (`host:port`; Vertica's port
-//! defaulting to 5433), then in the environment variables `BICRAFT_POSTGRESQL_USER` /
-//! `BICRAFT_POSTGRESQL_PASSWORD` (Vertica: `BICRAFT_VERTICA_USER` / `_PASSWORD`). They are read
+//! defaulting to 5433, Data Virtuality's to 35433), then in the environment variables
+//! `BICRAFT_POSTGRESQL_USER` / `BICRAFT_POSTGRESQL_PASSWORD` (Vertica: `BICRAFT_VERTICA_USER` /
+//! `_PASSWORD`; Data Virtuality: `BICRAFT_DATAVIRTUALITY_USER` / `_PASSWORD`). They are read
 //! when a connection opens. Every connector of the session shares the session's pool of idle
 //! connections (`Session::pg_pool`), so the evaluations of a visual sign in once. See
-//! docs/formats/data-sources.md, *PostgreSQL*, and docs/formats/vertica.md.
+//! docs/formats/data-sources.md, *PostgreSQL*, docs/formats/vertica.md and
+//! docs/formats/data-virtuality.md.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -74,6 +77,25 @@ impl VerticaCredentials {
     }
 }
 
+/// Credentials of Data Virtuality servers, kept under their server names (port 35433 by
+/// default).
+#[derive(Clone, Default, Debug)]
+pub struct DataVirtualityCredentials(PgCredentials);
+
+impl DataVirtualityCredentials {
+    pub fn set(&self, server: &str, c: Credential) {
+        self.0.map().insert(datavirtuality_key(server), c);
+    }
+
+    pub fn clear(&self, server: &str) -> bool {
+        self.0.map().remove(&datavirtuality_key(server)).is_some()
+    }
+
+    pub fn get(&self, server: &str) -> Option<Credential> {
+        self.0.map().get(&datavirtuality_key(server)).cloned()
+    }
+}
+
 /// The name credentials are kept under: `host:port`, lower case.
 pub(crate) fn key(server: &str) -> String {
     bicraft_postgres::server::key(server)
@@ -85,12 +107,19 @@ pub(crate) fn vertica_key(server: &str) -> String {
     bicraft_postgres::server::vertica_key(server)
 }
 
-/// The connectors of the PostgreSQL client: PostgreSQL's (with Azure's and Amazon Redshift's) and
-/// Vertica's.
+/// The name a Data Virtuality server's credentials are kept under: `host:port`, lower case, port
+/// 35433 by default.
+pub(crate) fn datavirtuality_key(server: &str) -> String {
+    bicraft_postgres::server::datavirtuality_key(server)
+}
+
+/// The connectors of the PostgreSQL client: PostgreSQL's (with Azure's and Amazon Redshift's),
+/// Vertica's and Data Virtuality's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Flavor {
     Postgres,
     Vertica,
+    DataVirtuality,
 }
 
 impl Flavor {
@@ -99,6 +128,7 @@ impl Flavor {
         match self {
             Flavor::Postgres => "postgresql",
             Flavor::Vertica => "vertica",
+            Flavor::DataVirtuality => "datavirtuality",
         }
     }
 
@@ -106,6 +136,7 @@ impl Flavor {
         match self {
             Flavor::Postgres => "PostgreSQL",
             Flavor::Vertica => "Vertica",
+            Flavor::DataVirtuality => "Data Virtuality",
         }
     }
 
@@ -117,14 +148,20 @@ impl Flavor {
                 bicraft_postgres::VERTICA_USER_ENV,
                 bicraft_postgres::VERTICA_PASSWORD_ENV,
             ),
+            Flavor::DataVirtuality => (
+                bicraft_postgres::DATAVIRTUALITY_USER_ENV,
+                bicraft_postgres::DATAVIRTUALITY_PASSWORD_ENV,
+            ),
         }
     }
 
-    /// Where Get data takes the credentials.
+    /// Where the UI takes the credentials.
     fn entry(self) -> &'static str {
         match self {
-            Flavor::Postgres => "PostgreSQL database",
-            Flavor::Vertica => "Vertica",
+            Flavor::Postgres => "Get data › PostgreSQL database",
+            Flavor::Vertica => "Get data › Vertica",
+            // no Get data entry yet: the source's row once a query names it
+            Flavor::DataVirtuality => "Data source settings",
         }
     }
 
@@ -133,7 +170,18 @@ impl Flavor {
         match self {
             Flavor::Postgres => key(server),
             Flavor::Vertica => vertica_key(server),
+            Flavor::DataVirtuality => datavirtuality_key(server),
         }
+    }
+
+    /// Checks the server text as the connector parses it.
+    fn parse(self, server: &str) -> Result<(), String> {
+        match self {
+            Flavor::Postgres => bicraft_postgres::server::parse(server),
+            Flavor::Vertica => bicraft_postgres::server::parse_vertica(server),
+            Flavor::DataVirtuality => bicraft_postgres::server::parse_datavirtuality(server),
+        }
+        .map(|_| ())
     }
 }
 
@@ -151,7 +199,7 @@ fn credential(flavor: Flavor, stored: Option<Credential>, server: &str) -> Resul
             password: Password::new(&password),
         }),
         _ => Err(format!(
-            "no {} credentials for `{server}`: enter them in Get data › {} \
+            "no {} credentials for `{server}`: enter them in {} \
              (source.credentials), or set {user_env} and {password_env} in the shell that runs bicraft; \
              they are kept in memory only, never stored",
             flavor.label(),
@@ -169,6 +217,12 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<PostgresConnector>, String> {
 /// credentials).
 pub(crate) fn vertica_connector(s: &Session) -> Result<Arc<PostgresConnector>, String> {
     connector_of(s, Flavor::Vertica)
+}
+
+/// The Data Virtuality connector of the session (the PostgreSQL client's settings and pool, Data
+/// Virtuality's credentials).
+pub(crate) fn datavirtuality_connector(s: &Session) -> Result<Arc<PostgresConnector>, String> {
+    connector_of(s, Flavor::DataVirtuality)
 }
 
 fn connector_of(s: &Session, flavor: Flavor) -> Result<Arc<PostgresConnector>, String> {
@@ -192,11 +246,19 @@ fn connector_of(s: &Session, flavor: Flavor) -> Result<Arc<PostgresConnector>, S
                 settings,
             )
         }
+        Flavor::DataVirtuality => {
+            let store = s.datavirtuality_credentials.clone();
+            PostgresConnector::data_virtuality(
+                Arc::new(move |server: &str| credential(flavor, store.get(server), server)),
+                settings,
+            )
+        }
     };
     Ok(Arc::new(c.with_pool(s.pg_pool.clone())))
 }
 
-/// `source.credentials {kind: postgresql | vertica, server, user, password?, clear?}`.
+/// `source.credentials {kind: postgresql | vertica | datavirtuality, server, user, password?,
+/// clear?}`.
 pub(crate) fn source_credentials(s: &mut Session, p: &Value, flavor: Flavor) -> Result<Value, String> {
     allow(
         p,
@@ -204,14 +266,12 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, flavor: Flavor) -> 
     )?;
     let (kind, label) = (flavor.kind(), flavor.label());
     let server = str_param(p, "server")?;
-    match flavor {
-        Flavor::Postgres => bicraft_postgres::server::parse(server)?,
-        Flavor::Vertica => bicraft_postgres::server::parse_vertica(server)?,
-    };
+    flavor.parse(server)?;
     if opt_bool(p, "clear")?.unwrap_or(false) {
         let cleared = match flavor {
             Flavor::Postgres => s.pg_credentials.clear(server),
             Flavor::Vertica => s.vertica_credentials.clear(server),
+            Flavor::DataVirtuality => s.datavirtuality_credentials.clear(server),
         };
         return Ok(json!({"kind": kind, "server": flavor.key(server), "stored": false, "cleared": cleared}));
     }
@@ -229,7 +289,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, flavor: Flavor) -> 
     let user = str_param(p, "user")?;
     let max_user = match flavor {
         Flavor::Postgres => 63,
-        Flavor::Vertica => 128,
+        Flavor::Vertica | Flavor::DataVirtuality => 128,
     };
     if user.trim().is_empty() || user.len() > max_user || user.contains('\0') {
         return Err(format!(
@@ -254,6 +314,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, flavor: Flavor) -> 
     match flavor {
         Flavor::Postgres => s.pg_credentials.set(server, c),
         Flavor::Vertica => s.vertica_credentials.set(server, c),
+        Flavor::DataVirtuality => s.datavirtuality_credentials.set(server, c),
     }
     Ok(json!({"kind": kind, "server": flavor.key(server), "authentication": "database", "stored": true}))
 }
@@ -288,5 +349,15 @@ mod tests {
             },
         );
         assert!(v.get("VDB:5433").is_some() && v.get("vdb:5432").is_none());
+        let d = DataVirtualityCredentials::default();
+        d.set(
+            "dv",
+            Credential {
+                user: "u".into(),
+                password: Password::new("hunter2"),
+            },
+        );
+        assert!(d.get("DV:35433").is_some() && d.get("dv:5432").is_none());
+        assert!(!format!("{d:?}").contains("hunter2"));
     }
 }

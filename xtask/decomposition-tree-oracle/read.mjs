@@ -2,8 +2,9 @@
 // plan.json in the report view of one Power BI Desktop instance through WebView2's DevTools
 // protocol (no screen, no window focus) and reads what the page's decomposition tree draws:
 // nodes (label, value, bar, position, on the selected path), level headers (title, subtitle,
-// AI marker), connector lines, scroll arrows. This only observes the rendered page; nothing is
-// copied from Desktop's code.
+// AI marker), connector lines, scroll arrows; for a page whose plan entry has `hover`, it moves
+// the pointer over that member's bar and reads the tooltip's rows. This only observes the
+// rendered page; nothing is copied from Desktop's code.
 // usage: node read.mjs DEVTOOLS_PORT PLAN.json OUT.json [SETTLE_MS] [SHOTS_DIR]
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -60,7 +61,20 @@ for (const p of plan.pages) {
     await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 });
     await sleep(SETTLE);
     const tree = await ev(READ([p.x, p.y, p.width, p.height]));
-    out.pages.push({ page: p.page, visual: p.visual, tree });
+    let tooltip = null;
+    if (p.hover && tree) {
+      const at = await ev(`(() => { const g = [...document.querySelectorAll('g.treeNode')].find(g => (g.querySelector('tspan.label')?.textContent || '').trim() === ${JSON.stringify(p.hover)});
+        if (!g) return null; const r = (g.querySelector('rect.valueDataBar') || g.querySelector('rect.dataBarBackground') || g).getBoundingClientRect(); return [r.x + Math.min(r.width / 2, 20), r.y + r.height / 2]; })()`);
+      if (at) {
+        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at[0], y: at[1] });
+        await sleep(2500);
+        tooltip = await ev(`(() => { const rows = [...document.querySelectorAll('.tooltip-row')].map(r => [...r.children].map(c => (c.textContent || '').trim()).filter(Boolean));
+          const box = [...document.querySelectorAll('[class*=tooltip]')].filter(e => e.getBoundingClientRect().width > 0).map(e => (e.innerText || '').trim()).sort((a, b) => b.length - a.length)[0] || null;
+          return { rows, text: box }; })()`);
+        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 });
+      }
+    }
+    out.pages.push({ page: p.page, visual: p.visual, tree, tooltip });
     if (shots) { const s = await send('Page.captureScreenshot', { format: 'png' }); if (s.result?.data) writeFileSync(join(shots, p.page + '.png'), Buffer.from(s.result.data, 'base64')); }
     console.log(p.page, tree ? tree.nodes.length + ' nodes' : 'no tree');
   } catch (e) { out.errors.push({ page: p.page, error: String(e).slice(0, 300) }); }

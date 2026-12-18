@@ -14,7 +14,7 @@
 //! Elasticsearch (the same crate's other dialect) is kept apart: its credentials by host from
 //! `source.credentials {kind: elasticsearch, url}` (anonymous or basic, Learn's two kinds), else
 //! `BICRAFT_ELASTICSEARCH_USER` / `_PASSWORD`, else none; the connector `allow_connectors:
-//! ["elasticsearch"]` registers; and `source.navigate {kind: elasticsearch, url}`.
+//! ["elasticsearch"]` registers; and `source.navigate {kind: elasticsearch, url, key_column?}`.
 //!
 //! Role: connect connector
 
@@ -32,6 +32,10 @@ use crate::params::{allow, opt_bool, opt_str, str_param};
 
 /// Most clusters a session keeps a credential for.
 const MAX_SOURCES: usize = 1000;
+
+/// Longest `key_column` of `source.navigate {kind: elasticsearch}` (characters), the connector's
+/// bound for `keyColumnName`.
+const MAX_KEY_COLUMN: usize = 1024;
 
 /// Credentials by host, shared by the connectors of the session.
 #[derive(Clone, Default)]
@@ -362,13 +366,20 @@ pub(crate) fn navigate(s: &Session, p: &Value, amazon: bool) -> Result<Value, St
     }))
 }
 
-/// `source.navigate {kind: elasticsearch, url}`: the cluster's indexes through the
-/// Elasticsearch connector, each item's `m` `ElasticSearch.Database(url)` then `{[Name, Kind =
-/// "Table"]}[Data]`.
+/// `source.navigate {kind: elasticsearch, url, key_column?}`: the cluster's indexes through the
+/// Elasticsearch connector, each item's `m` `ElasticSearch.Database(url)` (with `key_column`,
+/// `ElasticSearch.Database(url, keyColumnName)`) then `{[Name, Kind = "Table"]}[Data]`.
 pub(crate) fn elastic_navigate(s: &Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["kind", "url"])?;
+    allow(p, &["kind", "url", "key_column"])?;
     let url = str_param(p, "url")?.trim();
     let e = elastic::endpoint(url)?;
+    // a blank name reads no identifiers, as an empty keyColumnName (Microsoft Learn)
+    let key_column = opt_str(p, "key_column")?.filter(|k| !k.trim().is_empty());
+    if key_column.is_some_and(|k| k.chars().count() > MAX_KEY_COLUMN || k.chars().any(char::is_control)) {
+        return Err(format!(
+            "`key_column` must be a column name of at most {MAX_KEY_COLUMN} characters, with no control character"
+        ));
+    }
     let (connectors, _) = crate::refresh::connectors(s, &["elasticsearch".to_string()], false)?;
     let opts = SourceOptions {
         limits: Limits::default(),
@@ -376,7 +387,7 @@ pub(crate) fn elastic_navigate(s: &Session, p: &Value) -> Result<Value, String> 
         connectors,
         ..SourceOptions::default()
     };
-    let source = bicraft_data::m::navigate::elasticsearch_source(url);
+    let source = bicraft_data::m::navigate::elasticsearch_source(url, key_column);
     let (items, stopped) = bicraft_data::m::navigate::elasticsearch(source, &opts)
         .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
@@ -384,14 +395,18 @@ pub(crate) fn elastic_navigate(s: &Session, p: &Value) -> Result<Value, String> 
         .into_iter()
         .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
         .collect();
-    Ok(json!({
+    let mut v = json!({
         "kind": "elasticsearch",
         "url": url,
         "server": e.host,
         "items": items,
         "truncated": truncated,
         "allow_connectors": ["elasticsearch"],
-    }))
+    });
+    if let Some(k) = key_column {
+        v["key_column"] = json!(k);
+    }
+    Ok(v)
 }
 
 #[cfg(test)]

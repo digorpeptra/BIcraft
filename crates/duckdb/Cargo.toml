@@ -12,6 +12,7 @@ keywords = ["duckdb", "database", "pure-rust"]
 categories = ["database", "parser-implementations"]
 
 [dependencies]
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 thiserror.workspace = true
 
 [lints]

@@ -102,16 +102,17 @@ pub(crate) fn path(names: &[String]) -> String {
     names.iter().map(|n| ident(n)).collect::<Vec<_>>().join(".")
 }
 
-fn literal(st: &mut Statement, v: &Literal) -> String {
-    match v {
+fn literal(st: &mut Statement, v: &Literal) -> Result<String, String> {
+    Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+        Literal::DateTime { .. } => return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into()),
         Literal::Int(n) => st.bind("FIXED", n.to_string()).to_string(),
         Literal::Text(t) => st.bind("TEXT", t.clone()).to_string(),
         Literal::Date { year, month, day } => {
             let p = st.bind("TEXT", format!("{year:04}-{month:02}-{day:02}"));
             format!("TO_DATE({p}, 'YYYY-MM-DD')")
         }
-    }
+    })
 }
 
 impl Dialect for Statement {
@@ -120,7 +121,7 @@ impl Dialect for Statement {
     }
 
     fn literal(&mut self, v: &Literal) -> Result<String, String> {
-        Ok(literal(self, v))
+        literal(self, v)
     }
 
     /// Snowflake's `COLLATE` function, whose collation outranks the column's (Snowflake,
@@ -147,7 +148,7 @@ pub fn select(q: &RemoteQuery, columns: &[RemoteColumn]) -> Result<Statement, St
 fn group_list(st: &mut Statement, g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> {
     // a row expression's texts are bound, the select list being the first text bound
     let st = std::cell::RefCell::new(st);
-    let text = |t: &str| Ok(literal(&mut st.borrow_mut(), &Literal::Text(t.to_string())));
+    let text = |t: &str| literal(&mut st.borrow_mut(), &Literal::Text(t.to_string()));
     let mut items: Vec<String> = g
         .keys
         .iter()
@@ -445,6 +446,8 @@ mod join_tests {
                     left: "CUST".into(),
                     right: "CID".into(),
                     alias: "bicraft_join0_key0".into(),
+                    collation: None,
+                    upper: None,
                 }],
                 columns: vec![("RE\"GION".into(), "REGION".into())],
             }],

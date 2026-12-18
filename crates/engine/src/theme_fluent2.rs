@@ -38,7 +38,7 @@ pub(crate) fn doc(classes: &Map<String, Value>, title: Option<&str>) -> Value {
     let light = class("backgroundLight").unwrap_or("#F0F0F0");
     let back = class("background").unwrap_or("#FFFFFF");
     let title = title.unwrap_or(text);
-    json!({
+    let mut doc = json!({
         "foreground": text,
         "background": back,
         // the sentiment colours: a met KPI's value and its trend area, a waterfall's increases
@@ -76,6 +76,22 @@ pub(crate) fn doc(classes: &Map<String, Value>, title: Option<&str>) -> Value {
                 }],
                 "total": [{"fontColor": solid(text), "backColor": solid(back), "fontSize": 10.5}],
             }},
+            // matrices as tables: a regular 14 px header, rows without banding, and the row
+            // headers' +/- icons (Desktop 2.161.732.0; docs/render.md "Matrices, slicers and
+            // dividers")
+            "pivotTable": {"*": {
+                "columnHeaders": [{"fontColor": solid(text), "backColor": solid(back), "fontSize": 10.5, "bold": false}],
+                "rowHeaders": [{
+                    "fontColor": solid(text), "backColor": solid(back), "fontSize": 10.5,
+                    "showExpandCollapseButtons": true,
+                }],
+                "values": [{
+                    "fontColorPrimary": solid(text), "backColorPrimary": solid(back),
+                    "fontColorSecondary": solid(text), "backColorSecondary": solid(back),
+                    "fontSize": 10.5,
+                }],
+                "total": [{"fontColor": solid(text), "backColor": solid(back), "fontSize": 10.5}],
+            }},
             "slicer": {"*": {
                 "background": [{"show": false}],
                 "border": [{"show": false}],
@@ -101,18 +117,54 @@ pub(crate) fn doc(classes: &Map<String, Value>, title: Option<&str>) -> Value {
             }},
             "lineClusteredColumnComboChart": {"*": {
                 "lineStyles": [{"lineChartType": "smooth", "strokeWidth": 3}],
+                "categoryAxis": [{"innerPadding": 50}],
             }},
             "lineStackedColumnComboChart": {"*": {
                 "lineStyles": [{"lineChartType": "smooth", "strokeWidth": 3}],
+                "categoryAxis": [{"innerPadding": 50}],
             }},
-            // pies and donuts: a legend at the right, labels "value (percent)" (Desktop 2.161.732.0)
+        },
+    });
+    // the other visual types' styles, in a second document (one is too deep for `json!`)
+    if let (Some(styles), Value::Object(more)) = (
+        doc.get_mut("visualStyles").and_then(Value::as_object_mut),
+        visual_styles(),
+    ) {
+        styles.extend(more);
+    }
+    doc
+}
+
+/// The measured styles of charts, part-of-whole visuals, matrices, shapes, buttons, text boxes
+/// and page navigators (`visualStyles` entries by visual type).
+fn visual_styles() -> Value {
+    json!({
+            // columns and bars: a category gap of half the band (Desktop 2.161.732.0 on 3 to 6
+            // categories, docs/render.md "Bar width and category gap"); the bars' width is the
+            // renderer's (`axes::Bands::laid`)
+            "clusteredColumnChart": {"*": {"categoryAxis": [{"innerPadding": 50}]}},
+            "columnChart": {"*": {"categoryAxis": [{"innerPadding": 50}]}},
+            "hundredPercentStackedColumnChart": {"*": {"categoryAxis": [{"innerPadding": 50}]}},
+            "clusteredBarChart": {"*": {"categoryAxis": [{"innerPadding": 50}]}},
+            "barChart": {"*": {"categoryAxis": [{"innerPadding": 50}]}},
+            "hundredPercentStackedBarChart": {"*": {"categoryAxis": [{"innerPadding": 50}]}},
+            "waterfallChart": {"*": {"categoryAxis": [{"innerPadding": 50}]}},
+            // pies and donuts: a legend at the right in 14 px text, labels "value (percent)", the
+            // donut's hole 80 % of its radius (Desktop 2.161.732.0; docs/render.md "Donut total
+            // and legends")
             "pieChart": {"*": {
-                "legend": [{"show": true, "position": "Right"}],
+                "legend": [{"show": true, "position": "Right", "fontSize": 10.5}],
                 "labels": [{"labelStyle": "Data value, percent of total"}],
+            }},
+            // treemaps: a legend under the tiles, 14 px (Desktop 2.161.732.0; docs/render.md "KPI
+            // and treemap")
+            "treemap": {"*": {
+                "legend": [{"show": true, "fontSize": 10.5}],
             }},
             "donutChart": {"*": {
-                "legend": [{"show": true, "position": "Right"}],
+                "legend": [{"show": true, "position": "Right", "fontSize": 10.5}],
                 "labels": [{"labelStyle": "Data value, percent of total"}],
+                "slices": [{"innerRadiusRatio": 80}],
             }},
             // shapes and buttons: no frame, the shape or button filling the visual's box; a
             // button filled #0E71CC (the first data colour, #118DFF, darkened by 20 %) with white
@@ -129,6 +181,13 @@ pub(crate) fn doc(classes: &Map<String, Value>, title: Option<&str>) -> Value {
                 "fill": [{"show": true, "fillColor": solid("#0E71CC")}],
                 "text": [{"fontColor": solid("#FFFFFF")}],
             }},
+            // the new card: no frame round the visual, its tiles framed instead (Desktop
+            // 2.161.732.0; the tiles are the renderer's, `bodies::card_new_body`)
+            "cardVisual": {"*": {
+                "background": [{"show": false}],
+                "border": [{"show": false}],
+                "padding": [{"top": 0, "bottom": 0, "left": 0, "right": 0}],
+            }},
             "textbox": {"*": {
                 "background": [{"show": false}],
                 "border": [{"show": false}],
@@ -140,6 +199,5 @@ pub(crate) fn doc(classes: &Map<String, Value>, title: Option<&str>) -> Value {
                 "border": [{"show": false}],
                 "padding": [{"top": 0, "bottom": 0, "left": 0, "right": 0}],
             }},
-        },
     })
 }

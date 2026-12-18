@@ -381,9 +381,10 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
                 "an Intel processor (x64)"
             };
             format!(
-                "macOS on {cpu}, at a version Rust's `{}` target supports. Nothing else to \
-                 install. The programs are not signed with an Apple Developer ID nor notarized: \
-                 macOS blocks their first run until you allow it (see Install).",
+                "macOS on {cpu}. The desktop app `bicraft` needs macOS 11 (Big Sur) or later; \
+                 `bicraft-cli` also runs on older releases that Rust's `{}` target supports. \
+                 Nothing else to install. The programs are not signed with an Apple Developer ID \
+                 nor notarized: macOS blocks their first run until you allow it (see Install).",
                 t.triple()
             )
         }

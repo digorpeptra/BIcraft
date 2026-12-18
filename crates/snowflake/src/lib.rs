@@ -442,6 +442,14 @@ impl Source for SfSource {
         true
     }
 
+    fn folds_upper_key(&self) -> bool {
+        true
+    }
+
+    fn folds_union(&self) -> bool {
+        true
+    }
+
     fn root_is_table(&self) -> bool {
         self.native.is_some()
     }

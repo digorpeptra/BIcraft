@@ -964,3 +964,472 @@ fn add_the_explanation_runs_on_the_right_clicked_point() {
     assert_eq!(h.state().error, None);
     assert_eq!(visual_count(h.state()), before + 1);
 }
+
+/// A key press with `modifiers`.
+fn key(h: &mut Harness<'_, App>, key: egui::Key, modifiers: Modifiers) {
+    for pressed in [true, false] {
+        h.event_modifiers(
+            Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            },
+            modifiers,
+        );
+        h.step();
+    }
+}
+
+/// The text the last frame put on the clipboard.
+fn copied(h: &Harness<'_, App>) -> Option<String> {
+    h.output().platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(t) => Some(t.clone()),
+        _ => None,
+    })
+}
+
+/// Clicks the menu item `label` and returns the text its frame put on the clipboard.
+fn copy_with(h: &mut Harness<'_, App>, label: &str) -> String {
+    h.get_by_label(label).click();
+    h.step();
+    let text = copied(h).unwrap_or_else(|| panic!("{label} copied nothing"));
+    steps(h, 2);
+    text
+}
+
+/// A right click on a column header selects the column and opens its menu: sort, Copy column,
+/// Copy table, and the model's column commands run on that column (Delete column through its
+/// form, filled with that column); Shift+F10 on the focused
+/// header opens the same menu.
+#[test]
+fn a_headers_right_click_menu_sorts_copies_and_runs_the_column_commands() {
+    let mut h = open(Caps::DESKTOP);
+    data_view(&mut h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Name")
+        .click_secondary();
+    steps(&mut h, 3);
+    assert_eq!(
+        h.state().cmd.data.column.as_deref(),
+        Some("Name"),
+        "the right click selects it"
+    );
+    h.get_by_label("Sort descending").click();
+    until(&mut h, "the sorted page", |a| {
+        a.cmd.data.sort.is_some() && a.cmd.data.cell(0, 1).is_some()
+    });
+    assert_eq!(h.state().cmd.data.sort, Some(("Name".to_string(), true)));
+    assert_eq!(cell(&h, 0, 1), json!("Item 6"));
+    // Copy column: the column's rows read, under its name
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Name")
+        .click_secondary();
+    steps(&mut h, 3);
+    let text = copy_with(&mut h, "Copy column");
+    let first = text.lines().take(2).collect::<Vec<_>>();
+    assert_eq!(first, ["Name", "Item 6"], "{text:.80}");
+    // the keyboard: Shift+F10 on the focused header, then Delete runs column.remove on it
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Amount")
+        .focus();
+    steps(&mut h, 2);
+    key(&mut h, egui::Key::F10, Modifiers::SHIFT);
+    steps(&mut h, 3);
+    assert_eq!(h.state().cmd.data.column.as_deref(), Some("Amount"));
+    let remove = crate::registry::find("column.remove")
+        .unwrap()
+        .text(crate::i18n::Lang::En);
+    h.get_by_label(remove).click();
+    steps(&mut h, 4);
+    // its form, filled with the column right-clicked, confirms it (as the Model view's menu)
+    h.get_by_label("Run").click();
+    steps(&mut h, 4);
+    let p = last_params(&h, "column.remove");
+    assert_eq!(
+        (p["table"].as_str(), p["name"].as_str()),
+        (Some("Sales"), Some("Amount")),
+        "{p}"
+    );
+}
+
+/// A cell's right-click menu copies the selection or the whole table read.
+#[test]
+fn a_cells_menu_copies_the_table() {
+    let mut h = open(Caps::DESKTOP);
+    data_view(&mut h);
+    let first = h.get_by_label("Id").rect();
+    let at = Pos2::new(first.center().x, first.max.y + 11.0);
+    super::backstage_tests::right_click(&mut h, at);
+    steps(&mut h, 2);
+    let text = copy_with(&mut h, "Copy table");
+    let head = text.lines().take(2).collect::<Vec<_>>();
+    assert_eq!(head.first(), Some(&"Id\tName\tAmount\tDouble"), "{text:.80}");
+    assert!(
+        head.get(1).is_some_and(|r| r.starts_with("1\tItem 1\t")),
+        "{text:.80}"
+    );
+    assert!(text.lines().count() > 2, "every row read");
+    assert_eq!(
+        h.state().cmd.data.sel,
+        Some(((0, 0), (0, 0))),
+        "the selection is kept"
+    );
+}
+
+/// [`session`] with a table and a matrix of [Total] by Sales[Name] beside the chart.
+fn tables_session() -> Session {
+    let mut s = session();
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    for (vtype, x, role) in [("tableEx", 660, "Values"), ("pivotTable", 960, "Rows")] {
+        s.execute(
+            "visual.add",
+            &json!({"page": page, "visual_type": vtype, "x": x, "y": 40, "width": 280, "height": 300,
+                    "fields": [{"role": role, "field": "Sales[Name]"}, {"role": "Values", "field": "[Total]"}]}),
+        )
+        .unwrap();
+    }
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+/// The name of the page's visual of type `vtype`.
+fn visual_of(h: &Harness<'_, App>, vtype: &str) -> String {
+    let snap = &h.state().loaded.as_ref().unwrap().snap;
+    snap["report"]["pages"][0]["visuals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["type"] == vtype)
+        .and_then(|v| v["name"].as_str())
+        .unwrap()
+        .to_string()
+}
+
+/// Right-clicks the first hit of `visual` holding a value (its select action names a measure)
+/// and returns it.
+fn right_click_value(h: &mut Harness<'static, App>, visual: &str) -> bicraft_render::hits::Hit {
+    let wanted = |x: &bicraft_render::hits::Hit| {
+        x.visual == visual && x.action_for(false).is_some_and(|a| a["measure"].is_u64())
+    };
+    until(h, "the value cells", |a| {
+        a.shown
+            .as_ref()
+            .is_some_and(|(_, img)| img.as_ref().is_ok_and(|i| i.hits.iter().any(wanted)))
+    });
+    let (pos, hit) = {
+        let app = h.state();
+        let placed = app.placed.unwrap();
+        let (_, img) = app.shown.as_ref().unwrap();
+        let hit = img
+            .as_ref()
+            .unwrap()
+            .hits
+            .iter()
+            .find(|x| wanted(x))
+            .unwrap()
+            .clone();
+        let (x, y, w, hh) = hit.shape.bounds();
+        (
+            Pos2::new(
+                placed.rect.min.x + (x + w / 2.0) * placed.zoom,
+                placed.rect.min.y + (y + hh / 2.0) * placed.zoom,
+            ),
+            hit,
+        )
+    };
+    super::backstage_tests::right_click(h, pos);
+    steps(h, 2);
+    hit
+}
+
+/// A table's value right-clicked: Copy value copies the cell's text, Copy selection its row
+/// under the column names; a matrix's value cell copies its value and its row member; the
+/// keyboard's focused point opens the same menu with Shift+F10.
+#[test]
+fn a_table_and_a_matrix_value_menu_copies_the_value_and_the_selection() {
+    let mut h = open_with(Caps::DESKTOP, tables_session);
+    let table = visual_of(&h, "tableEx");
+    let hit = right_click_value(&mut h, &table);
+    let m = hit.action_for(false).unwrap()["measure"].as_u64().unwrap() as usize;
+    let (name, total) = (hit.tip[0].1.clone(), hit.tip[m].1.clone());
+    assert!(!total.is_empty() && total != name, "{:?}", hit.tip);
+    assert_eq!(copy_with(&mut h, "Copy value"), total);
+    assert!(h.state().status.contains("Copied"), "{}", h.state().status);
+    right_click_value(&mut h, &table);
+    assert_eq!(
+        copy_with(&mut h, "Copy selection"),
+        format!("Name\tTotal\n{name}\t{total}")
+    );
+    // the chart's bars have no copy items
+    let chart = visual_of(&h, "clusteredColumnChart");
+    right_click_value(&mut h, &chart);
+    h.get_by_label("See records");
+    assert!(h.query_by_label("Copy value").is_none());
+    key(&mut h, egui::Key::Escape, Modifiers::NONE);
+    // a matrix's value cell
+    let matrix = visual_of(&h, "pivotTable");
+    let hit = right_click_value(&mut h, &matrix);
+    let value = hit.tip.last().unwrap().1.clone();
+    assert_eq!(copy_with(&mut h, "Copy value"), value);
+    right_click_value(&mut h, &matrix);
+    let sel = copy_with(&mut h, "Copy selection");
+    assert!(
+        sel.starts_with("Name\t") && sel.ends_with(&format!("\t{value}")),
+        "{sel}"
+    );
+    // the keyboard: Ctrl+Right enters the table's points, the arrows reach a value, Shift+F10
+    h.state_mut().cmd.visual = Some(crate::ribbon::VisualSel {
+        page: h.state().page_names()[0].0.clone(),
+        visual: table.clone(),
+    });
+    steps(&mut h, 3);
+    key(&mut h, egui::Key::ArrowRight, Modifiers::COMMAND);
+    let targets = crate::point_keys::targets(h.state(), &table);
+    let at = targets
+        .iter()
+        .position(|t| t.action["measure"].is_u64())
+        .expect("a value cell");
+    for _ in 0..at {
+        key(&mut h, egui::Key::ArrowRight, Modifiers::NONE);
+    }
+    assert_eq!(crate::point_keys::focus(&h.ctx), Some((table.clone(), at)));
+    key(&mut h, egui::Key::F10, Modifiers::SHIFT);
+    steps(&mut h, 3);
+    let total = targets[at]
+        .tip
+        .iter()
+        .find(|(k, _)| k == "Total")
+        .unwrap()
+        .1
+        .clone();
+    assert_eq!(copy_with(&mut h, "Copy value"), total);
+}
+
+/// [`session`] with a second table, Regions, loaded by its own query.
+fn two_tables() -> Session {
+    let mut s = session();
+    s.execute(
+        "table.import",
+        &json!({"name": "Regions", "m": "#table(type table [Region = text], {{\"E\"}, {\"W\"}})"}),
+    )
+    .unwrap();
+    s.dirty = false;
+    s
+}
+
+/// Whether column `column` of Sales is hidden in the snapshot.
+fn column_hidden(a: &App, column: &str) -> bool {
+    a.loaded
+        .as_ref()
+        .and_then(|l| l.snap.pointer("/model/tables"))
+        .and_then(Value::as_array)
+        .and_then(|ts| ts.iter().find(|t| t["name"] == "Sales"))
+        .and_then(|t| t["columns"].as_array())
+        .is_some_and(|cs| cs.iter().any(|c| c["name"] == column && c["hidden"] == true))
+}
+
+/// The lowest widget labelled `label` (a menu's item, drawn over the view) clicked.
+fn click_last(h: &mut Harness<'_, App>, label: &str) {
+    h.get_all_by_label(label)
+        .max_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
+        .unwrap_or_else(|| panic!("no `{label}`"))
+        .click();
+    steps(h, 4);
+}
+
+/// A header's menu hides its column (`column.set {hidden}`) and opens New group's dialog on it;
+/// a column row of the Data pane has Hide (Shift+F10 on the focused row); a table of the Data
+/// pane has Edit query, which opens the Power Query editor on that table's query.
+#[test]
+fn the_headers_and_the_data_panes_menus_hide_group_and_edit_the_query() {
+    let mut h = open_with(Caps::DESKTOP, two_tables);
+    data_view(&mut h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Name")
+        .click_secondary();
+    steps(&mut h, 3);
+    click_last(&mut h, "Hide");
+    until(&mut h, "Name hidden", |a| column_hidden(a, "Name"));
+    let p = last_params(&h, "column.set");
+    assert_eq!(
+        (p["table"].as_str(), p["name"].as_str()),
+        (Some("Sales"), Some("Name"))
+    );
+    // the Data pane's column row, from the keyboard
+    h.get_by_label("Column Sales[Amount]").focus();
+    steps(&mut h, 2);
+    key(&mut h, egui::Key::F10, Modifiers::SHIFT);
+    steps(&mut h, 3);
+    click_last(&mut h, "Hide");
+    until(&mut h, "Amount hidden", |a| column_hidden(a, "Amount"));
+    // New group: the Groups dialog on the column right-clicked
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Id")
+        .click_secondary();
+    steps(&mut h, 3);
+    click_last(&mut h, "New group");
+    assert!(h.state().cmd.group.is_some(), "the Groups dialog opens");
+    h.state_mut().cmd.group = None;
+    steps(&mut h, 2);
+    // Edit query on Regions: the editor selects Regions' query, not the first one
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Regions")
+        .click_secondary();
+    steps(&mut h, 3);
+    click_last(&mut h, "Edit query");
+    until(&mut h, "the editor on Regions", |a| {
+        a.cmd.pq.as_ref().is_some_and(|e| {
+            e.selected
+                .and_then(|i| e.queries.get(i))
+                .is_some_and(|q| q.name == "Regions")
+        })
+    });
+}
+
+/// Include and Exclude on a data point (G166): a table's value right-clicked excludes its row
+/// (`visual.exclude` with the point), a chart's bar includes only its category; the visual's
+/// rows follow.
+#[test]
+fn include_and_exclude_filter_the_point_right_clicked() {
+    let mut h = open_with(Caps::DESKTOP, tables_session);
+    let rows = |h: &Harness<'_, App>, v: &str| -> usize {
+        h.state().loaded.as_ref().unwrap().snap["report"]["pages"][0]["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == v)
+            .and_then(|x| x["data"]["rows"].as_array().map(Vec::len))
+            .unwrap_or(0)
+    };
+    let table = visual_of(&h, "tableEx");
+    let before = rows(&h, &table);
+    assert!(before > 2, "{before}");
+    right_click_value(&mut h, &table);
+    let point = h.state().cmd.point.clone().expect("a data point");
+    assert!(
+        !h.get_by_label("Exclude").accesskit_node().is_disabled(),
+        "{:?}",
+        crate::ribbon::state(h.state(), "visual.exclude")
+    );
+    h.get_by_label("Exclude").click();
+    until(&mut h, "the exclusion", |a| {
+        !a.sent.iter().all(|c| c.id != "visual.exclude")
+    });
+    steps(&mut h, 4);
+    assert_eq!(last_params(&h, "visual.exclude")["point"], point);
+    assert_eq!(rows(&h, &table) + 1, before);
+    let chart = visual_of(&h, "clusteredColumnChart");
+    assert!(rows(&h, &chart) > 1);
+    right_click_value(&mut h, &chart);
+    h.get_by_label("Include").click();
+    until(&mut h, "the inclusion", |a| {
+        !a.sent.iter().all(|c| c.id != "visual.include")
+    });
+    steps(&mut h, 4);
+    assert_eq!(rows(&h, &chart), 1);
+}
+
+/// A right click on header `column`, then Hide, until the column is hidden.
+fn hide_column(h: &mut Harness<'_, App>, column: &str) {
+    h.get_by_role_and_label(egui::accesskit::Role::Button, column)
+        .click_secondary();
+    steps(h, 3);
+    click_last(h, "Hide");
+    until(h, "the column hidden", |a| column_hidden(a, column));
+}
+
+/// Unhide all and Properties in the Data view (G166): a header's menu unhides every hidden
+/// column of its table (one `column.set` each), and so does the Data pane's table menu
+/// (Shift+F10); Properties shows the Model view with the column, or the table, selected alone.
+#[test]
+fn the_data_views_menus_unhide_all_and_show_the_properties() {
+    let mut h = open_with(Caps::DESKTOP, two_tables);
+    data_view(&mut h);
+    hide_column(&mut h, "Name");
+    hide_column(&mut h, "Id");
+    let sets = |h: &Harness<'_, App>| h.state().sent.iter().filter(|c| c.id == "column.set").count();
+    let before = sets(&h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Amount")
+        .click_secondary();
+    steps(&mut h, 3);
+    click_last(&mut h, "Unhide all");
+    until(&mut h, "Name and Id shown", |a| {
+        !column_hidden(a, "Name") && !column_hidden(a, "Id")
+    });
+    assert_eq!(sets(&h), before + 2);
+    // the Data pane's table menu, from the keyboard
+    hide_column(&mut h, "Name");
+    h.get_all_by_label("Sales")
+        .max_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x))
+        .expect("the Data pane's Sales")
+        .focus();
+    steps(&mut h, 2);
+    key(&mut h, egui::Key::F10, Modifiers::SHIFT);
+    steps(&mut h, 3);
+    click_last(&mut h, "Unhide all");
+    until(&mut h, "Name shown", |a| !column_hidden(a, "Name"));
+    // Properties on Amount's header
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Amount")
+        .click_secondary();
+    steps(&mut h, 3);
+    click_last(&mut h, "Properties");
+    assert_eq!(h.state().tab, Tab::Model);
+    assert_eq!(
+        h.state().model_view.selection(),
+        [crate::model_view::Sel::Column {
+            table: "Sales".into(),
+            name: "Amount".into()
+        }]
+    );
+    // and on the Data pane's Regions
+    data_view(&mut h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Regions")
+        .click_secondary();
+    steps(&mut h, 3);
+    click_last(&mut h, "Properties");
+    assert_eq!(h.state().tab, Tab::Model);
+    assert_eq!(
+        h.state().model_view.selection(),
+        [crate::model_view::Sel::Table("Regions".into())]
+    );
+}
+
+/// The Data view's Data pane: a column's New quick measure opens the dialog with the column as
+/// its base, Rename and Delete from model open their forms on the column (G166); by a right
+/// click and by Shift+F10.
+#[test]
+fn the_data_panes_column_menu_has_quick_measure_rename_and_delete() {
+    let mut h = open_with(Caps::DESKTOP, two_tables);
+    data_view(&mut h);
+    h.get_by_label("Column Sales[Amount]").click_secondary();
+    steps(&mut h, 3);
+    click_last(&mut h, "New quick measure");
+    let q = h
+        .state()
+        .cmd
+        .quick
+        .as_ref()
+        .expect("the quick measure dialog opens");
+    assert_eq!(q.fields.get("base"), Some(&json!("Sales[Amount]")));
+    h.state_mut().cmd.quick = None;
+    steps(&mut h, 2);
+    for (label, id) in [
+        ("Rename", "column.rename"),
+        ("Delete from model", "column.remove"),
+    ] {
+        h.get_by_label("Column Sales[Amount]").focus();
+        steps(&mut h, 2);
+        key(&mut h, egui::Key::F10, Modifiers::SHIFT);
+        steps(&mut h, 3);
+        click_last(&mut h, label);
+        let form = h
+            .state()
+            .form
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label} opens its form"));
+        assert_eq!(form.id, id);
+        assert_eq!(
+            (form.prefill.get("table"), form.prefill.get("name")),
+            (Some(&json!("Sales")), Some(&json!("Amount")))
+        );
+        h.state_mut().form = None;
+        steps(&mut h, 2);
+    }
+}

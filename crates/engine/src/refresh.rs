@@ -48,19 +48,23 @@ pub const CONNECTORS: &[&str] = &[
     "databricks",
     "snowflake",
     "sqlserver",
+    "synapse",
     "postgresql",
     "mysql",
     "mariadb",
     "vertica",
+    "datavirtuality",
     "db2",
     "informix",
     "saphana",
     "clickhouse",
     "kusto",
     "analysisservices",
+    "atscale",
     "azurestorage",
     "cosmosdb",
     "resourcegraph",
+    "costmanagement",
     "activedirectory",
     "amazons3",
     "amazonathena",
@@ -84,6 +88,8 @@ pub const CONNECTORS: &[&str] = &[
     "hdfs",
     "googlesheets",
     "googleanalytics",
+    "smartsheet",
+    "sdmx",
     "python",
     "r",
 ];
@@ -102,7 +108,8 @@ pub(crate) fn family_of(function: &str) -> Option<&'static str> {
         | "Fabric.Warehouse"
         | "Lakehouse.Contents"
         | "FabricSql.Contents"
-        | "OneLake.SqlAnalytics" => "sqlserver",
+        | "OneLake.SqlAnalytics"
+        | "PowerBI.Datamarts" => "sqlserver",
         "PostgreSQL.Database"
         | "AzurePostgreSQL.Database"
         | "AmazonRedshift.Database"
@@ -110,6 +117,7 @@ pub(crate) fn family_of(function: &str) -> Option<&'static str> {
         "MySQL.Database" | "AzureDatabaseForMySQL.Database" | "SingleStoreODBC.Contents" => "mysql",
         "MariaDB.Contents" => "mariadb",
         "Vertica.Database" => "vertica",
+        "DataVirtuality.Database" => "datavirtuality",
         "DB2.Database" => "db2",
         "Informix.Database" => "informix",
         "SapHana.Database" => "saphana",
@@ -120,6 +128,7 @@ pub(crate) fn family_of(function: &str) -> Option<&'static str> {
         | "Kusto.Databases"
         | "AzureDataExplorer.KqlDatabase" => "kusto",
         "AnalysisServices.Database" | "AnalysisServices.Databases" => "analysisservices",
+        "AtScale.Cubes" => "atscale",
         "AzureStorage.Blobs"
         | "AzureStorage.BlobContents"
         | "AzureStorage.DataLake"
@@ -130,7 +139,9 @@ pub(crate) fn family_of(function: &str) -> Option<&'static str> {
         | "HdInsight.Files"
         | "OneLake.Contents" => "azurestorage",
         "DocumentDB.Contents" | "CosmosDB.Contents" => "cosmosdb",
+        "Synapse.Contents" => "synapse",
         "AzureResourceGraph.Query" => "resourcegraph",
+        "AzureCostManagement.Tables" => "costmanagement",
         "ActiveDirectory.Domains" => "activedirectory",
         "AmazonS3.Storage" => "amazons3",
         "AmazonAthena.Databases" => "amazonathena",
@@ -139,7 +150,7 @@ pub(crate) fn family_of(function: &str) -> Option<&'static str> {
         "Exasol.Database" => "exasol",
         "Netezza.Database" => "netezza",
         "Oracle.Database" => "oracle",
-        "GoogleBigQuery.Database" => "bigquery",
+        "GoogleBigQuery.Database" | "GoogleBigQueryAad.Database" => "bigquery",
         "Salesforce.Data" | "Salesforce.Reports" => "salesforce",
         "StarburstPresto.Contents" | "StarburstAad.Contents" => "starburst",
         "OpenSearchProject.Contents" | "AmazonOpenSearchService.Contents" => "opensearch",
@@ -154,11 +165,15 @@ pub(crate) fn family_of(function: &str) -> Option<&'static str> {
         | "Dynamics365BusinessCentral.ApiContentsWithOptions"
         | "DynamicsNav.Contents"
         | "Dynamics365BusinessCentralOnPremises.Contents"
-        | "IntuneV2.Contents" => "odata",
+        | "IntuneV2.Contents"
+        | "MicrosoftGraphCalendar.Contents"
+        | "Cognite.Contents" => "odata",
         "SharePoint.Files" | "SharePoint.Contents" | "SharePoint.Tables" => "sharepoint",
         "Hdfs.Files" | "Hdfs.Contents" => "hdfs",
         "GoogleSheets.Contents" => "googlesheets",
         "GoogleAnalytics.Accounts" => "googleanalytics",
+        "SmartsheetGlobal.Contents" | "SmartsheetGlobal.Query" => "smartsheet",
+        "SDMX.Contents" => "sdmx",
         _ => return None,
     })
 }
@@ -461,20 +476,24 @@ pub(crate) fn connectors(
                 logs.snowflake = Some(c);
             }
             "sqlserver" => out.push(crate::sqlserver::connector(s)?),
+            "synapse" => out.push(crate::sqlserver::synapse_connector(s)?),
             "postgresql" => out.push(crate::postgres::connector(s)?),
             "mysql" => out.push(crate::mysql::connector(s)?),
             "mariadb" => out.push(crate::mysql::mariadb_connector(s)?),
             "vertica" => out.push(crate::postgres::vertica_connector(s)?),
+            "datavirtuality" => out.push(crate::postgres::datavirtuality_connector(s)?),
             "db2" => out.push(crate::db2::connector(s)?),
             "informix" => out.push(crate::db2::informix_connector(s)?),
             "saphana" => out.push(crate::hana::connector(s)?),
             "clickhouse" => out.push(crate::clickhouse::connector(s)?),
             "kusto" => out.push(crate::kusto::connector(s)?),
             "analysisservices" => out.push(crate::xmla::connector(s)?),
+            "atscale" => out.push(crate::xmla::atscale_connector(s)?),
             "azurestorage" => out.push(crate::azstorage::connector(s)?),
             "cosmosdb" => out.push(crate::cosmosdb::connector(s)?),
             "activedirectory" => out.push(crate::activedirectory::connector(s)?),
             "resourcegraph" => out.push(crate::resourcegraph::connector(s)?),
+            "costmanagement" => out.push(crate::resourcegraph::cost_connector(s)?),
             "amazons3" => out.push(crate::amazons3::connector(s)?),
             "amazonathena" => out.push(crate::amazonathena::connector(s)?),
             "deltasharing" => out.push(crate::deltasharing::connector(s)?),
@@ -497,6 +516,8 @@ pub(crate) fn connectors(
             "hdfs" => out.push(crate::webdata::hdfs(s)?),
             "googlesheets" => out.push(crate::google_sheets::connector(s)?),
             "googleanalytics" => out.push(crate::google_analytics::connector(s)?),
+            "smartsheet" => out.push(crate::smartsheet::connector(s)?),
+            "sdmx" => out.push(crate::webdata::sdmx(s)?),
             "python" => out.push(crate::scripting::connector(s, bicraft_scripts::Language::Python)?),
             "r" => out.push(crate::scripting::connector(s, bicraft_scripts::Language::R)?),
             other => {

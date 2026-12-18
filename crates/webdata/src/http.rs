@@ -214,6 +214,17 @@ pub struct Response {
     pub reason: String,
     pub content_type: String,
     pub body: Arc<Vec<u8>>,
+    /// The wait a `Retry-After` header names in whole seconds (a throttled answer), if any.
+    pub retry_after: Option<Duration>,
+}
+
+/// The wait of a `Retry-After` value in whole seconds (its HTTP-date form is not read).
+pub fn retry_after(value: &str) -> Option<Duration> {
+    let v = value.trim();
+    if v.is_empty() || v.len() > 10 || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    v.parse::<u64>().ok().map(Duration::from_secs)
 }
 
 /// Header names the client manages itself.
@@ -511,6 +522,11 @@ impl Client {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(retry_after);
         let body = resp
             .into_body()
             .into_with_config()
@@ -528,6 +544,7 @@ impl Client {
             reason: status.canonical_reason().unwrap_or("").to_string(),
             content_type,
             body: Arc::new(body),
+            retry_after,
         };
         Ok((out.status, location, out))
     }

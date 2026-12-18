@@ -12,6 +12,7 @@ keywords = ["vertipaq", "power-bi", "pbix", "columnar"]
 categories = ["compression", "database"]
 
 [dependencies]
+bicraft-collation.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

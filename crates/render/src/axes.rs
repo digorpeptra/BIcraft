@@ -32,6 +32,11 @@ pub(crate) const SCROLL_BARE: f32 = 10.0;
 pub(crate) const BARE_TOP: f32 = 9.0;
 pub(crate) const BARE_BOTTOM: f32 = 1.0;
 pub(crate) const BARE_SCROLL_GAP: f32 = 6.0;
+/// A waterfall's steps under Fluent 2 (Power BI Desktop 2.161.732.0, 2026-12-17, docs/render.md
+/// "Waterfall breakdown labels"): an 8 px scroll bar, its track at 50 % and its thumb at 24 %.
+pub(crate) const SCROLL_STEPS: f32 = 8.0;
+const STEP_TRACK_ALPHA: f32 = 0.5;
+const STEP_THUMB_ALPHA: f32 = 0.24;
 
 /// Text line height for a font size (Segoe UI: 14 px at 8 pt).
 pub(crate) fn line_h(px: f32) -> f32 {
@@ -224,12 +229,16 @@ pub(crate) fn label_unit(tk: &Ticks, units: Option<f64>) -> f64 {
 /// Categories along an axis: d3 v3's `rangeBands(len, inner, 0.4)` (ported from
 /// `src/scale/ordinal.js`@9cc9a875e636a1dcf36cc1e07bdf77e1ad6e2c74, BSD-3-Clause, Copyright (c)
 /// 2010-2016 Michael Bostock; see `crates/render/LICENSE-BSD-d3`), with a minimum category width
-/// beyond which the chart shows the first categories and a scroll bar; or, on a continuous date
-/// axis, each category at its date ([`Bands::time`]).
+/// beyond which the chart shows the categories from the reader's first one
+/// ([`Bands::scroll_to`]) and a scroll bar; or, on a continuous date axis, each category at its
+/// date ([`Bands::time`]).
 #[derive(Debug, Clone)]
 pub(crate) struct Bands {
     /// Categories drawn.
     pub n: usize,
+    /// The first category drawn when they scroll (the reader's scroll position, #35); the
+    /// categories keep their indices, [`Bands::x`] places category `from` first.
+    pub from: usize,
     /// All categories.
     pub total: usize,
     /// The distance between two categories (on a time axis: the smallest one).
@@ -246,6 +255,14 @@ pub(crate) struct Bands {
 
 impl Bands {
     pub(crate) fn new(total: usize, len: f32, inner: f32, min_w: f32) -> Bands {
+        Bands::laid(total, len, inner, min_w, false)
+    }
+    /// [`Bands::new`], with Fluent 2's bar width when `fluent2` is set: Power BI Desktop
+    /// 2.161.732.0 drew a category's bars `(1 − inner) · len / (n + 2 · OUTER_PAD)` wide, left
+    /// aligned in their band (`len` the plot's length, `n` the categories shown), on 3, 5 and 6
+    /// categories and plots from 236 to 1,203 px (docs/render.md "Bar width and category gap").
+    /// The classic look keeps [`BAR_SLOT`], the same width at five categories.
+    pub(crate) fn laid(total: usize, len: f32, inner: f32, min_w: f32, fluent2: bool) -> Bands {
         let inner = clampf(inner, 0.0, 0.9);
         let total = total.max(1);
         let pad = 2.0 * OUTER_PAD - inner;
@@ -256,13 +273,46 @@ impl Bands {
             n = (((len / min_w - pad).floor() - 1.0).max(1.0) as usize).min(total);
             step = len.max(1.0) / (n as f32 + pad);
         }
+        let bar = if fluent2 {
+            len.max(1.0) * (1.0 - inner) / (n as f32 + 2.0 * OUTER_PAD)
+        } else {
+            step * (1.0 - inner) * BAR_SLOT
+        };
         Bands {
             n,
+            from: 0,
             total,
             step,
-            bar: step * (1.0 - inner) * BAR_SLOT,
+            bar,
             first: OUTER_PAD * step,
             half: step * (1.0 - inner) / 2.0,
+            at: Vec::new(),
+        }
+    }
+    /// A waterfall breakdown's steps, as Power BI Desktop 2.161.732.0 laid them (thirteen
+    /// waterfalls of 10 to 45 steps on 179 to 1,203 px plots, docs/render.md *Waterfall breakdown
+    /// labels*): all steps by [`Bands::laid`]'s rule when they fit, else the first
+    /// `⌊len / min_w − 0.6⌋` (the outer padding less the default 20 % category gap, an empirical
+    /// fit of the eight scrolling cases) with the plot's ends padded as `laid` pads them, each bar
+    /// `min_w · (1 − inner)` wide (10 px), and a scroll bar.
+    pub(crate) fn stepped(total: usize, len: f32, inner: f32, min_w: f32, fluent2: bool) -> Bands {
+        let total = total.max(1);
+        let min_w = min_w.max(1.0);
+        let room = (len / min_w - (2.0 * OUTER_PAD - INNER_PAD)).floor().max(1.0) as usize;
+        if total <= room {
+            return Bands::laid(total, len, inner, 0.0, fluent2);
+        }
+        let inner = clampf(inner, 0.0, 0.9);
+        let step = len.max(1.0) / (room as f32 + 2.0 * OUTER_PAD - inner);
+        let bar = (min_w * (1.0 - inner)).min(step);
+        Bands {
+            n: room,
+            from: 0,
+            total,
+            step,
+            bar,
+            first: OUTER_PAD * step,
+            half: bar / 2.0,
             at: Vec::new(),
         }
     }
@@ -281,6 +331,7 @@ impl Bands {
         }
         Bands {
             n,
+            from: 0,
             total,
             step,
             bar: step * (1.0 - inner) * BAR_SLOT,
@@ -298,6 +349,7 @@ impl Bands {
         let total = at.len().max(1);
         Bands {
             n: total,
+            from: 0,
             total,
             step: ((ta.gap * s) as f32).max(0.1),
             bar,
@@ -306,12 +358,13 @@ impl Bands {
             at,
         }
     }
-    /// Offset of category `i`'s first bar from the start of the axis.
+    /// Offset of category `i`'s first bar from the start of the axis (categories before
+    /// [`Bands::from`] lie before it).
     pub(crate) fn x(&self, i: usize) -> f32 {
         self.at
             .get(i)
             .copied()
-            .unwrap_or(self.first + i as f32 * self.step)
+            .unwrap_or(self.first + (i as f32 - self.from as f32) * self.step)
     }
     /// Centre of category `i` (its label).
     pub(crate) fn mid(&self, i: usize) -> f32 {
@@ -319,6 +372,21 @@ impl Bands {
     }
     pub(crate) fn scrolls(&self) -> bool {
         self.n < self.total
+    }
+    /// The same bands from category `want` (the reader's scroll position,
+    /// `RenderOptions::scroll`), the last categories ending the axis at most; from the first
+    /// when they do not scroll.
+    pub(crate) fn scroll_to(mut self, want: usize) -> Bands {
+        self.from = if self.scrolls() && self.at.is_empty() {
+            crate::hits::ScrollView::first_of(want, self.total, self.n)
+        } else {
+            0
+        };
+        self
+    }
+    /// The categories drawn.
+    pub(crate) fn shown(&self) -> std::ops::Range<usize> {
+        self.from..self.from.saturating_add(self.n).min(self.total)
     }
 }
 
@@ -332,32 +400,88 @@ pub(crate) fn min_cat(f: &Fmt) -> f32 {
     f.x.category_width.unwrap_or(MIN_CATEGORY)
 }
 
-/// The scroll bar: a light track along the plot and a darker thumb for the categories shown;
-/// `bare` (a column chart with both axes hidden) takes the darker thumb Desktop draws there.
+/// The scroll bar: a light track along the plot and a darker thumb for the categories shown, at
+/// the reader's place; `bare` (a column chart with both axes hidden) takes the darker thumb
+/// Desktop draws there. `strip` is the track's start and end along the axis and its place
+/// across it, `area` (x, y, w, h) where the wheel scrolls the categories (#35).
 pub(crate) fn scroll_bar(
     cv: &mut Canvas,
     ctx: &Ctx<'_>,
     horiz: bool,
     bare: bool,
-    (a0, a1): (f32, f32),
-    at: f32,
+    (a0, a1, at): (f32, f32, f32),
     b: &Bands,
+    area: (f32, f32, f32, f32),
 ) {
-    let frac = b.n as f32 / b.total.max(1) as f32;
     let len = (a1 - a0).max(0.0);
+    let (start, tl) = thumb_of(b, len);
     let thumb = if bare {
         ctx.scroll_thumb_bare
     } else {
         ctx.scroll_thumb
     };
     let t = if bare { SCROLL_BARE } else { SCROLL };
-    if horiz {
+    let strip = if horiz {
         cv.rect(at, a0, t, len, ctx.scroll_track, 1.0);
-        cv.rect(at, a0, t, len * frac, thumb, 1.0);
+        cv.rect(at, a0 + start, t, tl, thumb, 1.0);
+        (at, a0, t, len)
     } else {
         cv.rect(a0, at, len, t, ctx.scroll_track, 1.0);
-        cv.rect(a0, at, len * frac, t, thumb, 1.0);
-    }
+        cv.rect(a0 + start, at, tl, t, thumb, 1.0);
+        (a0, at, len, t)
+    };
+    scroll_region(cv, ctx, b, !horiz, strip, (start, tl), area);
+}
+
+/// The scroll bar under a waterfall's steps under Fluent 2: `SCROLL_STEPS` thick, its track and
+/// thumb the `step_scroll_*` tokens at Desktop's opacities; `area` as [`scroll_bar`]'s.
+pub(crate) fn stepped_scroll_bar(
+    cv: &mut Canvas,
+    ctx: &Ctx<'_>,
+    (a0, a1): (f32, f32),
+    at: f32,
+    b: &Bands,
+    area: (f32, f32, f32, f32),
+) {
+    let len = (a1 - a0).max(0.0);
+    let (start, tl) = thumb_of(b, len);
+    let t = SCROLL_STEPS;
+    cv.rect(a0, at, len, t, ctx.step_scroll_track, STEP_TRACK_ALPHA);
+    cv.rect(a0 + start, at, tl, t, ctx.step_scroll_thumb, STEP_THUMB_ALPHA);
+    scroll_region(cv, ctx, b, true, (a0, at, len, t), (start, tl), area);
+}
+
+/// A category scroll bar's thumb along a `len` long track: its start from the track's and its
+/// length, the share of the categories shown.
+fn thumb_of(b: &Bands, len: f32) -> (f32, f32) {
+    let tl = len * b.n as f32 / b.total.max(1) as f32;
+    let start = crate::hits::ScrollView::thumb_at(len, tl, b.from, b.total, b.n);
+    (start, tl)
+}
+
+/// Where the app lays a chart's category scroll bar (`strip`, x, y, w, h) and scrolls it.
+fn scroll_region(
+    cv: &mut Canvas,
+    ctx: &Ctx<'_>,
+    b: &Bands,
+    across: bool,
+    strip: (f32, f32, f32, f32),
+    thumb: (f32, f32),
+    area: (f32, f32, f32, f32),
+) {
+    let v = crate::hits::ScrollView {
+        unit: "categories",
+        across,
+        second: false,
+        first: b.from,
+        shown: b.n,
+        count: b.total,
+        all: b.total,
+        step: b.step,
+        bar: strip,
+        thumb,
+    };
+    crate::hits::scroll_view(cv, ctx, area, v);
 }
 
 // --- category labels -------------------------------------------------------------------------
@@ -463,7 +587,11 @@ pub(crate) fn cat_labels(
     // 28-product chart at 8 pt turns its labels 90°).
     let min_w = min_cat(f);
     let w = if step < min_w * 1.1 { step.min(min_w) } else { step };
-    let deg = if w < px * 1.9 { 90.0f32 } else { 35.0 };
+    let deg = if w < px * 1.9 || f.x.upright {
+        90.0f32
+    } else {
+        35.0
+    };
     let (s, c) = deg.to_radians().sin_cos();
     // the turned label's height: its length times sin, plus its own height times cos
     let len = widest.min(((room - lh * c) / s).max(lh));
@@ -471,6 +599,52 @@ pub(crate) fn cat_labels(
         mode: CatMode::Turn(deg),
         // Desktop reserves the whole label room for turned labels (2.5 px more at 35°, 14.5 at 90°)
         h: room + if deg >= 90.0 { 14.5 } else { 2.5 },
+        len,
+        px,
+    }
+}
+
+/// The labels under a waterfall breakdown's steps (Power BI Desktop 2.161.732.0, thirteen
+/// waterfalls, docs/render.md *Waterfall breakdown labels*): flat when every label fits its step,
+/// else turned, never wrapped: 90° when the steps scroll, 35° when they do not. A 90° label
+/// starts 6 px under the plot and the band holds the longest label and 12 px more before the
+/// scroll bar; a 35° band holds the longest label turned and 15.5 px more. Labels are cut to
+/// half the chart's height.
+pub(crate) fn step_labels(
+    ctx: &Ctx<'_>,
+    labels: &[String],
+    bands: &Bands,
+    px: f32,
+    chart_h: f32,
+) -> CatLabels {
+    let lh = line_h(px);
+    let widest = labels
+        .iter()
+        .skip(bands.from)
+        .take(bands.n)
+        .map(|c| tw(ctx, c, px))
+        .fold(0.0f32, f32::max);
+    if widest <= bands.step - px * 0.4 {
+        return CatLabels {
+            mode: CatMode::Flat,
+            h: 2.8 + lh + 5.7,
+            len: widest,
+            px,
+        };
+    }
+    let len = widest.min((chart_h * 0.5).max(lh));
+    if bands.scrolls() {
+        return CatLabels {
+            mode: CatMode::Turn(90.0),
+            h: 6.0 + len + 12.0,
+            len,
+            px,
+        };
+    }
+    let (s, c) = 35f32.to_radians().sin_cos();
+    CatLabels {
+        mode: CatMode::Turn(35.0),
+        h: 1.6 + len * s + lh * c + 15.5,
         len,
         px,
     }
@@ -487,13 +661,14 @@ pub(crate) fn tick_labels(px: f32, widest: f32) -> CatLabels {
 }
 
 #[allow(clippy::too_many_arguments)]
-/// Draws [`cat_labels`] under the plot (`bottom`), category `i` centred at `x_of(i)`.
+/// Draws [`cat_labels`] under the plot (`bottom`), the categories `shown` (wrapped labels
+/// counted from its start), category `i` centred at `x_of(i)`.
 pub(crate) fn draw_cat_labels(
     cv: &mut Canvas,
     ctx: &Ctx<'_>,
     cl: &CatLabels,
     cats: &[String],
-    n: usize,
+    shown: std::ops::Range<usize>,
     step: f32,
     color: Rgb,
     x_of: &dyn Fn(usize) -> f32,
@@ -501,7 +676,8 @@ pub(crate) fn draw_cat_labels(
 ) {
     let px = cl.px;
     let lh = line_h(px);
-    for i in 0..n.min(cats.len()) {
+    let start = shown.start;
+    for i in shown.start..shown.end.min(cats.len()) {
         let c = cats.get(i).map(String::as_str).unwrap_or("");
         let x = x_of(i);
         match &cl.mode {
@@ -510,7 +686,7 @@ pub(crate) fn draw_cat_labels(
                 tx(cv, ctx, x, bottom + 2.8 + lh / 2.0, &t, px, color, Anchor::Middle);
             }
             CatMode::Wrap(all) => {
-                let lines = all.get(i).cloned().unwrap_or_default();
+                let lines = all.get(i.saturating_sub(start)).cloned().unwrap_or_default();
                 let k = lines.len().max(1) as f32;
                 let top = bottom + 2.8 + lh / 2.0 + (k - 1.0) * 7.7 - (k - 1.0) * lh / 2.0;
                 for (j, l) in lines.iter().enumerate() {
@@ -522,6 +698,11 @@ pub(crate) fn draw_cat_labels(
                 if *deg >= 90.0 {
                     tx_rot(cv, ctx, x, bottom + 6.0, &t, px, color, Anchor::End, -90.0);
                 } else {
+                    // a label hanging left of the body's edge is cut there (Desktop cut the
+                    // first of a waterfall's long turned labels to "Central me…")
+                    let (sin, cos) = deg.to_radians().sin_cos();
+                    let room = ((x - lh * 0.5 * sin) / cos.max(0.1)).max(px);
+                    let t = if room < cl.len { fit(ctx, c, room, px) } else { t };
                     tx_rot(cv, ctx, x, bottom + lh * 0.45, &t, px, color, Anchor::End, -deg);
                 }
             }

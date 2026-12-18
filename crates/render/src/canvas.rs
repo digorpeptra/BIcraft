@@ -442,6 +442,9 @@ pub struct Canvas {
     pub texts: Vec<TextRun>,
     /// The hit regions recorded on this canvas (and on canvases composited into it).
     pub hits: Vec<crate::hits::Hit>,
+    /// The bottom of the plot a cartesian chart drew on this canvas (above its category
+    /// labels), for the small multiples' rules.
+    pub plot_bottom: Option<f32>,
     /// The vector operations, when the canvas was created under a [`VectorScope`].
     rec: RefCell<Option<Recording>>,
     /// Upright text gets subpixel (LCD) antialiasing where it lands on opaque pixels
@@ -484,6 +487,7 @@ impl Canvas {
             h: finite(h).max(0.0),
             texts: Vec::new(),
             hits: Vec::new(),
+            plot_bottom: None,
             rec: RefCell::new(match VECTOR.with(Cell::get) {
                 0 => None,
                 cap => Some(Recording {

@@ -1,0 +1,1 @@
+SELECT x.a, x.n FROM (SELECT a, count(*) AS n FROM t GROUP BY a) AS x JOIN (SELECT a FROM u) y ON y.a = x.a

@@ -36,6 +36,14 @@ pub fn is_fabric(host: &str) -> bool {
     h == crate::fabric::DOMAIN || h.ends_with(".fabric.microsoft.com")
 }
 
+/// Whether `host` is an Azure Synapse Analytics SQL endpoint, under `sql.azuresynapse.net`
+/// (Microsoft Learn, *Connect to Synapse SQL*).
+pub fn is_synapse(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    h.strip_suffix(crate::synapse::DOMAIN)
+        .is_some_and(|sub| sub.ends_with('.') && sub.len() > 1)
+}
+
 fn bad(text: &str, why: &str) -> String {
     format!("`{text}` is not a SQL Server name ({why}); expected host, host,port or host\\instance")
 }
