@@ -172,10 +172,9 @@ pub fn sqlite_database(data: &[u8]) {
 
 /// DuckDB's checksum: 5381, XOR each little-endian 64-bit word times a constant.
 fn duckdb_checksum(data: &[u8]) -> u64 {
-    data.as_chunks::<8>()
-        .0
-        .iter()
-        .fold(5381u64, |h, w| h ^ u64::from_le_bytes(*w).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+    data.as_chunks::<8>().0.iter().fold(5381u64, |h, w| {
+        h ^ u64::from_le_bytes(*w).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    })
 }
 
 /// The input with every header and block checksum made right again, so that mutations reach
@@ -207,9 +206,12 @@ fn duckdb_with_checksums(data: &[u8]) -> Vec<u8> {
 }
 
 fn duckdb_read_all(data: &[u8]) {
-    let Ok(db) = bicraft_duckdb::Database::open(data.to_vec()) else {
-        return;
-    };
+    if let Ok(db) = bicraft_duckdb::Database::open(data.to_vec()) {
+        duckdb_read_database(&db);
+    }
+}
+
+fn duckdb_read_database(db: &bicraft_duckdb::Database) {
     let _ = db.header();
     let _ = db.schemas();
     for view in db.views() {
@@ -234,6 +236,71 @@ fn duckdb_read_all(data: &[u8]) {
 pub fn duckdb_database(data: &[u8]) {
     duckdb_read_all(data);
     duckdb_read_all(&duckdb_with_checksums(data));
+}
+
+/// DuckDB's checksum of a `.wal` entry: the block checksum, then a hash of the 1 to 7 bytes past
+/// the last 64-bit word (docs/formats/duckdb.md).
+fn duckdb_wal_checksum(data: &[u8]) -> u64 {
+    const M: u64 = 0xc6a4_a793_5bd1_e995;
+    let rest = data.as_chunks::<8>().1;
+    let mut sum = duckdb_checksum(data);
+    if !rest.is_empty() {
+        let mut h = 0xe17a_1465u64 ^ (rest.len() as u64).wrapping_mul(M);
+        for (i, &b) in rest.iter().enumerate() {
+            h ^= u64::from(b) << (8 * i);
+        }
+        h = h.wrapping_mul(M);
+        h ^= h >> 47;
+        h = h.wrapping_mul(M);
+        h ^= h >> 47;
+        sum ^= h;
+    }
+    sum
+}
+
+/// The `.wal` with every entry's checksum made right again, so that mutations reach the entry
+/// decoders: the version entry ends at the first `ff ff`, then each entry is a u64 size, a u64
+/// checksum and its bytes.
+pub fn duckdb_wal_with_checksums(wal: &[u8]) -> Vec<u8> {
+    let mut w = wal.to_vec();
+    let Some(mut at) = w.windows(2).position(|p| p == [0xff, 0xff]).map(|p| p + 2) else {
+        return w;
+    };
+    while at + 16 <= w.len() {
+        let mut size = [0u8; 8];
+        size.copy_from_slice(&w[at..at + 8]);
+        let size = u64::from_le_bytes(size);
+        let Some(end) = usize::try_from(size).ok().and_then(|s| (at + 16).checked_add(s)) else {
+            break;
+        };
+        if end > w.len() {
+            break;
+        }
+        let sum = duckdb_wal_checksum(&w[at + 16..end]);
+        w[at + 8..at + 16].copy_from_slice(&sum.to_le_bytes());
+        at = end;
+    }
+    w
+}
+
+/// Input: frames `[wal, checkpoint wal, database]`. The database with its checksums made right,
+/// its `.wal` and `.wal.checkpoint` replayed as they are and with their entry checksums made
+/// right, then every readable column of every table read.
+pub fn duckdb_wal(data: &[u8]) {
+    let f = frames(data, 3);
+    let database = duckdb_with_checksums(f[2]);
+    let logs = [
+        (f[0].to_vec(), f[1].to_vec()),
+        (duckdb_wal_with_checksums(f[0]), duckdb_wal_with_checksums(f[1])),
+    ];
+    for (wal, checkpoint) in logs {
+        let Ok(mut db) = bicraft_duckdb::Database::open(database.clone()) else {
+            return;
+        };
+        if db.replay_wal_with_checkpoint(&wal, &checkpoint).is_ok() {
+            duckdb_read_database(&db);
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -884,12 +951,16 @@ pub fn exasol_replies(data: &[u8]) {
 }
 
 /// The OData readers over one input: `$metadata` (CSDL), the URL checks, the value readers, an
-/// entity-set page against a column of every type; a WebHDFS listing and folder URL; a Google
+/// entity-set page against a column of every type and against complex, collection, duration and
+/// navigation properties ([`ODATA_SHAPES`]); a WebHDFS listing and folder URL; a Google
 /// Drive error answer and spreadsheet URL; the Google Analytics account list,
-/// metadata, report page and error answer.
+/// metadata, report page and error answer; Smartsheet's list pages, sheet and report pages and
+/// error answers; SDMX-CSV data messages in each display format.
 pub fn odata_payloads(data: &[u8]) {
     use bicraft_data::html;
-    use bicraft_webdata::{csdl, google_analytics, google_sheets, hdfs, http, legacy, odata};
+    use bicraft_webdata::{
+        csdl, google_analytics, google_sheets, hdfs, http, legacy, odata, odata_nav, sdmx, smartsheet,
+    };
     let columns: Vec<csdl::Property> = [
         ("s", "Edm.String"),
         ("b", "Edm.Boolean"),
@@ -907,13 +978,7 @@ pub fn odata_payloads(data: &[u8]) {
         ("bin", "Edm.Binary"),
     ]
     .into_iter()
-    .filter_map(|(n, e)| {
-        Some(csdl::Property {
-            name: n.into(),
-            edm: e.into(),
-            ty: csdl::edm_type(e)?,
-        })
-    })
+    .filter_map(|(n, e)| csdl::Property::primitive(n, e))
     .collect();
     let _ = legacy::from_atom(data, "http://h/s/X");
     let _ = hdfs::statuses(data);
@@ -922,8 +987,25 @@ pub fn odata_payloads(data: &[u8]) {
     let _ = google_analytics::parse_accounts(data);
     let _ = google_analytics::parse_metadata(data);
     let _ = google_analytics::parse_report(data, &["date", "country"], &["activeUsers", "purchaseRevenue"]);
+    let _ = smartsheet::parse_page_list(data, smartsheet::ItemKind::Sheet);
+    let _ = smartsheet::parse_key_list(data, None);
+    let _ = smartsheet::parse_table(data, false);
+    let _ = smartsheet::parse_table(data, true);
+    let _ = smartsheet::answer_error("x", 429, data);
+    for d in [
+        sdmx::Display::CodesAndLabels,
+        sdmx::Display::Codes,
+        sdmx::Display::Labels,
+    ] {
+        let _ = sdmx::parse(data, d, 10_000);
+    }
     if let Ok(text) = std::str::from_utf8(data) {
-        let _ = hdfs::options("Hdfs.Files", &[bicraft_data::connect::Arg::Text(text.to_string())]);
+        let _ = smartsheet::parse_iso(text);
+        let _ = sdmx::display(text);
+        let _ = hdfs::options(
+            "Hdfs.Files",
+            &[bicraft_data::connect::Arg::Text(text.to_string())],
+        );
         let _ = google_sheets::spreadsheet_id(text);
         let _ = csdl::parse(text);
         let limits = html::Limits {
@@ -948,10 +1030,38 @@ pub fn odata_payloads(data: &[u8]) {
             let _ = odata::date(s);
             let _ = odata::time(s);
             let _ = odata::base64(s);
+            let _ = odata::duration(s);
         }
     }
     let _ = odata::page_rows(data, &columns);
+    if let Ok(m) = csdl::parse(ODATA_SHAPES) {
+        let _ = odata_nav::page_entities(data, m.clone(), "Customers");
+        let _ = odata_nav::function_answers(data, m);
+    }
 }
+
+/// A `$metadata` with complex, collection, duration and navigation properties, a singleton and
+/// function imports of each return shape (the shapes of the test server's `/sales/` service),
+/// which [`odata_payloads`] reads its pages and function answers against.
+const ODATA_SHAPES: &str = r#"<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx"><edmx:DataServices>
+<Schema Namespace="Sales" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+<ComplexType Name="Point"><Property Name="Lat" Type="Edm.Double"/><Property Name="Lon" Type="Edm.Double"/></ComplexType>
+<ComplexType Name="Address"><Property Name="City" Type="Edm.String"/><Property Name="Zip" Type="Edm.String"/><Property Name="Geo" Type="Sales.Point"/><Property Name="Next" Type="Sales.Address"/></ComplexType>
+<EntityType Name="Customer"><Key><PropertyRef Name="ID"/></Key><Property Name="ID" Type="Edm.Int32"/><Property Name="Name" Type="Edm.String"/>
+<Property Name="Address" Type="Sales.Address"/><Property Name="Tags" Type="Collection(Edm.String)"/><Property Name="Visits" Type="Collection(Sales.Address)"/>
+<Property Name="Wait" Type="Edm.Duration"/><NavigationProperty Name="Orders" Type="Collection(Sales.Order)"/><NavigationProperty Name="Manager" Type="Sales.Customer"/></EntityType>
+<EntityType Name="Order"><Key><PropertyRef Name="ID"/></Key><Property Name="ID" Type="Edm.Int32"/><Property Name="Amount" Type="Edm.Decimal"/>
+<NavigationProperty Name="Customer" Type="Sales.Customer"/></EntityType>
+<Function Name="Top"><Parameter Name="Count" Type="Edm.Int32" Nullable="false"/><ReturnType Type="Collection(Sales.Customer)"/></Function>
+<Function Name="ByName"><Parameter Name="Name" Type="Edm.String"/><ReturnType Type="Sales.Customer"/></Function>
+<Function Name="Total"><Parameter Name="Customer" Type="Edm.Int64"/><Parameter Name="Min" Type="Edm.Decimal"/><ReturnType Type="Edm.Decimal"/></Function>
+<Function Name="AddressOf"><Parameter Name="On" Type="Edm.Date"/><ReturnType Type="Sales.Address"/></Function>
+<Function Name="Tags"><ReturnType Type="Collection(Edm.String)"/></Function>
+<Function Name="Wait"><ReturnType Type="Edm.Duration"/></Function>
+<EntityContainer Name="C"><EntitySet Name="Customers" EntityType="Sales.Customer"/><EntitySet Name="Orders" EntityType="Sales.Order"/>
+<Singleton Name="Me" Type="Sales.Customer"/><FunctionImport Name="Top" Function="Sales.Top" EntitySet="Customers"/><FunctionImport Name="ByName" Function="Sales.ByName" EntitySet="Customers"/>
+<FunctionImport Name="Total" Function="Sales.Total"/><FunctionImport Name="AddressOf" Function="Sales.AddressOf"/><FunctionImport Name="Tags" Function="Sales.Tags"/><FunctionImport Name="Wait" Function="Sales.Wait"/></EntityContainer>
+</Schema></edmx:DataServices></edmx:Edmx>"#;
 
 // ------------------------------------------------------------------------------------------------
 // Power Query (M) and the connectors' answers
@@ -975,6 +1085,12 @@ pub fn m_evaluate(data: &[u8]) {
             panic!("the M evaluator panicked");
         }
     }
+}
+
+/// A statement for the local SQL engine (SQLite and DuckDB views, `Odbc.Query`): parsed in both
+/// dialects and run over the engine's built-in tables.
+pub fn local_sql(data: &[u8]) {
+    bicraft_data::m::local_sql::fuzz::exercise(&String::from_utf8_lossy(data));
 }
 
 /// A Snowflake SQL API answer: three frames, the statement's HTTP 200 answer and partitions 1
@@ -1025,9 +1141,11 @@ pub fn kusto_answers(data: &[u8]) {
 }
 
 /// An Analysis Services answer (XML for Analysis over SOAP: a rowset with its inline schema, a SOAP
-/// fault, an exception inside the result), at most 10 000 rows.
+/// fault, an exception inside the result; the multidimensional data set of an MDX query), at most
+/// 10 000 rows.
 pub fn xmla_answers(data: &[u8]) {
     let _ = bicraft_xmla::read_answer(data, 10_000);
+    let _ = bicraft_xmla::read_mddataset(data, 10_000);
 }
 
 /// An Azure Storage answer, read as each answer the connector reads: a Blob listing of
@@ -1113,7 +1231,8 @@ pub fn cosmosdb_answers(data: &[u8]) {
 
 /// An Azure Resource Graph answer, read as the connector reads it: one page (the table or
 /// object-array format), every cell converted to its column's M type, and an error body, at most
-/// 10 000 rows.
+/// 10 000 rows; and an Azure Cost Management answer (a list or one object), each item read as
+/// every table's row.
 pub fn resourcegraph_answers(data: &[u8]) {
     if let Ok(p) = bicraft_resourcegraph::read_page(data, 10_000) {
         let types: Vec<_> = p
@@ -1124,6 +1243,16 @@ pub fn resourcegraph_answers(data: &[u8]) {
         for row in p.rows {
             for (v, ty) in row.into_iter().zip(&types) {
                 let _ = bicraft_resourcegraph::answer::cell(v, *ty);
+            }
+        }
+    }
+    // Azure Cost Management's lists and single objects, each item as every table reads it
+    for single in [false, true] {
+        if let Ok(p) = bicraft_resourcegraph::cost::read_page(data, single, 10_000) {
+            for item in p.items {
+                for t in bicraft_resourcegraph::cost::TABLES {
+                    let _ = bicraft_resourcegraph::cost::row(item.clone(), t);
+                }
             }
         }
     }

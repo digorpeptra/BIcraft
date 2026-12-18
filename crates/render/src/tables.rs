@@ -388,8 +388,18 @@ pub struct Head {
     pub bold: bool,
 }
 
-/// Most column groups of a matrix (Desktop scrolls further ones into view).
-const MAX_MATRIX_COLUMNS: usize = 60;
+/// Most columns of a matrix's column groups: the snapshot's rows of a visual
+/// (`SnapshotLimits::data_rows_per_visual`, 1,000) hold at most as many column members, each
+/// expanded one adding its subtotal. Past [`WINDOW_FROM`] only a window of them gets its cells.
+const MAX_MATRIX_COLUMNS: usize = 2 * MAX_GRID_ROWS;
+/// Columns of column groups whose cells a matrix builds, every one (the cap before the column
+/// window, #35); past them, the columns in view and the last ones ([`ColWindow`]).
+const WINDOW_FROM: usize = 60;
+/// Body rows that size a windowed matrix's columns, with their header and the total row
+/// (BIcraft's choice: a bounded sample, the same in every window).
+const WIDTH_SAMPLE_ROWS: usize = 8;
+/// Most cells of those rows: a matrix with more columns samples fewer rows (one at least).
+const WIDTH_SAMPLE_CELLS: usize = 25_000;
 /// Most levels of a matrix's row or column hierarchy drawn (the engine evaluates as many).
 const MAX_MATRIX_LEVELS: usize = 8;
 /// Most value fields a matrix lays out (a table's most columns).
@@ -539,6 +549,21 @@ pub struct Layout {
     /// Rows of the whole grid when more than those drawn (the engine's `total_rows`): the
     /// scrollbar's content.
     pub rows: Option<usize>,
+    /// The first body row shown, when the rows overflow (the reader's scroll position,
+    /// `RenderOptions::scroll`, counted in the whole grid); clamped so that the last row given
+    /// ends the body, or the last row of the whole grid when [`Layout::further`].
+    pub first: usize,
+    /// The whole grid's rows before the body's first: a window of a table's rows read past the
+    /// snapshot's (`visual.rows`, #35); 0 otherwise.
+    pub offset: usize,
+    /// The app reads the rows past those given as the reader scrolls (`RenderOptions::read_further`):
+    /// the scroll range spans every row of the whole grid ([`Layout::rows`]), and the rows in view
+    /// that the body does not hold are left blank until they come.
+    pub further: bool,
+    /// The first column shown, when the columns are wider than the visual (the reader's
+    /// sideways scroll position, `RenderOptions::scroll` under `hits::across_key`); clamped so
+    /// that the last column ends the grid.
+    pub first_col: usize,
     /// A table's rows as data points (the viewer's `rowHit`): each row's grouping columns and
     /// its tooltip; empty: rows are not clickable.
     pub row_hits: Vec<(crate::hits::Point, Vec<(String, String)>)>,
@@ -554,6 +579,20 @@ pub struct Layout {
     /// A matrix's value cells as data points, per body row: each cell's grid column, its point
     /// (the row members' and the column members' values) and its tooltip.
     pub cell_hits: Vec<Vec<CellHit>>,
+    /// A wide matrix's column window: the rows hold the cells of these columns only.
+    pub window: Option<ColWindow>,
+}
+
+/// A wide matrix's column window (#35): the grid columns whose cells the body and total rows
+/// hold (the columns in view, from the reader's first one, and the last ones, which end the
+/// scroll range), and every grid column's natural width, measured over a sample of the rows, so
+/// that the columns out of the window still give the scroll range and the thumb.
+#[derive(Debug, Clone, Default)]
+pub struct ColWindow {
+    /// The grid column of each of a row's cells, ascending (the row headers' column 0 first).
+    pub cols: Vec<usize>,
+    /// Every grid column's natural width.
+    pub widths: Vec<f32>,
 }
 
 /// A cell's horizontal alignment.
@@ -692,11 +731,16 @@ impl Layout {
             widths,
             sort,
             rows: None,
+            first: 0,
+            offset: 0,
+            further: false,
+            first_col: 0,
             row_hits: Vec::new(),
             value_cols: Vec::new(),
             row_menu: Vec::new(),
             row_heads: Vec::new(),
             cell_hits: Vec::new(),
+            window: None,
         }
     }
 }
@@ -718,6 +762,149 @@ const THUMB_COLOR: Rgb = Rgb(0xaf, 0xae, 0xad);
 const STEP_INDENT: f32 = 10.0;
 /// Extra header height that holds the sort arrow.
 const SORT_ROOM: f32 = 8.0;
+
+/// Most body rows of a table the reader scrolls through (the snapshot's rows of a visual,
+/// `SnapshotLimits::data_rows_per_visual`, are 1,000).
+const MAX_GRID_ROWS: usize = 1000;
+
+/// A grid's text sizes (px), cell padding and header weight.
+struct Metrics {
+    px: f32,
+    hpx: f32,
+    pad: f32,
+    head_weight: u16,
+}
+
+impl Metrics {
+    fn of(ctx: &Ctx<'_>, lay: &Layout) -> Metrics {
+        let classic = ctx.classic;
+        let fluent = ctx.fluent2 && !classic;
+        let px = lay.font_pt.map_or(ctx.px, |p| p * crate::data::PT);
+        // the header keeps its own size (a visual's value font size does not change it)
+        let hpx = lay.header_pt.map_or(ctx.px, |p| p * crate::data::PT);
+        let pad = if classic {
+            px * 0.5625
+        } else if fluent {
+            5.5
+        } else {
+            px * 0.45
+        };
+        let head_weight = match lay.style.header.bold {
+            Some(true) => 700,
+            Some(false) => 400,
+            _ if classic => 400,
+            _ => 600,
+        };
+        Metrics {
+            px,
+            hpx,
+            pad,
+            head_weight,
+        }
+    }
+}
+
+/// Each grid column's natural width: the widest text of its header, its one-column label of the
+/// column-group rows, the rows of `sample` and the total row, plus padding.
+fn natural_widths(
+    ctx: &Ctx<'_>,
+    lay: &Layout,
+    heads: &[Head],
+    sample: &[&Vec<Cell>],
+    total: Option<&[Cell]>,
+    top: &[Vec<(String, usize, bool)>],
+) -> Vec<f32> {
+    let Metrics {
+        px,
+        hpx,
+        pad,
+        head_weight,
+    } = Metrics::of(ctx, lay);
+    let (f_norm, f_bold) = (font(ctx, px), font(ctx, px).weight(700));
+    let f_head = font(ctx, hpx);
+    let (h_norm, h_bold) = (f_head.clone().weight(head_weight), f_head.weight(700));
+    // a one-column label of the column-group rows (the column field's name), by its column
+    let mut top_w = vec![0.0f32; heads.len()];
+    for top_row in top {
+        let mut at = 0usize;
+        for (t, span, bold) in top_row {
+            if *span <= 1
+                && let Some(m) = top_w.get_mut(at)
+            {
+                let f = if *bold { &h_bold } else { &h_norm };
+                *m = m.max(ctx.fonts.measure(f, t).min(hpx * 16.0));
+            }
+            at = at.saturating_add((*span).max(1));
+        }
+    }
+    heads
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let hf = if h.bold { &h_bold } else { &h_norm };
+            let mut m = ctx
+                .fonts
+                .measure(hf, &h.t)
+                .min(hpx * 16.0)
+                .max(top_w.get(i).copied().unwrap_or(0.0));
+            // the total row is drawn bold
+            let cells = sample
+                .iter()
+                .filter_map(|r| r.get(i))
+                .map(|c| (c, c.bold))
+                .chain(total.and_then(|t| t.get(i)).map(|c| (c, true)));
+            for (c, bold) in cells {
+                let f = if bold { &f_bold } else { &f_norm };
+                let icon = if c.icon.is_some() { px * 1.3 } else { 0.0 };
+                let icon = icon + if c.btn.is_some() { px * 1.3 } else { 0.0 };
+                let tw = if c.t.is_empty() {
+                    0.0
+                } else {
+                    ctx.fonts.measure(f, &c.t)
+                };
+                m = m.max(tw + icon + c.ind as f32 * STEP_INDENT);
+                if c.spark.is_some() {
+                    m = m.max(px * SPARK_W);
+                }
+                if let Some(img) = &c.img {
+                    m = m.max(image_size(img).0);
+                }
+            }
+            // +1 px: rounding must not turn the widest text into an ellipsis
+            m.min(px * 30.0) + pad * 2.0 + 1.0
+        })
+        .collect()
+}
+
+/// The grid columns a wide matrix builds the cells of (#35), from its columns' widths `w`: the
+/// row headers, the columns from the reader's column `first` (or the next one, when the row
+/// headers stay in place) through the visual's width `view`, and the last columns, which fit the
+/// width and end the scroll range. A little more than the grid shows: the vertical scroll bar
+/// and the frozen row headers only take width from the view.
+fn window_cols(w: &[f32], view: f32, first: usize) -> Vec<usize> {
+    let n = w.len();
+    let x: Vec<f32> = w
+        .iter()
+        .scan(0.0f32, |acc, w| {
+            let x = *acc;
+            *acc += w;
+            Some(x)
+        })
+        .collect();
+    let table_w: f32 = w.iter().sum();
+    let at = |i: usize| x.get(i).copied().unwrap_or(table_w);
+    // the first of the last columns: those from it fit the width
+    let last = (1..n)
+        .find(|i| table_w - at(*i) <= view + 0.5)
+        .unwrap_or(n.saturating_sub(1));
+    let from = first.min(last);
+    let right = at(from.saturating_add(1)) + view;
+    let to = (from..n).find(|i| at(*i) >= right).unwrap_or(n);
+    std::iter::once(0)
+        .chain((from.max(1)..to).filter(|i| *i < last))
+        .chain(last.max(1)..n)
+        .collect()
+}
 
 /// A scrollbar thumb along a `len` long edge showing `view` of `content`.
 fn thumb_len(len: f32, view: f32, content: f32) -> f32 {
@@ -752,9 +939,12 @@ pub fn grid_table(
     let fluent = ctx.fluent2 && !classic;
     // classic grids write in #333333 (Desktop 2.158), unless the theme sets `foreground`
     let fg = ctx.classic_ink(ctx.classes.fg, Rgb(0x33, 0x33, 0x33), ctx.fg);
-    let px = lay.font_pt.map_or(ctx.px, |p| p * crate::data::PT);
-    // the header keeps its own size (a visual's value font size does not change it)
-    let hpx = lay.header_pt.map_or(ctx.px, |p| p * crate::data::PT);
+    let Metrics {
+        px,
+        hpx,
+        pad,
+        head_weight,
+    } = Metrics::of(ctx, lay);
     // classic headers always hold the sort arrow's room; themed ones when sorted
     let sorted = !lay.sort.is_empty() && (classic || lay.row_padding.is_some());
     let arrow_room = sorted || classic;
@@ -784,13 +974,6 @@ pub fn grid_table(
         None if fluent => grid_line(hpx) + 18.0,
         None => (hpx * 2.6).round(),
     };
-    let pad = if classic {
-        px * 0.5625
-    } else if fluent {
-        5.5
-    } else {
-        px * 0.45
-    };
     let tops = row_h * top.len() as f32;
     let total_row_h = if fluent { row_h + 1.0 } else { row_h };
     let total_h = if total.is_some() { total_row_h } else { 0.0 };
@@ -799,12 +982,6 @@ pub fn grid_table(
     // the report's (or its theme's) styles over the look's defaults
     let st = &lay.style;
     let head_fg = st.header.color.unwrap_or(fg);
-    let head_weight = match st.header.bold {
-        Some(true) => 700,
-        Some(false) => 400,
-        _ if classic => 400,
-        _ => 600,
-    };
     let total_fg = st.total.color.unwrap_or(fg);
     let total_weight = if st.total.bold == Some(false) { 400 } else { 700 };
     // a column's alignment: its column formatting, else numbers right and text left
@@ -821,50 +998,22 @@ pub fn grid_table(
             fixed.entry(i).or_insert(dw);
         }
     }
-    // natural widths: the widest text of each column (header, rows, total), plus padding
-    let sample: Vec<&Vec<Cell>> = body.iter().take(201).collect();
-    let natural: Vec<f32> = heads
-        .iter()
-        .enumerate()
-        .map(|(i, h)| {
-            let hw = if h.bold { 700 } else { head_weight };
-            let mut m = ctx
-                .fonts
-                .measure(&f_head.clone().weight(hw), &h.t)
-                .min(hpx * 16.0);
-            // a one-column label of the column-group row (the column field's name)
-            for top_row in top {
-                let mut at = 0usize;
-                for (t, span, bold) in top_row {
-                    if at == i && *span <= 1 {
-                        let w = if *bold { 700 } else { head_weight };
-                        m = m.max(ctx.fonts.measure(&f_head.clone().weight(w), t).min(hpx * 16.0));
-                    }
-                    at = at.saturating_add((*span).max(1));
-                }
-            }
-            // the total row is drawn bold
-            let cells = sample
-                .iter()
-                .filter_map(|r| r.get(i))
-                .map(|c| (c, c.bold))
-                .chain(total.and_then(|t| t.get(i)).map(|c| (c, true)));
-            for (c, bold) in cells {
-                let f = f_norm.clone().weight(if bold { 700 } else { 400 });
-                let icon = if c.icon.is_some() { px * 1.3 } else { 0.0 };
-                let icon = icon + if c.btn.is_some() { px * 1.3 } else { 0.0 };
-                m = m.max(ctx.fonts.measure(&f, &c.t) + icon + c.ind as f32 * STEP_INDENT);
-                if c.spark.is_some() {
-                    m = m.max(px * SPARK_W);
-                }
-                if let Some(img) = &c.img {
-                    m = m.max(image_size(img).0);
-                }
-            }
-            // +1 px: rounding must not turn the widest text into an ellipsis
-            m.min(px * 30.0) + pad * 2.0 + 1.0
-        })
-        .collect();
+    // natural widths: the widest text of each column (header, rows, total), plus padding; a
+    // wide matrix's window gives every column's (#35)
+    let natural: Vec<f32> = match &lay.window {
+        Some(win) => (0..heads.len())
+            .map(|i| win.widths.get(i).copied().unwrap_or(pad * 2.0 + 1.0))
+            .collect(),
+        None => {
+            let sample: Vec<&Vec<Cell>> = body.iter().take(201).collect();
+            natural_widths(ctx, lay, heads, &sample, total, top)
+        }
+    };
+    // the grid column of each of a row's cells: every column, or a wide matrix's window
+    let drawn: Vec<usize> = match &lay.window {
+        Some(win) => win.cols.clone(),
+        None => (0..heads.len()).collect(),
+    };
     let sum: f32 = natural.iter().sum::<f32>().max(1.0);
     let set_w: f32 = natural
         .iter()
@@ -878,7 +1027,9 @@ pub fn grid_table(
     let grid_h = if hscroll { (b.h - THUMB_W).max(0.0) } else { b.h };
     let room = (grid_h - head_h - tops - total_h).max(0.0);
     let fit_n = clampf((room / row_h).floor(), 0.0, 200.0) as usize;
-    let n_rows = lay.rows.unwrap_or(body.len()).max(body.len());
+    // the body's rows in the whole grid: from `offset` (a window of a table's rows, #35)
+    let held = lay.offset.saturating_add(body.len());
+    let n_rows = lay.rows.unwrap_or(held).max(held);
     // Desktop's way: the rows that start inside the body (the last one cut), then a scrollbar
     let scrolls = n_rows > fit_n && (classic || fluent || lay.row_padding.is_some());
     let shown_n = if scrolls {
@@ -886,7 +1037,23 @@ pub fn grid_table(
     } else {
         fit_n
     };
-    let rows: Vec<&Vec<Cell>> = body.iter().take(shown_n).collect();
+    // the scroll range: the rows given, or every row when the app reads them as they come
+    let range = if lay.further { n_rows } else { held };
+    // the reader's scroll position (#35), in the whole grid: the last row of the range ends the
+    // body at most
+    let first_all = if scrolls {
+        crate::hits::ScrollView::first_of(lay.first, range, fit_n)
+    } else {
+        0
+    };
+    // the body's rows from it: rows above the window not given yet leave blank rows on top
+    let gap = lay.offset.saturating_sub(first_all).min(shown_n);
+    let first = first_all.saturating_sub(lay.offset).min(body.len());
+    let rows: Vec<&Vec<Cell>> = body
+        .iter()
+        .skip(first)
+        .take(shown_n.saturating_sub(gap))
+        .collect();
     let full_w = b.w;
     // the grid's visible width: left of the vertical scrollbar
     let view_w = if scrolls {
@@ -894,6 +1061,33 @@ pub fn grid_table(
     } else {
         b.w
     };
+    // the vertical thumb: its length the visible share of the rows, its place the rows above
+    let thumb = scrolls.then(|| {
+        let all = (n_rows as f32 * row_h).max(1.0);
+        let len = thumb_len(grid_h, room, all);
+        let track = (grid_h - 4.0).max(THUMB_W);
+        (
+            1.5 + crate::hits::ScrollView::thumb_at(track, len, first_all, n_rows, fit_n),
+            len,
+        )
+    });
+    // where the app lays the scrollbar (behind the rows' own regions): the rows given are the
+    // scroll range, or every row when the app reads them as the reader scrolls
+    if let Some(thumb) = thumb {
+        let v = crate::hits::ScrollView {
+            unit: "rows",
+            across: false,
+            second: false,
+            first: first_all,
+            shown: fit_n,
+            count: range,
+            all: n_rows,
+            step: row_h,
+            bar: (view_w, 0.0, full_w - view_w, grid_h),
+            thumb,
+        };
+        crate::hits::scroll_view(cv, ctx, (0.0, 0.0, full_w, grid_h), v);
+    }
     // themed tables grow to the visual's width; classic ones keep their natural width; the
     // visual's own column widths are kept as set
     let k = if !hscroll && !classic && !fluent {
@@ -919,6 +1113,81 @@ pub fn grid_table(
             Some(x)
         })
         .collect();
+    // the reader's first column (#35): whole columns from it, the last ones ending the grid; the
+    // columns before it lie left of the grid. A matrix's row headers stay in place while its
+    // values scroll, when they take at most half the grid's width (BIcraft's choice; else they
+    // scroll with the values)
+    let n_cols = col_x.len();
+    let frozen = hscroll && row_header && n_cols > 1 && col_w.first().is_some_and(|w| *w <= view_w / 2.0);
+    // the first column that scrolls, and the frozen columns' width
+    let lead = usize::from(frozen);
+    let freeze_w = if frozen {
+        col_w.first().copied().unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    // the last first column: the columns from it fit right of the frozen ones, else the last
+    // column alone
+    let last_col = (lead..n_cols)
+        .find(|i| {
+            col_x
+                .get(*i)
+                .is_some_and(|x| table_w - x <= view_w - freeze_w + 0.5)
+        })
+        .unwrap_or(n_cols.saturating_sub(1));
+    // the reader's position counts the columns that scroll
+    let first_col = if hscroll {
+        lay.first_col.saturating_add(lead).min(last_col)
+    } else {
+        0
+    };
+    // the first column shown starts right of the frozen ones; the columns scrolled out end left
+    // of the grid (left of the frozen ones too)
+    let shift = col_x.get(first_col).copied().unwrap_or(0.0) - freeze_w;
+    let col_x: Vec<f32> = col_x
+        .iter()
+        .enumerate()
+        .map(|(i, x)| match i {
+            _ if i < lead => *x,
+            _ if i < first_col => x - shift - freeze_w,
+            _ => x - shift,
+        })
+        .collect();
+    // a column shows when part of it lies in the grid
+    let in_view = |x: f32, w: f32| x <= view_w && x + w > 0.0;
+    // the horizontal thumb: its length the visible share of the columns, its place the columns
+    // left of the grid (the frozen columns apart)
+    let scrolling = n_cols.saturating_sub(lead);
+    let hthumb = hscroll.then(|| {
+        let len = thumb_len(b.w, view_w - freeze_w, table_w - freeze_w);
+        let track = (b.w - 4.0).max(THUMB_W);
+        let shown = n_cols.saturating_sub(last_col);
+        (
+            1.5 + crate::hits::ScrollView::thumb_at(
+                track,
+                len,
+                first_col.saturating_sub(lead),
+                scrolling,
+                shown,
+            ),
+            len,
+        )
+    });
+    if let Some(thumb) = hthumb {
+        let v = crate::hits::ScrollView {
+            unit: "columns",
+            across: true,
+            second: true,
+            first: first_col.saturating_sub(lead),
+            shown: n_cols.saturating_sub(last_col).max(1),
+            count: scrolling,
+            all: scrolling,
+            step: (table_w - freeze_w) / scrolling.max(1) as f32,
+            bar: (0.0, grid_h, b.w, b.h - grid_h),
+            thumb,
+        };
+        crate::hits::scroll_view(cv, ctx, (0.0, 0.0, b.w, b.h), v);
+    }
     let draw_cell = |cv: &mut Canvas,
                      c: &Cell,
                      i: usize,
@@ -932,7 +1201,7 @@ pub fn grid_table(
             col_x.get(i).copied().unwrap_or(0.0),
             col_w.get(i).copied().unwrap_or(0.0),
         );
-        if x > view_w {
+        if !in_view(x, w) {
             return;
         }
         if let Some(bg) = c.bg {
@@ -1021,8 +1290,8 @@ pub fn grid_table(
             cell_icon(cv, name, cx, cy - icon_sz / 2.0, icon_sz);
         }
     };
-    // a grid cut at the vertical scrollbar is drawn apart, then composited
-    let mut cut = if view_w < b.w && table_w > view_w {
+    // a grid cut at the vertical scrollbar, or scrolled sideways, is drawn apart, then composited
+    let mut cut = if (view_w < b.w && table_w > view_w) || shift > 0.0 {
         cv.layer(0.0, 0.0, view_w, grid_h.max(1.0))
     } else {
         None
@@ -1043,56 +1312,48 @@ pub fn grid_table(
         let head_key = top.len().saturating_mul(ncols);
         let row_key = head_key.saturating_add(ncols);
         // the header cells over each column: the column-group cell covering it, then its header
-        let col_keys: Vec<Vec<usize>> = (0..ncols)
-            .map(|i| {
-                let mut keys = Vec::new();
-                if matrix {
-                    for (r, top_row) in top.iter().enumerate() {
-                        let mut at = 0usize;
-                        for (_, span, _) in top_row {
-                            let span = (*span).max(1);
-                            if (at..at.saturating_add(span)).contains(&i) {
-                                keys.push(r.saturating_mul(ncols).saturating_add(at));
-                                break;
-                            }
-                            at = at.saturating_add(span);
-                        }
+        let mut col_keys: Vec<Vec<usize>> = vec![Vec::new(); ncols];
+        if matrix {
+            for (r, top_row) in top.iter().enumerate() {
+                let mut at = 0usize;
+                for (_, span, _) in top_row {
+                    let end = at.saturating_add((*span).max(1));
+                    for keys in col_keys.iter_mut().take(end).skip(at) {
+                        keys.push(r.saturating_mul(ncols).saturating_add(at));
                     }
-                    keys.push(head_key.saturating_add(i));
+                    at = end;
                 }
-                keys
-            })
-            .collect();
-        // a row's cells: its row header (a matrix's first cell), headed by the first column's
-        // header and the row headers above its level, then its data cells
-        let row_tags = |own: usize, above: &[usize]| -> Vec<Part> {
-            (0..ncols)
-                .map(|i| {
-                    if !matrix {
-                        return Part::Cell(CellTag::default());
-                    }
-                    let mut headers = if i == 0 {
-                        vec![head_key]
-                    } else {
-                        col_keys.get(i).cloned().unwrap_or_default()
-                    };
-                    headers.extend_from_slice(above);
-                    if i == 0 {
-                        Part::HeadCell(CellTag {
-                            row_scope: true,
-                            key: Some(own),
-                            headers,
-                            ..CellTag::default()
-                        })
-                    } else {
-                        headers.push(own);
-                        Part::Cell(CellTag {
-                            headers,
-                            ..CellTag::default()
-                        })
-                    }
+            }
+            for (i, keys) in col_keys.iter_mut().enumerate() {
+                keys.push(head_key.saturating_add(i));
+            }
+        }
+        // a row's cell in grid column `i`: its row header (a matrix's first cell), headed by the
+        // first column's header and the row headers above its level, then its data cells
+        let row_tag = |i: usize, own: usize, above: &[usize]| -> Part {
+            if !matrix {
+                return Part::Cell(CellTag::default());
+            }
+            let mut headers = if i == 0 {
+                vec![head_key]
+            } else {
+                col_keys.get(i).cloned().unwrap_or_default()
+            };
+            headers.extend_from_slice(above);
+            if i == 0 {
+                Part::HeadCell(CellTag {
+                    row_scope: true,
+                    key: Some(own),
+                    headers,
+                    ..CellTag::default()
                 })
-                .collect()
+            } else {
+                headers.push(own);
+                Part::Cell(CellTag {
+                    headers,
+                    ..CellTag::default()
+                })
+            }
         };
         // the row headers open above the row being drawn: (level, key)
         let mut above: Vec<(usize, usize)> = Vec::new();
@@ -1126,11 +1387,19 @@ pub fn grid_table(
                         headers: Vec::new(),
                     }),
                 );
+                // a group scrolled partly out keeps its name in the part shown, right of the
+                // frozen row headers; it ends where its last column ends
                 let x = col_x.get(i).copied().unwrap_or(0.0);
-                let w: f32 = col_w.iter().skip(i).take(span).sum();
+                let last = i.saturating_add(span.saturating_sub(1));
+                let end = match (col_x.get(last), col_w.get(last)) {
+                    (Some(lx), Some(lw)) => lx + lw,
+                    _ => x + col_w.iter().skip(i).take(span).sum::<f32>(),
+                };
+                let lo = if i < lead { 0.0 } else { freeze_w };
+                let (x, w) = (x.max(lo), end - x.max(lo));
                 let fnt = f_head.clone().weight(if *bold { 700 } else { head_weight });
-                let s = ctx.fonts.fit(&fnt, t, w - pad * 2.0);
-                if x <= view_w {
+                if in_view(x, w) {
+                    let s = ctx.fonts.fit(&fnt, t, w - pad * 2.0);
                     g.text(
                         ctx.fonts,
                         &Text::new(&s, fnt, head_fg).base(Base::Central),
@@ -1178,7 +1447,10 @@ pub fn grid_table(
                 al,
             );
             // the sort arrow under the header text (Desktop 2.158)
-            if sorted && let Some((_, desc)) = lay.sort.iter().find(|(c, _)| *c == i) {
+            if sorted
+                && let Some((_, desc)) = lay.sort.iter().find(|(c, _)| *c == i)
+                && col_x.get(i).is_some_and(|x| *x >= 0.0)
+            {
                 let x = col_x.get(i).copied().unwrap_or(0.0) + pad;
                 let (y0, y1) = (y + text_h - 3.0, y + text_h + 2.0);
                 let pts = if *desc {
@@ -1198,26 +1470,43 @@ pub fn grid_table(
             g.rect(0.0, y - 1.0, table_w, 1.0, head_fg, 1.0);
         }
         let body_top = y;
-        // the body, clipped to its room when the rows overflow
+        // the body, clipped to its room when the rows overflow, and to the grid's visible width
+        // (a wide matrix's table is wider than a canvas can be, #35)
         let mut clip = if scrolls {
-            g.layer(0.0, body_top, table_w.max(1.0), room.max(1.0))
+            g.layer(0.0, body_top, table_w.min(view_w).max(1.0), room.max(1.0))
         } else {
             None
         };
         let mut ry = if clip.is_some() { 0.0 } else { y };
+        // rows of the whole grid above the window, not given yet (#35): left blank
+        ry += gap as f32 * row_h;
+        // the row headers open above the first row shown (rows scrolled out above it)
+        for (k, r) in body.iter().enumerate().take(first) {
+            let level = r.first().map_or(0, |c| c.ind);
+            while above.last().is_some_and(|(l, _)| *l >= level) {
+                above.pop();
+            }
+            above.push((level, row_key.saturating_add(k)));
+        }
         for (k, r) in rows.iter().enumerate() {
+            // the row's place in the body (its band, its regions)
+            let k = first.saturating_add(k);
             let target: &mut Canvas = match clip.as_mut() {
                 Some(c) => c,
                 None => &mut *g,
             };
-            let (row_fg, row_bg) = if k % 2 == 0 { st.primary } else { st.secondary };
+            // banded by the row's place in the whole grid
+            let band = lay.offset.saturating_add(k) % 2;
+            let (row_fg, row_bg) = if band == 0 { st.primary } else { st.secondary };
             match row_bg {
                 Some(c) => target.rect(0.0, ry, table_w, row_h, c, 1.0),
-                None if k % 2 == 1 => target.rect(0.0, ry, table_w, row_h, ctx.band, 1.0),
+                None if band == 1 => target.rect(0.0, ry, table_w, row_h, ctx.band, 1.0),
                 None => {}
             }
-            if row_header && let (Some(c), Some(w0)) = (st.row_headers.bg, col_w.first()) {
-                target.rect(0.0, ry, *w0, row_h, c, 1.0);
+            if row_header
+                && let (Some(c), Some(x0), Some(w0)) = (st.row_headers.bg, col_x.first(), col_w.first())
+            {
+                target.rect(*x0, ry, *w0, row_h, c, 1.0);
             }
             let level = r.first().map_or(0, |c| c.ind);
             while above.last().is_some_and(|(l, _)| *l >= level) {
@@ -1225,12 +1514,14 @@ pub fn grid_table(
             }
             let own = row_key.saturating_add(k);
             let parents: Vec<usize> = above.iter().map(|(_, key)| *key).collect();
-            let mut tags = row_tags(own, &parents).into_iter();
             above.push((level, own));
             tag_row(target, true);
-            for (i, h) in heads.iter().enumerate() {
-                tag_cell(target, tags.next().unwrap_or(Part::Cell(CellTag::default())));
-                if let Some(c) = r.get(i) {
+            for (n, i) in drawn.iter().copied().enumerate() {
+                let Some(h) = heads.get(i) else {
+                    continue;
+                };
+                tag_cell(target, row_tag(i, own, &parents));
+                if let Some(c) = r.get(n) {
                     let color = if row_header && i == 0 {
                         st.row_headers.color.unwrap_or(fg)
                     } else {
@@ -1262,7 +1553,7 @@ pub fn grid_table(
                     let (Some(m), Some(x), Some(w)) = (m, col_x.get(i), col_w.get(i)) else {
                         continue;
                     };
-                    if *x <= view_w && *w > 0.0 {
+                    if in_view(*x, *w) && *w > 0.0 {
                         let shape = crate::hits::HitShape::Rect {
                             x: *x,
                             y: ry,
@@ -1278,12 +1569,12 @@ pub fn grid_table(
                 .row_hits
                 .get(k)
                 .map_or(crate::hits::HitAction::None, |(pt, _)| ctx.ix.select(pt));
-            for (i, c) in r.iter().enumerate() {
+            for (c, i) in r.iter().zip(drawn.iter().copied()) {
                 let (x, w) = (
                     col_x.get(i).copied().unwrap_or(0.0),
                     col_w.get(i).copied().unwrap_or(0.0),
                 );
-                if x <= view_w {
+                if in_view(x, w) {
                     spark_hits(target, ctx, c, (x, ry, w, row_h), pad, &action);
                 }
             }
@@ -1293,7 +1584,7 @@ pub fn grid_table(
                 let (Some(x), Some(w)) = (col_x.get(*i).copied(), col_w.get(*i).copied()) else {
                     continue;
                 };
-                if x > view_w {
+                if !in_view(x, w) {
                     continue;
                 }
                 if ctx.ix.selected(pt) == Some(false) {
@@ -1307,7 +1598,12 @@ pub fn grid_table(
                 };
                 target.hit(ctx.ix.hit(shape, ctx.ix.select_value(pt, *m), tip.clone()));
             }
-            if let Some(Some((path, btn))) = lay.row_menu.get(k) {
+            if let Some(Some((path, btn))) = lay.row_menu.get(k)
+                && in_view(
+                    col_x.first().copied().unwrap_or(0.0),
+                    col_w.first().copied().unwrap_or(0.0),
+                )
+            {
                 // the row header: its menu (expand, collapse, drill); then its +/- button on top
                 let (x0, w0) = (
                     col_x.first().copied().unwrap_or(0.0),
@@ -1370,11 +1666,14 @@ pub fn grid_table(
             } else if fluent {
                 g.rect(0.0, y, table_w, 1.0, total_fg, 1.0);
             }
-            let mut tags = row_tags(row_key.saturating_add(rows.len()), &[]).into_iter();
+            let own = row_key.saturating_add(first).saturating_add(rows.len());
             tag_row(g, true);
-            for (i, h) in heads.iter().enumerate() {
-                tag_cell(g, tags.next().unwrap_or(Part::Cell(CellTag::default())));
-                if let Some(c) = total.get(i) {
+            for (n, i) in drawn.iter().copied().enumerate() {
+                let Some(h) = heads.get(i) else {
+                    continue;
+                };
+                tag_cell(g, row_tag(i, own, &[]));
+                if let Some(c) = total.get(n) {
                     // under the rule (Fluent 2: 5 px above the text, 4 below)
                     draw_cell(
                         g,
@@ -1391,7 +1690,7 @@ pub fn grid_table(
                         col_x.get(i).copied().unwrap_or(0.0),
                         col_w.get(i).copied().unwrap_or(0.0),
                     );
-                    if x <= view_w {
+                    if in_view(x, w) {
                         spark_hits(g, ctx, c, (x, y, w, row_h), pad, &crate::hits::HitAction::None);
                     }
                 }
@@ -1401,9 +1700,9 @@ pub fn grid_table(
             y += total_row_h;
         }
         untag(g);
-        if row_header && let Some(w0) = col_w.first() {
+        if row_header && let (Some(x0), Some(w0)) = (col_x.first(), col_w.first()) {
             g.rect(
-                w0 - 1.0,
+                x0 + w0 - 1.0,
                 body_top,
                 1.0,
                 y - body_top,
@@ -1415,12 +1714,10 @@ pub fn grid_table(
     if let Some(c) = &cut {
         cv.draw(c, 0.0, 0.0, 1.0);
     }
-    if scrolls {
-        let all = (n_rows as f32 * row_h).max(1.0);
-        let len = thumb_len(grid_h, room, all);
+    if let Some((thumb_y, len)) = thumb {
         cv.round_rect(
             full_w - THUMB_W,
-            1.5,
+            thumb_y,
             THUMB_W,
             len,
             THUMB_W / 2.0,
@@ -1428,10 +1725,9 @@ pub fn grid_table(
             None,
         );
     }
-    if hscroll {
-        let len = thumb_len(b.w, view_w, table_w);
+    if let Some((thumb_x, len)) = hthumb {
         cv.round_rect(
-            1.5,
+            thumb_x,
             b.h - THUMB_W,
             len,
             THUMB_W,
@@ -1491,7 +1787,7 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
         .collect();
     let body: Vec<Vec<Cell>> = rows
         .iter()
-        .take(200)
+        .take(MAX_GRID_ROWS)
         .enumerate()
         .map(|(k, r)| {
             cols.iter()
@@ -1567,11 +1863,15 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
     let n = cols.len();
     let mut lay = Layout::of(f, &|c| (c < n).then_some(c));
     lay.rows = ds.total_rows;
+    lay.offset = ds.offset;
+    lay.further = ctx.reads_further() && !ds.fake;
+    lay.first = ctx.scrolled_to();
+    lay.first_col = ctx.scrolled_across();
     // a row is a point: its grouping columns (the selected rows stay, the others fade)
     if !ds.fake && ctx.ix.on() {
         lay.row_hits = rows
             .iter()
-            .take(201)
+            .take(MAX_GRID_ROWS)
             .map(|r| {
                 let pt: crate::hits::Point = cols
                     .iter()
@@ -1854,8 +2154,8 @@ impl Cube {
         Cube { cells, order }
     }
 
-    fn get(&self, r: usize, c: usize, key: &str) -> Option<&(Vec<Value>, Option<usize>)> {
-        self.cells.get(&(r, c, key.to_string()))
+    fn get(&self, r: usize, c: usize, key: String) -> Option<&(Vec<Value>, Option<usize>)> {
+        self.cells.get(&(r, c, key))
     }
 }
 
@@ -1991,9 +2291,11 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                 stack.push((k.clone(), false));
             }
         }
-        if col_sub(0) && !v_i.is_empty() && (engine || (ck_n > 1 && any_add)) {
-            slots_c.push(ColSlot::Sub(Vec::new()));
-        }
+    }
+    // the matrices the renderer drew whole before the column window keep their every cell
+    let windowed = slots_c.len() > WINDOW_FROM;
+    if nc > 0 && col_sub(0) && !v_i.is_empty() && (engine || (ck_n > 1 && any_add)) {
+        slots_c.push(ColSlot::Sub(Vec::new()));
     }
     // the value columns: (column slot, value field)
     let slots: Vec<(usize, usize)> = (0..slots_c.len())
@@ -2076,11 +2378,21 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         };
         heads.push(Head { t, num: true, bold });
     }
-    // the cells of a row member path
-    let cells_of = |p: &[Value], bold: bool| -> Vec<Cell> {
+    // each column slot's member path key, once (a cell's key joins its row's and its column's)
+    let slot_keys: Vec<String> = slots_c
+        .iter()
+        .map(|s| match s {
+            ColSlot::Leaf(c) | ColSlot::Sub(c) => path_key(c.iter()),
+        })
+        .collect();
+    // the cells of a row member path in the value columns `vc` (indices into `slots`)
+    let cells_of = |p: &[Value], bold: bool, vc: &[usize]| -> Vec<Cell> {
         let r = p.len();
-        slots
-            .iter()
+        let row_key = path_key(p.iter());
+        // the level read for the last column slot: its value fields' columns follow each other
+        let mut last: Option<(usize, Option<&(Vec<Value>, Option<usize>)>)> = None;
+        vc.iter()
+            .filter_map(|g| slots.get(*g))
             .map(|(s, j)| {
                 let vi = v_i.get(*j);
                 let (cp, leaf) = match slots_c.get(*s) {
@@ -2088,8 +2400,21 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                     Some(ColSlot::Sub(c)) => (c.as_slice(), false),
                     None => (&[][..], false),
                 };
-                let key = path_key(p.iter().chain(cp.iter()));
-                let hit = cube.get(r, cp.len(), &key);
+                let hit = match last {
+                    Some((ls, hit)) if ls == *s => hit,
+                    _ => {
+                        // a path's key is empty only when the path is
+                        let col_key = slot_keys.get(*s).map_or("", String::as_str);
+                        let key = match (row_key.is_empty(), col_key.is_empty()) {
+                            (true, _) => col_key.to_string(),
+                            (_, true) => row_key.clone(),
+                            _ => format!("{row_key}\u{1}{col_key}"),
+                        };
+                        let hit = cube.get(r, cp.len(), key);
+                        last = Some((*s, hit));
+                        hit
+                    }
+                };
                 let x = hit.and_then(|(row, _)| vi.and_then(|i| row.get(*i)));
                 if let Some(st) = vi.and_then(|i| ds.cols.get(*i)).and_then(|c| c.spark.as_ref()) {
                     return spark_cell(x.unwrap_or(&Value::Null), st, ctx);
@@ -2117,7 +2442,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
             })
             .collect()
     };
-    let blank_cells = || -> Vec<Cell> { slots.iter().map(|_| Cell::default()).collect() };
+    let blank_cells = |vc: &[usize]| -> Vec<Cell> { vc.iter().map(|_| Cell::default()).collect() };
     let label = |d: usize, x: &Value| -> String {
         let t = fmt_cell(x, col_cf(r_i.get(d)).as_ref(), &ctx.loc, false);
         if t.is_empty() { ctx.blank() } else { t }
@@ -2191,14 +2516,14 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     // cell holds fewer of them, the grand total's none of the rows')
     let ix_on = !ds.fake && ctx.ix.on();
     let field_name = |i: &usize| cols.get(*i).map(|c| c.name.clone()).unwrap_or_default();
-    let hits_of = |p: &[Value], cells: &[Cell]| -> Vec<CellHit> {
+    let hits_of = |p: &[Value], cells: &[Cell], vc: &[usize]| -> Vec<CellHit> {
         if !ix_on {
             return Vec::new();
         }
-        slots
-            .iter()
+        vc.iter()
             .enumerate()
-            .filter_map(|(g, (s, j))| {
+            .filter_map(|(n, g)| {
+                let (s, j) = slots.get(*g)?;
                 let cp = match slots_c.get(*s) {
                     Some(ColSlot::Leaf(c) | ColSlot::Sub(c)) => c.as_slice(),
                     None => &[][..],
@@ -2226,7 +2551,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                 );
                 tip.push((
                     value_name(*j),
-                    cells.get(g).map(|c| c.t.clone()).unwrap_or_default(),
+                    cells.get(n).map(|c| c.t.clone()).unwrap_or_default(),
                 ));
                 Some((g + 1, pt, tip, v_i.get(*j).copied()))
             })
@@ -2246,20 +2571,21 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
             .collect();
         Some((pt, tip))
     };
-    let mut heads_pt: Vec<Option<(crate::hits::Point, Vec<(String, String)>)>> = Vec::new();
-    let mut menu: Vec<Option<(Vec<Value>, Option<bool>)>> = Vec::new();
-    let mut cell_hits: Vec<Vec<CellHit>> = Vec::new();
-    let mut body: Vec<Vec<Cell>> = Vec::new();
-    if r_i.is_empty() {
-        let cells = cells_of(&[], false);
-        cell_hits.push(hits_of(&[], &cells));
-        let mut row = vec![Cell::text(String::new())];
-        row.extend(cells);
-        body.push(row);
-        menu.push(None);
-        heads_pt.push(None);
-    }
-    for (p, kind) in &items {
+    // a member's +/- button: one with children, or of the deepest level when there are more
+    let btn_of = |d: usize, kind: &RowKind| {
+        let expandable = d < nr || (d == nr && more_levels);
+        (buttons && expandable).then_some(matches!(kind, RowKind::Open))
+    };
+    // a body row over the value columns `vc`: its row header, its cells and their points
+    // (`None`: the one row of a matrix without row fields)
+    let row_of = |item: Option<&(Vec<Value>, RowKind)>, vc: &[usize]| -> (Vec<Cell>, Vec<CellHit>) {
+        let Some((p, kind)) = item else {
+            let cells = cells_of(&[], false, vc);
+            let hits = hits_of(&[], &cells, vc);
+            let mut row = vec![Cell::text(String::new())];
+            row.extend(cells);
+            return (row, hits);
+        };
         let d = p.len();
         match kind {
             RowKind::Closing => {
@@ -2270,45 +2596,47 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                     ind: d,
                     ..Cell::default()
                 }];
-                let cells = cells_of(p, true);
-                cell_hits.push(hits_of(p, &cells));
+                let cells = cells_of(p, true, vc);
+                let hits = hits_of(p, &cells, vc);
                 row.extend(cells);
-                body.push(row);
-                menu.push(None);
-                heads_pt.push(None);
+                (row, hits)
             }
             RowKind::Open | RowKind::Shut => {
                 let bold = d < deepest;
-                let expandable = d < nr || (d == nr && more_levels);
-                let btn = (buttons && expandable).then_some(matches!(kind, RowKind::Open));
-                menu.push(Some((p.clone(), btn)));
-                heads_pt.push(head_of(p));
                 let mut row = vec![Cell {
                     t: label(d.saturating_sub(1), p.last().unwrap_or(&Value::Null)),
                     bold,
                     ind: d.saturating_sub(1),
-                    btn,
+                    btn: btn_of(d, kind),
                     ..Cell::default()
                 }];
                 if matches!(kind, RowKind::Shut) || (!opt.bottom && row_sub(d)) {
-                    let cells = cells_of(p, bold);
-                    cell_hits.push(hits_of(p, &cells));
+                    let cells = cells_of(p, bold, vc);
+                    let hits = hits_of(p, &cells, vc);
                     row.extend(cells);
+                    (row, hits)
                 } else {
-                    cell_hits.push(Vec::new());
-                    row.extend(blank_cells());
+                    row.extend(blank_cells(vc));
+                    (row, Vec::new())
                 }
-                body.push(row);
             }
         }
-    }
+    };
+    let row_items: Vec<Option<&(Vec<Value>, RowKind)>> = r_i
+        .is_empty()
+        .then_some(None)
+        .into_iter()
+        .chain(items.iter().map(Some))
+        .collect();
     let n_top = levels.first().map_or(0, Vec::len);
-    let total: Option<Vec<Cell>> = (!r_i.is_empty() && row_sub(0) && (engine || (n_top > 1 && any_add)))
-        .then(|| {
+    let has_total = !r_i.is_empty() && row_sub(0) && (engine || (n_top > 1 && any_add));
+    let total_of = |vc: &[usize]| -> Option<Vec<Cell>> {
+        has_total.then(|| {
             let mut t = vec![Cell::text(row_label(0))];
-            t.extend(cells_of(&[], true));
+            t.extend(cells_of(&[], true, vc));
             t
-        });
+        })
+    };
     // the row headers are grid column 0; a value field's width goes to each of its columns
     let first_row = r_i.first().copied();
     let mut lay = Layout::of(f, &|c| (Some(c) == first_row).then_some(0));
@@ -2325,9 +2653,59 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
             }
         }
     }
+    // past `WINDOW_FROM` column groups, the cells of a window of columns (#35): every column's
+    // width from its header, the first rows and the total row; the cells of the columns in view
+    // and of the last ones
+    let all: Vec<usize> = (0..slots.len()).collect();
+    let window = windowed.then(|| {
+        let sample_n = (WIDTH_SAMPLE_CELLS / slots.len().max(1)).clamp(1, WIDTH_SAMPLE_ROWS);
+        let sample: Vec<Vec<Cell>> = row_items
+            .iter()
+            .take(sample_n)
+            .map(|item| row_of(*item, &all).0)
+            .collect();
+        let sample: Vec<&Vec<Cell>> = sample.iter().collect();
+        let natural = natural_widths(ctx, &lay, &heads, &sample, total_of(&all).as_deref(), &tops);
+        let w: Vec<f32> = natural
+            .iter()
+            .enumerate()
+            .map(|(i, n)| lay.widths.get(&i).copied().or(lay.default_width).unwrap_or(*n))
+            .collect();
+        ColWindow {
+            cols: window_cols(&w, b.w, ctx.scrolled_across()),
+            widths: natural,
+        }
+    });
+    let vc: Vec<usize> = match &window {
+        Some(win) => win.cols.iter().filter_map(|c| c.checked_sub(1)).collect(),
+        None => all,
+    };
+    let mut heads_pt: Vec<Option<(crate::hits::Point, Vec<(String, String)>)>> = Vec::new();
+    let mut menu: Vec<Option<(Vec<Value>, Option<bool>)>> = Vec::new();
+    let mut cell_hits: Vec<Vec<CellHit>> = Vec::new();
+    let mut body: Vec<Vec<Cell>> = Vec::new();
+    for item in &row_items {
+        let (row, hits) = row_of(*item, &vc);
+        body.push(row);
+        cell_hits.push(hits);
+        match item {
+            Some((p, kind @ (RowKind::Open | RowKind::Shut))) => {
+                menu.push(Some((p.clone(), btn_of(p.len(), kind))));
+                heads_pt.push(head_of(p));
+            }
+            _ => {
+                menu.push(None);
+                heads_pt.push(None);
+            }
+        }
+    }
+    let total = total_of(&vc);
+    lay.window = window;
     lay.row_menu = menu;
     lay.row_heads = heads_pt;
     lay.cell_hits = cell_hits;
+    lay.first = ctx.scrolled_to();
+    lay.first_col = ctx.scrolled_across();
     // Fluent 2: the grid under the visual's Filter button (Desktop 2.161.732.0)
     if ctx.fluent2 && !ctx.classic {
         let top = action_band(cv, ctx, b, f, false);

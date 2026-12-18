@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use bicraft_sqlserver::synapse::SynapseConnector;
 use bicraft_sqlserver::{Credential, Password, Settings, SqlServerConnector};
 use serde_json::{Value, json};
 
@@ -104,6 +105,17 @@ fn credential(
              Server or Windows login"
         ));
     }
+    // an Azure Synapse SQL endpoint without a credential of its own: the one kept under
+    // sql.azuresynapse.net, which serves every workspace's endpoints (one sign-in for them all)
+    if bicraft_sqlserver::server::parse(server).is_ok_and(|s| bicraft_sqlserver::server::is_synapse(&s.host))
+    {
+        if let Some(c) = store.get(bicraft_sqlserver::synapse::DOMAIN) {
+            return Ok(c);
+        }
+        if let Some(token) = sign_ins.access_token("sqlserver", bicraft_sqlserver::synapse::DOMAIN) {
+            return token.map(|t| Credential::AccessToken(Password::new(t.expose())));
+        }
+    }
     // a Dataverse environment signs in with Microsoft Entra ID only: no login to fall back on
     if bicraft_sqlserver::server::parse(server)
         .is_ok_and(|s| bicraft_sqlserver::server::is_dataverse(&s.host))
@@ -145,6 +157,37 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<SqlServerConnector>, String> 
     Ok(Arc::new(
         SqlServerConnector::new(
             Arc::new(move |server: &str| credential(&store, &sign_ins, server)),
+            settings,
+        )
+        .with_pool(s.sql_pool.clone()),
+    ))
+}
+
+/// The Azure Synapse Analytics workspace connector of the session (`allow_connectors:
+/// ["synapse"]`, docs/formats/synapse-workspace.md): Azure Resource Manager's listings, at the
+/// Azure Resource Graph settings' endpoint, with the Azure Resource Graph token (both reach Azure
+/// Resource Manager), and the SQL endpoints with the SQL Server connector's credentials, its
+/// settings and its pool.
+pub(crate) fn synapse_connector(s: &Session) -> Result<Arc<SynapseConnector>, String> {
+    crate::sandbox::require_network(s, "the Azure Synapse Analytics workspace connector")?;
+    let mut settings = match &s.sql_settings {
+        Some(st) => st.clone(),
+        None => Settings::from_env()?,
+    };
+    settings.arm_api = crate::resourcegraph::settings(s)?.endpoint;
+    let store = s.sql_credentials.clone();
+    let arm = s.resourcegraph_tokens.clone();
+    let sign_ins = s.sign_ins.clone();
+    Ok(Arc::new(
+        SynapseConnector::new(
+            Arc::new(move |server: &str| {
+                if server == bicraft_sqlserver::synapse::ARM_HOST {
+                    crate::resourcegraph::token(&arm, &sign_ins)
+                        .map(|t| Credential::AccessToken(Password::new(t.text())))
+                } else {
+                    credential(&store, &sign_ins, server)
+                }
+            }),
             settings,
         )
         .with_pool(s.sql_pool.clone()),
@@ -193,6 +236,9 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("vertica")) {
         return crate::postgres::source_credentials(s, p, crate::postgres::Flavor::Vertica);
     }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("datavirtuality")) {
+        return crate::postgres::source_credentials(s, p, crate::postgres::Flavor::DataVirtuality);
+    }
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("mysql")) {
         return crate::mysql::source_credentials(s, p, crate::mysql::Flavor::MySql);
     }
@@ -213,6 +259,9 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
     }
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("analysisservices")) {
         return crate::xmla::source_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("atscale")) {
+        return crate::xmla::atscale_source_credentials(s, p);
     }
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("salesforce")) {
         return crate::salesforce::source_credentials(s, p);
@@ -272,6 +321,9 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("googleanalytics")) {
         return crate::google_analytics::source_credentials(s, p);
     }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("smartsheet")) {
+        return crate::smartsheet::source_credentials(s, p);
+    }
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("starburst")) {
         return crate::starburst::source_credentials(s, p);
     }
@@ -301,7 +353,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         k if k.eq_ignore_ascii_case("sqlserver") => {}
         k => {
             return Err(format!(
-                "unknown `kind` `{k}` (expected sqlserver, odbc, postgresql, mysql, mariadb, vertica, db2, informix, saphana, clickhouse, kusto, analysisservices, azurestorage, cosmosdb, resourcegraph, activedirectory, amazons3, amazonathena, deltasharing, fhir, exasol, netezza, oracle, bigquery, googlesheets, googleanalytics, salesforce, starburst, opensearch, elasticsearch, spark, impala, hivellap, azurehivellap, snowflake, databricks, web, odata or sharepoint)"
+                "unknown `kind` `{k}` (expected sqlserver, odbc, postgresql, mysql, mariadb, vertica, datavirtuality, db2, informix, saphana, clickhouse, kusto, analysisservices, atscale, azurestorage, cosmosdb, resourcegraph, activedirectory, amazons3, amazonathena, deltasharing, fhir, exasol, netezza, oracle, bigquery, googlesheets, googleanalytics, smartsheet, salesforce, starburst, opensearch, elasticsearch, spark, impala, hivellap, azurehivellap, snowflake, databricks, web, odata or sharepoint)"
             ));
         }
     }

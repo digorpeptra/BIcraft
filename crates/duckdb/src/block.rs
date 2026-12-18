@@ -17,9 +17,12 @@ const BLOCK_START: usize = 3 * HEADER_SIZE;
 const CHECKSUM_SIZE: usize = 8;
 /// Sub-blocks of a metadata block.
 const META_COUNT: u64 = 64;
-/// The storage version DuckDB 0.9 to 1.5 write by default (`storage_info.cpp`); the files
+/// The storage version DuckDB 0.9 to 1.5 write by default (`storage_info.cpp`), the oldest
 /// BIcraft reads.
 pub const STORAGE_VERSION: u64 = 64;
+/// The newest storage version BIcraft reads: 65 to 68 are the versions of DuckDB 1.2 to 1.5,
+/// written when a database is attached with their `STORAGE_VERSION`.
+pub const LATEST_STORAGE_VERSION: u64 = 68;
 /// The smallest and largest block allocation sizes DuckDB accepts.
 const MIN_ALLOC: u64 = 16384;
 const MAX_ALLOC: u64 = 262_144;
@@ -43,6 +46,12 @@ pub struct Header {
     pub vector_size: u64,
     /// Where the catalog starts (a metadata pointer), `u64::MAX` for an empty database.
     pub meta_block: u64,
+    /// The serialization version of the catalog and table data: 1 for storage version 64, then
+    /// 4 to 7 for DuckDB 1.2 to 1.5 (`storage_info.cpp`).
+    pub serialization: u64,
+    /// The database's identifier (storage versions 67 and later; zeros before), which its
+    /// `.wal` names.
+    pub(crate) identifier: [u8; 16],
 }
 
 /// DuckDB's block checksum: 5381 XOR, over each little-endian 64-bit word, the word times
@@ -105,10 +114,11 @@ impl Image {
         }
         let main = header_body(&bytes, 0, "main header")?;
         let version = le_u64(main, 4).unwrap_or_default();
-        if version != STORAGE_VERSION {
+        if !(STORAGE_VERSION..=LATEST_STORAGE_VERSION).contains(&version) {
             return Err(unsupported(format!(
-                "storage version {version} (BIcraft reads version {STORAGE_VERSION}, which DuckDB 0.9 to 1.5 write by \
-                 default; open the file in DuckDB and EXPORT/IMPORT it, or attach it with STORAGE_VERSION 'v1.0.0')"
+                "storage version {version} (BIcraft reads versions {STORAGE_VERSION} to {LATEST_STORAGE_VERSION}, which \
+                 DuckDB 0.9 to 1.5 write; open the file in DuckDB and EXPORT/IMPORT it, or attach it with \
+                 STORAGE_VERSION 'v1.5.0')"
             )));
         }
         let flags = le_u64(main, 12).unwrap_or_default();
@@ -116,6 +126,10 @@ impl Image {
             return Err(unsupported("an encrypted database"));
         }
         let library = text_of(main.get(44..76).unwrap_or_default());
+        let mut identifier = [0u8; 16];
+        if let Some(id) = main.get(116..132) {
+            identifier.copy_from_slice(id);
+        }
         let mut best: Option<(u64, [u64; 6])> = None;
         for at in [HEADER_SIZE, 2 * HEADER_SIZE] {
             let body = header_body(&bytes, at, "database header")?;
@@ -123,12 +137,14 @@ impl Image {
             for (i, slot) in f.iter_mut().enumerate() {
                 *slot = le_u64(body, i * 8).unwrap_or_default();
             }
-            let [iteration, meta, _free, count, alloc, vector, _compat] = f;
+            let [iteration, meta, _free, count, alloc, vector, compat] = f;
+            // Version 64 has no serialization version field: its serialization is version 1.
+            let serialization = if version == STORAGE_VERSION { 1 } else { compat };
             if best.is_none_or(|(it, _)| iteration > it) {
-                best = Some((iteration, [meta, count, alloc, vector, 0, 0]));
+                best = Some((iteration, [meta, count, alloc, vector, serialization, 0]));
             }
         }
-        let Some((iteration, [meta_block, block_count, alloc, vector, _, _])) = best else {
+        let Some((iteration, [meta_block, block_count, alloc, vector, serialization, _])) = best else {
             return Err(corrupt("no database header"));
         };
         let alloc = if alloc == 0 { MAX_ALLOC } else { alloc };
@@ -153,6 +169,8 @@ impl Image {
             block_count,
             vector_size: vector,
             meta_block,
+            serialization,
+            identifier,
         };
         Ok((
             Image {
@@ -194,6 +212,16 @@ impl Image {
         Ok(body)
     }
 
+    /// Makes every block the file holds readable, past the block count of its header: the
+    /// blocks DuckDB wrote for rows its `.wal` names but no checkpoint recorded.
+    pub(crate) fn extend_to_file(&mut self) {
+        let in_file = (self.bytes.len().saturating_sub(BLOCK_START) / self.alloc) as u64;
+        if in_file > self.blocks {
+            self.blocks = in_file;
+            self.checked.resize_with(in_file as usize, || Cell::new(0));
+        }
+    }
+
     /// The size of a block's usable part.
     pub(crate) fn block_size(&self) -> usize {
         self.alloc - CHECKSUM_SIZE
@@ -233,6 +261,8 @@ pub(crate) struct MetaReader<'a> {
     pos: usize,
     next: Option<u64>,
     visited: HashSet<u64>,
+    /// The longest string or blob a read may claim: the file's size, or a plain buffer's.
+    limit: usize,
 }
 
 impl<'a> MetaReader<'a> {
@@ -243,6 +273,7 @@ impl<'a> MetaReader<'a> {
             pos: 0,
             next: None,
             visited: HashSet::new(),
+            limit: img.len(),
         };
         r.enter(pointer)?;
         let offset = usize::try_from(offset).map_err(|_| corrupt("metadata offset"))?;
@@ -255,13 +286,24 @@ impl<'a> MetaReader<'a> {
 
     /// A stream with nothing in it.
     pub(crate) fn empty(img: &'a Image) -> MetaReader<'a> {
+        MetaReader::flat(img, &[])
+    }
+
+    /// A stream over plain bytes (a `.wal` entry), whose segments are still the file's.
+    pub(crate) fn flat(img: &'a Image, bytes: &'a [u8]) -> MetaReader<'a> {
         MetaReader {
             img,
-            cur: &[],
+            cur: bytes,
             pos: 0,
             next: None,
             visited: HashSet::new(),
+            limit: bytes.len(),
         }
+    }
+
+    /// How far a plain buffer has been read.
+    pub(crate) fn position(&self) -> usize {
+        self.pos
     }
 
     fn enter(&mut self, pointer: u64) -> Result<()> {
@@ -322,7 +364,7 @@ impl<'a> MetaReader<'a> {
     /// `n` bytes, refused when more than the file holds (a hostile length).
     pub(crate) fn bytes(&mut self, n: u64) -> Result<Vec<u8>> {
         let n = usize::try_from(n).map_err(|_| corrupt("a length"))?;
-        if n > self.img.len() {
+        if n > self.limit {
             return Err(corrupt(format!(
                 "a length of {n} bytes, more than the file holds"
             )));

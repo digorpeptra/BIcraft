@@ -293,6 +293,7 @@ pub(crate) fn perf_refresh(s: &mut Session, p: &Value) -> Result<Value, String> 
     let limits = PreviewLimits {
         rows_per_visual: crate::snapshot::SnapshotLimits::default().data_rows_per_visual,
         top_rows: false,
+        offset: 0,
         table_rows: preview::STORAGE_TABLE_ROWS,
         fallback_rows: crate::snapshot::SnapshotLimits::default().data_table_rows,
         budget: Duration::MAX,

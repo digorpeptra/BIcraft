@@ -269,7 +269,11 @@ pub(crate) fn connector_source(
         | "Dynamics365BusinessCentral"
         | "DynamicsNav"
         | "Dynamics365BusinessCentralOnPremises"
-        | "IntuneV2" => "web",
+        | "IntuneV2"
+        | "Cognite"
+        | "MicrosoftGraphCalendar"
+        // `SDMX.Contents` reads its data query URL anonymously: a web source
+        | "SDMX" => "web",
         "Sql" => "sqlserver",
         _ => connector,
     };
@@ -277,13 +281,23 @@ pub(crate) fn connector_source(
     // connection (Learn); Business Central's API is one service, whatever the environment
     let name = match ns {
         "GoogleBigQuery" => "GoogleBigQuery",
+        // its Microsoft Entra sibling: one source too, whatever the billing project
+        "GoogleBigQueryAad" => "GoogleBigQueryAad",
         // `AmazonS3.Storage` without a URL lists the access key's buckets: one source
         "AmazonS3" => first_text.unwrap_or("AmazonS3"),
         // `AzureResourceGraph.Query` names no server either (its first argument is the query)
         "AzureResourceGraph" => "AzureResourceGraph",
+        // `AzureCostManagement.Tables` too (its first arguments are a scope kind and its value): one
+        // source, like Resource Graph, whose token it shares
+        "AzureCostManagement" => "AzureCostManagement",
         // `GoogleAnalytics.Accounts` names no account either: the accounts the credential reaches
         "GoogleAnalytics" => "GoogleAnalytics",
+        // `SmartsheetGlobal.Contents` names a region, not a server: one source per session, whose
+        // token serves both regions
+        "SmartsheetGlobal" => "Smartsheet",
         "Dynamics365BusinessCentral" => super::sources::BUSINESS_CENTRAL,
+        // Outlook Calendar's call names no URL: Microsoft Graph
+        "MicrosoftGraphCalendar" => super::sources::MICROSOFT_GRAPH,
         // a Salesforce call without a login URL reaches production's (Learn)
         "Salesforce" => first_text.unwrap_or(super::sources::SALESFORCE_LOGIN),
         // the Warehouse, Lakehouse, SQL database and SQL analytics endpoint entries reach the
@@ -292,6 +306,9 @@ pub(crate) fn connector_source(
         "OneLake" if function == "OneLake.SqlAnalytics" => super::sources::FABRIC_API,
         // OneLake Files' path names no server: OneLake's Data Lake Storage endpoint
         "OneLake" if function == "OneLake.Contents" => super::sources::ONELAKE,
+        // `Synapse.Contents` names no server: the workspaces Azure Resource Manager lists, one
+        // source as Learn's data source kind `Synapse` is
+        "Synapse" => super::sources::SYNAPSE,
         _ => first_text.unwrap_or(""),
     };
     (kind.to_string(), name.to_string())

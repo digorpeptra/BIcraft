@@ -3018,7 +3018,7 @@ impl Engine<'_, '_> {
                 let lower = name.to_lowercase();
                 matches!(
                     env.iter().rev().find(|(n, _)| *n == lower),
-                    Some((_, super::Bind::S(_)))
+                    Some((_, super::Bind::S(_) | super::Bind::C(_)))
                 )
             }
             Expr::Column {

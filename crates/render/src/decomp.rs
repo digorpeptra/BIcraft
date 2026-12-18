@@ -2,9 +2,9 @@
 //! its header (field, selected member, the AI lightbulb, the remove cross), bars proportional
 //! within the level, member and value labels, the connector lines from each level's parent (the
 //! selected path in the accent colour), the scroll arrows of a level longer than the bars that
-//! fit, and the "+" of the last level. Geometry and colours: Power BI Desktop 2.159 observed as
-//! a black box (the decomposition tree oracle, docs/render.md); data: `data.decomp` of the
-//! snapshot (docs/view-snapshot.md).
+//! fit, and the "+" of the last level. Geometry and colours: Power BI Desktop observed as a black
+//! box (the decomposition tree oracle, docs/render.md; 2.161.732.0's geometry since 2026-12-17,
+//! first measured on 2.159); data: `data.decomp` of the snapshot (docs/view-snapshot.md).
 
 use serde_json::{Value, json};
 use tiny_skia::PathBuilder;
@@ -17,24 +17,35 @@ use crate::hits::{self, HitAction, HitShape, Point};
 
 /// Bar width (report px; Desktop's 134 CSS px at its 103 % zoom).
 const BAR_W: f32 = 130.0;
-/// Bar thickness.
-const BAR_H: f32 = 9.7;
+/// Bar thickness (Desktop 2.161.732.0; 9.7 on 2.159).
+const BAR_H: f32 = 10.0;
 /// Horizontal distance between levels, default density.
 const PITCH_X: f32 = 180.0;
-/// Vertical distance between bars, default density.
-const PITCH_Y: f32 = 59.333;
+/// Vertical distance between bars, default density (Desktop 2.161.732.0; 59.33 on 2.159).
+const PITCH_Y: f32 = 62.0;
 /// Left edge of the root bar.
 const ORIGIN_X: f32 = 24.3;
+/// How far 2.161.732.0 draws the level headers below 2.159's places (their texts, rule, cross
+/// and lightbulb).
+const HEADER_DY: f32 = 9.8;
 /// Height of the level header band.
-const HEADER_H: f32 = 56.4;
-/// The bars are centred on `(h + CENTRE_SHIFT) / 2`.
-const CENTRE_SHIFT: f32 = 22.33;
-/// The bar area: the body height less this.
-const RESERVED_H: f32 = 104.0;
-/// A shorter body is laid out as if it were this high (clipped below).
-const MIN_LAYOUT_H: f32 = 319.0;
-/// A long level with no selected member ends its window this many members before its last.
+const HEADER_H: f32 = 56.4 + HEADER_DY;
+/// The bars are centred on `(h + CENTRE_SHIFT) / 2` (Desktop 2.161.732.0, D01–D33; 22.33 on
+/// 2.159).
+const CENTRE_SHIFT: f32 = 16.2;
+/// The bar area: the body height less this (2.161.732.0: between 118 and 132 by the bars that
+/// fit at 300 to 700 px; 104 on 2.159).
+const RESERVED_H: f32 = 125.0;
+/// A shorter body is laid out as if it were this high (clipped below; 319 on 2.159).
+const MIN_LAYOUT_H: f32 = 341.0;
+/// A long level with no selected member ends its window at this member, or this many members
+/// before its last when that comes first (2.161.732.0: levels of 5, 14, 15, 28 and 42 members).
+const UNSELECTED_END: usize = 10;
 const UNSELECTED_TAIL: usize = 4;
+/// Where a level's scroll arrows sit: above its first bar's centre and below its last's
+/// (2.161.732.0; 57 below on 2.159).
+const ARROW_UP: f32 = 27.0;
+const ARROW_DOWN: f32 = 60.0;
 /// Most levels and bars drawn.
 const MAX_LEVELS: usize = 16;
 const MAX_BARS: usize = 100;
@@ -54,6 +65,9 @@ pub struct NodeBox {
     pub y: f32,
     /// Filled length of the bar.
     pub bar: f32,
+    /// Where the filled part starts, from the bar's left edge: half the bar in a level holding a
+    /// negative value, whose zero sits in the middle (Desktop 2.161.732.0).
+    pub from: f32,
     pub on_path: bool,
 }
 
@@ -79,6 +93,9 @@ pub struct Layout {
     /// Top and bottom bar centres.
     pub top: f32,
     pub bottom: f32,
+    /// Where a level's up and down scroll arrows are centred.
+    pub arrow_up: f32,
+    pub arrow_down: f32,
     /// Horizontal distance between levels.
     pub pitch_x: f32,
     /// Levels scrolled out on the left (the reader's `shift`).
@@ -125,7 +142,27 @@ pub fn layout(d: &Value, w: f32, h: f32) -> Layout {
     let span = (bars.saturating_sub(1)) as f32 * py;
     let (top, bottom) = (centre - span / 2.0, centre + span / 2.0);
     let scaling = sk(get(get(d, "options"), "dataBars"), "dataBarScalingType").to_string();
+    // `dataBars.axisStart` / `axisEnd`: a bar is filled from the start to the end of that range
+    let (axis_lo, axis_hi) = (
+        fin(opt(d, "dataBars", "axisStart")),
+        fin(opt(d, "dataBars", "axisEnd")),
+    );
     let root = fin(get(d, "root"));
+    // a bar runs from zero, kept inside the range, to its value, kept inside too (Desktop
+    // 2.161.732.0: from -5000 to 15000 a bar starts at a quarter of the bar): (start, length)
+    let ranged = |v: f64, base: Option<f64>| -> Option<(f32, f32)> {
+        if axis_lo.is_none() && axis_hi.is_none() {
+            return None;
+        }
+        let lo = axis_lo.unwrap_or(0.0);
+        let hi = axis_hi.or(base).unwrap_or(lo);
+        if hi <= lo {
+            return Some((0.0, 0.0));
+        }
+        let at = |x: f64| ((x.clamp(lo, hi) - lo) / (hi - lo)) as f32 * bar_w;
+        let (a, b) = (at(0.0), at(v));
+        Some((a.min(b), (b - a).abs()))
+    };
     // the reader's horizontal scroll: at least the last level stays in view
     let shown = arr(get(d, "levels")).len().min(MAX_LEVELS);
     let shift = get(d, "shift")
@@ -140,11 +177,11 @@ pub fn layout(d: &Value, w: f32, h: f32) -> Layout {
         nodes: vec![NodeBox {
             index: 0,
             y: centre,
-            bar: if root.is_some_and(|r| r != 0.0) {
-                bar_w
-            } else {
-                0.0
+            bar: match root {
+                Some(r) => ranged(r, Some(r.abs())).map_or(if r != 0.0 { bar_w } else { 0.0 }, |b| b.1),
+                None => 0.0,
             },
+            from: root.and_then(|r| ranged(r, Some(r.abs()))).map_or(0.0, |b| b.0),
             on_path: true,
         }],
         up: false,
@@ -164,13 +201,17 @@ pub fn layout(d: &Value, w: f32, h: f32) -> Layout {
             .and_then(|s| usize::try_from(s).ok())
             .filter(|s| *s < total);
         // the reader's scroll position; else the selected member in the middle of the bars
-        // shown, and without one, the window ends four members before the last (Desktop 2.159,
-        // D08, D15-D17, D19, D20, D22)
+        // shown, and without one, the window ends at the tenth member, or four members before
+        // the last when that comes first (Desktop 2.161.732.0, D29-D32 with 15 to 42 members;
+        // 14 members end at both, 2.159 D08, D15-D17, D19, D20, D22)
         let scrolled = get(l, "start").as_u64().and_then(|s| usize::try_from(s).ok());
         let start = match (scrolled, sel) {
             (Some(s), _) => s,
             (None, Some(s)) => s.saturating_sub(n / 2),
-            (None, None) => total.saturating_sub(n).saturating_sub(UNSELECTED_TAIL),
+            (None, None) => total
+                .saturating_sub(UNSELECTED_TAIL)
+                .min(UNSELECTED_END)
+                .saturating_sub(n),
         }
         .min(total - n);
         // centred on the parent, kept inside the bar area
@@ -178,22 +219,40 @@ pub fn layout(d: &Value, w: f32, h: f32) -> Layout {
             .min(bottom - (n - 1) as f32 * py)
             .max(top);
         let max = vals.iter().flatten().fold(0.0f64, |m, x| m.max(x.abs()));
+        // a level holding a negative value grows its bars both ways from the middle (Desktop
+        // 2.161.732.0: the largest absolute value fills half the bar)
+        let half = vals.iter().flatten().any(|x| *x < 0.0);
+        let room = if half { bar_w / 2.0 } else { bar_w };
         let top_v = root.map(f64::abs);
         let x = x0 + (li + 1) as f32 * px;
         let nodes = (start..start + n)
             .enumerate()
             .map(|(k, i)| {
-                let v = vals.get(i).copied().flatten().unwrap_or(0.0).abs();
+                let signed = vals.get(i).copied().flatten().unwrap_or(0.0);
+                let v = signed.abs();
                 let base = match scaling.as_str() {
                     "parentNode" => parent_v.map(f64::abs),
                     "topNode" => top_v,
                     _ => Some(max),
                 };
-                let f = base.filter(|b| *b > 0.0).map_or(0.0, |b| (v / b).min(1.0));
+                let (bar, from) = match ranged(signed, base) {
+                    Some((from, bar)) => (bar, from),
+                    None => {
+                        let f = base.filter(|b| *b > 0.0).map_or(0.0, |b| (v / b).min(1.0));
+                        let bar = room * f as f32;
+                        let from = match (half, signed < 0.0) {
+                            (false, _) => 0.0,
+                            (true, false) => room,
+                            (true, true) => room - bar,
+                        };
+                        (bar, from)
+                    }
+                };
                 NodeBox {
                     index: i,
                     y: first + k as f32 * py,
-                    bar: bar_w * f as f32,
+                    bar,
+                    from,
                     on_path: sel == Some(i),
                 }
             })
@@ -230,6 +289,8 @@ pub fn layout(d: &Value, w: f32, h: f32) -> Layout {
         pitch_y: py,
         top,
         bottom,
+        arrow_up: top - ARROW_UP,
+        arrow_down: bottom + ARROW_DOWN,
         pitch_x: px,
         shift,
         left: shift > 0,
@@ -386,7 +447,8 @@ pub fn decomp_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
     let bar_c = color_opt(d, "dataBars", "dataBarColor")
         .or_else(|| color_opt(d, "dataBars", "positiveBarColor"))
         .unwrap_or_else(|| ctx.color(0));
-    let neg_c = color_opt(d, "dataBars", "negativeBarColor").unwrap_or(bar_c);
+    // negative bars: the theme's second data colour unless set (#12239E, Desktop 2.161.732.0)
+    let neg_c = color_opt(d, "dataBars", "negativeBarColor").unwrap_or_else(|| ctx.color(1));
     let bg_c = color_opt(d, "dataBars", "dataBarBackgroundColor").unwrap_or(BAR_BG);
     let link_c = color_opt(d, "tree", "connectorDefaultColor").unwrap_or(LINK_DEFAULT);
     let round = sk(get(get(d, "options"), "tree"), "connectorType") == "round";
@@ -430,6 +492,12 @@ pub fn decomp_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
         .filter_map(|l| get(l, "column").as_u64().and_then(|c| usize::try_from(c).ok()))
         .collect();
     let free: Vec<usize> = explain.iter().copied().filter(|c| !used.contains(c)).collect();
+    let tips: Vec<usize> = arr(get(v, "fields"))
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| sk(f, "role").eq_ignore_ascii_case("Tooltips"))
+        .map(|(i, _)| i)
+        .collect();
     let (lab_f, lab_c) = font_of(ctx, d, "categoryLabels", "categoryLabel", 12.0, 400);
     let (val_f, val_c) = font_of(ctx, d, "dataLabels", "dataLabel", 12.0, 400);
     let selected: Vec<Point> = ctx.ix.scope.borrow().selected.clone();
@@ -521,15 +589,17 @@ pub fn decomp_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
             }
             match (highlights, li > 0) {
                 (Some(_), true) => {
-                    cv.rect(x, y0, nb.bar, BAR_H, fill, hits::DIM);
+                    cv.rect(x + nb.from, y0, nb.bar, BAR_H, fill, hits::DIM);
                     if let (Some(h), Some(full)) = (hl_of(row), value)
                         && full != 0.0
                     {
                         let f = clampf((h / full) as f32, 0.0, 1.0);
-                        cv.rect(x, y0, nb.bar * f, BAR_H, fill, 1.0);
+                        // the highlighted part starts at zero, on either side of it
+                        let at = if full < 0.0 { nb.bar * (1.0 - f) } else { 0.0 };
+                        cv.rect(x + nb.from + at, y0, nb.bar * f, BAR_H, fill, 1.0);
                     }
                 }
-                _ => cv.rect(x, y0, nb.bar, BAR_H, fill, alpha),
+                _ => cv.rect(x + nb.from, y0, nb.bar, BAR_H, fill, alpha),
             }
             let weight = if nb.on_path { 700 } else { lab_f.weight };
             let lf = lab_f.clone().weight(weight);
@@ -561,10 +631,19 @@ pub fn decomp_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
                         ctrl: false,
                     }
                 };
-                let tip = vec![
+                let mut tip = vec![
                     (ccol.map_or_else(String::new, |c| c.name.clone()), label.clone()),
                     (mcol.map_or_else(String::new, |c| c.name.clone()), vt.clone()),
                 ];
+                // then the tooltip fields, as the member's row holds them (Desktop 2.161.732.0)
+                for &t in &tips {
+                    let (Some(c), Some(x)) = (ds.cols.get(t), ds.rows.get(row).and_then(|r| r.get(t))) else {
+                        continue;
+                    };
+                    if !x.is_null() {
+                        tip.push((c.name.clone(), hits::cell(x, c, ctx)));
+                    }
+                }
                 cv.hit(ctx.ix.hit(
                     HitShape::Rect {
                         x,
@@ -609,7 +688,7 @@ pub fn decomp_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
         // or after this one
         let cx = lb.x + lay.bar_w / 2.0 - 2.0;
         let n = lb.nodes.len().max(1);
-        for (on, up, y) in [(lb.up, true, lay.top - 27.0), (lb.down, false, lay.bottom + 57.0)] {
+        for (on, up, y) in [(lb.up, true, lay.arrow_up), (lb.down, false, lay.arrow_down)] {
             if !on {
                 continue;
             }
@@ -655,19 +734,19 @@ pub fn decomp_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
                     .anchor(Anchor::Start)
                     .base(Base::Central),
                 lb.x,
-                19.9,
+                19.9 + HEADER_DY,
             );
-            cv.rect(lb.x, 29.1, lay.bar_w, 1.95, accent, 1.0);
+            cv.rect(lb.x, 29.1 + HEADER_DY, lay.bar_w, 1.95, accent, 1.0);
             cv.text(
                 ctx.fonts,
                 &Text::new("\u{d7}", Font::new(&ctx.font, 20.0), ctx.fg2)
                     .anchor(Anchor::Middle)
                     .base(Base::Central),
                 lb.x + lay.bar_w - 6.5,
-                18.5,
+                18.5 + HEADER_DY,
             );
             if !sk(l, "ai").is_empty() {
-                bulb(cv, lb.x - 11.0, 20.5, accent);
+                bulb(cv, lb.x - 11.0, 20.5 + HEADER_DY, accent);
             }
             // the selected member, under the header of a level with another one below
             if subtitles
@@ -692,7 +771,7 @@ pub fn decomp_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
                         .anchor(Anchor::Start)
                         .base(Base::Central),
                     lb.x,
-                    41.8,
+                    41.8 + HEADER_DY,
                 );
             }
             if ctx.ix.on() && shown(lb.x + lay.bar_w - 14.0, 15.0) {
@@ -704,7 +783,7 @@ pub fn decomp_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
                 cv.hit(ctx.ix.hit(
                     HitShape::Rect {
                         x: lb.x + lay.bar_w - 14.0,
-                        y: 6.0,
+                        y: 6.0 + HEADER_DY,
                         w: 15.0,
                         h: 26.0,
                     },
@@ -797,7 +876,8 @@ mod tests {
 
     #[test]
     fn layout_matches_desktop_geometry() {
-        // D03 of the oracle: South (4th of 5) selected; 4 bars fit in a 390 px body
+        // D03 of the oracle (Desktop 2.161.732.0): South (4th of 5) selected; 4 bars fit in a
+        // 390 px body
         let regions = json!([
             ["East", 1.0],
             ["North", 2.0],
@@ -813,21 +893,21 @@ mod tests {
         let l = layout(&d, 990.0, 390.0);
         assert_eq!(l.bars, 4);
         let root = &l.levels[0];
-        assert!((root.nodes[0].y - 206.17).abs() < 0.1);
+        assert!((root.nodes[0].y - 203.1).abs() < 0.1);
         let l1 = &l.levels[1];
         assert_eq!((l1.start, l1.up, l1.down), (1, true, false));
-        assert!((l1.nodes[0].y - 117.17).abs() < 0.1 && (l1.x - 204.3).abs() < 0.1);
+        assert!((l1.nodes[0].y - 110.1).abs() < 0.1 && (l1.x - 204.3).abs() < 0.1);
         // children centred on their parent, kept inside the bar area
         let l2 = &l.levels[2];
-        assert!((l2.nodes[2].y - 295.17).abs() < 0.1, "{:?}", l2.nodes);
+        assert!((l2.nodes[2].y - 296.1).abs() < 0.1, "{:?}", l2.nodes);
         // dense and sparse pitches
         let dense = layout(
             &tree(json!([]), json!({"tree": {"density": "dense"}})),
             990.0,
             390.0,
         );
-        assert_eq!(dense.bars, 6);
-        assert!((dense.pitch_y - 47.47).abs() < 0.05);
+        assert_eq!(dense.bars, 5);
+        assert!((dense.pitch_y - 49.6).abs() < 0.05);
     }
 
     #[test]

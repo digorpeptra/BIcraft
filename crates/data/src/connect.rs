@@ -109,6 +109,30 @@ pub trait Source {
     fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError>;
     /// The columns of the table at `path` (for folding decisions), in table order.
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError>;
+    /// The columns of the table at `path` that hold the source's structured values and that a
+    /// model load leaves out without reading them: OData's navigation, complex, collection and
+    /// duration properties, which BIcraft's OData reader gave no column before it read them
+    /// (G69). A query that expands such a column, or builds a column from it, loads that column.
+    /// By default, none.
+    fn structured(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        let _ = path;
+        Ok(Vec::new())
+    }
+    /// The columns of the table at `path` whose values are durations ([`RemoteValue::Duration`])
+    /// though their [`RemoteType`] is [`RemoteType::Any`]: the evaluator types them `duration`,
+    /// so a model load stores them as Power Query loads a duration (a decimal number of days).
+    /// By default, none.
+    fn durations(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        let _ = path;
+        Ok(Vec::new())
+    }
+    /// The `Data` of the child `entry` of the node at `parent` when it is neither a table nor a
+    /// navigation table: a value or a function the connector gives without a request (an OData
+    /// singleton, read when used, or function import). By default, none.
+    fn item(&mut self, parent: &[String], entry: &NavEntry) -> Result<Option<NavData>, ConnectError> {
+        let _ = (parent, entry);
+        Ok(None)
+    }
     /// Runs a query; at most `max_rows` rows (more is [`ConnectErrorKind::Limit`]).
     fn fetch(&mut self, query: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError>;
     /// [`Source::fetch`] handing the rows to `chunk` in chunks of consecutive rows as they
@@ -139,6 +163,20 @@ pub trait Source {
     fn folds_sort(&self) -> bool {
         false
     }
+    /// Whether the source accepts `pred`, a `Table.SelectRows` the evaluator could fold over its
+    /// comparable columns, as one more [`RemoteQuery::filter`]; false keeps the step in the
+    /// evaluator, which then filters the rows once read (a service that filters on some
+    /// properties only, as the Intune Data Warehouse).
+    fn folds_filter(&self, pred: &Pred) -> bool {
+        let _ = pred;
+        true
+    }
+    /// Whether a filter may compare a `datetime` or `datetimezone` column with a
+    /// [`Literal::DateTime`] (the evaluator builds one only then, before asking
+    /// [`Source::folds_filter`]).
+    fn folds_datetime(&self) -> bool {
+        false
+    }
     /// Whether [`RemoteQuery::group`] may be set (the evaluator folds `Table.Group` only then).
     fn folds_group(&self) -> bool {
         false
@@ -162,6 +200,17 @@ pub trait Source {
     /// Whether [`RemoteQuery::joins`] may be set: the evaluator folds a left outer join of two
     /// tables of the same connector call (same function, same arguments) only then.
     fn folds_join(&self) -> bool {
+        false
+    }
+    /// Whether a join key may be an upper-cased text ([`JoinKey::upper`], written with the
+    /// dialect's `UPPER` and `RTRIM`: `crate::sql_text::Dialect::upper`), for a caller that
+    /// stores text as a model does ([`crate::SourceOptions::stored_text`]).
+    fn folds_upper_key(&self) -> bool {
+        false
+    }
+    /// Whether [`RemoteQuery::union`] may be set: the evaluator folds a `Table.Combine` of
+    /// tables of the same connector call (same function, same arguments) only then.
+    fn folds_union(&self) -> bool {
         false
     }
     /// Whether the connector call itself is a table (a native query, `Sql.Database(…, [Query =
@@ -220,6 +269,46 @@ pub trait Source {
             "this source has no cubes",
         ))
     }
+    /// The fields of the cube at `path` ([`Source::folds_cube`]) a Navigator lets the user pick
+    /// from: its dimensions, their hierarchies and levels, and its measures. `Ok(None)`: this
+    /// source does not list them.
+    fn cube_fields(&mut self, path: &[String]) -> Result<Option<CubeFields>, ConnectError> {
+        let _ = path;
+        Ok(None)
+    }
+}
+
+/// What a cube holds ([`Source::cube_fields`]), each name the unique name a [`CubeColumn`] takes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CubeFields {
+    pub dimensions: Vec<CubeDimension>,
+    pub measures: Vec<CubeMeasure>,
+}
+
+/// A dimension of a cube: its unique name (`[Customer]`), caption and hierarchies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CubeDimension {
+    pub name: String,
+    pub caption: String,
+    pub hierarchies: Vec<CubeHierarchy>,
+}
+
+/// A hierarchy of a dimension: its unique name, caption and levels, from the top.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CubeHierarchy {
+    pub name: String,
+    pub caption: String,
+    /// Each level's unique name (`[Customer].[City].[City]`) and caption.
+    pub levels: Vec<(String, String)>,
+}
+
+/// A measure of a cube: its unique name (`[Measures].[Amount]`), caption and display folder
+/// (empty: none; `\` separates nested folders).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CubeMeasure {
+    pub name: String,
+    pub caption: String,
+    pub folder: String,
 }
 
 /// A column of a cube's view ([`Source::fetch_cube`]).
@@ -364,6 +453,12 @@ pub enum Arg {
     Number(f64),
     /// A duration, in milliseconds.
     Duration(i64),
+    /// A date: year, month 1 to 12, day 1 to 31.
+    Date {
+        year: i32,
+        month: u8,
+        day: u8,
+    },
     Text(String),
     /// The bytes of a binary value (a request body).
     Binary(Vec<u8>),
@@ -418,6 +513,41 @@ pub struct NavEntry {
     /// More text columns of the navigation table, between `Data` and `Kind` (`Schema` and `Item`
     /// for SQL Server), in order; the entries of one listing name the same fields.
     pub fields: Vec<(String, String)>,
+}
+
+/// The `Data` of a navigation entry that is neither a table nor a navigation table
+/// ([`Source::item`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum NavData {
+    /// A value (a record read when used: an OData singleton).
+    Value(RemoteValue),
+    /// A function that asks the source when called (an OData function import).
+    Function(Lazy<dyn RemoteFunction>),
+}
+
+/// A parameter of a [`RemoteFunction`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnParam {
+    pub name: String,
+    /// Its M type: [`RemoteType::Any`] when the source takes no value BIcraft sends for it (the
+    /// call then refuses any value but null).
+    pub ty: RemoteType,
+    /// Null is accepted.
+    pub nullable: bool,
+    /// It may be left out (null is then sent for it, or nothing).
+    pub optional: bool,
+}
+
+/// A function of a source's navigation table (an OData function import).
+pub trait RemoteFunction: Send + Sync + fmt::Debug {
+    /// Its parameters, in order.
+    fn params(&self) -> Vec<FnParam>;
+    /// The M type of what it returns ([`RemoteType::Any`]: a list or another value).
+    fn returns(&self) -> RemoteType;
+    /// One call with `args` (one per parameter given, in order, each conforming to its
+    /// parameter's type or null): a table at most `max_rows` rows long when read, a list of at
+    /// most `max_rows` values, a record or a single value.
+    fn call(&self, args: &[Arg], max_rows: usize) -> Result<RemoteValue, ConnectError>;
 }
 
 /// The M type a connector gives a column (before any `Table.TransformColumnTypes`).
@@ -515,8 +645,20 @@ pub enum RemoteValue {
     Rows(Lazy<dyn LazyRows>),
     /// A record (field names and values, in order).
     Record(Vec<(String, RemoteValue)>),
+    /// A record read only when it is used (the entity an OData navigation property points to).
+    Entity(Lazy<dyn LazyRecord>),
     /// A list of values (a JSON array of a document).
     List(Vec<RemoteValue>),
+    /// A duration, in milliseconds (an OData `Edm.Duration`).
+    Duration {
+        millis: i64,
+    },
+}
+
+/// The fields behind a [`RemoteValue::Entity`], read the first time the value is used; `None`
+/// when there is no such record (the value is then null).
+pub trait LazyRecord: Send + Sync + fmt::Debug {
+    fn record(&self) -> Result<Option<Vec<(String, RemoteValue)>>, ConnectError>;
 }
 
 /// The bytes behind a [`RemoteValue::Content`], read the first time the value is used.
@@ -622,6 +764,28 @@ pub enum Literal {
         month: u8,
         day: u8,
     },
+    /// A `datetime` (`offset_minutes` `None`) or a `datetimezone` (its offset from UTC), to the
+    /// millisecond; built only for a source that compares them as M does
+    /// ([`Source::folds_datetime`]). Two `datetimezone` values compare by their UTC instant.
+    DateTime {
+        year: i32,
+        month: u8,
+        day: u8,
+        /// Milliseconds since midnight (local time for a `datetimezone`).
+        millis: u32,
+        offset_minutes: Option<i16>,
+    },
+}
+
+/// The error of a connector that writes no [`Literal::DateTime`] (the evaluator builds one only
+/// for a source whose [`Source::folds_datetime`] is true).
+pub const NO_DATETIME_LITERAL: &str = "a datetime comparison is not folded into this source";
+
+impl Literal {
+    /// Whether this is a [`Literal::DateTime`].
+    pub fn is_datetime(&self) -> bool {
+        matches!(self, Literal::DateTime { .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -725,6 +889,38 @@ impl Pred {
                             day: d,
                         },
                     ) => (year, month, day).cmp(&(y, m, d)),
+                    (
+                        RemoteValue::DateTime {
+                            year,
+                            month,
+                            day,
+                            millis,
+                        },
+                        Literal::DateTime {
+                            year: y,
+                            month: m,
+                            day: d,
+                            millis: ms,
+                            offset_minutes: None,
+                        },
+                    ) => (year, month, day, millis).cmp(&(y, m, d, ms)),
+                    (
+                        RemoteValue::DateTimeZone {
+                            year,
+                            month,
+                            day,
+                            millis,
+                            offset_minutes,
+                        },
+                        Literal::DateTime {
+                            year: y,
+                            month: m,
+                            day: d,
+                            millis: ms,
+                            offset_minutes: Some(o),
+                        },
+                    ) => utc_millis(*year, *month, *day, *millis, *offset_minutes)?
+                        .cmp(&utc_millis(*y, *m, *d, *ms, *o)?),
                     _ => return None,
                 };
                 match op {
@@ -738,6 +934,14 @@ impl Pred {
             }
         })
     }
+}
+
+/// A `datetimezone`'s UTC instant in milliseconds since 1970-01-01.
+fn utc_millis(year: i32, month: u8, day: u8, millis: u32, offset_minutes: i16) -> Option<i64> {
+    let days = crate::value::days_from_civil(i64::from(year), i64::from(month), i64::from(day));
+    days.checked_mul(86_400_000)?
+        .checked_add(i64::from(millis))?
+        .checked_sub(i64::from(offset_minutes).checked_mul(60_000)?)
 }
 
 /// A key of a folded `Table.Sort`: a column and whether it sorts descending. Nulls come first
@@ -761,6 +965,11 @@ pub struct SortKey {
 /// With `joins` (set only when [`Source::folds_join`], and then with no `sort` and no `limit`),
 /// each join adds columns to the rows of `table` before `filter` and `group` apply, which may
 /// then name the added columns; `columns` still lists the columns of `table` the rows keep.
+///
+/// With `union` (set only when [`Source::folds_union`], two branches or more), the rows of
+/// `table` are those of every branch one after the other, duplicates kept (`UNION ALL`) and in
+/// no order, before anything else applies: each branch's columns have the names and
+/// [`RemoteColumn`]s (types and comparisons) of `table`'s, which is the first branch's table.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RemoteQuery {
     pub table: Vec<String>,
@@ -770,17 +979,29 @@ pub struct RemoteQuery {
     pub limit: Option<u64>,
     pub group: Option<Grouping>,
     pub joins: Vec<Join>,
+    pub union: Vec<Branch>,
+}
+
+/// One part of a [`RemoteQuery::union`], in **M semantics** an item of `Table.Combine` whose
+/// items all have the same columns: the rows of `table` where every `filter` holds, with
+/// `columns` in that order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Branch {
+    pub table: Vec<String>,
+    pub columns: Vec<String>,
+    pub filter: Vec<Pred>,
 }
 
 impl RemoteQuery {
     /// The columns the keys and row expressions of [`RemoteQuery::group`] may read: none
-    /// without a grouping; else the columns of `table`, then each join's added columns under
-    /// their new names, as `source` gives them ([`Source::columns`]).
+    /// without a grouping; else the columns of `table` (those of a union's branches,
+    /// [`RemoteQuery::own_columns`]), then each join's added columns under their new names, as
+    /// `source` gives them ([`Source::columns`]).
     pub fn row_columns(&self, source: &mut dyn Source) -> Result<Vec<RemoteColumn>, ConnectError> {
         if self.group.is_none() {
             return Ok(Vec::new());
         }
-        let mut out = source.columns(&self.table)?;
+        let mut out = self.own_columns(source.columns(&self.table)?);
         for j in &self.joins {
             let cols = source.columns(&j.table)?;
             for (c, n) in &j.columns {
@@ -792,6 +1013,19 @@ impl RemoteQuery {
             }
         }
         Ok(out)
+    }
+
+    /// The columns of the rows before the joins, given `table`'s (`all`): `all`, or with a
+    /// [`RemoteQuery::union`], those its branches return, in their order.
+    pub fn own_columns(&self, all: Vec<RemoteColumn>) -> Vec<RemoteColumn> {
+        match self.union.first() {
+            None => all,
+            Some(b) => b
+                .columns
+                .iter()
+                .filter_map(|n| all.iter().find(|c| c.name == *n).cloned())
+                .collect(),
+        }
     }
 }
 
@@ -818,6 +1052,25 @@ pub struct JoinKey {
     pub left: String,
     pub right: String,
     pub alias: String,
+    /// The explicit binary collation both keys are compared under (`left COLLATE c = alias
+    /// COLLATE c`): text keys of which one has a [`RemoteColumn::binary_collation`], joined for
+    /// a caller that stores text as a model does ([`crate::SourceOptions::stored_text`]).
+    pub collation: Option<&'static str>,
+    /// Both keys compared by their upper-cased texts (`UPPER(left) = UPPER(right)`, under
+    /// `collation` when set), each computed by a `Table.AddColumn` of `Text.Upper`
+    /// ([`UpperKey`]); set only where the source folds such keys ([`Source::folds_upper_key`]).
+    pub upper: Option<UpperKey>,
+}
+
+/// A text join key computed from a text column, in **M semantics** `Text.Upper([column])`, or
+/// `Text.Upper(Text.TrimEnd([column], " "))` with `trim_end` (`UPPER(RTRIM(column))`). The
+/// source's upper-casing agrees with M's on ASCII letters; on other characters it depends on the
+/// source and its collation, so the evaluator folds such a key only for a caller that stores
+/// text as a model does ([`crate::SourceOptions::stored_text`]), which checks the keys' values
+/// first (DirectQuery evaluation: ASCII values only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpperKey {
+    pub trim_end: bool,
 }
 
 /// A folded `Table.Group` (global groups, no comparer): the rows grouped by the values of

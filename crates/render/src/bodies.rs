@@ -30,6 +30,16 @@ fn line_text(
 
 // --- cards -----------------------------------------------------------------------------------
 
+/// The new card under Fluent 2, as Power BI Desktop 2.161.732.0 drew it (docs/render.md "Third
+/// reading"): a 16 px label over a 28 px semibold value, inset 17 px in tiles 8 px apart, each
+/// framed with 8 px corners and a 1 px #E6E6E6 outline.
+const FLUENT2_CARD_LABEL_PX: f32 = 16.0;
+const FLUENT2_CARD_VALUE_PX: f32 = 28.0;
+const FLUENT2_TILE_INSET: f32 = 17.0;
+const FLUENT2_TILE_GAP: f32 = 8.0;
+const FLUENT2_TILE_RADIUS: f32 = 8.0;
+const FLUENT2_TILE_BORDER: Rgb = Rgb(0xE6, 0xE6, 0xE6);
+
 /// Power BI's classic card (`card`): the first measure's value over its name. The callout's
 /// display units and decimals (`labels.labelDisplayUnits` / `labelPrecision`, snapshot
 /// `format.labels`) apply as on data labels ([`crate::fmt::fmt_label`]); auto (0 or unset) with no
@@ -143,6 +153,9 @@ struct TileText<'a> {
     /// The reference labels under the value, one line each: (text, colour, weight) parts.
     refs: &'a [Vec<(String, Rgb, u16)>],
     rpx: f32,
+    /// The texts' inset from the tile's sides: 13.3 px, 17 under Fluent 2 (its 1 px outline and
+    /// 16 px padding, Desktop 2.161.732.0).
+    inset: f32,
 }
 
 /// Most reference labels a tile draws.
@@ -186,7 +199,7 @@ fn ref_lines(card: &Value, ctx: &Ctx<'_>) -> Vec<Vec<(String, Rgb, u16)>> {
 }
 
 fn card_tile(cv: &mut Canvas, ctx: &Ctx<'_>, t: &TileText<'_>, x: f32, y: f32, w: f32, h: f32) {
-    let inner = (w - 26.6).max(4.0);
+    let inner = (w - 2.0 * t.inset).max(4.0);
     // Desktop truncates a long value with an ellipsis, at its size
     let face = |fam: &str, px: f32| {
         if fam.is_empty() {
@@ -224,8 +237,8 @@ fn card_tile(cv: &mut Canvas, ctx: &Ctx<'_>, t: &TileText<'_>, x: f32, y: f32, w
     let (lb, vb) = if t.label_below { (b2, b1) } else { (b1, b2) };
     let place = |align: &str| match align {
         "center" => (x + w / 2.0, Anchor::Middle),
-        "right" => (x + w - 13.3, Anchor::End),
-        _ => (x + 13.3, Anchor::Start),
+        "right" => (x + w - t.inset, Anchor::End),
+        _ => (x + t.inset, Anchor::Start),
     };
     if t.show_label {
         let lf = face(t.lfamily, lpx);
@@ -261,8 +274,8 @@ fn card_tile(cv: &mut Canvas, ctx: &Ctx<'_>, t: &TileText<'_>, x: f32, y: f32, w
         let total = widths.iter().sum::<f32>() + space * line.len().saturating_sub(1) as f32;
         let mut px = match t.valign {
             "center" => x + (w - total) / 2.0,
-            "right" => x + w - 13.3 - total,
-            _ => x + 13.3,
+            "right" => x + w - t.inset - total,
+            _ => x + t.inset,
         };
         for ((s, c, wt), pw) in line.iter().zip(&widths) {
             let f = font(ctx, t.rpx).weight(*wt);
@@ -303,8 +316,11 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     }
     let ci = (0..cols.len()).find(|i| !vi.contains(i) && cols.get(*i).is_some_and(|c| c.rc == Rc::Cat));
     let pt = |v: &Value, d: f32| fin(get(v, "font_size")).map_or(d, |s| clampf(s as f32, 5.0, 120.0) * PT);
+    let fluent2 = crate::charts::fluent2_bars(ctx);
     let (dl, dv) = if ctx.classic {
         (24.0, 24.0)
+    } else if fluent2 {
+        (FLUENT2_CARD_LABEL_PX, FLUENT2_CARD_VALUE_PX)
     } else {
         (16.0, 28.0 * PT)
     };
@@ -333,11 +349,11 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
             value,
             lpx: pt(lo, dl),
             vpx: pt(vo, dv),
-            lcolor: Rgb::from_value(get(lo, "color")).unwrap_or(ctx.classic_ink(
-                ctx.classes.category(),
-                Rgb(0x66, 0x66, 0x66),
-                ctx.muted,
-            )),
+            lcolor: Rgb::from_value(get(lo, "color")).unwrap_or(if fluent2 {
+                ctx.fluent2_secondary()
+            } else {
+                ctx.classic_ink(ctx.classes.category(), Rgb(0x66, 0x66, 0x66), ctx.muted)
+            }),
             vcolor: Rgb::from_value(get(vo, "color")).unwrap_or(ctx.fg),
             vweight: if get(vo, "bold").as_bool() == Some(false) {
                 400
@@ -355,6 +371,7 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
             valign: sk(vo, "alignment"),
             refs: &refs,
             rpx,
+            inset: if fluent2 { FLUENT2_TILE_INSET } else { 13.3 },
         };
         card_tile(cv, ctx, &t, x, y, w, h);
     };
@@ -481,8 +498,12 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     let empty = Vec::new();
     let r = rows.first().unwrap_or(&empty);
     let n = vi.len();
-    let gap = 8.7;
-    let o = fin(get(lay, "orientation")).map(|x| x.round() as i64);
+    let gap = if fluent2 { FLUENT2_TILE_GAP } else { 8.7 };
+    let o = fin(get(lay, "orientation"))
+        .map(|x| x.round() as i64)
+        // Fluent 2: the tiles in a row whatever the visual's shape (three tiles side by side
+        // in a 300 × 400 card, Desktop 2.161.732.0)
+        .or(fluent2.then_some(1));
     let (wf, hf) = (b.w.max(1.0), b.h.max(1.0));
     let row_aspect = ((wf - gap * (n - 1) as f32) / n as f32).max(1.0) / hf;
     let col_aspect = wf / ((hf - gap * (n - 1) as f32) / n as f32).max(1.0);
@@ -510,17 +531,25 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     };
     let tw = (b.w - gap * ncol.saturating_sub(1) as f32) / ncol as f32;
     let th = (b.h - gap * nrow.saturating_sub(1) as f32) / nrow as f32;
+    // Fluent 2 tiles take whole pixels (194 px each for three in 600 px)
+    let tw = if fluent2 { tw.floor().max(1.0) } else { tw };
     // the tile's outline (`outline`: show, colour, weight, transparency) and fill
-    // (`fillCustom`): by default a light outline over the page colour
+    // (`fillCustom`): by default a light outline over the page colour; under Fluent 2 each tile
+    // is framed as a visual is (#E6E6E6, 8 px corners) and the visual has no frame
     let (ol, fl) = (get(card, "outline"), get(card, "fill"));
     let opacity = |v: &Value| 1.0 - clampf(nk(v, "transparency", 0.0) as f32 / 100.0, 0.0, 1.0);
     let border = (get(ol, "show").as_bool() != Some(false)).then(|| {
         (
-            Rgb::from_value(get(ol, "color")).unwrap_or(ctx.fg.mix(ctx.bg, 0.7)),
+            Rgb::from_value(get(ol, "color")).unwrap_or(if fluent2 {
+                FLUENT2_TILE_BORDER
+            } else {
+                ctx.fg.mix(ctx.bg, 0.7)
+            }),
             opacity(ol),
             clampf(nk(ol, "width", 1.0) as f32, 0.0, 20.0),
         )
     });
+    let radius = if fluent2 { FLUENT2_TILE_RADIUS } else { 0.0 };
     let fill = (get(fl, "show").as_bool() != Some(false))
         .then(|| (Rgb::from_value(get(fl, "color")).unwrap_or(ctx.bg), opacity(fl)));
     for (k, i) in vi.iter().enumerate() {
@@ -533,7 +562,7 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
             y + ow / 2.0,
             tw - ow,
             th - ow,
-            0.0,
+            radius,
             fill,
             // a transparent outline drawn as its colour toward the page's
             border
@@ -554,8 +583,12 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
 }
 
 /// Multi-row card, Desktop's defaults: card title 13 pt, values 10 pt in equal columns, labels
-/// 9 pt under them, a grey bar on the left of each card, a scroll thumb when cards overflow.
+/// 9 pt under them, a grey bar on the left of each card, a scroll thumb when cards overflow,
+/// the cards from the one the reader scrolled to (`RenderOptions::scroll`, #35).
 pub fn multi_row_body(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
+    if crate::charts::fluent2_bars(ctx) {
+        return multi_row_fluent2(cv, ds, b, ctx);
+    }
     let cols: Vec<_> = ds.cols.iter().take(8).collect();
     let rows = &ds.rows;
     let is_n: Vec<bool> = cols
@@ -580,7 +613,37 @@ pub fn multi_row_body(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
     let bar_c = ctx.fg.mix(ctx.bg, 0.6);
     let overflow = total - 30.0 > b.h;
     let w_text = if overflow { b.w - 10.0 } else { b.w };
-    for (n, r) in rows.iter().take(200).enumerate() {
+    // the reader's scroll position: the cards that fit whole, from the first one scrolled to
+    let cards = rows.len().min(200);
+    let whole = ((b.h / card_h).floor() as usize).clamp(1, cards.max(1));
+    let skip = if overflow {
+        crate::hits::ScrollView::first_of(ctx.scrolled_to(), cards, whole)
+    } else {
+        0
+    };
+    let thumb = (overflow && total > 0.0).then(|| {
+        let h = (b.h / total * b.h).clamp(20.0, b.h);
+        (
+            1.7 + crate::hits::ScrollView::thumb_at(b.h - 1.7, h, skip, cards, whole),
+            h,
+        )
+    });
+    if let Some(thumb) = thumb {
+        let v = crate::hits::ScrollView {
+            unit: "cards",
+            across: false,
+            second: false,
+            first: skip,
+            shown: whole,
+            count: cards,
+            all: cards,
+            step: card_h,
+            bar: (b.w - 10.0, 0.0, 10.0, b.h),
+            thumb,
+        };
+        crate::hits::scroll_view(cv, ctx, (0.0, 0.0, b.w, b.h), v);
+    }
+    for (n, r) in rows.iter().take(200).skip(skip).enumerate() {
         let c0 = first + n as f32 * card_h;
         if c0 - 20.0 > b.h {
             break;
@@ -648,13 +711,143 @@ pub fn multi_row_body(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
             cv.hit(ctx.ix.hit(shape, ctx.ix.select(&pt), tip));
         }
     }
-    if overflow && total > 0.0 {
+    if let Some((y, h)) = thumb {
+        cv.rect(b.w - 7.5, y, 5.5, h, Rgb(0x8a, 0x88, 0x86), 1.0);
+    }
+}
+
+/// The multi-row card under Fluent 2, as Power BI Desktop 2.161.732.0 drew it (docs/render.md
+/// "Third reading"): each card a 2 px #BDBDBD rule at the left, its title 16 px regular in the
+/// first data colour, then rows of items 44 px apart, each its value over its field's name in
+/// 16.8 px (the value in the foreground, the name in the secondary text colour), 12 px after the
+/// rule, the items sharing the card's width; cards 20 px apart; an 8 px #ADADAD scroll thumb at
+/// the right when they overflow; the cards from the one the reader scrolled to (#35).
+fn multi_row_fluent2(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
+    const TITLE: f32 = 16.0;
+    const ITEMS: f32 = 21.0;
+    const ROW: f32 = 44.0;
+    const LINE: f32 = 22.0;
+    const GAP: f32 = 20.0;
+    const TEXT_X: f32 = 12.0;
+    const ITEM_PAD: f32 = 20.0;
+    const PX: f32 = 16.8;
+    let cols: Vec<_> = ds.cols.iter().take(8).collect();
+    let rows = &ds.rows;
+    let ti = (0..cols.len()).find(|i| cols.get(*i).is_some_and(|c| !is_num_col(c, rows, *i)));
+    let items: Vec<usize> = (0..cols.len()).filter(|i| Some(*i) != ti).collect();
+    let per_row = items.len().clamp(1, 3);
+    let item_rows = items.len().div_ceil(per_row).max(1);
+    let head = if ti.is_some() { ITEMS } else { 0.0 };
+    let card_h = head + item_rows as f32 * ROW;
+    let pitch = card_h + GAP;
+    let n = rows.len().min(200);
+    let total = n as f32 * pitch;
+    let overflow = total - GAP > b.h;
+    let col_w = ((b.w - TEXT_X) / per_row as f32).max(1.0);
+    let (title_c, value_c, name_c) = (ctx.color(0), ctx.fg, ctx.fluent2_secondary());
+    let rule_c = Rgb(0xBD, 0xBD, 0xBD);
+    // the reader's scroll position: the cards that fit whole, from the first one scrolled to
+    let whole = (((b.h + GAP) / pitch).floor() as usize).clamp(1, n.max(1));
+    let skip = if overflow {
+        crate::hits::ScrollView::first_of(ctx.scrolled_to(), n, whole)
+    } else {
+        0
+    };
+    let thumb = (overflow && total > 0.0).then(|| {
         let h = (b.h / total * b.h).clamp(20.0, b.h);
-        cv.rect(b.w - 7.5, 1.7, 5.5, h, Rgb(0x8a, 0x88, 0x86), 1.0);
+        (crate::hits::ScrollView::thumb_at(b.h, h, skip, n, whole), h)
+    });
+    if let Some(thumb) = thumb {
+        let v = crate::hits::ScrollView {
+            unit: "cards",
+            across: false,
+            second: false,
+            first: skip,
+            shown: whole,
+            count: n,
+            all: n,
+            step: pitch,
+            bar: (b.w - 8.0, 0.0, 8.0, b.h),
+            thumb,
+        };
+        crate::hits::scroll_view(cv, ctx, (0.0, 0.0, b.w, b.h), v);
+    }
+    for (k, r) in rows.iter().take(n).skip(skip).enumerate() {
+        let top = k as f32 * pitch;
+        if top > b.h {
+            break;
+        }
+        cv.rect(0.0, top, 2.0, card_h, rule_c, 1.0);
+        if let Some(ti) = ti {
+            let t = fmt_cell(
+                r.get(ti).unwrap_or(&Value::Null),
+                cols.get(ti).map(|c| c.cf()).as_ref(),
+                &ctx.loc,
+                false,
+            );
+            let t = if t.is_empty() { ctx.blank() } else { t };
+            let f = font(ctx, TITLE);
+            let s = ctx.fonts.fit(&f, &t, b.w - TEXT_X);
+            line_text(cv, ctx, &s, f, title_c, TEXT_X, top + TITLE / 2.0, Anchor::Start);
+        }
+        for (j, i) in items.iter().enumerate() {
+            let Some(c) = cols.get(*i) else { continue };
+            let y = top + head + (j / per_row) as f32 * ROW;
+            let x = TEXT_X + (j % per_row) as f32 * col_w;
+            let room = (col_w - ITEM_PAD).max(1.0);
+            let t = fmt_cell(
+                r.get(*i).unwrap_or(&Value::Null),
+                Some(&c.cf()),
+                &ctx.loc,
+                c.fmt.is_empty(),
+            );
+            let t = if t.is_empty() { ctx.blank() } else { t };
+            let f = font(ctx, PX);
+            let v = ctx.fonts.fit(&f, &t, room);
+            line_text(cv, ctx, &v, f.clone(), value_c, x, y + LINE / 2.0, Anchor::Start);
+            let l = ctx.fonts.fit(&f, &c.name, room);
+            line_text(cv, ctx, &l, f, name_c, x, y + LINE * 1.5, Anchor::Start);
+        }
+        // a card is a data point: its grouping columns (the selection fades the others)
+        if !ds.fake && ctx.ix.on() {
+            let pt: crate::hits::Point = cols
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.kind == "column")
+                .map(|(i, _)| (i, r.get(i).cloned().unwrap_or(Value::Null)))
+                .collect();
+            if ctx.ix.selected(&pt) == Some(false) {
+                cv.rect(0.0, top, b.w, card_h, Rgb::WHITE, 1.0 - crate::hits::DIM);
+            }
+            let tip = cols
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    (
+                        c.name.clone(),
+                        crate::hits::cell(r.get(i).unwrap_or(&Value::Null), c, ctx),
+                    )
+                })
+                .collect();
+            let shape = crate::hits::HitShape::Rect {
+                x: 0.0,
+                y: top,
+                w: b.w,
+                h: card_h,
+            };
+            cv.hit(ctx.ix.hit(shape, ctx.ix.select(&pt), tip));
+        }
+    }
+    if let Some((y, h)) = thumb {
+        cv.rect(b.w - 8.0, y, 8.0, h, Rgb(0xAD, 0xAD, 0xAD), 1.0);
     }
 }
 
 // --- text boxes ------------------------------------------------------------------------------
+
+/// A text box's text without a set size under the Fluent 2 base theme (Power BI Desktop
+/// 2.161.732.0: 14 px Segoe UI, its lines 18.65 px apart).
+const FLUENT2_TEXT_PX: f32 = 14.0;
 
 struct Piece {
     text: String,
@@ -700,8 +893,12 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
                                 400
                             };
                             let sz = nk(r, "font_size", 0.0);
+                            // a run without a size: Desktop 2.161.732.0's 14 px under the
+                            // Fluent 2 base theme (docs/render.md *Fluent 2 details*)
                             let size = if sz > 0.0 {
                                 clampf(sz as f32, 4.0, 200.0) * PT
+                            } else if ctx.fluent2 && !ctx.classic {
+                                FLUENT2_TEXT_PX
                             } else {
                                 ctx.text_px
                             };

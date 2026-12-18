@@ -181,6 +181,67 @@ fn classic_tables_scroll_with_desktops_thumb() {
 }
 
 #[test]
+fn a_scrolled_table_draws_its_rows_from_the_readers_row() {
+    // #35: the reader's first row (`RenderOptions::scroll`) is the first row drawn, the row's
+    // click region names that row, the thumb moves down, and a row past the end shows the last
+    // rows
+    let draw = |first: Option<usize>| {
+        let s = json!({
+            "version": 1,
+            "model": {"culture": "en-US", "tables": []},
+            "report": {"pages": [{"name": "p1", "display_name": "Page 1", "width": 1200, "height": 600,
+                       "visuals": [items(500, 300, 1)]}]}
+        });
+        let o = RenderOptions {
+            system_fonts: false,
+            text_dump: true,
+            hits: true,
+            scroll: first
+                .map(|f| HashMap::from([("t".to_string(), f)]))
+                .unwrap_or_default(),
+            ..RenderOptions::default()
+        };
+        let p = render_page(
+            &s,
+            0,
+            &HashMap::<String, Vec<u8>>::new(),
+            &FontBook::bundled_only(),
+            &o,
+        )
+        .unwrap();
+        let pm = tiny_skia::Pixmap::decode_png(&p.png).unwrap();
+        let named: Vec<String> = p
+            .hits
+            .iter()
+            .filter_map(|h| match &h.action {
+                crate::hits::HitAction::Send { action, .. } if action["action"] == "select" => {
+                    action["point"][0]["v"].as_str().map(str::to_string)
+                }
+                _ => None,
+            })
+            .collect();
+        // the scroll bar's region covers its strip only: the header reaches the visual's own
+        let header = crate::hits::hit_at(&p.hits, 20.0, 5.0).is_some_and(
+            |h| matches!(&h.action, crate::hits::HitAction::Menu(m) if m["kind"] == "scroll_view"),
+        );
+        assert!(!header);
+        let text: Vec<String> = p.texts.into_iter().map(|r| r.text).collect();
+        (thumb_rows(&pm, 191).first().copied().unwrap_or(0), text, named)
+    };
+    let (top, text, named) = draw(None);
+    assert!(text.contains(&"Item 0001".into()) && !text.contains(&"Item 0101".into()));
+    assert_eq!(named.first().map(String::as_str), Some("Item 0001"));
+    let (lower, text, named) = draw(Some(100));
+    assert!(text.contains(&"Item 0101".into()), "{text:?}");
+    assert!(!text.contains(&"Item 0100".into()), "{text:?}");
+    assert_eq!(named.first().map(String::as_str), Some("Item 0101"));
+    assert!(lower > top, "thumb at {lower}, was {top}");
+    let (end, text, _) = draw(Some(10_000));
+    assert!(text.contains(&"Item 0500".into()), "{text:?}");
+    assert!(end > lower);
+}
+
+#[test]
 fn wide_grids_keep_their_widths_and_scroll_sideways() {
     // 11 columns in a 400 px table: columns keep their natural widths (no ellipsis), the grid
     // is cut at the visual's edge and a horizontal thumb runs under it
@@ -196,6 +257,137 @@ fn wide_grids_keep_their_widths_and_scroll_sideways() {
         row.first().is_some_and(|x| (5..=8).contains(x)),
         "{:?}",
         row.first()
+    );
+}
+
+#[test]
+fn a_wide_table_scrolled_sideways_draws_its_columns_from_the_readers_column() {
+    // #35: 11 columns in a 400 px table: the reader's first column (`RenderOptions::scroll`
+    // under `hits::across_key`) is the first one drawn, at the grid's left, the horizontal thumb
+    // moves along, and a column past the end shows the last columns
+    let draw = |first: Option<usize>| {
+        let s = json!({
+            "version": 1,
+            "model": {"culture": "en-US", "tables": []},
+            "report": {"pages": [{"name": "p1", "display_name": "Page 1", "width": 1200, "height": 600,
+                       "visuals": [items(10, 300, 10)]}]}
+        });
+        let o = RenderOptions {
+            system_fonts: false,
+            text_dump: true,
+            hits: true,
+            scroll: first
+                .map(|f| HashMap::from([(crate::hits::across_key("t"), f)]))
+                .unwrap_or_default(),
+            ..RenderOptions::default()
+        };
+        let p = render_page(
+            &s,
+            0,
+            &HashMap::<String, Vec<u8>>::new(),
+            &FontBook::bundled_only(),
+            &o,
+        )
+        .unwrap();
+        let view = p
+            .hits
+            .iter()
+            .find_map(|h| match &h.action {
+                crate::hits::HitAction::Menu(m) if m["kind"] == "scroll_view" && m["across"] == true => {
+                    Some(m.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or(Value::Null);
+        (view, p.texts)
+    };
+    let (view, t) = draw(None);
+    assert_eq!(view["first"], 0, "{view}");
+    assert_eq!(view["unit"], "columns");
+    assert!(t.iter().any(|r| r.text == "Name"));
+    let (moved, t) = draw(Some(3));
+    assert_eq!(moved["first"], 3, "{moved}");
+    let text: Vec<&str> = t.iter().map(|r| r.text.as_str()).collect();
+    assert!(
+        !text.contains(&"Name") && !text.contains(&"Value measure 01"),
+        "{text:?}"
+    );
+    let third = t.iter().find(|r| r.text == "Value measure 02");
+    assert!(third.is_some_and(|r| r.x < 40.0), "{text:?}");
+    assert!(moved["thumb_at"].as_f64() > view["thumb_at"].as_f64(), "{moved}");
+    let (end, t) = draw(Some(100));
+    assert!(end["first"].as_u64() > moved["first"].as_u64(), "{end}");
+    assert!(t.iter().any(|r| r.text == "Value measure 09"));
+}
+
+#[test]
+fn a_matrix_scrolled_sideways_keeps_its_row_headers_and_column_headers() {
+    // #35: 14 column groups in a 400 × 200 px matrix scrolled 3 columns sideways and 4 rows down:
+    // the row headers stay at the grid's left, the first column shown starts right of them, the
+    // column headers stay on top, and the scroll range counts the columns that scroll
+    let mut v = matrix();
+    v["width"] = json!(400);
+    v["height"] = json!(200);
+    let draw = |scroll: HashMap<String, usize>| {
+        let s = json!({
+            "version": 1,
+            "model": {"culture": "en-US", "tables": []},
+            "report": {"theme": theme(), "pages": [{"name": "p1", "display_name": "Page 1", "width": 1200, "height": 600,
+                       "visuals": [v.clone()]}]}
+        });
+        let o = RenderOptions {
+            system_fonts: false,
+            text_dump: true,
+            hits: true,
+            scroll,
+            ..RenderOptions::default()
+        };
+        let p = render_page(
+            &s,
+            0,
+            &HashMap::<String, Vec<u8>>::new(),
+            &FontBook::bundled_only(),
+            &o,
+        )
+        .unwrap();
+        let across = p
+            .hits
+            .iter()
+            .find_map(|h| match &h.action {
+                crate::hits::HitAction::Menu(m) if m["kind"] == "scroll_view" && m["across"] == true => {
+                    Some(m.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or(Value::Null);
+        (across, p.texts)
+    };
+    let (view, t) = draw(HashMap::new());
+    assert_eq!(view["first"], 0, "{view}");
+    let at = |t: &[crate::canvas::TextRun], s: &str| t.iter().find(|r| r.text == s).map(|r| (r.x, r.y));
+    let (head_x, _) = at(&t, "M01").unwrap_or_default();
+    let (_, family_y) = at(&t, "F01").unwrap_or_default();
+    let scroll = HashMap::from([(crate::hits::across_key("m"), 3), ("m".to_string(), 4)]);
+    let (moved, t) = draw(scroll);
+    assert_eq!(moved["first"], 3, "{moved}");
+    assert_eq!(moved["count"], view["count"], "{moved}");
+    let text: Vec<&str> = t.iter().map(|r| r.text.as_str()).collect();
+    // the rows scrolled down: M05 is the first row, still at the row headers' place
+    assert!(!text.contains(&"M01"), "{text:?}");
+    let m05 = at(&t, "M05");
+    assert!(
+        m05.is_some_and(|(x, _)| (x - head_x).abs() < 0.5),
+        "{m05:?} {text:?}"
+    );
+    // the column groups scrolled out are gone; the next one starts right of the row headers and
+    // keeps the header's place on top
+    assert!(!text.contains(&"F02"), "{text:?}");
+    let f03 = at(&t, "F03");
+    let month = at(&t, "Month");
+    assert!(
+        f03.zip(month)
+            .is_some_and(|((x, y), (mx, _))| x > mx + 20.0 && (y - family_y).abs() < 0.5),
+        "{f03:?} {month:?} {text:?}"
     );
 }
 
@@ -1485,4 +1677,289 @@ fn a_fluent2_band_counts_the_visuals_filters_and_sorts() {
         (at(&truns, "Region").y - head.y).abs() < 0.5,
         "the grid moved under a title"
     );
+}
+
+/// A matrix of 200 items (rows) × `groups` column groups × 3 values, 460 px high and 1,200 wide:
+/// item `r` has a value in every group `g` where `(g + r) % 40 == 0` (25 groups each with 1,000
+/// groups, the 5,000 rows a dataset reads), its values `g`, `2g` and `r`.
+fn wide_groups(groups: usize) -> Value {
+    groups_where(groups, |g, r| (g + r) % 40 == 0)
+}
+
+/// [`wide_groups`] with item `r` in the groups `g` where `has(g, r)`.
+fn groups_where(groups: usize, has: impl Fn(usize, usize) -> bool) -> Value {
+    let mut rows = Vec::new();
+    for r in 0..200usize {
+        for g in (0..groups).filter(|g| has(*g, r)) {
+            rows.push(json!([
+                format!("Item {r:03}"),
+                format!("G{g:04}"),
+                g as f64,
+                2.0 * g as f64,
+                r as f64
+            ]));
+        }
+    }
+    json!({"name": "m", "type": "pivotTable", "x": 0, "y": 0, "width": 1200, "height": 460, "title": "",
+        "format": {"title": {"show": false}, "table": {"row_padding": 3}},
+        "data": {"status": "ok", "rows": rows, "columns": [
+            {"name": "Item", "role": "Rows", "kind": "column", "data_type": "string"},
+            {"name": "Group", "role": "Columns", "kind": "column", "data_type": "string"},
+            {"name": "A", "role": "Values", "kind": "measure", "data_type": "double", "format_string": "#,0"},
+            {"name": "B", "role": "Values", "kind": "measure", "data_type": "double", "format_string": "#,0"},
+            {"name": "C", "role": "Values", "kind": "measure", "data_type": "double", "format_string": "#,0"}]}})
+}
+
+/// Renders `v` scrolled `scroll` (the visual is `m`): its sideways `scroll_view` region and its
+/// texts.
+fn scrolled_matrix(v: &Value, scroll: HashMap<String, usize>) -> (Value, Vec<crate::canvas::TextRun>) {
+    let s = json!({
+        "version": 1,
+        "model": {"culture": "en-US", "tables": []},
+        "report": {"theme": theme(), "pages": [{"name": "p1", "display_name": "Page 1", "width": 1200, "height": 600,
+                   "visuals": [v.clone()]}]}
+    });
+    let o = RenderOptions {
+        system_fonts: false,
+        text_dump: true,
+        hits: true,
+        scroll,
+        ..RenderOptions::default()
+    };
+    let p = render_page(
+        &s,
+        0,
+        &HashMap::<String, Vec<u8>>::new(),
+        &FontBook::bundled_only(),
+        &o,
+    )
+    .unwrap();
+    let across = p
+        .hits
+        .iter()
+        .find_map(|h| match &h.action {
+            crate::hits::HitAction::Menu(m) if m["kind"] == "scroll_view" && m["across"] == true => {
+                Some(m.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or(Value::Null);
+    (across, p.texts)
+}
+
+fn across(first: usize) -> HashMap<String, usize> {
+    HashMap::from([(crate::hits::across_key("m"), first)])
+}
+
+#[test]
+fn a_matrix_scrolls_to_its_last_column_group_past_the_first_60() {
+    // #35: 1,000 column groups × 3 values: the scroll range counts every column, and scrolled to
+    // the end the matrix draws its last group and the grand total column
+    let v = wide_groups(1000);
+    let (view, t) = scrolled_matrix(&v, HashMap::new());
+    assert!(view["count"].as_u64().is_some_and(|n| n > 3000), "{view}");
+    assert!(t.iter().any(|r| r.text == "G0000"));
+    let (end, t) = scrolled_matrix(&v, across(1_000_000));
+    let text: Vec<&str> = t.iter().map(|r| r.text.as_str()).collect();
+    assert!(text.contains(&"G0999") && !text.contains(&"G0000"), "{text:?}");
+    assert!(text.contains(&"Total"), "{text:?}");
+    // the last first column: the columns from it end the grid
+    assert!(
+        end["first"]
+            .as_u64()
+            .zip(end["count"].as_u64())
+            .zip(end["shown"].as_u64())
+            .is_some_and(|((f, c), s)| f + s == c),
+        "{end}"
+    );
+    // the row headers stay at the grid's left
+    assert!(t.iter().any(|r| r.text == "Item 000" && r.x < 20.0), "{text:?}");
+}
+
+#[test]
+fn a_wide_matrixs_totals_are_right_in_every_window() {
+    // #35: the grand total column (sums of each item's values), the total row's cells under a
+    // group scrolled into the middle of the range, and the item's cells there
+    let v = wide_groups(1000);
+    // in the middle: group 500 is held by items 20, 60, 100, 140 and 180; its total row cells
+    // for A and B are 5 × 500 and 5 × 1,000
+    let (_, t) = scrolled_matrix(&v, across(1500));
+    let text: Vec<&str> = t.iter().map(|r| r.text.as_str()).collect();
+    assert!(text.contains(&"G0500"), "{text:?}");
+    assert!(text.contains(&"Total"), "{text:?}");
+    assert!(text.contains(&"5,000") && text.contains(&"2,500"), "{text:?}");
+    // item 012's cells in group 508: 508 and 1,016
+    assert!(text.contains(&"508") && text.contains(&"1,016"), "{text:?}");
+    // at the end: the grand total column; item 000's C is 0 in each of its 25 groups, its A
+    // the sum of 0, 40, …, 960 (12,000) and its B twice that
+    let (_, t) = scrolled_matrix(&v, across(1_000_000));
+    let text: Vec<&str> = t.iter().map(|r| r.text.as_str()).collect();
+    assert!(text.contains(&"12,000") && text.contains(&"24,000"), "{text:?}");
+}
+
+#[test]
+fn a_wide_matrixs_thumb_follows_the_whole_column_range() {
+    // #35: the sideways thumb's length is the share of every column the view shows, and its
+    // place follows the reader's column along the whole range
+    let (few, _) = scrolled_matrix(&wide_groups(100), HashMap::new());
+    let (many, _) = scrolled_matrix(&wide_groups(1000), HashMap::new());
+    let len = |v: &Value| v["thumb_len"].as_f64().unwrap_or(0.0);
+    let at = |v: &Value| v["thumb_at"].as_f64().unwrap_or(-1.0);
+    assert!(len(&many) < len(&few) / 5.0, "{few} {many}");
+    let (mid, _) = scrolled_matrix(&wide_groups(1000), across(1500));
+    let (end, _) = scrolled_matrix(&wide_groups(1000), across(1_000_000));
+    // the reader halfway: the thumb halfway along its track (the visual's width less 4 px), the
+    // end: the track's end
+    let track = many["area_w"].as_f64().unwrap_or(0.0) - 4.0;
+    let free = track - len(&many);
+    assert!((at(&mid) - 1.5 - free / 2.0).abs() < free * 0.05, "{mid}");
+    assert!((at(&end) - 1.5 - free).abs() < 1.0, "{end}");
+    assert!((len(&mid) - len(&many)).abs() < 0.5 && (len(&end) - len(&many)).abs() < 0.5);
+}
+
+#[test]
+fn a_wide_matrix_renders_no_slower_than_its_first_60_groups() {
+    // #35: the column window: 1,000 column groups × 3 values × 200 items render no slower than
+    // the 60 groups the renderer drew whole before, from as many rows (5,000; BIcraft's own
+    // timings: the least of 5 runs, the relation only, with room for a loaded machine)
+    let time = |v: &Value| {
+        (0..5)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                let _ = scrolled_matrix(v, across(90));
+                t.elapsed()
+            })
+            .min()
+            .unwrap_or_default()
+    };
+    let (wide, capped) = (wide_groups(1000), groups_where(60, |g, r| (g + r) % 12 < 5));
+    let (w, c) = (time(&wide), time(&capped));
+    eprintln!("1,000 groups: {w:?}, 60 groups: {c:?}");
+    assert!(w <= c.mul_f64(1.5), "1,000 groups: {w:?}, 60 groups: {c:?}");
+}
+
+/// A table `t` of rows `from` to `to` (1-based, "Item 0001" …) of a result of `n` rows, 300 px
+/// high, in the classic look, with the whole result's total; `offset` in its data when it is a
+/// window read past the snapshot's (`visual.rows`, #35).
+fn rows_of(n: usize, from: usize, to: usize, offset: Option<usize>) -> Value {
+    let mut v = items(to, 300, 1);
+    let rows: Vec<Value> = v["data"]["rows"]
+        .as_array()
+        .map(|r| r.iter().skip(from.saturating_sub(1)).cloned().collect())
+        .unwrap_or_default();
+    v["data"]["rows"] = Value::Array(rows);
+    v["data"]["total_rows"] = json!(n);
+    v["data"]["truncated"] = json!(to < n);
+    v["data"]["totals"] = json!([null, 123_456_789.0]);
+    if let Some(o) = offset {
+        v["data"]["offset"] = json!(o);
+    }
+    v
+}
+
+/// Table `t` drawn from the snapshot's first 1,000 of `n` rows, scrolled to row `first`; the app
+/// reads its rows further when `further`, and `window` is the window it read: its scroll view and
+/// its texts.
+fn scrolled_table(
+    n: usize,
+    first: usize,
+    further: bool,
+    window: Option<Value>,
+) -> (Value, Vec<crate::canvas::TextRun>) {
+    let s = json!({
+        "version": 1,
+        "model": {"culture": "en-US", "tables": []},
+        "report": {"pages": [{"name": "p1", "display_name": "Page 1", "width": 1200, "height": 600,
+                   "visuals": [rows_of(n, 1, 1000, None)]}]}
+    });
+    let o = RenderOptions {
+        system_fonts: false,
+        text_dump: true,
+        hits: true,
+        scroll: HashMap::from([("t".to_string(), first)]),
+        read_further: if further {
+            std::collections::HashSet::from(["t".to_string()])
+        } else {
+            std::collections::HashSet::new()
+        },
+        windows: window
+            .map(|w| HashMap::from([("t".to_string(), std::sync::Arc::new(w["data"].clone()))]))
+            .unwrap_or_default(),
+        ..RenderOptions::default()
+    };
+    let p = render_page(
+        &s,
+        0,
+        &HashMap::<String, Vec<u8>>::new(),
+        &FontBook::bundled_only(),
+        &o,
+    )
+    .unwrap();
+    let view = p
+        .hits
+        .iter()
+        .find_map(|h| match &h.action {
+            crate::hits::HitAction::Menu(m) if m["kind"] == "scroll_view" => Some(m.clone()),
+            _ => None,
+        })
+        .unwrap_or(Value::Null);
+    (view, p.texts)
+}
+
+/// The rows ("Item …") drawn, top to bottom.
+fn items_drawn(t: &[crate::canvas::TextRun]) -> Vec<String> {
+    let mut r: Vec<&crate::canvas::TextRun> = t.iter().filter(|r| r.text.starts_with("Item ")).collect();
+    r.sort_by(|a, b| a.y.total_cmp(&b.y));
+    r.into_iter().map(|r| r.text.clone()).collect()
+}
+
+#[test]
+fn a_table_of_5000_rows_scrolls_to_its_last_row_through_a_window() {
+    // #35: the snapshot gives the first 1,000 of 5,000 rows; the app reads further: the scroll
+    // range is every row, and a window read past the snapshot's draws its rows at their place
+    let (view, t) = scrolled_table(5000, 1_000_000, true, None);
+    assert_eq!(view["count"], 5000, "{view}");
+    let shown = view["shown"].as_u64().unwrap_or(0) as usize;
+    assert_eq!(view["first"], 5000 - shown as u64, "{view}");
+    // not read yet: no row of the snapshot's drawn there
+    assert!(items_drawn(&t).is_empty(), "{:?}", items_drawn(&t));
+    // the window of the last rows: the last one ends the body
+    let w = rows_of(5000, 4001, 5000, Some(4000));
+    let (_, t) = scrolled_table(5000, 1_000_000, true, Some(w));
+    let drawn = items_drawn(&t);
+    assert!(drawn.contains(&"Item 5000".to_string()), "{drawn:?}");
+    assert_eq!(
+        drawn.first(),
+        Some(&format!("Item {:04}", 5001 - shown)),
+        "{drawn:?}"
+    );
+    // a window in the middle: the reader's row 2,500 (0-based) is the first drawn
+    let w = rows_of(5000, 2301, 3300, Some(2300));
+    let (view, t) = scrolled_table(5000, 2500, true, Some(w));
+    assert_eq!(view["first"], 2500, "{view}");
+    assert_eq!(items_drawn(&t).first().map(String::as_str), Some("Item 2501"));
+    // the whole result's total row, in every window
+    assert!(t.iter().any(|r| r.text == "123,456,789.00"));
+    // without reading further, the rows given end the scroll range
+    let (view, _) = scrolled_table(5000, 1_000_000, false, None);
+    assert_eq!(view["count"], 1000, "{view}");
+}
+
+#[test]
+fn a_windowed_tables_thumb_follows_the_whole_row_count() {
+    // #35: the thumb's length is the share of the 5,000 rows in view, its place the rows above
+    let (top, _) = scrolled_table(5000, 0, true, None);
+    let w = rows_of(5000, 2301, 3300, Some(2300));
+    let (mid, _) = scrolled_table(5000, 2500, true, Some(w));
+    let (end, _) = scrolled_table(5000, 1_000_000, true, None);
+    let f = |m: &Value, k: &str| m[k].as_f64().unwrap_or(f64::NAN);
+    assert_eq!(top["all"], 5000, "{top}");
+    // as short as 1,000 rows would not give it: the minimum
+    assert!(f(&top, "thumb_len") <= 8.5, "{top}");
+    let (a, z) = (f(&top, "thumb_at"), f(&end, "thumb_at"));
+    let m = f(&mid, "thumb_at");
+    assert!(a < m && m < z, "{top} {mid} {end}");
+    // row 2,500 of 5,000: half way along the track
+    let half = (m - a) / (z - a);
+    assert!((0.45..0.55).contains(&half), "{half}: {top} {mid} {end}");
 }

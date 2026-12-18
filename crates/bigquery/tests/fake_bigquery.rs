@@ -1,13 +1,14 @@
 //! The BigQuery connector against the scripted fake REST server: the bearer token, navigation
 //! over paged listings, types, folded statements, paging and polling, errors, and the bounds
 //! that stop pages that never end, a job that never completes, an answer that arrives a byte at
-//! a time and an oversized answer.
+//! a time and an oversized answer; and `GoogleBigQueryAad.Database`, its Entra token exchanged
+//! at the fake STS.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bicraft_bigquery::fake::{self, FakeServer, Reply, Script, Table};
-use bicraft_bigquery::{BigQueryConnector, FUNCTION, Settings, Token};
+use bicraft_bigquery::{BigQueryConnector, FUNCTION, FUNCTION_AAD, Settings, Token, sts};
 use bicraft_data::connect::{
     Arg, CmpOp, ConnectErrorKind, Connector, Literal, Pred, RemoteQuery, RemoteType, RemoteValue, Source,
 };
@@ -401,4 +402,175 @@ fn plain_http_goes_to_loopback_only() {
         },
     );
     assert!(c.open(FUNCTION, &[]).is_err());
+}
+
+/// A Microsoft Entra access token as the fake STS expects it: a JWT whose payload names the
+/// tenant `tenant-1` (`{"tid":"tenant-1","aud":"api://bq"}`).
+const ENTRA: &str = "eyJhbGciOiJSUzI1NiJ9.eyJ0aWQiOiJ0ZW5hbnQtMSIsImF1ZCI6ImFwaTovL2JxIn0.c2lnbmVk";
+const AUDIENCE: &str = "//iam.googleapis.com/locations/global/workforcePools/bq-pool/providers/entra";
+
+fn entra_script(audience: &str) -> Script {
+    let mut s = script();
+    s.sts = Some(fake::Sts {
+        subject_token: ENTRA.into(),
+        audience: audience.into(),
+    });
+    s
+}
+
+fn entra_connector(server: &FakeServer, entra: Option<&str>) -> BigQueryConnector {
+    let entra = entra.map(str::to_string);
+    connector(
+        "ya29.unused-google-token",
+        Settings {
+            sts_url: server.sts_url(),
+            ..settings(server)
+        },
+    )
+    .with_entra(Arc::new(move || {
+        entra
+            .as_deref()
+            .and_then(Token::new)
+            .ok_or_else(|| "no Microsoft Entra token: sign in".to_string())
+    }))
+}
+
+fn aad_args(billing: &str, audience: Option<&str>) -> Vec<Arg> {
+    let mut args = vec![Arg::Text(billing.into())];
+    if let Some(a) = audience {
+        args.push(Arg::Record(vec![(
+            "BYOID_AudienceUri".into(),
+            Arg::Text(a.into()),
+        )]));
+    }
+    args
+}
+
+#[test]
+fn the_entra_token_is_exchanged_once_and_the_google_token_reads_the_navigator_and_a_table() {
+    let server = fake::start(entra_script(AUDIENCE)).unwrap();
+    let c = entra_connector(&server, Some(ENTRA));
+    assert!(c.handles(FUNCTION_AAD));
+    let mut src = c.open(FUNCTION_AAD, &aad_args("bill-7", Some(AUDIENCE))).unwrap();
+    let projects: Vec<String> = src.list(&[]).unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(projects, ["proj-1", "proj-2"]);
+    let t: Vec<String> = src
+        .list(&path(&["proj-1", "shop"]))
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(t.contains(&"five".to_string()), "{t:?}");
+    let r = src.fetch(&query("five"), 10).unwrap();
+    assert_eq!(r.rows.len(), 5);
+    let seen = server.seen();
+    // one exchange for the source, with RFC 8693's fields as Google's STS takes them
+    assert_eq!(seen.exchanges.len(), 1, "{:?}", seen.requests);
+    let (fields, authorization) = &seen.exchanges[0];
+    assert!(!authorization, "the exchange carries no Authorization header");
+    let field = |k: &str| fields.get(k).map(String::as_str).unwrap_or("");
+    assert_eq!(
+        field("grant_type"),
+        "urn:ietf:params:oauth:grant-type:token-exchange"
+    );
+    assert_eq!(
+        field("requested_token_type"),
+        "urn:ietf:params:oauth:token-type:access_token"
+    );
+    assert_eq!(
+        field("subject_token_type"),
+        "urn:ietf:params:oauth:token-type:jwt"
+    );
+    assert_eq!(field("scope"), "https://www.googleapis.com/auth/cloud-platform");
+    assert_eq!(field("audience"), AUDIENCE);
+    assert_eq!(field("subject_token"), ENTRA);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(field("options")).unwrap(),
+        json!({"userProject": "bill-7"})
+    );
+    // every API request carried the exchanged Google token, and the query ran in billingProject
+    assert!(
+        !seen.signed.is_empty() && seen.signed.iter().all(|s| *s),
+        "{seen:?}"
+    );
+    assert_eq!(seen.queries.last().unwrap().0, "bill-7");
+}
+
+#[test]
+fn without_an_audience_the_default_names_the_entra_tenant() {
+    let server = fake::start(entra_script(&sts::default_audience("tenant-1"))).unwrap();
+    let c = entra_connector(&server, Some(ENTRA));
+    let mut src = c.open(FUNCTION_AAD, &aad_args("bill-7", None)).unwrap();
+    src.list(&[]).unwrap();
+    assert_eq!(
+        server.seen().exchanges[0].0.get("audience").map(String::as_str),
+        Some("//iam.googleapis.com/locations/global/workforcePools/powerquery-tenant-1/providers/azuread")
+    );
+}
+
+#[test]
+fn a_refused_exchange_is_a_credentials_error_that_names_neither_token() {
+    // the STS trusts another provider: the exchange is refused, and no API request is sent
+    let server = fake::start(entra_script(
+        "//iam.googleapis.com/locations/global/workforcePools/other/providers/x",
+    ))
+    .unwrap();
+    let c = entra_connector(&server, Some(ENTRA));
+    let e = c
+        .open(FUNCTION_AAD, &aad_args("bill-7", Some(AUDIENCE)))
+        .unwrap()
+        .list(&[])
+        .unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Credentials, "{e}");
+    assert!(
+        e.message.contains("Security Token Service") && e.message.contains("invalid_target"),
+        "{e}"
+    );
+    assert!(!e.message.contains(ENTRA) && !e.message.contains(TOKEN), "{e}");
+    assert!(server.seen().requests.is_empty());
+    // a token the STS cannot verify: refused, its text in no message
+    let server = fake::start(entra_script(AUDIENCE)).unwrap();
+    let c = entra_connector(&server, Some("eyJ.other-entra-token.sig"));
+    let e = c
+        .open(FUNCTION_AAD, &aad_args("bill-7", Some(AUDIENCE)))
+        .unwrap()
+        .list(&[])
+        .unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Credentials, "{e}");
+    assert!(
+        e.message.contains("invalid_grant") && !e.message.contains("other-entra-token"),
+        "{e}"
+    );
+}
+
+#[test]
+fn without_an_entra_credential_the_source_fails_before_any_request() {
+    let server = fake::start(entra_script(AUDIENCE)).unwrap();
+    let c = entra_connector(&server, None);
+    let e = c
+        .open(FUNCTION_AAD, &aad_args("bill-7", Some(AUDIENCE)))
+        .unwrap()
+        .list(&[])
+        .unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Credentials, "{e}");
+    let seen = server.seen();
+    assert!(seen.requests.is_empty() && seen.exchanges.is_empty(), "{seen:?}");
+    // the function's arguments are checked before anything else
+    for bad in [
+        vec![],
+        vec![Arg::Null],
+        vec![
+            Arg::Text("b".into()),
+            Arg::Record(vec![("BillingProject".into(), Arg::Text("b".into()))]),
+        ],
+        vec![
+            Arg::Text("b".into()),
+            Arg::Record(vec![(
+                "BYOID_AudienceUri".into(),
+                Arg::Text("https://evil.example/".into()),
+            )]),
+        ],
+    ] {
+        assert!(c.open(FUNCTION_AAD, &bad).is_err(), "{bad:?}");
+    }
 }

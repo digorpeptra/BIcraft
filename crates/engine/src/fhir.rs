@@ -4,8 +4,9 @@
 //! connector `allow_connectors: ["fhir"]` registers (`refresh::connectors`).
 //!
 //! A server is signed in to with the token entered for its base URL (`bicraft_fhir::key`), else
-//! anonymously, the two kinds Microsoft Learn lists for the FHIR connector (Anonymous,
-//! Organizational account). See docs/formats/fhir.md.
+//! the access token of its organizational account's sign-in (`source.sign_in {kind: fhir, url}`,
+//! renewed when due, `signin.rs`), else anonymously, the two kinds Microsoft Learn lists for the
+//! FHIR connector (Anonymous, Organizational account). See docs/formats/fhir.md.
 //!
 //! Role: connect connector
 
@@ -76,8 +77,21 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<FhirConnector>, String> {
         None => Settings::from_env()?,
     };
     let store = s.fhir_tokens.clone();
+    let sign_ins = s.sign_ins.clone();
     Ok(Arc::new(FhirConnector::new(
-        Arc::new(move |key: &str| Ok(store.get(key).map_or(Credential::Anonymous, Credential::Bearer))),
+        Arc::new(move |key: &str| {
+            if let Some(t) = store.get(key) {
+                return Ok(Credential::Bearer(t));
+            }
+            // the sign-in to this very server: its token goes nowhere else
+            match sign_ins.access_token("fhir", key) {
+                Some(Ok(t)) => Token::new(t.expose()).map(Credential::Bearer).ok_or_else(|| {
+                    format!("the sign-in to {key} gave an access token that cannot be sent: sign in again")
+                }),
+                Some(Err(reason)) => Err(reason),
+                None => Ok(Credential::Anonymous),
+            }
+        }),
         settings,
     )))
 }

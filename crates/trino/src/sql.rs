@@ -66,6 +66,7 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "true" } else { "false" }.to_string(),
         Literal::Int(n) => n.to_string(),
+        Literal::DateTime { .. } => return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into()),
         Literal::Text(t) => text_literal(t)?,
         Literal::Date { year, month, day } => {
             if !(0..=9999).contains(year) {
@@ -333,6 +334,8 @@ mod tests {
                     left: "id".into(),
                     right: "cid".into(),
                     alias: "bicraft_join0_key0".into(),
+                    collation: None,
+                    upper: None,
                 }],
                 columns: vec![("name".into(), "cname".into())],
             }],

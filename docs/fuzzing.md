@@ -31,6 +31,7 @@ other.
 | `abf_parse` | abf | `Abf::parse`, every accessor, `to_writer().finish()`, which must parse again with the same file count | ABF bytes |
 | `sqlite_database` | sqlite | `Database::from_bytes`, `column_names` and every row of every table (and `sqlite_master`) | SQLite image |
 | `duckdb_database` | duckdb | `Database::open`, every view's table and every readable column of every table, on the input as it is and with its header and block checksums made right | DuckDB database |
+| `duckdb_wal` | duckdb | `Database::open` of the database with its checksums made right, then `replay_wal_with_checkpoint` of the two logs as they are and with their entry checksums made right, and every readable column of every table | frames `[.wal, .wal.checkpoint, database]` |
 | `vertipaq_idfmeta` | vertipaq | `parse_idfmeta`, `to_bytes` | `.idfmeta` |
 | `vertipaq_idf` | vertipaq | `parse_idfmeta`, `split_idf`, `decode_data_ids` (max 2^16 rows) | frames `[idfmeta, idf]` |
 | `vertipaq_dictionary` | vertipaq | `parse_dictionary` | `.dictionary` |
@@ -53,7 +54,8 @@ other.
 | `db2_replies` | db2 | `ddm::read_dss` over the stream and `ddm::objects` of each structure; `SQLCARD` through `types::sqlca`, `SQLDARD` through `types::sqldard` and `QRYDSC` through `types::qrydsc` (three representations: big-endian, little-endian, hexadecimal floats), `QRYDTA` through `types::row` against the columns described so far, every value decoded by its kind | a DRDA reply stream |
 | `hana_replies` | hana | `proto::read` over the stream (1 MiB cap per message) and each part through its parser: `types::metadata`, `types::row` against the columns described so far (every value decoder), `proto::parse_errors`, `proto::parse_fields`, `auth::server_data` and `auth::reply_proof` (the server's proof) under both SCRAM methods, `proto::parse_options`, `cesu::decode` and `types::decimal` on other parts | an SAP HANA reply stream |
 | `exasol_replies` | exasol | `ws::read_message` over the stream (1 MiB cap per message; fragments, pings, pongs and close frames), each text through `proto::reply` and `json::parse`; `proto::public_key` then `rsa::PublicKey::from_hex` and an encryption; `proto::result_set` and `proto::fetched` against the columns described so far, every value through `types::value`; `types::DataType::parse` on each member | an Exasol WebSocket stream |
-| `odata_payloads` | webdata | `csdl::parse` (`$metadata`), the URL checks, `odata::date` / `time` / `base64`, `odata::page_rows` against a column of every type (JSON light, verbose JSON, Atom), `legacy::from_atom`, the HTML reader (`bicraft_data::html`: parse, every table, a selector from the input), `hdfs::statuses` (a WebHDFS listing) and `hdfs::options` (a folder URL), `google_sheets::answer_error` (a Drive error answer), `google_sheets::spreadsheet_id` (a spreadsheet URL), and `google_analytics::parse_accounts`, `parse_metadata`, `parse_report` and `answer_error` (Google Analytics Admin and Data API answers) | text or bytes |
+| `odata_payloads` | webdata | `csdl::parse` (`$metadata`), the URL checks, `odata::date` / `time` / `base64`, `odata::page_rows` against a column of every type (JSON light, verbose JSON, Atom), `legacy::from_atom`, the HTML reader (`bicraft_data::html`: parse, every table, a selector from the input), `hdfs::statuses` (a WebHDFS listing) and `hdfs::options` (a folder URL), `google_sheets::answer_error` (a Drive error answer), `google_sheets::spreadsheet_id` (a spreadsheet URL), and `google_analytics::parse_accounts`, `parse_metadata`, `parse_report` and `answer_error` (Google Analytics Admin and Data API answers), and `smartsheet::parse_page_list`, `parse_key_list`, `parse_table`, `answer_error` and `parse_iso` (Smartsheet API answers and dates) | text or bytes |
+| `local_sql` | data | `m::local_sql::fuzz::exercise`: the statement parsed as a `SELECT` and as a `CREATE VIEW` in the SQLite and DuckDB dialects, and each statement that parses run over the engine's built-in tables and views (one that names itself, one outside the subset), at most 10,000 rows and 2 s | SQL text (lossy UTF-8) |
 | `m_evaluate` | data | `m::load_m` (parsing and evaluation together, no file access, no connector) on the text as a query and as the one cell of a `#table`, which forces a value the query would leave unread; the default `Limits` but a 5 s wall-clock cap (the smoke test: 2 million units of work, 1 s); the error `load_m` makes of a panic on its evaluation thread is a finding | M text (lossy UTF-8) |
 | `odbc_connection_string` | data | `m::odbc_drivers::parse` (ODBC attributes: braces, `}}`, the attribute and length caps), then `reach` (the driver map, the keyword checks) and `target_of` | an ODBC connection string (lossy UTF-8) |
 | `snowflake_answers` | snowflake | `read_answer`: each body through `decode_body` (gzip by its magic, 1 MiB cap), the statement's answer through `parse_result`, partitions through `parse_partition`, the row caps (10 000 rows), every cell through the type readers | three frames: the HTTP 200 answer, partitions 1 and 2 |
@@ -66,7 +68,7 @@ other.
 | `kusto_answers` | kusto | `read_answer` and `read_v1`: the v2 frames (the data set header, the primary result table, the progressive header, fragments and completion, the data set completion and its errors), an error object among the rows, each cell against its column's type, the frame, column and row caps (10 000 rows); the v1 `Tables` answer | a REST answer body |
 | `xmla_answers` | xmla | `read_answer`: an XML for Analysis SOAP answer (no DTD, a node cap): the rowset's inline schema (its `row` type, `sql:field` names, `_xHHHH_` escapes, the `xsd` types), every cell against its column's type or its own `xsi:type`, a SOAP fault, an `Exception` anywhere with its `Messages`; the column cap (10 000) and the row cap |
 | `cosmosdb_answers` | cosmosdb | `read_ids`, `read_page`, `answer::value`, `read_error`: a page of databases or collections (`Databases`, `DocumentCollections`, every item a text `id`), a page of documents each converted to an M value (records, lists, numbers past 64 bits, the 64-level nesting cap), the error body, the item caps (10 000 items) | an HTTP answer body |
-| `resourcegraph_answers` | resourcegraph | `read_page`, `answer::cell`, `read_error`: a page of a Resource Graph answer in the table format (`columns` with `name` and `type`, `rows` the width of the columns) or the object-array format (columns in first-seen order), its `$skipToken`, `totalRecords` and `resultTruncated`, every cell converted to its column's M type (integers that fit 64 bits, ISO 8601 date-times, objects as records and lists at most 64 deep), and an error body's code, message and details |
+| `resourcegraph_answers` | resourcegraph | `read_page`, `answer::cell`, `read_error`: a page of a Resource Graph answer in the table format (`columns` with `name` and `type`, `rows` the width of the columns) or the object-array format (columns in first-seen order), its `$skipToken`, `totalRecords` and `resultTruncated`, every cell converted to its column's M type (integers that fit 64 bits, ISO 8601 date-times, objects as records and lists at most 64 deep), and an error body's code, message and details; and Azure Cost Management's `cost::read_page` (a `value` list with its `nextLink`, or one object) and `cost::row` (each item's `properties` as every table's typed row) |
 | `ldap_messages` | ldap | `ber::element_len`, `message::read_response`, `entry_row`, `message::read_request`: an LDAP v3 message (BER with definite lengths, single-byte tags, integers of at most 8 bytes) read as an answer (bind, search entry with its attributes and values, reference, search done with the paged results control, extended answer) and each entry converted to a row, or as a request (bind, unbind, search with its filter at most 16 deep, extended request); the message, attribute and value caps | an LDAP message |
 | `amazons3_answers` | amazons3 | `read_buckets`, `read_objects`, `read_error`: S3's XML answers (no DTD, a node cap): a ListBuckets page (`Name`, `CreationDate`, `BucketRegion`, `ContinuationToken`), a ListObjectsV2 page (`Contents` with `Key`, `LastModified`, `Size`, `StorageClass`; `CommonPrefixes`; `IsTruncated` with or without `NextContinuationToken`), the item cap, an `Error` body (`Code`, `Message`, `Region`, `Endpoint`) |
 | `athena_answers` | athena | `read_catalogs`, `read_databases`, `read_tables`, `read_status`, `read_started`, `read_results`, `types::value`, `read_error`: Athena's JSON answers (serde_json's nesting limit, an item cap of 1 000): a page of ListDataCatalogs, ListDatabases or ListTableMetadata (columns and partition keys, `NextToken`), a GetQueryExecution status (`State`, `StateChangeReason`, `AthenaError`), a GetQueryResults page (`ColumnInfo`, rows of optional `VarCharValue`s, each read as every mapped column type), a JSON 1.1 error body (`__type`, `message`) | an HTTP answer body |
@@ -108,7 +110,8 @@ takes longer than **3 s** in a debug build (`-slow.bin`), or makes no progress f
 | xpress9 | xpress9_decompress, xpress9_datamodel | 10 000 + 8 000 | 4 s |
 | abf | abf_parse | 15 000 | 5.5 s |
 | sqlite | sqlite_database, sqlite_wal (smoke only: mutated `-wal` files applied to a SQLite-written WAL-mode database, 2026-12-14) | 15 000 + 4 000 | 2.6 s + under 1 s |
-| duckdb | duckdb_database | 15 000 | 13 s (the 1 MB ALP and ALPRD seed, 2026-12-16; 2.4 s before) |
+| duckdb | duckdb_database | 15 000 | 10 to 25 s, by machine load (12 s with the 0.5 MB 128-bit BitPacking, 0.8 MB Chimp and Patas, 0.1 MB storage version 68, 0.2 MB Roaring and 0.3 MB ZSTD seeds, 2026-12-17; 28 s with the 0.4 MB nested-types seed the same day; 13 s with the 1 MB ALP and ALPRD seed alone, 2026-12-16) |
+| duckdb | duckdb_wal over nine databases and their logs (rows, ALTER TABLE, refused ALTERs, STRUCT field updates, two checkpoints DuckDB was stopped in, one with a `.wal.checkpoint`), then duckdb_wal_log for `wal.duckdb`, `walschema.duckdb` and `walstruct.duckdb` and duckdb_wal_checkpoint_cpheader (smoke only: one log alone mutated next to its database, since most of a framed input is the database; it found a planted unchecked index in 2,000 inputs where the framed run did not, 2026-12-17) | 3 000 + 4 × 3 000 | 27 to 34 s with other builds loading the machine (2026-12-17; 11 s with six pairs and two log runs); 129 s at 30 000 inputs each with six pairs |
 | vertipaq | 5 targets | 5 × 50 000 | 0.5 s |
 | metadata | metadata_sqlitedb, metadata_rows | 6 000 + 6 000 | 4.5 s |
 | tmsl | tmsl_read | 20 000 | 3 s |
@@ -119,14 +122,14 @@ takes longer than **3 s** in a debug build (`-slow.bin`), or makes no progress f
 | mcp | mcp_handle (+ filter check), http_request | 2 000 + 20 000 | 4–9 s (http_request: not timed on Windows) |
 | pbix | pbix_package, pbix_parts, pbiviz_read | 3 000 + 3 000 + 3 000 | 3 s (pbiviz_read: 0.05 s) |
 | engine | import_readers, zip_extract | 3 000 + 3 000 | 0.3 s (zip_extract: not timed on Windows) |
-| sqlserver | tds_tokens, fabric_answers (smoke only: the Fabric REST API's listing pages, workspaces, items and error bodies, 2026-12-15) | 20 000 + 20 000 | 0.1 s + not timed |
+| sqlserver | tds_tokens, fabric_answers (smoke only: the Fabric REST API's listing pages, workspaces, items and error bodies, 2026-12-15), synapse_answers (smoke only: Azure Resource Manager's listing pages, subscriptions, Synapse workspaces, SQL pools and error bodies, 2026-12-17) | 20 000 + 20 000 + 20 000 | 0.1 s + not timed |
 | postgres | pg_messages | 20 000 | 1.8 s |
 | mysql | mysql_packets | 20 000 | 0.2 s |
 | db2 | db2_replies | 20 000 | 0.2 s |
 | hana | hana_replies | 20 000 | 0.05 s |
 | exasol | exasol_replies | 20 000 | 0.1 s (estimated) |
 | webdata | odata_payloads | 20 000 | 1 s (estimated) |
-| data | m_evaluate, odbc_connection_string | 3 000 (each evaluated twice) + 3 000 | 2 s (odbc_connection_string: not timed) |
+| data | m_evaluate, odbc_connection_string, local_sql | 3 000 (each evaluated twice) + 3 000 + 3 000 | 2 s (odbc_connection_string: not timed; local_sql 0.12 s, 2026-12-17) |
 | snowflake | snowflake_answers | 50 000 | 0.3 s |
 | databricks | databricks_answers | 50 000 | 0.3 s |
 | clickhouse | clickhouse_answers | 50 000 | not timed |
@@ -201,7 +204,7 @@ and discarded (notices, a second result set's rows, rows after an error), Db2 wa
 ## Seeds
 
 Only our own committed material: the crates' fixtures (`crates/sqlite/tests/fixtures/*.db`,
-`crates/duckdb/tests/fixtures/*.duckdb.gz`, gunzipped,
+`crates/duckdb/tests/fixtures/*.duckdb.gz` and `*.duckdb.wal.gz`, gunzipped,
 `crates/metadata/tests/fixtures/synthetic_metadata.sqlitedb`, `crates/tmsl/tests/fixtures/sales.bim`,
 `crates/tmdl/tests/fixtures/*`, `crates/pbir/tests/fixtures/sales.Report`,
 `crates/layout-bb/tests/fixtures/shop_layout.json`, `crates/xpress9/tests/vectors/*.x9`, the DAX oracle corpus),
@@ -209,7 +212,7 @@ plus files built in the smoke tests (synthetic ABF backups, VertiPaq column file
 `docs/formats/vertipaq.md`, `bicraft_pbix::synthetic::pbix`, ZIP packages, MCP sessions). **Never put files
 from `$BICRAFT_TESTDATA` (client material) in `fuzz/corpus` or `fuzz/artifacts`.**
 
-`fuzz/corpus/<target>/` holds the seeds (2.3 MB, measured 2026-12-16). The corpus libFuzzer grows during a campaign goes to a
+`fuzz/corpus/<target>/` holds the seeds (5.4 MB, measured 2026-12-17). The corpus libFuzzer grows during a campaign goes to a
 separate directory outside the repo (see below), never into `fuzz/corpus`.
 
 ## cargo-fuzz campaigns (WSL)
@@ -229,7 +232,7 @@ the checkout (on a Linux-side target dir):
 
 ```bash
 cd fuzz   # from the repository root
-cargo +nightly fuzz build --target-dir ~/target/bicraft-fuzz        # all 34 targets
+cargo +nightly fuzz build --target-dir ~/target/bicraft-fuzz        # every [[bin]] of fuzz/Cargo.toml
 cargo +nightly fuzz list
 ```
 

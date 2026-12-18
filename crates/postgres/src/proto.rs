@@ -32,6 +32,8 @@ pub const VERTICA_HASH_SHA512: i32 = 65_536 + 512;
 
 /// The connector's name in its errors.
 pub(crate) const PRODUCT: &str = "PostgreSQL";
+/// The server named in Data Virtuality's errors.
+pub(crate) const DATA_VIRTUALITY: &str = "Data Virtuality";
 
 /// A protocol error (a malformed or truncated message): the connection is not reused.
 pub fn protocol(message: impl Into<String>) -> ConnectError {

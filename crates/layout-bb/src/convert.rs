@@ -83,31 +83,14 @@ pub fn strip_legacy(report: &mut Report) {
     }
 }
 
+/// The members are already at their page positions (the reader adds their groups' positions,
+/// `bicraft_report::groups`): removing the groups and the members' links to them is enough.
 fn flatten_groups(page: &mut bicraft_report::Page) {
-    let groups: Vec<(String, f64, f64, Option<String>)> = page
-        .visuals
-        .iter()
-        .filter(|v| v.extra.contains_key("visualGroup"))
-        .map(|v| (v.name.clone(), v.position.x, v.position.y, v.parent_group.clone()))
-        .collect();
-    if groups.is_empty() {
+    if !page.visuals.iter().any(|v| v.extra.contains_key("visualGroup")) {
         return;
     }
     for v in &mut page.visuals {
-        let mut parent = v.parent_group.take();
-        // Bounded: a cycle of groups is walked at most once per group.
-        let mut steps = 0usize;
-        while let Some(p) = parent {
-            steps = steps.saturating_add(1);
-            match groups.iter().find(|g| g.0 == p) {
-                Some((_, x, y, up)) if steps <= groups.len() => {
-                    v.position.x += x;
-                    v.position.y += y;
-                    parent = up.clone();
-                }
-                _ => break,
-            }
-        }
+        v.parent_group = None;
     }
     page.visuals.retain(|v| !v.extra.contains_key("visualGroup"));
 }
@@ -316,7 +299,8 @@ mod tests {
             }
             v
         };
-        let page = bicraft_report::Page {
+        // Positions as a legacy layout holds them: each relative to its group.
+        let mut page = bicraft_report::Page {
             visuals: vec![
                 v("outer", 10.0, None, true),
                 v("inner", 20.0, Some("outer"), true),
@@ -326,6 +310,7 @@ mod tests {
             ],
             ..Default::default()
         };
+        bicraft_report::groups::positions_to_page(&mut page);
         let mut r = Report {
             pages: vec![page],
             ..Default::default()

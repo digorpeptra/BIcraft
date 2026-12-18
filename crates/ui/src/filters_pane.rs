@@ -266,8 +266,13 @@ pub fn cards_of(list: Option<&Value>) -> Vec<Card> {
         .iter()
         .take(MAX_CARDS)
         .filter_map(|c| {
-            let field = s(c, "field")?;
             let kind = s(c, "kind").unwrap_or_else(|| "other".into());
+            // an Include or Exclude card has no field: it goes by its name
+            let field = if kind == "points" {
+                s(c, "name")?
+            } else {
+                s(c, "field")?
+            };
             let name = if kind == "measure" {
                 s(c, "measure")
             } else {
@@ -330,7 +335,12 @@ pub fn visual_cards(v: &Value) -> Vec<Card> {
 
 /// The name a card is sorted by (its column's or measure's, as the engine sorts).
 fn sort_name(c: &Card) -> String {
-    c.name.as_deref().unwrap_or(&c.field).to_lowercase()
+    // Include and Exclude are sorted by their title, as Desktop sorts them
+    match (c.kind.as_str(), c.ty.as_str()) {
+        ("points", "exclude") => "excluded".into(),
+        ("points", _) => "included".into(),
+        _ => c.name.as_deref().unwrap_or(&c.field).to_lowercase(),
+    }
 }
 
 /// A filter card dragged to a new place in its section (`filter.order`).
@@ -455,8 +465,18 @@ pub fn relative_words(rel: &Value, l: Lang) -> String {
     t
 }
 
-/// A card's title: the field's name (an aggregation as Desktop names it).
+/// A card's title: the field's name (an aggregation as Desktop names it); an Include or Exclude
+/// card's type and number of points, `Excluded (2)`.
 pub fn card_label(c: &Card, l: Lang) -> String {
+    if c.kind == "points" {
+        let n = arr(c.condition.get("points")).len();
+        let what = if c.ty == "exclude" {
+            l.t("Excluded", "Exclus")
+        } else {
+            l.t("Included", "Inclus")
+        };
+        return format!("{what} ({n})");
+    }
     let name = c.name.clone().unwrap_or_else(|| c.field.clone());
     if c.kind == "aggregation"
         && let Some(f) = c.field.split('(').next().filter(|f| !f.is_empty())
@@ -472,6 +492,33 @@ pub fn card_label(c: &Card, l: Lang) -> String {
         return format!("{what} {name}");
     }
     name
+}
+
+/// The points of an Include or Exclude card as the pane writes them, in the card's order: each
+/// value followed by its column's name, the values of one point joined by `+`
+/// (`Toys (Category) + Gamma (Product)`), at most `limit`.
+pub fn point_texts(c: &Card, l: Lang, limit: usize) -> Vec<String> {
+    arr(c.condition.get("points"))
+        .iter()
+        .take(limit)
+        .map(|p| {
+            arr(Some(p))
+                .iter()
+                .map(|e| {
+                    let field = e.get("field").and_then(Value::as_str).unwrap_or_default();
+                    // 'Table'[Column] -> Column
+                    let column = field
+                        .rsplit_once('[')
+                        .map_or(field, |(_, c)| c.strip_suffix(']').unwrap_or(c));
+                    format!(
+                        "{} ({column})",
+                        value_text(e.get("value").unwrap_or(&Value::Null), l)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" + ")
+        })
+        .collect()
 }
 
 /// A value as a card writes it (`(Blank)` for null).
@@ -538,6 +585,13 @@ pub fn summary(c: &Card, l: Lang) -> String {
     };
     let more = |key: &str| arr(c.condition.get(key)).len() > 6;
     match c.ty.as_str() {
+        "include" | "exclude" if c.kind == "points" => {
+            let mut t = point_texts(c, l, 20).join(", ");
+            if arr(c.condition.get("points")).len() > 20 {
+                t.push_str(", …");
+            }
+            t
+        }
         "basic" if c.condition.get("not_in").is_some() => {
             let mut t = format!("{} {}", l.t("is not", "n'est pas"), list("not_in").join(", "));
             if more("not_in") {
@@ -855,6 +909,20 @@ impl Target {
         }
         if let Some(v) = &self.visual {
             p["visual"] = json!(v);
+        }
+        p
+    }
+
+    /// The parameters that name card `c`: its field, or its name for a card without one
+    /// (Include, Exclude: `visual.filter` and `visual.clear_filters` take `card`).
+    fn card_params(&self, c: &Card) -> Value {
+        if c.kind != "points" {
+            return self.params(&c.field);
+        }
+        let mut p = self.params(&c.field);
+        if let Some(o) = p.as_object_mut() {
+            o.remove("field");
+            o.insert("card".into(), json!(c.field));
         }
         p
     }
@@ -1447,7 +1515,8 @@ fn card_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, st: &mut FiltersUi, acts: 
         .corner_radius(CornerRadius::same(4))
         .inner_margin(egui::Margin::same(6));
     // a card of the level's filterConfig is dragged to a new place in its section (an author's)
-    let draggable = c.own && !cx.reader && cx.order.is_ok();
+    // (an Include or Exclude card has no field to place it by)
+    let draggable = c.own && c.kind != "points" && !cx.reader && cx.order.is_ok();
     frame
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1525,26 +1594,29 @@ fn card_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, st: &mut FiltersUi, acts: 
                     st.open.insert(key.clone());
                 }
             }
-            let has_cond = c.ty != "none";
-            // the eraser: clear the condition, keep the card
-            let er = Rect::from_center_size(pos2(head.max.x - 34.0, head.min.y + 10.0), vec2(18.0, 18.0));
-            let clear_tip = format!("{} {label}", l.t("Clear filter on", "Effacer le filtre sur"));
-            let can_clear = cx.clear.is_ok() && has_cond;
-            let err = ui.interact(
-                er,
-                ui.scope_id().with(("clear", &key)),
-                if can_clear { Sense::click() } else { Sense::hover() },
-            );
-            if err.hovered() && can_clear {
-                ui.painter().rect_filled(er, CornerRadius::same(4), t.pressed);
-            }
-            icons::paint(ui.painter(), er.shrink(3.0), Icon::Undo, fg_dim, !can_clear);
-            err.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_clear, &clear_tip));
-            let err = err.on_hover_text(&clear_tip);
-            if err.clicked() && can_clear {
-                let mut p = cx.target.params(&c.field);
-                p["keep_cards"] = json!(true);
-                acts.push(Act::Run(cx.target.scope.clear_cmd(), p));
+            // the eraser: clear the condition, keep the card (Desktop's Include and Exclude cards have
+            // none: they are removed, not cleared)
+            if c.kind != "points" {
+                let has_cond = c.ty != "none";
+                let er = Rect::from_center_size(pos2(head.max.x - 34.0, head.min.y + 10.0), vec2(18.0, 18.0));
+                let clear_tip = format!("{} {label}", l.t("Clear filter on", "Effacer le filtre sur"));
+                let can_clear = cx.clear.is_ok() && has_cond;
+                let err = ui.interact(
+                    er,
+                    ui.scope_id().with(("clear", &key)),
+                    if can_clear { Sense::click() } else { Sense::hover() },
+                );
+                if err.hovered() && can_clear {
+                    ui.painter().rect_filled(er, CornerRadius::same(4), t.pressed);
+                }
+                icons::paint(ui.painter(), er.shrink(3.0), Icon::Undo, fg_dim, !can_clear);
+                err.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_clear, &clear_tip));
+                let err = err.on_hover_text(&clear_tip);
+                if err.clicked() && can_clear {
+                    let mut p = cx.target.params(&c.field);
+                    p["keep_cards"] = json!(true);
+                    acts.push(Act::Run(cx.target.scope.clear_cmd(), p));
+                }
             }
             lock_and_eye(ui, cx, c, head, &key, &label, acts);
             // ×: remove a card added by hand
@@ -1558,7 +1630,7 @@ fn card_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, st: &mut FiltersUi, acts: 
                 icons::paint(ui.painter(), xr.shrink(4.0), Icon::Close, fg_dim, false);
                 x.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
                 if x.on_hover_text(&tip).clicked() {
-                    acts.push(Act::Run(cx.target.scope.clear_cmd(), cx.target.params(&c.field)));
+                    acts.push(Act::Run(cx.target.scope.clear_cmd(), cx.target.card_params(c)));
                     st.open.remove(&key);
                 }
             }
@@ -1672,7 +1744,7 @@ fn lock_and_eye(
             Ok(()) => r.on_hover_text(&tip),
         };
         if r.clicked() && enabled {
-            let mut p = cx.target.params(&c.field);
+            let mut p = cx.target.card_params(c);
             p[param] = json!(!on);
             acts.push(Act::Run(cx.target.scope.filter_cmd(), p));
         }
@@ -1682,6 +1754,10 @@ fn lock_and_eye(
 fn card_body(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut FiltersUi, acts: &mut Vec<Act>) {
     let l = cx.lang;
     let t = Tokens::get(ui.ctx());
+    if c.kind == "points" {
+        points_body(ui, c, l);
+        return;
+    }
     let enabled = cx.edit.is_ok();
     let column = c.kind == "column";
     let mut d = st.drafts.get(key).cloned().unwrap_or_else(|| draft_of(c));
@@ -1763,6 +1839,17 @@ fn card_body(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut Filt
         }
     }
     st.drafts.insert(key.to_string(), d);
+}
+
+/// An Include or Exclude card's points, one per line, read-only as Desktop lists them (the card
+/// is removed, locked or hidden from its header; its points are not edited).
+fn points_body(ui: &mut Ui, c: &Card, l: Lang) {
+    let t = Tokens::get(ui.ctx());
+    ui.add_space(2.0);
+    for text in point_texts(c, l, 200) {
+        let r = ui.label(egui::RichText::new(&text).size(11.0).color(t.text));
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListItem, false, &text));
+    }
 }
 
 /// Moves the card's filter edits pushed since `from` into the pane's waiting edits.

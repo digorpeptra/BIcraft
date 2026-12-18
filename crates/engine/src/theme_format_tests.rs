@@ -284,6 +284,21 @@ fn ribbon_bands_spacing_and_totals() {
 }
 
 #[test]
+fn waterfall_max_breakdowns_reaches_the_format() {
+    let v = visual(
+        "waterfallChart",
+        json!({"breakdown": [{"properties": {"maxBreakdowns": lit("2L")}}]}),
+    );
+    assert_eq!(fmt(&v, None)["waterfall"], json!({"max_breakdowns": 2}));
+    // other types do not get it
+    let c = visual(
+        "columnChart",
+        json!({"breakdown": [{"properties": {"maxBreakdowns": lit("2L")}}]}),
+    );
+    assert!(visual_format(&c, None).get("waterfall").is_none());
+}
+
+#[test]
 fn table_parts_totals_widths_and_text_size() {
     let t = theme(json!({"tableEx": {"*": {
         "columnHeaders": [{"fontColor": {"solid": {"color": "#FFFFFF"}}, "backColor": {"solid": {"color": "#102030"}}}],

@@ -261,6 +261,7 @@ Colors resolve literals and `ThemeDataColor` (`ColorId` 0 = background, 1 = fore
                                  "bar": { "from": 0, "to": 0.62, "color": "#5F6B6D" },
                                  "icon": { "name": "TrafficHigh" | "url": "data:image/svg+xml;utf8,…",  // url: Icons › Field value
                                            "position": "before|after|only", "align": "top|middle|bottom" } } ],
+              "gradient_legend": { "min": 70250, "max": 301200, "colors": [ "#DEEFFF", "#75A1C6", "#0B5394" ] },  // a chart's gradient data colours: the field's range, the colours at its ends and middle
               "row_colors": { "colors.value": [ "#B4540A", null ] } },  // BIcraft visuals: a measure's colour per row
     "text": { "paragraphs": [ { "align": "left|center|right", "runs": [ { "text": "…", "bold": true,
               "italic": true, "underline": true, "font_size": 14, "color": "#252423",
@@ -701,6 +702,7 @@ only when the theme or the visual sets it.
   "ribbon": { "show": true, "color": "#A0A0A0", "match_color": true, "transparency": 30,  // ribbonChart only
               "border": false, "border_color": "#252423", "border_match": false, "border_width": 1,
               "border_transparency": 0, "gap": 5 },           // ribbonBands, layout.ribbonGapSize (Spacing)
+  "waterfall": { "max_breakdowns": 5 },                          // waterfallChart only: breakdown.maxBreakdowns
   "totals": { "show": true, "color": "#252423", "font_size": 9, "font_family": "Segoe UI",  // ribbonChart only
               "bold": false, "display_units": 1000, "precision": 1 },
   "table": { "row_padding": 6, "font_size": 10.5, "header_font_size": 10.5,  // tableEx / pivotTable only
@@ -722,7 +724,8 @@ clears it —, `backgroundColor`, `backgroundTransparency`, `labelStyle`,
 `referenceLabel`, `referenceLabelTitle`/`Value`/`Detail`; `gauge` ← `axis` (`min`/`max`/`target`
 literals; a field expression — Desktop's fx binding — becomes `{field, column?}`, `column` being
 the visual's data column when the field is also bound), `calloutValue`, `target`,
-`dataPoint.target`; `pie` ← `slices` (`innerRadiusRatio`, `startAngle`); `table` ← `grid.rowPadding`,
+`dataPoint.target`; `pie` ← `slices` (`innerRadiusRatio`, `startAngle`); `waterfall` ←
+`breakdown.maxBreakdowns`; `table` ← `grid.rowPadding`,
 `values.fontSize`, `columnHeaders.fontSize` (theme then visual), plus the visual's `columnWidth`
 entries with a `metadata` selector (`column`: that projection's data column, `width` in px) and
 its `sortDefinition` fields bound to the visual (`crates/engine/src/snapshot_visual.rs`). Enumerations shown
@@ -868,6 +871,20 @@ route fails, the page is drawn as usual and the page information says "High cont
 available" with the reason.
 Test: `pages_are_drawn_in_high_contrast` (crates/view/tests/server.rs: the image served is the
 renderer's high-contrast picture of the page, not its plain one).
+
+The page's scroll positions (#35, 2026-12-18) go with the request as `s`: entries
+`<visual>.<first>[.<across>]` joined by `-`, where `<visual>` is the visual's index on the page
+(`report.pages[i].visuals`), `<first>` the first row, card, item or category shown and `<across>`
+the first column of a grid scrolled sideways. `scroll_of` (`crates/view/src/contrast.rs`) reads it as hostile
+input: digits only, a visual the page has, values up to 1,000,000, at most 64 entries; anything
+else answers 400. The viewer passes the positions to `RenderOptions::scroll`, so the renderer draws
+from them and clamps them to what it holds; each drawing is cached per snapshot, page and `s`. Its
+hit map carries each `scroll_view` region as `scroll` (the bar's unit, direction, key, first,
+shown, count, step, area and thumb) and each slicer item's `check` (label, state, radio, place,
+items per scroll step), over which the page lays its scroll bars and slicer items. `api/drawn`
+takes `s` the same way. Test: `drawn_pages_scroll_from_the_readers_positions`
+(crates/view/tests/server.rs: the scrolled drawing starts at the item asked, its id and pixels
+differ, bad positions answer 400).
 
 `bicraft-cli serve` answers the same route under `/w/<id>/view/` (2026-12-12): `GET
 api/contrast/<page>?v=<view>` draws the page of that view's own snapshot (its slicers, selections
@@ -1127,6 +1144,11 @@ where a `CARD` is
 - `type` `none` is a card without a condition (Desktop's "is (All)"): a field dropped on the
   pane, or a condition cleared with `*.clear_filters {keep_cards: true}`. `other` is a condition
   BIcraft does not read (relative dates, tuples…), kept as written; its `condition` is `null`.
+- `type` `include` and `exclude` (2026-12-18) are Include and Exclude cards
+  (`visual.include`, `visual.exclude`, docs/formats/pbir.md "Include and Exclude"): `kind`
+  `points`, `field` `null` (the card goes by its `name`: `visual.filter {card, locked |
+  hidden}`, `visual.clear_filters {card}`), `condition` `{points: [[{field, value}]]}`, the
+  points it keeps or removes in Desktop's order, each a list of its grouping values.
 - `condition` has the shape of `visual.filter`'s parameters, so a client edits a card by
   sending it back with its changes (`visual.filter`, `page.filter`, `report.filter`).
 - `fields[].display_name` is the field's name for this visual only (`visual.rename_field`, the
@@ -1655,28 +1677,36 @@ same fields into the report (one edit, undoable, Desktop's filter names) and dro
 state of those visuals: Desktop saves its drill state with the file, BIcraft when asked.
 
 Behaviour from Microsoft Learn ("Drill mode in a visual", "Set up drillthrough", "Create report
-tooltips", read 2026-11-06); not recorded in Desktop yet (**documented, not measured**).
+tooltips", read 2026-11-06), checked against Power BI Desktop 2.160.1151.0 (2026-12-01) and
+2.161.851.0 (2026-12-17: drill mode, the header icons, a matrix's expansion, the saved state;
+[formats/drill-desktop.md](formats/drill-desktop.md)).
 
 **Per visual** (`report.pages[].visuals[]`):
 
 ```json
 { "drill": { "role": "Category", "levels": ["Category", "Product"], "top": 0, "bottom": 0,
-             "mode": false, "can_up": false, "can_down": true,
-             "path": [{"level": 0, "value": "Wheels"}], "matrix": false,
+             "mode": false, "can_up": false, "can_down": true, "can_next": true, "can_expand": true,
+             "path": [{"level": 0, "value": "Wheels"}], "hidden": [], "matrix": false,
              "expansion": {"open": [false], "toggled": [["Wheels"]]} | null,
-             "roles": [{"role": "Rows", "can_up": false, "can_down": true, "mode": false}, {"role": "Columns", …}] },
+             "roles": [{"role": "Rows", "can_up": false, "can_down": true, "can_next": true,
+                        "can_expand": true, "mode": false}, {"role": "Columns", …}] },
   "interaction": { "drillthrough": [{"page": "…", "label": "Detail", "columns": [0], "cross_report": false}],
                    "tooltip_page": "…" } }
 ```
 
 - `drill`: a visual whose first drill role (`drilldown.roles`: chart axes, matrix rows) holds two
   or more columns or hierarchy levels. `top` / `bottom`: the displayed levels (`bottom > top`:
-  expanded down); `path`: the values drilled into above `top`; `mode`: drill mode is on;
+  expanded down); `path`: the values drilled into above `top`, shown above the displayed levels
+  (a chart's outer labels, a matrix's expanded parent rows) except the levels in `hidden` (those
+  *next level* moved past: their filter stays, they are no longer shown); `can_next` /
+  `can_expand`: whether *go to the next level* and *expand all down one level* are offered (not
+  while levels are expanded, and not after a skipped level, as Desktop greys them); `mode`: drill
+  mode is on;
   `expansion`: a matrix's expansion as the reader set it (`null`: the saved one). Without a
   reader state the visual's saved state is described (`active` flags, `Drill` filters). `roles`
   (2026-12-01): a visual with two drill roles of two levels or more (a matrix with hierarchies on
   Rows and Columns) lists each with what its header icons can do, the reader's state for the role
-  it drills and the saved one for the other; the shells' header then offers "Drill on" Rows or
+  it drills and the saved one for the other (each role keeps its own reader state); the shells' header then offers "Drill on" Rows or
   Columns (Desktop's choice) and every drill action sends that `role`. Absent with one role.
 - `interaction.drillthrough`: the drillthrough pages a point of the visual reaches, with the data
   columns that feed them: a page one of whose drillthrough fields "used as category" is a
@@ -1699,9 +1729,9 @@ tooltips", read 2026-11-06); not recorded in Desktop yet (**documented, not meas
 |---|---|---|
 | `drill_down` | `page, visual, point?, role?` | the displayed levels' values of the point become drill filters; the next level is shown. Without `point`: the one point selected in the visual (the header's drill down on a selected point with drill mode off, which Desktop drills alone; refused with none or several) |
 | `drill_up` | `page, visual, role?` | undoes the last expansion, else the last level drilled into |
-| `drill_next` | `page, visual, role?` | "Go to the next level": every point moves down one level, no filter |
-| `drill_expand` | `page, visual, role?` | "Expand all down one level": the next level is added under the shown ones (charts group by both, labels concatenated) |
-| `drill_mode` | `page, visual, on?` | toggles drill mode: a `select` on a point of the visual drills into it (answer `drilled: true`); at the lowest level it selects |
+| `drill_next` | `page, visual, role?` | "Go to the next level": every point moves down one level; the drill filters stay, the levels drilled into are no longer shown; refused while levels are expanded |
+| `drill_expand` | `page, visual, role?` | "Expand all down one level": the next level is added under the shown ones (charts group by both, labels concatenated); refused when a level above the shown ones was skipped by `drill_next` |
+| `drill_mode` | `page, visual, on?` | toggles drill mode: a `select` on a point of the visual drills into it (answer `drilled: true`); at the lowest level it does nothing (`drilled: false`, no selection) |
 | `matrix_expand` / `matrix_collapse` | `page, visual, path: [values] \| level: n \| all: true` | a member (+/−, "Selection"; `path` from the top level shown), an entire level (0: the top one shown), or everything; expanding the deepest level shown adds the next one |
 | `drillthrough` | `page, visual, point, target, report?` | opens `target` with its drillthrough filters set from the point (a field used as category takes the point's value of it; a summarized field carries the point's other grouping values as page filters); "Keep all filters" (unless `acceptsFilterContext: None`) also carries the source visual's page filters, own filters (drill and cross-filter included) and the selections of the slicers that reach it; the source page goes in the Back history. With `report`: a page of another report, see below |
 | `drillthrough_apply` | `target, values, point?, context?, source?` | in the other report's session, applies the handoff of a cross-report `drillthrough` (below) |

@@ -10,6 +10,10 @@
 //! `GET /api/drawn/<page>` answers the same for the page drawn in its own colours: page.html
 //! shows a report-page tooltip with it (the tooltip page under the hovered point, as the
 //! snapshot evaluated it after `view.interact {action: "tooltip"}`, docs/view-snapshot.md).
+//!
+//! Both take the reader's scroll positions (#35) as the query's `s` ([`scroll_of`]): the page is
+//! drawn from them (`RenderOptions::scroll`), and the hit map carries each `scroll_view` region,
+//! where page.html lays a visual's scroll bar.
 
 use std::collections::HashMap;
 use std::net::TcpStream;
@@ -34,12 +38,18 @@ const MAX_HITS: usize = 20_000;
 const SCALE: f32 = 2.0;
 /// The highest page index asked for.
 const MAX_PAGE: usize = 10_000;
+/// Most scroll positions one drawing takes.
+const MAX_SCROLLED: usize = 64;
+/// The farthest item a scroll position names (the renderer clamps it to the items it has).
+const MAX_SCROLL: usize = 1_000_000;
 
 /// A page drawn (in high contrast, or in its own colours for `DRAWN_ROUTE`).
 pub(crate) struct Drawn {
     seq: u64,
     /// The page index, with [`OWN_COLOURS`] for a drawing in the page's own colours.
     page: usize,
+    /// The reader's scroll positions it was drawn from (the query's `s`, as sent).
+    scroll: String,
     /// The image's asset id (unique to this run, snapshot and page).
     id: String,
     png: Arc<[u8]>,
@@ -56,9 +66,72 @@ fn run_prefix() -> &'static str {
 /// Marks the page key of a drawing in the page's own colours (page indexes stay far below).
 const OWN_COLOURS: usize = 1 << 31;
 
-/// The asset id of page key `page` of snapshot `seq`: 40 hex digits.
-fn asset_id(seq: u64, page: usize) -> String {
-    format!("{}{seq:016x}{:08x}", run_prefix(), page & 0xFFFF_FFFF)
+/// The asset id of page key `page` of snapshot `seq` drawn from scroll positions `scroll`: 48
+/// hex digits.
+fn asset_id(seq: u64, page: usize, scroll: &str) -> String {
+    // FNV-1a of the positions: drawings of one page at other positions get other ids
+    let h = scroll.bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    format!("{}{seq:016x}{:08x}{h:08x}", run_prefix(), page & 0xFFFF_FFFF)
+}
+
+/// The reader's scroll positions on page `page` of `snap` from the query's `s` value (#35):
+/// entries `<visual>.<first>` or `<visual>.<first>.<across>` joined by `-`, where `<visual>` is
+/// the visual's index in the page's `visuals`, `<first>` the first item shown down (or along a
+/// visual's only bar) and `<across>` a grid's first column shown sideways. They become
+/// `RenderOptions::scroll` (by the visual's name, the second under `hits::across_key`). `Err`
+/// for anything else: a malformed entry, an index past the page's visuals or a visual without a
+/// name, a position past [`MAX_SCROLL`], more than [`MAX_SCROLLED`] entries.
+fn scroll_of(snap: &Value, page: usize, raw: Option<&str>) -> Result<HashMap<String, usize>, String> {
+    let mut out = HashMap::new();
+    let raw = raw.unwrap_or_default();
+    if raw.is_empty() {
+        return Ok(out);
+    }
+    let visuals = snap
+        .pointer(&format!("/report/pages/{page}/visuals"))
+        .and_then(Value::as_array);
+    let number = |t: &str, most: usize| -> Result<usize, String> {
+        if t.is_empty() || t.len() > 7 || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("malformed scroll position {t:?}"));
+        }
+        t.parse::<usize>()
+            .ok()
+            .filter(|n| *n <= most)
+            .ok_or_else(|| format!("scroll position {t} out of range"))
+    };
+    for (k, entry) in raw.split('-').enumerate() {
+        if k >= MAX_SCROLLED {
+            return Err(format!("more than {MAX_SCROLLED} scroll positions"));
+        }
+        let mut parts = entry.split('.');
+        let (Some(vi), Some(first), across, None) = (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(format!(
+                "malformed scroll entry {:?}",
+                entry.chars().take(40).collect::<String>()
+            ));
+        };
+        let vi = number(vi, MAX_PAGE)?;
+        let name = visuals
+            .and_then(|v| v.get(vi))
+            .and_then(|v| v.get("name"))
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| format!("the page has no visual {vi}"))?;
+        let first = number(first, MAX_SCROLL)?;
+        if first > 0 {
+            out.insert(name.to_string(), first);
+        }
+        if let Some(across) = across {
+            let across = number(across, MAX_SCROLL)?;
+            if across > 0 {
+                out.insert(bicraft_render::hits::across_key(name), across);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The image of a drawing whose asset id is `id`, if it is kept.
@@ -76,6 +149,7 @@ pub(crate) fn draw(
     seq: u64,
     page: usize,
     high_contrast: bool,
+    scroll: Option<&str>,
 ) -> Result<(Value, Vec<u8>), (Status, String)> {
     let pages = snap
         .pointer("/report/pages")
@@ -84,12 +158,14 @@ pub(crate) fn draw(
     if page >= pages {
         return Err((Status::NotFound, format!("the report has no page {page}")));
     }
+    let positions = scroll_of(snap, page, scroll).map_err(|e| (Status::BadRequest, e))?;
     let fonts = FontBook::with(Vec::new(), true);
     let opts = RenderOptions {
         scale: SCALE,
         system_fonts: true,
         hits: true,
         high_contrast,
+        scroll: positions,
         ..RenderOptions::default()
     };
     let img = bicraft_render::render_page(snap, page, assets, &fonts, &opts)
@@ -107,7 +183,7 @@ pub(crate) fn draw(
     let body = json!({
         "seq": seq,
         "page": page,
-        "asset": asset_id(seq, key(page, high_contrast)),
+        "asset": asset_id(seq, key(page, high_contrast), scroll.unwrap_or_default()),
         "width": f64::from(img.width) / scale,
         "height": f64::from(img.height) / scale,
         "hits": hits,
@@ -126,8 +202,14 @@ pub(crate) fn page_index(rest: &str) -> Option<usize> {
 }
 
 /// Answers `GET /api/contrast/<page>` (`high_contrast`) or `GET /api/drawn/<page>` for the
-/// latest snapshot.
-pub(crate) fn serve(stream: &mut TcpStream, shared: &Shared, rest: &str, high_contrast: bool) {
+/// latest snapshot, from the reader's scroll positions `scroll` (the query's `s`).
+pub(crate) fn serve(
+    stream: &mut TcpStream,
+    shared: &Shared,
+    rest: &str,
+    high_contrast: bool,
+    scroll: Option<&str>,
+) {
     let json_reply = |stream: &mut TcpStream, status: Status, body: &str| {
         let _ = write_response(
             stream,
@@ -148,7 +230,9 @@ pub(crate) fn serve(stream: &mut TcpStream, shared: &Shared, rest: &str, high_co
     let kept = {
         let kept = shared.contrast.lock().unwrap_or_else(|e| e.into_inner());
         kept.iter()
-            .find(|d| d.seq == seq && d.page == key(page, high_contrast))
+            .find(|d| {
+                d.seq == seq && d.page == key(page, high_contrast) && d.scroll == scroll.unwrap_or_default()
+            })
             .map(|d| Arc::clone(&d.body))
     };
     if let Some(body) = kept {
@@ -164,16 +248,17 @@ pub(crate) fn serve(stream: &mut TcpStream, shared: &Shared, rest: &str, high_co
         .iter()
         .map(|(id, (_, bytes))| (id.clone(), Arc::clone(bytes)))
         .collect();
-    match draw(&snap, &assets, seq, page, high_contrast) {
+    match draw(&snap, &assets, seq, page, high_contrast, scroll) {
         Ok((body, png)) => {
             let text: Arc<str> = Arc::from(body.to_string());
-            let id = asset_id(seq, key(page, high_contrast));
+            let id = asset_id(seq, key(page, high_contrast), scroll.unwrap_or_default());
             {
                 let mut kept = shared.contrast.lock().unwrap_or_else(|e| e.into_inner());
                 kept.retain(|d| d.id != id);
                 kept.push(Drawn {
                     seq,
                     page: key(page, high_contrast),
+                    scroll: scroll.unwrap_or_default().to_string(),
                     id,
                     png: Arc::from(png),
                     body: Arc::clone(&text),

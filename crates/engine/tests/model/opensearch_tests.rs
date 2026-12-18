@@ -267,13 +267,62 @@ fn elasticsearch_from_navigator_to_load_with_basic_sign_in() {
     let rows = run(&mut s, "table.rows", json!({"table": "Orders"}));
     assert_eq!(rows["rows"].as_array().map(Vec::len), Some(5), "{rows}");
 
-    // keyColumnName: refused with the reason
+    // keyColumnName: each document's identifier in that column, read through the search API; a
+    // filter applies after the read
     let keyed = json!({
-        "expression": format!("ElasticSearch.Database(\"{url}\", \"ID\"){{[Name=\"orders\",Kind=\"Table\"]}}[Data]"),
+        "expression": format!(
+            "let t = ElasticSearch.Database(\"{url}\", \"ID\"){{[Name=\"orders\",Kind=\"Table\"]}}[Data] \
+             in Table.SelectRows(t, each [amount] > 20)"
+        ),
         "allow_connectors": ["elasticsearch"],
     });
-    let e = s.execute("query.preview", &keyed).unwrap_err();
-    assert!(e.contains("_id"), "{e}");
+    let preview = run(&mut s, "query.preview", keyed);
+    let columns: Vec<&str> = preview["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str().or(c.as_str()))
+        .collect();
+    assert_eq!(columns, ["ID", "region", "amount", "at"], "{preview}");
+    let ids: Vec<&Value> = preview["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r[0])
+        .collect();
+    assert_eq!(
+        ids,
+        [&json!("orders-3"), &json!("orders-4"), &json!("orders-5")],
+        "{preview}"
+    );
+    assert_eq!(srv.seen().pits_opened, ["orders"]);
+    assert_eq!(srv.open_pits(), 0);
+    // the Navigator writes the key column into each item's query; a blank one reads none
+    let keyed = run(
+        &mut s,
+        "source.navigate",
+        json!({"kind": "elasticsearch", "url": url, "key_column": "ID"}),
+    );
+    let m = keyed["items"][0]["m"].as_str().unwrap_or_default();
+    assert!(
+        m.contains(&format!("ElasticSearch.Database(\"{url}\", \"ID\")")),
+        "{keyed}"
+    );
+    let blank = run(
+        &mut s,
+        "source.navigate",
+        json!({"kind": "elasticsearch", "url": url, "key_column": " "}),
+    );
+    assert!(
+        blank["items"][0]["m"]
+            .as_str()
+            .is_some_and(|m| m.contains(&format!("ElasticSearch.Database(\"{url}\")"))),
+        "{blank}"
+    );
+    for bad in [json!("a\nb"), json!("x".repeat(1025)), json!(7)] {
+        let p = json!({"kind": "elasticsearch", "url": url, "key_column": bad});
+        assert!(s.execute("source.navigate", &p).is_err(), "{p}");
+    }
 
     let settings = run(&mut s, "source.settings", json!({}));
     let row = settings["sources"]

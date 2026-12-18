@@ -12,6 +12,9 @@
 //! - The navigation table is the service document's entity sets (`Name`, `Data`, `Signature`
 //!   `"table"`, `Kind` `"Table"`), as `OData.Feed` gives them; a set's rows follow
 //!   `@odata.nextLink` on the feed's origin, within the page and row caps of [`crate::Settings`].
+//! - Folding is the OData connector's, limited to what the warehouse accepts: a `$filter` only
+//!   when every condition is on `DateKey` or `RowLastModifiedDateTimeUTC` ([`FILTER_PROPERTIES`]),
+//!   no `$orderby`; the evaluator filters and sorts the rest once the rows are read.
 //!
 //! See docs/formats/intune.md.
 //! Role: connect connector
@@ -37,6 +40,9 @@ const HOST_SUFFIX: &str = ".manage.microsoft.com";
 const HISTORY_DAYS: [u32; 9] = [1, 2, 3, 4, 5, 6, 7, 14, 30];
 /// Most query options of a feed URL.
 const MAX_QUERY: usize = 32;
+/// The only properties the warehouse filters on (Learn, Intune Data Warehouse API endpoint:
+/// `lt`, `le`, `eq`, `ge`, `gt` joined by `and`; any other is a bad request).
+pub const FILTER_PROPERTIES: [&str; 2] = ["DateKey", "RowLastModifiedDateTimeUTC"];
 
 /// The token scope of an Intune feed URL: [`TOKEN_SCOPE`] when the URL is on an Intune service
 /// host, else `None` (the source's own default).
@@ -133,6 +139,7 @@ pub fn open(client: Arc<Client>, opts: odata::Options) -> Result<Feed, ConnectEr
     require_entra(&client, &opts.url, FUNCTION, &opts.url)?;
     let mut feed = Feed::open(client, opts)?;
     feed.query_on_metadata();
+    feed.filter_only(&FILTER_PROPERTIES);
     Ok(feed)
 }
 

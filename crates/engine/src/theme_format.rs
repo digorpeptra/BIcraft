@@ -281,6 +281,10 @@ const RIBBON_BANDS: &Spec = &[
 /// A ribbon chart's Spacing (`layout.ribbonGapSize`, a percentage of the tallest column).
 const RIBBON_LAYOUT: &Spec = &[("gap", "ribbonGapSize", K::Num)];
 
+/// A waterfall's Breakdown card: how many breakdown items a category shows before the rest join
+/// one "Other" step (`breakdown.maxBreakdowns`).
+const WATERFALL_BREAKDOWN: &Spec = &[("max_breakdowns", "maxBreakdowns", K::Num)];
+
 /// Total labels over stacked columns (`totals`).
 const TOTALS: &Spec = &[
     ("show", "show", K::Plain),
@@ -771,6 +775,11 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
         && let Some(s) = collect(v, theme, "slices", SLICES)
     {
         o.insert("pie".into(), Value::Object(s));
+    }
+    if is_type(v, &["waterfallChart"])
+        && let Some(x) = collect(v, theme, "breakdown", WATERFALL_BREAKDOWN)
+    {
+        o.insert("waterfall".into(), Value::Object(x));
     }
     if is_type(v, &["ribbonChart"]) {
         let mut r = collect(v, theme, "ribbonBands", RIBBON_BANDS).unwrap_or_default();

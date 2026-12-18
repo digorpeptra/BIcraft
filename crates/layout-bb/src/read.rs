@@ -794,6 +794,8 @@ fn read_page(section: &Object, index: usize, pods: &mut Vec<(usize, Object)>) ->
             None => un.put(&top.key("visualContainers"), list.clone()),
         }
     }
+    // Containers hold group members' positions relative to their group; the model, page positions.
+    bicraft_report::groups::positions_to_page(&mut page);
     if !un.is_empty() {
         page.extra.insert(UNMAPPED_KEY.into(), un.into_value());
     }

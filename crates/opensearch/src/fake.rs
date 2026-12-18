@@ -12,7 +12,13 @@
 //! instead, answers `SHOW TABLES` (`catalog`, `name`, `type`, `kind`), `SHOW COLUMNS FROM "…"`
 //! (`column`, `type`, `mapping`) and the double-quoted `SELECT`, in the JSON format's `columns`
 //! and `rows`, records `POST /_sql/close`, and refuses with Elasticsearch's error shape (written
-//! from Elastic's public SQL documentation).
+//! from Elastic's public SQL documentation). A `SELECT` of a field holding an array is refused, as
+//! the SQL API refuses one by default. It also serves the search API as Elastic's public
+//! documentation describes it: `POST /<index>/_pit?keep_alive=…` opens a point in time, `POST
+//! /_search` with `pit`, `size`, `sort` on `_shard_doc`, `search_after` and `fields` answers
+//! `hits.hits[]` (`_id`, `sort`, `fields` as lists) and a new `pit_id` each time (the old one is
+//! then refused, so the client must use the latest), and `DELETE /_pit` closes it. With a
+//! [`Script::prefix`], every request must go under that path (a cluster behind a proxy).
 //!
 //! Role: serve connector (test)
 
@@ -27,12 +33,14 @@ use serde_json::{Value, json};
 
 use crate::Dialect;
 
-/// One index: its fields (name, JDBC type name) and its documents' rows.
+/// One index: its fields (name, JDBC type name), its documents' rows and their identifiers
+/// (`_id`, `<index>-<n>` by default).
 #[derive(Debug, Clone)]
 pub struct Index {
     pub name: String,
     pub fields: Vec<(String, String)>,
     pub rows: Vec<Vec<Value>>,
+    pub ids: Vec<String>,
 }
 
 impl Index {
@@ -44,6 +52,7 @@ impl Index {
                 .map(|(n, t)| (n.to_string(), t.to_string()))
                 .collect(),
             rows: rows.to_vec(),
+            ids: (1..=rows.len()).map(|i| format!("{name}-{i}")).collect(),
         }
     }
 }
@@ -74,6 +83,8 @@ pub struct Script {
     pub auth: Auth,
     pub raw: Option<Raw>,
     pub dialect: Dialect,
+    /// The path every request must go under (`/es`; empty: none).
+    pub prefix: String,
 }
 
 impl Script {
@@ -84,6 +95,7 @@ impl Script {
             auth,
             raw: None,
             dialect: Dialect::OpenSearch,
+            prefix: String::new(),
         }
     }
 
@@ -111,6 +123,14 @@ pub struct Seen {
     pub sign_ins: Vec<bool>,
     /// Each request's `Authorization` header (empty: none).
     pub authorizations: Vec<String>,
+    /// Each request's method and path (`POST /es/_sql`).
+    pub paths: Vec<String>,
+    /// The indexes a point in time was opened on.
+    pub pits_opened: Vec<String>,
+    /// The points in time closed.
+    pub pits_closed: Vec<String>,
+    /// The bodies of the searches (`POST /_search`).
+    pub searches: Vec<Value>,
 }
 
 #[derive(Default)]
@@ -118,6 +138,8 @@ struct State {
     seen: Seen,
     /// Open cursors: the columns' count is fixed; the rows left and the page size.
     cursors: HashMap<String, (Vec<Vec<Value>>, usize)>,
+    /// Open points in time: their latest id and index.
+    pits: HashMap<String, String>,
     next: u64,
 }
 
@@ -134,6 +156,11 @@ impl FakeServer {
 
     pub fn seen(&self) -> Seen {
         lock(&self.state).seen.clone()
+    }
+
+    /// The points in time still open.
+    pub fn open_pits(&self) -> usize {
+        lock(&self.state).pits.len()
     }
 }
 
@@ -163,6 +190,7 @@ pub fn start(script: Script) -> std::io::Result<FakeServer> {
 
 /// One request as read.
 struct Received {
+    method: String,
     target: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
@@ -187,6 +215,7 @@ fn serve(conn: TcpStream, script: &Script, state: &Mutex<State>) -> std::io::Res
         if r.read_line(&mut line)? == 0 {
             return Ok(());
         }
+        let method = line.split_whitespace().next().unwrap_or("").to_string();
         let target = line.split_whitespace().nth(1).unwrap_or("").to_string();
         let mut headers: Vec<(String, String)> = Vec::new();
         loop {
@@ -199,6 +228,7 @@ fn serve(conn: TcpStream, script: &Script, state: &Mutex<State>) -> std::io::Res
             }
         }
         let mut req = Received {
+            method,
             target,
             headers,
             body: Vec::new(),
@@ -282,7 +312,7 @@ fn aws_ok(req: &Received, given: &str, id: &str, secret: &str, region: &str) -> 
         service: "es",
     };
     let request = bicraft_sigv4::Request {
-        method: "POST",
+        method: &req.method,
         path,
         query: &query,
         headers: &headers,
@@ -335,16 +365,33 @@ fn answer(req: &Received, script: &Script, state: &Mutex<State>) -> (u16, String
             _ => error(d, 401, "security_exception", "Authentication finally failed", &format!("sent {sent}")),
         };
     }
+    let full = req.target.split('?').next().unwrap_or("");
+    lock(state).seen.paths.push(format!("{} {full}", req.method));
+    let Some(path) = full
+        .strip_prefix(script.prefix.as_str())
+        .filter(|p| p.starts_with('/'))
+    else {
+        return error(d, 404, "not_found", "no handler outside the proxy prefix", full);
+    };
     let text = String::from_utf8_lossy(&req.body).into_owned();
     if let Some(raw) = &script.raw
         && let Some(a) = raw(&text)
     {
         return a;
     }
-    let Ok(body) = serde_json::from_str::<Value>(&text) else {
-        return error(d, 400, "JsonParseException", "Invalid request body", "");
+    let body = if text.trim().is_empty() {
+        json!({})
+    } else {
+        let Ok(body) = serde_json::from_str::<Value>(&text) else {
+            return error(d, 400, "JsonParseException", "Invalid request body", "");
+        };
+        body
     };
-    let path = req.target.split('?').next().unwrap_or("");
+    if d == Dialect::Elasticsearch
+        && let Some(a) = search_api(req, path, &body, script, state)
+    {
+        return a;
+    }
     let (sql_path, format, close_path) = match d {
         Dialect::OpenSearch => ("/_plugins/_sql", "format=jdbc", "/_plugins/_sql/close"),
         Dialect::Elasticsearch => ("/_sql", "format=json", "/_sql/close"),
@@ -605,7 +652,7 @@ fn run(d: Dialect, query: &str, indexes: &[Index]) -> Answered {
         };
         tests.push((i, null));
     }
-    let rows = index
+    let rows: Vec<Vec<Value>> = index
         .rows
         .iter()
         .filter(|r| {
@@ -619,5 +666,181 @@ fn run(d: Dialect, query: &str, indexes: &[Index]) -> Answered {
                 .collect()
         })
         .collect();
+    // the SQL API refuses a field with several values (field_multi_value_leniency false); this
+    // wording is the fake's own
+    if d == Dialect::Elasticsearch
+        && let Some((_, (name, _))) = schema
+            .iter()
+            .enumerate()
+            .find(|(i, _)| rows.iter().any(|r| r.get(*i).is_some_and(Value::is_array)))
+    {
+        return Err(error(
+            d,
+            400,
+            "ql_illegal_argument_exception",
+            &format!("the field [{name}] has several values"),
+            "",
+        ));
+    }
     Ok((schema, rows))
+}
+
+/// `%XX` decoded (the index name of a path segment).
+fn decode(segment: &str) -> String {
+    let b = segment.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        let hex = b
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (c, hex) {
+            (b'%', Some(x)) => {
+                out.push(x);
+                i += 3;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The search API (Elasticsearch mode): `None` for the SQL endpoints.
+fn search_api(
+    req: &Received,
+    path: &str,
+    body: &Value,
+    script: &Script,
+    state: &Mutex<State>,
+) -> Option<(u16, String)> {
+    let d = Dialect::Elasticsearch;
+    if req.method == "DELETE" && path == "/_pit" {
+        let id = body.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let mut s = lock(state);
+        let found = s.pits.remove(&id).is_some();
+        s.seen.pits_closed.push(id);
+        return Some((
+            200,
+            json!({"succeeded": found, "num_freed": u8::from(found)}).to_string(),
+        ));
+    }
+    if let Some(index) = path.strip_prefix('/').and_then(|p| p.strip_suffix("/_pit")) {
+        let index = decode(index);
+        if !req.target.contains("keep_alive=") {
+            return Some(error(
+                d,
+                400,
+                "action_request_validation_exception",
+                "keep_alive is missing",
+                "",
+            ));
+        }
+        if !script.indexes.iter().any(|i| i.name == index) {
+            return Some(error(
+                d,
+                404,
+                "index_not_found_exception",
+                "no such index",
+                &index,
+            ));
+        }
+        let mut s = lock(state);
+        s.next += 1;
+        let id = format!("fakepit{}", s.next);
+        s.pits.insert(id.clone(), index.clone());
+        s.seen.pits_opened.push(index);
+        return Some((200, json!({"id": id}).to_string()));
+    }
+    if path.ends_with("/_search") && path != "/_search" {
+        return Some(error(
+            d,
+            400,
+            "illegal_argument_exception",
+            "a search with a point in time names no index",
+            path,
+        ));
+    }
+    if path != "/_search" {
+        return None;
+    }
+    let mut s = lock(state);
+    s.seen.searches.push(body.clone());
+    let pit = body
+        .pointer("/pit/id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let Some(name) = s.pits.remove(&pit) else {
+        return Some(error(
+            d,
+            404,
+            "search_context_missing_exception",
+            "No search context found for id",
+            &pit,
+        ));
+    };
+    if body.get("sort") != Some(&json!([{"_shard_doc": "asc"}])) {
+        s.pits.insert(pit, name);
+        return Some(error(d, 400, "illegal_argument_exception", "unexpected sort", ""));
+    }
+    let Some(index) = script.indexes.iter().find(|i| i.name == name) else {
+        return Some(error(d, 404, "index_not_found_exception", "no such index", &name));
+    };
+    let size = body.get("size").and_then(Value::as_u64).unwrap_or(10);
+    let start = body
+        .pointer("/search_after/0")
+        .and_then(Value::as_u64)
+        .map_or(0, |n| n + 1);
+    let asked: Vec<String> = body
+        .get("fields")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.get("field").and_then(Value::as_str).map(String::from))
+        .collect();
+    let mut hits = Vec::new();
+    for (n, row) in index
+        .rows
+        .iter()
+        .enumerate()
+        .skip(usize::try_from(start).unwrap_or(usize::MAX))
+    {
+        if hits.len() as u64 >= size {
+            break;
+        }
+        let mut fields = serde_json::Map::new();
+        for a in &asked {
+            let Some(i) = index.fields.iter().position(|(f, _)| f == a) else {
+                continue;
+            };
+            match row.get(i) {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(v)) => {
+                    fields.insert(a.clone(), Value::Array(v.clone()));
+                }
+                Some(v) => {
+                    fields.insert(a.clone(), json!([v]));
+                }
+            }
+        }
+        let id = index.ids.get(n).cloned().unwrap_or_default();
+        hits.push(json!({"_index": name, "_id": id, "_score": null, "sort": [n], "fields": fields}));
+    }
+    let new = format!("{pit}r");
+    s.pits.insert(new.clone(), name);
+    Some((
+        200,
+        json!({
+            "pit_id": new,
+            "took": 1,
+            "timed_out": false,
+            "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0},
+            "hits": {"hits": hits},
+        })
+        .to_string(),
+    ))
 }

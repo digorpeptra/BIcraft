@@ -1,7 +1,7 @@
 //! Tests of formatting states (`visual_states.rs`): the writers put stateful objects' properties
 //! in the `default` state entry (or the state named), `extract_props` round-trips them,
-//! `report.validate` warns about state-less ones; plus the gauge / KPI auto titles and the
-//! `goal` UI string.
+//! `report.validate` warns about state-less ones; plus the gauge, KPI and scatter auto titles and
+//! the `goal` UI string.
 
 use bicraft_report::{FieldBinding, FieldRef, Visual};
 use serde_json::{Value, json};
@@ -486,25 +486,27 @@ fn binding(role: &str, measure: &str) -> FieldBinding {
     }
 }
 
+/// The auto title of a `ty` visual binding `fields`, in UI language `lang`.
+fn title(ty: &str, fields: Vec<FieldBinding>, lang: &str) -> String {
+    let v = Visual {
+        visual_type: Some(ty.into()),
+        fields,
+        ..Default::default()
+    };
+    let labels: Vec<Option<String>> = v
+        .fields
+        .iter()
+        .map(|b| match &b.field {
+            FieldRef::Measure { measure, .. } => Some(measure.clone()),
+            FieldRef::Column { column, .. } => Some(column.clone()),
+            _ => None,
+        })
+        .collect();
+    visual_auto_title(&UiLanguage::parse(lang).unwrap(), &v, &labels).unwrap_or_default()
+}
+
 #[test]
 fn gauge_and_kpi_auto_titles() {
-    let title = |ty: &str, fields: Vec<FieldBinding>, lang: &str| {
-        let v = Visual {
-            visual_type: Some(ty.into()),
-            fields,
-            ..Default::default()
-        };
-        let labels: Vec<Option<String>> = v
-            .fields
-            .iter()
-            .map(|b| match &b.field {
-                FieldRef::Measure { measure, .. } => Some(measure.clone()),
-                FieldRef::Column { column, .. } => Some(column.clone()),
-                _ => None,
-            })
-            .collect();
-        visual_auto_title(&UiLanguage::parse(lang).unwrap(), &v, &labels).unwrap_or_default()
-    };
     // Desktop 2.158 (French UI): "Total, Low, High et Goal", whatever the binding order
     let gauge = vec![
         binding("TargetValue", "Goal"),
@@ -532,6 +534,65 @@ fn gauge_and_kpi_auto_titles() {
     // other visuals still name at most three values
     let many: Vec<FieldBinding> = (0..5).map(|i| binding("Y", &format!("V{i}"))).collect();
     assert_eq!(title("clusteredColumnChart", many, "en-US"), "V0, V1 and V2");
+}
+
+/// A scatter chart's auto title names its X, Y and size measures, as Power BI Desktop
+/// 2.161.732.0 titled the render test report's scatter charts (bicraft-render's
+/// tests/desktop/rendertest.json `scatter_titles`, French UI).
+#[test]
+fn scatter_auto_titles_name_both_axes() {
+    let rec: Value =
+        serde_json::from_str(include_str!("../../render/tests/desktop/rendertest.json")).unwrap();
+    for case in rec["scatter_titles"]["cases"].as_array().unwrap() {
+        let mut fields = vec![FieldBinding {
+            display_name: None,
+            show_as: None,
+            role: "Category".into(),
+            field: FieldRef::Column {
+                table: "Sales".into(),
+                column: case["category"].as_str().unwrap().into(),
+            },
+        }];
+        for role in ["X", "Y", "Size"] {
+            if let Some(m) = case[role.to_ascii_lowercase()].as_str() {
+                fields.push(binding(role, m));
+            }
+        }
+        let t = title("scatterChart", fields, "fr-FR");
+        assert_eq!(t.split(" par ").next(), case["title"].as_str(), "{t}");
+    }
+}
+
+/// A waterfall's auto title names its category and its breakdown, as Power BI Desktop 2.161.732.0
+/// titled them ("Total par Region et Category"; bicraft-render's tests/desktop/rendertest.json
+/// `fluent2_layout.waterfall_labels.titles`, French UI).
+#[test]
+fn waterfall_auto_titles_name_the_breakdown() {
+    let rec: Value =
+        serde_json::from_str(include_str!("../../render/tests/desktop/rendertest.json")).unwrap();
+    for case in rec["fluent2_layout"]["waterfall_labels"]["titles"]
+        .as_array()
+        .unwrap()
+    {
+        let col = |role: &str, name: &str| FieldBinding {
+            display_name: None,
+            show_as: None,
+            role: role.into(),
+            field: FieldRef::Column {
+                table: "Sales".into(),
+                column: name.into(),
+            },
+        };
+        let mut fields = vec![col("Category", case["category"].as_str().unwrap())];
+        if let Some(b) = case["breakdown"].as_str() {
+            fields.push(col("Breakdown", b));
+        }
+        fields.push(binding("Y", "Total"));
+        assert_eq!(
+            title("waterfallChart", fields, "fr-FR"),
+            case["title"].as_str().unwrap()
+        );
+    }
 }
 
 #[test]

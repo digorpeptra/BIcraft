@@ -35,7 +35,7 @@ fn session() -> Session {
     s
 }
 
-fn opened(lang: &str) -> Harness<'static, App> {
+pub(super) fn opened(lang: &str) -> Harness<'static, App> {
     let mut app = App::new(lang, engine_shell(Caps::DESKTOP, session)).with_sync_render();
     app.open_path(Path::new("shop.pbip"));
     let mut h = harness(app, (1500.0, 950.0));
@@ -62,13 +62,13 @@ fn opened(lang: &str) -> Harness<'static, App> {
     h
 }
 
-fn click(h: &mut Harness<'_, App>, label: &str) {
+pub(super) fn click(h: &mut Harness<'_, App>, label: &str) {
     h.get_by_label(label).click();
     steps(h, 3);
 }
 
 /// The last node labelled `label` (an editor tab or column header shares a main window label).
-fn last(h: &mut Harness<'_, App>, label: &str) {
+pub(super) fn last(h: &mut Harness<'_, App>, label: &str) {
     h.get_all_by_label(label).last().expect(label).click();
     steps(h, 3);
 }
@@ -83,7 +83,7 @@ fn type_into(h: &mut Harness<'_, App>, label: &str, text: &str) {
     steps(h, 2);
 }
 
-fn last_sent(h: &Harness<'_, App>, id: &str) -> Option<Value> {
+pub(super) fn last_sent(h: &Harness<'_, App>, id: &str) -> Option<Value> {
     h.state()
         .sent
         .iter()
@@ -103,12 +103,12 @@ fn until(h: &mut Harness<'_, App>, what: &str, done: impl Fn(&App) -> bool) {
     panic!("never: {what}");
 }
 
-fn editor(h: &Harness<'_, App>) -> crate::pq_editor::Editor {
+pub(super) fn editor(h: &Harness<'_, App>) -> crate::pq_editor::Editor {
     h.state().cmd.pq.clone().expect("the editor is open")
 }
 
 /// The preview once read: (columns, rows).
-fn preview(h: &mut Harness<'_, App>) -> (Vec<String>, Vec<Vec<Value>>) {
+pub(super) fn preview(h: &mut Harness<'_, App>) -> (Vec<String>, Vec<Vec<Value>>) {
     until(h, "the preview", |a| {
         a.cmd
             .pq
@@ -121,7 +121,7 @@ fn preview(h: &mut Harness<'_, App>) -> (Vec<String>, Vec<Vec<Value>>) {
     }
 }
 
-fn last_step(h: &Harness<'_, App>) -> String {
+pub(super) fn last_step(h: &Harness<'_, App>) -> String {
     editor(h).step.unwrap_or_default()
 }
 

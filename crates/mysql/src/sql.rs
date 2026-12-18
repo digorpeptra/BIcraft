@@ -51,6 +51,7 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         Literal::Int(n) => n.to_string(),
+        Literal::DateTime { .. } => return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into()),
         Literal::Text(t) => text_literal(t),
         Literal::Date { year, month, day } => {
             if !(1..=9999).contains(year) {
@@ -72,6 +73,12 @@ impl Dialect for MySql {
     fn literal(&mut self, v: &Literal) -> Result<String, String> {
         literal(v)
     }
+}
+
+/// The `FROM` text of a [`RemoteQuery::union`]: `(SELECT … FROM t1 … UNION ALL SELECT … FROM t2
+/// …) AS bicraft_union`, `names` holding each branch's quoted table name.
+pub fn union(q: &RemoteQuery, names: &[String]) -> Result<String, String> {
+    sql_text::union_all(&mut MySql, &q.union, names, true)
 }
 
 /// `SELECT … FROM table [WHERE …] [ORDER BY …] [LIMIT n]` over `table` (a quoted name) whose
@@ -325,6 +332,8 @@ mod tests {
                     left: "id".into(),
                     right: "cid".into(),
                     alias: "bicraft_join0_key0".into(),
+                    collation: None,
+                    upper: None,
                 }],
                 columns: vec![("name".into(), "cname".into())],
             }],

@@ -113,6 +113,9 @@ pub struct FormatUi {
     pub values_asked: BTreeSet<(String, u64)>,
     /// The conditional-formatting dialog an fx button opened.
     pub cf: Option<crate::conditional_dialog::CfDialog>,
+    /// The dialog a well field's menu asked for, opened once the visual's own formatting is read
+    /// ([`crate::conditional_dialog::open_from_well`]).
+    pub cf_want: Option<crate::conditional_dialog::Wanted>,
     /// The Analytics tab's view state.
     pub analytics: crate::analytics_pane::AnalyticsUi,
     /// The page's Filter pane and Filter cards cards (nothing selected).
@@ -4607,6 +4610,7 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value) {
             Act::Fx { target, name } => crate::conditional_dialog::open(app, sel, v, target, name),
         }
     }
+    crate::conditional_dialog::open_wanted(app, sel, v);
     crate::conditional_dialog::show(app, ui.ctx(), sel, v, &swatches);
 }
 

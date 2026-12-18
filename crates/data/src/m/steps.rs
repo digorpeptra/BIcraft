@@ -43,6 +43,12 @@ pub struct Step {
     /// Where the `,` (or the `in`) after the step starts: a comment written between the
     /// expression and it stays with the step.
     pub end: usize,
+    /// The step's description: the `//` lines right above its name (Power Query's step
+    /// Properties), each without its `//` and the one space after it, joined by line breaks.
+    pub description: Option<String>,
+    /// Where the step's text starts: its description's first `//`, else its name. A step moved
+    /// takes its description with it.
+    pub head: usize,
 }
 
 /// The steps of a query.
@@ -154,6 +160,8 @@ pub fn steps(src: &str, limits: &Limits) -> Result<Steps, String> {
                 name_span: span.start..span.start,
                 end: span.end,
                 expr_span: span.clone(),
+                description: None,
+                head: span.start,
             }],
             result: text,
             result_span: span,
@@ -182,6 +190,9 @@ pub fn steps(src: &str, limits: &Limits) -> Result<Steps, String> {
             return Err(format!("step `{name}` has no expression"));
         }
         let expr_span = first_tok.start..last_tok.end;
+        // the comments between the `let` (or the `,` before) and the name
+        let gap_start = tok(&toks, i.checked_sub(1).ok_or("internal: token index")?)?.end;
+        let (description, head) = description_above(src, gap_start, n.start);
         steps.push(Step {
             name,
             expression: src.get(expr_span.clone()).unwrap_or_default().to_string(),
@@ -189,6 +200,8 @@ pub fn steps(src: &str, limits: &Limits) -> Result<Steps, String> {
             name_span: n.start..n.end,
             expr_span,
             end: tok(&toks, end)?.start,
+            description,
+            head,
         });
         if steps.len() > MAX_STEPS {
             return Err(format!("the query has more than {MAX_STEPS} steps"));
@@ -221,6 +234,43 @@ pub fn steps(src: &str, limits: &Limits) -> Result<Steps, String> {
         }
         i = end + 1;
     }
+}
+
+/// The description written above a step whose name starts at `name` (the `//` lines between
+/// `gap_start`, the end of the `let` or `,` before it, and the name, with nothing but white
+/// space between them and the name's line) and where it starts (`name` without one).
+fn description_above(src: &str, gap_start: usize, name: usize) -> (Option<String>, usize) {
+    let Some(gap) = src.get(gap_start..name) else {
+        return (None, name);
+    };
+    // the name starts its line
+    let Some(line_start) = gap.rfind('\n') else {
+        return (None, name);
+    };
+    if !gap.get(line_start..).unwrap_or_default().trim().is_empty() {
+        return (None, name);
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut head = name;
+    let mut end = line_start;
+    // a line from the gap's start shares its line with the `let` or the `,`: not a
+    // description (a comment after the step before)
+    while let Some(start) = gap.get(..end).and_then(|h| h.rfind('\n')).map(|k| k + 1) {
+        let line = gap.get(start..end).unwrap_or_default();
+        let text = line.trim_start();
+        let Some(rest) = text.strip_prefix("//") else {
+            break;
+        };
+        let rest = rest.strip_suffix('\r').unwrap_or(rest);
+        lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        head = gap_start + start + (line.len() - text.len());
+        end = start.saturating_sub(1);
+    }
+    if lines.is_empty() {
+        return (None, name);
+    }
+    lines.reverse();
+    (Some(lines.join("\n")), head)
 }
 
 /// The index of the token that ends the binding starting at `start` (a `,` or the `in` of the
@@ -430,10 +480,225 @@ pub fn remove_step(src: &str, name: &str, limits: &Limits) -> Result<String, Str
                 ));
             }
             let next = s.steps.get(1).ok_or("internal: step index out of range")?;
-            edits.push((st.name_span.start..next.name_span.start, String::new()));
+            edits.push((st.head..next.head, String::new()));
         }
     }
     checked(splice(src, edits)?, limits)
+}
+
+/// Removes step `name` and every step after it (Delete until end): the step before becomes the
+/// query's result. Refused for the first step (a query keeps one step) and when a step kept
+/// reads a step removed.
+pub fn remove_until_end(src: &str, name: &str, limits: &Limits) -> Result<String, String> {
+    let s = steps(src, limits)?;
+    let (i, _) = s.get(name)?;
+    let prev = match i.checked_sub(1).and_then(|p| s.steps.get(p)) {
+        Some(p) if s.is_let => p,
+        _ => return Err("a query keeps at least one step".into()),
+    };
+    let last = s.steps.last().ok_or("the query has no steps")?;
+    let reads = reads(src, &s, limits)?;
+    for (k, kept) in s.steps.iter().enumerate().take(i) {
+        let gone = reads.get(k).and_then(|r| r.iter().find(|j| **j >= i));
+        if let Some(st) = gone.and_then(|j| s.steps.get(*j)) {
+            return Err(format!(
+                "step `{}` reads `{}`, which would be deleted",
+                kept.name, st.name
+            ));
+        }
+    }
+    let edits = vec![
+        (tail(src, prev)..tail(src, last), String::new()),
+        (s.result_span.clone(), ident(&prev.name)),
+    ];
+    checked(splice(src, edits)?, limits)
+}
+
+/// Extract previous: the steps before step `name` become a query of their own, and this query
+/// starts from a reference to query `query`. Returns (the new query's M: the steps before, `in`
+/// the step just before `name`; this query's M: a first step `Source = query`, then `name` and
+/// the steps after it). The new first step keeps the extracted step's name when a step kept is
+/// already named `Source`. Refused for the first step, and when a step kept (or the result)
+/// reads an extracted step other than the one just before `name`.
+pub fn extract_previous(
+    src: &str,
+    name: &str,
+    query: &str,
+    limits: &Limits,
+) -> Result<(String, String), String> {
+    let s = steps(src, limits)?;
+    let (i, st) = s.get(name)?;
+    let prev = match i.checked_sub(1).and_then(|p| s.steps.get(p)) {
+        Some(p) if s.is_let => p,
+        _ => {
+            return Err(format!(
+                "step `{}` is the first step: no step comes before it",
+                st.name
+            ));
+        }
+    };
+    let first = s.steps.first().ok_or("the query has no steps")?;
+    let kept = st.name_span.start..src.len();
+    for gone in s.steps.iter().take(i.saturating_sub(1)) {
+        if !references(src, &gone.name, &kept, limits)?.is_empty() {
+            return Err(format!(
+                "step `{}` or a step after it reads `{}`, which would go to the new query",
+                st.name, gone.name
+            ));
+        }
+    }
+    let extracted = at_step(src, &prev.name, limits)?;
+    let source_taken = s
+        .steps
+        .iter()
+        .skip(i)
+        .any(|x| x.name.eq_ignore_ascii_case(SOURCE));
+    let new_name = if source_taken { prev.name.as_str() } else { SOURCE };
+    let new_ref = ident(new_name);
+    let mut edits = vec![(
+        first.name_span.start..tail(src, prev),
+        format!("{new_ref} = {}", ident(query)),
+    )];
+    if new_name != prev.name {
+        for u in references(src, &prev.name, &kept, limits)? {
+            edits.push((u, new_ref.clone()));
+        }
+    }
+    Ok((extracted, checked(splice(src, edits)?, limits)?))
+}
+
+/// The steps each step's expression names, as indexes into `s.steps` (a nested variable named
+/// as a step counts, as in [`references`]).
+fn reads(src: &str, s: &Steps, limits: &Limits) -> Result<Vec<Vec<usize>>, String> {
+    let mut out = vec![Vec::new(); s.steps.len()];
+    if !s.is_let {
+        return Ok(out);
+    }
+    let by_name: std::collections::HashMap<&str, usize> = s
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(i, st)| (st.name.as_str(), i))
+        .collect();
+    let (_, idents) = parse_with_idents(src, limits).map_err(syntax)?;
+    for r in idents {
+        // the steps' spans are in order: the first one ending at or after the reference
+        let k = s.steps.partition_point(|st| st.expr_span.end < r.end);
+        let inside = s.steps.get(k).is_some_and(|st| st.expr_span.start <= r.start);
+        let Some(&j) = by_name.get(&*r.name) else { continue };
+        if let Some(v) = out.get_mut(k).filter(|_| inside)
+            && !v.contains(&j)
+        {
+            v.push(j);
+        }
+    }
+    Ok(out)
+}
+
+/// Why step `i + 1` cannot move above step `i` (`None`: it can). A step that reads the step
+/// above it takes that step's input: it moves only when that step reads the step before it.
+fn swap_refusal(s: &Steps, reads: &[Vec<usize>], i: usize) -> Option<String> {
+    let (x, y) = match (s.steps.get(i), s.steps.get(i.saturating_add(1))) {
+        (Some(x), Some(y)) if s.is_let => (x, y),
+        _ => return Some("there is no step to swap it with".into()),
+    };
+    let chained = reads.get(i + 1).is_some_and(|r| r.contains(&i));
+    if !chained {
+        return None;
+    }
+    let input = i
+        .checked_sub(1)
+        .filter(|p| reads.get(i).is_some_and(|r| r.contains(p)));
+    match input {
+        Some(_) => None,
+        None => Some(format!(
+            "step `{}` reads `{}`, which reads no step before it: `{}` cannot go before it",
+            y.name, x.name, y.name
+        )),
+    }
+}
+
+/// Whether each step can move up and down one place ([`move_step`] refuses the others).
+pub fn movable(src: &str, limits: &Limits) -> Result<Vec<(bool, bool)>, String> {
+    let s = steps(src, limits)?;
+    let reads = reads(src, &s, limits)?;
+    let n = s.steps.len();
+    Ok((0..n)
+        .map(|k| {
+            let up = k > 0 && swap_refusal(&s, &reads, k - 1).is_none();
+            let down = k + 1 < n && swap_refusal(&s, &reads, k).is_none();
+            (up, down)
+        })
+        .collect())
+}
+
+/// Swaps steps `i` and `i + 1`. When the lower step reads the upper one, the chain follows, as
+/// the editor's Move up and Move down do: the lower step reads what the upper one read, the
+/// upper one reads the lower one, and what read the lower step next reads the upper one.
+fn swap(src: &str, i: usize, limits: &Limits) -> Result<String, String> {
+    let s = steps(src, limits)?;
+    let reads = reads(src, &s, limits)?;
+    if let Some(why) = swap_refusal(&s, &reads, i) {
+        return Err(why);
+    }
+    let (Some(x), Some(y)) = (s.steps.get(i), s.steps.get(i + 1)) else {
+        return Err("internal: step index out of range".into());
+    };
+    // a step goes with its description
+    let x_seg = x.head..tail(src, x);
+    let y_seg = y.head..tail(src, y);
+    let mut x_edits = Vec::new();
+    let mut y_edits = Vec::new();
+    let mut edits = Vec::new();
+    let shift = |r: Range<usize>, by: usize| r.start.saturating_sub(by)..r.end.saturating_sub(by);
+    let chained = reads.get(i + 1).is_some_and(|r| r.contains(&i));
+    if let Some(p) = i.checked_sub(1).and_then(|p| s.steps.get(p)).filter(|_| chained) {
+        for u in references(src, &x.name, &y.expr_span, limits)? {
+            y_edits.push((shift(u, y_seg.start), ident(&p.name)));
+        }
+        for u in references(src, &p.name, &x.expr_span, limits)? {
+            x_edits.push((shift(u, x_seg.start), ident(&y.name)));
+        }
+        let next = match s.steps.get(i + 2) {
+            Some(n) => Some(n.expr_span.clone()),
+            None if s.result_step == Some(i + 1) || s.result_step.is_none() => Some(s.result_span.clone()),
+            None => None,
+        };
+        if let Some(span) = next {
+            for u in references(src, &y.name, &span, limits)? {
+                edits.push((u, ident(&x.name)));
+            }
+        }
+    }
+    let x_text = splice(src.get(x_seg.clone()).ok_or("internal: step span")?, x_edits)?;
+    let y_text = splice(src.get(y_seg.clone()).ok_or("internal: step span")?, y_edits)?;
+    edits.push((x_seg, y_text));
+    edits.push((y_seg, x_text));
+    checked(splice(src, edits)?, limits)
+}
+
+/// Moves step `name` to place `to` (0 is the first), one place at a time ([`swap`]); refused,
+/// naming the step, when a step would go before the step it reads.
+pub fn move_step(src: &str, name: &str, to: usize, limits: &Limits) -> Result<String, String> {
+    let s = steps(src, limits)?;
+    let (mut at, _) = s.get(name)?;
+    if to >= s.steps.len() {
+        return Err(format!(
+            "`to` is past the last step (the query has {} steps)",
+            s.steps.len()
+        ));
+    }
+    let mut out = src.to_string();
+    while at != to {
+        if to < at {
+            at -= 1;
+            out = swap(&out, at, limits)?;
+        } else {
+            out = swap(&out, at, limits)?;
+            at += 1;
+        }
+    }
+    Ok(out)
 }
 
 /// Renames step `name` to `new_name`, and the references to it.
@@ -455,6 +720,54 @@ pub fn rename_step(src: &str, name: &str, new_name: &str, limits: &Limits) -> Re
         edits.push((u, new_ref.clone()));
     }
     checked(splice(&src, edits)?, limits)
+}
+
+/// Longest step description, in characters.
+pub const MAX_DESCRIPTION: usize = 10_000;
+
+/// Sets step `name`'s description (Power Query's step Properties): `//` lines right above its
+/// name, indented as the name, one per line of `description`; `None` or a blank text removes
+/// it. The rest of the text is kept.
+pub fn set_description(
+    src: &str,
+    name: &str,
+    description: Option<&str>,
+    limits: &Limits,
+) -> Result<String, String> {
+    let text = description.map(str::trim).filter(|d| !d.is_empty());
+    if let Some(d) = text {
+        if d.chars().count() > MAX_DESCRIPTION {
+            return Err(format!(
+                "a step description has at most {MAX_DESCRIPTION} characters"
+            ));
+        }
+        if d.chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t')
+        {
+            return Err("a step description cannot hold control characters".into());
+        }
+    }
+    let src = as_let(src, limits)?;
+    let s = steps(&src, limits)?;
+    let (_, st) = s.get(name)?;
+    if st.description.as_deref().map(str::trim) == text {
+        return Ok(src);
+    }
+    let nl = newline(&src);
+    let indent = indent_before(&src, st.name_span.start);
+    let lines: String = text
+        .into_iter()
+        .flat_map(str::lines)
+        .map(|l| {
+            let l = l.trim_end();
+            if l.is_empty() {
+                format!("//{nl}{indent}")
+            } else {
+                format!("// {l}{nl}{indent}")
+            }
+        })
+        .collect();
+    checked(splice(&src, vec![(st.head..st.name_span.start, lines)])?, limits)
 }
 
 /// Replaces step `name`'s expression (a leading `=`, as the formula bar shows it, is dropped).

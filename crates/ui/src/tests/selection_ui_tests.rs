@@ -8,7 +8,7 @@ use std::path::Path;
 use bicraft_engine::Session;
 use egui::{Key, Modifiers};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::{Value, json};
 
 use super::backstage_tests::{engine_shell, steps};
@@ -251,4 +251,102 @@ fn the_selection_pane_hides_selects_renames_and_orders() {
     press(&mut h, "Open the Selection pane");
     assert!(h.state().prefs.panes.selection);
     h.get_by_label("Hide Two");
+}
+
+/// The menu item labelled `label` nearest `at` (the pane's foot has buttons of the same names).
+fn menu_item<'a>(h: &'a Harness<'_, App>, label: &'a str, at: egui::Pos2) -> egui_kittest::Node<'a> {
+    h.query_all_by_label(label)
+        .min_by(|a, b| {
+            a.rect()
+                .center()
+                .distance(at)
+                .total_cmp(&b.rect().center().distance(at))
+        })
+        .unwrap_or_else(|| panic!("no `{label}` item"))
+}
+
+/// Presses Shift+F10 (the context key) for the focused widget.
+fn shift_f10(h: &mut Harness<'_, App>) {
+    for pressed in [true, false] {
+        h.event_modifiers(
+            egui::Event::Key {
+                key: Key::F10,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+            },
+            Modifiers::SHIFT,
+        );
+        h.step();
+    }
+    steps(h, 3);
+}
+
+/// A row's right-click menu (G166): a right click selects the row; Hide and Show, Group on the
+/// selection of two visuals (greyed on one), Ungroup on a group, by right click and by Shift+F10
+/// on the focused row; each item an engine command.
+#[test]
+fn the_selection_pane_rows_have_a_menu() {
+    let mut h = open();
+    let chart = visual_labelled(&h, "Clustered column chart")["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let at = row(&h, "Clustered column chart").center();
+    super::backstage_tests::right_click(&mut h, at);
+    steps(&mut h, 2);
+    assert_eq!(
+        crate::canvas::selection(h.state()),
+        vec![chart.clone()],
+        "the right click selects"
+    );
+    assert!(
+        menu_item(&h, "Group", at).accesskit_node().is_disabled(),
+        "one visual: nothing to group"
+    );
+    menu_item(&h, "Hide", at).click();
+    steps(&mut h, 4);
+    assert_eq!(
+        visual_labelled(&h, "Clustered column chart")["hidden"],
+        json!(true)
+    );
+    super::backstage_tests::right_click(&mut h, at);
+    steps(&mut h, 2);
+    menu_item(&h, "Show", at).click();
+    steps(&mut h, 4);
+    assert_eq!(
+        visual_labelled(&h, "Clustered column chart")["hidden"],
+        json!(false)
+    );
+
+    // the chart and the group Pair selected: Group puts them in a new group
+    let pair_row = row(&h, "Pair").center();
+    click_with(&mut h, pair_row, Modifiers::COMMAND);
+    assert_eq!(crate::canvas::selection(h.state()).len(), 2);
+    let groups = |h: &Harness<'_, App>| {
+        h.state().loaded.as_ref().unwrap().snap["report"]["pages"][0]["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["type"].is_null())
+            .count()
+    };
+    let before = groups(&h);
+    let at = row(&h, "Pair").center();
+    super::backstage_tests::right_click(&mut h, at);
+    steps(&mut h, 2);
+    menu_item(&h, "Group", at).click();
+    steps(&mut h, 4);
+    assert_eq!(groups(&h), before + 1, "status {}", h.state().status);
+
+    // the keyboard: Shift+F10 on the focused group row, then Ungroup
+    let pair = row(&h, "Pair").center();
+    row_node(&h, "Pair").unwrap().focus();
+    steps(&mut h, 2);
+    shift_f10(&mut h);
+    menu_item(&h, "Ungroup", pair).click();
+    steps(&mut h, 4);
+    assert_eq!(groups(&h), before);
+    assert!(h.query_by_label("Pair").is_none(), "the group is gone");
 }

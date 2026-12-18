@@ -133,6 +133,12 @@ spec:
             - name: BICRAFT_AUTH_CONFIG
               value: /etc/bicraft/auth/auth.json
             {{- end }}
+            {{- if .Values.workspaces.pod.embed.existingSecret }}
+            # the embed tokens' signing secret, as a file (never in the environment): the gateway
+            # checks each embed token before it wakes a workspace (docs/embedding.md)
+            - name: BICRAFT_EMBED_SECRET_FILE
+              value: /etc/bicraft/embed/secret
+            {{- end }}
             {{- with .Values.controller.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -182,6 +188,11 @@ spec:
               mountPath: /etc/bicraft/auth
               readOnly: true
             {{- end }}
+            {{- if .Values.workspaces.pod.embed.existingSecret }}
+            - name: embed-secret
+              mountPath: /etc/bicraft/embed
+              readOnly: true
+            {{- end }}
       volumes:
         - name: config
           configMap:
@@ -201,6 +212,14 @@ spec:
             items:
               - key: {{ ternary .Values.auth.config.key "auth.json" (ne .Values.auth.config.existingSecret "") }}
                 path: auth.json
+        {{- end }}
+        {{- if .Values.workspaces.pod.embed.existingSecret }}
+        - name: embed-secret
+          secret:
+            secretName: {{ .Values.workspaces.pod.embed.existingSecret }}
+            items:
+              - key: {{ .Values.workspaces.pod.embed.key }}
+                path: secret
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

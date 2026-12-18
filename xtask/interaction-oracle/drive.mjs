@@ -2,6 +2,13 @@
 // report view of one Power BI Desktop instance through WebView2's DevTools protocol (no screen,
 // no window focus) and records, after each step, what every visual of the page displays.
 // usage: node drive.mjs DEVTOOLS_PORT PLAN.json OUT.json [SETTLE_MS]
+// G29 gestures: `row` clicks the table row whose first cells are `cells`, `at` a place inside a
+// visual (the element `sel` matches, at fractions `fx`, `fy` of its box).
+// Drill gestures (G51, plans from drill_plan.mjs): `header` clicks a visual header's drill icon
+// (found by its data-testid), `plusminus` a matrix member's +/- button, `menu` right-clicks a
+// point or member and picks menu entries by position (or our page names), `back` Ctrl+clicks the
+// page's Back button, `save` clicks the report view's Save and copies the saved file
+// (PBC_ORACLE_FILE) next to OUT.json.
 //
 // Readings come from what the page draws and exposes to assistive technology: element geometry,
 // fill opacity, text and ARIA attributes (accessible names, `aria-selected`, `aria-posinset`).
@@ -9,6 +16,8 @@
 // copied from Desktop's code.
 import { readFileSync, writeFileSync } from 'node:fs';
 
+import { copyFileSync, mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 const [port, planFile, outFile, settleArg] = process.argv.slice(2);
 const SETTLE = Number(settleArg || 6000);
 const plan = JSON.parse(readFileSync(planFile, 'utf8'));
@@ -95,7 +104,7 @@ window.__pbcOracle = (() => {
       const r = { name: v.name, found: true, dom_type: c.type, text: clean(c.el.innerText).slice(0, 2000) };
       const aria = [...c.el.querySelectorAll('svg.card, [aria-label]')].find(e => e.matches('svg.card')); if (aria) r.aria = aria.getAttribute('aria-label');
       if (/Chart$/.test(c.type || '') && c.type !== 'lineChart') r.points = markSummary(c.el, v.field);
-      if (c.type === 'tableEx') r.rows = table(c.el);
+      if (c.type === 'tableEx' || c.type === 'pivotTable') r.rows = table(c.el);
       if (/[sS]licer/.test(c.type || '')) { r.items = slicerItems(c.el); const inp = [...c.el.querySelectorAll('input')].map(i => i.value).filter(x => x !== ''); if (inp.length) r.inputs = inp; }
       out.push(r); }
     return out; };
@@ -106,9 +115,15 @@ window.__pbcOracle = (() => {
     return { pos: Number(p.getAttribute('aria-posinset')), cat: cat(c), value: v, selected: p.getAttribute('aria-selected') === 'true', at: center(p) }; };
   const blur = () => { const a = document.activeElement; if (a && a.blur) a.blur(); return true; };
   // where to click: a chart mark, a table row (its first cell), a slicer item, a button
-  const point = (rect, label, field) => { const c = find(rect); if (!c) return null;
-    const m = marks(c.el, field).filter(m => String(m.cat) === String(label));
+  const point = (rect, label, field, value) => { const c = find(rect); if (!c) return null;
+    const all = marks(c.el, field); const m = all.filter(m => String(m.cat) === String(label));
+    // a category with several marks (a legend's series): the one showing the value
+    const mv = value === undefined ? [] : m.filter(m => m.value === value);
+    if (mv.length) return center(mv[0].el);
     if (m.length) return center(m[0].el);
+    // axes whose ticks carry no position (hierarchical axes): the mark showing the value
+    const byValue = value === undefined ? [] : all.filter(m => m.value === value);
+    if (byValue.length === 1) return center(byValue[0].el);
     for (const cell of c.el.querySelectorAll('[role=gridcell],[role=rowheader]')) if (!cell.classList.contains('prefix-cell') && clean(cell.innerText) === label) return center(cell);
     return null; };
   const item = (rect, label) => { const c = find(rect); if (!c) return null;
@@ -116,9 +131,56 @@ window.__pbcOracle = (() => {
     for (const t of c.el.querySelectorAll('.slicerText, span, div')) if (t.children.length === 0 && clean(t.innerText) === label) return center(t);
     return null; };
   const box = (rect) => { const c = find(rect); return c ? center(c.el) : null; };
+  // a table row whose first cells are the given cells (several grouping columns): its first cell
+  // (scroll: 'top' or 'bottom' first scrolls the table, whose rows out of view are not drawn)
+  const row = (rect, cells, scroll) => { const c = find(rect); if (!c) return null;
+    if (scroll) for (const e of c.el.querySelectorAll('*')) if (e.scrollHeight > e.clientHeight + 2 && getComputedStyle(e).overflowY !== 'visible') e.scrollTop = scroll === 'top' ? 0 : e.scrollHeight;
+    if (scroll) return null;
+    for (const r of c.el.querySelectorAll('[role=row]')) { const t = [...r.querySelectorAll('[role=gridcell],[role=rowheader]')].filter(x => !x.classList.contains('prefix-cell'));
+      if (t.length >= cells.length && cells.every((x, i) => clean(t[i].innerText) === String(x))) {
+        // a row past the table's visible rows: scrolled into view first (a click elsewhere hits nothing)
+        const b = t[0].getBoundingClientRect(), box = c.el.getBoundingClientRect();
+        if (b.top < box.top + b.height || b.bottom > box.bottom - 2 * b.height) t[0].scrollIntoView({ block: 'center' });
+        return center(t[0]); } }
+    return null; };
+  // a place inside a visual: the element sel matches in it (or the container) at fractions fx, fy of its box
+  const at = (rect, sel, fx, fy) => { const c = find(rect); if (!c) return null; const e = sel ? c.el.querySelector(sel) : c.el; if (!e) return null;
+    const b = e.getBoundingClientRect(); return [b.x + b.width * fx, b.y + b.height * fy]; };
   const tab = (name) => { const t = [...document.querySelectorAll('[role=tab]')].find(t => t.textContent.trim().replace(/x$/, '') === name); if (!t) return false; t.click(); return true; };
   const activeTab = () => { const t = [...document.querySelectorAll('[role=tab][aria-selected=true]')].map(t => t.textContent.trim().replace(/x$/, '')); return t[t.length - 1] || null; };
-  return { read, point, item, box, tab, activeTab, lineFocus, linePoint, blur, containers: () => containers().map(c => ({ x: c.x, y: c.y, w: c.w, h: c.h, type: c.type })) };
+  // the visual header's drill icons (shown while the pointer is over the visual): enabled or not
+  const DRILL_ICONS = { up: 'drill-up-level-btn', mode: 'drill-toggle-btn', next: 'drill-down-level-btn', expand: 'drill-down-level-grouped-btn' };
+  const icon = (c, which) => { const b = c.el.getBoundingClientRect();
+    return [...document.querySelectorAll('[data-testid=' + DRILL_ICONS[which] + ']')].filter(e => e.getBoundingClientRect().width > 0)
+      .map(e => [e, e.getBoundingClientRect()]).sort((p, q) => Math.abs(p[1].right - b.right) - Math.abs(q[1].right - b.right))[0]; };
+  const header = (c) => { const o = {}; for (const k of Object.keys(DRILL_ICONS)) { const i = icon(c, k); if (!i) continue;
+      const e = i[0]; o[k] = !(e.getAttribute('aria-disabled') === 'true' || e.disabled);
+      if (k === 'mode') o.mode_on = /drilldownenabled/.test(e.className.toString()); }
+    return o; };
+  const headerIcon = (rect, which) => { const c = find(rect); if (!c) return null; const i = icon(c, which); return i ? [i[1].x + i[1].width / 2, i[1].y + i[1].height / 2] : null; };
+  // a matrix's "Drill on" choice (the header's select; its options are the role names)
+  const drillOn = (role) => { const s = [...document.querySelectorAll('select')].find(s => s.getBoundingClientRect().width > 0 && [...s.options].some(o => o.text.trim() === role));
+    if (!s) return false; const o = [...s.options].find(o => o.text.trim() === role); s.value = o.value; s.dispatchEvent(new Event('change', { bubbles: true })); return true; };
+  // a matrix member's header cell, and its +/- button
+  const member = (rect, label) => { const c = find(rect); if (!c) return null;
+    for (const cell of c.el.querySelectorAll('[role=rowheader],[role=columnheader]')) if (clean(cell.innerText) === String(label)) return cell; return null; };
+  const memberAt = (rect, label) => { const m = member(rect, label); return m ? center(m) : null; };
+  const plusMinus = (rect, label) => { const m = member(rect, label); const b = m && m.querySelector('.expandCollapseButton'); return b ? center(b) : null; };
+  // the context menu: entries of the deepest level shown; an entry by position, or by its text
+  // when the text is ours (a page name)
+  const menuLevel = () => { const items = [...document.querySelectorAll('[role=menuitem]')].filter(e => e.getBoundingClientRect().width > 0);
+    const right = Math.max(...items.map(e => e.getBoundingClientRect().x)); return items.filter(e => e.getBoundingClientRect().x === right); };
+  const menuPick = (which) => { const level = menuLevel(); const e = typeof which === 'number' ? level[which] : level.find(e => clean(e.innerText) === which);
+    if (!e) return false; e.click(); return true; };
+  // opens, one after the other, the entries of the menu that have a submenu until one lists the text
+  const menuOpening = async (text) => { const top = menuLevel().filter(e => e.getAttribute('aria-haspopup') === 'true');
+    for (const e of top) { e.click(); await new Promise(r => setTimeout(r, 800)); if (menuLevel().some(x => clean(x.innerText) === text)) return true; } return false; };
+  const backButton = () => { const b = [...area().querySelectorAll('.visualContainer')].find(v => /visual-actionButton/.test((v.querySelector('.visual') || {}).className || ''));
+    return b ? center(b) : null; };
+  const headerOf = (rect) => { const c = find(rect); return c ? header(c) : null; };
+  const save = () => { const b = document.querySelector('button#save'); if (!b) return false; b.click(); return true; };
+  return { read, point, item, box, row, at, tab, activeTab, lineFocus, linePoint, blur, headerIcon, drillOn, memberAt, plusMinus, menuPick, menuOpening, backButton, headerOf, save,
+           containers: () => containers().map(c => ({ x: c.x, y: c.y, w: c.w, h: c.h, type: c.type })) };
 })(); true`;
 
 const install = () => ev(HELPERS);
@@ -133,6 +195,13 @@ const click = async (xy, ctrl) => {
   await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1, modifiers });
   await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 });
 };
+const rightClick = async (xy) => {
+  const [x, y] = xy;
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'right', buttons: 2, clickCount: 1 });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'right', buttons: 0, clickCount: 1 });
+};
+const hover = async (xy) => { await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: xy[0], y: xy[1] }); await sleep(800); };
 const key = async (k, code) => {
   await send('Input.dispatchKeyEvent', { type: 'keyDown', key: k, code: k, windowsVirtualKeyCode: code });
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key: k, code: k, windowsVirtualKeyCode: code });
@@ -151,11 +220,19 @@ const linePoints = async (v) => {
   await call('blur');
   return [...by.values()].sort((a, b) => a.pos - b.pos);
 };
-const pageOf = id => plan.scenarios.find(s => s.page === id);
+// a scenario's page, or another page the plan describes (`pages`: drillthrough targets)
+const pageOf = id => plan.scenarios.find(s => s.page === id) || (plan.pages && plan.pages[id] ? { page: id, visuals: plan.pages[id] } : null);
 const visualOf = (sc, name) => sc.visuals.find(v => v.name === name) || null;
 const goto = async (id) => { const ok = await call('tab', id); await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 }); await sleep(SETTLE + 2000); return ok; };
 const readPage = async (sc) => {
   const reading = await call('read', sc.visuals.map(v => ({ name: v.name, x: v.x, y: v.y, field: fieldOf(v) })));
+  // the drill icons of a drillable visual, shown while the pointer is over it
+  for (const v of sc.visuals.filter(v => v.drill)) {
+    const r = (reading || []).find(r => r.name === v.name); const at = await call('box', [v.x, v.y]);
+    if (!r || !at) continue;
+    await hover(at); r.header = await call('headerOf', [v.x, v.y]);
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 });
+  }
   for (const r of reading || []) {
     if (r.dom_type !== 'lineChart') continue;
     const pts = await linePoints(visualOf(sc, r.name));
@@ -171,7 +248,7 @@ for (const sc of plan.scenarios) {
   if (!sc.steps.length) continue;
   if (only && !only.includes(sc.page)) continue;
   const navStart = now();
-  const shown = await goto(sc.page);
+  const shown = await goto(sc.tab || sc.page);
   if (!shown) { out.errors.push({ page: sc.page, error: 'page tab not found' }); continue; }
   let windowStart = navStart;
   for (const st of sc.steps) {
@@ -184,14 +261,42 @@ for (const sc of plan.scenarios) {
         const v = visualOf(onPage, a.visual);
         const rect = v ? [v.x, v.y] : null;
         let xy = null;
-        if (a.do === 'click') {
-          xy = await call('point', rect, a.point, v && fieldOf(v));
+        if (a.do === 'header') {
+          const at = await call('box', rect); if (at) await hover(at);
+          if (a.role) { await call('drillOn', a.role); await sleep(800); }
+          xy = await call('headerIcon', rect, a.button);
+        } else if (a.do === 'plusminus') xy = await call('plusMinus', rect, a.member);
+        else if (a.do === 'back') xy = await call('backButton');
+        else if (a.do === 'save') {
+          const ok = await call('save'); await sleep(15000);
+          const file = process.env.PBC_ORACLE_FILE; let copied = null;
+          if (ok && file) { const dir = join(dirname(outFile), 'saved'); mkdirSync(dir, { recursive: true }); copied = join(dir, a.as + file.slice(file.lastIndexOf('.'))); copyFileSync(file, copied); }
+          done.push({ ...a, ok, copied, at: now() }); continue;
+        } else if (a.do === 'menu') {
+          const at = a.member !== undefined ? await call('memberAt', rect, a.member) : await call('point', rect, a.point, v && fieldOf(v), a.value);
+          if (!at) { done.push({ ...a, ok: false, error: 'target not found' }); out.errors.push({ step: st.id, action: a, error: 'target not found' }); continue; }
+          await rightClick(at); await sleep(1500);
+          let ok = true;
+          for (const it of a.items) { ok = it && typeof it === 'object' ? await call('menuOpening', it.opens) : await call('menuPick', it); await sleep(1000); if (!ok) break; }
+          if (!ok) { await key('Escape', 27); out.errors.push({ step: st.id, action: a, error: 'menu entry not found' }); }
+          if (ok && a.shows) onPage = pageOf(a.shows) || onPage;
+          done.push({ ...a, ok, at: now() }); await sleep(2500); continue;
+        } else if (a.do === 'click') {
+          xy = await call('point', rect, a.point, v && fieldOf(v), a.value);
           if (!xy && v && v.type === 'lineChart') { const p = (await linePoints(v) || []).find(p => String(p.cat) === String(a.point)); xy = p ? p.at : null; }
         }
         else if (a.do === 'item') xy = await call('item', rect, a.item);
         else if (a.do === 'button') xy = await call('box', rect);
+        else if (a.do === 'row') {
+          xy = await call('row', rect, a.cells, null);
+          for (const way of ['top', 'bottom']) { if (xy) break; await call('row', rect, a.cells, way); await sleep(1000); xy = await call('row', rect, a.cells, null); }
+          if (xy) await sleep(800);
+          if (xy) xy = await call('row', rect, a.cells, null);
+        }
+        else if (a.do === 'at') xy = await call('at', rect, a.sel || null, a.fx, a.fy);
         if (!xy) { done.push({ ...a, ok: false, error: 'target not found' }); out.errors.push({ step: st.id, action: a, error: 'target not found' }); continue; }
-        await click(xy, a.ctrl || a.do === 'button');
+        await click(xy, a.ctrl || a.do === 'button' || a.do === 'back');
+        if (a.shows) onPage = pageOf(a.shows) || onPage;
         done.push({ ...a, ok: true, at: now() });
         await sleep(2500);
       } catch (e) { done.push({ ...a, ok: false, error: String(e).slice(0, 300) }); out.errors.push({ step: st.id, error: String(e).slice(0, 300) }); }

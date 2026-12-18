@@ -130,6 +130,8 @@ pub struct Seen {
     pub cleartext: Vec<String>,
     /// Vertica's startups, in order.
     pub vertica_startups: Vec<VerticaStartup>,
+    /// The parameters (name, value) of each startup, in order.
+    pub startup_params: Vec<Vec<(String, String)>>,
 }
 
 /// A Vertica startup the fake server read.
@@ -406,8 +408,14 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
             .unwrap_or_default()
     };
     let (user, database) = (param("user"), param("database"));
+    let pairs: Vec<(String, String)> = params
+        .chunks(2)
+        .filter(|p| p.len() == 2 && !p[0].is_empty())
+        .map(|p| (p[0].clone(), p[1].clone()))
+        .collect();
     note(seen, |s| {
-        s.logins.push((user.clone(), database.clone(), encrypted))
+        s.logins.push((user.clone(), database.clone(), encrypted));
+        s.startup_params.push(pairs)
     });
     let refuse = |io: &mut dyn Io| -> io::Result<()> {
         note(seen, |s| s.auth.push("refused".into()));

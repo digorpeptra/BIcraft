@@ -1,0 +1,1829 @@
+{
+ "source": "Power BI Desktop 2.161.851.0 (Microsoft Store, French UI), 2026-12-18: what Desktop showed and saved for a synthetic report built by `bicraft-cli run` from `build` (G29, G188), saved as a PBIX (data computed by BIcraft) and as a PBIP. Model: Sales (Amount by Product, Region, Month) under Product and Region, Budget (Plan by Product, Channel) under Product and Channel, one-way relationships: no table reaches Product, Region and Channel together. Desktop was driven through its report view's DevTools protocol (input events; Ctrl through the event's modifiers; a table row clicked on its first cell, scrolled into view first) and read from the page DOM (card accessible names, chart marks and highlight overlays, table cell texts, visual container boxes over the page canvas's scale); bookmarks were added with the Bookmarks pane's Add button and the file saved with the report view's Save button, then read back. `do` is each gesture as the view.interact action BIcraft plays for it; `expect` holds Desktop's values. Group names are random: `@Inner` stands for the group `build` made with that display name. Our own observations: no Desktop text or timing is kept.",
+ "desktop": "2.161.851.0",
+ "ui_culture": "fr-FR",
+ "recorded": "2026-12-18",
+ "build": [
+  {
+   "command": "model.new",
+   "params": {
+    "name": "CrossShop"
+   }
+  },
+  {
+   "command": "table.add",
+   "params": {
+    "name": "Product",
+    "partition": {
+     "source_type": "m",
+     "expression": "#table({\"Product\", \"Category\"}, {{\"Ball\", \"Toys\"}, {\"Kite\", \"Toys\"}, {\"Bike\", \"Wheels\"}, {\"Car\", \"Wheels\"}})"
+    }
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Product",
+    "name": "Product",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Product",
+    "name": "Category",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "table.add",
+   "params": {
+    "name": "Region",
+    "partition": {
+     "source_type": "m",
+     "expression": "#table({\"Region\", \"Country\"}, {{\"Lyon\", \"FR\"}, {\"Paris\", \"FR\"}, {\"Berlin\", \"DE\"}})"
+    }
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Region",
+    "name": "Region",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Region",
+    "name": "Country",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "table.add",
+   "params": {
+    "name": "Channel",
+    "partition": {
+     "source_type": "m",
+     "expression": "#table({\"Channel\"}, {{\"Web\"}, {\"Shop\"}})"
+    }
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Channel",
+    "name": "Channel",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "table.add",
+   "params": {
+    "name": "Sales",
+    "partition": {
+     "source_type": "m",
+     "expression": "#table({\"Product\", \"Region\", \"Month\", \"Amount\"}, {{\"Ball\", \"Lyon\", 1, 1}, {\"Kite\", \"Berlin\", 2, 2}, {\"Bike\", \"Paris\", 3, 10}, {\"Car\", \"Berlin\", 4, 20}, {\"Ball\", \"Berlin\", 5, 100}, {\"Bike\", \"Lyon\", 6, 200}, {\"Car\", \"Paris\", 7, 1000}, {\"Kite\", \"Lyon\", 8, 2000}})"
+    }
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Sales",
+    "name": "Product",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Sales",
+    "name": "Region",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Sales",
+    "name": "Month",
+    "data_type": "int64"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Sales",
+    "name": "Amount",
+    "data_type": "int64"
+   }
+  },
+  {
+   "command": "table.add",
+   "params": {
+    "name": "Budget",
+    "partition": {
+     "source_type": "m",
+     "expression": "#table({\"Product\", \"Channel\", \"Plan\"}, {{\"Ball\", \"Web\", 1}, {\"Kite\", \"Shop\", 2}, {\"Bike\", \"Web\", 10}, {\"Car\", \"Shop\", 20}, {\"Ball\", \"Shop\", 100}, {\"Car\", \"Web\", 200}})"
+    }
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Budget",
+    "name": "Product",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Budget",
+    "name": "Channel",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Budget",
+    "name": "Plan",
+    "data_type": "int64"
+   }
+  },
+  {
+   "command": "measure.add",
+   "params": {
+    "table": "Sales",
+    "name": "Total",
+    "expression": "SUM(Sales[Amount])"
+   }
+  },
+  {
+   "command": "measure.add",
+   "params": {
+    "table": "Sales",
+    "name": "Goal",
+    "expression": "3000"
+   }
+  },
+  {
+   "command": "measure.add",
+   "params": {
+    "table": "Budget",
+    "name": "Planned",
+    "expression": "SUM(Budget[Plan])"
+   }
+  },
+  {
+   "command": "relationship.add",
+   "params": {
+    "from": "Sales[Product]",
+    "to": "Product[Product]"
+   }
+  },
+  {
+   "command": "relationship.add",
+   "params": {
+    "from": "Sales[Region]",
+    "to": "Region[Region]"
+   }
+  },
+  {
+   "command": "relationship.add",
+   "params": {
+    "from": "Budget[Product]",
+    "to": "Product[Product]"
+   }
+  },
+  {
+   "command": "relationship.add",
+   "params": {
+    "from": "Budget[Channel]",
+    "to": "Channel[Channel]"
+   }
+  },
+  {
+   "command": "report.new",
+   "params": {}
+  },
+  {
+   "command": "report.apply",
+   "params": {
+    "prune": "all",
+    "spec": {
+     "active_page": "Multi",
+     "pages": [
+      {
+       "name": "Multi",
+       "display_name": "Multi",
+       "width": 1280,
+       "height": 720,
+       "visuals": [
+        {
+         "name": "m_tbl",
+         "type": "tableEx",
+         "x": 20,
+         "y": 20,
+         "width": 520,
+         "height": 300,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "Product[Category]"
+          },
+          {
+           "role": "Values",
+           "field": "Region[Country]"
+          },
+          {
+           "role": "Values",
+           "field": "Channel[Channel]"
+          },
+          {
+           "role": "Values",
+           "field": "[Total]"
+          },
+          {
+           "role": "Values",
+           "field": "[Planned]"
+          }
+         ]
+        },
+        {
+         "name": "m_chart",
+         "type": "clusteredColumnChart",
+         "x": 560,
+         "y": 20,
+         "width": 420,
+         "height": 300,
+         "fields": [
+          {
+           "role": "Category",
+           "field": "Product[Category]"
+          },
+          {
+           "role": "Series",
+           "field": "Region[Country]"
+          },
+          {
+           "role": "Y",
+           "field": "[Total]"
+          }
+         ]
+        },
+        {
+         "name": "m_card_t",
+         "type": "card",
+         "x": 1000,
+         "y": 20,
+         "width": 200,
+         "height": 120,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "[Total]"
+          }
+         ]
+        },
+        {
+         "name": "m_card_p",
+         "type": "card",
+         "x": 1000,
+         "y": 160,
+         "width": 200,
+         "height": 120,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "[Planned]"
+          }
+         ]
+        },
+        {
+         "name": "m_col",
+         "type": "clusteredColumnChart",
+         "x": 20,
+         "y": 340,
+         "width": 400,
+         "height": 300,
+         "fields": [
+          {
+           "role": "Category",
+           "field": "Region[Country]"
+          },
+          {
+           "role": "Y",
+           "field": "[Total]"
+          }
+         ]
+        },
+        {
+         "name": "m_bar",
+         "type": "clusteredBarChart",
+         "x": 440,
+         "y": 340,
+         "width": 400,
+         "height": 300,
+         "fields": [
+          {
+           "role": "Category",
+           "field": "Channel[Channel]"
+          },
+          {
+           "role": "Y",
+           "field": "[Planned]"
+          }
+         ]
+        },
+        {
+         "name": "m_ctbl",
+         "type": "tableEx",
+         "x": 860,
+         "y": 340,
+         "width": 400,
+         "height": 300,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "Product[Category]"
+          },
+          {
+           "role": "Values",
+           "field": "[Total]"
+          },
+          {
+           "role": "Values",
+           "field": "[Planned]"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Single",
+       "display_name": "Single",
+       "width": 1280,
+       "height": 720,
+       "visuals": [
+        {
+         "name": "s_card",
+         "type": "card",
+         "x": 20,
+         "y": 20,
+         "width": 240,
+         "height": 140,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "[Total]"
+          }
+         ]
+        },
+        {
+         "name": "s_gauge",
+         "type": "gauge",
+         "x": 280,
+         "y": 20,
+         "width": 320,
+         "height": 240,
+         "fields": [
+          {
+           "role": "Y",
+           "field": "[Total]"
+          },
+          {
+           "role": "TargetValue",
+           "field": "[Goal]"
+          }
+         ]
+        },
+        {
+         "name": "s_kpi",
+         "type": "kpi",
+         "x": 620,
+         "y": 20,
+         "width": 320,
+         "height": 240,
+         "fields": [
+          {
+           "role": "Indicator",
+           "field": "[Total]"
+          },
+          {
+           "role": "TrendLine",
+           "field": "Sales[Month]"
+          },
+          {
+           "role": "Goal",
+           "field": "[Goal]"
+          }
+         ]
+        },
+        {
+         "name": "s_col",
+         "type": "clusteredColumnChart",
+         "x": 20,
+         "y": 300,
+         "width": 500,
+         "height": 320,
+         "fields": [
+          {
+           "role": "Category",
+           "field": "Product[Category]"
+          },
+          {
+           "role": "Y",
+           "field": "[Total]"
+          }
+         ]
+        },
+        {
+         "name": "s_tbl",
+         "type": "tableEx",
+         "x": 560,
+         "y": 300,
+         "width": 400,
+         "height": 320,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "Region[Country]"
+          },
+          {
+           "role": "Values",
+           "field": "[Total]"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Groups",
+       "display_name": "Groups",
+       "width": 1280,
+       "height": 720,
+       "visuals": [
+        {
+         "name": "g_card",
+         "type": "card",
+         "x": 100,
+         "y": 200,
+         "width": 200,
+         "height": 120,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "[Total]"
+          }
+         ]
+        },
+        {
+         "name": "g_col",
+         "type": "clusteredColumnChart",
+         "x": 340,
+         "y": 140,
+         "width": 400,
+         "height": 260,
+         "fields": [
+          {
+           "role": "Category",
+           "field": "Product[Category]"
+          },
+          {
+           "role": "Y",
+           "field": "[Total]"
+          }
+         ]
+        },
+        {
+         "name": "g_tbl",
+         "type": "tableEx",
+         "x": 360,
+         "y": 460,
+         "width": 300,
+         "height": 200,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "Region[Country]"
+          },
+          {
+           "role": "Values",
+           "field": "[Total]"
+          }
+         ]
+        },
+        {
+         "name": "g_free",
+         "type": "card",
+         "x": 900,
+         "y": 500,
+         "width": 200,
+         "height": 120,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "[Planned]"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "command": "visual.group",
+   "params": {
+    "page": "Groups",
+    "visuals": [
+     "g_col",
+     "g_tbl"
+    ],
+    "display_name": "Inner"
+   }
+  },
+  {
+   "command": "visual.group",
+   "params": {
+    "page": "Groups",
+    "visuals": [
+     "@Inner",
+     "g_card"
+    ],
+    "display_name": "Outer"
+   }
+  },
+  {
+   "command": "visual.mobile",
+   "params": {
+    "page": "Groups",
+    "visuals": [
+     {
+      "visual": "g_card",
+      "x": 18,
+      "y": 20,
+      "width": 144,
+      "height": 100
+     },
+     {
+      "visual": "g_tbl",
+      "x": 36,
+      "y": 160,
+      "width": 216,
+      "height": 160
+     }
+    ]
+   }
+  },
+  {
+   "command": "bookmark.capture",
+   "params": {
+    "display_name": "Start"
+   }
+  }
+ ],
+ "scenarios": [
+  {
+   "id": "rows_three_tables",
+   "note": "a: Ctrl+click two table rows whose values come from Product, Region and Channel (no table reaches all three): each fact keeps its own part of the clicked tuples",
+   "steps": [
+    {
+     "id": "wheels_fr_web",
+     "do": [
+      {
+       "action": "select",
+       "page": "Multi",
+       "visual": "m_tbl",
+       "point": [
+        {
+         "c": 0,
+         "v": "Wheels"
+        },
+        {
+         "c": 1,
+         "v": "FR"
+        },
+        {
+         "c": 2,
+         "v": "Web"
+        }
+       ]
+      }
+     ],
+     "expect": {
+      "m_card_t": 1210,
+      "m_card_p": 210,
+      "m_ctbl": [
+       [
+        "Wheels",
+        1210,
+        210
+       ]
+      ],
+      "m_col": {
+       "DE": [
+        122,
+        null
+       ],
+       "FR": [
+        3211,
+        1210
+       ]
+      },
+      "m_bar": {
+       "Shop": [
+        122,
+        null
+       ],
+       "Web": [
+        211,
+        210
+       ]
+      },
+      "m_chart": {
+       "Toys|DE": [
+        102,
+        null
+       ],
+       "Wheels|DE": [
+        20,
+        null
+       ],
+       "Toys|FR": [
+        2001,
+        null
+       ],
+       "Wheels|FR": [
+        1210,
+        1210
+       ]
+      }
+     }
+    },
+    {
+     "id": "toys_de_shop_ctrl",
+     "do": [
+      {
+       "action": "select",
+       "page": "Multi",
+       "visual": "m_tbl",
+       "point": [
+        {
+         "c": 0,
+         "v": "Toys"
+        },
+        {
+         "c": 1,
+         "v": "DE"
+        },
+        {
+         "c": 2,
+         "v": "Shop"
+        }
+       ],
+       "ctrl": true
+      }
+     ],
+     "expect": {
+      "m_card_t": 1312,
+      "m_card_p": 312,
+      "m_ctbl": [
+       [
+        "Toys",
+        102,
+        102
+       ],
+       [
+        "Wheels",
+        1210,
+        210
+       ]
+      ],
+      "m_col": {
+       "DE": [
+        122,
+        102
+       ],
+       "FR": [
+        3211,
+        1210
+       ]
+      },
+      "m_bar": {
+       "Shop": [
+        122,
+        102
+       ],
+       "Web": [
+        211,
+        210
+       ]
+      },
+      "m_chart": {
+       "Toys|DE": [
+        102,
+        102
+       ],
+       "Wheels|DE": [
+        20,
+        null
+       ],
+       "Toys|FR": [
+        2001,
+        null
+       ],
+       "Wheels|FR": [
+        1210,
+        1210
+       ]
+      }
+     },
+     "bookmark": {
+      "visual": "m_tbl",
+      "highlight": {
+       "selection": [
+        {
+         "dataMap": {
+          "Product.Category": [
+           {
+            "scopeId": {
+             "And": {
+              "Left": {
+               "And": {
+                "Left": {
+                 "Comparison": {
+                  "ComparisonKind": 0,
+                  "Left": {
+                   "Column": {
+                    "Expression": {
+                     "SourceRef": {
+                      "Entity": "Product"
+                     }
+                    },
+                    "Property": "Category"
+                   }
+                  },
+                  "Right": {
+                   "Literal": {
+                    "Value": "'Wheels'"
+                   }
+                  }
+                 }
+                },
+                "Right": {
+                 "Comparison": {
+                  "ComparisonKind": 0,
+                  "Left": {
+                   "Column": {
+                    "Expression": {
+                     "SourceRef": {
+                      "Entity": "Region"
+                     }
+                    },
+                    "Property": "Country"
+                   }
+                  },
+                  "Right": {
+                   "Literal": {
+                    "Value": "'FR'"
+                   }
+                  }
+                 }
+                }
+               }
+              },
+              "Right": {
+               "Comparison": {
+                "ComparisonKind": 0,
+                "Left": {
+                 "Column": {
+                  "Expression": {
+                   "SourceRef": {
+                    "Entity": "Channel"
+                   }
+                  },
+                  "Property": "Channel"
+                 }
+                },
+                "Right": {
+                 "Literal": {
+                  "Value": "'Web'"
+                 }
+                }
+               }
+              }
+             }
+            }
+           }
+          ]
+         },
+         "metadata": [
+          "Sales.Total",
+          "Budget.Planned"
+         ]
+        },
+        {
+         "dataMap": {
+          "Product.Category": [
+           {
+            "scopeId": {
+             "And": {
+              "Left": {
+               "And": {
+                "Left": {
+                 "Comparison": {
+                  "ComparisonKind": 0,
+                  "Left": {
+                   "Column": {
+                    "Expression": {
+                     "SourceRef": {
+                      "Entity": "Product"
+                     }
+                    },
+                    "Property": "Category"
+                   }
+                  },
+                  "Right": {
+                   "Literal": {
+                    "Value": "'Toys'"
+                   }
+                  }
+                 }
+                },
+                "Right": {
+                 "Comparison": {
+                  "ComparisonKind": 0,
+                  "Left": {
+                   "Column": {
+                    "Expression": {
+                     "SourceRef": {
+                      "Entity": "Region"
+                     }
+                    },
+                    "Property": "Country"
+                   }
+                  },
+                  "Right": {
+                   "Literal": {
+                    "Value": "'DE'"
+                   }
+                  }
+                 }
+                }
+               }
+              },
+              "Right": {
+               "Comparison": {
+                "ComparisonKind": 0,
+                "Left": {
+                 "Column": {
+                  "Expression": {
+                   "SourceRef": {
+                    "Entity": "Channel"
+                   }
+                  },
+                  "Property": "Channel"
+                 }
+                },
+                "Right": {
+                 "Literal": {
+                  "Value": "'Shop'"
+                 }
+                }
+               }
+              }
+             }
+            }
+           }
+          ]
+         },
+         "metadata": [
+          "Sales.Total",
+          "Budget.Planned"
+         ]
+        }
+       ],
+       "filterExpressionMetadata": {
+        "expressions": [
+         {
+          "Column": {
+           "Expression": {
+            "SourceRef": {
+             "Entity": "Product"
+            }
+           },
+           "Property": "Category"
+          }
+         },
+         {
+          "Column": {
+           "Expression": {
+            "SourceRef": {
+             "Entity": "Region"
+            }
+           },
+           "Property": "Country"
+          }
+         },
+         {
+          "Column": {
+           "Expression": {
+            "SourceRef": {
+             "Entity": "Channel"
+            }
+           },
+           "Property": "Channel"
+          }
+         }
+        ],
+        "cachedValueItems": [
+         {
+          "identities": [
+           {
+            "scopeId": {
+             "And": {
+              "Left": {
+               "And": {
+                "Left": {
+                 "Comparison": {
+                  "ComparisonKind": 0,
+                  "Left": {
+                   "Column": {
+                    "Expression": {
+                     "SourceRef": {
+                      "Entity": "Product"
+                     }
+                    },
+                    "Property": "Category"
+                   }
+                  },
+                  "Right": {
+                   "Literal": {
+                    "Value": "'Wheels'"
+                   }
+                  }
+                 }
+                },
+                "Right": {
+                 "Comparison": {
+                  "ComparisonKind": 0,
+                  "Left": {
+                   "Column": {
+                    "Expression": {
+                     "SourceRef": {
+                      "Entity": "Region"
+                     }
+                    },
+                    "Property": "Country"
+                   }
+                  },
+                  "Right": {
+                   "Literal": {
+                    "Value": "'FR'"
+                   }
+                  }
+                 }
+                }
+               }
+              },
+              "Right": {
+               "Comparison": {
+                "ComparisonKind": 0,
+                "Left": {
+                 "Column": {
+                  "Expression": {
+                   "SourceRef": {
+                    "Entity": "Channel"
+                   }
+                  },
+                  "Property": "Channel"
+                 }
+                },
+                "Right": {
+                 "Literal": {
+                  "Value": "'Web'"
+                 }
+                }
+               }
+              }
+             }
+            }
+           }
+          ],
+          "valueMap": {
+           "0": "Wheels",
+           "1": "FR",
+           "2": "Web"
+          }
+         },
+         {
+          "identities": [
+           {
+            "scopeId": {
+             "And": {
+              "Left": {
+               "And": {
+                "Left": {
+                 "Comparison": {
+                  "ComparisonKind": 0,
+                  "Left": {
+                   "Column": {
+                    "Expression": {
+                     "SourceRef": {
+                      "Entity": "Product"
+                     }
+                    },
+                    "Property": "Category"
+                   }
+                  },
+                  "Right": {
+                   "Literal": {
+                    "Value": "'Toys'"
+                   }
+                  }
+                 }
+                },
+                "Right": {
+                 "Comparison": {
+                  "ComparisonKind": 0,
+                  "Left": {
+                   "Column": {
+                    "Expression": {
+                     "SourceRef": {
+                      "Entity": "Region"
+                     }
+                    },
+                    "Property": "Country"
+                   }
+                  },
+                  "Right": {
+                   "Literal": {
+                    "Value": "'DE'"
+                   }
+                  }
+                 }
+                }
+               }
+              },
+              "Right": {
+               "Comparison": {
+                "ComparisonKind": 0,
+                "Left": {
+                 "Column": {
+                  "Expression": {
+                   "SourceRef": {
+                    "Entity": "Channel"
+                   }
+                  },
+                  "Property": "Channel"
+                 }
+                },
+                "Right": {
+                 "Literal": {
+                  "Value": "'Shop'"
+                 }
+                }
+               }
+              }
+             }
+            }
+           }
+          ],
+          "valueMap": {
+           "0": "Toys",
+           "1": "DE",
+           "2": "Shop"
+          }
+         }
+        ]
+       }
+      },
+      "exploration_version": "1.3"
+     }
+    }
+   ]
+  },
+  {
+   "id": "rows_same_country",
+   "note": "a: two rows of one country: Budget keeps the (Category, Channel) pairs (312), not every combination (333)",
+   "steps": [
+    {
+     "id": "toys_de_shop",
+     "do": [
+      {
+       "action": "select",
+       "page": "Multi",
+       "visual": "m_tbl",
+       "point": [
+        {
+         "c": 0,
+         "v": "Toys"
+        },
+        {
+         "c": 1,
+         "v": "DE"
+        },
+        {
+         "c": 2,
+         "v": "Shop"
+        }
+       ]
+      }
+     ],
+     "expect": {
+      "m_card_t": 102,
+      "m_card_p": 102,
+      "m_ctbl": [
+       [
+        "Toys",
+        102,
+        102
+       ]
+      ]
+     }
+    },
+    {
+     "id": "wheels_de_web_ctrl",
+     "do": [
+      {
+       "action": "select",
+       "page": "Multi",
+       "visual": "m_tbl",
+       "point": [
+        {
+         "c": 0,
+         "v": "Wheels"
+        },
+        {
+         "c": 1,
+         "v": "DE"
+        },
+        {
+         "c": 2,
+         "v": "Web"
+        }
+       ],
+       "ctrl": true
+      }
+     ],
+     "expect": {
+      "m_card_t": 122,
+      "m_card_p": 312,
+      "m_ctbl": [
+       [
+        "Toys",
+        102,
+        102
+       ],
+       [
+        "Wheels",
+        20,
+        210
+       ]
+      ],
+      "m_col": {
+       "DE": [
+        122,
+        122
+       ],
+       "FR": [
+        3211,
+        null
+       ]
+      },
+      "m_bar": {
+       "Shop": [
+        122,
+        102
+       ],
+       "Web": [
+        211,
+        210
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "id": "chart_two_tables",
+   "note": "a: Ctrl+click two columns of a chart over Product (axis) and Region (legend): Sales keeps the pairs, Budget (which reaches Product only) the categories",
+   "steps": [
+    {
+     "id": "toys_de",
+     "do": [
+      {
+       "action": "select",
+       "page": "Multi",
+       "visual": "m_chart",
+       "point": [
+        {
+         "c": 0,
+         "v": "Toys"
+        },
+        {
+         "c": 1,
+         "v": "DE"
+        }
+       ]
+      }
+     ],
+     "expect": {
+      "m_card_t": 102,
+      "m_card_p": 103,
+      "m_ctbl": [
+       [
+        "Toys",
+        102,
+        103
+       ]
+      ],
+      "m_tbl": [
+       [
+        "Toys",
+        "DE",
+        "Shop",
+        102,
+        102
+       ],
+       [
+        "Toys",
+        "DE",
+        "Web",
+        102,
+        1
+       ]
+      ],
+      "m_col": {
+       "DE": [
+        122,
+        102
+       ],
+       "FR": [
+        3211,
+        null
+       ]
+      },
+      "m_bar": {
+       "Shop": [
+        122,
+        102
+       ],
+       "Web": [
+        211,
+        1
+       ]
+      }
+     }
+    },
+    {
+     "id": "wheels_fr_ctrl",
+     "do": [
+      {
+       "action": "select",
+       "page": "Multi",
+       "visual": "m_chart",
+       "point": [
+        {
+         "c": 0,
+         "v": "Wheels"
+        },
+        {
+         "c": 1,
+         "v": "FR"
+        }
+       ],
+       "ctrl": true
+      }
+     ],
+     "expect": {
+      "m_card_t": 1312,
+      "m_card_p": 333,
+      "m_ctbl": [
+       [
+        "Toys",
+        102,
+        103
+       ],
+       [
+        "Wheels",
+        1210,
+        230
+       ]
+      ],
+      "m_col": {
+       "DE": [
+        122,
+        102
+       ],
+       "FR": [
+        3211,
+        1210
+       ]
+      },
+      "m_bar": {
+       "Shop": [
+        122,
+        122
+       ],
+       "Web": [
+        211,
+        211
+       ]
+      }
+     },
+     "bookmark": {
+      "visual": "m_chart",
+      "highlight": {
+       "selection": [
+        {
+         "dataMap": {
+          "Product.Category": [
+           {
+            "scopeId": {
+             "Comparison": {
+              "ComparisonKind": 0,
+              "Left": {
+               "Column": {
+                "Expression": {
+                 "SourceRef": {
+                  "Entity": "Product"
+                 }
+                },
+                "Property": "Category"
+               }
+              },
+              "Right": {
+               "Literal": {
+                "Value": "'Toys'"
+               }
+              }
+             }
+            }
+           }
+          ],
+          "Region.Country": [
+           {
+            "scopeId": {
+             "Comparison": {
+              "ComparisonKind": 0,
+              "Left": {
+               "Column": {
+                "Expression": {
+                 "SourceRef": {
+                  "Entity": "Region"
+                 }
+                },
+                "Property": "Country"
+               }
+              },
+              "Right": {
+               "Literal": {
+                "Value": "'DE'"
+               }
+              }
+             }
+            }
+           }
+          ]
+         },
+         "metadata": [
+          "Sales.Total"
+         ]
+        },
+        {
+         "dataMap": {
+          "Product.Category": [
+           {
+            "scopeId": {
+             "Comparison": {
+              "ComparisonKind": 0,
+              "Left": {
+               "Column": {
+                "Expression": {
+                 "SourceRef": {
+                  "Entity": "Product"
+                 }
+                },
+                "Property": "Category"
+               }
+              },
+              "Right": {
+               "Literal": {
+                "Value": "'Wheels'"
+               }
+              }
+             }
+            }
+           }
+          ],
+          "Region.Country": [
+           {
+            "scopeId": {
+             "Comparison": {
+              "ComparisonKind": 0,
+              "Left": {
+               "Column": {
+                "Expression": {
+                 "SourceRef": {
+                  "Entity": "Region"
+                 }
+                },
+                "Property": "Country"
+               }
+              },
+              "Right": {
+               "Literal": {
+                "Value": "'FR'"
+               }
+              }
+             }
+            }
+           }
+          ]
+         },
+         "metadata": [
+          "Sales.Total"
+         ]
+        }
+       ],
+       "filterExpressionMetadata": {
+        "expressions": [
+         {
+          "Column": {
+           "Expression": {
+            "SourceRef": {
+             "Entity": "Product"
+            }
+           },
+           "Property": "Category"
+          }
+         },
+         {
+          "Column": {
+           "Expression": {
+            "SourceRef": {
+             "Entity": "Region"
+            }
+           },
+           "Property": "Country"
+          }
+         }
+        ],
+        "cachedValueItems": [
+         {
+          "identities": [
+           {
+            "scopeId": {
+             "Comparison": {
+              "ComparisonKind": 0,
+              "Left": {
+               "Column": {
+                "Expression": {
+                 "SourceRef": {
+                  "Entity": "Product"
+                 }
+                },
+                "Property": "Category"
+               }
+              },
+              "Right": {
+               "Literal": {
+                "Value": "'Toys'"
+               }
+              }
+             }
+            }
+           },
+           {
+            "scopeId": {
+             "Comparison": {
+              "ComparisonKind": 0,
+              "Left": {
+               "Column": {
+                "Expression": {
+                 "SourceRef": {
+                  "Entity": "Region"
+                 }
+                },
+                "Property": "Country"
+               }
+              },
+              "Right": {
+               "Literal": {
+                "Value": "'DE'"
+               }
+              }
+             }
+            }
+           }
+          ],
+          "valueMap": {
+           "0": "Toys",
+           "1": "DE"
+          }
+         },
+         {
+          "identities": [
+           {
+            "scopeId": {
+             "Comparison": {
+              "ComparisonKind": 0,
+              "Left": {
+               "Column": {
+                "Expression": {
+                 "SourceRef": {
+                  "Entity": "Product"
+                 }
+                },
+                "Property": "Category"
+               }
+              },
+              "Right": {
+               "Literal": {
+                "Value": "'Wheels'"
+               }
+              }
+             }
+            }
+           },
+           {
+            "scopeId": {
+             "Comparison": {
+              "ComparisonKind": 0,
+              "Left": {
+               "Column": {
+                "Expression": {
+                 "SourceRef": {
+                  "Entity": "Region"
+                 }
+                },
+                "Property": "Country"
+               }
+              },
+              "Right": {
+               "Literal": {
+                "Value": "'FR'"
+               }
+              }
+             }
+            }
+           }
+          ],
+          "valueMap": {
+           "0": "Wheels",
+           "1": "FR"
+          }
+         }
+        ]
+       }
+      },
+      "exploration_version": "1.3"
+     }
+    }
+   ]
+  },
+  {
+   "id": "column_one_point",
+   "note": "c: a click on one column of a chart over one column",
+   "steps": [
+    {
+     "id": "fr",
+     "do": [
+      {
+       "action": "select",
+       "page": "Multi",
+       "visual": "m_col",
+       "point": [
+        {
+         "c": 0,
+         "v": "FR"
+        }
+       ]
+      }
+     ],
+     "expect": {
+      "m_card_t": 3211,
+      "m_card_p": 333
+     },
+     "bookmark": {
+      "visual": "m_col",
+      "highlight": {
+       "selection": [
+        {
+         "dataMap": {
+          "Region.Country": [
+           {
+            "scopeId": {
+             "Comparison": {
+              "ComparisonKind": 0,
+              "Left": {
+               "Column": {
+                "Expression": {
+                 "SourceRef": {
+                  "Entity": "Region"
+                 }
+                },
+                "Property": "Country"
+               }
+              },
+              "Right": {
+               "Literal": {
+                "Value": "'FR'"
+               }
+              }
+             }
+            }
+           }
+          ]
+         },
+         "metadata": [
+          "Sales.Total"
+         ]
+        }
+       ],
+       "filterExpressionMetadata": {
+        "expressions": [
+         {
+          "Column": {
+           "Expression": {
+            "SourceRef": {
+             "Entity": "Region"
+            }
+           },
+           "Property": "Country"
+          }
+         }
+        ],
+        "cachedValueItems": [
+         {
+          "identities": [
+           {
+            "scopeId": {
+             "Comparison": {
+              "ComparisonKind": 0,
+              "Left": {
+               "Column": {
+                "Expression": {
+                 "SourceRef": {
+                  "Entity": "Region"
+                 }
+                },
+                "Property": "Country"
+               }
+              },
+              "Right": {
+               "Literal": {
+                "Value": "'FR'"
+               }
+              }
+             }
+            }
+           }
+          ],
+          "valueMap": {
+           "0": "FR"
+          }
+         }
+        ]
+       }
+      },
+      "exploration_version": "1.3"
+     }
+    }
+   ]
+  }
+ ],
+ "no_point_clicks": {
+  "note": "b: page Single. A click on the classic card's value, on the gauge's arc and on the KPI's trend area: no visual changed (no mark dimmed or selected, cards, gauge and table at their totals); after a click on the Toys column of s_col, a click on the KPI's trend area left that selection and its filter in place (s_card 2103, s_tbl DE 102 / FR 2001)",
+  "visuals": [
+   "s_card",
+   "s_gauge",
+   "s_kpi"
+  ],
+  "totals": {
+   "s_card": 3333,
+   "s_tbl": [
+    [
+     "DE",
+     122
+    ],
+    [
+     "FR",
+     3211
+    ]
+   ]
+  },
+  "after_selection": {
+   "select": {
+    "visual": "s_col",
+    "point": [
+     {
+      "c": 0,
+      "v": "Toys"
+     }
+    ]
+   },
+   "s_card": 2103,
+   "s_tbl": [
+    [
+     "DE",
+     102
+    ],
+    [
+     "FR",
+     2001
+    ]
+   ]
+  }
+ },
+ "groups": {
+  "note": "d (G188): page Groups, a group Inner around g_col and g_tbl inside a group Outer with g_card, made by visual.group. Desktop drew every container at `drawn` (report pixels, page positions, rounded) in the PBIX and in the PBIP, and saved them back unchanged at `saved` (relative to the parent group) in both. On the phone layout the members g_card and g_tbl, whose groups sit at different places, were drawn at their own mobile.json positions, shifted alike by the phone canvas's margin: no group position is added; the phone layout's visuals pane listed the visuals not yet placed and no group. A bookmark Desktop added on this page held no position.",
+  "drawn": {
+   "Outer": [
+    100,
+    140,
+    640,
+    520
+   ],
+   "Inner": [
+    340,
+    140,
+    400,
+    520
+   ],
+   "g_col": [
+    340,
+    140,
+    400,
+    260
+   ],
+   "g_tbl": [
+    360,
+    460,
+    300,
+    200
+   ],
+   "g_card": [
+    100,
+    200,
+    200,
+    120
+   ],
+   "g_free": [
+    900,
+    500,
+    200,
+    120
+   ]
+  },
+  "saved": {
+   "Outer": [
+    100,
+    140
+   ],
+   "Inner": [
+    240,
+    0
+   ],
+   "g_col": [
+    0,
+    0
+   ],
+   "g_tbl": [
+    20,
+    320
+   ],
+   "g_card": [
+    0,
+    60
+   ],
+   "g_free": [
+    900,
+    500
+   ]
+  },
+  "phone": {
+   "g_card": [
+    18,
+    20,
+    144,
+    100
+   ],
+   "g_tbl": [
+    36,
+    160,
+    216,
+    160
+   ]
+  }
+ }
+}

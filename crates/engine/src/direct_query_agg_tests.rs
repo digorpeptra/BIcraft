@@ -2163,19 +2163,29 @@ fn a_dimension_that_cannot_be_joined_leaves_the_visual_on_the_rows() {
     let dir = TempDir::new("engine-dq-agg-nojoin");
     let server = FakeServer::start(join_account());
     let (mut s, names) = join_session(&dir, &server);
-    // a relationship filtering both ways
+    // a relationship filtering both ways: the visual without a filter is joined, with the rows'
+    // values; the visuals filtered on Customers[REGION] read the rows and send no join
     run(
         &mut s,
         "relationship.set",
         json!({"from": "Orders[CUST]", "to": "Customers[CID]", "cross_filter": "both"}),
     );
-    for v in &names {
+    let got = compare_paths(&mut s, "snowflake", &names[..1]);
+    assert_eq!(path(&got[0]), "aggregate", "{}", got[0]);
+    let joins = || {
+        server
+            .statements()
+            .iter()
+            .filter(|q| q.contains(" JOIN "))
+            .count()
+    };
+    let before = joins();
+    for v in &names[1..] {
         let d = data(&s, v);
         assert_eq!(d["status"], "ok", "{d}");
         assert_eq!(path(&d), "rows", "{d}");
     }
-    let st = server.statements();
-    assert!(st.iter().all(|q| !q.contains(" JOIN ")), "{st:?}");
+    assert_eq!(joins(), before, "{:?}", server.statements());
 }
 
 mod sqlserver_text {

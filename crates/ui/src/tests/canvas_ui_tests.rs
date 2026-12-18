@@ -94,7 +94,7 @@ pub(super) fn open(h: &mut Harness<'static, App>) {
     steps(h, 2);
 }
 
-fn app() -> Harness<'static, App> {
+pub(super) fn app() -> Harness<'static, App> {
     let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, || session(true))).with_sync_render();
     app.open_path(Path::new("shop.pbip"));
     let mut h = harness(app, (1280.0, 800.0));
@@ -103,7 +103,7 @@ fn app() -> Harness<'static, App> {
 }
 
 /// The visuals of page `page`: (name, type, x, y, width, height).
-fn visuals(app: &App, page: usize) -> Vec<(String, String, f64, f64, f64, f64)> {
+pub(super) fn visuals(app: &App, page: usize) -> Vec<(String, String, f64, f64, f64, f64)> {
     let Some(l) = &app.loaded else { return Vec::new() };
     l.snap
         .pointer(&format!("/report/pages/{page}/visuals"))
@@ -124,7 +124,7 @@ fn visuals(app: &App, page: usize) -> Vec<(String, String, f64, f64, f64, f64)> 
         .collect()
 }
 
-fn find(app: &App, ty: &str) -> (String, Rect) {
+pub(super) fn find(app: &App, ty: &str) -> (String, Rect) {
     let v = visuals(app, 0)
         .into_iter()
         .find(|v| v.1 == ty)
@@ -135,7 +135,7 @@ fn find(app: &App, ty: &str) -> (String, Rect) {
     )
 }
 
-fn rect_of(app: &App, name: &str) -> Rect {
+pub(super) fn rect_of(app: &App, name: &str) -> Rect {
     for page in 0..2 {
         if let Some(v) = visuals(app, page).into_iter().find(|v| v.0 == name) {
             return Rect::from_min_size(pos2(v.2 as f32, v.3 as f32), vec2(v.4 as f32, v.5 as f32));
@@ -145,12 +145,12 @@ fn rect_of(app: &App, name: &str) -> Rect {
 }
 
 /// The screen point of report point `p`.
-fn screen(app: &App, p: Pos2) -> Pos2 {
+pub(super) fn screen(app: &App, p: Pos2) -> Pos2 {
     let pl = app.placed.unwrap();
     pl.rect.min + p.to_vec2() * pl.zoom
 }
 
-fn zoom(app: &App) -> f32 {
+pub(super) fn zoom(app: &App) -> f32 {
     app.placed.unwrap().zoom
 }
 
@@ -671,7 +671,7 @@ fn the_canvas_draws_the_same_frames_in_both_shells() {
 }
 
 /// A click at report point `p`.
-fn click_rep(h: &mut Harness<'static, App>, p: Pos2, mods: Modifiers) {
+pub(super) fn click_rep(h: &mut Harness<'static, App>, p: Pos2, mods: Modifiers) {
     let s = screen(h.state(), p);
     click_with(h, s, mods);
 }

@@ -157,6 +157,19 @@ script and this rule. The DAX validator reports it as the error `columns-of-one-
 first column from another table (`crates/dax/src/typecheck.rs`); a measure that needs both
 filters removed writes one `REMOVEFILTERS` per table.
 
+## VALUES, ALL and ALLNOBLANKROW take a reference
+
+Power BI Desktop 2.161.732.0 (Store), 2026-12-17: DAX queries we wrote (`cargo xtask oracle-gen
+daxmore`) run on the engine of a model we generated, through the public ADOMD.NET client;
+recorded in `crates/engine/tests/desktop/dax_text_more.json`. `VALUES`, `ALL` and
+`ALLNOBLANKROW` took a model table's name (quoted or not), a table a query defines with `DEFINE
+TABLE`, or a column, and refused, in a query as in a measure, a table expression (`FILTER`,
+`ALL`, `SUMMARIZE`, `VALUES`, `DISTINCT`, `CALCULATETABLE`, `TOPN`, `SELECTCOLUMNS`, a table
+constructor) and a variable, even one holding a model table (`VAR t = Pairs RETURN VALUES(t)`);
+`DISTINCT` took each of these. The DAX validator reports the expression or the variable as the
+error `table-ref-expected` (a constructor as `column-ref-expected`), so `dax.evaluate` refuses
+the query as Desktop did; `DISTINCT` is the form that takes a table expression.
+
 ## Column variations (auto date/time)
 
 With auto date/time on, Desktop gives every date column a TMSL `variations` entry

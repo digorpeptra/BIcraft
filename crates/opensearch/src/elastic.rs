@@ -8,8 +8,10 @@
 //! sub-fields refused by type), its rows from a `SELECT` paged with cursors and closed when a read
 //! stops early.
 //!
-//! A non-empty `keyColumnName` is refused: Elastic's SQL documentation gives no way to select a
-//! document's identifier (`_id`), and BIcraft reads an index only through the SQL API.
+//! A non-empty `keyColumnName` names the column that receives each document's identifier
+//! (`_id`), which the SQL API does not give: the index's rows are then read through the search
+//! API instead ([`crate::search`]), with the same columns and types plus that one. A URL may
+//! carry a path (a cluster behind a proxy prefix): every request goes under it.
 //!
 //! Role: connect connector
 
@@ -38,16 +40,47 @@ impl Settings {
     }
 }
 
-/// Where a URL points: its host (lower case), port and scheme.
+/// Where a URL points: its host (lower case), port, scheme and path prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     pub host: String,
     pub port: u16,
     pub tls: bool,
+    /// The path every request goes under: empty, or `/segment[/segment…]` without a trailing `/`.
+    pub prefix: String,
+}
+
+/// Longest path prefix accepted (bytes).
+const MAX_PREFIX: usize = 1024;
+
+/// The path prefix of a URL's path (`/` alone or nothing: none): segments of letters, digits,
+/// `-`, `.`, `_` and `~` only, none empty, `.` or `..`, so a request can only go under it.
+fn prefix(path: &str) -> Result<String, String> {
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let ok = trimmed.len() <= MAX_PREFIX
+        && trimmed.strip_prefix('/').is_some_and(|rest| {
+            rest.split('/').all(|seg| {
+                !seg.is_empty()
+                    && seg != "."
+                    && seg != ".."
+                    && seg
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+            })
+        });
+    if !ok {
+        return Err(format!(
+            "BIcraft reads an Elasticsearch URL's path as a prefix of segments made of letters, digits,              -, ., _ and ~ (no . or .. segment, no percent-encoding, at most {MAX_PREFIX} bytes):              https://host:9200 or https://host/prefix"
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// The cluster a URL names: `http://` or `https://`, a host, an optional port (the scheme's by
-/// default), and no path, query, fragment or user information.
+/// default), an optional path prefix ([`prefix`]), and no query, fragment or user information.
 pub fn endpoint(url: &str) -> Result<Endpoint, String> {
     let t = url.trim();
     let (tls, rest) = match t.split_once("://") {
@@ -64,20 +97,30 @@ pub fn endpoint(url: &str) -> Result<Endpoint, String> {
         Some(i) => (rest.get(..i).unwrap_or(rest), rest.get(i..).unwrap_or("")),
         None => (rest, ""),
     };
-    if !tail.is_empty() && tail != "/" {
+    if tail.contains(['?', '#']) {
         return Err(
-            "BIcraft reads an Elasticsearch URL without a path, query or fragment (https://host:9200)".into(),
+            "BIcraft reads an Elasticsearch URL without a query or fragment (https://host:9200)".into(),
         );
     }
     if authority.contains('@') {
         return Err("an Elasticsearch URL has no user information: sign in through the credentials".into());
     }
+    let prefix = prefix(tail)?;
     let (host, port) = bicraft_data::wire::host_port(authority, "Elasticsearch", if tls { 443 } else { 80 })?;
-    Ok(Endpoint { host, port, tls })
+    Ok(Endpoint {
+        host,
+        port,
+        tls,
+        prefix,
+    })
 }
 
-/// The arguments `(url, optional keyColumnName)`.
-fn arguments(args: &[Arg]) -> Result<Endpoint, ConnectError> {
+/// Longest `keyColumnName` accepted (characters).
+const MAX_KEY_COLUMN: usize = 1024;
+
+/// The arguments `(url, optional keyColumnName)`: the endpoint and the key column's name (none
+/// when null or empty: the identifiers are omitted, Microsoft Learn's *Elasticsearch*).
+fn arguments(args: &[Arg]) -> Result<(Endpoint, Option<String>), ConnectError> {
     if args.len() > 2 {
         return Err(unsupported(format!(
             "{FUNCTION} takes a URL and optionally keyColumnName"
@@ -87,24 +130,19 @@ fn arguments(args: &[Arg]) -> Result<Endpoint, ConnectError> {
         Some(Arg::Text(t)) => endpoint(t).map_err(|m| unsupported(format!("{FUNCTION}: {m}")))?,
         _ => return Err(unsupported(format!("{FUNCTION}: the URL must be text"))),
     };
-    match args.get(1) {
-        None | Some(Arg::Null) => {}
-        Some(Arg::Text(k)) if k.trim().is_empty() => {}
-        Some(Arg::Text(k)) => {
-            return Err(unsupported(format!(
-                "{FUNCTION}: keyColumnName `{}` asks for each document's identifier, which BIcraft cannot read: \
-                 Elastic's SQL documentation gives no way to select a document's identifier (_id), and BIcraft \
-                 reads an index only through the SQL API; leave keyColumnName out or empty",
-                k.chars().take(80).collect::<String>()
-            )));
+    let key = match args.get(1) {
+        None | Some(Arg::Null) => None,
+        Some(Arg::Text(k)) if k.trim().is_empty() => None,
+        Some(Arg::Text(k)) if k.chars().count() <= MAX_KEY_COLUMN && !k.chars().any(char::is_control) => {
+            Some(k.clone())
         }
         Some(_) => {
             return Err(unsupported(format!(
-                "{FUNCTION}: keyColumnName must be text or null"
+                "{FUNCTION}: keyColumnName must be null or a column name of at most {MAX_KEY_COLUMN} characters"
             )));
         }
-    }
-    Ok(e)
+    };
+    Ok((e, key))
 }
 
 /// The Elasticsearch connector ([`Connector`] named `elasticsearch`).
@@ -137,11 +175,12 @@ impl Connector for ElasticsearchConnector {
                 "`{function}` is not an Elasticsearch function"
             )));
         }
-        let e = arguments(args)?;
+        let (e, key_column) = arguments(args)?;
         let d = Dialect::Elasticsearch;
         Ok(Box::new(OpenSearchSource {
             dialect: d,
-            client: client::Client::new(d, &e.host, e.port, e.tls, &self.settings),
+            client: client::Client::new(d, &e.host, e.port, e.tls, &self.settings).with_prefix(&e.prefix),
+            key_column,
             key: e.host,
             // the SQL API pages by its own default when no size is sent: always send one
             fetch_size: Some(self.settings.fetch_size.clamp(1, MAX_FETCH_SIZE)),
@@ -164,33 +203,44 @@ mod tests {
             Endpoint {
                 host: "search.example.com".into(),
                 port: 9200,
-                tls: true
+                tls: true,
+                prefix: String::new()
             }
         );
         assert_eq!(endpoint("http://[::1]").unwrap().port, 80);
         assert_eq!(endpoint("https://es.example.com").unwrap().port, 443);
+        // a cluster behind a proxy prefix
+        assert_eq!(endpoint("https://h/es/v8.x/").unwrap().prefix, "/es/v8.x");
+        assert_eq!(endpoint("https://h:9200/a").unwrap().prefix, "/a");
         for bad in [
             "es.example.com:9200",
             "ftp://h",
-            "https://h/path",
             "https://h?x=1",
+            "https://h/p?x=1",
+            "https://h/p#f",
             "https://u:p@h",
+            "https://h/p@q",
             "https://",
             "https://h:0",
+            "https://h/a/../b",
+            "https://h/..",
+            "https://h/./a",
+            "https://h/a//b",
+            "https://h/a%2e%2e",
+            "https://h/a b",
         ] {
             assert!(endpoint(bad).is_err(), "{bad}");
         }
         let t = |s: &str| Arg::Text(s.into());
         assert!(arguments(&[t("http://h:9200")]).is_ok());
         assert!(arguments(&[t("http://h:9200"), Arg::Null]).is_ok());
-        assert!(arguments(&[t("http://h:9200"), t(" ")]).is_ok());
-        let e = arguments(&[t("http://h:9200"), t("ID")]).unwrap_err();
-        assert!(
-            e.message.contains("_id") && e.message.contains("`ID`"),
-            "{}",
-            e.message
+        assert_eq!(arguments(&[t("http://h:9200"), t(" ")]).unwrap().1, None);
+        assert_eq!(
+            arguments(&[t("http://h:9200"), t("ID")]).unwrap().1.as_deref(),
+            Some("ID")
         );
         assert!(arguments(&[t("http://h:9200"), Arg::Number(1.0)]).is_err());
+        assert!(arguments(&[t("http://h:9200"), t("a\nb")]).is_err());
         assert!(arguments(&[]).is_err());
         assert!(arguments(&[t("http://h"), Arg::Null, Arg::Null]).is_err());
     }

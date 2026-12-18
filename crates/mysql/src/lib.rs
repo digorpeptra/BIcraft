@@ -764,8 +764,15 @@ impl MySqlSource {
 
     /// The statement of a folded query, with the tables it joins.
     fn select(&mut self, q: &RemoteQuery) -> Result<String, ConnectError> {
-        let name = self.table(&q.table)?;
-        let cols = self.table_columns(&name)?;
+        let mut name = self.table(&q.table)?;
+        let cols = q.own_columns(self.table_columns(&name)?);
+        if !q.union.is_empty() {
+            let mut names = Vec::with_capacity(q.union.len());
+            for b in &q.union {
+                names.push(self.table(&b.table)?);
+            }
+            name = sql::union(q, &names).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))?;
+        }
         let mut joined = Vec::with_capacity(q.joins.len());
         for j in &q.joins {
             let n = self.table(&j.table)?;
@@ -938,6 +945,14 @@ impl Source for MySqlSource {
     }
 
     fn folds_join(&self) -> bool {
+        self.query.is_none()
+    }
+
+    fn folds_upper_key(&self) -> bool {
+        self.query.is_none()
+    }
+
+    fn folds_union(&self) -> bool {
         self.query.is_none()
     }
 

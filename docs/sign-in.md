@@ -34,6 +34,36 @@ the account's name.
 `kind: "resourcegraph"` (no `server`, `account` or `url`) signs in to Azure Resource Graph, the
 session's one source (2026-12-15, G21; [formats/resource-graph.md](formats/resource-graph.md)):
 the scope defaults to Azure Resource Manager's, `https://management.azure.com/.default`.
+`kind: "fhir"` with `url` signs in to a FHIR server (2026-12-16, G21, G58;
+[formats/fhir.md](formats/fhir.md)): keyed by its base URL, the scope `<base URL>/user_impersonation`
+(Learn's FHIR connector page: the audience is the base URL), the token sent to that server only;
+Get data's FHIR entry has the sign-in button too.
+Get data's *Sign in with Microsoft Entra ID* section (one for every entry that shows it, G58)
+runs `source.sign_in` for the entry's own source with the scope above, as the command palette
+would: FHIR and Google BigQuery (Microsoft Entra ID) (2026-12-16); Intune Data Warehouse (v2)
+(`{kind: web, url}`, Intune's API scope on an Intune host), OData feed (`{kind: odata, url}`),
+Common Data Service (legacy) (`{kind: web, url}`), Dynamics 365 Business Central (`{kind: web,
+url: https://api.businesscentral.dynamics.com/}`), Dataverse (`{kind: sqlserver, server}`, the
+environment's own URL as scope) and the two Fabric entries (`{kind: sqlserver, server}` for the
+host picked, `api.fabric.microsoft.com` then `fabric.microsoft.com`) since 2026-12-17; and, also
+since 2026-12-17, Azure Data Explorer (`{kind: kusto, server}`), Azure Resource Graph and Azure
+Cost Management (`{kind: resourcegraph}`), Azure Blob Storage, Azure Data Lake Storage Gen2 and
+Azure Table Storage (`{kind: azurestorage, account}`), OneLake Files (`{kind: azurestorage,
+account: onelake}`), Starburst (Microsoft Entra ID) (`{kind: starburst, server, scope}`, the
+scope typed in the entry), SQL Server Analysis Services (`{kind: analysisservices, server}`),
+Microsoft Outlook Calendar (`{kind: odata, url: https://graph.microsoft.com/}`) and the Azure
+Synapse Analytics workspace (the host picked: Azure Resource Manager, `{kind: resourcegraph}`,
+or `sql.azuresynapse.net`, `{kind: sqlserver, server: sql.azuresynapse.net}`), Cognite Data Fusion
+(OData) (`{kind: odata, url}` for the origin of the host serving the project: a data model URL
+typed as the identifier, else the CDF API URL, else `https://api.cognitedata.com`; a token for
+the origin applies to the service under it) and Power BI datamarts (`{kind: sqlserver, server}`
+for the endpoint typed, the Azure SQL scope).
+The Azure Cost Management connector (2026-12-17, [formats/cost-management.md](formats/cost-management.md))
+uses this sign-in too: both reach Azure Resource Manager. So does the Azure Synapse Analytics
+workspace connector's listing of workspaces and SQL pools (2026-12-17,
+[formats/synapse-workspace.md](formats/synapse-workspace.md)); its pools take the SQL Server
+sign-in of the endpoint, else `{kind: sqlserver, server: sql.azuresynapse.net}`, kept for every
+workspace's endpoints.
 `kind: "salesforce"` with an optional `url` (the login URL, production's by default) signs in to a
 Salesforce org (2026-12-15, G21; [formats/salesforce.md](formats/salesforce.md)): the same browser
 flow against the login URL's `/services/oauth2/authorize` and `/token`, with the consumer key of

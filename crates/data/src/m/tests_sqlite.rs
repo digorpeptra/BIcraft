@@ -109,7 +109,7 @@ fn odbc_with_a_sqlite_driver_reads_the_file() {
         &format!("{db}{{[Name = \"kv\", Kind = \"Table\"]}}[Data]"),
         "#table(type table [k = text, n = Int64.Type], {{\"a\", 1}, {\"b\", 2}})",
     );
-    // a view that is SELECT * FROM a table loads it; another one is listed but not loadable
+    // views load: their SQL runs (m/tests_local_sql.rs has the rest)
     eq(
         &opts,
         &format!("Table.RowCount({db}{{[Name = \"everyone\", Kind = \"View\"]}}[Data])"),
@@ -117,13 +117,10 @@ fn odbc_with_a_sqlite_driver_reads_the_file() {
     );
     eq(
         &opts,
-        &format!(
-            "Text.Contains((try {db}{{[Name = \"adults\", Kind = \"View\"]}}[Data])[Error][Message], \
-             \"does not run SQL views\")"
-        ),
-        "true",
+        &format!("{db}{{[Name = \"adults\", Kind = \"View\"]}}[Data][name]"),
+        "{\"Ann\", \"Bob\"}",
     );
-    // Odbc.Query runs SELECT * FROM a table only
+    // Odbc.Query runs a statement of the SQL subset
     eq(
         &opts,
         &format!(
@@ -132,12 +129,23 @@ fn odbc_with_a_sqlite_driver_reads_the_file() {
         ),
         "3",
     );
+    eq(
+        &opts,
+        &format!(
+            "Odbc.Query({}, \"SELECT name FROM people ORDER BY id DESC\")[name]",
+            conn(&path)
+        ),
+        "{\"Ćao\", \"Bob\", \"Ann\"}",
+    );
     let e = super::load_m_with(
-        &format!("Odbc.Query({}, \"SELECT name FROM people\")", conn(&path)),
+        &format!(
+            "Odbc.Query({}, \"SELECT name FROM people WHERE name GLOB 'A*'\")",
+            conn(&path)
+        ),
         &opts,
     )
     .unwrap_err();
-    assert!(e.to_string().contains("SELECT * FROM <table>"), "{e}");
+    assert!(e.to_string().contains("GLOB"), "{e}");
     // a connection record, and a path relative to the first file root
     eq(
         &opts,
@@ -290,12 +298,5 @@ fn the_navigator_lists_tables_and_views() {
         items[2]
     );
     assert!(items[5].error.is_none(), "{:?}", items[5]);
-    assert!(
-        items[6]
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("does not run SQL views")),
-        "{:?}",
-        items[6]
-    );
+    assert!(items[6].error.is_none(), "{:?}", items[6]);
 }

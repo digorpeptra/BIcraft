@@ -766,7 +766,9 @@ fn product_chart(s: &mut Session) -> (String, String) {
 }
 
 /// Group data on points selected in a visual (G75): Ctrl+click two bars, then the group holds
-/// exactly their values; a second selection joins the same group column.
+/// exactly their values, shown in the legend as Desktop's `GroupRef`; Group data on the chart
+/// that shows the group joins that group column, on another chart makes `… (groups) 2`
+/// (Power BI Desktop 2.161.851.0, docs/formats/groups.md "Group data").
 #[test]
 fn group_data_groups_exactly_the_selected_points() {
     let mut s = shop();
@@ -820,8 +822,11 @@ fn group_data_groups_exactly_the_selected_points() {
         table: "Sales".into(),
         column: c.into(),
     };
+    let group_ref = |g: &str| FieldRef::Other {
+        raw: bicraft_report::query::group_ref_json("Sales", g, &[("Sales", "Product")]),
+    };
     assert_eq!(role(&s, "Category"), vec![col("Product")]);
-    assert_eq!(role(&s, "Series"), vec![col("Product (groups)")]);
+    assert_eq!(role(&s, "Series"), vec![group_ref("Product (groups)")]);
     // one undo step, the visual's change with the group's
     run(&mut s, "edit.undo", json!({}));
     let undone = s.report.clone();
@@ -830,8 +835,27 @@ fn group_data_groups_exactly_the_selected_points() {
     assert!(role(&s, "Series").is_empty());
     run(&mut s, "edit.redo", json!({}));
     assert_ne!(s.report, undone);
-    // given points of another chart by product: Kite moves to a new group, Bike stays alone in
-    // the first
+    // given points of the chart, which shows the group: Kite moves to a new group, Bike stays
+    // alone in the first; the chart is unchanged
+    let shown = s.report.clone();
+    let r = run(
+        &mut s,
+        "visual.group_points",
+        json!({"page": page, "visual": chart, "group": "Air",
+               "points": [[{"c": 0, "v": "Kite"}], [{"c": 0, "v": "Doll"}]]}),
+    );
+    assert_eq!(r["values"], json!(["Kite", "Doll"]));
+    assert_eq!(r["column"], "Product (groups)", "{r}");
+    assert_eq!(r["bound"], json!([]), "{r}");
+    assert_eq!(
+        snapshot_column(&s, "Product (groups)")["group"]["groups"],
+        json!([{"name": "Bike & Kite", "values": ["Bike"]}, {"name": "Air", "values": ["Kite", "Doll"]}])
+    );
+    assert_eq!(
+        s.report.as_ref().unwrap().pages[0].visuals,
+        shown.as_ref().unwrap().pages[0].visuals
+    );
+    // another chart by product, which shows no group: a new group column, numbered
     let other = run(
         &mut s,
         "visual.add",
@@ -844,12 +868,12 @@ fn group_data_groups_exactly_the_selected_points() {
     let r = run(
         &mut s,
         "visual.group_points",
-        json!({"page": page, "visual": other, "group": "Air",
-               "points": [[{"c": 0, "v": "Kite"}], [{"c": 0, "v": "Doll"}]]}),
+        json!({"page": page, "visual": other, "points": [[{"c": 0, "v": "Car"}]]}),
     );
-    assert_eq!(r["values"], json!(["Kite", "Doll"]));
+    assert_eq!(r["column"], "Product (groups) 2", "{r}");
     assert_eq!(
-        snapshot_column(&s, "Product (groups)")["group"]["groups"],
-        json!([{"name": "Bike & Kite", "values": ["Bike"]}, {"name": "Air", "values": ["Kite", "Doll"]}])
+        snapshot_column(&s, "Product (groups) 2")["group"]["groups"],
+        json!([{"name": "Car", "values": ["Car"]}])
     );
+    assert_eq!(r["bound"], json!(["Series"]), "{r}");
 }

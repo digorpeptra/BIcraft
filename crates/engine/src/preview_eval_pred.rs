@@ -15,7 +15,9 @@
 //!   at once by one grouped scan ([`Engine::each_direct`], what the reference's context
 //!   transition gives each row); constants (an expression that reads no column and is pure,
 //!   [`Engine::row_deps`], evaluated once); `=`, `==`, `<>`, `<`, `<=`, `>`, `>=`; `&&`, `||`
-//!   (short-circuit, as the evaluator); `AND`, `OR`, `NOT`; `x IN { constants }`.
+//!   (short-circuit, as the evaluator); `AND`, `OR`, `NOT`; `x IN { constants }`. The column
+//!   against a text constant (`=`, `==`, `<>`, `IN`) matches texts as the column stores them,
+//!   as the evaluator does ([`super::same_value`]).
 //! - **Not compiled** (the reference runs): another column, any other measure, an aggregation,
 //!   anything else; and any evaluation error, so that the reference reports it (or not, when it
 //!   stops earlier) exactly as before.
@@ -26,7 +28,11 @@ use std::cmp::Ordering;
 use bicraft_dax::ast::Expr;
 use bicraft_vertipaq::CellValue;
 
-use super::{ColId, Engine, Fail, Scope, Tab, TabId, V, compare_vals, strictly_equal, subset, truth};
+use bicraft_vertipaq::system::TextStorage;
+
+use super::{
+    ColId, Engine, Fail, Scope, Tab, TabId, V, compare_vals, same_value, strictly_equal, subset, truth,
+};
 
 /// The blank value a measure gives a row it has no value for.
 static BLANK: V = V::Blank;
@@ -52,7 +58,12 @@ pub(super) enum P {
     And(Box<P>, Box<P>),
     Or(Box<P>, Box<P>),
     Not(Box<P>),
-    In(Box<P>, Vec<V>),
+    /// `x IN { constants }`; with the column's text storage when `x` is the column: a text
+    /// constant then matches as the column stores texts ([`same_value`]).
+    In(Box<P>, Vec<V>, Option<TextStorage>),
+    /// The column against a text constant by `=`, `==` or `<>`: two texts are equal when the
+    /// column stores them as one value ([`same_value`]; Desktop 2.161.732.0).
+    Stored(Cmp, Box<P>, V, TextStorage),
 }
 
 /// Two compiled operands.
@@ -103,14 +114,26 @@ impl P {
                 Ok(a || b)
             }
             P::Not(a) => Ok(!a.holds(i, x)?),
-            P::In(a, set) => {
+            P::In(a, set, keys) => {
                 let a = a.operand(i, x)?;
                 for v in set {
-                    if strictly_equal(&a, v)? {
+                    let same = match keys {
+                        Some(keys) => same_value(&a, v, keys, true)?,
+                        None => strictly_equal(&a, v)?,
+                    };
+                    if same {
                         return Ok(true);
                     }
                 }
                 Ok(false)
+            }
+            P::Stored(op, a, v, keys) => {
+                let a = a.operand(i, x)?;
+                if matches!((a.as_ref(), v), (V::Text(_), V::Text(_))) {
+                    let same = same_value(&a, v, keys, true)?;
+                    return Ok(same != matches!(op, Cmp::Ne));
+                }
+                cmp(*op, &a, v)
             }
         }
     }
@@ -123,7 +146,7 @@ impl P {
             P::Cmp(_, a, b) | P::AndThen(a, b) | P::OrElse(a, b) | P::And(a, b) | P::Or(a, b) => {
                 a.reads_row() || b.reads_row()
             }
-            P::Not(a) | P::In(a, _) => a.reads_row(),
+            P::Not(a) | P::In(a, _, _) | P::Stored(_, a, _, _) => a.reads_row(),
         }
     }
 }
@@ -268,7 +291,19 @@ impl Engine<'_, '_> {
                     _ => None,
                 };
                 if let Some(k) = cmp {
-                    return Ok(two(self, lhs, rhs)?.map(|(a, b)| P::Cmp(k, a, b)));
+                    let Some((a, b)) = two(self, lhs, rhs)? else {
+                        return Ok(None);
+                    };
+                    // the column against a text constant: matched as the column stores texts
+                    if matches!(k, Cmp::Eq | Cmp::StrictEq | Cmp::Ne) && self.imported_col(on.c) {
+                        match (*a, *b) {
+                            (P::Col, P::Const(v @ V::Text(_))) | (P::Const(v @ V::Text(_)), P::Col) => {
+                                return Ok(Some(P::Stored(k, Box::new(P::Col), v, self.text_keys())));
+                            }
+                            (a, b) => return Ok(Some(P::Cmp(k, Box::new(a), Box::new(b)))),
+                        }
+                    }
+                    return Ok(Some(P::Cmp(k, a, b)));
                 }
                 match op.as_str() {
                     "&&" => return Ok(two(self, lhs, rhs)?.map(|(a, b)| P::AndThen(a, b))),
@@ -293,7 +328,8 @@ impl Engine<'_, '_> {
                                 None => return Ok(None),
                             }
                         }
-                        return Ok(Some(P::In(Box::new(a), set)));
+                        let keys = (matches!(a, P::Col) && self.imported_col(on.c)).then(|| self.text_keys());
+                        return Ok(Some(P::In(Box::new(a), set, keys)));
                     }
                     _ => {}
                 }
@@ -441,7 +477,7 @@ impl Engine<'_, '_> {
     }
 
     /// The model column a qualified column reference names (not a measure).
-    fn col_ref(&mut self, e: &Expr) -> Option<ColId> {
+    pub(super) fn col_ref(&mut self, e: &Expr) -> Option<ColId> {
         let Expr::Column {
             table: Some(table),
             name,

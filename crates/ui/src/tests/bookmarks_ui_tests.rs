@@ -324,3 +324,76 @@ fn a_bookmark_captures_and_restores_a_slicer_selection() {
         h.state().status
     );
 }
+
+/// A row's right-click menu (G166): Update, Rename (in place), Delete, Group (the row) and, on a
+/// group, Ungroup, by right click and by Shift+F10 on the focused row; each an engine command.
+#[test]
+fn the_bookmarks_pane_rows_have_a_menu() {
+    let mut h = open();
+    for name in ["Alpha", "Beta"] {
+        crate::panes::exec(h.state_mut(), "bookmark.capture", json!({"display_name": name}));
+        steps(&mut h, 4);
+    }
+    assert_eq!(listed(&h), vec!["Alpha".to_string(), "Beta".to_string()]);
+    // the item labelled `label` nearest `at` (the pane's foot has buttons of the same names)
+    let item = |h: &Harness<'_, App>, label: &str, at: egui::Pos2| {
+        h.query_all_by_label(label)
+            .map(|n| n.rect().center())
+            .min_by(|a, b| a.distance(at).total_cmp(&b.distance(at)))
+            .unwrap_or_else(|| panic!("no `{label}` item"))
+    };
+    let menu = |h: &mut Harness<'_, App>, row: &str, label: &str| {
+        let at = h.get_by_label(row).rect().center();
+        super::backstage_tests::right_click(h, at);
+        steps(h, 2);
+        let pos = item(h, label, at);
+        click_with(h, pos, Modifiers::NONE);
+        steps(h, 3);
+    };
+    menu(&mut h, "Alpha", "Update");
+    assert_eq!(
+        h.state().sent.last().map(|c| c.id),
+        Some("bookmark.update"),
+        "Update runs its command"
+    );
+    menu(&mut h, "Alpha", "Rename");
+    assert!(h.state().bookmarks.renaming.is_some(), "the rename editor opened");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+    menu(&mut h, "Beta", "Delete");
+    assert_eq!(listed(&h), vec!["Alpha".to_string()]);
+    menu(&mut h, "Alpha", "Group");
+    assert_eq!(
+        list(&h)["groups"].as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        list(&h)
+    );
+    // the keyboard: Shift+F10 on the focused group row, then Ungroup
+    let group = list(&h)["groups"][0]["display_name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let at = h.get_by_label(&group).rect().center();
+    h.get_by_label(&group).focus();
+    steps(&mut h, 2);
+    for pressed in [true, false] {
+        h.event_modifiers(
+            egui::Event::Key {
+                key: egui::Key::F10,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+            },
+            Modifiers::SHIFT,
+        );
+        h.step();
+    }
+    steps(&mut h, 3);
+    let pos = item(&h, "Ungroup", at);
+    click_with(&mut h, pos, Modifiers::NONE);
+    steps(&mut h, 4);
+    assert_eq!(list(&h)["groups"], json!([]));
+    assert_eq!(listed(&h), vec!["Alpha".to_string()]);
+}

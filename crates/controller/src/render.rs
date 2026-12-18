@@ -6,8 +6,8 @@
 use serde_json::{Map, Value, json};
 
 use crate::config::{
-    Config, EDITOR_GROUP, EMAIL_HEADER, GROUPS_HEADER, KIND, MANAGER, POD_MARGIN_MIB, READER_GROUP, Reclaim,
-    USER_HEADER, VERSION,
+    Config, EDITOR_GROUP, EMAIL_HEADER, GROUPS_HEADER, KIND, MANAGER, OWNER_GROUP, POD_MARGIN_MIB,
+    READER_GROUP, Reclaim, USER_HEADER, VERSION,
 };
 use crate::spec::{Workspace, claim_name, object_name, recovery_claim_name};
 
@@ -16,6 +16,9 @@ pub const ROOT: &str = "/srv/bicraft";
 /// Where the recovery journals' volume is mounted (`--recovery-dir`; the server writes
 /// `<dir>/<workspace>/`): outside [`ROOT`], so no file listing or download reaches them.
 pub const RECOVERY_DIR: &str = "/var/lib/bicraft/recovery";
+/// Where the embed tokens' secret is mounted (`<dir>/secret`, docs/embedding.md), as in the
+/// `bicraft` chart.
+pub const EMBED_DIR: &str = "/etc/bicraft/embed";
 
 /// The labels of every object of workspace `ws`.
 pub fn labels(cfg: &Config, ws: &str) -> Value {
@@ -160,6 +163,11 @@ pub fn deployment(cfg: &Config, w: &Workspace, replicas: u8, trusted: &[String])
         args.push("--local-offset".into());
         args.push(p.local_offset.clone());
     }
+    // embedding (docs/embedding.md): the origins that may frame the embed page
+    for o in &p.embed_origins {
+        args.push("--embed-origin".into());
+        args.push(o.clone());
+    }
     args.extend(p.extra_args.iter().cloned());
     let network = w.egress.iter().any(|(_, e)| e.allow_network);
     let mut envs = vec![env("TMPDIR", "/tmp"), env("BICRAFT_SPILL_DIR", "/tmp")];
@@ -192,6 +200,15 @@ pub fn deployment(cfg: &Config, w: &Workspace, replicas: u8, trusted: &[String])
         "BICRAFT_AUTH_READER_GRANTS",
         format!("group:{READER_GROUP}={}", w.name),
     ));
+    if p.embed_secret.is_some() {
+        // owners issue and revoke embed tokens: the gateway then names them in a group of their own
+        envs.push(env(
+            "BICRAFT_AUTH_OWNER_GRANTS",
+            format!("group:{OWNER_GROUP}={}", w.name),
+        ));
+        // the signing secret, as a file (never in the environment)
+        envs.push(env("BICRAFT_EMBED_SECRET_FILE", format!("{EMBED_DIR}/secret")));
+    }
     if let Some(s) = w.egress.iter().find_map(|(_, e)| e.databricks_secret.as_ref()) {
         envs.push(json!({
             "name": "BICRAFT_DATABRICKS_TOKEN",
@@ -246,6 +263,12 @@ pub fn deployment(cfg: &Config, w: &Workspace, replicas: u8, trusted: &[String])
         mounts.push(json!({"name": "recovery", "mountPath": RECOVERY_DIR}));
         volumes.push(json!({"name": "recovery",
                             "persistentVolumeClaim": {"claimName": recovery_claim_name(&w.name)}}));
+    }
+    if let Some(s) = &p.embed_secret {
+        mounts.push(json!({"name": "embed-secret", "mountPath": EMBED_DIR, "readOnly": true}));
+        volumes.push(json!({"name": "embed-secret", "secret": {
+            "secretName": s.name, "items": [{"key": s.key, "path": "secret"}],
+        }}));
     }
     let container = json!({
         "name": "bicraft",
@@ -622,6 +645,65 @@ mod tests {
             2
         );
         assert!(recovery_claim(&cfg, &w).is_none());
+    }
+
+    #[test]
+    fn workspace_pods_take_the_embed_settings() {
+        // off by default: no origin, no secret, owners are editors on the pod
+        let mut cfg = sample();
+        let w = ws(WorkspaceSpec::default());
+        let d = deployment(&cfg, &w, 1, &[]);
+        assert!(!args_of(&d).iter().any(|a| a == "--embed-origin"));
+        assert!(env_of(&d, "BICRAFT_EMBED_SECRET_FILE").is_none());
+        assert!(env_of(&d, "BICRAFT_AUTH_OWNER_GRANTS").is_none());
+        let pod = &d["spec"]["template"]["spec"];
+        assert!(
+            !pod["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["name"] == "embed-secret")
+        );
+
+        cfg.pod.embed_origins = vec!["https://a.example.com".into(), "https://b.example.com".into()];
+        cfg.pod.embed_secret = Some(crate::config::SecretKey {
+            name: "bi-embed".into(),
+            key: "signing".into(),
+        });
+        let d = deployment(&cfg, &w, 1, &[]);
+        let args = args_of(&d);
+        for o in ["https://a.example.com", "https://b.example.com"] {
+            assert!(args.windows(2).any(|a| a == ["--embed-origin", o]), "{o}");
+        }
+        // the secret is a file of a read-only mount, never an environment value
+        let file = env_of(&d, "BICRAFT_EMBED_SECRET_FILE").unwrap()["value"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let pod = &d["spec"]["template"]["spec"];
+        let mount = pod["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "embed-secret")
+            .unwrap();
+        assert_eq!(mount["readOnly"], true);
+        assert!(file.starts_with(mount["mountPath"].as_str().unwrap()));
+        let volume = pod["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "embed-secret")
+            .unwrap();
+        assert_eq!(volume["secret"]["secretName"], "bi-embed");
+        assert_eq!(volume["secret"]["items"][0]["key"], "signing");
+        assert!(file.ends_with(volume["secret"]["items"][0]["path"].as_str().unwrap()));
+        assert!(!d.to_string().contains("secretKeyRef\":{\"key\":\"signing\""));
+        // owners reach the pod as owners: they issue and revoke the tokens
+        assert_eq!(
+            env_of(&d, "BICRAFT_AUTH_OWNER_GRANTS").unwrap()["value"],
+            format!("group:{OWNER_GROUP}=sales")
+        );
     }
 
     #[test]

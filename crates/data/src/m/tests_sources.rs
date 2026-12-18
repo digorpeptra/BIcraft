@@ -116,3 +116,31 @@ fn hostile_text_never_panics() {
         let _ = parameter_info(t);
     }
 }
+
+#[test]
+fn a_literal_query_converts_to_a_parameter_and_back() {
+    for (q, ty) in [
+        ("\"North\"", "Text"),
+        ("let\n    Source = -2.5\nin\n    Source", "Number"),
+        ("true", "Logical"),
+        ("#date(2025, 1, 31)", "Date"),
+        ("#datetime(2025, 1, 31, 8, 0, 0)", "DateTime"),
+    ] {
+        let p = to_parameter(q).unwrap_or_else(|| panic!("{q}"));
+        let info = parameter_info(&p).unwrap_or_else(|| panic!("{p}"));
+        assert_eq!(info.declared_type.as_deref(), Some(ty), "{p}");
+        // back: the value alone
+        let back = to_query(&p).unwrap();
+        assert!(q.contains(&back), "{back}");
+    }
+    for q in [
+        "let A = 1, B = A + 1 in B",
+        "Text.Upper(\"x\")",
+        "#date(2025, 1, Day)",
+        "null",
+        "1 meta [IsParameterQuery=true]",
+    ] {
+        assert_eq!(to_parameter(q), None, "{q}");
+    }
+    assert_eq!(to_query("let A = 1 in A"), None);
+}

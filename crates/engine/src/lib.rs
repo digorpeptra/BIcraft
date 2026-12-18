@@ -117,6 +117,7 @@ mod pbix_struct;
 mod perf;
 mod perspective_edit;
 mod perspectives;
+mod point_filter;
 mod postgres;
 mod preview;
 mod query_check;
@@ -177,6 +178,7 @@ mod shape_maps;
 mod shared;
 pub mod signin;
 mod slicer_sync;
+mod smartsheet;
 mod snapshot;
 mod source_settings;
 mod sources;
@@ -208,6 +210,7 @@ mod visual_extras;
 mod visual_fields;
 mod visual_project;
 mod visual_props;
+mod visual_rows;
 pub mod visual_runtime;
 mod visual_series;
 mod visual_states;
@@ -302,7 +305,7 @@ pub use netezza::NetezzaCredentials;
 pub use obs::{EngineGauges, SecuredGauge, engine_gauges};
 pub use opensearch::OpenSearchCredentials;
 pub use oracle::OracleCredentials;
-pub use postgres::{PgCredentials, VerticaCredentials};
+pub use postgres::{DataVirtualityCredentials, PgCredentials, VerticaCredentials};
 pub use recovery::{
     DEFAULT_MAX_JOURNAL_BYTES, PendingEdits, RECOVERY_DIR_ENV, RecoveryConfig, Replay, recovery_held,
     recovery_offers,
@@ -315,6 +318,7 @@ pub use sandbox::{
     ServerPolicy, server_policy,
 };
 pub use shared::{SharedFn, runs_shared, shared_fn};
+pub use smartsheet::SmartsheetCredentials;
 pub use snapshot::{SNAPSHOT_VERSION, SnapshotLimits, SnapshotStamp};
 pub use source_settings::{PRIVACY_KINDS, PrivacyLevel, UserPrivacy};
 pub use sqlserver::SqlCredentials;
@@ -462,6 +466,10 @@ pub struct Session {
     /// `postgres.rs`; Vertica runs over the PostgreSQL connector's client, its `pg_settings` and
     /// `pg_pool`): in memory only, never saved, journaled or returned.
     pub vertica_credentials: VerticaCredentials,
+    /// Credentials of Data Virtuality sources for this session (`source.credentials {kind:
+    /// datavirtuality}`, `postgres.rs`; Data Virtuality runs over the PostgreSQL connector's client,
+    /// its `pg_settings` and `pg_pool`): in memory only, never saved, journaled or returned.
+    pub datavirtuality_credentials: DataVirtualityCredentials,
     /// Credentials of IBM Db2 sources for this session (`source.credentials {kind: db2}`,
     /// `db2.rs`): in memory only, never saved, journaled or returned.
     pub db2_credentials: Db2Credentials,
@@ -504,6 +512,11 @@ pub struct Session {
     /// The Admin and Data API roots the Google Analytics connector reads; `None` (the default):
     /// `BICRAFT_GOOGLE_ANALYTICS_ADMIN_ROOT` and `_DATA_ROOT`, else Google's.
     pub google_analytics_roots: Option<(String, String)>,
+    /// The Smartsheet access token of this session (`source.credentials {kind: smartsheet}`,
+    /// `smartsheet.rs`): in memory only, never saved, journaled or returned.
+    pub smartsheet_credentials: SmartsheetCredentials,
+    /// The US and EU API roots the Smartsheet connector reads; `None` (the default): Smartsheet's.
+    pub smartsheet_roots: Option<(String, String)>,
     /// Access tokens of Azure Data Explorer clusters for this session (`source.credentials {kind:
     /// kusto}`, `kusto.rs`), by cluster: in memory only, never saved, journaled or returned.
     pub kusto_tokens: KustoTokens,
@@ -519,6 +532,10 @@ pub struct Session {
     /// [`XmlaSettings::from_env`] (`BICRAFT_ANALYSISSERVICES_CA_FILE`,
     /// `_TRUST_SERVER_CERTIFICATE`).
     pub xmla_settings: Option<XmlaSettings>,
+    /// Credentials of AtScale XMLA endpoints for this session (`source.credentials {kind:
+    /// atscale}`, `xmla.rs`), by endpoint URL: in memory only, never saved, journaled or returned.
+    /// The AtScale connector connects as the Analysis Services one does (`xmla_settings`).
+    pub atscale_credentials: XmlaCredentials,
     /// Access tokens of Salesforce orgs for this session (`source.credentials {kind:
     /// salesforce}`, `salesforce.rs`), by login URL: in memory only, never saved, journaled or
     /// returned.
@@ -557,6 +574,10 @@ pub struct Session {
     /// [`ResourceGraphSettings::from_env`] (`BICRAFT_RESOURCE_GRAPH_ENDPOINT`, `_CA_FILE`,
     /// `_TRUST_SERVER_CERTIFICATE`, `_ENCRYPT`).
     pub resourcegraph_settings: Option<ResourceGraphSettings>,
+    /// Where the OData connector sends Microsoft Graph's requests (Outlook Calendar), an http or
+    /// https URL standing for `https://graph.microsoft.com/v1.0/`; `None` (the default):
+    /// Microsoft's service. Tests point it at a scripted server.
+    pub graph_root: Option<String>,
     /// Access keys of Amazon S3 sources for this session (`source.credentials {kind: amazons3}`,
     /// `amazons3.rs`), by bucket URL: in memory only, never saved, journaled or returned.
     pub amazons3_credentials: AmazonS3Credentials,
@@ -735,7 +756,11 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "query.apply_step",
     "query.edit_step",
     "query.remove_step",
+    "query.move_step",
     "query.new",
+    "query.extract_previous",
+    "query.convert_parameter",
+    "query.create_function",
     "query.rename",
     "query.folding",
     "query.native",
@@ -744,6 +769,7 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "source.settings",
     "table.entered_data",
     "visual.records",
+    "visual.rows",
     "visual.analyze",
     "visual.explain_anomaly",
     "measure.get",
@@ -1130,5 +1156,7 @@ mod visual_conditional_tests;
 mod visual_fields_tests;
 #[cfg(test)]
 mod visual_props_tests;
+#[cfg(test)]
+mod visual_rows_tests;
 #[cfg(test)]
 mod visual_series_tests;

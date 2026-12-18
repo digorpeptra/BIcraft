@@ -2,10 +2,10 @@
 //! with the model's queries (`query.list`), the selected query's applied steps
 //! (`query.steps`), a preview of the query at the selected step (`query.preview {step}`), the
 //! formula bar with that step's M, and a ribbon of transforms that each add one step
-//! (`query.apply_step`). Steps are renamed and changed (`query.edit_step`) or removed
-//! (`query.remove_step`). The edits stay in the window's drafts, as Desktop's stay in its editor,
-//! until Close & Apply writes the changed queries back and reloads their tables (`query.apply`,
-//! one undo step). The Navigator's Transform data opens the window on the items picked as new
+//! (`query.apply_step`). Steps are renamed and changed (`query.edit_step`), removed
+//! (`query.remove_step`, also Delete until end) or moved (`query.move_step`). The edits stay in
+//! the window's drafts, as Desktop's stay in its editor, until Close & Apply writes the changed
+//! queries back and reloads their tables (`query.apply`, one undo step). The Navigator's Transform data opens the window on the items picked as new
 //! queries.
 //!
 //! The Advanced editor shows the selected query's whole M; Done checks it (`query.steps`) and
@@ -16,7 +16,11 @@
 //! blank queries, duplicates and references (`query.new`), renames a query with the drafts that
 //! read it (`query.rename`) and deletes one after a confirmation, all in the drafts: Close &
 //! Apply renames and deletes in the model in the same undo step (`query.apply {renamed,
-//! removed}`). Closing with changes asks first.
+//! removed}`). Closing with changes asks first. Its menu also moves a query up or down among its
+//! group's queries, opens its Properties (name, description, Enable load, Include in report
+//! refresh) and pastes a query (Ctrl+V in the list: `query.new` with the text); Close & Apply
+//! writes the order and the descriptions (`query.apply {order, descriptions}`). A step's
+//! Properties write its description, the `//` lines above it (`query.edit_step {description}`).
 //!
 //! The View tab's data profiling (`query.profile`): Column quality and Column distribution under
 //! each column header, Column profile (the first picked column's statistics and value
@@ -45,9 +49,17 @@ pub const STEPS: &str = "query.steps";
 pub const APPLY_STEP: &str = "query.apply_step";
 pub const EDIT_STEP: &str = "query.edit_step";
 pub const REMOVE_STEP: &str = "query.remove_step";
+/// A step's Move up and Move down.
+pub const MOVE_STEP: &str = "query.move_step";
 pub const APPLY: &str = "query.apply";
 pub const PREVIEW: &str = "query.preview";
 pub const NEW: &str = "query.new";
+/// A step's Extract previous.
+pub const EXTRACT: &str = "query.extract_previous";
+/// A query's Convert to parameter and Convert to query.
+pub const CONVERT: &str = "query.convert_parameter";
+/// A query's Create function.
+pub const CREATE_FUNCTION: &str = "query.create_function";
 pub const RENAME: &str = "query.rename";
 pub const FOLDING: &str = "query.folding";
 pub const NATIVE: &str = "query.native";
@@ -69,6 +81,8 @@ pub const GROUP_ORDER: &str = "query_group.order";
 /// Expand's list of the nested columns, read from the data.
 pub const EXPAND_COLUMNS: &str = "query.expand_columns";
 pub const SET_GROUP: &str = "query.set_group";
+/// Move up and Move down of a query (Close & Apply writes the order, `query.apply` `order`).
+pub const QUERY_MOVE: &str = "query.move";
 pub const SET_LOAD: &str = "query.set_load";
 /// Include in report refresh.
 pub const SET_REFRESH: &str = "query.set_refresh";
@@ -79,9 +93,13 @@ pub const COMMANDS: &[&str] = &[
     APPLY_STEP,
     EDIT_STEP,
     REMOVE_STEP,
+    MOVE_STEP,
     APPLY,
     PREVIEW,
     NEW,
+    EXTRACT,
+    CONVERT,
+    CREATE_FUNCTION,
     RENAME,
     FOLDING,
     NATIVE,
@@ -95,6 +113,7 @@ pub const COMMANDS: &[&str] = &[
     GROUP_REMOVE,
     GROUP_ORDER,
     SET_GROUP,
+    QUERY_MOVE,
     SET_LOAD,
     SET_REFRESH,
     EXPAND_COLUMNS,
@@ -118,6 +137,11 @@ pub struct StepRow {
     /// The `{kind, …}` that wrote the step, when its M reads back (`query.steps`): the step
     /// settings gear opens its form.
     pub settings: Option<Value>,
+    /// Whether Move up and Move down take it there (`query.steps`'s `move_up`, `move_down`).
+    pub move_up: bool,
+    pub move_down: bool,
+    /// Its description (Properties: the `//` lines above it), shown as its tooltip.
+    pub description: Option<String>,
 }
 
 /// One query of the window.
@@ -152,6 +176,11 @@ pub struct Query {
     pub include: bool,
     /// Include in report refresh in the model (a new query: on).
     pub model_include: bool,
+    /// Its description (Properties; `query.list` `description`), as the window has it: Close &
+    /// Apply writes it (`query.apply` `descriptions`).
+    pub description: String,
+    /// Its description in the model (a new query: none).
+    pub model_description: String,
 }
 
 /// One step's folding indicator.
@@ -358,6 +387,11 @@ impl Query {
     /// Whether Close & Apply turns its Include in report refresh on or off.
     pub fn include_changed(&self) -> bool {
         self.include != self.model_include
+    }
+
+    /// Whether Close & Apply writes its description.
+    pub fn description_changed(&self) -> bool {
+        self.description.trim() != self.model_description.trim()
     }
 }
 
@@ -581,6 +615,8 @@ pub struct Editor {
     pub error_context: Option<ErrorContext>,
     /// The error values of the preview's rows (shown as null): each column and its count.
     pub error_counts: Vec<(String, u64)>,
+    /// The preview's date and date/time columns and their `date_kind` (a cell's filters, #36).
+    pub date_kinds: Vec<(String, String)>,
     /// Columns picked in the preview (header clicks), in click order.
     pub columns: Vec<String>,
     pub form: Option<Form>,
@@ -596,6 +632,8 @@ pub struct Editor {
     pub generation: u64,
     /// New queries to add once the model's are listed (the Navigator's).
     pub pending: Vec<(String, String)>,
+    /// The query to select once the model's are listed (Edit query on a table).
+    pub focus: Option<String>,
     /// The Advanced editor's text, while open.
     pub advanced: Option<String>,
     /// The open column filter menu.
@@ -628,6 +666,42 @@ pub struct Editor {
     /// The Advanced editor's and the formula bar's completion lists (M11.35).
     pub m_advanced: MAssist,
     pub m_formula: MAssist,
+    /// A query was moved up or down: Close & Apply writes the list's order (`query.apply`
+    /// `order`, as `query.move`).
+    pub reordered: bool,
+    /// A query's Properties, while open.
+    pub props: Option<QueryProps>,
+    /// A step's Properties, while open.
+    pub step_props: Option<StepProps>,
+    /// The queries menu's Paste: the shell's clipboard read, until it answers.
+    pub paste_read: Option<crate::canvas::ClipSlot>,
+    /// Whether the shell reads the system clipboard (the menu's Paste works; else Ctrl+V).
+    pub clipboard: bool,
+}
+
+/// A query's Properties: its name, description, Enable load and Include in report refresh, sent
+/// on OK as the window's rename (`query.rename`) and Close & Apply's `descriptions`, `loads` and
+/// `includes`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryProps {
+    pub query: usize,
+    pub name: String,
+    pub description: String,
+    pub load: bool,
+    pub include: bool,
+    /// The name field takes the focus once, when the dialog opens.
+    pub focus: bool,
+}
+
+/// A step's Properties: its name and description, sent on OK by `query.edit_step` (`new_name`,
+/// `description`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepProps {
+    pub step: String,
+    pub name: String,
+    pub description: String,
+    /// The name field takes the focus once, when the dialog opens.
+    pub focus: bool,
 }
 
 impl Editor {
@@ -640,8 +714,14 @@ impl Editor {
     pub fn has_changes(&self) -> bool {
         !self.removed.is_empty()
             || !self.group_ops.is_empty()
+            || self.reordered
             || self.queries.iter().any(|q| {
-                q.changed() || q.renamed() || q.regrouped() || q.load_changed() || q.include_changed()
+                q.changed()
+                    || q.renamed()
+                    || q.regrouped()
+                    || q.load_changed()
+                    || q.include_changed()
+                    || q.description_changed()
             })
     }
 }
@@ -670,6 +750,10 @@ pub enum Step {
     /// A filter menu's values for (query, column).
     Values(u64, usize, String),
     New(u64),
+    /// A new query that is not loaded (Create function).
+    NewUnloaded(u64),
+    /// Query `n`'s steps before one extracted to a new query (Extract previous).
+    Extract(u64, usize),
     /// Query `n` renamed to the name.
     Rename(u64, usize, String),
     /// Query `n`'s folding indicators.
@@ -781,6 +865,7 @@ pub fn open(app: &mut App, new: Vec<(String, String)>, data_root: Option<String>
         preview: None,
         error_context: None,
         error_counts: Vec::new(),
+        date_kinds: Vec::new(),
         columns: Vec::new(),
         form: None,
         editing: None,
@@ -790,6 +875,7 @@ pub fn open(app: &mut App, new: Vec<(String, String)>, data_root: Option<String>
         problem: None,
         generation: 1,
         pending: new,
+        focus: None,
         advanced: None,
         filter: None,
         removed: Vec::new(),
@@ -808,6 +894,11 @@ pub fn open(app: &mut App, new: Vec<(String, String)>, data_root: Option<String>
         deps: None,
         m_advanced: MAssist::default(),
         m_formula: MAssist::default(),
+        reordered: false,
+        props: None,
+        step_props: None,
+        paste_read: None,
+        clipboard: false,
     });
     app.run(
         Call {
@@ -818,6 +909,14 @@ pub fn open(app: &mut App, new: Vec<(String, String)>, data_root: Option<String>
     );
 }
 
+/// Edit query: opens the window on the model's queries with `query` (a table's) selected.
+pub fn open_on(app: &mut App, query: Option<String>) {
+    open(app, Vec::new(), None);
+    if let Some(e) = app.cmd.pq.as_mut() {
+        e.focus = query;
+    }
+}
+
 /// Transform data and the window's commands open the window when run without their values (a
 /// ribbon or palette click); programmatic calls never do.
 pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
@@ -825,7 +924,7 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
         LIST => true,
         STEPS => params.get("name").is_none() && params.get("expression").is_none(),
         APPLY_STEP => params.get("step").is_none(),
-        EDIT_STEP | REMOVE_STEP => params.get("step").is_none(),
+        EDIT_STEP | REMOVE_STEP | MOVE_STEP => params.get("step").is_none(),
         APPLY => [
             "queries", "renamed", "removed", "groups", "moves", "loads", "includes",
         ]
@@ -904,6 +1003,9 @@ fn step_rows(v: &Value) -> Vec<StepRow> {
             expression: s(x, "expression"),
             function: x.get("function").and_then(Value::as_str).map(str::to_string),
             settings: x.get("settings").filter(|v| v.is_object()).cloned(),
+            move_up: x.get("move_up").and_then(Value::as_bool).unwrap_or(false),
+            move_down: x.get("move_down").and_then(Value::as_bool).unwrap_or(false),
+            description: x.get("description").and_then(Value::as_str).map(str::to_string),
         })
         .collect()
 }
@@ -944,15 +1046,18 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                                 .get("include_in_refresh")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(true),
+                            description: s(q, "description"),
+                            model_description: s(q, "description"),
                         })
                         .collect();
                     e.groups = group_names(&v);
                     for (name, m) in std::mem::take(&mut e.pending) {
                         qs.push(new_query(name, m));
                     }
-                    let first = qs
-                        .iter()
-                        .position(|q| q.source == "new")
+                    let focus = e.focus.take();
+                    let first = focus
+                        .and_then(|f| qs.iter().position(|q| q.name == f))
+                        .or_else(|| qs.iter().position(|q| q.source == "new"))
                         .or_else(|| qs.iter().position(|q| !q.parameter))
                         .or(if qs.is_empty() { None } else { Some(0) });
                     e.queries = qs;
@@ -980,12 +1085,22 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 }
             }
         }
-        Step::Edit(g, qi) if g == e.generation => {
+        Step::Edit(g, qi) | Step::Extract(g, qi) if g == e.generation => {
             e.busy = false;
             match r {
                 Ok(v) => {
                     if let Some(q) = e.queries.get_mut(qi) {
                         q.draft = s(&v, "expression");
+                        // Convert to parameter and back
+                        if let Some(p) = v.get("parameter").and_then(Value::as_bool) {
+                            q.parameter = p;
+                        }
+                    }
+                    // Extract previous: the new query, not loaded, after the others
+                    if let Some(x) = v.get("extracted") {
+                        let mut q = new_query(s(x, "name"), s(x, "expression"));
+                        q.load = false;
+                        e.queries.push(q);
                     }
                     e.form = None;
                     e.editing = None;
@@ -1004,6 +1119,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
         }
         Step::Preview(g, qi, name) if g == e.generation => {
             if e.selected == Some(qi) && e.step.as_deref() == Some(name.as_str()) {
+                e.date_kinds = r.as_ref().map(date_kinds).unwrap_or_default();
                 let (preview, context, counts) = explained_preview(r);
                 e.preview = Some(preview);
                 e.error_context = context;
@@ -1099,11 +1215,13 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 Err(err) => *names = Some(Err(clip(&err, 600))),
             }
         }
-        Step::New(g) if g == e.generation => {
+        Step::New(g) | Step::NewUnloaded(g) if g == e.generation => {
             e.busy = false;
             match r {
                 Ok(v) => {
-                    e.queries.push(new_query(s(&v, "name"), s(&v, "expression")));
+                    let mut q = new_query(s(&v, "name"), s(&v, "expression"));
+                    q.load = !matches!(step, Step::NewUnloaded(_));
+                    e.queries.push(q);
                     let i = e.queries.len().saturating_sub(1);
                     select_query(app, i);
                 }
@@ -1425,6 +1543,209 @@ pub fn set_include(app: &mut App, qi: usize, include: bool) {
     }
 }
 
+/// The query Move up (`up`) or Move down passes: the one before or after query `qi` among the
+/// queries of its group, as the list shows them (none at the group's ends).
+pub fn query_neighbour(e: &Editor, qi: usize, up: bool) -> Option<usize> {
+    let q = e.queries.get(qi)?;
+    let same = |x: &Query| match (&x.group, &q.group) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    if up {
+        (0..qi).rev().find(|&j| e.queries.get(j).is_some_and(same))
+    } else {
+        (qi.saturating_add(1)..e.queries.len()).find(|&j| e.queries.get(j).is_some_and(same))
+    }
+}
+
+/// Move up or Move down of query `qi` among its group's queries in the window; Close & Apply
+/// writes the list's order (`query.apply` `order`, as `query.move`).
+pub fn move_query(app: &mut App, qi: usize, up: bool) {
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    let Some(j) = query_neighbour(e, qi, up) else {
+        return;
+    };
+    e.queries.swap(qi, j);
+    e.reordered = true;
+    // the window's questions and fields name queries by their place
+    e.confirm = None;
+    if matches!(e.group_edit, Some((GroupEdit::MoveNew(_), _))) {
+        e.group_edit = None;
+    }
+    if let Some(p) = e.props.as_mut() {
+        p.query = if p.query == qi {
+            j
+        } else if p.query == j {
+            qi
+        } else {
+            p.query
+        };
+    }
+    let selected = match e.selected {
+        Some(x) if x == qi => Some(j),
+        Some(x) if x == j => Some(qi),
+        other => other,
+    };
+    // older answers name the old places
+    e.generation = e.generation.wrapping_add(1);
+    e.busy = false;
+    e.selected = None;
+    if let Some(i) = selected {
+        select_query(app, i);
+    }
+}
+
+/// Opens query `qi`'s Properties with what the window has.
+pub fn open_props(app: &mut App, qi: usize) {
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    let Some(q) = e.queries.get(qi) else { return };
+    e.props = Some(QueryProps {
+        query: qi,
+        name: q.name.clone(),
+        description: q.description.clone(),
+        load: q.load,
+        include: q.include,
+        focus: true,
+    });
+    e.renaming = None;
+}
+
+/// Properties › OK: Enable load, Include in report refresh and the description held in the
+/// window until Close & Apply; a new name renamed in the window's drafts (`query.rename`).
+pub fn props_ok(app: &mut App) {
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    let Some(p) = e.props.take() else { return };
+    let Some(q) = e.queries.get_mut(p.query) else {
+        return;
+    };
+    if !q.parameter {
+        q.load = p.load;
+        q.include = p.include && p.load;
+    }
+    q.description = p.description.trim().to_string();
+    let name = p.name.trim().to_string();
+    if name.is_empty() || name == q.name {
+        return;
+    }
+    if e.selected == Some(p.query) {
+        rename_query(app, &name);
+    } else {
+        // the rename runs on the selected query
+        select_query(app, p.query);
+        rename_query(app, &name);
+    }
+}
+
+/// Opens step `step`'s Properties with its name and description.
+pub fn open_step_props(app: &mut App, step: &str) {
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    let description = e
+        .selected
+        .and_then(|i| e.queries.get(i))
+        .and_then(|q| q.steps.as_ref())
+        .and_then(|rows| rows.iter().find(|r| r.name == step))
+        .and_then(|r| r.description.clone())
+        .unwrap_or_default();
+    e.step_props = Some(StepProps {
+        step: step.to_string(),
+        name: step.to_string(),
+        description,
+        focus: true,
+    });
+    e.rename = None;
+}
+
+/// A step's Properties › OK: its new name and description (`query.edit_step`).
+pub fn step_props_ok(app: &mut App) {
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    let Some(p) = e.step_props.take() else { return };
+    let current = e
+        .selected
+        .and_then(|i| e.queries.get(i))
+        .and_then(|q| q.steps.as_ref())
+        .and_then(|rows| rows.iter().find(|r| r.name == p.step))
+        .and_then(|r| r.description.clone())
+        .unwrap_or_default();
+    let name = p.name.trim();
+    let description = p.description.trim();
+    let mut params = json!({"step": p.step});
+    if !name.is_empty() && name != p.step {
+        params["new_name"] = json!(name);
+    }
+    if description != current.trim() {
+        params["description"] = if description.is_empty() {
+            Value::Null
+        } else {
+            json!(description)
+        };
+    }
+    if params.get("new_name").is_none() && params.get("description").is_none() {
+        return;
+    }
+    edit(app, EDIT_STEP, params);
+}
+
+/// Paste in the queries list: a new query whose M is the text pasted (a query's Copy), named
+/// Query1, Query2… (`query.new` `blank` with its `expression`, which must be M).
+pub fn paste_query(app: &mut App, text: &str) {
+    let l = app.lang;
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    let text = text.trim();
+    if text.is_empty() {
+        e.problem = Some(
+            l.t(
+                "The clipboard holds no text to paste.",
+                "Le presse-papiers ne contient aucun texte à coller.",
+            )
+            .into(),
+        );
+        return;
+    }
+    let p = json!({"kind": "blank", "expression": text, "names": names(e)});
+    e.generation = e.generation.wrapping_add(1);
+    e.busy = true;
+    e.problem = None;
+    let g = e.generation;
+    app.run(Call { id: NEW, params: p }, Then::Pq(Step::New(g)));
+}
+
+/// The queries menu's Paste: the shell reads the system clipboard (now on the desktop, later in
+/// the browser; [`poll_paste`] takes it).
+pub fn paste_from_menu(app: &mut App) {
+    let slot: crate::canvas::ClipSlot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    match &app.shell.read_clipboard {
+        Some(read) => read(slot.clone()),
+        None => return,
+    }
+    if let Some(e) = app.cmd.pq.as_mut() {
+        e.paste_read = Some(slot);
+    }
+    poll_paste(app);
+}
+
+/// Takes a finished clipboard read of the queries menu's Paste.
+pub fn poll_paste(app: &mut App) {
+    let l = app.lang;
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    let Some(slot) = &e.paste_read else { return };
+    let got = slot.borrow_mut().take();
+    let Some(r) = got else { return };
+    e.paste_read = None;
+    match r {
+        Ok(text) if text.len() <= crate::canvas::MAX_CLIP_TEXT => paste_query(app, &text),
+        Ok(_) => {
+            e.problem = Some(
+                l.t(
+                    "The clipboard's text is too long to paste here.",
+                    "Le texte du presse-papiers est trop long pour être collé ici.",
+                )
+                .into(),
+            );
+        }
+        Err(why) => e.problem = Some(clip(&why, 300)),
+    }
+}
+
 /// Deletes group `folder` in the window: its queries and subgroups move up a level, none is
 /// deleted; Close & Apply writes it (`query.apply` `groups`).
 pub fn remove_group(app: &mut App, folder: &str) {
@@ -1620,6 +1941,8 @@ fn new_query(name: String, m: String) -> Query {
         model_load: true,
         include: true,
         model_include: true,
+        description: String::new(),
+        model_description: String::new(),
     }
 }
 
@@ -1822,6 +2145,16 @@ fn date_kind_of(v: &Value, column: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Every column's `date_kind` in a `query.preview` answer.
+fn date_kinds(v: &Value) -> Vec<(String, String)> {
+    let columns = v.get("columns").and_then(Value::as_array);
+    columns
+        .into_iter()
+        .flatten()
+        .filter_map(|c| Some((s(c, "name"), c.get("date_kind")?.as_str()?.to_string())))
+        .collect()
+}
+
 /// A preview value of a date/time column as `query.apply_step` takes it: `{"date": "Y-M-D"}`
 /// or `{"datetime": "Y-M-DTh:m:s"}` (the preview writes `2024-01-31` or `2024-01-31T10:30:00`).
 pub fn date_value(v: &Value, kind: Option<&str>) -> Value {
@@ -1947,6 +2280,52 @@ pub fn new_query_of(app: &mut App, kind: &str) {
     e.problem = None;
     let g = e.generation;
     app.run(Call { id: NEW, params: p }, Then::Pq(Step::New(g)));
+}
+
+/// A step's Extract previous: the steps before `step` become a new query, which the selected
+/// query then reads.
+fn extract_previous(app: &mut App, step: &str) {
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    let Some(qi) = e.selected else { return };
+    let Some(q) = e.queries.get(qi) else { return };
+    let p = json!({"expression": q.draft, "step": step, "names": names(e)});
+    e.generation = e.generation.wrapping_add(1);
+    e.busy = true;
+    e.problem = None;
+    let g = e.generation;
+    app.run(
+        Call {
+            id: EXTRACT,
+            params: p,
+        },
+        Then::Pq(Step::Extract(g, qi)),
+    );
+}
+
+/// A query's Create function: a new function query, not loaded, whose parameters are the
+/// parameters the selected query reads (the window's drafts first).
+fn create_function(app: &mut App) {
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    let Some(q) = e.selected.and_then(|i| e.queries.get(i)) else {
+        return;
+    };
+    let drafts: Vec<Value> = e
+        .queries
+        .iter()
+        .map(|q| json!({"name": q.name, "expression": q.draft}))
+        .collect();
+    let p = json!({"expression": q.draft, "names": names(e), "queries": drafts});
+    e.generation = e.generation.wrapping_add(1);
+    e.busy = true;
+    e.problem = None;
+    let g = e.generation;
+    app.run(
+        Call {
+            id: CREATE_FUNCTION,
+            params: p,
+        },
+        Then::Pq(Step::NewUnloaded(g)),
+    );
 }
 
 /// Renames the selected query to `new_name`, the drafts that read it following.
@@ -2229,6 +2608,15 @@ pub fn apply_call(app: &App) -> Option<Call> {
         .filter(|q| q.include_changed() && q.load)
         .map(|q| json!({"name": q.name, "include": q.include}))
         .collect();
+    let descriptions: Vec<Value> = e
+        .queries
+        .iter()
+        .filter(|q| q.description_changed())
+        .map(|q| {
+            let d = q.description.trim();
+            json!({"name": q.name, "description": if d.is_empty() { Value::Null } else { json!(d) }})
+        })
+        .collect();
     if queries.is_empty()
         && renamed.is_empty()
         && e.removed.is_empty()
@@ -2236,6 +2624,8 @@ pub fn apply_call(app: &App) -> Option<Call> {
         && moves.is_empty()
         && loads.is_empty()
         && includes.is_empty()
+        && descriptions.is_empty()
+        && !e.reordered
     {
         return None;
     }
@@ -2257,6 +2647,12 @@ pub fn apply_call(app: &App) -> Option<Call> {
     }
     if !e.removed.is_empty() {
         p["removed"] = json!(e.removed);
+    }
+    if !descriptions.is_empty() {
+        p["descriptions"] = json!(descriptions);
+    }
+    if e.reordered {
+        p["order"] = json!(names(e));
     }
     if let Some(r) = &e.data_root {
         p["data_root"] = json!(r);
@@ -2322,6 +2718,16 @@ enum Act {
     Formula,
     Rename(String),
     Remove(String),
+    /// Delete until end: the step and every step after it.
+    RemoveUntilEnd(String),
+    /// Move up (`up`) or Move down (`down`).
+    Move(String, &'static str),
+    /// Extract previous: the steps before this one become a new query.
+    Extract(String),
+    /// Convert to parameter (`true`) or Convert to query of the selected query.
+    Convert(bool),
+    /// Create function from the selected query.
+    CreateFunction,
     InsertAfter,
     CloseApply,
     Discard,
@@ -2337,6 +2743,8 @@ enum Act {
     NewQuery(&'static str),
     /// Shows the selected query's rename field.
     StartRename,
+    /// Shows the rename field of the step shown (a step's menu).
+    StartStepRename,
     RenameQuery(String),
     AskDelete(usize),
     Delete(usize),
@@ -2373,6 +2781,18 @@ enum Act {
     ExpandMore(String),
     /// Moves a query group to this place among its sibling groups.
     OrderGroup(String, usize),
+    /// Move up (`true`) or Move down of query `n` among its group's queries.
+    MoveQuery(usize, bool),
+    /// Opens query `n`'s Properties.
+    Props(usize),
+    PropsOk,
+    /// Opens a step's Properties.
+    StepProps(String),
+    StepPropsOk,
+    /// Ctrl+V in the queries list: a new query of the text pasted.
+    Paste(String),
+    /// The queries menu's Paste: the shell reads the clipboard.
+    PasteMenu,
 }
 
 impl Act {
@@ -2526,6 +2946,7 @@ fn form_step(e: &Editor, f: &Form) -> Result<Value, String> {
 /// Draws the open window.
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(mut e) = app.cmd.pq.clone() else { return };
+    e.clipboard = app.shell.read_clipboard.is_some();
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
     let mut open = true;
@@ -2566,6 +2987,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             ui.separator();
             if let Some(c) = e.confirm.clone() {
                 confirm_ui(ui, &mut e, &c, l, &t, &mut acts);
+            }
+            if e.props.is_some() {
+                props_ui(ui, &mut e, l, &t, &mut acts);
             }
             if e.advanced.is_none() {
                 formula_bar(ui, &mut e, l, &mut acts);
@@ -2706,6 +3130,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 edit(app, EDIT_STEP, json!({"step": step, "new_name": new_name}));
             }
             Act::Remove(step) => edit(app, REMOVE_STEP, json!({"step": step})),
+            Act::RemoveUntilEnd(step) => {
+                edit(app, REMOVE_STEP, json!({"step": step, "until_end": true}));
+            }
+            Act::Move(step, to) => edit(app, MOVE_STEP, json!({"step": step, "to": to})),
+            Act::Extract(step) => extract_previous(app, &step),
+            Act::Convert(to_parameter) => {
+                let to = if to_parameter { "parameter" } else { "query" };
+                edit(app, CONVERT, json!({"to": to}));
+            }
+            Act::CreateFunction => create_function(app),
             Act::InsertAfter => transform(app, json!({"kind": "custom"})),
             Act::CloseApply => close_and_apply(app),
             Act::Discard => app.cmd.pq = None,
@@ -2751,6 +3185,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Act::StartRename => {
                 if let Some(e) = app.cmd.pq.as_mut() {
                     e.renaming = e.selected.and_then(|i| e.queries.get(i)).map(|q| q.name.clone());
+                }
+            }
+            Act::StartStepRename => {
+                if let Some(e) = app.cmd.pq.as_mut() {
+                    e.rename = e.step.clone();
                 }
             }
             Act::RenameQuery(n) => rename_query(app, &n),
@@ -2802,6 +3241,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Act::SetInclude(qi, include) => set_include(app, qi, include),
             Act::ExpandMore(c) => read_expand(app, &c, true),
             Act::OrderGroup(folder, at) => order_group(app, &folder, at),
+            Act::MoveQuery(qi, up) => move_query(app, qi, up),
+            Act::Props(qi) => open_props(app, qi),
+            Act::PropsOk => props_ok(app),
+            Act::StepProps(step) => open_step_props(app, &step),
+            Act::StepPropsOk => step_props_ok(app),
+            Act::Paste(text) => paste_query(app, &text),
+            Act::PasteMenu => paste_from_menu(app),
             Act::Reprofile => {
                 if app.cmd.pq.as_ref().is_some_and(|e| e.profile) {
                     refresh_profile(app);
@@ -2810,6 +3256,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
     }
     export_results(app, export);
+    poll_paste(app);
+    if app.cmd.pq.as_ref().is_some_and(|e| e.paste_read.is_some()) {
+        // the browser's clipboard answers later
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
 }
 
 /// A question of the window (delete a query, close with changes).
@@ -2891,6 +3342,102 @@ fn confirm_ui(ui: &mut Ui, e: &mut Editor, c: &Confirm, l: Lang, t: &Tokens, act
                 }
             });
         });
+}
+
+/// A query's Properties: name, description, Enable load and Include in report refresh. OK holds
+/// them in the window (the name through `query.rename`); Escape or Cancel closes it.
+fn props_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
+    let busy = e.busy;
+    let Some(p) = e.props.as_mut() else { return };
+    let parameter = e.queries.get(p.query).is_some_and(|q| q.parameter);
+    let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    egui::Frame::new()
+        .fill(t.card)
+        .stroke(egui::Stroke::new(1.0, t.border))
+        .inner_margin(8.0)
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(l.t("Query properties", "Propriétés de la requête")).font(theme::bold(13.0)),
+            );
+            let r = ui.label(l.t("Name", "Nom"));
+            let name = ui
+                .add(
+                    egui::TextEdit::singleline(&mut p.name)
+                        .char_limit(256)
+                        .desired_width(320.0),
+                )
+                .labelled_by(r.id);
+            if std::mem::take(&mut p.focus) {
+                // the dialog opens with the name field focused
+                name.request_focus();
+            }
+            let r = ui.label(l.t("Description", "Description"));
+            ui.add(
+                egui::TextEdit::multiline(&mut p.description)
+                    .char_limit(10_000)
+                    .desired_rows(3)
+                    .desired_width(320.0),
+            )
+            .labelled_by(r.id);
+            let mut load = p.load;
+            if ui
+                .add_enabled(
+                    !parameter,
+                    egui::Checkbox::new(&mut load, l.t("Enable load", "Activer le chargement")),
+                )
+                .on_disabled_hover_text(l.t("A parameter is not loaded", "Un paramètre n'est pas chargé"))
+                .changed()
+            {
+                p.load = load;
+            }
+            let mut include = p.include && p.load;
+            if ui
+                .add_enabled(
+                    p.load && !parameter,
+                    egui::Checkbox::new(
+                        &mut include,
+                        l.t(
+                            "Include in report refresh",
+                            "Inclure dans l'actualisation du rapport",
+                        ),
+                    ),
+                )
+                .on_disabled_hover_text(l.t(
+                    "A query that is not loaded takes no part in a refresh",
+                    "Une requête non chargée ne participe pas à l'actualisation",
+                ))
+                .changed()
+            {
+                p.include = include;
+            }
+            ui.label(
+                RichText::new(l.t(
+                    "Close & Apply writes these to the model.",
+                    "Fermer et appliquer les écrit dans le modèle.",
+                ))
+                .color(t.text_dim),
+            );
+            ui.horizontal(|ui| {
+                let ok = !busy && !p.name.trim().is_empty();
+                if widgets::primary(
+                    ui,
+                    l.t("OK", "OK"),
+                    ok,
+                    l.t("A query needs a name.", "Une requête a besoin d'un nom."),
+                )
+                .clicked()
+                    && ok
+                {
+                    acts.push(Act::PropsOk);
+                }
+                if ui.button(l.t("Cancel", "Annuler")).clicked() {
+                    close = true;
+                }
+            });
+        });
+    if close {
+        e.props = None;
+    }
 }
 
 /// The Advanced editor: the selected query's whole M.
@@ -4551,7 +5098,13 @@ fn query_row(ui: &mut Ui, e: &Editor, i: usize, indent: f32, l: Lang, t: &Tokens
         };
         icons::paint(ui.painter(), rect, icon, t.text, false);
         let mut label = clip(&q.name, 40);
-        if q.changed() || q.renamed() || q.regrouped() || q.load_changed() || q.include_changed() {
+        if q.changed()
+            || q.renamed()
+            || q.regrouped()
+            || q.load_changed()
+            || q.include_changed()
+            || q.description_changed()
+        {
             label.push_str(" *");
         }
         let mut text = RichText::new(label);
@@ -4586,14 +5139,184 @@ fn query_row(ui: &mut Ui, e: &Editor, i: usize, indent: f32, l: Lang, t: &Tokens
         let r = r.interact(egui::Sense::click_and_drag());
         r.dnd_set_drag_payload(QueryDrag(i));
         if r.clicked() {
+            // the list takes the focus: Ctrl+V pastes there
+            r.request_focus();
             acts.push(Act::Query(i));
         }
+        if r.has_focus()
+            && !e.busy
+            && let Some(text) = ui.input(|inp| {
+                inp.events.iter().find_map(|ev| match ev {
+                    egui::Event::Paste(t) => Some(t.clone()),
+                    _ => None,
+                })
+            })
+        {
+            acts.push(Act::Paste(text));
+        }
         crate::keyboard::context_menu(&r, |ui| {
+            query_copy(ui, q, l);
+            query_paste(ui, e, l, acts);
             query_tools(ui, e, Some(i), l, acts, true);
+            query_convert(ui, e, i, l, acts);
+            query_order_items(ui, e, i, l, acts);
             ui.separator();
             group_menu(ui, e, i, l, acts);
+            ui.separator();
+            query_advanced(ui, e, i, l, acts);
+            query_props_item(ui, e, i, l, acts);
         });
     });
+}
+
+/// A query's Create function, and Convert to parameter (Convert to query on a parameter).
+fn query_convert(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<Act>) {
+    let Some(q) = e.queries.get(i) else { return };
+    let mut item = |ui: &mut Ui, label: &str, ok: bool, why: &str, act: Act| {
+        if menu_item(ui, label, ok, why) && ok {
+            if e.selected != Some(i) {
+                acts.push(Act::Query(i));
+            }
+            acts.push(act);
+            ui.close();
+        }
+    };
+    let busy = l.t("The window is busy", "La fenêtre est occupée");
+    item(
+        ui,
+        l.t("Create function", "Créer une fonction"),
+        !e.busy && !q.parameter,
+        if e.busy {
+            busy
+        } else {
+            l.t(
+                "A function is made from a query, not a parameter.",
+                "Une fonction se crée à partir d'une requête, pas d'un paramètre.",
+            )
+        },
+        Act::CreateFunction,
+    );
+    if q.parameter {
+        item(
+            ui,
+            l.t("Convert to query", "Convertir en requête"),
+            !e.busy,
+            busy,
+            Act::Convert(false),
+        );
+    } else {
+        item(
+            ui,
+            l.t("Convert to parameter", "Convertir en paramètre"),
+            !e.busy && !q.load,
+            if e.busy {
+                busy
+            } else {
+                l.t(
+                    "A parameter is not loaded: turn off Enable load first.",
+                    "Un paramètre n'est pas chargé : désactivez d'abord Activer le chargement.",
+                )
+            },
+            Act::Convert(true),
+        );
+    }
+}
+
+/// The queries list's Paste: a new query of the clipboard's text (a query's Copy). The menu reads
+/// the clipboard where the shell can; elsewhere it is greyed and says to press Ctrl+V in the
+/// list, which pastes from the paste event.
+fn query_paste(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
+    let ok = !e.busy && e.clipboard;
+    let why = if e.busy {
+        l.t("The window is busy", "La fenêtre est occupée")
+    } else {
+        l.t(
+            "This window cannot read the clipboard from a menu: select a query in the list and press Ctrl+V.",
+            "Cette fenêtre ne peut pas lire le presse-papiers depuis un menu : sélectionnez une requête dans la liste et appuyez sur Ctrl+V.",
+        )
+    };
+    let r = widgets::small_button(ui, Icon::Paste, l.t("Paste", "Coller"), ok, false)
+        .on_hover_text(l.t(
+            "A new query of the text copied (Ctrl+V in the list)",
+            "Une nouvelle requête du texte copié (Ctrl+V dans la liste)",
+        ))
+        .on_disabled_hover_text(why);
+    if r.clicked() && ok {
+        acts.push(Act::PasteMenu);
+        ui.close();
+    }
+}
+
+/// A query's Move up and Move down among the queries of its group, greyed at the group's ends.
+fn query_order_items(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<Act>) {
+    for (up, label, end) in [
+        (
+            true,
+            l.t("Move up", "Monter"),
+            l.t(
+                "This is the first query of its group.",
+                "C'est la première requête de son groupe.",
+            ),
+        ),
+        (
+            false,
+            l.t("Move down", "Descendre"),
+            l.t(
+                "This is the last query of its group.",
+                "C'est la dernière requête de son groupe.",
+            ),
+        ),
+    ] {
+        let there = query_neighbour(e, i, up).is_some();
+        let ok = !e.busy && there;
+        let why = if e.busy {
+            l.t("The window is busy", "La fenêtre est occupée")
+        } else {
+            end
+        };
+        if menu_item(ui, label, ok, why) && ok {
+            acts.push(Act::MoveQuery(i, up));
+            ui.close();
+        }
+    }
+}
+
+/// A query's Properties: its name, description, Enable load and Include in report refresh.
+fn query_props_item(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<Act>) {
+    let ok = !e.busy;
+    let label = l.t("Properties…", "Propriétés…");
+    if widgets::small_button(ui, Icon::Settings, label, ok, false)
+        .on_disabled_hover_text(l.t("The window is busy", "La fenêtre est occupée"))
+        .clicked()
+        && ok
+    {
+        if e.selected != Some(i) {
+            acts.push(Act::Query(i));
+        }
+        acts.push(Act::Props(i));
+        ui.close();
+    }
+}
+
+/// A query's Copy: its M (the window's draft) on the clipboard.
+fn query_copy(ui: &mut Ui, q: &Query, l: Lang) {
+    if widgets::small_button(ui, Icon::Copy, l.t("Copy", "Copier"), true, false).clicked() {
+        ui.ctx().copy_text(q.draft.clone());
+        ui.close();
+    }
+}
+
+/// A query's Advanced editor: selects the query and opens its whole M.
+fn query_advanced(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<Act>) {
+    let ok = !e.busy;
+    let label = l.t("Advanced editor", "Éditeur avancé");
+    if widgets::small_button(ui, Icon::Edit, label, ok, false).clicked() && ok {
+        if e.selected != Some(i) {
+            acts.push(Act::Query(i));
+        }
+        acts.push(Act::Advanced);
+        ui.close();
+    }
 }
 
 /// Move to group and Enable load of a query's menu. Both wait in the window (the query marked
@@ -4697,13 +5420,19 @@ fn steps_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
             .selected
             .and_then(|i| e.queries.get(i))
             .and_then(|q| q.folding.clone());
+        let busy = e.busy;
         egui::ScrollArea::vertical()
             .id_salt("bicraft-pq-steps")
             .max_height(320.0)
             .show(ui, |ui| {
-                for r in &rows {
+                for (i, r) in rows.iter().enumerate() {
                     let on = e.step.as_deref() == Some(r.name.as_str());
-                    let tip = r.function.clone().unwrap_or_default();
+                    // the step's description (Properties), else the function it calls
+                    let tip = r
+                        .description
+                        .clone()
+                        .or_else(|| r.function.clone())
+                        .unwrap_or_default();
                     let fold = match &folding {
                         Some(Ok(f)) => f.iter().find(|x| x.name == r.name).cloned(),
                         _ => None,
@@ -4729,6 +5458,8 @@ fn steps_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
                         acts.push(Act::Step(r.name.clone()));
                     }
                     crate::keyboard::context_menu(&resp, |ui| {
+                        step_edit_menu(ui, r, (on, busy, i), rows.len(), l, acts);
+                        ui.separator();
                         step_menu(ui, &r.name, fold.as_ref(), l, t, acts)
                     });
                 }
@@ -4746,6 +5477,9 @@ fn steps_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
         let Some(step) = e.step.clone() else { return };
         ui.separator();
         let busy = e.busy;
+        if e.step_props.is_some() {
+            step_props_ui(ui, e, busy, l, acts);
+        }
         match e.rename.as_mut() {
             Some(new_name) => {
                 let r = ui.label(l.t("New step name", "Nouveau nom d'étape"));
@@ -4855,6 +5589,45 @@ fn steps_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
     });
 }
 
+/// A step's Properties: its name and description (the `//` lines above it in the query's M), sent
+/// on OK by `query.edit_step`; Escape or Cancel closes it.
+fn step_props_ui(ui: &mut Ui, e: &mut Editor, busy: bool, l: Lang, acts: &mut Vec<Act>) {
+    let Some(p) = e.step_props.as_mut() else { return };
+    let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    ui.label(RichText::new(l.t("Step properties", "Propriétés de l'étape")).font(theme::bold(12.0)));
+    let r = ui.label(l.t("Name", "Nom"));
+    let name = ui
+        .add(
+            egui::TextEdit::singleline(&mut p.name)
+                .char_limit(256)
+                .desired_width(200.0),
+        )
+        .labelled_by(r.id);
+    if std::mem::take(&mut p.focus) {
+        name.request_focus();
+    }
+    let r = ui.label(l.t("Description", "Description"));
+    ui.add(
+        egui::TextEdit::multiline(&mut p.description)
+            .char_limit(10_000)
+            .desired_rows(3)
+            .desired_width(200.0),
+    )
+    .labelled_by(r.id);
+    ui.horizontal(|ui| {
+        let ok = !busy && !p.name.trim().is_empty();
+        if ui.add_enabled(ok, egui::Button::new(l.t("OK", "OK"))).clicked() && ok {
+            acts.push(Act::StepPropsOk);
+        }
+        if ui.button(l.t("Cancel", "Annuler")).clicked() {
+            close = true;
+        }
+    });
+    if close {
+        e.step_props = None;
+    }
+}
+
 /// A folding indicator's icon, colour and words (English, French): never the colour alone.
 fn fold_look(folding: &str, t: &Tokens) -> (Icon, egui::Color32, &'static str, &'static str) {
     match folding {
@@ -4875,6 +5648,153 @@ fn fold_badge(ui: &mut Ui, f: &Fold, l: Lang, t: &Tokens) {
     }
     let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
     icons::paint(ui.painter(), rect, icon, ink, false);
+}
+
+/// A step's Edit settings, Rename, Delete, Delete until end, Insert step after, Move up and Move
+/// down, as the buttons under the list do on the step shown: the step right-clicked is shown
+/// first. `(on, busy, i)`: whether it is the step shown, the window busy, its place among the
+/// query's `n` steps.
+fn step_edit_menu(
+    ui: &mut Ui,
+    r: &StepRow,
+    (on, busy, i): (bool, bool, usize),
+    n: usize,
+    l: Lang,
+    acts: &mut Vec<Act>,
+) {
+    let many = n > 1;
+    let gear = r
+        .settings
+        .as_ref()
+        .is_some_and(|v| crate::pq_tabs::settings_form(v, l).is_some());
+    let mut item = |ui: &mut Ui, label: &str, ok: bool, why: &str, act: Act| {
+        if menu_item(ui, label, ok, why) && ok {
+            if !on {
+                acts.push(Act::Step(r.name.clone()));
+            }
+            acts.push(act);
+            ui.close();
+        }
+    };
+    let why_busy = l.t("The window is busy", "La fenêtre est occupée");
+    item(
+        ui,
+        l.t("Edit settings", "Modifier les paramètres"),
+        !busy && gear,
+        if busy {
+            why_busy
+        } else {
+            l.t(
+                "This step has no settings: change its formula.",
+                "Cette étape n'a pas de paramètres : modifiez sa formule.",
+            )
+        },
+        Act::Settings(r.name.clone()),
+    );
+    item(
+        ui,
+        l.t("Rename", "Renommer"),
+        !busy,
+        why_busy,
+        Act::StartStepRename,
+    );
+    let del = if busy {
+        why_busy
+    } else {
+        l.t(
+            "A query keeps at least one step.",
+            "Une requête garde au moins une étape.",
+        )
+    };
+    item(
+        ui,
+        l.t("Delete", "Supprimer"),
+        !busy && many,
+        del,
+        Act::Remove(r.name.clone()),
+    );
+    let first = if busy {
+        why_busy
+    } else {
+        l.t(
+            "A query keeps at least one step: this is its first.",
+            "Une requête garde au moins une étape : c'est sa première.",
+        )
+    };
+    item(
+        ui,
+        l.t("Delete until end", "Supprimer jusqu'à la fin"),
+        !busy && i > 0,
+        first,
+        Act::RemoveUntilEnd(r.name.clone()),
+    );
+    item(
+        ui,
+        l.t("Insert step after", "Insérer une étape après"),
+        !busy,
+        why_busy,
+        Act::InsertAfter,
+    );
+    let up_why = if busy {
+        why_busy
+    } else if i == 0 {
+        l.t("This is the first step.", "C'est la première étape.")
+    } else {
+        l.t(
+            "This step reads the step above it, which reads no step before it.",
+            "Cette étape lit l'étape au-dessus, qui ne lit aucune étape avant elle.",
+        )
+    };
+    item(
+        ui,
+        l.t("Move up", "Monter"),
+        !busy && r.move_up,
+        up_why,
+        Act::Move(r.name.clone(), "up"),
+    );
+    let down_why = if busy {
+        why_busy
+    } else if i + 1 >= n {
+        l.t("This is the last step.", "C'est la dernière étape.")
+    } else {
+        l.t(
+            "The next step reads this one, which reads no step before it.",
+            "L'étape suivante lit celle-ci, qui ne lit aucune étape avant elle.",
+        )
+    };
+    item(
+        ui,
+        l.t("Move down", "Descendre"),
+        !busy && r.move_down,
+        down_why,
+        Act::Move(r.name.clone(), "down"),
+    );
+    item(
+        ui,
+        l.t("Extract previous", "Extraire les étapes précédentes"),
+        !busy && i > 0,
+        first_extract(busy, l),
+        Act::Extract(r.name.clone()),
+    );
+    item(
+        ui,
+        l.t("Properties…", "Propriétés…"),
+        !busy,
+        why_busy,
+        Act::StepProps(r.name.clone()),
+    );
+}
+
+/// Why Extract previous is greyed: the window busy, else the first step.
+fn first_extract(busy: bool, l: Lang) -> &'static str {
+    if busy {
+        l.t("The window is busy", "La fenêtre est occupée")
+    } else {
+        l.t(
+            "No step comes before the first step.",
+            "Aucune étape ne précède la première.",
+        )
+    }
 }
 
 /// A step's context menu: View native query, greyed out with why when the step does not fold.
@@ -5107,6 +6027,227 @@ fn type_badge(ty: &str) -> &'static str {
     }
 }
 
+/// An item of a column header's menu: disabled with its reason on hover, and the menu closes
+/// when it is clicked.
+fn menu_item(ui: &mut Ui, label: &str, ok: bool, why: &str) -> bool {
+    let r = ui.add_enabled(ok, egui::Button::new(label));
+    let r = if ok { r } else { r.on_disabled_hover_text(why) };
+    let hit = r.clicked() && ok;
+    if hit {
+        ui.close();
+    }
+    hit
+}
+
+/// A preview column header's menu (#36): the editor's column commands on `cols` (the picked
+/// columns, in click order), each adding the step its ribbon button adds. The commands that read
+/// one column are disabled when several are picked.
+fn header_menu(ui: &mut Ui, e: &Editor, cols: &[String], l: Lang, acts: &mut Vec<Act>) {
+    let ready = !e.busy && e.step.is_some() && e.advanced.is_none() && !cols.is_empty();
+    let one = ready && cols.len() == 1;
+    let first = cols.first().cloned().unwrap_or_default();
+    let busy = l.t("The window is busy.", "La fenêtre est occupée.");
+    let why_one = if ready {
+        l.t(
+            "Works on one column: pick only one.",
+            "Agit sur une seule colonne : n'en choisissez qu'une.",
+        )
+    } else {
+        busy
+    };
+    if menu_item(ui, l.t("Remove columns", "Supprimer les colonnes"), ready, busy) {
+        acts.push(Act::Run(json!({"kind": "remove_columns", "columns": cols})));
+    }
+    if menu_item(
+        ui,
+        l.t("Remove other columns", "Supprimer les autres colonnes"),
+        ready,
+        busy,
+    ) {
+        acts.push(Act::Run(json!({"kind": "keep_columns", "columns": cols})));
+    }
+    if menu_item(ui, l.t("Duplicate column", "Dupliquer la colonne"), one, why_one) {
+        acts.push(Act::Run(json!({"kind": "duplicate_column", "column": first})));
+    }
+    ui.separator();
+    if menu_item(
+        ui,
+        l.t("Remove duplicates", "Supprimer les doublons"),
+        ready,
+        busy,
+    ) {
+        acts.push(Act::Run(json!({"kind": "remove_duplicates", "columns": cols})));
+    }
+    if menu_item(ui, l.t("Remove errors", "Supprimer les erreurs"), ready, busy) {
+        acts.push(Act::Run(json!({"kind": "remove_errors", "columns": cols})));
+    }
+    if menu_item(ui, l.t("Sort ascending", "Tri croissant"), one, why_one) {
+        acts.push(Act::Run(
+            json!({"kind": "sort", "columns": [{"column": first, "descending": false}]}),
+        ));
+    }
+    if menu_item(ui, l.t("Sort descending", "Tri décroissant"), one, why_one) {
+        acts.push(Act::Run(
+            json!({"kind": "sort", "columns": [{"column": first, "descending": true}]}),
+        ));
+    }
+    ui.separator();
+    let r = ui.add_enabled_ui(ready, |ui| {
+        ui.menu_button(l.t("Change type", "Modifier le type"), |ui| {
+            for x in TYPES {
+                if ui.button(pick(l, x)).clicked() {
+                    let c: Vec<Value> = cols.iter().map(|c| json!({"column": c, "type": x.0})).collect();
+                    acts.push(Act::Run(json!({"kind": "change_type", "columns": c})));
+                    ui.close();
+                }
+            }
+        })
+    });
+    if !ready {
+        r.inner.response.on_disabled_hover_text(busy);
+    }
+    if menu_item(ui, l.t("Replace values…", "Remplacer les valeurs…"), ready, busy) {
+        acts.push(Act::Form(Form::Replace {
+            find: String::new(),
+            replace: String::new(),
+        }));
+    }
+    if menu_item(ui, l.t("Split column…", "Fractionner la colonne…"), one, why_one) {
+        acts.push(Act::Form(Form::Split {
+            delimiter: ",".into(),
+            parts: "2".into(),
+        }));
+    }
+    if menu_item(ui, l.t("Group by…", "Regrouper par…"), ready, busy) {
+        acts.push(Act::Form(Form::Group {
+            name: l.t("Count", "Nombre").into(),
+            op: 0,
+            column: String::new(),
+        }));
+    }
+    if menu_item(ui, l.t("Fill down", "Remplir vers le bas"), ready, busy) {
+        acts.push(Act::Run(json!({"kind": "fill_down", "columns": cols})));
+    }
+    if menu_item(ui, l.t("Fill up", "Remplir vers le haut"), ready, busy) {
+        acts.push(Act::Run(json!({"kind": "fill_up", "columns": cols})));
+    }
+    if menu_item(ui, l.t("Unpivot columns", "Dépivoter les colonnes"), ready, busy) {
+        acts.push(Act::Run(
+            json!({"kind": "unpivot", "columns": cols, "other": false}),
+        ));
+    }
+    if menu_item(
+        ui,
+        l.t("Unpivot other columns", "Dépivoter les autres colonnes"),
+        ready,
+        busy,
+    ) {
+        acts.push(Act::Run(
+            json!({"kind": "unpivot", "columns": cols, "other": true}),
+        ));
+    }
+    ui.separator();
+    if menu_item(ui, l.t("Rename column…", "Renommer la colonne…"), one, why_one) {
+        acts.push(Act::Form(Form::Rename {
+            column: first.clone(),
+            new_name: first,
+        }));
+    }
+}
+
+/// A preview value as text, as a form takes it typed (null is empty).
+fn value_text(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// A preview cell's menu (#36): copy its value, filter its column by it with the filters of the
+/// column's filter menu (the step the filter form adds once that value is typed; a date or
+/// date/time as the value list writes it), or open Replace values with it.
+fn cell_menu(ui: &mut Ui, e: &Editor, (column, ty): (&str, &str), v: &Value, l: Lang, acts: &mut Vec<Act>) {
+    let ready = !e.busy && e.step.is_some() && e.advanced.is_none();
+    let busy = l.t("The window is busy.", "La fenêtre est occupée.");
+    let text = value_text(v);
+    if ui.button(l.t("Copy", "Copier")).clicked() {
+        ui.ctx().copy_text(text.clone());
+        ui.close();
+    }
+    ui.separator();
+    let kind = e
+        .date_kinds
+        .iter()
+        .find(|(n, _)| n == column)
+        .map(|(_, k)| k.as_str());
+    // a duration may be typed as a number: its date_kind says it is not one
+    let dated = ty == "dateTime" || kind.is_some();
+    let (filters, why) = if !ready {
+        (false, busy)
+    } else if v.is_null() {
+        (
+            false,
+            l.t(
+                "The cell is empty (null): use the column's filter menu.",
+                "La cellule est vide (null) : utilisez le menu de filtre de la colonne.",
+            ),
+        )
+    } else if dated && !matches!(kind, Some("date" | "datetime")) {
+        (
+            false,
+            l.t(
+                "Only dates and date/times are filtered by value.",
+                "Seules les dates et dates/heures sont filtrées par valeur.",
+            ),
+        )
+    } else {
+        (true, "")
+    };
+    let title = match ty {
+        "int64" | "double" | "decimal" => l.t("Number filters", "Filtres numériques"),
+        "string" => l.t("Text filters", "Filtres de texte"),
+        _ => l.t("Filters", "Filtres"),
+    };
+    let shown = clip(&text, 40);
+    let r = ui.add_enabled_ui(filters, |ui| {
+        ui.menu_button(title, |ui| {
+            for &i in filter_ops(ty) {
+                let Some(op) = OPS.get(i) else { continue };
+                if ui.button(format!("{} “{shown}”", pick(l, *op))).clicked() {
+                    let step = if dated {
+                        Ok(json!({"kind": "filter_rows", "column": column, "op": op.0,
+                            "value": date_value(v, kind)}))
+                    } else {
+                        let value = text.clone();
+                        form_step(
+                            e,
+                            &Form::Filter {
+                                column: column.to_string(),
+                                op: i,
+                                value,
+                            },
+                        )
+                    };
+                    if let Ok(step) = step {
+                        acts.push(Act::Run(step));
+                    }
+                    ui.close();
+                }
+            }
+        })
+    });
+    if !filters {
+        r.inner.response.on_disabled_hover_text(why);
+    }
+    if menu_item(ui, l.t("Replace values…", "Remplacer les valeurs…"), ready, busy) {
+        acts.push(Act::Form(Form::Replace {
+            find: text,
+            replace: String::new(),
+        }));
+    }
+}
+
 fn preview_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     let busy = e.busy;
     let filtering = e.filter.as_ref().map(|f| f.column.clone());
@@ -5223,6 +6364,16 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
                                     if r.clicked() {
                                         toggle = Some((n.clone(), add));
                                     }
+                                    // right click, Shift+F10 or the Menu key: the column commands
+                                    // on the picked columns, or on this one alone when it was not
+                                    // picked (#36)
+                                    let cols = if on { e.columns.clone() } else { vec![n.clone()] };
+                                    let menu = crate::keyboard::context_menu(&r, |ui| {
+                                        header_menu(ui, e, &cols, l, acts)
+                                    });
+                                    if menu.is_some() && !on {
+                                        toggle = Some((n.clone(), false));
+                                    }
                                     let label = format!("{} {n}", l.t("Filter", "Filtrer"));
                                     let open = filtering.as_deref() == Some(n.as_str());
                                     let r = widgets::small_button(ui, Icon::ChevronDown, "", !busy, open)
@@ -5251,13 +6402,22 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
                                 ui.end_row();
                             }
                             for row in &p.rows {
-                                for v in row {
+                                for (v, (n, ty)) in row.iter().zip(&p.columns) {
                                     let text = RichText::new(cell(v, l));
-                                    ui.label(if v.is_null() {
+                                    let text = if v.is_null() {
                                         text.color(t.text_faint)
                                     } else {
                                         text.color(t.text)
+                                    };
+                                    // focusable, for Shift+F10 and the Menu key
+                                    let r = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+                                    // right click: the cell's menu, its column picked alone (#36)
+                                    let menu = crate::keyboard::context_menu(&r, |ui| {
+                                        cell_menu(ui, e, (n, ty), v, l, acts)
                                     });
+                                    if menu.is_some() && e.columns != [n.as_str()] {
+                                        toggle = Some((n.clone(), false));
+                                    }
                                 }
                                 ui.end_row();
                             }

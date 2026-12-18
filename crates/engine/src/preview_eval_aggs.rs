@@ -2392,6 +2392,7 @@ fn run_job(i: JobIn) -> Option<JobOut> {
     let limits = super::super::super::PreviewLimits {
         rows_per_visual: 0,
         top_rows: false,
+        offset: 0,
         table_rows: usize::MAX,
         fallback_rows: usize::MAX,
         budget: std::time::Duration::from_secs(3600),

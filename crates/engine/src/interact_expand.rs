@@ -94,7 +94,20 @@ pub(crate) fn visual_expand(s: &mut Session, p: &Value) -> Result<Value, String>
     drill::apply(vis, &d);
     desktop_drill_names(vis, &key.0, &key.1);
     let changed = *vis != before;
-    if s.interactions.drills.remove(&key).is_some() {
+    // the reader's state of that role is now the file's; a matrix's other axis keeps its own
+    let dropped = match s.interactions.drills.get_mut(&key) {
+        Some(ds) => {
+            let n = ds.len();
+            ds.retain(|x| !x.hier.role.eq_ignore_ascii_case(&h.role));
+            let gone = ds.len() != n;
+            if ds.is_empty() {
+                s.interactions.drills.remove(&key);
+            }
+            gone
+        }
+        None => false,
+    };
+    if dropped {
         s.interactions.seq = s.interactions.seq.saturating_add(1);
     }
     if changed {

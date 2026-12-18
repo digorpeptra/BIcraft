@@ -136,6 +136,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "duckdb_wal"
+path = "fuzz_targets/duckdb_wal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "vertipaq_idfmeta"
 path = "fuzz_targets/vertipaq_idfmeta.rs"
 test = false
@@ -285,6 +292,13 @@ bench = false
 [[bin]]
 name = "odata_payloads"
 path = "fuzz_targets/odata_payloads.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "local_sql"
+path = "fuzz_targets/local_sql.rs"
 test = false
 doc = false
 bench = false

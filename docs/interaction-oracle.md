@@ -19,7 +19,11 @@ evaluator.
 | `xtask/interaction-oracle/launch.ps1` | Starts Desktop on the report with WebView2's DevTools port, finds its engine port (the port file, `msmdsrv.port.txt`, that the engine writes in its workspace folder) |
 | `xtask/interaction-oracle/trace.ps1` | AMO server trace (QueryBegin / QueryEnd) of that engine, one JSON line per event |
 | `xtask/interaction-oracle/drive.mjs` | Plays the steps through the DevTools protocol and reads every visual (Node 22+) |
+| `xtask/interaction-oracle/drill_plan.mjs` | The drill recording's `bicraft-cli run` commands and driver plan, from the drill corpus ([Drill](#drill)) |
+| `crates/engine/tests/desktop/drill_g51.json` | The drill corpus (recorded, committed) |
+| `crates/engine/tests/desktop/interactions_g29.json` | Selections over several tables, points without data, bookmarks of a selection, groups ([below](#selections-over-several-tables-points-without-data-bookmarks-groups)) |
 | `xtask/interaction-oracle/replay.ps1` | Runs every traced query again on the same engine (ADOMD) and keeps the results; `-Queries FILE` runs a JSON array of query texts instead of a trace, `-Messages` keeps the engine's message of a refused query (local use only, never committed) |
+| `xtask/interaction-oracle/refresh.ps1` | Refreshes the open model in full (a TMSL `refresh` through ADOMD), so the engine loads and sorts its tables itself instead of reading the sort order the file holds |
 | `testsupport/interaction_oracle/corpus.json` | The corpus (generated, committed) |
 | `testsupport/interaction_oracle/model.bim` | The model it was recorded on (generated, committed) |
 
@@ -339,6 +343,89 @@ The table of the types that highlight in `crates/engine/src/interact.rs` is exac
 highlight list (`interact_tests::highlight_types_are_the_ones_desktop_highlighted`); a type the
 probe did not settle is filtered.
 
+## Drill
+
+The reader's drill (G51) is recorded with the same driver on its own synthetic report. The corpus
+is `crates/engine/tests/desktop/drill_g51.json`: the report's `bicraft-cli run` commands
+(`build`), the scenarios as `view.interact` actions with what Desktop showed after each step
+(`expect`), and what the file Desktop saved held (`saved`, `new_visuals`, `drillthrough_saved`);
+the engine tests `interact_drill_desktop_tests.rs` play it (Linux too). Findings:
+[formats/drill-desktop.md](formats/drill-desktop.md#drill-mode-header-icons-matrix-expansion-and-the-saved-drill-state-21618510).
+
+```powershell
+$d = "$env:TEMP\oracle-reports\drill"                      # any folder outside the repository
+node xtask\interaction-oracle\drill_plan.mjs crates\engine\tests\desktop\drill_g51.json $d   # cmds.json, plan.json
+bicraft-cli run --file $d\cmds.json                          # -> $d\drill.pbix
+foreach ($s in 'chart.mode','chart.header','chart.next_after_drill','chart.expand_saved','matrix','drillthrough') {
+  powershell -ExecutionPolicy Bypass -File xtask\interaction-oracle\record.ps1 -Dir $d -Pbix drill.pbix -Fresh -Only $s -Raw "raw-$s"
+}
+```
+
+Each scenario runs in a Desktop of its own on a fresh copy of the report (`-Fresh`): Desktop has
+no reset, and a `save` step writes into the file it opened. `drill_plan.mjs` writes each
+`view.interact` action as the gesture it stands for: the header's drill icons, found by their
+`data-testid` (`drill-up-level-btn`, `drill-toggle-btn`, `drill-down-level-btn`,
+`drill-down-level-grouped-btn`) after hovering the visual, with the matrix's "Drill on" choice
+set first; a click on a chart's mark (found by its value where the axis ticks carry no position:
+hierarchical axes) or a matrix member's header; a member's +/- button (`.expandCollapseButton`);
+the context menu's entries by position (Drill down second; on a matrix row header Expand second,
+Collapse third, then Selection, Entire level, All), a drillthrough by opening the entry whose
+submenu lists the target page; Ctrl+click on the Back button; the report view's own Save button
+(`button#save`), after which the driver copies the saved file to `raw-*/saved/<name>.pbix`
+(`PBC_ORACLE_FILE`). After each step it reads every visual as for the clicks (tables and matrices
+by their cells) and, for each visual with a hierarchy, the header icons' enabled state
+(`header`: `up`, `mode`, `next`, `expand`, `mode_on`). `readings.json` and the saved files are
+compared with the corpus by hand: no `collect` step yet. Menu positions are those of Desktop
+2.161.851.0 in French; another build may move them.
+
+## Selections over several tables, points without data, bookmarks, groups
+
+Recorded with Power BI Desktop 2.161.851.0 (Store), UI fr-FR, on 2026-12-18 (G29, G188), with the
+same driver (`drive.mjs`; its `row` gesture clicks a table row on its first cell, scrolled into
+view first, as a click on a row out of the table's visible rows reaches nothing; `at` clicks a
+place inside a visual). The corpus is `crates/engine/tests/desktop/interactions_g29.json`: the
+report's `bicraft-cli run` commands (`build`), each click as the `view.interact` action it stands
+for with what Desktop showed (`expect`), the `highlight` of the bookmarks Desktop added, and where
+Desktop drew and saved grouped visuals; the engine tests `interact_g29_desktop_tests.rs` play it
+(Linux too). The report was opened as a PBIX built by BIcraft (data computed) and as a PBIP.
+
+**Model.** `Sales` (amounts by product, region, month) under `Product` and `Region`; `Budget`
+(plans by product and channel) under `Product` and `Channel`; one-way relationships, so no table
+reaches `Product`, `Region` and `Channel` together. Page Multi: a table over `Product[Category]`,
+`Region[Country]`, `Channel[Channel]` with both measures, a column chart over Category with
+Country as legend, two cards, a column chart over Country, a bar chart over Channel and a table
+over Category.
+
+1. **Points over tables no one table reaches** (D): Ctrl+click on the rows (Wheels, FR, Web)
+   and (Toys, DE, Shop) left the cards at 1 312 (Sales of the pairs (Wheels, FR) and (Toys, DE))
+   and 312 (Budget of the pairs (Wheels, Web) and (Toys, Shop)), not the 3 333 and 333 of every
+   combination; the Category table showed Toys 102 / 102 and Wheels 1 210 / 210; the charts
+   highlighted each category's part of those pairs. Two rows of one country, (Toys, DE, Shop) and
+   (Wheels, DE, Web), gave Planned 312, not 333. Each fact is filtered by the tuples' part over the
+   columns it reaches: BIcraft's reading (`preview_eval_cross.rs`, `projection_filters`) agrees.
+2. **Points over two tables one table reaches** (D): Ctrl+click on the columns (Toys, DE) and
+   (Wheels, FR) of the chart with a legend: Sales 1 312 (the pairs), Budget 333 (its part, the
+   categories Toys and Wheels, is everything); a single (Toys, DE): Budget 103 (Toys).
+3. **Classic cards, gauges and KPIs hold no point** (D): a click on a card's value, on a gauge's
+   arc and on a KPI's trend area dimmed, selected or filtered nothing; after a click on a column of
+   another chart, a click on the KPI's trend area left that selection in place. BIcraft gives them
+   no point (no `select` hit; `view.interact select` refuses one), so a click there changes nothing.
+4. **Bookmarks of a selection** (F): Desktop writes the source visual's container `highlight` as
+   `{selection: [{dataMap, metadata}], filterExpressionMetadata: {expressions, cachedValueItems:
+   [{identities, valueMap}]}}`. A chart's point has one `dataMap` key per grouping column
+   (`Table.Column`), each scope that column's `Comparison`; a table row has one key, its first
+   column, whose scope is the left-nested `And` of every column's `Comparison`; `metadata` lists the
+   visual's measures (`Sales.Total`); `expressions` the grouping columns, `valueMap` each point's
+   values by position. The bookmark's `explorationState.version` was `1.3` with a selection, `1.0`
+   without one, and `options.targetVisualNames` named the visual selected on the canvas.
+   `bookmark.capture` writes this shape since 2026-12-18 and the readers read both scopes.
+5. **Groups** (D, F; G188): a group inside a group, made by `visual.group`, opened in the PBIX
+   and the PBIP with every container drawn at BIcraft's page positions, and Desktop saved the
+   members back relative to their group, unchanged. On the phone layout, members of two groups
+   at different places were drawn at their own `mobile.json` positions, no group position added;
+   the phone layout's visuals pane listed visuals only, never a group (as `visual.mobile` refuses
+   a group). A bookmark Desktop added on that page held no position.
+
 ## Limits
 
 - One Desktop build (2.160.1151.0, Store), French UI, one machine; relative dates resolve against
@@ -347,7 +434,7 @@ probe did not settle is filtered.
   other visual types (scatter, maps, matrices, the new button slicer) are not clicked, and the
   button slicer's (`advancedSlicerVisual`) items are not read (its filter does apply: I05.file).
 - No state separates `KEEPFILTERS` from a plain `CALCULATE` filter on the same column (a
-  Color = Blue selection would); no drill, no bookmarks, no report-level filters, no
+  Color = Blue selection would); no drill in the click corpus (the drill has its own, above), no bookmarks (bookmarks of a selection are in the G29 corpus, above), no report-level filters, no
   `defaultFilterActionIsDataFilter` report setting, no DirectQuery model (rule 17 is on Import).
 - The DOM readings are a cross-check (numbers in the queries' results); card texts are the
   formatted, abbreviated numbers ("21,68K").

@@ -733,3 +733,69 @@ fn the_fixture_reads() {
     assert_eq!(r.pages[0].visuals[0].fields.len(), 2);
     assert_eq!(write_layout(text, &r).unwrap(), text);
 }
+
+/// A page with a group at (100, 50) and a card at (10, 10) inside it, as Desktop saves members
+/// (relative to their group, docs/formats/pbir.md "Visual groups").
+fn grouped() -> String {
+    let card = json!({"visualType": "card", "projections": {}});
+    let doc = json!({
+        "sections": [{"name": "ReportSection1", "displayName": "First", "filters": [], "ordinal": 0,
+            "visualContainers": [
+                {"x": 100.0, "y": 50.0, "z": 0.0, "width": 400.0, "height": 300.0,
+                 "config": {"name": "grp", "layouts": [{"id": 0, "position":
+                     {"x": 100.0, "y": 50.0, "z": 0.0, "width": 400.0, "height": 300.0}}],
+                     "singleVisualGroup": {"displayName": "Group", "groupMode": 0}},
+                 "filters": []},
+                container("card1", 10.0, 1000.0, card, json!({"config": {"parentGroupName": "grp"}}))],
+            "config": {}, "displayOption": 1, "width": 1280.0, "height": 720.0}],
+        "config": {"version": "5.61", "settings": {"useStylableVisualContainerHeader": true}},
+        "filters": []
+    });
+    encode(doc)
+}
+
+/// The container `name`'s `x` and its desktop layout's `x`, as written.
+fn written_x(text: &str, name: &str) -> (f64, f64) {
+    let doc: Value = serde_json::from_str(text).unwrap();
+    let c = doc["sections"][0]["visualContainers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| {
+            c["config"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("\"name\":\"{name}\""))
+        })
+        .unwrap();
+    let config: Value = serde_json::from_str(c["config"].as_str().unwrap()).unwrap();
+    (
+        c["x"].as_f64().unwrap(),
+        config["layouts"][0]["position"]["x"].as_f64().unwrap(),
+    )
+}
+
+#[test]
+fn group_members_are_read_at_page_positions_and_written_relative_to_their_group() {
+    let text = grouped();
+    let mut r = read_layout(&text).unwrap();
+    let card = r.pages[0].visual("card1").unwrap().position;
+    assert_eq!((card.x, card.y), (110.0, 60.0));
+    assert_eq!(write_layout(&text, &r).unwrap(), text);
+
+    // The group moves with its member: the member's saved place in the group stays.
+    for v in &mut r.pages[0].visuals {
+        v.position.x += 100.0;
+    }
+    let moved = write_layout(&text, &r).unwrap();
+    assert_eq!(written_x(&moved, "grp"), (200.0, 200.0));
+    assert_eq!(written_x(&moved, "card1"), (10.0, 10.0));
+    let back = read_layout(&moved).unwrap();
+    assert_eq!(back.pages[0].visual("card1").unwrap().position.x, 210.0);
+
+    // Ungrouped, the card is saved at its page position.
+    r.pages[0].visuals.retain(|v| v.name != "grp");
+    r.pages[0].visuals[0].parent_group = None;
+    let ungrouped = write_layout(&text, &r).unwrap();
+    assert_eq!(written_x(&ungrouped, "card1"), (210.0, 210.0));
+}

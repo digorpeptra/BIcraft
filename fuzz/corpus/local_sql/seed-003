@@ -1,0 +1,1 @@
+SELECT t.a, u.b FROM t LEFT JOIN u ON u.a = t.a INNER JOIN v ON v.a = t.a

@@ -191,9 +191,37 @@ pub struct Hit {
     /// The navigator button it is (a page or bookmark name): the front end draws that button in
     /// its hover or press state (`crate::states::Pointer::item`).
     pub item: Option<String>,
+    /// A slicer item's check box or radio button, for the front end's accessibility tree and
+    /// keyboard (G173): what the drawing shows of it.
+    pub check: Option<Check>,
+}
+
+/// A slicer item as the drawing shows it ([`Hit::check`]): its visible label, its state and its
+/// place among the slicer's items, so the app can expose it and walk the items from the keyboard
+/// (`crates/ui/src/slicer_items.rs`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    pub label: String,
+    /// 0: clear, 1: checked, 2: mixed ("Select all" with some items selected).
+    pub state: u8,
+    /// Single select: a radio button rather than a check box.
+    pub radio: bool,
+    /// Its place among the slicer's items ("Select all" first when shown) and their number.
+    pub index: usize,
+    pub count: usize,
+    /// Items per scroll step: 1 for a list, the tiles of a row for a button slicer.
+    pub per_row: usize,
 }
 
 impl Hit {
+    /// The hit with a slicer item's accessible data.
+    pub(crate) fn checked(self, check: Check) -> Hit {
+        Hit {
+            check: Some(check),
+            ..self
+        }
+    }
+
     pub(crate) fn moved(&self, dx: f32, dy: f32) -> Hit {
         Hit {
             shape: self.shape.moved(dx, dy),
@@ -218,15 +246,38 @@ impl Hit {
 
     /// The hit as the live viewer's page reads it (`drawing.hits`, docs/view-snapshot.md
     /// "BIcraft visuals"): its shape (`rect`, `circle` or `poly`; a sector as its bounds), the
-    /// `view.interact` action of a click and whether Ctrl adds, the tooltip rows. `None` for a
-    /// hit with neither an action to send nor a tooltip.
+    /// `view.interact` action of a click and whether Ctrl adds, the tooltip rows, and a slicer
+    /// item's `check` (G175). A `scroll_view` region (#35) comes as its shape and its `scroll`
+    /// data, where the page lays its scroll bar. `None` for a hit with neither an action to send,
+    /// a tooltip nor a scroll bar.
     pub fn to_json(&self) -> Option<Value> {
         let (action, ctrl) = match &self.action {
             HitAction::Send { action, ctrl } => (action.clone(), *ctrl),
             HitAction::None if !self.tip.is_empty() => (Value::Null, false),
+            HitAction::Menu(m) if m.get("kind").and_then(Value::as_str) == Some("scroll_view") => {
+                return Some(json!({"shape": self.shape_json(), "scroll": m}));
+            }
             _ => return None,
         };
-        let shape = match &self.shape {
+        let mut out = json!({
+            "shape": self.shape_json(),
+            "action": action,
+            "ctrl": ctrl,
+            "tip": self.tip.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+        });
+        if let (Some(c), Some(o)) = (&self.check, out.as_object_mut()) {
+            o.insert(
+                "check".into(),
+                json!({"label": c.label, "state": c.state, "radio": c.radio, "index": c.index,
+                       "count": c.count, "per_row": c.per_row}),
+            );
+        }
+        Some(out)
+    }
+
+    /// The shape as the page reads it: `rect`, `circle` or `poly`; a sector as its bounds.
+    fn shape_json(&self) -> Value {
+        match &self.shape {
             HitShape::Rect { x, y, w, h } => json!({"rect": [x, y, w, h]}),
             HitShape::Circle { cx, cy, r } => json!({"circle": [cx, cy, r]}),
             HitShape::Polygon { rings } => {
@@ -236,13 +287,7 @@ impl Hit {
                 let (x, y, w, h) = s.bounds();
                 json!({"rect": [x, y, w, h]})
             }
-        };
-        Some(json!({
-            "shape": shape,
-            "action": action,
-            "ctrl": ctrl,
-            "tip": self.tip.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
-        }))
+        }
     }
 }
 
@@ -442,6 +487,7 @@ impl Ix {
             tip_head: None,
             tip_marks: Vec::new(),
             item: None,
+            check: None,
         })
     }
 }
@@ -458,6 +504,82 @@ fn widen_in(panel: Option<&(usize, Value)>, point: &Point) -> Point {
         .collect();
     out.push((*ci, value.clone()));
     out
+}
+
+/// A visual whose items (a grid's rows or columns, a multi-row card's cards, a chart's
+/// categories) overflow it, scrolled to the reader's item (`RenderOptions::scroll`, #35): what
+/// the app needs to lay its scroll bar over the drawing and scroll it ([`scroll_view`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScrollView {
+    /// What the items are: `rows`, `columns`, `cards`, `categories` or `steps` (the scroll
+    /// bar's label).
+    pub unit: &'static str,
+    /// The strip runs sideways: its thumb moves along x (a grid's columns, a column chart's
+    /// categories); else down.
+    pub across: bool,
+    /// The visual's second scroll position, kept under [`across_key`] (a grid's columns beside
+    /// its rows); else under the visual's name.
+    pub second: bool,
+    /// The first item drawn, the items that fit whole, the items the renderer has (the scroll
+    /// range) and the items of the whole result.
+    pub first: usize,
+    pub shown: usize,
+    pub count: usize,
+    pub all: usize,
+    /// An item's length along the strip (the wheel's step).
+    pub step: f32,
+    /// The scroll bar's strip (x, y, w, h), in the pixels of the canvas the visual's items are
+    /// drawn on, and its thumb's start and length along that strip.
+    pub bar: (f32, f32, f32, f32),
+    pub thumb: (f32, f32),
+}
+
+impl ScrollView {
+    /// The first item drawn when the reader asked for `want`: the last items given end the view.
+    pub fn first_of(want: usize, count: usize, shown: usize) -> usize {
+        want.min(count.saturating_sub(shown))
+    }
+
+    /// Where a thumb `len` long starts down a track `track` long, `first` of `all` items scrolled
+    /// past, `shown` of them in view.
+    pub fn thumb_at(track: f32, len: f32, first: usize, all: usize, shown: usize) -> f32 {
+        let free = (track - len).max(0.0);
+        let above = first as f32 / all.saturating_sub(shown).max(1) as f32;
+        (free * above).clamp(0.0, free)
+    }
+}
+
+/// The key of a visual's second scroll position in `RenderOptions::scroll` (a grid's first
+/// column shown, beside its first row under the visual's name).
+pub fn across_key(visual: &str) -> String {
+    format!("{visual}\u{1f}across")
+}
+
+/// Records the `scroll_view` region of the visual being drawn: its scroll bar's strip, where the
+/// app lays the scroll bar (`crates/ui/src/visual_scroll.rs`), with `area` (x, y, w, h, the same
+/// pixels as the strip), where the wheel scrolls, as offsets from the strip's corner, and `key`,
+/// where the app keeps the reader's position (`RenderOptions::scroll`). The strip alone: a click
+/// elsewhere on the visual still reaches its background and its items.
+pub(crate) fn scroll_view(
+    cv: &mut crate::canvas::Canvas,
+    ctx: &Ctx<'_>,
+    area: (f32, f32, f32, f32),
+    v: ScrollView,
+) {
+    if !ctx.ix.on() {
+        return;
+    }
+    let (x, y, w, h) = v.bar;
+    let shape = HitShape::Rect { x, y, w, h };
+    let name = ctx.ix.page_visual().1;
+    let key = if v.second { across_key(&name) } else { name };
+    let info = json!({
+        "unit": v.unit, "across": v.across, "key": key, "first": v.first, "shown": v.shown,
+        "count": v.count, "all": v.all, "step": v.step, "area_x": area.0 - x,
+        "area_y": area.1 - y, "area_w": area.2, "area_h": area.3, "thumb_at": v.thumb.0,
+        "thumb_len": v.thumb.1,
+    });
+    cv.hit(ctx.ix.hit(shape, ctx.ix.menu("scroll_view", info), Vec::new()));
 }
 
 /// Values compare as the viewer's `ixSame`: text without case, others exactly.
@@ -711,6 +833,7 @@ mod tests {
             tip_head: None,
             tip_marks: Vec::new(),
             item: None,
+            check: None,
         };
         let j = h.to_json().unwrap();
         assert_eq!(j["shape"]["poly"], json!([[0.0, 0.0], [4.0, 0.0], [4.0, 3.0]]));
@@ -719,8 +842,46 @@ mod tests {
         let none = Hit {
             action: HitAction::None,
             tip: Vec::new(),
-            ..h
+            ..h.clone()
         };
         assert!(none.to_json().is_none());
+        // a slicer item keeps its check (G175), a scroll bar's region its scroll data (#35);
+        // another menu region stays out
+        let item = Hit {
+            check: Some(Check {
+                label: "North".into(),
+                state: 2,
+                radio: false,
+                index: 3,
+                count: 9,
+                per_row: 1,
+            }),
+            ..h.clone()
+        };
+        let j = item.to_json().unwrap();
+        assert_eq!(j["check"]["label"], "North");
+        assert_eq!(
+            (j["check"]["state"].as_u64(), j["check"]["count"].as_u64()),
+            (Some(2), Some(9))
+        );
+        let bar = Hit {
+            action: HitAction::Menu(json!({"kind": "scroll_view", "first": 4, "across": true})),
+            shape: HitShape::Rect {
+                x: 1.0,
+                y: 2.0,
+                w: 3.0,
+                h: 4.0,
+            },
+            ..h.clone()
+        };
+        let j = bar.to_json().unwrap();
+        assert_eq!(j["scroll"]["first"], 4);
+        assert_eq!(j["shape"]["rect"], json!([1.0, 2.0, 3.0, 4.0]));
+        let menu = Hit {
+            action: HitAction::Menu(json!({"kind": "matrix_row"})),
+            tip: Vec::new(),
+            ..h
+        };
+        assert!(menu.to_json().is_none());
     }
 }

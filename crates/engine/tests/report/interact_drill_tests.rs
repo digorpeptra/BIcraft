@@ -235,7 +235,8 @@ fn drill_down_up_next_level_and_expand_follow_the_hierarchy() {
         .is_err()
     );
 
-    // drill mode: a click drills instead of selecting; at the lowest level it selects
+    // drill mode: a click drills instead of selecting; at the lowest level it does nothing
+    // (Desktop 2.161.851.0, tests/desktop/drill_g51.json `chart.mode_lowest`)
     act(&mut s, json!({"action": "drill_mode", "page": main, "visual": v}));
     let r = act(
         &mut s,
@@ -250,8 +251,8 @@ fn drill_down_up_next_level_and_expand_follow_the_hierarchy() {
         &mut s,
         json!({"action": "select", "page": main, "visual": v, "point": [{"c": 0, "v": "Toys"}, {"c": 1, "v": "Ball"}]}),
     );
-    assert!(r.get("drilled").is_none(), "{r}");
-    assert_eq!(r["state"]["selections"][0]["visual"], json!(v));
+    assert_eq!(r["drilled"], false, "{r}");
+    assert_eq!(r["state"]["selections"], json!([]), "{r}");
 
     // nothing reached the report
     assert_eq!(s.report, stored);
@@ -447,14 +448,15 @@ fn matrix_rows_expand_and_collapse() {
         data(&s)["row_expansion"],
         json!({"open": [true, false], "toggled": [["Toys"]]})
     );
+    // Collapse > All: the product level is no longer shown at all (Desktop 2.161.851.0 saves it
+    // inactive, tests/desktop/drill_g51.json `matrix.collapse_all`)
     act(
         &mut s,
         json!({"action": "matrix_collapse", "page": main, "visual": m, "all": true}),
     );
-    assert_eq!(
-        data(&s)["row_expansion"],
-        json!({"open": [false, false], "toggled": []})
-    );
+    let d = data(&s);
+    assert!(d.get("row_expansion").is_none(), "{d}");
+    assert_eq!(rows(&s, &m).len(), 2);
     // a member deeper than the levels shown is refused; charts have no +/-
     assert!(
         s.execute(
@@ -471,9 +473,15 @@ fn matrix_rows_expand_and_collapse() {
         )
         .is_err()
     );
-    // drill on a matrix: up removes the level the expansion added, next level shows the products
-    act(&mut s, json!({"action": "drill_up", "page": main, "visual": m}));
-    assert_eq!(rows(&s, &m).len(), 2);
+    // drill on a matrix: at the top level once collapsed, nothing to drill up; next level shows
+    // the products
+    assert!(
+        s.execute(
+            "view.interact",
+            &json!({"action": "drill_up", "page": main, "visual": m})
+        )
+        .is_err()
+    );
     act(&mut s, json!({"action": "drill_next", "page": main, "visual": m}));
     assert_eq!(rows(&s, &m).len(), 4);
 }
@@ -1363,6 +1371,13 @@ fn drill_drillthrough_tooltip_and_view_as_agree_with_desktop() {
         run(&mut s, id, p);
     }
     let (main, v) = chart(&mut s);
+    // the chart Desktop opened carried no `drillFilterOtherVisuals` (BIcraft then wrote none on
+    // a new visual): its drill stayed in the chart
+    run(
+        &mut s,
+        "visual.drill_filter",
+        json!({"page": main, "visual": v, "apply_to": "default"}),
+    );
     let card = add_visual(
         &mut s,
         "Main",

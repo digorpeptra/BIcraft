@@ -1167,6 +1167,7 @@ const MODEL_ROLES_COMMANDS: &[&str] = &[
     "dax.evaluate",
     "table.rows",
     "visual.records",
+    "visual.rows",
     "visual.export_data",
 ];
 

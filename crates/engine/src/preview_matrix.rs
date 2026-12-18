@@ -432,7 +432,7 @@ fn level_rows(
         ignored: Vec::new(),
     };
     let rules = format::Rules::of(&pv, None);
-    let d = finish_data(ctx, &pv, grid, &[], &plan, &rules, Vec::new(), &[], rest);
+    let d = finish_data(ctx, &pv, grid, &[], &plan, &rules, Vec::new(), &[], rest, 0);
     // back to the visual's columns
     let at: Vec<usize> = (0..width)
         .filter(|i| keep.get(*i).copied().unwrap_or(false))

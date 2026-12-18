@@ -9,6 +9,10 @@
 //! `DataSource.Error`; an empty result ([MS-SSAS] 2.2.4.1.2) has no columns; any other unreadable
 //! answer is a protocol error. The `xsd` types map to M types as docs/formats/xmla.md lists.
 //!
+//! The answer of a cube view's MDX query is a multidimensional data set instead ([MS-SSAS]
+//! 2.2.4.1.4 `mddataset`, [`read_mddataset`]): its axes' tuples of members, then its non-empty
+//! cells by ordinal.
+//!
 //! The answer is held whole (at most the connector's byte cap) and parsed without a DTD, its
 //! node count capped by [`MAX_NODES`], its columns by [`MAX_COLUMNS`], its rows by the caller.
 //!
@@ -344,10 +348,8 @@ fn schema(root: Node<'_, '_>) -> Result<Vec<Col>, ConnectError> {
     Ok(out)
 }
 
-/// Reads an answer: the rowset of a `DiscoverResponse` or `ExecuteResponse` (with `Content`
-/// `SchemaData` or `Schema`), at most `max_rows` rows (more is [`ConnectErrorKind::Limit`]); an
-/// empty result has no columns. A fault or an exception is a `DataSource` error.
-pub fn read_answer(bytes: &[u8], max_rows: usize) -> Result<RemoteRows, ConnectError> {
+/// The answer as an XML document, without a DTD and at most [`MAX_NODES`] nodes.
+fn document(bytes: &[u8]) -> Result<roxmltree::Document<'_>, ConnectError> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| protocol("the answer is not UTF-8 text"))?
         .trim_start_matches('\u{feff}');
@@ -363,6 +365,12 @@ pub fn read_answer(bytes: &[u8], max_rows: usize) -> Result<RemoteRows, ConnectE
         ),
         e => protocol(format!("the answer is not XML: {}", short(&e.to_string(), 200))),
     })?;
+    Ok(doc)
+}
+
+/// The result element of a `DiscoverResponse` or `ExecuteResponse` (`return`'s first element,
+/// `None` when it has none); a fault or an exception anywhere is a `DataSource` error.
+fn result<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> Result<Option<Node<'a, 'i>>, ConnectError> {
     let envelope = doc.root_element();
     if envelope.tag_name().name() != "Envelope" || envelope.tag_name().namespace() != Some(NS_SOAP) {
         return Err(protocol("the answer is not a SOAP envelope"));
@@ -378,10 +386,7 @@ pub fn read_answer(bytes: &[u8], max_rows: usize) -> Result<RemoteRows, ConnectE
         return Err(protocol("the answer has no `return` element"));
     };
     let Some(root) = ret.children().find(Node::is_element) else {
-        return Ok(RemoteRows {
-            columns: Vec::new(),
-            rows: Vec::new(),
-        });
+        return Ok(None);
     };
     // an exception may come at any point of the answer, the server closing the elements open
     // there ([MS-SSAS] 2.2.4.1.5.1)
@@ -394,10 +399,24 @@ pub fn read_answer(bytes: &[u8], max_rows: usize) -> Result<RemoteRows, ConnectE
     }
     if root.tag_name().name() != "root" {
         return Err(protocol(format!(
-            "the result is a `{}`, not a rowset",
+            "the result is a `{}`, not a rowset or a data set",
             short(root.tag_name().name(), 40)
         )));
     }
+    Ok(Some(root))
+}
+
+/// Reads an answer: the rowset of a `DiscoverResponse` or `ExecuteResponse` (with `Content`
+/// `SchemaData` or `Schema`), at most `max_rows` rows (more is [`ConnectErrorKind::Limit`]); an
+/// empty result has no columns. A fault or an exception is a `DataSource` error.
+pub fn read_answer(bytes: &[u8], max_rows: usize) -> Result<RemoteRows, ConnectError> {
+    let doc = document(bytes)?;
+    let Some(root) = result(&doc)? else {
+        return Ok(RemoteRows {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        });
+    };
     let has_schema = root
         .children()
         .any(|c| c.is_element() && c.tag_name().name() == "schema");
@@ -449,6 +468,150 @@ pub fn read_answer(bytes: &[u8], max_rows: usize) -> Result<RemoteRows, ConnectE
         columns: cols.into_iter().map(|c| c.column).collect(),
         rows,
     })
+}
+
+/// A member of a tuple of a data set's axis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    /// `UName`.
+    pub unique_name: String,
+    /// `Caption`.
+    pub caption: String,
+}
+
+/// A cell of a data set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cell {
+    /// `Value`'s text and its `xsi:type`.
+    Value { text: String, xsi: Option<String> },
+    /// The cell's error ([MS-SSAS] 2.2.4.1.5.2.2), its description.
+    Error(String),
+}
+
+/// A multidimensional data set: axis 0's tuples, axis 1's (`None` when the query has no axis 1)
+/// and the cells present, by ordinal (`row × axis 0's tuple count + column`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DataSet {
+    pub columns: Vec<Vec<Member>>,
+    pub rows: Option<Vec<Vec<Member>>>,
+    pub cells: std::collections::HashMap<u64, Cell>,
+}
+
+fn text_of(n: Node<'_, '_>) -> String {
+    n.children()
+        .filter(Node::is_text)
+        .filter_map(|t| t.text())
+        .collect()
+}
+
+/// The tuples of an axis (its `Tuples`' `Tuple` elements, each a list of `Member`s), at most
+/// `max` (more is a limit error naming `what`).
+fn tuples(axis: Node<'_, '_>, max: usize, what: &str) -> Result<Vec<Vec<Member>>, ConnectError> {
+    let mut out: Vec<Vec<Member>> = Vec::new();
+    let Some(list) = child(axis, "Tuples") else {
+        return Ok(out);
+    };
+    for t in list
+        .children()
+        .filter(|t| t.is_element() && t.tag_name().name() == "Tuple")
+    {
+        if out.len() >= max {
+            return Err(ConnectError::new(
+                ConnectErrorKind::Limit,
+                format!("{PRODUCT}: the answer has more than {max} {what}"),
+            ));
+        }
+        let mut members = Vec::new();
+        for m in t
+            .children()
+            .filter(|m| m.is_element() && m.tag_name().name() == "Member")
+        {
+            members.push(Member {
+                unique_name: child(m, "UName").map(text_of).unwrap_or_default(),
+                caption: child(m, "Caption").map(text_of).unwrap_or_default(),
+            });
+        }
+        out.push(members);
+    }
+    Ok(out)
+}
+
+/// Reads the answer of an MDX query asked as a multidimensional data set ([MS-SSAS] 2.2.4.1.4):
+/// axis 0 at most [`MAX_COLUMNS`] tuples, axis 1 at most `max_rows` (more is
+/// [`ConnectErrorKind::Limit`]), each cell's ordinal within the axes. A fault or an exception is
+/// a `DataSource` error; an answer that is not a data set is a protocol error.
+pub fn read_mddataset(bytes: &[u8], max_rows: usize) -> Result<DataSet, ConnectError> {
+    let doc = document(bytes)?;
+    let Some(root) = result(&doc)? else {
+        return Err(protocol("the query returned no data set"));
+    };
+    let Some(axes) = child(root, "Axes") else {
+        return Err(protocol("the query's answer is not a data set (it has no axes)"));
+    };
+    let mut set = DataSet::default();
+    let mut seen0 = false;
+    for axis in axes
+        .children()
+        .filter(|a| a.is_element() && a.tag_name().name() == "Axis")
+    {
+        match axis.attribute("name") {
+            Some("Axis0") if !seen0 => {
+                set.columns = tuples(axis, MAX_COLUMNS, "columns")?;
+                seen0 = true;
+            }
+            Some("Axis1") if set.rows.is_none() => set.rows = Some(tuples(axis, max_rows, "rows")?),
+            Some("SlicerAxis") => {}
+            Some(other) => {
+                return Err(protocol(format!(
+                    "the data set has an unexpected axis `{}`",
+                    short(other, 40)
+                )));
+            }
+            None => return Err(protocol("an axis of the data set has no name")),
+        }
+    }
+    if !seen0 {
+        return Err(protocol("the data set has no axis 0"));
+    }
+    let row_count = set.rows.as_ref().map_or(1, Vec::len);
+    let cells = u64::try_from(set.columns.len())
+        .ok()
+        .zip(u64::try_from(row_count).ok())
+        .and_then(|(c, r)| c.checked_mul(r))
+        .ok_or_else(|| protocol("the data set's cell count overflows"))?;
+    if let Some(data) = child(root, "CellData") {
+        for c in data
+            .children()
+            .filter(|c| c.is_element() && c.tag_name().name() == "Cell")
+        {
+            let ordinal = c
+                .attribute("CellOrdinal")
+                .and_then(|o| o.trim().parse::<u64>().ok())
+                .filter(|o| *o < cells)
+                .ok_or_else(|| protocol("a cell of the data set has no ordinal within its axes"))?;
+            let Some(v) = child(c, "Value") else {
+                continue;
+            };
+            let cell = match child(v, "Error") {
+                Some(e) => {
+                    let text = child(e, "Description")
+                        .map(text_of)
+                        .or_else(|| e.attribute("Description").map(str::to_string))
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| "a cell holds an error without a message".into());
+                    Cell::Error(short(&text, 2000))
+                }
+                None => Cell::Value {
+                    text: text_of(v),
+                    xsi: v.attribute((NS_XSI, "type")).map(str::to_string),
+                },
+            };
+            if set.cells.insert(ordinal, cell).is_some() {
+                return Err(protocol(format!("the data set has cell {ordinal} twice")));
+            }
+        }
+    }
+    Ok(set)
 }
 
 #[cfg(test)]

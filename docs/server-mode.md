@@ -361,7 +361,8 @@ several processes can serve the same folder at once (read replicas, docs/web-dep
   earlier run's upload temp folders (`.bicraft-tmp`) at start or at the drain (another process may
   be serving the folder), no recovery journal and no autosave (`--read-only` refuses
   `--recovery-dir`, `BICRAFT_RECOVERY_DIR`, `--allow-autosave` and `--viewer-control`, which needs
-  editor access). Viewer logins stay in memory unless `--viewer-logins-dir` names a folder (outside
+  editor access). Viewer logins, and the embed tokens revoked by an owner ([embedding.md](embedding.md),
+  "Revoking a token"), stay in memory unless `--viewer-logins-dir` names a folder (outside
   the root, as always);
 - the server takes no lock on the workspace's files. Reading them from several processes is safe:
   a read view opens the saved file into memory. What sessions write besides goes outside the root,

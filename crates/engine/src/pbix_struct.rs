@@ -1705,6 +1705,14 @@ pub(crate) fn import(s: &mut Session, p: &Value, replace: bool, must_exist: bool
     let mut m = model(s)?.clone();
     let existing = m.tables.iter().position(|t| t.name.eq_ignore_ascii_case(&name));
     let mut warnings: Vec<String> = Vec::new();
+    if !data.left_out().is_empty() {
+        warnings.push(format!(
+            "columns left out of the load, unread: {} (OData navigation, complex, collection and \
+             duration properties; expand them in the query to load their values). This is \
+             BIcraft's choice: what Power BI Desktop does with them was not observed",
+            data.left_out().join(", ")
+        ));
+    }
     let replaced = match existing {
         Some(_) if !replace => {
             return Err(format!(

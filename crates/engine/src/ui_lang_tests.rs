@@ -114,9 +114,9 @@ fn every_language_has_a_complete_table() {
             "StandardDeviation",
             "Variance",
         ] {
-            assert!(l.aggregation(f, "X").unwrap().contains('X'), "{code} {f}");
+            assert!(l.aggregation(f, "X", false).unwrap().contains('X'), "{code} {f}");
         }
-        assert!(l.aggregation("Bogus", "X").is_none());
+        assert!(l.aggregation("Bogus", "X", false).is_none());
     }
 }
 
@@ -152,6 +152,60 @@ fn auto_titles_per_language() {
     // Capped length.
     let long = ["x".repeat(5000)];
     assert!(en.auto_title(&long, &long).chars().count() <= MAX_LABEL);
+}
+
+/// A text column's Min and Max are named its first and last, as Desktop 2.161.732.0 named them in
+/// tooltips ("Premier Product", "Dernier Product" in French, docs/render.md "Tooltips"); a number
+/// column's keep "Min of" and "Max of", and both counts read "Count of".
+#[test]
+fn a_text_columns_min_and_max_are_its_first_and_last() {
+    let mut s = session();
+    let chart = add_visual(
+        &mut s,
+        "clusteredColumnChart",
+        json!([
+            {"role": "Category", "field": "Sales[Region]"},
+            {"role": "Tooltips", "field": "Min(Sales[Category])"},
+            {"role": "Tooltips", "field": "Max(Sales[Category])"},
+            {"role": "Tooltips", "field": "Count(Sales[Category])"},
+            {"role": "Tooltips", "field": "CountNonNull(Sales[Category])"},
+            {"role": "Y", "field": "Min(Sales[Amount])"},
+            {"role": "Tooltips", "field": "Max(Sales[Amount])"},
+        ]),
+    );
+    let labels = |s: &Session| -> Vec<String> {
+        visual(&s.snapshot(), &chart)["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["label"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        labels(&s),
+        [
+            "Region",
+            "First Category",
+            "Last Category",
+            "Count of Category",
+            "Count of Category",
+            "Min of Amount",
+            "Max of Amount"
+        ]
+    );
+    run(&mut s, "view.set_language", json!({"ui_language": "fr-FR"}));
+    assert_eq!(
+        labels(&s),
+        [
+            "Region",
+            "Premier Category",
+            "Dernier Category",
+            "Nombre de Category",
+            "Nombre de Category",
+            "Min de Amount",
+            "Max de Amount"
+        ]
+    );
 }
 
 #[test]
@@ -253,11 +307,11 @@ fn renamed_fields_and_hierarchy_levels_keep_their_names() {
     assert_eq!(hierarchy_level(&json!({"Column": {}})), None);
     let lang = UiLanguage::default();
     assert_eq!(
-        field_label(&lang, &FieldRef::Other { raw: level }, None).as_deref(),
+        field_label(&lang, &FieldRef::Other { raw: level }, None, &|_, _| false).as_deref(),
         Some("Année")
     );
     assert_eq!(
-        field_label(&lang, &FieldRef::Other { raw: json!(null) }, None),
+        field_label(&lang, &FieldRef::Other { raw: json!(null) }, None, &|_, _| false),
         None
     );
     // An unknown aggregation keeps the function form.
@@ -266,7 +320,10 @@ fn renamed_fields_and_hierarchy_levels_keep_their_names() {
         column: "C".into(),
         function: "Weird".into(),
     };
-    assert_eq!(field_label(&lang, &odd, None).as_deref(), Some("Weird(C)"));
+    assert_eq!(
+        field_label(&lang, &odd, None, &|_, _| false).as_deref(),
+        Some("Weird(C)")
+    );
 }
 
 #[test]
@@ -309,7 +366,7 @@ fn english_strings_match_desktop_in_english() {
         ("StandardDeviation", "Standard deviation of Amount"),
         ("Variance", "Variance of Amount"),
     ] {
-        assert_eq!(en.aggregation(f, "Amount").as_deref(), Some(want));
+        assert_eq!(en.aggregation(f, "Amount", false).as_deref(), Some(want));
     }
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     assert_eq!(

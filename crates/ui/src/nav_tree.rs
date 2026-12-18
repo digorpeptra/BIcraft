@@ -65,24 +65,28 @@ impl Row {
 /// The names an item's query navigates to, in order: the text literals of its `{[Name=…]}`
 /// steps (`Source{[Name="default",Kind="Schema"]}[Data]`, then
 /// `default_Schema{[Name="sales",Kind="Table"]}[Data]` give `default`, `sales`); the folders
-/// are all but the last. `None` for an item of a flat list (fewer than two such steps, or a
-/// literal that does not read).
+/// are all but the last. `None` for an item of a flat list (fewer than two such steps, a
+/// literal that does not read, or a last step keyed otherwise: `Synapse.Contents()`'s
+/// `{[Name=…]}` steps reach the database whose tables `{[Schema=…,Item=…]}` lists flat).
 pub fn tree_path(it: &Item) -> Option<Vec<String>> {
     let mut out = Vec::new();
+    let mut last_by_name = false;
     for (at, _) in it.m.match_indices("{[") {
         let rest = it.m.get(at.checked_add(2)?..)?.trim_start();
-        let Some(rest) = rest.strip_prefix("Name") else {
+        let Some(rest) = rest
+            .strip_prefix("Name")
+            .and_then(|r| r.trim_start().strip_prefix('='))
+        else {
+            last_by_name = false;
             continue;
         };
-        let Some(rest) = rest.trim_start().strip_prefix('=') else {
-            continue;
-        };
+        last_by_name = true;
         out.push(m_literal(rest.trim_start())?);
         if out.len() > MAX_DEPTH {
             return None;
         }
     }
-    (out.len() >= 2).then_some(out)
+    (out.len() >= 2 && last_by_name).then_some(out)
 }
 
 /// The text of the M text literal `s` starts with (`""` a quote, `#(cr)`, `#(lf)`, `#(tab)`,

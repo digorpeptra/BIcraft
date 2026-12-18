@@ -1,7 +1,8 @@
 //! The Bookmarks pane, as Power BI Desktop's (ROADMAP M11.24): the report's bookmarks in their
 //! saved order, groups foldable, with the Add, View, Update, Rename, Delete, Group, Ungroup and
 //! move buttons at the foot and Desktop's Data / Display / Current page options for the bookmark
-//! selected. Every edit is an engine command (one undo step, [`crate::panes::exec`]); the pane is
+//! selected, and a right-click menu on a row (`row_menu`: Update, Rename, Delete, Group,
+//! Ungroup). Every edit is an engine command (one undo step, [`crate::panes::exec`]); the pane is
 //! pure view state otherwise (folded groups, the selection, the name being typed).
 
 use std::collections::BTreeSet;
@@ -380,6 +381,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             }
         });
 
+    // a row's right-click menu (not in the reading views, whose pane only views)
+    let menu = (!reading).then(|| MenuCtx {
+        states: ROW_MENU.iter().map(|id| (*id, ribbon::state(app, id))).collect(),
+        group_name: default_name(app, l.t("Bookmark group", "Groupe de signets")),
+        selection: selection.clone(),
+    });
     let mut renaming = app.bookmarks.renaming.take();
     let focus = app.bookmarks.focus;
     app.bookmarks.focus = false;
@@ -454,6 +461,21 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         if resp.double_clicked() {
                             start_rename = Some((row.name.clone(), row.label.clone()));
                         }
+                        if let Some(m) = &menu {
+                            // a right click selects the row, as a click does, unless it is selected
+                            if resp.secondary_clicked() && !row.selected {
+                                select = Some((row.name.clone(), false));
+                            }
+                            match crate::keyboard::context_menu(&resp, |ui| row_menu(ui, l, m, row, &rows))
+                                .and_then(|r| r.inner)
+                            {
+                                Some(Pick::Run(id, params)) => act = Some((id, params)),
+                                Some(Pick::Rename) => {
+                                    start_rename = Some((row.name.clone(), row.label.clone()));
+                                }
+                                None => {}
+                            }
+                        }
                         let detail = match (&row.page, row.group) {
                             (_, true) => String::new(),
                             (Some(page), false) => page.to_string(),
@@ -510,4 +532,103 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     if let Some((id, params)) = act {
         exec(app, id, params);
     }
+}
+
+/// The commands of a row's right-click menu (the menu coverage test reads them).
+pub const ROW_MENU: &[&str] = &[
+    "bookmark.update",
+    "bookmark.set",
+    "bookmark.rename_group",
+    "bookmark.remove",
+    "bookmark.group",
+    "bookmark.ungroup",
+];
+
+/// What a row's menu needs from the app, read before the rows are drawn.
+struct MenuCtx {
+    states: std::collections::HashMap<&'static str, Result<(), String>>,
+    /// The name a new group takes.
+    group_name: String,
+    selection: Vec<String>,
+}
+
+/// The item picked in a row's menu.
+enum Pick {
+    Run(&'static str, Value),
+    /// Rename in place (its Enter runs `bookmark.set` or `bookmark.rename_group`).
+    Rename,
+}
+
+/// A row's right-click menu, as Desktop's Bookmarks pane has: Update, Rename, Delete, Group (the
+/// selected bookmarks when the row is among them, else the row) and, on a group, Ungroup. Each
+/// item is greyed with the reason when it cannot run.
+fn row_menu(ui: &mut Ui, l: crate::i18n::Lang, m: &MenuCtx, row: &Row, rows: &[Row]) -> Option<Pick> {
+    ui.set_min_width(160.0);
+    let state = |id: &str, why: Option<&str>| -> Result<(), String> {
+        let st = m
+            .states
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| Err(l.t("not available", "indisponible").into()));
+        match (st, why) {
+            (Ok(()), Some(w)) => Err(w.to_string()),
+            (st, _) => st,
+        }
+    };
+    let on_group = row.group.then(|| l.t("a group", "un groupe"));
+    let not_group = (!row.group).then(|| l.t("not a group", "ce n'est pas un groupe"));
+    let mut picked = None;
+    if crate::menus::item(
+        ui,
+        l.t("Update", "Mettre à jour"),
+        &state("bookmark.update", on_group),
+        l,
+    ) {
+        picked = Some(Pick::Run("bookmark.update", json!({"bookmark": row.name})));
+    }
+    let rename_id = if row.group {
+        "bookmark.rename_group"
+    } else {
+        "bookmark.set"
+    };
+    if crate::menus::item(ui, l.t("Rename", "Renommer"), &state(rename_id, None), l) {
+        picked = Some(Pick::Rename);
+    }
+    if crate::menus::item(ui, l.t("Delete", "Supprimer"), &state("bookmark.remove", None), l) {
+        picked = Some(Pick::Run("bookmark.remove", json!({"bookmark": row.name})));
+    }
+    // the selected bookmarks (groups left out) when the row is one of them, else the row
+    let listed: Vec<String> = if row.selected {
+        m.selection
+            .iter()
+            .filter(|n| !rows.iter().any(|r| &r.name == *n && r.group))
+            .cloned()
+            .collect()
+    } else {
+        vec![row.name.clone()]
+    };
+    let group_why = (row.group || listed.is_empty()).then(|| l.t("a group", "un groupe"));
+    if crate::menus::item(
+        ui,
+        l.t("Group", "Grouper"),
+        &state("bookmark.group", group_why),
+        l,
+    ) {
+        picked = Some(Pick::Run(
+            "bookmark.group",
+            json!({"bookmarks": listed, "display_name": m.group_name}),
+        ));
+    }
+    if crate::menus::item(
+        ui,
+        l.t("Ungroup", "Dissocier"),
+        &state("bookmark.ungroup", not_group),
+        l,
+    ) {
+        picked = Some(Pick::Run("bookmark.ungroup", json!({"group": row.name})));
+    }
+    if picked.is_some() {
+        ui.close();
+    }
+    picked
 }

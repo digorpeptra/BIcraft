@@ -1,6 +1,6 @@
 //! Sign-in to data sources with an organizational account (G46, G68, G69) or a Salesforce account
 //! (G21): `source.sign_in` and `source.sign_out`, and the access tokens the SQL Server, Azure Data
-//! Explorer, Analysis Services, Azure Storage, Azure Resource Graph, Web, OData, SharePoint and
+//! Explorer, Analysis Services, Azure Storage, Azure Resource Graph, Web, OData, SharePoint, FHIR and
 //! Salesforce connectors send. See
 //! docs/sign-in.md.
 //!
@@ -89,8 +89,8 @@ struct Entry {
 
 #[derive(Default)]
 struct Inner {
-    /// By (kind `sqlserver` | `kusto` | `azurestorage` | `resourcegraph` | `salesforce` | `web`,
-    /// normalized source).
+    /// By (kind `sqlserver` | `kusto` | `azurestorage` | `resourcegraph` | `salesforce` |
+    /// `starburst` | `bigquery` | `fhir` | `web`, normalized source).
     entries: HashMap<(String, String), Entry>,
     /// Sources looked up in the store and not found there, so it is not read for every request.
     absent: HashSet<(String, String)>,
@@ -525,6 +525,40 @@ fn source_param(p: &Value) -> Result<(String, String, String), String> {
                 bicraft_resourcegraph::SOURCE.to_string(),
             ));
         }
+        // Google BigQuery (Microsoft Entra ID): one source, `GoogleBigQueryAad`, whatever the call
+        Some("bigquery") => {
+            for k in ["account", "url"] {
+                if p.get(k).is_some_and(|v| !v.is_null()) {
+                    return Err(format!("`{k}` does not apply to Google BigQuery"));
+                }
+            }
+            if let Some(server) = opt_str(p, "server")?.map(str::trim)
+                && !server.is_empty()
+                && !server.eq_ignore_ascii_case(bicraft_bigquery::SOURCE_AAD)
+            {
+                return Err(format!(
+                    "Google BigQuery signs in with Microsoft Entra ID for one source, {}",
+                    bicraft_bigquery::SOURCE_AAD
+                ));
+            }
+            return Ok((
+                "bigquery".into(),
+                crate::bigquery::aad_key(),
+                bicraft_bigquery::SOURCE_AAD.to_string(),
+            ));
+        }
+        // a FHIR server: by its base URL (`bicraft_fhir::key`), the key its connector asks by
+        Some("fhir") => {
+            for k in ["server", "account"] {
+                if p.get(k).is_some_and(|v| !v.is_null()) {
+                    return Err(format!(
+                        "`{k}` does not apply to a FHIR server (its base URL is `url`)"
+                    ));
+                }
+            }
+            let url = crate::fhir::url_param(p)?;
+            return Ok(("fhir".into(), bicraft_fhir::key(url), url.to_string()));
+        }
         // Starburst secured by Microsoft Entra ID (StarburstAad.Contents): by host, any port
         Some("starburst") => {
             let server = str_param(p, "server")?;
@@ -539,7 +573,7 @@ fn source_param(p: &Value) -> Result<(String, String, String), String> {
         None => p.get("url").is_some() && p.get("server").is_none(),
         Some(k) => {
             return Err(format!(
-                "unknown `kind` `{k}` (expected sqlserver, kusto, analysisservices, azurestorage, resourcegraph, salesforce, starburst, web, odata or sharepoint)"
+                "unknown `kind` `{k}` (expected sqlserver, kusto, analysisservices, azurestorage, resourcegraph, salesforce, starburst, bigquery, fhir, web, odata or sharepoint)"
             ));
         }
     };
@@ -655,6 +689,17 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
                     .into(),
             );
         }
+        // the Entra application the Google workforce pool's provider trusts names it: no default
+        None if kind == "bigquery" => {
+            return Err(
+                "give the `scope` of the Microsoft Entra application your Google workforce pool's provider \
+                        trusts (its client id, such as api://<application id>/.default)"
+                    .into(),
+            );
+        }
+        // a FHIR server's audience is its base URL, its delegated scope user_impersonation
+        // (Learn, Power Query connector for FHIR, Authentication)
+        None if kind == "fhir" => vec![format!("{source}/user_impersonation")],
         // the Intune Data Warehouse's tokens are for Intune's API, not the feed's host (Learn)
         None if kind == "web" && bicraft_webdata::intune::token_scope(&given).is_some() => {
             vec![bicraft_webdata::intune::TOKEN_SCOPE.to_string()]
@@ -685,6 +730,12 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
         }
         "starburst" => {
             s.starburst_credentials.clear(&given);
+        }
+        "bigquery" => {
+            s.bigquery_credentials.clear_entra();
+        }
+        "fhir" => {
+            s.fhir_tokens.clear(&given);
         }
         _ => {
             s.web_credentials.clear(&given);

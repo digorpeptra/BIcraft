@@ -39,14 +39,14 @@ pub(crate) enum Float {
 }
 
 impl Float {
-    fn size(self) -> usize {
+    pub(crate) fn size(self) -> usize {
         match self {
             Float::Single => 4,
             Float::Double => 8,
         }
     }
 
-    fn bits(self) -> u32 {
+    pub(crate) fn bits(self) -> u32 {
         match self {
             Float::Single => 32,
             Float::Double => 64,

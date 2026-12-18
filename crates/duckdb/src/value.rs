@@ -35,6 +35,23 @@ pub enum Type {
     Timestamp,
     /// TIMESTAMP WITH TIME ZONE, microseconds since 1970 in UTC.
     TimestampTz,
+    /// TIMESTAMP_NS, nanoseconds since 1970.
+    TimestampNs,
+    /// INTERVAL: months, days and microseconds.
+    Interval,
+    Uuid,
+    /// ENUM, with its values in dictionary order.
+    Enum(Vec<String>),
+    /// LIST of a type (`T[]`).
+    List(Box<Type>),
+    /// ARRAY of a type with a fixed size (`T[size]`).
+    Array(Box<Type>, u32),
+    /// STRUCT: its fields' names and types.
+    Struct(Vec<(String, Type)>),
+    /// MAP of a key type to a value type.
+    Map(Box<Type>, Box<Type>),
+    /// UNION: its members' names and types.
+    Union(Vec<(String, Type)>),
     /// A type this reader does not decode, with its DuckDB name.
     Unsupported(String),
 }
@@ -63,9 +80,40 @@ impl Type {
             Type::Time => "TIME".into(),
             Type::Timestamp => "TIMESTAMP".into(),
             Type::TimestampTz => "TIMESTAMP WITH TIME ZONE".into(),
+            Type::TimestampNs => "TIMESTAMP_NS".into(),
+            Type::Interval => "INTERVAL".into(),
+            Type::Uuid => "UUID".into(),
+            Type::Enum(values) => {
+                let quoted: Vec<String> = values
+                    .iter()
+                    .map(|v| format!("'{}'", v.replace('\'', "''")))
+                    .collect();
+                format!("ENUM({})", quoted.join(", "))
+            }
+            Type::List(child) => format!("{}[]", child.name()),
+            Type::Array(child, size) => format!("{}[{size}]", child.name()),
+            Type::Struct(fields) => format!("STRUCT({})", fields_name(fields)),
+            Type::Map(key, value) => format!("MAP({}, {})", key.name(), value.name()),
+            Type::Union(members) => format!("UNION({})", fields_name(members)),
             Type::Unsupported(name) => name.clone(),
         }
     }
+
+    /// Whether the reader decodes this type, nested types with every type inside them.
+    pub fn is_supported(&self) -> bool {
+        match self {
+            Type::Unsupported(_) => false,
+            Type::List(child) | Type::Array(child, _) => child.is_supported(),
+            Type::Map(key, value) => key.is_supported() && value.is_supported(),
+            Type::Struct(fields) | Type::Union(fields) => fields.iter().all(|(_, t)| t.is_supported()),
+            _ => true,
+        }
+    }
+}
+
+fn fields_name(fields: &[(String, Type)]) -> String {
+    let parts: Vec<String> = fields.iter().map(|(n, t)| format!("{n} {}", t.name())).collect();
+    parts.join(", ")
 }
 
 /// A cell.
@@ -97,6 +145,23 @@ pub enum Value {
     Timestamp(i64),
     /// Microseconds since 1970-01-01 00:00:00 UTC.
     TimestampTz(i64),
+    /// Nanoseconds since 1970-01-01 00:00:00 (±infinity as `i64::MAX` and `-i64::MAX`).
+    TimestampNs(i64),
+    /// An INTERVAL: DuckDB keeps months, days and microseconds apart.
+    Interval {
+        months: i32,
+        days: i32,
+        micros: i64,
+    },
+    /// A UUID, its 128 bits in the order they are written (`0x0011…ff` for
+    /// `00112233-…-ff`).
+    Uuid(u128),
+    /// A LIST or an ARRAY.
+    List(Vec<Value>),
+    /// A STRUCT: its fields' names and values.
+    Struct(Vec<(String, Value)>),
+    /// A MAP: its entries' keys and values, in order.
+    Map(Vec<(Value, Value)>),
 }
 
 /// How values of a type are laid out in storage.
@@ -151,6 +216,8 @@ impl Phys {
 pub(crate) struct Ty {
     pub(crate) ty: Type,
     pub(crate) phys: Phys,
+    /// A LIST's, MAP's or ARRAY's element type, or a STRUCT's or UNION's field types (a UNION's
+    /// first field is its tag).
     pub(crate) children: Vec<Ty>,
     /// For timestamps: the factor to microseconds.
     pub(crate) scale_to_us: i64,
@@ -158,18 +225,14 @@ pub(crate) struct Ty {
 
 fn unsupported_name(id: u64) -> String {
     match id {
-        20 => "TIMESTAMP_NS",
-        27 => "INTERVAL",
         34 => "TIME WITH TIME ZONE",
         35 => "TIME_NS",
         36 => "BIT",
         39 => "BIGNUM",
-        54 => "UUID",
         60 => "GEOMETRY",
         100 => "STRUCT",
         101 => "LIST",
         102 => "MAP",
-        104 => "ENUM",
         105 => "AGGREGATE_STATE",
         107 => "UNION",
         108 => "ARRAY",
@@ -189,14 +252,28 @@ pub(crate) fn ty_of(node: &Node) -> Ty {
 fn ty_at(node: &Node, depth: u32) -> Ty {
     let id = node.fu(100);
     let extra = node.field(101).filter(|e| !e.is_null());
-    let child = |field: u16| -> Vec<Ty> {
+    let deeper = |t: &Node| -> Ty {
         if depth > MAX_TYPE_DEPTH {
-            return Vec::new();
+            Ty {
+                ty: Type::Unsupported("a type nested too deeply".into()),
+                phys: Phys::Other,
+                children: Vec::new(),
+                scale_to_us: 1,
+            }
+        } else {
+            ty_at(t, depth + 1)
         }
+    };
+    // a LIST's, MAP's or ARRAY's element type
+    let element = || extra.and_then(|e| e.field(200)).map(deeper);
+    // a STRUCT's or UNION's fields: {0 name, 1 type}
+    let fields = || -> Vec<(String, Ty)> {
         extra
-            .and_then(|e| e.field(field))
-            .map(|t| vec![ty_at(t, depth + 1)])
-            .unwrap_or_default()
+            .map(|e| e.fl(200))
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|pair| Some((pair.fs(0), deeper(pair.field(1)?))))
+            .collect()
     };
     let plain = |ty: Type, phys: Phys| Ty {
         ty,
@@ -254,39 +331,87 @@ fn ty_at(node: &Node, depth: u32) -> Ty {
         32 => plain(Type::TimestampTz, Phys::I64),
         49 => plain(Type::UHugeInt, Phys::U128),
         50 => plain(Type::HugeInt, Phys::I128),
-        // stored like their physical types, but not read yet
-        20 | 35 => other(Phys::I64, Vec::new()),
-        34 => other(Phys::U64, Vec::new()),
-        27 => other(Phys::Interval, Vec::new()),
-        36 | 39 => other(Phys::Varchar, Vec::new()),
-        54 => other(Phys::I128, Vec::new()),
+        20 => Ty {
+            ty: Type::TimestampNs,
+            ..plain(Type::Timestamp, Phys::I64)
+        },
+        27 => plain(Type::Interval, Phys::Interval),
+        54 => plain(Type::Uuid, Phys::I128),
         104 => {
-            let count = extra.map(|e| e.fu(200)).unwrap_or(0);
-            let phys = if count <= 255 {
+            let values: Vec<String> = extra
+                .map(|e| e.fl(201))
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(Node::str)
+                .collect();
+            // the index's width follows the dictionary's size (`EnumTypeInfo::DictType`)
+            let phys = if values.len() <= 255 {
                 Phys::U8
-            } else if count <= 65_535 {
+            } else if values.len() <= 65_535 {
                 Phys::U16
             } else {
                 Phys::U32
             };
-            other(phys, Vec::new())
+            plain(Type::Enum(values), phys)
         }
-        101 | 102 => other(Phys::List, child(200)),
-        108 => other(Phys::Array, child(200)),
-        100 | 107 => {
-            let children = if depth > MAX_TYPE_DEPTH {
-                Vec::new()
-            } else {
-                extra
-                    .map(|e| e.fl(200))
-                    .unwrap_or(&[])
-                    .iter()
-                    .filter_map(|pair| pair.field(1))
-                    .map(|t| ty_at(t, depth + 1))
-                    .collect()
-            };
-            other(Phys::Struct, children)
+        101 => match element() {
+            Some(child) => Ty {
+                children: vec![child.clone()],
+                ..plain(Type::List(Box::new(child.ty)), Phys::List)
+            },
+            None => other(Phys::List, Vec::new()),
+        },
+        108 => match element() {
+            Some(child) => {
+                let size = extra.map(|e| e.fu(201)).unwrap_or(0);
+                match u32::try_from(size) {
+                    Ok(size) if size > 0 => Ty {
+                        children: vec![child.clone()],
+                        ..plain(Type::Array(Box::new(child.ty), size), Phys::Array)
+                    },
+                    _ => other(Phys::Array, vec![child]),
+                }
+            }
+            None => other(Phys::Array, Vec::new()),
+        },
+        // a MAP is a LIST of STRUCT(key, value)
+        102 => match element() {
+            Some(entry) => match entry.children.as_slice() {
+                [key, value] if entry.phys == Phys::Struct => Ty {
+                    ty: Type::Map(Box::new(key.ty.clone()), Box::new(value.ty.clone())),
+                    phys: Phys::List,
+                    children: vec![entry.clone()],
+                    scale_to_us: 1,
+                },
+                _ => other(Phys::List, vec![entry]),
+            },
+            None => other(Phys::List, Vec::new()),
+        },
+        100 => {
+            let fields = fields();
+            let ty = Type::Struct(fields.iter().map(|(n, t)| (n.clone(), t.ty.clone())).collect());
+            Ty {
+                children: fields.into_iter().map(|(_, t)| t).collect(),
+                ..plain(ty, Phys::Struct)
+            }
         }
+        // a UNION is a STRUCT whose first field is the tag, then one field per member
+        107 => {
+            let fields = fields();
+            match fields.split_first() {
+                Some(((_, tag), members)) if tag.phys == Phys::U8 && !members.is_empty() => {
+                    let ty = Type::Union(members.iter().map(|(n, t)| (n.clone(), t.ty.clone())).collect());
+                    Ty {
+                        children: fields.into_iter().map(|(_, t)| t).collect(),
+                        ..plain(ty, Phys::Struct)
+                    }
+                }
+                _ => other(Phys::Struct, fields.into_iter().map(|(_, t)| t).collect()),
+            }
+        }
+        34 => other(Phys::U64, Vec::new()),
+        35 => other(Phys::I64, Vec::new()),
+        36 | 39 => other(Phys::Varchar, Vec::new()),
         _ => other(Phys::Other, Vec::new()),
     }
 }

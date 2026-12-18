@@ -4,10 +4,13 @@
 //!
 //! Role: parse duckdb table column
 
+use std::sync::Arc;
+
 use crate::block::{Header, Image, MetaReader};
 use crate::serial::{C, De, Node};
 use crate::table::Rows;
 use crate::value::{Phys, Ty, Type, ty_of};
+use crate::wal::Changes;
 use crate::{Error, Result, corrupt};
 
 /// A column of a table.
@@ -31,6 +34,8 @@ pub struct TableInfo {
     /// The row count the catalog records (deleted rows included until the next vacuum).
     pub rows: u64,
     pub(crate) pointer: (u64, u64),
+    /// What a replayed `.wal` changed: rows added, deleted or updated.
+    pub(crate) changes: Arc<Changes>,
 }
 
 /// A view.
@@ -48,11 +53,11 @@ pub struct ViewInfo {
 
 /// An open DuckDB database.
 pub struct Database {
-    img: Image,
-    header: Header,
-    schemas: Vec<String>,
-    tables: Vec<TableInfo>,
-    views: Vec<ViewInfo>,
+    pub(crate) img: Image,
+    pub(crate) header: Header,
+    pub(crate) schemas: Vec<String>,
+    pub(crate) tables: Vec<TableInfo>,
+    pub(crate) views: Vec<ViewInfo>,
 }
 
 impl std::fmt::Debug for Database {
@@ -66,14 +71,15 @@ impl std::fmt::Debug for Database {
     }
 }
 
-fn column(node: &Node, stored: &mut usize) -> ColumnInfo {
+pub(crate) fn column(node: &Node, stored: &mut usize) -> ColumnInfo {
     let name = node.fs(100);
     let ty_full = node.field(101).map(ty_of).unwrap_or_else(|| ty_of(&Node::Null));
     let generated = node.fu(103) == 1;
     let mut unsupported = None;
-    if let Type::Unsupported(type_name) = &ty_full.ty {
+    if !ty_full.ty.is_supported() {
         unsupported = Some(format!(
-            "column {name} has type {type_name}, which BIcraft does not read yet"
+            "column {name} has type {}, which BIcraft does not read yet",
+            ty_full.ty.name()
         ));
     }
     let position = if generated {
@@ -142,6 +148,42 @@ fn trivial_view(query: &Node) -> Option<(String, String)> {
     Some((from.fs(200), from.fs(201)))
 }
 
+/// A table from its CreateInfo: {102 schema, 200 name, 201 columns}.
+pub(crate) fn table_info(info: &Node, pointer: (u64, u64), rows: u64) -> TableInfo {
+    let mut stored = 0;
+    let columns = info
+        .field(201)
+        .map(|list| list.fl(100))
+        .unwrap_or_default()
+        .iter()
+        .map(|c| column(c, &mut stored))
+        .collect();
+    TableInfo {
+        schema: info.fs(102),
+        name: info.fs(200),
+        columns,
+        rows,
+        pointer,
+        changes: Arc::default(),
+    }
+}
+
+/// A view from its CreateInfo: {102 schema, 106 SQL, 200 name, 201 aliases, 203 query, 204
+/// column names}.
+pub(crate) fn view_info(info: &Node) -> ViewInfo {
+    ViewInfo {
+        schema: info.fs(102),
+        name: info.fs(200),
+        columns: info.fl(204).iter().filter_map(Node::str).collect(),
+        reads: info
+            .field(203)
+            .filter(|q| !q.is_null())
+            .and_then(trivial_view)
+            .filter(|_| info.fl(201).is_empty()),
+        sql: info.fs(106),
+    }
+}
+
 impl Database {
     /// Reads a database's headers and catalog. The caller bounds the size of `bytes`
     /// ([`crate::MAX_FILE_BYTES`]).
@@ -165,46 +207,38 @@ impl Database {
             let Some(info) = entry.field(100).filter(|n| !n.is_null()) else {
                 return Err(corrupt("a catalog entry without its description"));
             };
-            let schema = info.fs(102);
             match entry.fu(99) {
-                2 => db.schemas.push(schema),
+                2 => db.schemas.push(info.fs(102)),
                 1 => {
-                    let mut stored = 0;
-                    let columns = info
-                        .field(201)
-                        .map(|list| list.fl(100))
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|c| column(c, &mut stored))
-                        .collect();
                     let pointer = entry
                         .field(101)
                         .map(|p| (p.fu(100), p.fu(101)))
                         .unwrap_or((u64::MAX, 0));
-                    db.tables.push(TableInfo {
-                        schema,
-                        name: info.fs(200),
-                        columns,
-                        rows: entry.fu(102),
-                        pointer,
-                    });
+                    db.tables.push(table_info(info, pointer, entry.fu(102)));
                 }
-                3 => db.views.push(ViewInfo {
-                    schema,
-                    name: info.fs(200),
-                    columns: info.fl(204).iter().filter_map(Node::str).collect(),
-                    reads: info
-                        .field(203)
-                        .filter(|q| !q.is_null())
-                        .and_then(trivial_view)
-                        .filter(|_| info.fl(201).is_empty()),
-                    sql: info.fs(106),
-                }),
+                3 => db.views.push(view_info(info)),
                 // indexes, sequences, types and macros: nothing to load
                 _ => {}
             }
         }
         Ok(db)
+    }
+
+    /// Applies the changes of the database's `.wal` file (the bytes of `<file>.wal`): the
+    /// transactions it committed, as DuckDB replays them when it opens the file. An entry kind
+    /// BIcraft does not apply is refused by name, never skipped, and an error leaves the
+    /// database as it was (docs/formats/duckdb.md, *Write-ahead log*).
+    pub fn replay_wal(&mut self, wal: &[u8]) -> Result<()> {
+        crate::wal::replay(self, wal, &[])
+    }
+
+    /// As [`Database::replay_wal`], with `<file>.wal.checkpoint`, the log DuckDB writes the
+    /// commits made while a checkpoint runs to (empty when there is none): after a checkpoint
+    /// DuckDB stopped in, the two are replayed as its recovery replays them, the `.wal` first,
+    /// or the `.wal.checkpoint` alone when the checkpoint had finished (docs/formats/duckdb.md,
+    /// *Write-ahead log*).
+    pub fn replay_wal_with_checkpoint(&mut self, wal: &[u8], checkpoint: &[u8]) -> Result<()> {
+        crate::wal::replay(self, wal, checkpoint)
     }
 
     pub fn header(&self) -> &Header {

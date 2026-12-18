@@ -565,7 +565,10 @@ pub(crate) fn visual_show_value_as(s: &mut Session, p: &Value) -> Result<Value, 
             x.role.eq_ignore_ascii_case(scope)
                 && match &x.field {
                     FieldRef::Column { .. } => true,
-                    FieldRef::Other { raw } => bicraft_report::query::hierarchy_level(raw).is_some(),
+                    FieldRef::Other { raw } => {
+                        bicraft_report::query::hierarchy_level(raw).is_some()
+                            || bicraft_report::query::group_ref(raw).is_some()
+                    }
                     _ => false,
                 }
         }) {
@@ -635,7 +638,10 @@ pub(crate) fn visual_show_items_no_data(s: &mut Session, p: &Value) -> Result<Va
         .ok_or("internal: visual index out of range")?;
     let grouping = |f: &FieldRef| match f {
         FieldRef::Column { .. } => true,
-        FieldRef::Other { raw } => bicraft_report::query::hierarchy_level(raw).is_some(),
+        FieldRef::Other { raw } => {
+            bicraft_report::query::hierarchy_level(raw).is_some()
+                || bicraft_report::query::group_ref(raw).is_some()
+        }
         _ => false,
     };
     let Some(spelled) = v

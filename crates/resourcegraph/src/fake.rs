@@ -19,6 +19,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+pub mod cost;
+
 /// A misbehaving answer, for the bounds of the client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hostile {

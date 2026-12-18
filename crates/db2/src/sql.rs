@@ -82,6 +82,7 @@ fn literal(flavor: Flavor, v: &Literal) -> Result<String, String> {
         (Flavor::Db2, Literal::Logical(b)) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         (Flavor::Informix, Literal::Logical(b)) => if *b { "'t'" } else { "'f'" }.to_string(),
         (_, Literal::Int(n)) => n.to_string(),
+        (_, Literal::DateTime { .. }) => return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into()),
         (_, Literal::Text(t)) => text_literal(t)?,
         (_, Literal::Date { year, month, day }) => {
             if !(1..=9999).contains(year) {
@@ -496,6 +497,8 @@ mod tests {
                     left: "ID".into(),
                     right: "CID".into(),
                     alias: "bicraft_join0_key0".into(),
+                    collation: None,
+                    upper: None,
                 }],
                 columns: vec![("NAME".into(), "CNAME".into())],
             }],

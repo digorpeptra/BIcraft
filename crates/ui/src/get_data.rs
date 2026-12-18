@@ -65,7 +65,7 @@
 //! Azure HDInsight (HDFS) (the cluster's storage account, an optional container, an account key
 //! or anonymous access) `{kind: azurestorage, account, container?, service: hdinsight}`.
 //! Dataverse (G21) takes the environment's domain alone and signs in with Microsoft Entra ID only
-//! (the environment's sign-in, run from the command palette or Data source settings): Connect runs
+//! (the environment's sign-in, run from the entry, the command palette or Data source settings): Connect runs
 //! `source.navigate {kind: dataverse, server}` (`CommonDataService.Database`, the SQL Server
 //! connector over the environment's TDS endpoint), with no token field.
 //! Azure Cosmos DB (G21) takes the account's URL, an optional database and the account key:
@@ -105,7 +105,7 @@
 //! `source.credentials {kind: amazons3}` then `{kind: amazons3, url?}`); OLE DB (a connection
 //! string and an optional statement, `{kind: oledb}`, signed in as its mapped connector).
 //!
-//! Nine entries follow them (G21, G58; [`ServiceForm`]): SQL database in Fabric (a workspace id
+//! Ten entries follow them (G21, G58; [`ServiceForm`]): SQL database in Fabric (a workspace id
 //! and a SQL database id, `{kind: fabric_sql}`) and Fabric SQL analytics endpoint (a workspace
 //! id, an item's name and type, `{kind: fabric_sql_analytics}`), signed in with Microsoft Entra ID
 //! only, no credential typed; OneLake Files (a path and an optional access token, stored as the
@@ -116,16 +116,73 @@
 //! OpenSearch Project and Amazon OpenSearch Service (a server, a port, SSL, then nothing stored, a
 //! Basic credential or an AWS access key, `source.credentials {kind: opensearch, authentication}`
 //! then `{kind: opensearch | amazon_opensearch, server, port?, use_ssl}`); Elasticsearch (the
-//! cluster's URL, then nothing stored or a Basic credential, `source.credentials {kind:
-//! elasticsearch, url, authentication: basic}` then `{kind: elasticsearch, url}`); FHIR (the
+//! cluster's URL, an optional key column name, then nothing stored or a Basic credential,
+//! `source.credentials {kind: elasticsearch, url, authentication: basic}` then `{kind:
+//! elasticsearch, url, key_column?}`); FHIR (the
 //! server's base URL, an optional search query and an organizational account's access token,
 //! `source.credentials {kind: fhir, url, token}` then `{kind: fhir, url, search_query?}`; the
-//! Navigator names a previewed type's columns of nested values, to expand or remove before Load).
+//! Navigator names a previewed type's columns of nested values, to expand or remove before Load);
+//! Intune Data Warehouse (v2) (the feed URL, the days of history and an organizational account's
+//! access token, `source.credentials {kind: web, url, authentication: organizational, token}`
+//! then `{kind: intune, url, max_history_days?}`); Google BigQuery (Microsoft Entra ID), next to
+//! Google BigQuery (the billing project, the advanced options Learn lists: the audience URI, the
+//! Storage API, the connection and command timeouts, and an Entra access token,
+//! `source.credentials {kind: bigquery, server: GoogleBigQueryAad, token}` then `{kind:
+//! bigquery_entra, billing_project, audience?, use_storage_api?, connection_timeout?,
+//! command_timeout?}`).
+//!
+//! Four more follow (G21, G58): Azure Cost Management (Learn's scope choice, the scope value, the
+//! number of months and the optional start and end dates, `{kind: costmanagement, scope,
+//! scope_value, months, start_date?, end_date?}`, read with Azure Resource Graph's token);
+//! Microsoft Outlook Calendar (Learn's two advanced options, `{kind: outlook_calendar,
+//! hierarchical, column_view}`, Microsoft Graph's sign-in); AtScale cubes (the XMLA endpoint's URL,
+//! then a user name and password or an API token, `source.credentials {kind: atscale, server,
+//! authentication}` then `{kind: atscale, server}`); SQL Server Analysis Services database (the
+//! URL of msmdpump.dll, an optional database, then a user name and password, a token or anonymous
+//! access, `source.credentials {kind: analysisservices}` then `{kind: analysisservices, server,
+//! database?}`). The cube entries' Navigator lists cubes and perspectives that load only once
+//! Cube.Transform picks their columns, so their check boxes start off: a click on one lists its
+//! dimensions, hierarchies, levels and measures under it (`source.navigate {…, view}`,
+//! [`crate::cube_tree`]), and checking fields there gives the item the query of that view
+//! (`source.navigate {…, view, fields}`), previews it and ticks it for Load. Smartsheet (G58) follows them:
+//! the region (US or EU) and a pasted API access token (Desktop's OAuth sign-in is not available),
+//! `source.credentials {kind: smartsheet, token}` when one is typed, then `{kind: smartsheet,
+//! region}`. Azure Synapse Analytics workspace (G58) takes nothing but its two sign-ins
+//! (`{kind: synapse_workspace}`), Data Virtuality LDW (G58) a server, a database and a login
+//! (`source.credentials {kind: datavirtuality}`, then `{kind: datavirtuality, server, database}`,
+//! no statement). SIS-CC SDMX (G58) takes a data query URL, Learn's three display formats and an
+//! optional label language (`{kind: sdmx, url, option, language?}`): its call is the table, so
+//! the answer is one item, checked and previewed at once, as Web's answer for a CSV URL is.
+//! Cognite Data Fusion (OData) (a data source identifier and an optional CDF API URL, `{kind:
+//! cognite, project, environment?}`) and Power BI datamarts (a TDS endpoint, `{kind: datamarts,
+//! server}`, its databases as the Navigator's folders) sign in with Microsoft Entra ID only.
+//!
+//! A Navigator item that holds others ([`Item::open`]: a Synapse workspace, pool or database, a
+//! Smartsheet workspace or folder) loads nothing itself: a click runs `source.navigate` with the
+//! parameters its answer gave (`navigate`, or Smartsheet's `within`) and shows that level, Up one
+//! level the one above ([`GetData::levels`]); the focus goes to the level's first item. A
+//! Smartsheet sheet listed under the root's Sheets or Reports loads under its own name.
+//!
+//! The entries that take an organizational account's token (FHIR, BigQuery (Microsoft Entra
+//! ID), Intune, OData feed, the two Fabric entries, Dataverse, Common Data Service (legacy),
+//! Business Central, Azure Data Explorer, Azure Resource Graph, Azure Cost Management, the Azure
+//! Blob, Data Lake and Table Storage entries, OneLake Files, Starburst (Microsoft Entra ID),
+//! Analysis Services, Outlook Calendar, Azure Synapse Analytics workspace, Cognite Data Fusion
+//! (OData), Power BI datamarts) share one section
+//! ([`EntraSignIn`]): Sign in with
+//! Microsoft Entra ID runs `source.sign_in` (`{kind: fhir, url}`, `{kind: bigquery, scope}`,
+//! `{kind: web | odata, url}` (Cognite's the origin of the host serving the project), `{kind:
+//! sqlserver, server}` (a datamart's endpoint too), `{kind: kusto, server}`, `{kind:
+//! resourcegraph}` (Synapse's Azure Resource Manager too), `{kind: azurestorage, account}`, `{kind:
+//! starburst, server, scope}`, `{kind: analysisservices, server}`, with the scope the engine gives
+//! each but Starburst's), opens the
+//! answer's page in the browser (or shows the device code) and follows the sign-in through
+//! `source.settings` until it ends.
 //!
 //! Opening a `.pbids` file opens the dialog on its first connection ([`open_pbids`]): the Navigator
 //! of a local file or folder, or the database or address filled in for Connect (G103).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{RichText, Ui};
 use serde_json::{Value, json};
@@ -146,6 +203,8 @@ pub const COMMANDS: &[&str] = &[
     NAVIGATE,
     LOAD,
     CREDENTIALS,
+    crate::source_settings::SIGN_IN,
+    crate::source_settings::LIST,
     "query.preview",
     "table.import",
     "table.enter_data",
@@ -154,6 +213,25 @@ pub const COMMANDS: &[&str] = &[
 const PREVIEW_ROWS: usize = 50;
 /// Most items listed.
 const MAX_LISTED: usize = 1000;
+/// While a sign-in is pending, `source.settings` is asked this often (seconds).
+const SIGN_IN_POLL_SECS: f64 = 1.0;
+/// The Fabric REST API, which lists a workspace's items, and the host every Fabric SQL endpoint
+/// signs in under (`source.sign_in {kind: sqlserver, server}`).
+const FABRIC_API_HOST: &str = "api.fabric.microsoft.com";
+const FABRIC_SQL_HOST: &str = "fabric.microsoft.com";
+/// The domain of every Azure Synapse Analytics SQL endpoint, whose one sign-in serves them all
+/// (`source.sign_in {kind: sqlserver, server}`).
+const SYNAPSE_SQL_DOMAIN: &str = "sql.azuresynapse.net";
+/// Business Central online's API, for every environment (`source.sign_in {kind: web, url}`).
+const BUSINESS_CENTRAL_API: &str = "https://api.businesscentral.dynamics.com/";
+/// Microsoft Graph, which Outlook Calendar reads (`source.sign_in {kind: odata, url}`).
+const MICROSOFT_GRAPH: &str = "https://graph.microsoft.com/";
+/// OneLake's token is the one of this Azure Storage account (`source.sign_in {kind:
+/// azurestorage, account}`).
+const ONELAKE_ACCOUNT: &str = "onelake";
+/// Cognite Data Fusion's CDF API URL when none is typed (the connector's default,
+/// docs/formats/cognite.md), signed in to by its host.
+const COGNITE_API: &str = "https://api.cognitedata.com";
 /// Longest text drawn in a preview cell (characters).
 const MAX_CELL: usize = 60;
 
@@ -196,6 +274,7 @@ pub enum Source {
     Snowflake,
     Databricks,
     BigQuery,
+    BigQueryEntra,
     GoogleSheets,
     GoogleAnalytics,
     Kusto,
@@ -232,6 +311,17 @@ pub enum Source {
     AmazonOpenSearch,
     Elasticsearch,
     Fhir,
+    Intune,
+    CostManagement,
+    OutlookCalendar,
+    AtScale,
+    AnalysisServices,
+    Smartsheet,
+    SynapseWorkspace,
+    DataVirtuality,
+    Sdmx,
+    Cognite,
+    Datamarts,
     Odbc,
     DynamicsNav,
     PythonScript,
@@ -239,7 +329,7 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Source; 76] = [
+    pub const ALL: [Source; 88] = [
         Source::Excel,
         Source::Csv,
         Source::Json,
@@ -276,6 +366,7 @@ impl Source {
         Source::Snowflake,
         Source::Databricks,
         Source::BigQuery,
+        Source::BigQueryEntra,
         Source::GoogleSheets,
         Source::GoogleAnalytics,
         Source::Kusto,
@@ -312,6 +403,17 @@ impl Source {
         Source::AmazonOpenSearch,
         Source::Elasticsearch,
         Source::Fhir,
+        Source::Intune,
+        Source::CostManagement,
+        Source::OutlookCalendar,
+        Source::AtScale,
+        Source::AnalysisServices,
+        Source::Smartsheet,
+        Source::SynapseWorkspace,
+        Source::DataVirtuality,
+        Source::Sdmx,
+        Source::Cognite,
+        Source::Datamarts,
         Source::Odbc,
         Source::DynamicsNav,
         Source::PythonScript,
@@ -343,6 +445,7 @@ impl Source {
                 | Source::AzureHorizonDb
                 | Source::Redshift
                 | Source::Vertica
+                | Source::DataVirtuality
                 | Source::ClickHouse
                 | Source::Starburst
                 | Source::Oracle
@@ -376,7 +479,7 @@ impl Source {
     }
 
     /// Whether the database runs a SQL statement typed in the gallery (the Azure PostgreSQL and
-    /// MySQL, MariaDB, Amazon Redshift, Vertica, ClickHouse, Starburst, Exasol, Spark, Impala and
+    /// MySQL, MariaDB, Amazon Redshift, Vertica, Data Virtuality, ClickHouse, Starburst, Exasol, Spark, Impala and
     /// Hive LLAP functions take none).
     fn takes_statement(self) -> bool {
         !matches!(
@@ -388,6 +491,7 @@ impl Source {
                 | Source::SingleStore
                 | Source::Redshift
                 | Source::Vertica
+                | Source::DataVirtuality
                 | Source::ClickHouse
                 | Source::Starburst
                 | Source::Exasol
@@ -466,7 +570,9 @@ impl Source {
 
     /// Whether the source is an item of Microsoft Fabric (a SQL database, a SQL analytics
     /// endpoint), a OneLake folder, an Amazon Athena DSN, a Delta Sharing server, an OpenSearch or
-    /// Elasticsearch cluster or a FHIR server (their own fields, [`ServiceForm`]).
+    /// Elasticsearch cluster, a FHIR server, Azure Cost Management, Outlook Calendar, an AtScale
+    /// or Analysis Services endpoint, Smartsheet or Azure Synapse Analytics workspaces, an SDMX data
+    /// query, a Cognite Data Fusion project or a Power BI datamart (their own fields, [`ServiceForm`]).
     fn is_service(self) -> bool {
         matches!(
             self,
@@ -479,6 +585,47 @@ impl Source {
                 | Source::AmazonOpenSearch
                 | Source::Elasticsearch
                 | Source::Fhir
+                | Source::Intune
+                | Source::BigQueryEntra
+                | Source::CostManagement
+                | Source::OutlookCalendar
+                | Source::AtScale
+                | Source::AnalysisServices
+                | Source::Smartsheet
+                | Source::SynapseWorkspace
+                | Source::Sdmx
+                | Source::Cognite
+                | Source::Datamarts
+        )
+    }
+
+    /// Whether the entry has the Sign in with Microsoft Entra ID section ([`EntraSignIn`]): the
+    /// sources that take an organizational account's token.
+    fn entra_sign_in(self) -> bool {
+        matches!(
+            self,
+            Source::Fhir
+                | Source::BigQueryEntra
+                | Source::Intune
+                | Source::OData
+                | Source::FabricSql
+                | Source::FabricSqlAnalytics
+                | Source::Dataverse
+                | Source::DataverseLegacy
+                | Source::BusinessCentral
+                | Source::Kusto
+                | Source::ResourceGraph
+                | Source::CostManagement
+                | Source::AzureBlob
+                | Source::AzureDataLake
+                | Source::AzureTable
+                | Source::OneLake
+                | Source::StarburstEntra
+                | Source::AnalysisServices
+                | Source::OutlookCalendar
+                | Source::SynapseWorkspace
+                | Source::Cognite
+                | Source::Datamarts
         )
     }
 
@@ -537,6 +684,7 @@ impl Source {
             Source::Snowflake => "snowflake",
             Source::Databricks => "databricks",
             Source::BigQuery => "bigquery",
+            Source::BigQueryEntra => "bigquery_entra",
             Source::GoogleSheets => "googlesheets",
             Source::GoogleAnalytics => "googleanalytics",
             Source::Kusto => "kusto",
@@ -571,6 +719,17 @@ impl Source {
             Source::AmazonOpenSearch => "amazon_opensearch",
             Source::Elasticsearch => "elasticsearch",
             Source::Fhir => "fhir",
+            Source::Intune => "intune",
+            Source::CostManagement => "costmanagement",
+            Source::OutlookCalendar => "outlook_calendar",
+            Source::AtScale => "atscale",
+            Source::AnalysisServices => "analysisservices",
+            Source::Smartsheet => "smartsheet",
+            Source::SynapseWorkspace => "synapse_workspace",
+            Source::DataVirtuality => "datavirtuality",
+            Source::Sdmx => "sdmx",
+            Source::Cognite => "cognite",
+            Source::Datamarts => "datamarts",
             Source::Odbc => "odbc",
             Source::DynamicsNav => "dynamics_nav",
             Source::PythonScript => "python",
@@ -616,6 +775,7 @@ impl Source {
             Source::Snowflake => "Snowflake",
             Source::Databricks => "Databricks",
             Source::BigQuery => "Google BigQuery",
+            Source::BigQueryEntra => "Google BigQuery (Microsoft Entra ID)",
             Source::GoogleSheets => "Google Sheets",
             Source::GoogleAnalytics => "Google Analytics",
             Source::Kusto => "Azure Data Explorer (Kusto)",
@@ -658,6 +818,23 @@ impl Source {
             Source::AmazonOpenSearch => "Amazon OpenSearch Service",
             Source::Elasticsearch => "Elasticsearch",
             Source::Fhir => "FHIR",
+            Source::Intune => l.t("Intune Data Warehouse (v2)", "Entrepôt de données Intune (v2)"),
+            Source::CostManagement => "Azure Cost Management",
+            Source::OutlookCalendar => l.t("Microsoft Outlook Calendar", "Calendrier Microsoft Outlook"),
+            Source::AtScale => l.t("AtScale cubes", "Cubes AtScale"),
+            Source::AnalysisServices => l.t(
+                "SQL Server Analysis Services database",
+                "Base de données SQL Server Analysis Services",
+            ),
+            Source::Smartsheet => "Smartsheet",
+            Source::SynapseWorkspace => l.t(
+                "Azure Synapse Analytics workspace",
+                "Espace de travail Azure Synapse Analytics",
+            ),
+            Source::DataVirtuality => "Data Virtuality LDW",
+            Source::Sdmx => "SIS-CC SDMX",
+            Source::Cognite => "Cognite Data Fusion (OData)",
+            Source::Datamarts => l.t("Power BI datamarts", "Datamarts Power BI"),
             Source::Odbc => "ODBC",
             Source::DynamicsNav => "Dynamics NAV",
             Source::PythonScript => l.t("Python script", "Script Python"),
@@ -700,8 +877,8 @@ impl Source {
                 "Les tables et vues d'un fichier de base de données SQLite (.db, .sqlite, .sqlite3, .db3), lu par BIcraft sans pilote ; colonnes typées par leurs types déclarés. La requête est la requête ODBC que Power BI Desktop exécute avec un pilote ODBC SQLite installé. Les vues autres que SELECT * FROM une table sont listées mais ne se chargent pas.",
             ),
             Source::DuckDb => l.t(
-                "The tables and views of a DuckDB database file (.duckdb, .db), schema by schema, read by BIcraft without a driver; columns typed by the file. The query is the ODBC one Power BI Desktop runs with DuckDB's ODBC driver installed. Views other than SELECT * FROM a table are listed but not loadable; columns of list, structure, map, enum, interval or UUID types are not read yet. Run CHECKPOINT in DuckDB first if the database has changes in its .wal file.",
-                "Les tables et vues d'un fichier de base de données DuckDB (.duckdb, .db), schéma par schéma, lu par BIcraft sans pilote ; colonnes typées par le fichier. La requête est la requête ODBC que Power BI Desktop exécute avec le pilote ODBC de DuckDB installé. Les vues autres que SELECT * FROM une table sont listées mais ne se chargent pas ; les colonnes de type liste, structure, table de correspondance, énumération, intervalle ou UUID ne sont pas encore lues. Exécutez d'abord CHECKPOINT dans DuckDB si la base a des modifications dans son fichier .wal.",
+                "The tables and views of a DuckDB database file (.duckdb, .db), schema by schema, read by BIcraft without a driver; columns typed by the file. The query is the ODBC one Power BI Desktop runs with DuckDB's ODBC driver installed. Views other than SELECT * FROM a table are listed but not loadable. Changes still in the database's .wal file are applied; one BIcraft does not apply (such as a column type changed with a USING expression) asks you to run CHECKPOINT in DuckDB first.",
+                "Les tables et vues d'un fichier de base de données DuckDB (.duckdb, .db), schéma par schéma, lu par BIcraft sans pilote ; colonnes typées par le fichier. La requête est la requête ODBC que Power BI Desktop exécute avec le pilote ODBC de DuckDB installé. Les vues autres que SELECT * FROM une table sont listées mais ne se chargent pas. Les modifications encore dans le fichier .wal de la base sont appliquées ; une modification que BIcraft n'applique pas (comme un changement de type de colonne avec une expression USING) demande d'exécuter d'abord CHECKPOINT dans DuckDB.",
             ),
             Source::Folder => l.t(
                 "The list of a folder's files, and its CSV files appended into one table.",
@@ -820,12 +997,12 @@ impl Source {
                 "Des rapports sur les propriétés Google Analytics 4 qu'un jeton d'accès OAuth peut lire (analytics.readonly), par l'API Analytics Data de Google. Connectez-vous sans propriété pour lister les propriétés des comptes ; saisissez l'identifiant d'une propriété pour lister ses dimensions et mesures ; ajoutez leurs noms d'API (séparés par des virgules) pour charger un rapport. Les propriétés Universal Analytics ne sont pas prises en charge. Le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
             ),
             Source::Kusto => l.t(
-                "The tables of each database of an Azure Data Explorer cluster, read through its REST API in KQL with a Microsoft Entra access token: the token typed here, or the cluster's sign-in (Sign in to a data source, in the command palette), which BIcraft runs and renews itself. The token is kept in memory for this session only, never in the file.",
-                "Les tables de chaque base d'un cluster Azure Data Explorer, lues par son API REST en KQL avec un jeton d'accès Microsoft Entra : le jeton saisi ici, ou la session ouverte pour le cluster (Se connecter à une source de données, dans la palette de commandes), que BIcraft ouvre et renouvelle lui-même. Le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
+                "The tables of each database of an Azure Data Explorer cluster, read through its REST API in KQL with a Microsoft Entra access token: the token typed here, or the cluster's sign-in (Sign in with Microsoft Entra ID, below), which BIcraft runs and renews itself. The token is kept in memory for this session only, never in the file.",
+                "Les tables de chaque base d'un cluster Azure Data Explorer, lues par son API REST en KQL avec un jeton d'accès Microsoft Entra : le jeton saisi ici, ou la session ouverte pour le cluster (Se connecter avec Microsoft Entra ID, ci-dessous), que BIcraft ouvre et renouvelle lui-même. Le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
             ),
             Source::Dataverse => l.t(
-                "The tables of a Dataverse environment (Power Platform), read through its read-only SQL (TDS) endpoint by the SQL Server connector. It signs in with Microsoft Entra ID only: sign in to the environment first (Sign in to a data source, in the command palette), which BIcraft runs and renews itself.",
-                "Les tables d'un environnement Dataverse (Power Platform), lues par son point de terminaison SQL (TDS) en lecture seule, par le connecteur SQL Server. La connexion se fait uniquement avec Microsoft Entra ID : connectez-vous d'abord à l'environnement (Se connecter à une source de données, dans la palette de commandes), session que BIcraft ouvre et renouvelle lui-même.",
+                "The tables of a Dataverse environment (Power Platform), read through its read-only SQL (TDS) endpoint by the SQL Server connector. It signs in with Microsoft Entra ID only: sign in to the environment first (Sign in with Microsoft Entra ID, below), which BIcraft runs and renews itself.",
+                "Les tables d'un environnement Dataverse (Power Platform), lues par son point de terminaison SQL (TDS) en lecture seule, par le connecteur SQL Server. La connexion se fait uniquement avec Microsoft Entra ID : connectez-vous d'abord à l'environnement (Se connecter avec Microsoft Entra ID, ci-dessous), session que BIcraft ouvre et renouvelle lui-même.",
             ),
             Source::AzureBlob => l.t(
                 "The containers of an Azure Storage account and their files, read through the Blob service's REST API; with a container named, its files and its CSV files appended. A file's content is read when a query uses it.",
@@ -848,16 +1025,16 @@ impl Source {
                 "Les collections de chaque base d'un compte Azure Cosmos DB (API NoSQL), lues par son API REST avec la clé du compte. Chaque collection donne un enregistrement Document par document, à développer. La clé n'est gardée qu'en mémoire, pour cette session, jamais dans le fichier.",
             ),
             Source::ResourceGraph => l.t(
-                "The result of an Azure Resource Graph query (KQL) over the Azure resources a Microsoft Entra account can read, through Resource Graph's REST API: the token typed here, or the sign-in (Data source settings, Sign in…), which BIcraft runs and renews itself. The token is kept in memory for this session only, never in the file.",
-                "Le résultat d'une requête Azure Resource Graph (KQL) sur les ressources Azure qu'un compte Microsoft Entra peut lire, par l'API REST de Resource Graph : le jeton saisi ici, ou la session ouverte (Paramètres de source de données, Se connecter…), que BIcraft ouvre et renouvelle lui-même. Le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
+                "The result of an Azure Resource Graph query (KQL) over the Azure resources a Microsoft Entra account can read, through Resource Graph's REST API: the token typed here, or the sign-in (Sign in with Microsoft Entra ID, below), which BIcraft runs and renews itself. The token is kept in memory for this session only, never in the file.",
+                "Le résultat d'une requête Azure Resource Graph (KQL) sur les ressources Azure qu'un compte Microsoft Entra peut lire, par l'API REST de Resource Graph : le jeton saisi ici, ou la session ouverte (Se connecter avec Microsoft Entra ID, ci-dessous), que BIcraft ouvre et renouvelle lui-même. Le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
             ),
             Source::DataverseLegacy => l.t(
-                "The tables of a Dataverse environment read through its Web API (OData), with a text label column added for each choice field. It signs in with Microsoft Entra ID only: sign in to the environment's URL first (Sign in to a data source, in the command palette), which BIcraft runs and renews itself.",
-                "Les tables d'un environnement Dataverse lues par son API web (OData), avec une colonne de libellé ajoutée pour chaque champ de choix. La connexion se fait uniquement avec Microsoft Entra ID : connectez-vous d'abord à l'URL de l'environnement (Se connecter à une source de données, dans la palette de commandes), session que BIcraft ouvre et renouvelle lui-même.",
+                "The tables of a Dataverse environment read through its Web API (OData), with a text label column added for each choice field. It signs in with Microsoft Entra ID only: sign in to the environment's URL first (Sign in with Microsoft Entra ID, below), which BIcraft runs and renews itself.",
+                "Les tables d'un environnement Dataverse lues par son API web (OData), avec une colonne de libellé ajoutée pour chaque champ de choix. La connexion se fait uniquement avec Microsoft Entra ID : connectez-vous d'abord à l'URL de l'environnement (Se connecter avec Microsoft Entra ID, ci-dessous), session que BIcraft ouvre et renouvelle lui-même.",
             ),
             Source::BusinessCentral => l.t(
-                "The tables of the standard API (v2.0) of each company of a Business Central online environment, read through its OData API. It signs in with Microsoft Entra ID only: sign in to https://api.businesscentral.dynamics.com/ first (Sign in to a data source, in the command palette), which BIcraft runs and renews itself.",
-                "Les tables de l'API standard (v2.0) de chaque société d'un environnement Business Central en ligne, lues par son API OData. La connexion se fait uniquement avec Microsoft Entra ID : connectez-vous d'abord à https://api.businesscentral.dynamics.com/ (Se connecter à une source de données, dans la palette de commandes), session que BIcraft ouvre et renouvelle lui-même.",
+                "The tables of the standard API (v2.0) of each company of a Business Central online environment, read through its OData API. It signs in with Microsoft Entra ID only: sign in to https://api.businesscentral.dynamics.com/ first (Sign in with Microsoft Entra ID, below), which BIcraft runs and renews itself.",
+                "Les tables de l'API standard (v2.0) de chaque société d'un environnement Business Central en ligne, lues par son API OData. La connexion se fait uniquement avec Microsoft Entra ID : connectez-vous d'abord à https://api.businesscentral.dynamics.com/ (Se connecter avec Microsoft Entra ID, ci-dessous), session que BIcraft ouvre et renouvelle lui-même.",
             ),
             Source::SalesforceObjects => l.t(
                 "The objects of a Salesforce org, read through Salesforce's REST API with typed columns: the token typed here, or the org's sign-in (Sign in to a data source, in the command palette), which BIcraft runs and renews itself. Relationship columns are not added. The token is kept in memory for this session only, never in the file.",
@@ -896,8 +1073,8 @@ impl Source {
                 "Les tables et vues d'une base IBM Netezza, par schéma. La connexion suit les réglages de chiffrement du connecteur PostgreSQL ; l'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier ; le port est 5480 sauf s'il est indiqué.",
             ),
             Source::StarburstEntra => l.t(
-                "The tables and views of each schema of each catalog of a Starburst Enterprise server secured by Microsoft Entra ID, read through Trino's HTTP client protocol with an access token for the server: the token typed here, or the server's sign-in (Data source settings, Sign in…). The token is kept in memory for this session only, never in the file; the port is 443 unless given.",
-                "Les tables et vues de chaque schéma de chaque catalogue d'un serveur Starburst Enterprise sécurisé par Microsoft Entra ID, lues par le protocole client HTTP de Trino avec un jeton d'accès pour le serveur : le jeton saisi ici, ou la session ouverte pour le serveur (Paramètres de source de données, Se connecter…). Le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier ; le port est 443 sauf s'il est indiqué.",
+                "The tables and views of each schema of each catalog of a Starburst Enterprise server secured by Microsoft Entra ID, read through Trino's HTTP client protocol with an access token for the server: the token typed here, or the server's sign-in (Sign in with Microsoft Entra ID, below). The token is kept in memory for this session only, never in the file; the port is 443 unless given.",
+                "Les tables et vues de chaque schéma de chaque catalogue d'un serveur Starburst Enterprise sécurisé par Microsoft Entra ID, lues par le protocole client HTTP de Trino avec un jeton d'accès pour le serveur : le jeton saisi ici, ou la session ouverte pour le serveur (Se connecter avec Microsoft Entra ID, ci-dessous). Le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier ; le port est 443 sauf s'il est indiqué.",
             ),
             Source::CosmosDbV2 => l.t(
                 "The containers of each database of an Azure Cosmos DB account (NoSQL API), read through its REST API with the account key: each container gives one column per property holding text, numbers or logicals in its first 1,000 documents (objects and arrays are left out). The key is kept in memory for this session only, never in the file.",
@@ -920,12 +1097,12 @@ impl Source {
                 "Les tables et vues d'une base atteinte par une chaîne de connexion OLE DB, par schéma, ou le résultat d'une instruction SQL. BIcraft ne charge aucun fournisseur OLE DB : il lit par son propre connecteur pour le fournisseur que nomme la chaîne (les fournisseurs de SQL Server, ou le fournisseur pour ODBC avec un pilote que BIcraft remplace) ; un autre fournisseur, un fichier Access ou un point de terminaison Analysis Services est refusé.",
             ),
             Source::FabricSql => l.t(
-                "The tables and views of a SQL database in a Microsoft Fabric workspace, found through the Fabric REST API and read by the SQL Server connector at the database's own SQL endpoint. It signs in with Microsoft Entra ID only: sign in to api.fabric.microsoft.com and fabric.microsoft.com first (Sign in to a data source, in the command palette).",
-                "Les tables et vues d'une base de données SQL d'un espace de travail Microsoft Fabric, trouvée par l'API REST de Fabric et lue par le connecteur SQL Server à son propre point de terminaison SQL. La connexion se fait uniquement avec Microsoft Entra ID : connectez-vous d'abord à api.fabric.microsoft.com et à fabric.microsoft.com (Se connecter à une source de données, dans la palette de commandes).",
+                "The tables and views of a SQL database in a Microsoft Fabric workspace, found through the Fabric REST API and read by the SQL Server connector at the database's own SQL endpoint. It signs in with Microsoft Entra ID only: sign in to api.fabric.microsoft.com and fabric.microsoft.com first (Sign in with Microsoft Entra ID, below).",
+                "Les tables et vues d'une base de données SQL d'un espace de travail Microsoft Fabric, trouvée par l'API REST de Fabric et lue par le connecteur SQL Server à son propre point de terminaison SQL. La connexion se fait uniquement avec Microsoft Entra ID : connectez-vous d'abord à api.fabric.microsoft.com et à fabric.microsoft.com (Se connecter avec Microsoft Entra ID, ci-dessous).",
             ),
             Source::FabricSqlAnalytics => l.t(
-                "The tables and views of a lakehouse's or warehouse's SQL analytics endpoint in a Microsoft Fabric workspace, read by the SQL Server connector. It signs in with Microsoft Entra ID only: sign in to api.fabric.microsoft.com and fabric.microsoft.com first (Sign in to a data source, in the command palette).",
-                "Les tables et vues du point de terminaison d'analytique SQL d'un lakehouse ou d'un entrepôt d'un espace de travail Microsoft Fabric, lues par le connecteur SQL Server. La connexion se fait uniquement avec Microsoft Entra ID : connectez-vous d'abord à api.fabric.microsoft.com et à fabric.microsoft.com (Se connecter à une source de données, dans la palette de commandes).",
+                "The tables and views of a lakehouse's or warehouse's SQL analytics endpoint in a Microsoft Fabric workspace, read by the SQL Server connector. It signs in with Microsoft Entra ID only: sign in to api.fabric.microsoft.com and fabric.microsoft.com first (Sign in with Microsoft Entra ID, below).",
+                "Les tables et vues du point de terminaison d'analytique SQL d'un lakehouse ou d'un entrepôt d'un espace de travail Microsoft Fabric, lues par le connecteur SQL Server. La connexion se fait uniquement avec Microsoft Entra ID : connectez-vous d'abord à api.fabric.microsoft.com et à fabric.microsoft.com (Se connecter avec Microsoft Entra ID, ci-dessous).",
             ),
             Source::OneLake => l.t(
                 "The files under a OneLake folder (a Fabric workspace's item), subfolders included, and its CSV files appended, read through OneLake's Data Lake Storage endpoint with a Microsoft Entra token for Azure Storage. The token is kept in memory for this session only, never in the file.",
@@ -944,12 +1121,60 @@ impl Source {
                 "Les index d'un cluster OpenSearch, lus page par page par l'API REST de son plugin SQL. La connexion est anonyme, par nom d'utilisateur et mot de passe, ou par clé d'accès AWS ; un mot de passe ou une clé n'est envoyé qu'en HTTPS et n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
             ),
             Source::Elasticsearch => l.t(
-                "The indexes and aliases of an Elasticsearch cluster, read through its SQL REST API, page by page. It signs in anonymously or with a user name and password; a password is sent over HTTPS only and kept in memory for this session only, never in the file. Document identifiers (the column name for document identifiers) are not read.",
-                "Les index et alias d'un cluster Elasticsearch, lus page par page par son API REST SQL. La connexion est anonyme ou par nom d'utilisateur et mot de passe ; un mot de passe n'est envoyé qu'en HTTPS et n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier. Les identifiants des documents (le nom de colonne des identifiants de document) ne sont pas lus.",
+                "The indexes and aliases of an Elasticsearch cluster, read through its SQL REST API, page by page. It signs in anonymously or with a user name and password; a password is sent over HTTPS only and kept in memory for this session only, never in the file. With a key column name, each document's identifier comes first in that column, read through the search API.",
+                "Les index et alias d'un cluster Elasticsearch, lus page par page par son API REST SQL. La connexion est anonyme ou par nom d'utilisateur et mot de passe ; un mot de passe n'est envoyé qu'en HTTPS et n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier. Avec un nom de colonne clé, l'identifiant de chaque document vient en premier dans cette colonne, lu par l'API de recherche.",
+            ),
+            Source::BigQueryEntra => l.t(
+                "The tables and views of each dataset of the Google Cloud projects a Microsoft Entra account can read, through BigQuery's REST API. The Entra access token (typed here, or the sign-in) is exchanged for a Google token at Google's Security Token Service, through a Google workforce pool that trusts your Entra application. Queries run and are billed in the billing project. Tokens are kept in memory for this session only, never in the file.",
+                "Les tables et vues de chaque jeu de données des projets Google Cloud qu'un compte Microsoft Entra peut lire, par l'API REST de BigQuery. Le jeton d'accès Entra (saisi ici, ou la connexion) est échangé contre un jeton Google auprès du Security Token Service de Google, par un pool d'identités de personnel Google qui fait confiance à votre application Entra. Les requêtes s'exécutent et sont facturées dans le projet de facturation. Les jetons ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier.",
             ),
             Source::Fhir => l.t(
-                "The resource types a FHIR server searches (HL7 FHIR R4, JSON), or the one a search query names, each read page by page through its RESTful API, one row per resource. It signs in anonymously or with an organizational account's access token, kept in memory for this session only, never in the file. A column of the model cannot hold records, lists or nested tables: the Navigator names such columns, to expand or remove with Transform data before loading.",
-                "Les types de ressources que cherche un serveur FHIR (HL7 FHIR R4, JSON), ou celui que nomme une requête de recherche, chacun lu page par page par son API RESTful, une ligne par ressource. La connexion est anonyme ou par le jeton d'accès d'un compte professionnel, gardé en mémoire pour cette session seulement, jamais dans le fichier. Une colonne du modèle ne peut pas contenir d'enregistrements, de listes ou de tables imbriquées : le Navigateur nomme ces colonnes, à développer ou supprimer avec Transformer les données avant le chargement.",
+                "The resource types a FHIR server searches (HL7 FHIR R4, JSON), or the one a search query names, each read page by page through its RESTful API, one row per resource. It signs in anonymously or with an organizational account (an access token typed here, or the sign-in), kept in memory for this session only, never in the file. A column of the model cannot hold records, lists or nested tables: the Navigator names such columns, to expand or remove with Transform data before loading.",
+                "Les types de ressources que cherche un serveur FHIR (HL7 FHIR R4, JSON), ou celui que nomme une requête de recherche, chacun lu page par page par son API RESTful, une ligne par ressource. La connexion est anonyme ou par un compte professionnel (un jeton d'accès saisi ici, ou la connexion), gardé en mémoire pour cette session seulement, jamais dans le fichier. Une colonne du modèle ne peut pas contenir d'enregistrements, de listes ou de tables imbriquées : le Navigateur nomme ces colonnes, à développer ou supprimer avec Transformer les données avant le chargement.",
+            ),
+            Source::Intune => l.t(
+                "The entity collections of the Intune Data Warehouse, read through its OData feed page by page. It signs in with an organizational account (Microsoft Entra ID) only: an access token typed here, kept in memory for this session only, never in the file, or the sign-in to the feed's URL. Filters on DateKey or RowLastModifiedDateTimeUTC, the only ones the warehouse accepts, are sent to it; BIcraft applies other filters, and sorts, once the rows are read.",
+                "Les collections d'entités de l'entrepôt de données Intune, lues page par page par son flux OData. La connexion se fait uniquement avec un compte professionnel (Microsoft Entra ID) : un jeton d'accès saisi ici, gardé en mémoire pour cette session seulement, jamais dans le fichier, ou la session ouverte pour l'URL du flux. Les filtres sur DateKey ou RowLastModifiedDateTimeUTC, les seuls que l'entrepôt accepte, lui sont transmis ; BIcraft applique les autres filtres, et les tris, une fois les lignes lues.",
+            ),
+            Source::CostManagement => l.t(
+                "The cost tables of an Azure billing scope (an enrollment, a billing account or a billing profile), read through the Consumption REST API with a Microsoft Entra token for Azure Resource Manager, the one Azure Resource Graph uses: the sign-in below, which BIcraft runs and renews itself. The tables are listed without reading them; Usage details, Price sheets and the Billing Profile Id scope are not supported.",
+                "Les tables de coûts d'une étendue de facturation Azure (une inscription, un compte de facturation ou un profil de facturation), lues par l'API REST Consumption avec un jeton Microsoft Entra pour Azure Resource Manager, celui qu'utilise Azure Resource Graph : la connexion ci-dessous, que BIcraft ouvre et renouvelle lui-même. Les tables sont listées sans être lues ; les détails d'utilisation, les grilles tarifaires et l'étendue ID du profil de facturation ne sont pas pris en charge.",
+            ),
+            Source::OutlookCalendar => l.t(
+                "The signed-in user's calendars and their events, read through Microsoft Graph's REST API page by page. It signs in with Microsoft Entra ID only (the sign-in below, to https://graph.microsoft.com/), kept in memory for this session only, never in the file. The Basic columns are BIcraft's choice: Microsoft does not list them.",
+                "Les calendriers de l'utilisateur connecté et leurs événements, lus page par page par l'API REST de Microsoft Graph. La connexion se fait uniquement avec Microsoft Entra ID (la connexion ci-dessous, à https://graph.microsoft.com/), gardée en mémoire pour cette session seulement, jamais dans le fichier. Les colonnes de base sont un choix de BIcraft : Microsoft ne les liste pas.",
+            ),
+            Source::AtScale => l.t(
+                "The cubes and perspectives of each catalog (project) of an AtScale XMLA endpoint, through the Analysis Services client. A cube loads once its dimensions and measures are chosen (Cube.Transform, in Transform data); the Navigator lists them but does not load them as they are. A user name and password or an API token is sent over HTTPS only and kept in memory for this session only, never in the file.",
+                "Les cubes et perspectives de chaque catalogue (projet) d'un point de terminaison XMLA AtScale, par le client Analysis Services. Un cube se charge une fois ses dimensions et mesures choisies (Cube.Transform, dans Transformer les données) ; le Navigateur les liste mais ne les charge pas tels quels. Un nom d'utilisateur et un mot de passe ou un jeton d'API n'est envoyé qu'en HTTPS et n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::AnalysisServices => l.t(
+                "The cubes and perspectives of each database of an Analysis Services server published over HTTP (the URL of msmdpump.dll), read over XML for Analysis. A cube loads once its dimensions and measures are chosen (Cube.Transform, in Transform data); the Navigator lists them but does not load them as they are. Azure Analysis Services, Power BI's XMLA endpoint, a server name and Windows sign-in are not supported. A password or token is sent over HTTPS only and kept in memory for this session only, never in the file.",
+                "Les cubes et perspectives de chaque base d'un serveur Analysis Services publié par HTTP (l'URL de msmdpump.dll), lus par XML for Analysis. Un cube se charge une fois ses dimensions et mesures choisies (Cube.Transform, dans Transformer les données) ; le Navigateur les liste mais ne les charge pas tels quels. Azure Analysis Services, le point de terminaison XMLA de Power BI, un nom de serveur et la connexion Windows ne sont pas pris en charge. Un mot de passe ou un jeton n'est envoyé qu'en HTTPS et n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::Smartsheet => l.t(
+                "The sheets and reports a Smartsheet account reaches, in the US or EU region, read through Smartsheet's REST API page by page, columns typed by their Smartsheet type. Power BI Desktop's OAuth sign-in to Smartsheet is not available: BIcraft uses an API access token you create in Smartsheet and paste here, kept in memory for this session only, never in the file.",
+                "Les feuilles et rapports qu'un compte Smartsheet atteint, dans la région US ou EU, lus page par page par l'API REST de Smartsheet, les colonnes typées par leur type Smartsheet. La connexion OAuth de Power BI Desktop à Smartsheet n'est pas disponible : BIcraft utilise un jeton d'accès à l'API que vous créez dans Smartsheet et collez ici, gardé en mémoire pour cette session seulement, jamais dans le fichier.",
+            ),
+            Source::SynapseWorkspace => l.t(
+                "The Azure Synapse Analytics workspaces your organizational account reaches in every subscription, listed by Azure Resource Manager: open a workspace, then its serverless pool (Built-in) or a dedicated SQL pool, then a database, to load its tables and views, read over TDS. A paused pool cannot be opened. Microsoft Entra ID only: one sign-in for Azure Resource Manager, one for the SQL pools under sql.azuresynapse.net; tokens are kept in memory for this session only, never in the file.",
+                "Les espaces de travail Azure Synapse Analytics que votre compte professionnel atteint dans chaque abonnement, listés par Azure Resource Manager : ouvrez un espace de travail, puis son pool serverless (Built-in) ou un pool SQL dédié, puis une base de données, pour charger ses tables et vues, lues par TDS. Un pool en pause ne s'ouvre pas. Microsoft Entra ID seulement : une connexion pour Azure Resource Manager, une pour les pools SQL sous sql.azuresynapse.net ; les jetons ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::DataVirtuality => l.t(
+                "The tables and views of each schema of a Data Virtuality virtual database, through the PostgreSQL connector's client in its Data Virtuality mode. The connection is encrypted unless BICRAFT_POSTGRESQL_ENCRYPT says otherwise; the user name and password are kept in memory for this session only, never in the file; the port is 35433 unless given.",
+                "Les tables et vues de chaque schéma d'une base virtuelle Data Virtuality, par le client du connecteur PostgreSQL dans son mode Data Virtuality. La connexion est chiffrée sauf si BICRAFT_POSTGRESQL_ENCRYPT dit autre chose ; le nom d'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier ; le port est 35433 sauf s'il est indiqué.",
+            ),
+            Source::Sdmx => l.t(
+                "The observations of an SDMX data query, read as SDMX-CSV from the web service its URL names: one table, so no Navigator. Codes, labels or both, as the display format says; the labels in the language preference given, when the service has them. Anonymous access only; an SDMX-ML or SDMX-JSON answer is not read.",
+                "Les observations d'une requête de données SDMX, lues en SDMX-CSV auprès du service web que nomme son URL : une seule table, donc pas de navigateur. Les codes, les libellés ou les deux, comme le dit le format d'affichage ; les libellés dans la langue de préférence indiquée, quand le service les a. Accès anonyme seulement ; une réponse SDMX-ML ou SDMX-JSON n'est pas lue.",
+            ),
+            Source::Cognite => l.t(
+                "The tables of a Cognite Data Fusion project's OData service (assets, time series, events…) or of a data model's, read through the OData connector. Microsoft Entra ID only: the sign-in below; the token is kept in memory for this session only, never in the file. Cognite retires this connector on 2026-12-31: it serves existing reports, and custom OData queries are not supported.",
+                "Les tables du service OData d'un projet Cognite Data Fusion (ressources, séries temporelles, événements…) ou d'un modèle de données, lues par le connecteur OData. Microsoft Entra ID seulement : la connexion ci-dessous ; le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier. Cognite retire ce connecteur le 31 décembre 2026 : il sert les rapports existants, et les requêtes OData personnalisées ne sont pas prises en charge.",
+            ),
+            Source::Datamarts => l.t(
+                "The tables and views of a Power BI datamart, read over TDS from its endpoint: the endpoint's databases, then each one's tables. Microsoft Entra ID only: the sign-in below, for this endpoint; the token is kept in memory for this session only, never in the file. The tables are imported (no DirectQuery); without a server, the account's datamarts are not listed.",
+                "Les tables et vues d'un datamart Power BI, lues par TDS à son point de terminaison : les bases de données du point de terminaison, puis les tables de chacune. Microsoft Entra ID seulement : la connexion ci-dessous, pour ce point de terminaison ; le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier. Les tables sont importées (pas de DirectQuery) ; sans serveur, les datamarts du compte ne sont pas listés.",
             ),
             Source::Odbc => l.t(
                 "The tables and views of a database reached by an ODBC connection string, or the result of a SQL statement. BIcraft loads no ODBC driver: it reads through its own connector for the driver the string names (SQL Server, PostgreSQL, MySQL, MariaDB, Snowflake, ClickHouse, Databricks, Spark, Db2); a DSN or another driver is refused.",
@@ -999,6 +1224,7 @@ impl Source {
             Source::Snowflake
             | Source::Databricks
             | Source::BigQuery
+            | Source::BigQueryEntra
             | Source::GoogleSheets
             | Source::GoogleAnalytics
             | Source::Kusto
@@ -1032,7 +1258,18 @@ impl Source {
             | Source::OpenSearch
             | Source::AmazonOpenSearch
             | Source::Elasticsearch
-            | Source::Fhir => Icon::Server,
+            | Source::Fhir
+            | Source::Intune
+            | Source::CostManagement
+            | Source::AtScale
+            | Source::AnalysisServices
+            | Source::Smartsheet
+            | Source::SynapseWorkspace
+            | Source::Cognite
+            | Source::Datamarts
+            | Source::DataVirtuality => Icon::Server,
+            Source::Sdmx => Icon::Language,
+            Source::OutlookCalendar => Icon::Calendar,
             Source::OneLake => Icon::Folder,
             Source::Odbc | Source::DynamicsNav => Icon::Server,
             Source::PythonScript | Source::RScript => Icon::Edit,
@@ -1085,6 +1322,7 @@ impl Source {
             | Source::Snowflake
             | Source::Databricks
             | Source::BigQuery
+            | Source::BigQueryEntra
             | Source::GoogleSheets
             | Source::GoogleAnalytics
             | Source::Kusto
@@ -1124,7 +1362,18 @@ impl Source {
             | Source::OpenSearch
             | Source::AmazonOpenSearch
             | Source::Elasticsearch
-            | Source::Fhir => None,
+            | Source::Fhir
+            | Source::Intune
+            | Source::CostManagement
+            | Source::OutlookCalendar
+            | Source::AtScale
+            | Source::AnalysisServices
+            | Source::Smartsheet
+            | Source::SynapseWorkspace
+            | Source::Sdmx
+            | Source::Cognite
+            | Source::Datamarts
+            | Source::DataVirtuality => None,
         }
     }
 }
@@ -1137,6 +1386,11 @@ pub struct Item {
     pub m: String,
     pub hidden: bool,
     pub error: Option<String>,
+    /// A cube Navigator's item: the names reaching its view (`source.navigate`'s `view`).
+    pub view: Option<Value>,
+    /// A container (a Synapse workspace, pool or database, a Smartsheet workspace or folder): the
+    /// `source.navigate` parameters that list what it holds. It loads nothing itself.
+    pub open: Option<Value>,
 }
 
 /// A preview read once.
@@ -1161,6 +1415,13 @@ pub struct Nav {
     pub connectors: Vec<String>,
     /// The open folders of a hierarchical source's tree, by path ([`crate::nav_tree`]).
     pub expanded: BTreeSet<Vec<String>>,
+    /// The `source.navigate` parameters of a cube Navigator (`kind`, `server`, `database`), which
+    /// a cube item's fields are asked with; `null` for the other sources.
+    pub cube_source: Value,
+    /// The fields of the cube items opened, by item.
+    pub cubes: BTreeMap<usize, crate::cube_tree::Cube>,
+    /// A level was just opened (or left): the keyboard focus goes to its first item.
+    pub focus_first: bool,
 }
 
 /// A password typed in the dialog: never printed, emptied once sent.
@@ -1364,9 +1625,43 @@ impl SearchAuth {
     }
 }
 
+/// How an Analysis Services or AtScale endpoint signs in (`source.credentials {kind:
+/// analysisservices | atscale, authentication}`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CubeAuth {
+    /// A user name and a password (HTTP Basic); no user typed: nothing stored.
+    #[default]
+    Basic,
+    /// An access token (AtScale: an API token); none typed: nothing stored.
+    Token,
+    /// Anonymous access (Analysis Services only).
+    Anonymous,
+}
+
+impl CubeAuth {
+    /// The kinds an entry offers: AtScale's endpoint takes a user name and password or an API token
+    /// (docs/formats/xmla.md, *AtScale*), Analysis Services' also anonymous access.
+    pub fn offered(source: Source) -> &'static [CubeAuth] {
+        match source {
+            Source::AtScale => &[CubeAuth::Basic, CubeAuth::Token],
+            _ => &[CubeAuth::Basic, CubeAuth::Token, CubeAuth::Anonymous],
+        }
+    }
+
+    pub fn text(self, source: Source, l: Lang) -> &'static str {
+        match self {
+            CubeAuth::Basic => l.t("User name and password", "Nom d'utilisateur et mot de passe"),
+            CubeAuth::Token if source == Source::AtScale => l.t("API token", "Jeton d'API"),
+            CubeAuth::Token => l.t("Access token", "Jeton d'accès"),
+            CubeAuth::Anonymous => l.t("Anonymous", "Anonyme"),
+        }
+    }
+}
+
 /// A SQL database in Fabric or a SQL analytics endpoint, a OneLake folder, an Amazon Athena DSN,
-/// a Delta Sharing server, an OpenSearch or Elasticsearch cluster or a FHIR server, typed in the
-/// gallery.
+/// a Delta Sharing server, an OpenSearch or Elasticsearch cluster, a FHIR server, an Azure Cost
+/// Management scope, the Outlook calendars' options, an AtScale or Analysis Services endpoint or
+/// a Smartsheet region, typed in the gallery.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServiceForm {
     /// A Fabric workspace's id.
@@ -1377,12 +1672,18 @@ pub struct ServiceForm {
     /// The SQL analytics endpoint is a warehouse's, not a lakehouse's (`artifact_type`).
     pub warehouse: bool,
     /// OneLake's path, Amazon Athena's DSN, the Delta Sharing server's URL, the OpenSearch server,
-    /// the Elasticsearch cluster's URL, the FHIR server's base URL.
+    /// the Elasticsearch cluster's URL, the FHIR server's base URL, the Intune Data Warehouse's
+    /// feed URL, Azure Cost Management's scope value, the AtScale or Analysis Services endpoint's
+    /// URL, SIS-CC SDMX's data query URL, Cognite's data source identifier, a datamart's server.
     pub location: String,
     /// One Delta Sharing share to list; empty: every share.
     pub share: String,
+    /// Elasticsearch's column of document identifiers (`keyColumnName`); empty: none read.
+    pub key_column: String,
     /// A FHIR search (`Patient?gender=female`); empty: every resource type the server searches.
     pub search_query: String,
+    /// The Intune Data Warehouse's `maxHistoryDays` (1 to 7, 14 or 30); `None`: not sent.
+    pub history_days: Option<u32>,
     /// The OpenSearch port; empty: 9200 (OpenSearch Project) or 443 (Amazon OpenSearch Service).
     pub port: String,
     /// OpenSearch over plain HTTP (`UseSSL = false`).
@@ -1391,13 +1692,128 @@ pub struct ServiceForm {
     /// OpenSearch's or Elasticsearch's Basic user; an AWS access key id (Amazon Athena,
     /// OpenSearch).
     pub user: String,
-    /// The password, the secret access key, Delta Sharing's bearer token, OneLake's or FHIR's
-    /// access token; emptied once sent.
+    /// The password, the secret access key, Delta Sharing's bearer token, OneLake's, FHIR's or
+    /// the Intune Data Warehouse's access token, an AtScale or Analysis Services endpoint's password
+    /// or token, Smartsheet's access token; emptied once sent.
     pub secret: Secret,
     /// An AWS session token (temporary credentials); emptied once sent.
     pub session_token: Secret,
     /// The AWS region an OpenSearch key signs for; empty: the one the host names.
     pub region: String,
+    /// Google BigQuery (Microsoft Entra ID)'s audience URI (`BYOID_AudienceUri`); empty: the
+    /// pool `powerquery-<tenant id>`.
+    pub audience: String,
+    /// `UseStorageApi = false` (Learn's default is true).
+    pub no_storage_api: bool,
+    /// BigQuery's connection and command timeouts, in seconds; empty: not sent.
+    pub connection_timeout: String,
+    pub command_timeout: String,
+    /// The scope of BigQuery's and Starburst's sign-in: the Entra application the Google workforce
+    /// pool or the Starburst coordinator trusts.
+    pub scope: String,
+    /// Azure Cost Management's scope is a path typed (`Manually Input Scope`), not an enrollment.
+    pub cost_manual: bool,
+    /// Azure Cost Management's number of months (0: the start and end dates).
+    pub months: String,
+    /// Azure Cost Management's start and end dates (`YYYY-MM-DD`); empty: not sent.
+    pub start_date: String,
+    pub end_date: String,
+    /// Outlook Calendar: the flat Events collection (`HierarchicalNavigation = false`).
+    pub flat: bool,
+    /// Outlook Calendar: every column (`ColumnView = "All"`), not the Basic ones.
+    pub all_columns: bool,
+    /// An Analysis Services or AtScale endpoint's credential.
+    pub cube_auth: CubeAuth,
+    /// One Analysis Services database to list; empty: every database.
+    pub database: String,
+    /// Smartsheet's region is EU (`SmartsheetGlobal.Contents("EU")`); off: US.
+    pub eu: bool,
+    /// Cognite Data Fusion's CDF API URL (`environment`); empty: the connector's default.
+    pub environment: String,
+    /// SIS-CC SDMX's display format.
+    pub display: SdmxDisplay,
+    /// SIS-CC SDMX's label language preference (`"fr-CH, fr, en"`); empty: none sent.
+    pub language: String,
+}
+
+/// SIS-CC SDMX's display format (`SDMX.Contents`' `option`, docs/formats/sdmx.md).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SdmxDisplay {
+    #[default]
+    CodesAndLabels,
+    Codes,
+    Labels,
+}
+
+impl SdmxDisplay {
+    pub const ALL: [SdmxDisplay; 3] = [
+        SdmxDisplay::CodesAndLabels,
+        SdmxDisplay::Codes,
+        SdmxDisplay::Labels,
+    ];
+
+    /// The value the call takes, one of Learn's three (written into the query as it is).
+    pub fn name(self) -> &'static str {
+        match self {
+            SdmxDisplay::CodesAndLabels => "Show codes and labels",
+            SdmxDisplay::Codes => "Show codes only",
+            SdmxDisplay::Labels => "Show labels only",
+        }
+    }
+
+    pub fn text(self, l: Lang) -> &'static str {
+        match self {
+            SdmxDisplay::CodesAndLabels => l.t("Show codes and labels", "Afficher les codes et les libellés"),
+            SdmxDisplay::Codes => l.t("Show codes only", "Afficher les codes seulement"),
+            SdmxDisplay::Labels => l.t("Show labels only", "Afficher les libellés seulement"),
+        }
+    }
+}
+
+/// The Microsoft Entra sign-in of the entries that take an organizational account's token
+/// ([`Source::entra_sign_in`]): the form, then where the sign-in stands (never a token).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntraSignIn {
+    /// The flow, the application registered in the tenant, the tenant, the authority, remember
+    /// (Data source settings' Sign in… form; `row` unused).
+    pub form: crate::source_settings::SignInForm,
+    /// `source.sign_in`'s (kind, source), the row `source.settings` lists it in.
+    pub key: Option<(String, String)>,
+    pub state: Option<crate::source_settings::SignInRow>,
+    /// The sign-in page to open in the system browser at the next frame, and the last opened.
+    pub open_url: Option<String>,
+    pub opened: Option<String>,
+    /// The Fabric entries sign in to fabric.microsoft.com, which reads the items, rather than to
+    /// api.fabric.microsoft.com, which lists them; the Synapse workspace entry to the SQL pools
+    /// under sql.azuresynapse.net rather than to Azure Resource Manager, which lists them.
+    pub fabric_sql: bool,
+    /// A `source.sign_in` or `source.settings` of the sign-in is running.
+    pub busy: bool,
+    /// When `source.settings` was last asked (`egui` time).
+    pub polled_at: f64,
+}
+
+impl Default for EntraSignIn {
+    fn default() -> Self {
+        Self {
+            form: crate::source_settings::SignInForm {
+                row: 0,
+                device: false,
+                client_id: String::new(),
+                tenant: String::new(),
+                authority: String::new(),
+                redirect_port: String::new(),
+                remember: true,
+            },
+            key: None,
+            state: None,
+            open_url: None,
+            opened: None,
+            fabric_sql: false,
+            busy: false,
+            polled_at: 0.0,
+        }
+    }
 }
 
 /// How a web source authenticates (`source.credentials {kind: web, authentication}`).
@@ -1532,7 +1948,14 @@ pub struct GetData {
     /// A Fabric item, a OneLake folder, an Amazon Athena DSN, a Delta Sharing server or an
     /// OpenSearch cluster.
     pub service: ServiceForm,
+    /// The sign-in of the entries that take an organizational account's token.
+    pub sign_in: EntraSignIn,
     pub nav: Option<Nav>,
+    /// The levels of a Navigator that opens containers ([`Item::open`]): each the path shown and
+    /// the `source.navigate` parameters that list it, the source's own first, the one shown last.
+    pub levels: Vec<(String, Value)>,
+    /// The levels to keep once the `source.navigate` running answers (none on an error).
+    pub next_levels: Option<Vec<(String, Value)>>,
     /// A command of the dialog is running.
     pub busy: bool,
     pub problem: Option<String>,
@@ -1547,11 +1970,18 @@ pub enum Step {
     Credentials(u64),
     Navigate(u64),
     Preview(u64, usize),
+    /// A cube item's fields and query (`source.navigate {view, fields}`): the item, the request's
+    /// [`crate::cube_tree::Cube::seq`].
+    Fields(u64, usize, u64),
     Load(u64),
     /// Edit data's read of the table (`crate::enter_data`).
     Read(u64),
     /// The grid's Load (`crate::enter_data`).
     Enter(u64),
+    /// `source.sign_in`'s answer: the page to open, the sign-in's state.
+    SignIn,
+    /// `source.settings`' answer while a sign-in is pending: its state.
+    SignInStatus,
 }
 
 /// Opens the gallery.
@@ -1571,7 +2001,10 @@ fn open_on(app: &mut App, source: Source) {
         auth: WebAuth::default(),
         other: OtherForm::default(),
         service: ServiceForm::default(),
+        sign_in: EntraSignIn::default(),
         nav: None,
+        levels: Vec::new(),
+        next_levels: None,
         busy: false,
         problem: None,
         generation: 0,
@@ -1638,10 +2071,46 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
         crate::enter_data::answer(app, step, r);
         return;
     }
+    let l = app.lang;
     let Some(d) = app.cmd.get_data.as_mut() else {
         return;
     };
     match step {
+        Step::SignIn => {
+            d.sign_in.busy = false;
+            match r {
+                Ok(v) => {
+                    d.sign_in.key = Some((s(&v, "kind"), s(&v, "source")));
+                    d.sign_in.state = Some(sign_in_row(&v));
+                    if let Some(u) = v.get("authorize_url").and_then(Value::as_str) {
+                        d.sign_in.open_url = Some(u.to_string());
+                        d.sign_in.opened = Some(u.to_string());
+                    }
+                }
+                Err(e) => {
+                    d.sign_in.state = None;
+                    d.problem = Some(clip(&e, 600));
+                }
+            }
+        }
+        Step::SignInStatus => {
+            d.sign_in.busy = false;
+            let Ok(v) = r else { return };
+            let Some((kind, source)) = d.sign_in.key.clone() else {
+                return;
+            };
+            let found = v
+                .get("sources")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|x| s(x, "kind") == kind && (s(x, "key") == source || s(x, "source") == source))
+                .and_then(|x| x.get("sign_in"))
+                .filter(|x| x.is_object());
+            if let Some(si) = found {
+                d.sign_in.state = Some(sign_in_row(si));
+            }
+        }
         Step::Credentials(g) if g == d.generation => match r {
             Ok(_) => navigate(app),
             Err(e) => {
@@ -1658,6 +2127,15 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                     d.problem = None;
                 }
                 Ok(v) => {
+                    // a container opens as the next level: a Synapse entry's own parameters, a
+                    // Smartsheet workspace's or folder's ids under the region
+                    let open = |i: &Value| match i.get("navigate") {
+                        Some(p) if p.is_object() => Some(p.clone()),
+                        _ => i
+                            .get("within")
+                            .filter(|w| w.is_array())
+                            .map(|w| json!({"kind": s(&v, "kind"), "region": s(&v, "region"), "within": w})),
+                    };
                     let items: Vec<Item> = v
                         .get("items")
                         .and_then(Value::as_array)
@@ -1670,10 +2148,25 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                             m: s(i, "m"),
                             hidden: i.get("hidden").and_then(Value::as_bool).unwrap_or(false),
                             error: i.get("error").and_then(Value::as_str).map(str::to_string),
+                            view: i.get("view").filter(|v| v.is_object()).cloned(),
+                            open: open(i),
                         })
                         .collect();
+                    // a cube Navigator: what its items' fields are asked with
+                    let cube_source = if items.iter().any(|i| i.view.is_some()) {
+                        let mut p = json!({"kind": s(&v, "kind"), "server": s(&v, "server")});
+                        if !s(&v, "database").is_empty() {
+                            p["database"] = json!(s(&v, "database"));
+                        }
+                        p
+                    } else {
+                        Value::Null
+                    };
                     // a source of one item comes checked and shown, as Desktop's text files
-                    let one = items.len() == 1 && items.first().is_some_and(|i| i.error.is_none());
+                    let one = items.len() == 1
+                        && items
+                            .first()
+                            .is_some_and(|i| i.error.is_none() && i.open.is_none());
                     // the source of a .pbids file: its gallery entry shows
                     if v.get("pbids").is_some()
                         && let Some(src) = Source::ALL.into_iter().find(|x| x.kind() == s(&v, "kind"))
@@ -1696,7 +2189,24 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         _ if v.get("workspace").is_some() => {
                             format!("{} › {}", s(&v, "workspace"), s(&v, "database"))
                         }
+                        // Synapse.Contents()'s workspaces
+                        _ if s(&v, "kind") == "synapse_workspace" => {
+                            Source::SynapseWorkspace.text(l).to_string()
+                        }
+                        // a Cognite project's (or data model's) service
+                        _ if s(&v, "kind") == "cognite" => s(&v, "project"),
                         _ => s(&v, "path"),
+                    };
+                    // a level opened from a container (or left for the one above): the path that
+                    // reached it, and the focus on its first item
+                    let mut focus_first = false;
+                    if let Some(levels) = d.next_levels.take() {
+                        focus_first = levels.len() > 1 || d.levels.len() > 1;
+                        d.levels = levels;
+                    }
+                    let path = match d.levels.last() {
+                        Some((shown, _)) if d.levels.len() > 1 => shown.clone(),
+                        _ => path,
                     };
                     let connectors = v
                         .get("allow_connectors")
@@ -1716,13 +2226,19 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         preview: None,
                         search: String::new(),
                         expanded: BTreeSet::new(),
+                        cube_source,
+                        cubes: BTreeMap::new(),
+                        focus_first,
                     });
                     d.problem = None;
                     if one {
                         select(app, 0);
                     }
                 }
-                Err(e) => d.problem = Some(clip(&e, 600)),
+                Err(e) => {
+                    d.next_levels = None;
+                    d.problem = Some(clip(&e, 600));
+                }
             }
         }
         Step::Preview(g, i) if g == d.generation => {
@@ -1730,6 +2246,41 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 && n.selected == Some(i)
             {
                 n.preview = Some(r.map(|v| preview_of(&v, PREVIEW_ROWS)));
+            }
+        }
+        Step::Fields(g, i, seq) if g == d.generation => {
+            let Some(n) = d.nav.as_mut() else { return };
+            let Some(c) = n.cubes.get_mut(&i).filter(|c| c.seq == seq) else {
+                return;
+            };
+            match r {
+                Ok(v) => {
+                    c.fields = Some(Ok(crate::cube_tree::Fields::of(&v)));
+                    let error = v.get("error").and_then(Value::as_str).map(str::to_string);
+                    let loadable = error.is_none();
+                    if let Some(it) = n.items.get_mut(i) {
+                        it.m = s(&v, "m");
+                        it.error = error;
+                    }
+                    // a view of chosen fields is ticked for Load and previewed; none: not loadable
+                    if loadable {
+                        n.checked.insert(i);
+                    } else {
+                        n.checked.remove(&i);
+                    }
+                    if n.selected == Some(i) {
+                        select(app, i);
+                    }
+                }
+                Err(e) => {
+                    let e = clip(&e, 600);
+                    if c.fields.is_none() {
+                        c.fields = Some(Err(e.clone()));
+                    }
+                    if n.selected == Some(i) {
+                        n.preview = Some(Err(e));
+                    }
+                }
             }
         }
         Step::Load(g) if g == d.generation => {
@@ -1741,6 +2292,217 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
         }
         _ => {}
     }
+}
+
+/// A sign-in as `source.sign_in` or `source.settings` gives it (never a token).
+fn sign_in_row(v: &Value) -> crate::source_settings::SignInRow {
+    let opt = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    crate::source_settings::SignInRow {
+        state: s(v, "state"),
+        account: opt("account"),
+        user_code: opt("user_code"),
+        verification_uri: opt("verification_uri"),
+        error: opt("error"),
+    }
+}
+
+/// Sign in with Microsoft Entra ID: `source.sign_in {kind: fhir, url}` for the FHIR server typed,
+/// `{kind: bigquery, scope}` for Google BigQuery (Microsoft Entra ID), `{kind: web | odata, url}`
+/// for the Intune feed, the OData feed, the Common Data Service environment, Business
+/// Central's API and Microsoft Graph (Outlook Calendar), `{kind: sqlserver, server}` for a
+/// Dataverse environment and Fabric's two hosts, `{kind: kusto, server}` for the cluster typed,
+/// `{kind: resourcegraph}` for Azure Resource Graph and Azure Cost Management, `{kind:
+/// azurestorage, account}` for the storage account typed and OneLake's, `{kind: starburst,
+/// server, scope}` for a Starburst server secured by Entra ID and `{kind: analysisservices,
+/// server}` for the endpoint typed (each with the scope the engine gives it, but Starburst's,
+/// which has none), with the form's settings (the empty ones left to the environment).
+fn sign_in(app: &mut App) {
+    let l = app.lang;
+    let Some(d) = app.cmd.get_data.as_mut() else {
+        return;
+    };
+    let f = &d.service;
+    let location = f.location.trim();
+    let lower = location.to_ascii_lowercase();
+    let mut p = match d.source {
+        Source::Fhir if lower.starts_with("http://") || lower.starts_with("https://") => {
+            json!({"kind": "fhir", "url": location})
+        }
+        Source::Fhir => {
+            d.problem = Some(
+                l.t(
+                    "Type the FHIR server's base URL, which starts with http:// or https://.",
+                    "Saisissez l'URL de base du serveur FHIR, qui commence par http:// ou https://.",
+                )
+                .into(),
+            );
+            return;
+        }
+        Source::BigQueryEntra if !f.scope.trim().is_empty() => {
+            json!({"kind": "bigquery", "scope": f.scope.trim()})
+        }
+        Source::BigQueryEntra => {
+            d.problem = Some(
+                l.t(
+                    "Type the scope of the Microsoft Entra application your Google workforce pool trusts.",
+                    "Saisissez l'étendue de l'application Microsoft Entra à laquelle votre pool d'identités de personnel Google fait confiance.",
+                )
+                .into(),
+            );
+            return;
+        }
+        Source::Intune | Source::OData | Source::DataverseLegacy => {
+            let url = match d.source {
+                Source::OData => d.url.trim(),
+                Source::DataverseLegacy => d.cloud.server.trim(),
+                _ => location,
+            };
+            let lower = url.to_ascii_lowercase();
+            if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                d.problem = Some(
+                    l.t(
+                        "Type an address that starts with http:// or https://.",
+                        "Saisissez une adresse qui commence par http:// ou https://.",
+                    )
+                    .into(),
+                );
+                return;
+            }
+            let kind = if d.source == Source::OData { "odata" } else { "web" };
+            json!({"kind": kind, "url": url})
+        }
+        Source::BusinessCentral => json!({"kind": "web", "url": BUSINESS_CENTRAL_API}),
+        Source::Dataverse if !d.cloud.server.trim().is_empty() => {
+            json!({"kind": "sqlserver", "server": d.cloud.server.trim()})
+        }
+        Source::FabricSql | Source::FabricSqlAnalytics => {
+            let server = if d.sign_in.fabric_sql {
+                FABRIC_SQL_HOST
+            } else {
+                FABRIC_API_HOST
+            };
+            json!({"kind": "sqlserver", "server": server})
+        }
+        Source::Kusto if !d.cloud.server.trim().is_empty() => {
+            json!({"kind": "kusto", "server": d.cloud.server.trim()})
+        }
+        // one sign-in to Azure Resource Manager, which both read with
+        Source::ResourceGraph | Source::CostManagement => json!({"kind": "resourcegraph"}),
+        Source::AzureBlob | Source::AzureDataLake | Source::AzureTable
+            if !d.storage.account.trim().is_empty() =>
+        {
+            json!({"kind": "azurestorage", "account": d.storage.account.trim()})
+        }
+        Source::OneLake => json!({"kind": "azurestorage", "account": ONELAKE_ACCOUNT}),
+        Source::StarburstEntra if !d.sql.server.trim().is_empty() && !f.scope.trim().is_empty() => {
+            json!({"kind": "starburst", "server": d.sql.server.trim(), "scope": f.scope.trim()})
+        }
+        Source::StarburstEntra => {
+            d.problem = Some(
+                l.t(
+                    "Type the server and the scope of the coordinator's Microsoft Entra application.",
+                    "Saisissez le serveur et l'étendue de l'application Microsoft Entra du coordinateur.",
+                )
+                .into(),
+            );
+            return;
+        }
+        Source::AnalysisServices if lower.starts_with("http://") || lower.starts_with("https://") => {
+            json!({"kind": "analysisservices", "server": location})
+        }
+        Source::AnalysisServices => {
+            d.problem = Some(
+                l.t(
+                    "Type the URL of the server's msmdpump.dll, which starts with https://.",
+                    "Saisissez l'URL du fichier msmdpump.dll du serveur, qui commence par https://.",
+                )
+                .into(),
+            );
+            return;
+        }
+        Source::OutlookCalendar => json!({"kind": "odata", "url": MICROSOFT_GRAPH}),
+        // Azure Resource Manager lists the workspaces and pools; one sign-in under
+        // sql.azuresynapse.net serves every workspace's SQL endpoints
+        Source::SynapseWorkspace if d.sign_in.fabric_sql => {
+            json!({"kind": "sqlserver", "server": SYNAPSE_SQL_DOMAIN})
+        }
+        Source::SynapseWorkspace => json!({"kind": "resourcegraph"}),
+        // the host that serves the project's OData service: a data model URL typed as the
+        // identifier, else the CDF API URL, else the connector's default; one sign-in per host
+        Source::Cognite => {
+            let environment = f.environment.trim();
+            let url = if lower.starts_with("http://") || lower.starts_with("https://") {
+                location
+            } else if environment.is_empty() {
+                COGNITE_API
+            } else {
+                environment
+            };
+            let lower = url.to_ascii_lowercase();
+            let Some(origin) = levels(url)
+                .into_iter()
+                .next()
+                .filter(|_| lower.starts_with("http://") || lower.starts_with("https://"))
+            else {
+                d.problem = Some(
+                    l.t(
+                        "Type a CDF API URL that starts with https://, or leave it empty.",
+                        "Saisissez une URL d'API CDF qui commence par https://, ou laissez-la vide.",
+                    )
+                    .into(),
+                );
+                return;
+            };
+            json!({"kind": "odata", "url": origin})
+        }
+        Source::Datamarts if !location.is_empty() => {
+            json!({"kind": "sqlserver", "server": location})
+        }
+        _ => return,
+    };
+    let form = &d.sign_in.form;
+    p["flow"] = json!(if form.device { "device" } else { "browser" });
+    p["remember"] = json!(form.remember);
+    for (k, v) in [
+        ("client_id", &form.client_id),
+        ("tenant", &form.tenant),
+        ("authority", &form.authority),
+    ] {
+        if !v.trim().is_empty() {
+            p[k] = json!(v.trim());
+        }
+    }
+    d.problem = None;
+    d.sign_in.busy = true;
+    d.sign_in.state = None;
+    d.sign_in.key = None;
+    app.run(
+        Call {
+            id: crate::source_settings::SIGN_IN,
+            params: p,
+        },
+        Then::GetData(Step::SignIn),
+    );
+}
+
+/// While the sign-in is pending, `source.settings` follows it (once a second).
+fn follow_sign_in(app: &mut App, now: f64) {
+    let Some(d) = app.cmd.get_data.as_mut() else {
+        return;
+    };
+    let pending = d.sign_in.state.as_ref().is_some_and(|s| s.state == "pending");
+    if !pending || d.sign_in.busy || now - d.sign_in.polled_at < SIGN_IN_POLL_SECS {
+        return;
+    }
+    d.sign_in.polled_at = now;
+    d.sign_in.busy = true;
+    app.run(
+        Call {
+            id: crate::source_settings::LIST,
+            params: json!({}),
+        },
+        Then::GetData(Step::SignInStatus),
+    );
 }
 
 /// A `query.preview` answer, its first `max` rows.
@@ -2004,10 +2766,11 @@ fn connect_other(app: &mut App) {
 }
 
 /// Connect on a Fabric item, a OneLake folder, an Amazon Athena DSN, a Delta Sharing server, an
-/// OpenSearch or Elasticsearch cluster or a FHIR server: `source.credentials` when a secret is
+/// OpenSearch or Elasticsearch cluster, a FHIR server or the Intune Data Warehouse: `source.credentials` when a secret is
 /// typed (OneLake's token as the Azure Storage account `onelake`'s, `{kind: amazonathena, dsn}`,
 /// `{kind: deltasharing, url}`, `{kind: opensearch, server, authentication}`, `{kind:
-/// elasticsearch, url, authentication: basic}`, `{kind: fhir, url, token}`; the secret fields are
+/// elasticsearch, url, authentication: basic}`, `{kind: fhir, url, token}`, the Intune Data
+/// Warehouse's `{kind: web, url, authentication: organizational, token}`; the secret fields are
 /// emptied at once), then `source.navigate`. A Fabric item takes no credential here: the
 /// Microsoft Entra sign-in.
 fn connect_service(app: &mut App) {
@@ -2059,12 +2822,50 @@ fn connect_service(app: &mut App) {
             "Type the FHIR server's base URL, which starts with http:// or https://.",
             "Saisissez l'URL de base du serveur FHIR, qui commence par http:// ou https://.",
         )),
+        Source::Intune if !(lower.starts_with("http://") || lower.starts_with("https://")) => Some(l.t(
+            "Type the feed URL the Intune admin center gives, which starts with https://.",
+            "Saisissez l'URL du flux que donne le centre d'administration Intune, qui commence par https://.",
+        )),
+        Source::BigQueryEntra if location.is_empty() => Some(l.t(
+            "Type the billing project ID.",
+            "Saisissez l'ID du projet de facturation.",
+        )),
+        Source::BigQueryEntra
+            if [&f.connection_timeout, &f.command_timeout]
+                .iter()
+                .any(|t| !t.trim().is_empty() && timeout_secs(t).is_none()) =>
+        {
+            Some(l.t(
+                "Type each timeout as whole seconds from 1 to 86400, or leave it empty.",
+                "Saisissez chaque délai en secondes entières de 1 à 86400, ou laissez-le vide.",
+            ))
+        }
         Source::OpenSearch | Source::AmazonOpenSearch if location.is_empty() => {
             Some(l.t("Type the server.", "Saisissez le serveur."))
         }
         Source::OpenSearch | Source::AmazonOpenSearch if !port_ok => Some(l.t(
             "Type a port from 1 to 65535, or leave it empty.",
             "Saisissez un port de 1 à 65535, ou laissez-le vide.",
+        )),
+        Source::CostManagement if location.is_empty() => Some(l.t(
+            "Type the scope value: the enrollment number, or the billing account's or profile's path.",
+            "Saisissez la valeur de l'étendue : le numéro d'inscription, ou le chemin du compte ou du profil de facturation.",
+        )),
+        Source::CostManagement if cost_months(&f.months).is_none() => Some(l.t(
+            "Type the number of months, a whole number from 0 to 120 (0: the start and end dates).",
+            "Saisissez le nombre de mois, un nombre entier de 0 à 120 (0 : les dates de début et de fin).",
+        )),
+        Source::AtScale | Source::AnalysisServices
+            if !(lower.starts_with("http://") || lower.starts_with("https://")) =>
+        {
+            Some(l.t(
+                "Type the endpoint's URL, which starts with https://.",
+                "Saisissez l'URL du point de terminaison, qui commence par https://.",
+            ))
+        }
+        Source::Sdmx if !(lower.starts_with("http://") || lower.starts_with("https://")) => Some(l.t(
+            "Type the data query URL, which starts with http:// or https://.",
+            "Saisissez l'URL de la requête de données, qui commence par http:// ou https://.",
         )),
         _ => None,
     };
@@ -2105,6 +2906,18 @@ fn connect_service(app: &mut App) {
                 json!({"kind": "fhir", "url": location, "authentication": "organizational", "token": token.trim()}),
             )
         }
+        // the Entra token of the one source GoogleBigQueryAad
+        Source::BigQueryEntra if !f.secret.is_empty() => {
+            let token = std::mem::take(&mut f.secret).0;
+            Some(json!({"kind": "bigquery", "server": "GoogleBigQueryAad", "token": token.trim()}))
+        }
+        // the feed's organizational account, a web source's bearer token for its URL
+        Source::Intune if !f.secret.is_empty() => {
+            let token = std::mem::take(&mut f.secret).0;
+            Some(
+                json!({"kind": "web", "url": location, "authentication": "organizational", "token": token.trim()}),
+            )
+        }
         Source::OpenSearch | Source::AmazonOpenSearch
             if f.auth == SearchAuth::Basic && !f.user.trim().is_empty() =>
         {
@@ -2127,6 +2940,34 @@ fn connect_service(app: &mut App) {
             }
             Some(p)
         }
+        // an AtScale or Analysis Services endpoint: a user name and password, a token, or anonymous
+        // access (Analysis Services)
+        Source::AtScale | Source::AnalysisServices => {
+            let kind = d.source.kind();
+            match f.cube_auth {
+                CubeAuth::Basic if !f.user.trim().is_empty() => {
+                    let password = std::mem::take(&mut f.secret).0;
+                    Some(
+                        json!({"kind": kind, "server": location, "authentication": "basic", "user": f.user.trim(), "password": password}),
+                    )
+                }
+                CubeAuth::Token if !f.secret.is_empty() => {
+                    let token = std::mem::take(&mut f.secret).0;
+                    Some(
+                        json!({"kind": kind, "server": location, "authentication": "token", "token": token.trim()}),
+                    )
+                }
+                CubeAuth::Anonymous if d.source == Source::AnalysisServices => {
+                    Some(json!({"kind": kind, "server": location, "authentication": "anonymous"}))
+                }
+                _ => None,
+            }
+        }
+        // the one token of every SmartsheetGlobal.Contents call
+        Source::Smartsheet if !f.secret.is_empty() => {
+            let token = std::mem::take(&mut f.secret).0;
+            Some(json!({"kind": "smartsheet", "token": token.trim()}))
+        }
         // nothing typed (or a Fabric item): the credential the session holds, the sign-in or the
         // environment's
         _ => None,
@@ -2146,6 +2987,19 @@ fn connect_service(app: &mut App) {
         },
         Then::GetData(Step::Credentials(g)),
     );
+}
+
+/// Azure Cost Management's number of months typed: a whole number from 0 to 120.
+fn cost_months(text: &str) -> Option<u32> {
+    text.trim().parse::<u32>().ok().filter(|n| *n <= 120)
+}
+
+/// A BigQuery timeout typed: whole seconds from 1 to 86400.
+fn timeout_secs(text: &str) -> Option<u32> {
+    text.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (1..=86_400).contains(n))
 }
 
 /// Connect on a SQL Server, PostgreSQL, MySQL, Db2, Informix or SAP HANA database: `source.credentials` when a login is typed
@@ -2446,11 +3300,95 @@ fn navigate(app: &mut App) {
                 }
                 p
             }
-            Source::Elasticsearch => json!({"kind": "elasticsearch", "url": location}),
+            Source::Elasticsearch => {
+                let mut p = json!({"kind": "elasticsearch", "url": location});
+                if !f.key_column.trim().is_empty() {
+                    p["key_column"] = json!(f.key_column.trim());
+                }
+                p
+            }
             Source::Fhir => {
                 let mut p = json!({"kind": "fhir", "url": location});
                 if !f.search_query.trim().is_empty() {
                     p["search_query"] = json!(f.search_query.trim());
+                }
+                p
+            }
+            Source::Intune => {
+                let mut p = json!({"kind": "intune", "url": location});
+                if let Some(days) = f.history_days {
+                    p["max_history_days"] = json!(days);
+                }
+                p
+            }
+            Source::BigQueryEntra => {
+                let mut p = json!({"kind": "bigquery_entra", "billing_project": location});
+                if !f.audience.trim().is_empty() {
+                    p["audience"] = json!(f.audience.trim());
+                }
+                if f.no_storage_api {
+                    p["use_storage_api"] = json!(false);
+                }
+                for (k, t) in [
+                    ("connection_timeout", &f.connection_timeout),
+                    ("command_timeout", &f.command_timeout),
+                ] {
+                    if let Some(n) = timeout_secs(t) {
+                        p[k] = json!(n);
+                    }
+                }
+                p
+            }
+            Source::CostManagement => {
+                let scope = if f.cost_manual {
+                    "Manually Input Scope"
+                } else {
+                    "Enrollment Number"
+                };
+                let mut p = json!({
+                    "kind": "costmanagement",
+                    "scope": scope,
+                    "scope_value": location,
+                    "months": cost_months(&f.months).unwrap_or(0),
+                });
+                for (k, t) in [("start_date", &f.start_date), ("end_date", &f.end_date)] {
+                    if !t.trim().is_empty() {
+                        p[k] = json!(t.trim());
+                    }
+                }
+                p
+            }
+            Source::OutlookCalendar => json!({
+                "kind": "outlook_calendar",
+                "hierarchical": !f.flat,
+                "column_view": if f.all_columns { "All" } else { "Basic" },
+            }),
+            Source::AtScale => json!({"kind": "atscale", "server": location}),
+            Source::Smartsheet => {
+                json!({"kind": "smartsheet", "region": if f.eu { "EU" } else { "US" }})
+            }
+            // the workspaces; each level below opens from the Navigator
+            Source::SynapseWorkspace => json!({"kind": "synapse_workspace"}),
+            // the call is the table: one item, checked and previewed at once
+            Source::Sdmx => {
+                let mut p = json!({"kind": "sdmx", "url": location, "option": f.display.name()});
+                if !f.language.trim().is_empty() {
+                    p["language"] = json!(f.language.trim());
+                }
+                p
+            }
+            Source::Cognite => {
+                let mut p = json!({"kind": "cognite", "project": location});
+                if !f.environment.trim().is_empty() {
+                    p["environment"] = json!(f.environment.trim());
+                }
+                p
+            }
+            Source::Datamarts => json!({"kind": "datamarts", "server": location}),
+            Source::AnalysisServices => {
+                let mut p = json!({"kind": "analysisservices", "server": location});
+                if !f.database.trim().is_empty() {
+                    p["database"] = json!(f.database.trim());
                 }
                 p
             }
@@ -2528,6 +3466,62 @@ fn navigate(app: &mut App) {
         }
         p
     };
+    // the source's own level: a container opened from it goes on top
+    d.next_levels = Some(vec![(String::new(), p.clone())]);
+    let g = d.generation;
+    app.run(
+        Call {
+            id: NAVIGATE,
+            params: p,
+        },
+        Then::GetData(Step::Navigate(g)),
+    );
+}
+
+/// Opens container item `i` ([`Item::open`]): `source.navigate` with its parameters lists what
+/// it holds as the Navigator's next level.
+fn open_level(app: &mut App, i: usize) {
+    let Some(d) = app.cmd.get_data.as_mut() else {
+        return;
+    };
+    let Some((path, p)) = d.nav.as_ref().and_then(|n| {
+        n.items
+            .get(i)
+            .map(|it| (format!("{} › {}", n.path, it.name), it.open.clone()))
+    }) else {
+        return;
+    };
+    let Some(p) = p else { return };
+    let mut levels = d.levels.clone();
+    levels.push((path, p.clone()));
+    list_level(app, levels, p);
+}
+
+/// Up one level: the level above the one shown, listed again.
+fn up_level(app: &mut App) {
+    let Some(d) = app.cmd.get_data.as_mut() else {
+        return;
+    };
+    if d.levels.len() < 2 {
+        return;
+    }
+    let mut levels = d.levels.clone();
+    levels.pop();
+    let Some((_, p)) = levels.last().cloned() else {
+        return;
+    };
+    list_level(app, levels, p);
+}
+
+/// Runs `source.navigate {p}`; `levels` become the Navigator's once it answers.
+fn list_level(app: &mut App, levels: Vec<(String, Value)>, p: Value) {
+    let Some(d) = app.cmd.get_data.as_mut() else {
+        return;
+    };
+    d.generation = d.generation.wrapping_add(1);
+    d.busy = true;
+    d.problem = None;
+    d.next_levels = Some(levels);
     let g = d.generation;
     app.run(
         Call {
@@ -2556,7 +3550,24 @@ pub fn select(app: &mut App, i: usize) {
     let g = d.generation;
     let Some(n) = d.nav.as_mut() else { return };
     let Some(item) = n.items.get(i) else { return };
+    // a container opens rather than previews
+    if item.open.is_some() {
+        open_level(app, i);
+        return;
+    }
     n.selected = Some(i);
+    // a cube item opened the first time: its fields
+    if item.view.is_some() && !n.cubes.contains_key(&i) {
+        n.cubes.insert(i, crate::cube_tree::Cube::default());
+        cube_fields(app, i);
+        let Some(n) = app.cmd.get_data.as_mut().and_then(|d| d.nav.as_mut()) else {
+            return;
+        };
+        if let Some(e) = n.items.get(i).and_then(|it| it.error.clone()) {
+            n.preview = Some(Err(e));
+        }
+        return;
+    }
     if let Some(e) = &item.error {
         n.preview = Some(Err(e.clone()));
         return;
@@ -2570,6 +3581,35 @@ pub fn select(app: &mut App, i: usize) {
             params: p,
         },
         Then::GetData(Step::Preview(g, i)),
+    );
+}
+
+/// Asks for the fields of cube item `i` and the query of the fields chosen in it
+/// (`source.navigate {kind, server, database?, view, fields}`).
+fn cube_fields(app: &mut App, i: usize) {
+    let Some(d) = app.cmd.get_data.as_mut() else {
+        return;
+    };
+    let g = d.generation;
+    let Some(n) = d.nav.as_mut() else { return };
+    let Some(view) = n.items.get(i).and_then(|it| it.view.clone()) else {
+        return;
+    };
+    let Some(c) = n.cubes.get_mut(&i) else { return };
+    c.seq = c.seq.wrapping_add(1);
+    let mut p = n.cube_source.clone();
+    if !p.is_object() {
+        return;
+    }
+    p["view"] = view;
+    p["fields"] = json!(c.chosen);
+    let seq = c.seq;
+    app.run(
+        Call {
+            id: NAVIGATE,
+            params: p,
+        },
+        Then::GetData(Step::Fields(g, i, seq)),
     );
 }
 
@@ -2591,12 +3631,22 @@ fn taken(app: &App) -> Vec<String> {
 /// (reached by `{[Schema=…,Item=…]}`) become spaces, as Desktop names `public.sales` `public
 /// sales` (`database`: the items come through a connector; docs/formats/desktop-connectors.md).
 /// An item of a hierarchical Navigator (`database.table`, `catalog.schema.table`) is named after
-/// its table alone, as Desktop named Impala's `default › sales` `sales`.
+/// its table alone, as Desktop named Impala's `default › sales` `sales`. A Smartsheet sheet or
+/// report listed under the root's `Sheets` or `Reports` is named after itself.
 pub fn table_names(items: &[&Item], taken: &[String], database: bool) -> Vec<String> {
     let mut used: Vec<String> = taken.to_vec();
     let mut out = Vec::with_capacity(items.len());
     for it in items {
-        let name = if database && it.m.contains("{[Schema=") {
+        let smartsheet = database
+            && matches!(it.kind.as_str(), "Sheet" | "Report")
+            && it.m.contains("SmartsheetGlobal.Contents(");
+        let name = if let Some(own) = ["Sheets › ", "Reports › "]
+            .iter()
+            .find_map(|folder| it.name.strip_prefix(folder))
+            .filter(|_| smartsheet)
+        {
+            own.to_string()
+        } else if database && it.m.contains("{[Schema=") {
             it.name.replace('.', " ")
         } else if let Some(leaf) = leaf_name(it).filter(|_| database) {
             leaf.to_string()
@@ -2704,10 +3754,16 @@ fn transform(app: &mut App) {
 /// What a click in the dialog asks for (applied after drawing).
 enum Act {
     Connect,
+    /// Sign in with Microsoft Entra ID (FHIR, BigQuery (Microsoft Entra ID)).
+    SignIn,
     Browse,
     Select(usize),
+    /// A field of cube item `i` was checked or unchecked.
+    Fields(usize),
     Load,
     Transform,
+    /// The Navigator's level above the one shown ([`GetData::levels`]).
+    Up,
     Back,
     EnterData,
     Blank,
@@ -2749,18 +3805,32 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
     }
+    // the sign-in page opens in the system browser; a pending sign-in is followed
+    if let Some(u) = d.sign_in.open_url.take() {
+        ctx.open_url(egui::OpenUrl::new_tab(u));
+    }
+    if d.sign_in.state.as_ref().is_some_and(|s| s.state == "pending") {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(SIGN_IN_POLL_SECS));
+    }
+    let now = ctx.input(|i| i.time);
     app.cmd.get_data = (open && !close).then_some(d);
+    follow_sign_in(app, now);
     let mut browse_go = false;
     for a in acts {
         match a {
             Act::Connect => connect(app),
+            Act::SignIn => sign_in(app),
             Act::Browse => browse_go = true,
             Act::Select(i) => select(app, i),
+            Act::Fields(i) => cube_fields(app, i),
             Act::Load => load(app),
             Act::Transform => transform(app),
+            Act::Up => up_level(app),
             Act::Back => {
                 if let Some(d) = app.cmd.get_data.as_mut() {
                     d.nav = None;
+                    d.levels.clear();
+                    d.next_levels = None;
                     d.problem = None;
                     d.generation = d.generation.wrapping_add(1);
                 }
@@ -2851,6 +3921,10 @@ fn gallery(
                         if r.inner.clicked() && !on {
                             d.source = src;
                             d.problem = None;
+                            // the sign-in shown was the last entry's
+                            d.sign_in.state = None;
+                            d.sign_in.key = None;
+                            d.sign_in.opened = None;
                         }
                     }
                 });
@@ -2894,6 +3968,9 @@ fn gallery(
                 service_fields(ui, &mut d.service, d.source, l, t, acts);
             } else {
                 file_fields(ui, d, l, browse, files, acts);
+            }
+            if d.source.entra_sign_in() {
+                entra_sign_in_fields(ui, d, l, t, acts);
             }
             if let Some(p) = &d.problem {
                 ui.add_space(4.0);
@@ -2940,6 +4017,12 @@ fn gallery(
                     Source::FabricSql | Source::FabricSqlAnalytics => {
                         !d.service.workspace.trim().is_empty() && !d.service.item.trim().is_empty()
                     }
+                    Source::CostManagement => {
+                        !d.service.location.trim().is_empty() && !d.service.months.trim().is_empty()
+                    }
+                    // the signed-in user's calendars, the token's sheets, the account's Synapse
+                    // workspaces: nothing to type
+                    Source::OutlookCalendar | Source::Smartsheet | Source::SynapseWorkspace => true,
                     s if s.is_service() => !d.service.location.trim().is_empty(),
                     // a script runs only once the user allows it
                     s if s.is_script() => !d.other.script.trim().is_empty() && d.other.allow_script,
@@ -3016,6 +4099,10 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
             "<cluster>.<id>.<région>.redshift.amazonaws.com ou <groupe>.<compte>.<région>.redshift-serverless.amazonaws.com, avec :port en option (5439 par défaut)",
         ),
         Source::Vertica => l.t("host or host:port (default 5433)", "hôte ou hôte:port (5433 par défaut)"),
+        Source::DataVirtuality => l.t(
+            "host or host:port (default 35433, the server's encrypted port)",
+            "hôte ou hôte:port (35433 par défaut, le port chiffré du serveur)",
+        ),
         Source::SingleStore => l.t("host or host:port (default 3306)", "hôte ou hôte:port (3306 par défaut)"),
         Source::ClickHouse => l.t("host or host:port (default 8443)", "hôte ou hôte:port (8443 par défaut)"),
         Source::Starburst | Source::StarburstEntra => {
@@ -3111,6 +4198,7 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
         Source::HiveLlap | Source::AzureHiveLlap => l.t("Hive LLAP user", "Utilisateur Hive LLAP"),
         Source::Redshift => l.t("Amazon Redshift user", "Utilisateur Amazon Redshift"),
         Source::Vertica => l.t("Vertica user", "Utilisateur Vertica"),
+        Source::DataVirtuality => l.t("Data Virtuality user", "Utilisateur Data Virtuality"),
         Source::ClickHouse => l.t("ClickHouse user", "Utilisateur ClickHouse"),
         Source::Starburst => l.t("Starburst user", "Utilisateur Starburst"),
         Source::Exasol => l.t("Exasol user", "Utilisateur Exasol"),
@@ -3125,8 +4213,8 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
         secret_field(ui, l.t("Access token", "Jeton d'accès"), &mut f.password, acts);
         ui.label(
             RichText::new(l.t(
-                "A Microsoft Entra access token for the server, used as given until it expires. Kept in memory for this session only, never in the file. Empty: the token entered before for this server, else its sign-in (Data source settings, Sign in…, with the server's own Entra application), else the user name and password entered for it in the Starburst entry, else BICRAFT_STARBURST_USER and BICRAFT_STARBURST_PASSWORD.",
-                "Un jeton d'accès Microsoft Entra pour le serveur, utilisé tel quel jusqu'à son expiration. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi pour ce serveur, sinon la session ouverte pour lui (Paramètres de source de données, Se connecter…, avec l'application Entra du serveur), sinon l'utilisateur et le mot de passe saisis pour lui dans l'entrée Starburst, sinon BICRAFT_STARBURST_USER et BICRAFT_STARBURST_PASSWORD.",
+                "A Microsoft Entra access token for the server, used as given until it expires. Kept in memory for this session only, never in the file. Empty: the token entered before for this server, else its sign-in below (with the scope of the server's own Entra application), else the user name and password entered for it in the Starburst entry, else BICRAFT_STARBURST_USER and BICRAFT_STARBURST_PASSWORD.",
+                "Un jeton d'accès Microsoft Entra pour le serveur, utilisé tel quel jusqu'à son expiration. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi pour ce serveur, sinon la session ouverte pour lui ci-dessous (avec l'étendue de l'application Entra du serveur), sinon l'utilisateur et le mot de passe saisis pour lui dans l'entrée Starburst, sinon BICRAFT_STARBURST_USER et BICRAFT_STARBURST_PASSWORD.",
             ))
             .color(t.text_dim),
         );
@@ -3212,6 +4300,10 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
         Source::Vertica => l.t(
             "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_VERTICA_USER and BICRAFT_VERTICA_PASSWORD. A database user and its password only (SHA-512, MD5 or the password itself inside TLS); Kerberos and OAuth sign-in are not supported.",
             "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_VERTICA_USER et BICRAFT_VERTICA_PASSWORD. Un utilisateur de base de données et son mot de passe seulement (SHA-512, MD5 ou le mot de passe lui-même dans TLS) ; les connexions Kerberos et OAuth ne sont pas prises en charge.",
+        ),
+        Source::DataVirtuality => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_DATAVIRTUALITY_USER and BICRAFT_DATAVIRTUALITY_PASSWORD. A user name and its password only (basic authentication).",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_DATAVIRTUALITY_USER et BICRAFT_DATAVIRTUALITY_PASSWORD. Un nom d'utilisateur et son mot de passe seulement (authentification de base).",
         ),
         Source::AzureSql | Source::AzureSynapse | Source::AzureSqlMi => l.t(
             "Kept in memory for this session only, never in the file. Empty: the login entered before for this server, else BICRAFT_SQLSERVER_USER and BICRAFT_SQLSERVER_PASSWORD. The login goes as typed (login@server is accepted). For a Microsoft Entra sign-in, leave it empty and use Data source settings › Sign in….",
@@ -3384,8 +4476,8 @@ fn cloud_fields(ui: &mut Ui, f: &mut CloudForm, source: Source, l: Lang, t: &Tok
     }
     let note = if kusto {
         l.t(
-            "A Microsoft Entra access token for the cluster, used as given until it expires. Kept in memory for this session only, never in the file. Empty: the token entered before for this cluster, else the cluster's sign-in (Sign in to a data source, in the command palette, which BIcraft runs and renews itself), else BICRAFT_KUSTO_TOKEN.",
-            "Un jeton d'accès Microsoft Entra pour le cluster, utilisé tel quel jusqu'à son expiration. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi pour ce cluster, sinon la session ouverte pour le cluster (Se connecter à une source de données, dans la palette de commandes, que BIcraft ouvre et renouvelle lui-même), sinon BICRAFT_KUSTO_TOKEN.",
+            "A Microsoft Entra access token for the cluster, used as given until it expires. Kept in memory for this session only, never in the file. Empty: the token entered before for this cluster, else the cluster's sign-in below, which BIcraft runs and renews itself, else BICRAFT_KUSTO_TOKEN.",
+            "Un jeton d'accès Microsoft Entra pour le cluster, utilisé tel quel jusqu'à son expiration. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi pour ce cluster, sinon la session ouverte pour le cluster ci-dessous, que BIcraft ouvre et renouvelle lui-même, sinon BICRAFT_KUSTO_TOKEN.",
         )
     } else if snow {
         l.t(
@@ -3419,8 +4511,8 @@ fn dataverse_fields(ui: &mut Ui, f: &mut CloudForm, l: Lang, t: &Tokens, acts: &
     ui.add_space(6.0);
     ui.label(
         RichText::new(l.t(
-            "Signs in with Microsoft Entra ID only (no SQL Server or Windows login, no token typed here): sign in to the environment first (Sign in to a data source, in the command palette). The endpoint is read-only; a native query runs SELECT statements only.",
-            "Connexion uniquement avec Microsoft Entra ID (ni identifiant SQL Server ou Windows, ni jeton saisi ici) : connectez-vous d'abord à l'environnement (Se connecter à une source de données, dans la palette de commandes). Le point de terminaison est en lecture seule ; une requête native n'exécute que des instructions SELECT.",
+            "Signs in with Microsoft Entra ID only (no SQL Server or Windows login, no token typed here): sign in to the environment first (Sign in with Microsoft Entra ID, below). The endpoint is read-only; a native query runs SELECT statements only.",
+            "Connexion uniquement avec Microsoft Entra ID (ni identifiant SQL Server ou Windows, ni jeton saisi ici) : connectez-vous d'abord à l'environnement (Se connecter avec Microsoft Entra ID, ci-dessous). Le point de terminaison est en lecture seule ; une requête native n'exécute que des instructions SELECT.",
         ))
         .color(t.text_dim),
     );
@@ -3584,8 +4676,8 @@ fn resource_graph_fields(ui: &mut Ui, f: &mut CloudForm, l: Lang, t: &Tokens, ac
     secret_field(ui, l.t("Access token", "Jeton d'accès"), &mut f.token, acts);
     ui.label(
         RichText::new(l.t(
-            "A Microsoft Entra access token for Azure Resource Manager, used as given until it expires. Kept in memory for this session only, never in the file. Empty: the token entered before, else the sign-in (Data source settings, Sign in…, which BIcraft runs and renews itself), else BICRAFT_RESOURCE_GRAPH_TOKEN.",
-            "Un jeton d'accès Microsoft Entra pour Azure Resource Manager, utilisé tel quel jusqu'à son expiration. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi, sinon la session ouverte (Paramètres de source de données, Se connecter…, que BIcraft ouvre et renouvelle lui-même), sinon BICRAFT_RESOURCE_GRAPH_TOKEN.",
+            "A Microsoft Entra access token for Azure Resource Manager, used as given until it expires. Kept in memory for this session only, never in the file. Empty: the token entered before, else the sign-in below, which BIcraft runs and renews itself, else BICRAFT_RESOURCE_GRAPH_TOKEN.",
+            "Un jeton d'accès Microsoft Entra pour Azure Resource Manager, utilisé tel quel jusqu'à son expiration. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi, sinon la session ouverte ci-dessous, que BIcraft ouvre et renouvelle lui-même, sinon BICRAFT_RESOURCE_GRAPH_TOKEN.",
         ))
         .color(t.text_dim),
     );
@@ -3610,8 +4702,8 @@ fn dynamics_fields(ui: &mut Ui, f: &mut CloudForm, source: Source, l: Lang, t: &
             acts.push(Act::Connect);
         }
         l.t(
-            "Signs in with Microsoft Entra ID only (no token typed here): sign in to the environment's URL first (Sign in to a data source, in the command palette).",
-            "Connexion uniquement avec Microsoft Entra ID (aucun jeton saisi ici) : connectez-vous d'abord à l'URL de l'environnement (Se connecter à une source de données, dans la palette de commandes).",
+            "Signs in with Microsoft Entra ID only (no token typed here): sign in to the environment's URL first (Sign in with Microsoft Entra ID, below).",
+            "Connexion uniquement avec Microsoft Entra ID (aucun jeton saisi ici) : connectez-vous d'abord à l'URL de l'environnement (Se connecter avec Microsoft Entra ID, ci-dessous).",
         )
     } else {
         let r =
@@ -3630,8 +4722,8 @@ fn dynamics_fields(ui: &mut Ui, f: &mut CloudForm, source: Source, l: Lang, t: &
             acts.push(Act::Connect);
         }
         l.t(
-            "Signs in with Microsoft Entra ID only (no token typed here): sign in to https://api.businesscentral.dynamics.com/ first (Sign in to a data source, in the command palette). Listing the environments is not supported: type one.",
-            "Connexion uniquement avec Microsoft Entra ID (aucun jeton saisi ici) : connectez-vous d'abord à https://api.businesscentral.dynamics.com/ (Se connecter à une source de données, dans la palette de commandes). La liste des environnements n'est pas prise en charge : saisissez-en un.",
+            "Signs in with Microsoft Entra ID only (no token typed here): sign in to https://api.businesscentral.dynamics.com/ first (Sign in with Microsoft Entra ID, below). Listing the environments is not supported: type one.",
+            "Connexion uniquement avec Microsoft Entra ID (aucun jeton saisi ici) : connectez-vous d'abord à https://api.businesscentral.dynamics.com/ (Se connecter avec Microsoft Entra ID, ci-dessous). La liste des environnements n'est pas prise en charge : saisissez-en un.",
         )
     };
     ui.add_space(6.0);
@@ -3943,8 +5035,8 @@ fn storage_fields(
             "La clé d'accès du compte de stockage ; chaque requête est signée avec elle, la clé elle-même n'est jamais envoyée. Gardée en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'identifiant déjà saisi pour ce compte, sinon sa session, sinon BICRAFT_AZURE_STORAGE_KEY ou BICRAFT_AZURE_STORAGE_TOKEN.",
         ),
         StorageAuth::Organizational => l.t(
-            "A Microsoft Entra access token for Azure Storage, used as given until it expires. Empty: the account's sign-in (Sign in to a data source, in the command palette, or Data source settings › Sign in…), which BIcraft runs and renews itself. Kept in memory for this session only, never in the file.",
-            "Un jeton d'accès Microsoft Entra pour Azure Storage, utilisé tel quel jusqu'à son expiration. Vide : la session ouverte pour le compte (Se connecter à une source de données, dans la palette de commandes, ou Paramètres de source de données › Se connecter…), que BIcraft ouvre et renouvelle lui-même. Gardé en mémoire pour cette session seulement, jamais dans le fichier.",
+            "A Microsoft Entra access token for Azure Storage, used as given until it expires. Empty: the account's sign-in (Sign in with Microsoft Entra ID, below), which BIcraft runs and renews itself. Kept in memory for this session only, never in the file.",
+            "Un jeton d'accès Microsoft Entra pour Azure Storage, utilisé tel quel jusqu'à son expiration. Vide : la session ouverte pour le compte (Se connecter avec Microsoft Entra ID, ci-dessous), que BIcraft ouvre et renouvelle lui-même. Gardé en mémoire pour cette session seulement, jamais dans le fichier.",
         ),
         StorageAuth::Sas => l.t(
             "The shared access signature's token (sv=…&sig=…), with or without its leading ?: it is added to each request's address, which is always HTTPS. Kept in memory for this session only, never in the file. Empty: the credential entered before for this account.",
@@ -4158,7 +5250,11 @@ fn aws_key_fields(ui: &mut Ui, f: &mut ServiceForm, l: Lang, acts: &mut Vec<Act>
 /// Sharing server (its URL, an optional share, a bearer token); an OpenSearch cluster (its server,
 /// port and encryption, then anonymous, Basic or an AWS access key); an Elasticsearch cluster (its
 /// URL, then anonymous or Basic); a FHIR server (its base URL, an optional search query, an
-/// organizational account's access token).
+/// organizational account's access token); the Intune Data Warehouse (its feed URL, the days of
+/// history, an organizational account's access token); Azure Cost Management (its scope, scope
+/// value, months and dates); Outlook Calendar (its two options); an AtScale or Analysis Services
+/// endpoint (its URL, Analysis Services' optional database, then a user name and password, a token
+/// or anonymous access).
 fn service_fields(
     ui: &mut Ui,
     f: &mut ServiceForm,
@@ -4218,8 +5314,8 @@ fn service_fields(
                 });
             }
             l.t(
-                "Signs in with Microsoft Entra ID only (no SQL Server login, no token typed here): sign in to api.fabric.microsoft.com, which lists the workspace's items, and to fabric.microsoft.com, which reads them, first (Sign in to a data source, in the command palette).",
-                "Connexion uniquement avec Microsoft Entra ID (ni identifiant SQL Server, ni jeton saisi ici) : connectez-vous d'abord à api.fabric.microsoft.com, qui liste les éléments de l'espace de travail, et à fabric.microsoft.com, qui les lit (Se connecter à une source de données, dans la palette de commandes).",
+                "Signs in with Microsoft Entra ID only (no SQL Server login, no token typed here): sign in to api.fabric.microsoft.com, which lists the workspace's items, and to fabric.microsoft.com, which reads them, first (Sign in with Microsoft Entra ID, below).",
+                "Connexion uniquement avec Microsoft Entra ID (ni identifiant SQL Server, ni jeton saisi ici) : connectez-vous d'abord à api.fabric.microsoft.com, qui liste les éléments de l'espace de travail, et à fabric.microsoft.com, qui les lit (Se connecter avec Microsoft Entra ID, ci-dessous).",
             )
         }
         Source::OneLake => {
@@ -4237,8 +5333,8 @@ fn service_fields(
             heading(ui, "Microsoft Entra ID");
             secret_field(ui, l.t("Access token", "Jeton d'accès"), &mut f.secret, acts);
             l.t(
-                "A Microsoft Entra access token for Azure Storage (https://storage.azure.com), used as given until it expires. Kept in memory for this session only, never in the file. Empty: the token entered before for OneLake, else its sign-in (Sign in to a data source, in the command palette, Azure Storage account onelake), else BICRAFT_AZURE_STORAGE_TOKEN. An account key, a shared access signature or anonymous access is not accepted.",
-                "Un jeton d'accès Microsoft Entra pour Azure Storage (https://storage.azure.com), utilisé tel quel jusqu'à son expiration. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi pour OneLake, sinon sa session (Se connecter à une source de données, dans la palette de commandes, compte Azure Storage onelake), sinon BICRAFT_AZURE_STORAGE_TOKEN. Une clé de compte, une signature d'accès partagé ou un accès anonyme n'est pas accepté.",
+                "A Microsoft Entra access token for Azure Storage (https://storage.azure.com), used as given until it expires. Kept in memory for this session only, never in the file. Empty: the token entered before for OneLake, else its sign-in below (the Azure Storage account onelake's), else BICRAFT_AZURE_STORAGE_TOKEN. An account key, a shared access signature or anonymous access is not accepted.",
+                "Un jeton d'accès Microsoft Entra pour Azure Storage (https://storage.azure.com), utilisé tel quel jusqu'à son expiration. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi pour OneLake, sinon sa session ci-dessous (celle du compte Azure Storage onelake), sinon BICRAFT_AZURE_STORAGE_TOKEN. Une clé de compte, une signature d'accès partagé ou un accès anonyme n'est pas accepté.",
             )
         }
         Source::AmazonAthena => {
@@ -4302,6 +5398,17 @@ fn service_fields(
                 ),
                 acts,
             );
+            service_line(
+                ui,
+                l.t("Key column name", "Nom de la colonne clé"),
+                &mut f.key_column,
+                260.0,
+                l.t(
+                    "Optional: the name of a column, added first, that holds each document's identifier (_id); the rows are then read through the search API. Empty: the identifiers are not read.",
+                    "Facultatif : le nom d'une colonne, ajoutée en premier, qui contient l'identifiant de chaque document (_id) ; les lignes sont alors lues par l'API de recherche. Vide : les identifiants ne sont pas lus.",
+                ),
+                acts,
+            );
             heading(ui, l.t("Credentials", "Informations d'identification"));
             // Learn lists anonymous and Basic for this connector, no AWS key
             if f.auth == SearchAuth::Aws {
@@ -4313,13 +5420,13 @@ fn service_fields(
                     acts.push(Act::Connect);
                 }
                 l.t(
-                    "A user name and its password, sent over HTTPS only. Kept in memory for this session only, never in the file. The column name for document identifiers is not supported: the indexes are read without their identifiers.",
-                    "Un nom d'utilisateur et son mot de passe, envoyés en HTTPS seulement. Gardés en mémoire pour cette session seulement, jamais dans le fichier. Le nom de colonne des identifiants de document n'est pas pris en charge : les index sont lus sans leurs identifiants.",
+                    "A user name and its password, sent over HTTPS only. Kept in memory for this session only, never in the file.",
+                    "Un nom d'utilisateur et son mot de passe, envoyés en HTTPS seulement. Gardés en mémoire pour cette session seulement, jamais dans le fichier.",
                 )
             } else {
                 l.t(
-                    "Nothing is stored: the credential entered before for this cluster, else BICRAFT_ELASTICSEARCH_USER and BICRAFT_ELASTICSEARCH_PASSWORD, else no sign-in. The column name for document identifiers is not supported: the indexes are read without their identifiers.",
-                    "Rien n'est gardé : les informations déjà saisies pour ce cluster, sinon BICRAFT_ELASTICSEARCH_USER et BICRAFT_ELASTICSEARCH_PASSWORD, sinon aucune connexion. Le nom de colonne des identifiants de document n'est pas pris en charge : les index sont lus sans leurs identifiants.",
+                    "Nothing is stored: the credential entered before for this cluster, else BICRAFT_ELASTICSEARCH_USER and BICRAFT_ELASTICSEARCH_PASSWORD, else no sign-in.",
+                    "Rien n'est gardé : les informations déjà saisies pour ce cluster, sinon BICRAFT_ELASTICSEARCH_USER et BICRAFT_ELASTICSEARCH_PASSWORD, sinon aucune connexion.",
                 )
             }
         }
@@ -4349,9 +5456,336 @@ fn service_fields(
             heading(ui, l.t("Organizational account", "Compte professionnel"));
             secret_field(ui, l.t("Access token", "Jeton d'accès"), &mut f.secret, acts);
             l.t(
-                "An organizational account's Microsoft Entra access token for this server (its audience the base URL), sent as a bearer token to this server only. Kept in memory for this session only, never in the file. Empty: the token entered before for this server, else anonymous access. BIcraft does not sign in to Microsoft Entra for this source: paste the token.",
-                "Le jeton d'accès Microsoft Entra d'un compte professionnel pour ce serveur (son audience l'URL de base), envoyé comme jeton du porteur à ce seul serveur. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi pour ce serveur, sinon un accès anonyme. BIcraft ne se connecte pas à Microsoft Entra pour cette source : collez le jeton.",
+                "An organizational account's Microsoft Entra access token for this server (its audience the base URL), sent as a bearer token to this server only. Kept in memory for this session only, never in the file. Empty: the token entered before for this server, else its sign-in below, which BIcraft runs and renews itself, else anonymous access.",
+                "Le jeton d'accès Microsoft Entra d'un compte professionnel pour ce serveur (son audience l'URL de base), envoyé comme jeton du porteur à ce seul serveur. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi pour ce serveur, sinon sa connexion ci-dessous, que BIcraft ouvre et renouvelle lui-même, sinon un accès anonyme.",
             )
+        }
+        Source::BigQueryEntra => {
+            service_line(
+                ui,
+                l.t("Billing project ID", "ID du projet de facturation"),
+                &mut f.location,
+                330.0,
+                l.t(
+                    "The Google Cloud project the queries run and are billed in (required)",
+                    "Le projet Google Cloud dans lequel les requêtes s'exécutent et sont facturées (obligatoire)",
+                ),
+                acts,
+            );
+            heading(ui, l.t("Advanced options", "Options avancées"));
+            service_line(
+                ui,
+                l.t("Audience URI", "URI d'audience"),
+                &mut f.audience,
+                330.0,
+                l.t(
+                    "Optional: //iam.googleapis.com/locations/global/workforcePools/<pool>/providers/azuread; empty: the pool powerquery-<tenant id>",
+                    "Facultatif : //iam.googleapis.com/locations/global/workforcePools/<pool>/providers/azuread ; vide : le pool powerquery-<ID du locataire>",
+                ),
+                acts,
+            );
+            let mut storage = !f.no_storage_api;
+            ui.checkbox(&mut storage, l.t("Use Storage API", "Utiliser l'API Storage"));
+            f.no_storage_api = !storage;
+            service_line(
+                ui,
+                l.t("Connection timeout (seconds)", "Délai de connexion (secondes)"),
+                &mut f.connection_timeout,
+                80.0,
+                l.t("Optional: 15 by default", "Facultatif : 15 par défaut"),
+                acts,
+            );
+            service_line(
+                ui,
+                l.t("Command timeout (seconds)", "Délai de la commande (secondes)"),
+                &mut f.command_timeout,
+                80.0,
+                l.t("Optional: 600 by default", "Facultatif : 600 par défaut"),
+                acts,
+            );
+            heading(ui, "Microsoft Entra ID");
+            secret_field(ui, l.t("Access token", "Jeton d'accès"), &mut f.secret, acts);
+            l.t(
+                "A Microsoft Entra access token for the application your Google workforce pool trusts, exchanged for a Google token at Google's Security Token Service. Kept in memory for this session only, never in the file. Empty: the token entered before, else the sign-in below, which BIcraft runs and renews itself. BIcraft reads the rows through the REST API whether or not the Storage API is chosen; the option is written into the query.",
+                "Un jeton d'accès Microsoft Entra pour l'application à laquelle votre pool d'identités de personnel Google fait confiance, échangé contre un jeton Google auprès du Security Token Service de Google. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi, sinon la connexion ci-dessous, que BIcraft ouvre et renouvelle lui-même. BIcraft lit les lignes par l'API REST, que l'API Storage soit choisie ou non ; l'option est écrite dans la requête.",
+            )
+        }
+        Source::Intune => {
+            service_line(
+                ui,
+                l.t("Feed URL", "URL du flux"),
+                &mut f.location,
+                330.0,
+                l.t(
+                    "The OData feed URL the Intune admin center shows under Reports, Data warehouse (https://fef.<location>.manage.microsoft.com/…/DataWarehouseFEService?api-version=v1.0)",
+                    "L'URL du flux OData que le centre d'administration Intune affiche sous Rapports, Entrepôt de données (https://fef.<emplacement>.manage.microsoft.com/…/DataWarehouseFEService?api-version=v1.0)",
+                ),
+                acts,
+            );
+            history_days(ui, &mut f.history_days, l);
+            heading(ui, l.t("Organizational account", "Compte professionnel"));
+            secret_field(ui, l.t("Access token", "Jeton d'accès"), &mut f.secret, acts);
+            l.t(
+                "An organizational account's Microsoft Entra access token for Intune (https://api.manage.microsoft.com/), sent as a bearer token to this feed only. Kept in memory for this session only, never in the file. Empty: the token entered before for this feed, else the sign-in to the feed's URL (Sign in with Microsoft Entra ID, below), which BIcraft runs and renews itself. The days of history apply to the collections keyed by date only.",
+                "Le jeton d'accès Microsoft Entra d'un compte professionnel pour Intune (https://api.manage.microsoft.com/), envoyé comme jeton du porteur à ce seul flux. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi pour ce flux, sinon la session ouverte pour l'URL du flux (Se connecter avec Microsoft Entra ID, ci-dessous), que BIcraft ouvre et renouvelle lui-même. Les jours d'historique ne s'appliquent qu'aux collections indexées par date.",
+            )
+        }
+        Source::CostManagement => {
+            ui.horizontal(|ui| {
+                ui.add_sized([110.0, 20.0], egui::Label::new(l.t("Scope", "Étendue")));
+                ui.radio_value(
+                    &mut f.cost_manual,
+                    false,
+                    l.t("Enrollment number", "Numéro d'inscription"),
+                );
+                ui.radio_value(
+                    &mut f.cost_manual,
+                    true,
+                    l.t("Manually input scope", "Étendue saisie manuellement"),
+                );
+            });
+            let hint = if f.cost_manual {
+                l.t(
+                    "/providers/Microsoft.Billing/billingAccounts/<id>, or …/billingAccounts/<id>/billingProfiles/<id>",
+                    "/providers/Microsoft.Billing/billingAccounts/<id>, ou …/billingAccounts/<id>/billingProfiles/<id>",
+                )
+            } else {
+                l.t(
+                    "The enrollment (EA billing account) number",
+                    "Le numéro d'inscription (compte de facturation EA)",
+                )
+            };
+            service_line(
+                ui,
+                l.t("Scope value", "Valeur de l'étendue"),
+                &mut f.location,
+                330.0,
+                hint,
+                acts,
+            );
+            service_line(
+                ui,
+                l.t("Number of months", "Nombre de mois"),
+                &mut f.months,
+                80.0,
+                l.t(
+                    "0 to 120: the current month and the ones before it; 0: the start and end dates below",
+                    "0 à 120 : le mois en cours et ceux qui le précèdent ; 0 : les dates de début et de fin ci-dessous",
+                ),
+                acts,
+            );
+            heading(ui, l.t("Advanced options", "Options avancées"));
+            for (label, value) in [
+                (l.t("Start date", "Date de début"), &mut f.start_date),
+                (l.t("End date", "Date de fin"), &mut f.end_date),
+            ] {
+                service_line(
+                    ui,
+                    label,
+                    value,
+                    120.0,
+                    l.t(
+                        "YYYY-MM-DD; with 0 months, both are required",
+                        "AAAA-MM-JJ ; avec 0 mois, les deux sont obligatoires",
+                    ),
+                    acts,
+                );
+            }
+            l.t(
+                "The tables are listed without reading them; each is read with the sign-in below (a Microsoft Entra token for Azure Resource Manager, the one Azure Resource Graph uses), else the token entered for Azure Resource Graph, else BICRAFT_RESOURCE_GRAPH_TOKEN. Microsoft recommends reading these tables no more than once a day.",
+                "Les tables sont listées sans être lues ; chacune est lue avec la connexion ci-dessous (un jeton Microsoft Entra pour Azure Resource Manager, celui qu'utilise Azure Resource Graph), sinon le jeton saisi pour Azure Resource Graph, sinon BICRAFT_RESOURCE_GRAPH_TOKEN. Microsoft recommande de ne pas lire ces tables plus d'une fois par jour.",
+            )
+        }
+        Source::OutlookCalendar => {
+            heading(ui, l.t("Advanced options", "Options avancées"));
+            let mut tree = !f.flat;
+            ui.checkbox(
+                &mut tree,
+                l.t("Hierarchical navigation", "Navigation hiérarchique"),
+            );
+            f.flat = !tree;
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [110.0, 20.0],
+                    egui::Label::new(l.t("Column view", "Affichage des colonnes")),
+                );
+                ui.radio_value(&mut f.all_columns, false, l.t("Basic", "De base"));
+                ui.radio_value(&mut f.all_columns, true, l.t("All", "Toutes"));
+            });
+            l.t(
+                "Hierarchical navigation lists each calendar's events; without it, one table of every event. Basic gives fourteen columns, All the event's 42 properties.",
+                "La navigation hiérarchique liste les événements de chaque calendrier ; sans elle, une table de tous les événements. De base donne quatorze colonnes, Toutes les 42 propriétés de l'événement.",
+            )
+        }
+        // Learn's two regions (SmartsheetGlobal.Contents("US" | "EU")), then the token
+        Source::Smartsheet => {
+            ui.horizontal(|ui| {
+                ui.add_sized([110.0, 20.0], egui::Label::new(l.t("Region", "Région")));
+                ui.radio_value(&mut f.eu, false, "US");
+                ui.radio_value(&mut f.eu, true, "EU");
+            });
+            heading(ui, l.t("Credentials", "Informations d'identification"));
+            secret_field(ui, l.t("Access token", "Jeton d'accès"), &mut f.secret, acts);
+            l.t(
+                "Power BI Desktop's OAuth sign-in to Smartsheet is not available: paste an API access token created in Smartsheet. It is sent to the region's API host only and kept in memory for this session only, never in the file. Empty: the token entered before, else BICRAFT_SMARTSHEET_TOKEN.",
+                "La connexion OAuth de Power BI Desktop à Smartsheet n'est pas disponible : collez un jeton d'accès à l'API créé dans Smartsheet. Il n'est envoyé qu'à l'hôte de l'API de la région et n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier. Vide : le jeton déjà saisi, sinon BICRAFT_SMARTSHEET_TOKEN.",
+            )
+        }
+        // Learn's three parameters: the data query URL, the display format, the label language
+        Source::Sdmx => {
+            service_line(
+                ui,
+                l.t("Data query URL", "URL de la requête de données"),
+                &mut f.location,
+                330.0,
+                l.t(
+                    "An SDMX REST data query whose service answers SDMX-CSV: https://<service>/data/<agency>,<dataflow>,<version>/<key>",
+                    "Une requête de données SDMX REST dont le service répond en SDMX-CSV : https://<service>/data/<agence>,<flux>,<version>/<clé>",
+                ),
+                acts,
+            );
+            ui.label(l.t("Display format", "Format d'affichage"));
+            ui.indent("bicraft-get-data-sdmx-display", |ui| {
+                for v in SdmxDisplay::ALL {
+                    ui.radio_value(&mut f.display, v, v.text(l));
+                }
+            });
+            service_line(
+                ui,
+                l.t("Label language preference", "Langue de préférence des libellés"),
+                &mut f.language,
+                200.0,
+                l.t(
+                    "Optional: IETF BCP 47 tags in order of preference, such as fr-CH, fr, en; empty: the service's own order",
+                    "Facultatif : des balises IETF BCP 47 par ordre de préférence, comme fr-CH, fr, en ; vide : l'ordre du service",
+                ),
+                acts,
+            );
+            l.t(
+                "Anonymous access: nothing is signed in or stored. The query is the table, so Connect reads it once and shows it checked; codes and labels come as the service writes them (FREQ: Frequency).",
+                "Accès anonyme : rien n'est connecté ni gardé. La requête est la table : Se connecter la lit une fois et l'affiche cochée ; codes et libellés viennent tels que le service les écrit (FREQ: Frequency).",
+            )
+        }
+        // Learn's Data Source Identifier and CDF API URL; the sign-in below
+        Source::Cognite => {
+            service_line(
+                ui,
+                l.t("Data source identifier", "Identificateur de source de données"),
+                &mut f.location,
+                330.0,
+                l.t(
+                    "A CDF project name, such as publicdata, or a data model's OData service URL; a guest's ?tenantId=… is dropped: type the tenant in the sign-in below",
+                    "Un nom de projet CDF, comme publicdata, ou l'URL du service OData d'un modèle de données ; le ?tenantId=… d'un invité est retiré : saisissez le locataire dans la connexion ci-dessous",
+                ),
+                acts,
+            );
+            service_line(
+                ui,
+                l.t("CDF API URL", "URL de l'API CDF"),
+                &mut f.environment,
+                330.0,
+                l.t(
+                    "Optional: https://<cluster>.cognitedata.com, with the API version as its path when the service needs one (…/20230821); empty: https://api.cognitedata.com",
+                    "Facultatif : https://<cluster>.cognitedata.com, avec la version de l'API comme chemin quand le service en demande une (…/20230821) ; vide : https://api.cognitedata.com",
+                ),
+                acts,
+            );
+            l.t(
+                "Microsoft Entra ID only (no token typed here): sign in below for the host that serves the project first. Cognite retires this connector on 2026-12-31; it serves existing reports.",
+                "Microsoft Entra ID seulement (aucun jeton saisi ici) : connectez-vous d'abord ci-dessous pour l'hôte qui sert le projet. Cognite retire ce connecteur le 31 décembre 2026 ; il sert les rapports existants.",
+            )
+        }
+        Source::Datamarts => {
+            service_line(
+                ui,
+                l.t("Server", "Serveur"),
+                &mut f.location,
+                330.0,
+                l.t(
+                    "The datamart's TDS endpoint, such as abcyz.xxxx-datamart.pbidedicated.windows.net",
+                    "Le point de terminaison TDS du datamart, comme abcyz.xxxx-datamart.pbidedicated.windows.net",
+                ),
+                acts,
+            );
+            l.t(
+                "Microsoft Entra ID only (no SQL Server login, no token typed here): sign in below for this endpoint first. Without a server Power BI Desktop lists the account's datamarts; no public API gives their endpoints, so BIcraft needs the server.",
+                "Microsoft Entra ID seulement (ni identifiant SQL Server, ni jeton saisi ici) : connectez-vous d'abord ci-dessous pour ce point de terminaison. Sans serveur, Power BI Desktop liste les datamarts du compte ; aucune API publique ne donne leurs points de terminaison, donc BIcraft a besoin du serveur.",
+            )
+        }
+        // Synapse.Contents() takes no parameter: the sign-ins below are all it needs
+        Source::SynapseWorkspace => l.t(
+            "Nothing to type: Connect lists your workspaces. Sign in below twice, once to Azure Resource Manager (it lists the workspaces and pools; the Azure Resource Graph sign-in serves too) and once to sql.azuresynapse.net (the pools' databases and tables).",
+            "Rien à saisir : Se connecter liste vos espaces de travail. Connectez-vous ci-dessous deux fois, une fois à Azure Resource Manager (il liste les espaces de travail et les pools ; la connexion d'Azure Resource Graph sert aussi) et une fois à sql.azuresynapse.net (les bases de données et tables des pools).",
+        ),
+        Source::AtScale | Source::AnalysisServices => {
+            let (url_hint, database) = if source == Source::AtScale {
+                (
+                    l.t(
+                        "The XMLA endpoint's URL: https://<host>:10502/xmla/<organization>",
+                        "L'URL du point de terminaison XMLA : https://<hôte>:10502/xmla/<organisation>",
+                    ),
+                    false,
+                )
+            } else {
+                (
+                    l.t(
+                        "The URL of the server's msmdpump.dll: https://<host>/olap/msmdpump.dll",
+                        "L'URL du fichier msmdpump.dll du serveur : https://<hôte>/olap/msmdpump.dll",
+                    ),
+                    true,
+                )
+            };
+            service_line(
+                ui,
+                l.t("Server", "Serveur"),
+                &mut f.location,
+                330.0,
+                url_hint,
+                acts,
+            );
+            if database {
+                service_line(
+                    ui,
+                    l.t("Database", "Base de données"),
+                    &mut f.database,
+                    200.0,
+                    l.t(
+                        "Optional: list only this database's cubes",
+                        "Facultatif : ne lister que les cubes de cette base",
+                    ),
+                    acts,
+                );
+            }
+            heading(ui, l.t("Credentials", "Informations d'identification"));
+            let offered = CubeAuth::offered(source);
+            if !offered.contains(&f.cube_auth) {
+                f.cube_auth = CubeAuth::Basic;
+            }
+            ui.horizontal(|ui| {
+                for a in offered {
+                    ui.radio_value(&mut f.cube_auth, *a, a.text(source, l));
+                }
+            });
+            match f.cube_auth {
+                CubeAuth::Basic => {
+                    if basic_fields(ui, &mut f.user, &mut f.secret, l) {
+                        acts.push(Act::Connect);
+                    }
+                }
+                CubeAuth::Token => secret_field(ui, CubeAuth::Token.text(source, l), &mut f.secret, acts),
+                CubeAuth::Anonymous => {}
+            }
+            if source == Source::AtScale {
+                l.t(
+                    "Sent over HTTPS only. Kept in memory for this session only, never in the file. Empty: the credential entered before for this endpoint, else BICRAFT_ATSCALE_USER and BICRAFT_ATSCALE_PASSWORD, else BICRAFT_ATSCALE_TOKEN. Windows sign-in (Kerberos) is not supported.",
+                    "Envoyées en HTTPS seulement. Gardées en mémoire pour cette session seulement, jamais dans le fichier. Vide : les informations déjà saisies pour ce point de terminaison, sinon BICRAFT_ATSCALE_USER et BICRAFT_ATSCALE_PASSWORD, sinon BICRAFT_ATSCALE_TOKEN. La connexion Windows (Kerberos) n'est pas prise en charge.",
+                )
+            } else {
+                l.t(
+                    "A password or token is sent over HTTPS only; an http:// endpoint takes anonymous access only. Kept in memory for this session only, never in the file. Empty: the credential entered before for this endpoint, else its sign-in below, else BICRAFT_ANALYSISSERVICES_USER and BICRAFT_ANALYSISSERVICES_PASSWORD, else BICRAFT_ANALYSISSERVICES_TOKEN. Windows sign-in is not supported.",
+                    "Un mot de passe ou un jeton n'est envoyé qu'en HTTPS ; un point de terminaison http:// ne prend que l'accès anonyme. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : les informations déjà saisies pour ce point de terminaison, sinon sa connexion ci-dessous, sinon BICRAFT_ANALYSISSERVICES_USER et BICRAFT_ANALYSISSERVICES_PASSWORD, sinon BICRAFT_ANALYSISSERVICES_TOKEN. La connexion Windows n'est pas prise en charge.",
+                )
+            }
         }
         _ => {
             service_line(
@@ -4414,6 +5848,212 @@ fn service_fields(
     ui.label(RichText::new(note).color(t.text_dim));
 }
 
+/// Sign in with Microsoft Entra ID ([`Source::entra_sign_in`]): the flow, the application
+/// registered in the tenant, the tenant, the authority, BigQuery's or Starburst's scope, which Fabric host,
+/// remember, the button, then where the sign-in stands.
+fn entra_sign_in_fields(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
+    let source = d.source;
+    // what the sign-in is for is typed (a fixed host otherwise: Fabric's, Business Central's)
+    let typed = match source {
+        Source::Fhir | Source::Intune | Source::AnalysisServices | Source::Datamarts => {
+            !d.service.location.trim().is_empty()
+        }
+        Source::BigQueryEntra => !d.service.scope.trim().is_empty(),
+        Source::Kusto => !d.cloud.server.trim().is_empty(),
+        Source::AzureBlob | Source::AzureDataLake | Source::AzureTable => {
+            !d.storage.account.trim().is_empty()
+        }
+        Source::StarburstEntra => !d.sql.server.trim().is_empty() && !d.service.scope.trim().is_empty(),
+        Source::OData => !d.url.trim().is_empty(),
+        Source::Dataverse | Source::DataverseLegacy => !d.cloud.server.trim().is_empty(),
+        _ => true,
+    };
+    let s = &mut d.sign_in;
+    ui.add_space(6.0);
+    ui.label(RichText::new(l.t("Sign-in", "Connexion")).font(theme::bold(13.0)));
+    if matches!(source, Source::FabricSql | Source::FabricSqlAnalytics) {
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [110.0, 20.0],
+                egui::Label::new(l.t("Sign in to", "Se connecter à")),
+            );
+            ui.radio_value(&mut s.fabric_sql, false, FABRIC_API_HOST);
+            ui.radio_value(&mut s.fabric_sql, true, FABRIC_SQL_HOST);
+        });
+    }
+    if source == Source::SynapseWorkspace {
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [110.0, 20.0],
+                egui::Label::new(l.t("Sign in to", "Se connecter à")),
+            );
+            ui.radio_value(&mut s.fabric_sql, false, "Azure Resource Manager");
+            ui.radio_value(&mut s.fabric_sql, true, SYNAPSE_SQL_DOMAIN);
+        });
+    }
+    let form = &mut s.form;
+    ui.horizontal(|ui| {
+        ui.radio_value(
+            &mut form.device,
+            false,
+            l.t("In the browser", "Dans le navigateur"),
+        );
+        ui.radio_value(
+            &mut form.device,
+            true,
+            l.t("With a device code", "Avec un code d'appareil"),
+        );
+    });
+    let mut lines = vec![
+        (
+            l.t("Application ID", "ID d'application"),
+            l.t(
+                "Empty: BICRAFT_SIGNIN_CLIENT_ID. The public client your organization registered for BIcraft.",
+                "Vide : BICRAFT_SIGNIN_CLIENT_ID. Le client public que votre organisation a inscrit pour BIcraft.",
+            ),
+            &mut form.client_id,
+        ),
+        (
+            l.t("Tenant", "Locataire"),
+            l.t(
+                "Empty: BICRAFT_SIGNIN_TENANT, else any organization.",
+                "Vide : BICRAFT_SIGNIN_TENANT, sinon toute organisation.",
+            ),
+            &mut form.tenant,
+        ),
+        (
+            l.t("Authority", "Autorité"),
+            l.t(
+                "Empty: BICRAFT_SIGNIN_AUTHORITY, else https://login.microsoftonline.com.",
+                "Vide : BICRAFT_SIGNIN_AUTHORITY, sinon https://login.microsoftonline.com.",
+            ),
+            &mut form.authority,
+        ),
+    ];
+    if source == Source::BigQueryEntra {
+        lines.push((
+            l.t("Scope", "Étendue"),
+            l.t(
+                "Required: the scope of the Microsoft Entra application your Google workforce pool's provider trusts, such as api://<application id>/.default",
+                "Obligatoire : l'étendue de l'application Microsoft Entra à laquelle le fournisseur de votre pool d'identités de personnel Google fait confiance, comme api://<ID d'application>/.default",
+            ),
+            &mut d.service.scope,
+        ));
+    } else if source == Source::StarburstEntra {
+        lines.push((
+            l.t("Scope", "Étendue"),
+            l.t(
+                "Required: the scope of the Starburst coordinator's Microsoft Entra application, as its administrator registered it, such as api://<application id>/.default",
+                "Obligatoire : l'étendue de l'application Microsoft Entra du coordinateur Starburst, telle que son administrateur l'a inscrite, comme api://<ID d'application>/.default",
+            ),
+            &mut d.service.scope,
+        ));
+    }
+    for (label, hint, value) in lines {
+        ui.horizontal(|ui| {
+            let lb = ui.add_sized([110.0, 20.0], egui::Label::new(label));
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .char_limit(512)
+                    .desired_width(330.0),
+            )
+            .labelled_by(lb.id)
+            .on_hover_text(hint);
+        });
+    }
+    ui.checkbox(
+        &mut form.remember,
+        l.t(
+            "Stay signed in (kept in this computer's credential store)",
+            "Rester connecté (gardé dans le magasin d'identifiants de cet ordinateur)",
+        ),
+    );
+    let note = match source {
+        Source::Fhir => l.t(
+            "Signs in to this server (its audience its base URL, the scope user_impersonation); the token is sent to this server only.",
+            "Se connecte à ce serveur (son audience l'URL de base, l'étendue user_impersonation) ; le jeton n'est envoyé qu'à ce serveur.",
+        ),
+        Source::BigQueryEntra => l.t(
+            "Signs in to the application your Google workforce pool trusts; its token is exchanged for a Google token.",
+            "Se connecte à l'application à laquelle votre pool d'identités de personnel Google fait confiance ; son jeton est échangé contre un jeton Google.",
+        ),
+        Source::Intune => l.t(
+            "Signs in for this feed (a token for Intune, https://api.manage.microsoft.com/, when the feed is on an Intune host); the token is sent to this feed only.",
+            "Se connecte pour ce flux (un jeton pour Intune, https://api.manage.microsoft.com/, quand le flux est sur un hôte Intune) ; le jeton n'est envoyé qu'à ce flux.",
+        ),
+        Source::FabricSql | Source::FabricSqlAnalytics => l.t(
+            "Sign in to both, one after the other: api.fabric.microsoft.com lists the workspace's items through the Fabric REST API, fabric.microsoft.com reads them at their SQL endpoints.",
+            "Connectez-vous aux deux, l'un après l'autre : api.fabric.microsoft.com liste les éléments de l'espace de travail par l'API REST de Fabric, fabric.microsoft.com les lit à leurs points de terminaison SQL.",
+        ),
+        Source::Dataverse => l.t(
+            "Signs in to this environment (the scope its own URL); the token is sent to its SQL endpoint only.",
+            "Se connecte à cet environnement (l'étendue sa propre URL) ; le jeton n'est envoyé qu'à son point de terminaison SQL.",
+        ),
+        Source::BusinessCentral => l.t(
+            "Signs in to https://api.businesscentral.dynamics.com/, which serves every environment of the account's organization.",
+            "Se connecte à https://api.businesscentral.dynamics.com/, qui sert tous les environnements de l'organisation du compte.",
+        ),
+        Source::Kusto => l.t(
+            "Signs in to this cluster (the scope its own URL, https://<cluster>/.default); the token is sent to this cluster only.",
+            "Se connecte à ce cluster (l'étendue sa propre URL, https://<cluster>/.default) ; le jeton n'est envoyé qu'à ce cluster.",
+        ),
+        Source::ResourceGraph | Source::CostManagement => l.t(
+            "Signs in to Azure Resource Manager (https://management.azure.com/.default): one sign-in that Azure Resource Graph and Azure Cost Management share.",
+            "Se connecte à Azure Resource Manager (https://management.azure.com/.default) : une seule connexion que partagent Azure Resource Graph et Azure Cost Management.",
+        ),
+        Source::AzureBlob | Source::AzureDataLake | Source::AzureTable => l.t(
+            "Signs in to Azure Storage (https://storage.azure.com/.default) for this account, used with Organizational account when no token is typed; the token is sent to this account only.",
+            "Se connecte à Azure Storage (https://storage.azure.com/.default) pour ce compte, utilisé avec Compte professionnel quand aucun jeton n'est saisi ; le jeton n'est envoyé qu'à ce compte.",
+        ),
+        Source::OneLake => l.t(
+            "Signs in to Azure Storage (https://storage.azure.com/.default) for OneLake (the Azure Storage account onelake); the token is sent to OneLake only.",
+            "Se connecte à Azure Storage (https://storage.azure.com/.default) pour OneLake (le compte Azure Storage onelake) ; le jeton n'est envoyé qu'à OneLake.",
+        ),
+        Source::StarburstEntra => l.t(
+            "Signs in to this server with the scope its coordinator's application names; the token is sent to this server only.",
+            "Se connecte à ce serveur avec l'étendue que nomme l'application de son coordinateur ; le jeton n'est envoyé qu'à ce serveur.",
+        ),
+        Source::AnalysisServices => l.t(
+            "Signs in to this endpoint (the scope its host's, https://<host>/.default); the token is sent to this endpoint only, over HTTPS.",
+            "Se connecte à ce point de terminaison (l'étendue celle de son hôte, https://<hôte>/.default) ; le jeton n'est envoyé qu'à ce point de terminaison, en HTTPS.",
+        ),
+        Source::OutlookCalendar => l.t(
+            "Signs in to Microsoft Graph (https://graph.microsoft.com/.default), with the delegated permissions the application is granted, such as Calendars.Read.",
+            "Se connecte à Microsoft Graph (https://graph.microsoft.com/.default), avec les autorisations déléguées accordées à l'application, comme Calendars.Read.",
+        ),
+        Source::Cognite => l.t(
+            "Signs in for the host that serves the project: the data model URL's, else the CDF API URL's, else https://api.cognitedata.com (the scope <scheme>://<host>/.default); the token is sent to that host only.",
+            "Se connecte pour l'hôte qui sert le projet : celui de l'URL du modèle de données, sinon celui de l'URL de l'API CDF, sinon https://api.cognitedata.com (l'étendue <schéma>://<hôte>/.default) ; le jeton n'est envoyé qu'à cet hôte.",
+        ),
+        Source::Datamarts => l.t(
+            "Signs in to this endpoint (as an Azure SQL database, the scope https://database.windows.net/.default); the token is sent to this endpoint only.",
+            "Se connecte à ce point de terminaison (comme une base Azure SQL, l'étendue https://database.windows.net/.default) ; le jeton n'est envoyé qu'à ce point de terminaison.",
+        ),
+        // OData, Common Data Service (legacy): a web source's sign-in
+        _ => l.t(
+            "Signs in for this URL (the scope its host's, <scheme>://<host>/.default); the token is sent to addresses under this URL only.",
+            "Se connecte pour cette URL (l'étendue celle de son hôte, <schéma>://<hôte>/.default) ; le jeton n'est envoyé qu'aux adresses sous cette URL.",
+        ),
+    };
+    ui.label(RichText::new(note).color(t.text_dim));
+    let ready = !s.busy && typed;
+    if ui
+        .add_enabled(
+            ready,
+            egui::Button::new(l.t(
+                "Sign in with Microsoft Entra ID",
+                "Se connecter avec Microsoft Entra ID",
+            )),
+        )
+        .clicked()
+    {
+        acts.push(Act::SignIn);
+    }
+    if let Some(st) = &s.state {
+        crate::source_settings::sign_in_status(ui, st, s.opened.as_deref(), l, t);
+    }
+}
+
 /// How a search cluster signs in, one of `choices`, in a combo box labelled Authentication.
 fn search_auth(ui: &mut Ui, auth: &mut SearchAuth, choices: &[SearchAuth], l: Lang) {
     ui.horizontal(|ui| {
@@ -4427,6 +6067,48 @@ fn search_auth(ui: &mut Ui, auth: &mut SearchAuth, choices: &[SearchAuth], l: La
             .show_ui(ui, |ui| {
                 for a in choices {
                     ui.selectable_value(auth, *a, a.text(l));
+                }
+            })
+            .response
+            .labelled_by(r.id);
+    });
+}
+
+/// The Intune Data Warehouse's days of history (`maxHistoryDays`: not sent, or one of the
+/// values Learn lists), in a combo box labelled Days of history.
+fn history_days(ui: &mut Ui, days: &mut Option<u32>, l: Lang) {
+    let text = |d: Option<u32>| match d {
+        None => l
+            .t(
+                "Not set (the warehouse's default)",
+                "Non défini (valeur par défaut de l'entrepôt)",
+            )
+            .to_string(),
+        Some(1) => l.t("1 day", "1 jour").to_string(),
+        Some(n) => format!("{n} {}", l.t("days", "jours")),
+    };
+    ui.horizontal(|ui| {
+        let r = ui.add_sized(
+            [110.0, 20.0],
+            egui::Label::new(l.t("Days of history", "Jours d'historique")),
+        );
+        egui::ComboBox::from_id_salt("bicraft-get-data-history-days")
+            .selected_text(text(*days))
+            .width(330.0)
+            .show_ui(ui, |ui| {
+                for d in [
+                    None,
+                    Some(1),
+                    Some(2),
+                    Some(3),
+                    Some(4),
+                    Some(5),
+                    Some(6),
+                    Some(7),
+                    Some(14),
+                    Some(30),
+                ] {
+                    ui.selectable_value(days, d, text(d));
                 }
             })
             .response
@@ -4648,9 +6330,21 @@ fn file_fields(ui: &mut Ui, d: &mut GetData, l: Lang, browse: bool, files: &[Str
 
 fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<Act>, close: &mut bool) {
     let busy = d.busy;
+    let nested = d.levels.len() > 1;
     let Some(n) = d.nav.as_mut() else { return };
-    ui.label(RichText::new(clip(&n.path, 120)).color(t.text_dim));
+    ui.horizontal(|ui| {
+        // a level opened from a container: the one above
+        if nested
+            && ui
+                .add_enabled(!busy, egui::Button::new(l.t("Up one level", "Niveau supérieur")))
+                .clicked()
+        {
+            acts.push(Act::Up);
+        }
+        ui.label(RichText::new(clip(&n.path, 120)).color(t.text_dim));
+    });
     ui.add_space(4.0);
+    let mut focus_first = std::mem::take(&mut n.focus_first);
     ui.horizontal_top(|ui| {
         // the items
         ui.vertical(|ui| {
@@ -4677,13 +6371,18 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
                         }
                         return;
                     }
+                    let open_hint = l.t(
+                        "Open: list what it holds",
+                        "Ouvrir : lister ce qu'il contient",
+                    );
                     for (i, it) in n.items.iter().enumerate() {
                         if !needle.is_empty() && !it.name.to_lowercase().contains(&needle) {
                             continue;
                         }
                         ui.horizontal(|ui| {
                             let mut on = n.checked.contains(&i);
-                            let ok = it.error.is_none();
+                            // a container loads nothing itself: it opens
+                            let ok = it.error.is_none() && it.open.is_none();
                             let check = ui.add_enabled(ok, egui::Checkbox::without_text(&mut on));
                             let label = format!("{} {}", l.t("Load", "Charger"), it.name);
                             check.widget_info(|| {
@@ -4696,20 +6395,38 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
                                     n.checked.remove(&i);
                                 }
                             }
-                            let kind = kind_text(&it.kind, l);
-                            let mut text = RichText::new(format!("{}  ({kind})", clip(&it.name, 60)));
-                            if it.hidden || !ok {
+                            let kind = match it.kind.as_str() {
+                                "Folder" if it.open.is_some() => l.t("folder", "dossier"),
+                                k => kind_text(k, l),
+                            };
+                            let shown = format!("{}  ({kind})", clip(&it.name, 60));
+                            let mut text = RichText::new(match it.open {
+                                Some(_) => format!("{shown} ›"),
+                                None => shown,
+                            });
+                            if it.hidden || (!ok && it.open.is_none()) {
                                 text = text.color(t.text_dim);
                             }
                             let r = ui.selectable_label(n.selected == Some(i), text);
-                            let r = match &it.error {
-                                Some(e) => r.on_hover_text(format!("⚠ {}", clip(e, 300))),
-                                None => r,
+                            if std::mem::take(&mut focus_first) {
+                                r.request_focus();
+                            }
+                            let r = match (&it.error, &it.open) {
+                                (Some(e), _) => r.on_hover_text(format!("⚠ {}", clip(e, 300))),
+                                (None, Some(_)) => r.on_hover_text(open_hint),
+                                (None, None) => r,
                             };
                             if r.clicked() {
                                 acts.push(Act::Select(i));
                             }
                         });
+                        // the selected cube's fields, under it
+                        if n.selected == Some(i)
+                            && let Some(c) = n.cubes.get_mut(&i)
+                            && crate::cube_tree::show(ui, i, c, l, t)
+                        {
+                            acts.push(Act::Fields(i));
+                        }
                     }
                 });
         });
@@ -4811,6 +6528,11 @@ pub(crate) fn kind_text(kind: &str, l: Lang) -> &'static str {
         "View" => l.t("view", "vue"),
         "Query" => l.t("query", "requête"),
         "Sheet" => l.t("sheet", "feuille"),
+        "Report" => l.t("report", "rapport"),
+        "Workspace" => l.t("workspace", "espace de travail"),
+        "ServerlessSqlPool" => l.t("serverless SQL pool", "pool SQL serverless"),
+        "DedicatedSqlPool" => l.t("dedicated SQL pool", "pool SQL dédié"),
+        "Database" => l.t("database", "base de données"),
         "Page" => l.t("page", "page"),
         "Table" => l.t("table", "tableau"),
         "DefinedName" => l.t("named range", "plage nommée"),
@@ -4820,6 +6542,7 @@ pub(crate) fn kind_text(kind: &str, l: Lang) -> &'static str {
         "Folder" => l.t("file list", "liste de fichiers"),
         "Combined" => l.t("files appended", "fichiers ajoutés"),
         "Cube" => l.t("cube", "cube"),
+        "Perspective" => l.t("perspective", "perspective"),
         "Dimension" => l.t("dimension", "dimension"),
         "Measure" => l.t("measure", "mesure"),
         _ => l.t("item", "élément"),

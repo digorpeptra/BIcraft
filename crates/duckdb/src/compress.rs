@@ -1,13 +1,16 @@
 //! Column segments decoded into values: uncompressed, constant, run-length, bit-packed,
-//! dictionary, FSST, ALP and ALPRD segments, and validity masks (docs/formats/duckdb.md,
+//! dictionary, FSST, DictFSST, ZSTD, Chimp, Patas, ALP, ALPRD and Roaring segments, and validity masks (docs/formats/duckdb.md,
 //! *Compressions*). Other compressions are refused by name.
 //!
 //! Role: decompress duckdb column
 
 use crate::alp::{self, Float};
 use crate::block::{Image, le_u32, le_u64};
+use crate::chimp;
 use crate::fsst::Decoder;
+use crate::roaring::roaring;
 use crate::value::Phys;
+use crate::zstd::zstd;
 use crate::{Result, corrupt, unsupported};
 
 /// Values per bit-packing metadata group.
@@ -59,7 +62,7 @@ impl Segment<'_> {
 
 fn refuse(compression: u64, what: &str) -> crate::Error {
     unsupported(format!(
-        "{} compression of {what} (BIcraft reads Uncompressed, Constant, RLE, BitPacking, Dictionary, FSST, ALP and ALPRD)",
+        "{} compression of {what} (BIcraft reads Uncompressed, Constant, RLE, BitPacking, Dictionary, FSST, DictFSST, ZSTD, Chimp, Patas, ALP, ALPRD and Roaring, and Empty NULL masks)",
         compression_name(compression)
     ))
 }
@@ -93,15 +96,21 @@ pub(crate) fn fixed(seg: &Segment, phys: Phys, constant: Option<u128>, what: &st
             Ok(vec![v; seg.count])
         }
         3 => rle(seg.bytes()?, seg.count, size),
-        6 if size <= 8 => bitpacked(seg.bytes()?, seg.count, size),
-        6 => Err(unsupported(format!("BitPacking of 128-bit values ({what})"))),
+        6 => bitpacked(seg.bytes()?, seg.count, size),
+        8 => chimp::chimp(seg.bytes()?, seg.offset, seg.count, float(phys, what)?),
+        9 => chimp::patas(seg.bytes()?, seg.count, float(phys, what)?),
+        // Roaring BOOLEAN (storage version 68): the rows set are the true ones.
+        13 if phys == Phys::Bool => Ok(roaring(seg.bytes()?, seg.count)?
+            .into_iter()
+            .map(u128::from)
+            .collect()),
         10 => alp::alp(seg.bytes()?, seg.count, float(phys, what)?),
         11 => alp::alprd(seg.bytes()?, seg.count, float(phys, what)?),
         c => Err(refuse(c, what)),
     }
 }
 
-/// The float type an ALP or ALPRD segment holds; DuckDB uses them for FLOAT and DOUBLE only.
+/// The float type a Chimp, Patas, ALP or ALPRD segment holds; DuckDB uses them for FLOAT and DOUBLE only.
 fn float(phys: Phys, what: &str) -> Result<Float> {
     match phys {
         Phys::F32 => Ok(Float::Single),
@@ -138,46 +147,76 @@ fn rle(b: &[u8], count: usize, size: usize) -> Result<Vec<u128>> {
     Ok(out)
 }
 
+/// The `width` bits (at most 64) from bit `bit` of `data`, least significant bit first; bits past
+/// the end of `data` read as zero.
+fn bits_at(data: &[u8], bit: usize, width: usize) -> u64 {
+    if width == 0 {
+        return 0;
+    }
+    let mut v: u128 = 0;
+    let first = bit / 8;
+    let last = (bit + width - 1) / 8;
+    for (k, byte) in data.get(first..=last).unwrap_or_default().iter().enumerate() {
+        v |= u128::from(*byte) << (8 * k);
+    }
+    v >>= bit % 8;
+    let mask = if width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    };
+    (v as u64) & mask
+}
+
+/// The bytes `count` values of `width` bits take from `at`, refused past the segment.
+fn packed_area(b: &[u8], at: usize, count: usize, width: usize) -> Result<&[u8]> {
+    let need = count
+        .checked_mul(width)
+        .map(|bits| bits.div_ceil(8))
+        .ok_or_else(|| corrupt("bit-packed values past the end of their segment"))?;
+    at.checked_add(need)
+        .and_then(|end| b.get(at..end))
+        .ok_or_else(|| corrupt("bit-packed values past the end of their segment"))
+}
+
 /// `count` values of `width` bits each, packed least significant bit first from `at`.
 pub(crate) fn unpack(b: &[u8], at: usize, count: usize, width: usize) -> Result<Vec<u64>> {
     if width > 64 {
         return Err(corrupt(format!("a bit width of {width}")));
     }
-    let mut out = Vec::with_capacity(count);
-    if width == 0 {
-        out.resize(count, 0);
-        return Ok(out);
-    }
-    let need = (count * width).div_ceil(8);
-    let data = at
-        .checked_add(need)
-        .and_then(|end| b.get(at..end))
-        .ok_or_else(|| corrupt("bit-packed values past the end of their segment"))?;
-    for i in 0..count {
-        let bit = i * width;
-        let mut v: u128 = 0;
-        let first = bit / 8;
-        let last = (bit + width - 1) / 8;
-        for (k, byte) in data.get(first..=last).unwrap_or_default().iter().enumerate() {
-            v |= u128::from(*byte) << (8 * k);
-        }
-        v >>= bit % 8;
-        let mask = if width == 64 {
-            u64::MAX
-        } else {
-            (1u64 << width) - 1
-        };
-        out.push((v as u64) & mask);
-    }
-    Ok(out)
+    let data = packed_area(b, at, count, width)?;
+    Ok((0..count).map(|i| bits_at(data, i * width, width)).collect())
 }
 
+/// [`unpack`] for widths up to 128 bits (BitPacking of HUGEINT and UHUGEINT, whose packer writes
+/// the same least-significant-bit-first stream in 32-bit words, `bitpacking_hugeint.cpp`).
+fn unpack_wide(b: &[u8], at: usize, count: usize, width: usize) -> Result<Vec<u128>> {
+    if width > 128 {
+        return Err(corrupt(format!("a bit width of {width}")));
+    }
+    let data = packed_area(b, at, count, width)?;
+    Ok((0..count)
+        .map(|i| {
+            let bit = i * width;
+            let low = bits_at(data, bit, width.min(64));
+            let high = bits_at(data, bit + 64, width.saturating_sub(64));
+            (u128::from(high) << 64) | u128::from(low)
+        })
+        .collect())
+}
+
+/// BitPacking: groups of 2048 values, each with its mode and its values' frame of reference,
+/// step or bit width; `size` is the values' size in bytes (1 to 16).
 fn bitpacked(b: &[u8], count: usize, size: usize) -> Result<Vec<u128>> {
     let bits = size * 8;
-    let mask: u64 = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let mask: u128 = if bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    };
     let meta_end = usize::try_from(le_u64(b, 0).ok_or_else(|| corrupt("a bit-packing header"))?)
         .map_err(|_| corrupt("a bit-packing header"))?;
-    let read_t = |at: usize| -> Result<u64> { Ok(raw_at(b, at, size)? as u64) };
+    let read_t = |at: usize| -> Result<u128> { raw_at(b, at, size) };
     let mut out = Vec::with_capacity(count);
     let mut group = 0usize;
     while out.len() < count {
@@ -193,15 +232,14 @@ fn bitpacked(b: &[u8], count: usize, size: usize) -> Result<Vec<u128>> {
             // constant
             2 => {
                 let v = read_t(at)?;
-                out.extend(std::iter::repeat_n(u128::from(v), n));
+                out.extend(std::iter::repeat_n(v, n));
             }
             // constant delta: frame of reference, then the step
             3 => {
                 let base = read_t(at)?;
                 let step = read_t(at + size)?;
                 for i in 0..n {
-                    let v = step.wrapping_mul(i as u64).wrapping_add(base) & mask;
-                    out.push(u128::from(v));
+                    out.push(step.wrapping_mul(i as u128).wrapping_add(base) & mask);
                 }
             }
             // frame of reference, and delta then frame of reference
@@ -213,20 +251,20 @@ fn bitpacked(b: &[u8], count: usize, size: usize) -> Result<Vec<u128>> {
                 if width > bits {
                     return Err(corrupt(format!("a bit width of {width} for {bits}-bit values")));
                 }
-                let mut prev = 0u64;
+                let mut prev = 0u128;
                 if mode == 4 {
                     prev = read_t(at)?;
                     at += size;
                 }
                 // groups of 32 are packed whole
-                let packed = unpack(b, at, n.div_ceil(32) * 32, width)?;
+                let packed = unpack_wide(b, at, n.div_ceil(32) * 32, width)?;
                 for p in packed.into_iter().take(n) {
                     let mut v = p.wrapping_add(base) & mask;
                     if mode == 4 {
                         v = v.wrapping_add(prev) & mask;
                         prev = v;
                     }
-                    out.push(u128::from(v));
+                    out.push(v);
                 }
             }
             m => return Err(corrupt(format!("bit-packing mode {m}"))),
@@ -250,6 +288,9 @@ pub(crate) fn validity(seg: &Segment, has_null: bool, what: &str) -> Result<Vec<
                 .collect()
         }
         2 => Ok(vec![!has_null; seg.count]),
+        13 => roaring(seg.bytes()?, seg.count),
+        // Empty: the column's data records its NULLs (DictFSST's entry 0).
+        14 => Ok(vec![true; seg.count]),
         c => Err(refuse(c, &format!("the NULL mask of {what}"))),
     }
 }
@@ -295,7 +336,9 @@ fn overflow_string(img: &Image, mut block: i64, offset: i32, max: usize) -> Resu
 /// String segments: one byte string per row (NULL rows give empty strings; the validity
 /// mask says which). `budget` is how many bytes of text the caller still accepts: a hostile
 /// dictionary could repeat one long string on every row.
-pub(crate) fn strings(seg: &Segment, what: &str, budget: &mut usize) -> Result<Vec<Vec<u8>>> {
+/// A segment's strings; `None` is a NULL the segment's data records itself (DictFSST, whose
+/// column then has an Empty NULL mask).
+pub(crate) fn strings(seg: &Segment, what: &str, budget: &mut usize) -> Result<Vec<Option<Vec<u8>>>> {
     let mut spend = |len: usize| -> Result<()> {
         *budget = budget.checked_sub(len).ok_or_else(|| {
             unsupported(format!(
@@ -304,15 +347,18 @@ pub(crate) fn strings(seg: &Segment, what: &str, budget: &mut usize) -> Result<V
         })?;
         Ok(())
     };
+    let all = |v: Vec<Vec<u8>>| v.into_iter().map(Some).collect();
     match seg.compression {
-        1 => uncompressed_strings(seg, &mut spend),
-        4 => dictionary(seg.bytes()?, seg.count, &mut spend),
-        7 => fsst(seg.bytes()?, seg.count, &mut spend),
+        1 => uncompressed_strings(seg, &mut spend).map(all),
+        4 => dictionary(seg.bytes()?, seg.count, &mut spend).map(all),
+        7 => fsst(seg.bytes()?, seg.count, &mut spend).map(all),
+        12 => zstd(seg, &mut spend).map(all),
+        15 => dict_fsst(seg.bytes()?, seg.count, &mut spend),
         c => Err(refuse(c, what)),
     }
 }
 
-type Spend<'s> = &'s mut dyn FnMut(usize) -> Result<()>;
+pub(crate) type Spend<'s> = &'s mut dyn FnMut(usize) -> Result<()>;
 
 fn uncompressed_strings(seg: &Segment, spend: Spend) -> Result<Vec<Vec<u8>>> {
     let max = seg.img.len();
@@ -438,6 +484,116 @@ fn fsst(b: &[u8], count: usize, spend: Spend) -> Result<Vec<Vec<u8>>> {
     Ok(out)
 }
 
+/// DictFSST (DuckDB 1.3 and later): a 16-byte header (`u32` dictionary size, `u32` entry count,
+/// `u8` mode, `u8` width of the entry lengths, `u8` width of the row indexes, a pad byte, `u32`
+/// FSST table size), then at 8-byte-aligned offsets the dictionary, the FSST table, the
+/// bit-packed entry lengths and the bit-packed row indexes. Entry 0 is a NULL. Mode 0 keeps the
+/// entries as they are, mode 1 FSST-encodes them, mode 2 FSST-encodes one entry per row, in
+/// order, with no row indexes (`dict_fsst/decompression.cpp`).
+fn dict_fsst(b: &[u8], count: usize, spend: Spend) -> Result<Vec<Option<Vec<u8>>>> {
+    let bad = |what: &str| corrupt(format!("a DictFSST segment with {what}"));
+    let u32_at = |at: usize| le_u32(b, at).map(|v| v as usize).ok_or_else(|| bad("no header"));
+    let byte = |at: usize| {
+        b.get(at)
+            .copied()
+            .map(usize::from)
+            .ok_or_else(|| bad("no header"))
+    };
+    let (dict_size, entries, mode) = (u32_at(0)?, u32_at(4)?, byte(8)?);
+    let (lengths_width, index_width, table_size) = (byte(9)?, byte(10)?, u32_at(12)?);
+    if mode > 2 {
+        return Err(bad(&format!("mode {mode}")));
+    }
+    // Every entry but the NULL one is some row's string.
+    if entries == 0 || entries > count.saturating_add(1) {
+        return Err(bad(&format!("{entries} entries for {count} rows")));
+    }
+    let align = |at: usize| {
+        at.checked_add(7)
+            .map(|a| a & !7)
+            .ok_or_else(|| bad("offsets past its block"))
+    };
+    let dict_at = 16usize;
+    let table_at = align(
+        dict_at
+            .checked_add(dict_size)
+            .ok_or_else(|| bad("a dictionary past its block"))?,
+    )?;
+    let lengths_at = align(
+        table_at
+            .checked_add(table_size)
+            .ok_or_else(|| bad("a table past its block"))?,
+    )?;
+    let lengths_space = entries.div_ceil(32) * 32 * lengths_width / 8;
+    let index_at = align(
+        lengths_at
+            .checked_add(lengths_space)
+            .ok_or_else(|| bad("lengths past its block"))?,
+    )?;
+    let lengths = unpack(b, lengths_at, entries, lengths_width)?;
+    let decoder = match mode {
+        0 => None,
+        _ => Some(Decoder::import(
+            b.get(table_at..table_at.saturating_add(table_size))
+                .ok_or_else(|| bad("an FSST table past its block"))?,
+        )?),
+    };
+    let dict = b
+        .get(dict_at..dict_at + dict_size)
+        .ok_or_else(|| bad("a dictionary past its block"))?;
+    let entry = |at: usize, len: usize| -> Result<Vec<u8>> {
+        let bytes = at
+            .checked_add(len)
+            .and_then(|end| dict.get(at..end))
+            .ok_or_else(|| bad("an entry past its dictionary"))?;
+        match &decoder {
+            Some(d) if len > 0 => d.decode(bytes, b.len().saturating_mul(8)),
+            _ => Ok(bytes.to_vec()),
+        }
+    };
+    let mut out = Vec::with_capacity(count);
+    if mode == 2 {
+        if entries != count.saturating_add(1) {
+            return Err(bad(&format!(
+                "{entries} entries for {count} rows stored one by one"
+            )));
+        }
+        let mut at = lengths.first().copied().unwrap_or(0) as usize;
+        for &len in lengths.iter().skip(1) {
+            let len = len as usize;
+            let s = entry(at, len)?;
+            spend(s.len())?;
+            out.push(Some(s));
+            at = at
+                .checked_add(len)
+                .ok_or_else(|| bad("entry offsets past its dictionary"))?;
+        }
+        return Ok(out);
+    }
+    let mut values = Vec::with_capacity(entries);
+    let mut at = 0usize;
+    for &len in &lengths {
+        let len = len as usize;
+        values.push(entry(at, len)?);
+        at = at
+            .checked_add(len)
+            .ok_or_else(|| bad("entry offsets past its dictionary"))?;
+    }
+    for i in unpack(b, index_at, count, index_width)? {
+        let i = i as usize;
+        if i == 0 {
+            out.push(None);
+            continue;
+        }
+        let s = values
+            .get(i)
+            .ok_or_else(|| bad(&format!("row index {i} past its {entries} entries")))?;
+        spend(s.len())?;
+        out.push(Some(s.clone()));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,6 +604,44 @@ mod tests {
         let v: u64 = 5 | (2 << 3) | (7 << 6) | (1 << 9);
         let b = v.to_le_bytes();
         assert_eq!(unpack(&b, 0, 4, 3).unwrap(), vec![5, 2, 7, 1]);
+    }
+
+    #[test]
+    fn hostile_dict_fsst_segments_are_errors() {
+        let mut spend = |_: usize| Ok(());
+        // dictionary size, entries, mode, lengths width, index width, pad, table size
+        let header = |size: u32, entries: u32, mode: u8, lw: u8, iw: u8| {
+            let mut b = vec![0u8; 64];
+            b[..4].copy_from_slice(&size.to_le_bytes());
+            b[4..8].copy_from_slice(&entries.to_le_bytes());
+            b[8..11].copy_from_slice(&[mode, lw, iw]);
+            b
+        };
+        assert!(dict_fsst(&[0u8; 10], 1, &mut spend).is_err());
+        assert!(
+            dict_fsst(&header(0, 2, 3, 0, 0), 1, &mut spend).is_err(),
+            "mode 3"
+        );
+        assert!(
+            dict_fsst(&header(0, 0, 0, 0, 0), 1, &mut spend).is_err(),
+            "no NULL entry"
+        );
+        assert!(
+            dict_fsst(&header(0, u32::MAX, 0, 0, 0), 1, &mut spend).is_err(),
+            "entries past the rows"
+        );
+        assert!(
+            dict_fsst(&header(u32::MAX, 2, 0, 0, 0), 1, &mut spend).is_err(),
+            "a dictionary past the block"
+        );
+        // two entries of length 0, one row whose 8-bit index is 5
+        let mut b = header(0, 2, 0, 0, 8);
+        b[16] = 5;
+        assert!(dict_fsst(&b, 1, &mut spend).is_err(), "an index past the entries");
+        b[16] = 1;
+        assert_eq!(dict_fsst(&b, 1, &mut spend).ok(), Some(vec![Some(Vec::new())]));
+        b[16] = 0;
+        assert_eq!(dict_fsst(&b, 1, &mut spend).ok(), Some(vec![None]));
     }
 
     #[test]

@@ -196,6 +196,9 @@ pub(crate) struct TypeExt {
     pub partition: Option<Vec<Rc<str>>>,
     /// The facets `Type.ReplaceFacets` set, by name (`MaxLength`, `NativeTypeName`, …).
     pub facets: Vec<(&'static str, Value)>,
+    /// A column of a connector's structured values ([`crate::connect::Source::structured`]): a
+    /// model load leaves it out. Kept while a step keeps the column's type.
+    pub structured: bool,
 }
 
 /// A function type's signature.
@@ -405,6 +408,8 @@ pub(crate) enum Native {
     /// `Function.ScalarVector(type, vectorFunction)`: a function of that type that calls
     /// `vectorFunction` with a one-row table of its arguments (`lib::host`).
     ScalarVector(Rc<MType>, Value),
+    /// A function of a connector's navigation table (an OData function import, `remote`).
+    Remote(Rc<super::remote::RemoteFn>),
 }
 
 /// A function value.
@@ -632,6 +637,52 @@ pub(crate) enum Value {
     /// reference to it by name. The evaluator reads it before an expression's value or a
     /// function's argument is used, so only records, lists and tables hold one.
     QueryRef(usize),
+    /// A record a connector reads the first time it is used ([`DeferredRecord`]): read where a
+    /// [`Value::QueryRef`] is, so only records, lists and tables hold one.
+    Deferred(Rc<DeferredRecord>),
+}
+
+/// The record behind a [`Value::Deferred`] (`crate::connect::RemoteValue::Entity`): read once,
+/// its outcome, record, null or error, kept.
+pub(crate) struct DeferredRecord {
+    read: std::sync::Arc<dyn crate::connect::LazyRecord>,
+    connector: &'static str,
+    done: std::cell::OnceCell<Res<Value>>,
+}
+
+impl std::fmt::Debug for DeferredRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeferredRecord")
+            .field("read", &self.done.get().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeferredRecord {
+    pub fn new(read: std::sync::Arc<dyn crate::connect::LazyRecord>, connector: &'static str) -> Self {
+        Self {
+            read,
+            connector,
+            done: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The record (or null), read on the first call.
+    pub fn force(&self, interp: &super::eval::Interp) -> Res<Value> {
+        if let Some(r) = self.done.get() {
+            return r.clone();
+        }
+        let r = match self.read.record() {
+            Ok(Some(fields)) => super::remote::m_value(
+                interp,
+                self.connector,
+                crate::connect::RemoteValue::Record(fields),
+            ),
+            Ok(None) => Ok(Value::Null),
+            Err(e) => Err(super::remote::flow(e)),
+        };
+        self.done.get_or_init(|| r).clone()
+    }
 }
 
 impl Value {
@@ -708,7 +759,7 @@ impl Value {
             Value::Duration(_) => Kind::Duration,
             Value::Binary(_) => Kind::Binary,
             Value::List(_) => Kind::List,
-            Value::Record(_) => Kind::Record,
+            Value::Record(_) | Value::Deferred(_) => Kind::Record,
             Value::Table(_) | Value::Remote(_) | Value::Lazy(_) => Kind::Table,
             Value::Function(_) => Kind::Function,
             Value::Type(_) => Kind::Type,

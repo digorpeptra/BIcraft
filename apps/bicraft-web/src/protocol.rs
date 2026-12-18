@@ -97,6 +97,91 @@ pub fn embed_token(hash: &str) -> Option<String> {
     })
 }
 
+/// The `type` of the message an embedding page posts to hand the frame a new token
+/// (docs/embedding.md, "Renewal in the frame"): `{"type": "bicraft-embed-token", "token": "bce_…"}`.
+pub const RENEW_MESSAGE: &str = "bicraft-embed-token";
+/// The `type` of the frame's answer to it, posted back to the embedding page's origin:
+/// `{"type": "bicraft-embed-token-result", "accepted": true}` or `{…, "accepted": false,
+/// "reason": "…"}`.
+pub const RENEW_RESULT: &str = "bicraft-embed-token-result";
+/// Longest message the frame reads (a token is 8 KiB at most).
+pub const MAX_RENEW_MESSAGE: usize = 16 * 1024;
+
+/// The origins allowed to frame the embed page, as the server lists them in the page's
+/// `bicraft-embed-origins` slot (space-separated `scheme://host[:port]`, lowercase); anything else
+/// in the list is dropped.
+pub fn embed_origins(meta: &str) -> Vec<String> {
+    meta.split_ascii_whitespace()
+        .take(64)
+        .filter(|o| {
+            (o.starts_with("https://") || o.starts_with("http://"))
+                && o.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.:/[]".contains(&b))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// The workspace (`ws`) and the file an embed token names, read from its payload without its
+/// signature (the server checks the signature on every request; the frame only makes sure a new
+/// token opens the same report). `None` when it is not shaped like a token.
+pub fn embed_scope(token: &str) -> Option<(String, String)> {
+    let t = embed_token(&format!("token={token}"))?;
+    let (payload, _) = t.strip_prefix("bce_")?.split_once('.')?;
+    let standard: String = payload
+        .chars()
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            c => c,
+        })
+        .collect();
+    let bytes = bicraft_ui::control::unbase64(&standard)?;
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    let ws = doc.get("ws")?.as_str()?;
+    let file = doc.get("file")?.as_str()?;
+    Some((ws.to_string(), file.to_string()))
+}
+
+/// Reads a message posted to the embed page (`data` is its JSON text) from `origin`, the frame
+/// holding the token `current`: `Ok(None)` when it is not a renewal (other messages are ignored),
+/// `Ok(Some(token))` when the new token is to be used for the next requests, and `Err(reason)`
+/// when a renewal is refused: posted from an origin not allowed to frame the page (`allowed`,
+/// exact match), not an embed token, or a token for another workspace or another file than the
+/// current one's.
+pub fn renewal(
+    origin: &str,
+    data: &str,
+    allowed: &[String],
+    current: Option<&str>,
+) -> Result<Option<String>, &'static str> {
+    if data.len() > MAX_RENEW_MESSAGE {
+        return Ok(None);
+    }
+    let Ok(Value::Object(o)) = serde_json::from_str::<Value>(data) else {
+        return Ok(None);
+    };
+    if o.get("type").and_then(Value::as_str) != Some(RENEW_MESSAGE) {
+        return Ok(None);
+    }
+    if !allowed.iter().any(|a| a.eq_ignore_ascii_case(origin)) {
+        return Err("posted from an origin not allowed to embed this report");
+    }
+    let token = o
+        .get("token")
+        .and_then(Value::as_str)
+        .and_then(|t| embed_token(&format!("token={t}")))
+        .ok_or("not an embed token")?;
+    let now = current
+        .and_then(embed_scope)
+        .ok_or("this frame has no embed token to renew")?;
+    let new = embed_scope(&token).ok_or("not an embed token")?;
+    if new != now {
+        return Err("an embed token for another report");
+    }
+    Ok(Some(token))
+}
+
 /// Most bytes of an unfinished event the stream reader keeps (the events are small: an inline
 /// snapshot is never sent on the viewer's stream).
 const MAX_PENDING_EVENT: usize = 1 << 20;
@@ -561,6 +646,80 @@ mod tests {
         let c = Config::from_meta(|n| (n == "bicraft-control-token").then(|| V.into()));
         assert_eq!(c.control_token.as_deref(), Some(V));
         assert_eq!(Config::from_meta(|_| Some(String::new())), Config::default());
+    }
+
+    /// A token shaped like the server's for `ws` and `file` (its signature is not checked here).
+    fn token_for(ws: &str, file: &str) -> String {
+        let payload = serde_json::json!({"v": 1, "ws": ws, "file": file, "access": "reader", "jti": "1"});
+        let b64: String = bicraft_ui::control::base64(payload.to_string().as_bytes())
+            .trim_end_matches('=')
+            .chars()
+            .map(|c| match c {
+                '+' => '-',
+                '/' => '_',
+                c => c,
+            })
+            .collect();
+        format!("bce_{b64}.c2ln")
+    }
+
+    #[test]
+    fn a_renewal_is_taken_only_from_an_allowed_origin_for_the_same_report() {
+        let allowed =
+            embed_origins("https://intranet.example.com http://localhost:8080 *  javascript:x HTTPS://UP");
+        assert_eq!(
+            allowed,
+            vec!["https://intranet.example.com", "http://localhost:8080"]
+        );
+        let origin = "https://intranet.example.com";
+        let current = token_for("sales", "reports/sales.pbip");
+        let renewed = token_for("sales", "reports/sales.pbip");
+        assert_eq!(
+            embed_scope(&current),
+            Some(("sales".into(), "reports/sales.pbip".into()))
+        );
+        let msg = |t: &str| serde_json::json!({"type": RENEW_MESSAGE, "token": t}).to_string();
+        assert_eq!(
+            renewal(origin, &msg(&renewed), &allowed, Some(&current)),
+            Ok(Some(renewed.clone()))
+        );
+        // not a renewal: ignored
+        for other in ["", "\"hello\"", "{\"type\": \"something-else\"}", "[1]"] {
+            assert_eq!(
+                renewal(origin, other, &allowed, Some(&current)),
+                Ok(None),
+                "{other}"
+            );
+        }
+        // another origin (a scheme, a port, a subdomain apart), or no origin
+        for bad in [
+            "https://evil.example.com",
+            "http://intranet.example.com",
+            "https://intranet.example.com:8443",
+            "https://a.intranet.example.com",
+            "null",
+            "",
+        ] {
+            assert!(
+                renewal(bad, &msg(&renewed), &allowed, Some(&current)).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(renewal(origin, &msg(&renewed), &[], Some(&current)).is_err());
+        // another file, another workspace, or not a token
+        for bad in [
+            token_for("sales", "reports/other.pbip"),
+            token_for("hr", "reports/sales.pbip"),
+            "bce_bm90IGpzb24.c2ln".to_string(),
+            "abc".to_string(),
+        ] {
+            assert!(
+                renewal(origin, &msg(&bad), &allowed, Some(&current)).is_err(),
+                "{bad}"
+            );
+        }
+        // a frame without a token renews nothing
+        assert!(renewal(origin, &msg(&renewed), &allowed, None).is_err());
     }
 
     #[test]

@@ -18,7 +18,6 @@
 mod attribute;
 pub mod collation;
 mod relationship;
-mod tailoring;
 mod user_hierarchy;
 
 pub use attribute::{

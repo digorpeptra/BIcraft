@@ -32,7 +32,8 @@ Power Query template.
   crate root; indexing through `get()`;
   `unsafe_code = "forbid"` across the workspace; checked arithmetic; allocations sized from input
   capped; recursion bounded.
-- Every reader is fuzzed: 34 cargo-fuzz targets under `fuzz/` and a stable-Rust smoke test per
+- Every reader is fuzzed: cargo-fuzz targets under `fuzz/` (each a `[[bin]]` of
+  `fuzz/Cargo.toml`) and a stable-Rust smoke test per
   reader crate (`crates/*/tests/fuzz_smoke.rs`) that runs in every `cargo xtask ci`
   ([fuzzing.md](fuzzing.md) lists the targets and the findings fixed).
 - ZIP: `bicraft_opc::for_each_zip_entry` refuses encrypted entries, links, special files and

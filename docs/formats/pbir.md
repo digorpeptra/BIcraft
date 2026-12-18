@@ -7,7 +7,7 @@ without BOM; `$schema` major matching) are in [pbix-package.md](pbix-package.md)
 [pbip.md](pbip.md).
 
 Sources: Microsoft's public PBIR JSON schemas (MIT), black-box tests against Power BI Desktop
-2.157, 2.158 and 2.160, and the packaging facts of pbix-package.md; detailed provenance is kept privately
+2.157, 2.158, 2.160 and 2.161, and the packaging facts of pbix-package.md; detailed provenance is kept privately
 by the maintainers.
 
 ## Sources
@@ -18,6 +18,7 @@ by the maintainers.
 | Microsoft's `skills-for-fabric` notes (MIT), <https://github.com/microsoft/skills-for-fabric>, `skills/powerbi-report-cli/references/authoring/filters.md` and `slicers-part-02.md`, commit `ec8d7ec2` (2026-09-24) | The relative date bounds Desktop writes for "last N, today included" and that Top N filters are visual-level only (facts; no text copied) |
 | `pbix-package.md` §2 and §6 (Desktop 2.158.1304.0) | File set of `definition/`, UTF-8 without BOM, `$schema` major-version rule |
 | A report saved by Power BI Desktop (2.157/2.158 era) as PBIP and as PBIX on the development machine (held locally: not committed, not quoted) | Byte layout, key order, schema versions Desktop writes today. Only structure was looked at (key names, versions, whitespace). |
+| Power BI Desktop 2.161.851.0 (Store), black-box, 2026-12-18: two visuals of a synthetic PBIP grouped in its UI and saved, their `visual.json` read; a project with a group written by BIcraft opened | Group members' positions are relative to their group ("Visual groups") |
 | Power BI Desktop 2.160.1151.0 (Store), black-box: `Sales[Region]` added in its UI to a synthetic PBIP table that showed `Region[Region]`, saved, its `visual.json` read | The `nativeQueryRef` it gives a second field of the same name (`Region1`) |
 
 ## Layout
@@ -30,7 +31,7 @@ Paths are relative to the report root (`<Name>.Report/` in a PBIP, `Report/` in 
 | `definition/report.json` | `theme_collection`, `filter_config`; the rest in `report.extra` | `resourcePackages`, `settings`, `objects`… stay in `extra` |
 | `definition/pages/pages.json` | `pages` order (`pageOrder`), `active_page`; rest in `pages_extra` | |
 | `definition/pages/<page>/page.json` | `Page` (`name`, `displayName`, `displayOption`, `height`, `width`, `visibility`, `filterConfig`); rest in `Page.extra` | folder = `name` |
-| `definition/pages/<page>/visuals/<visual>/visual.json` | `Visual` (`name`, `position`, `visual.visualType`, `parentGroupName`, `isHidden`, `filterConfig`, fields from the query); `visual` object rest in `visual_extra`, top level rest in `extra` | folder = `name` |
+| `definition/pages/<page>/visuals/<visual>/visual.json` | `Visual` (`name`, `position`, `visual.visualType`, `parentGroupName`, `isHidden`, `filterConfig`, fields from the query); `visual` object rest in `visual_extra`, top level rest in `extra` | folder = `name`; a group member's `x`, `y` are relative to its group in the file, page positions in the model ("Visual groups") |
 | `definition/bookmarks/<name>.bookmark.json` | `report.bookmarks` (raw documents) | order from `bookmarks.json` |
 | `definition/bookmarks/bookmarks.json`, `definition/reportExtensions.json`, `…/visuals/<v>/mobile.json`, any other file under `definition/` | `report.resources`, raw bytes, under their path | the model has no typed place for them (see "Model notes") |
 | `StaticResources/**`, `CustomVisuals/**` | `report.resources`, raw bytes | |
@@ -106,6 +107,34 @@ key in place (checked on the real report: all 128 JSON documents re-serialize id
   and are merged back on write.
 - Duplicate page / visual / bookmark names, and visuals whose page has no `page.json`, are
   errors (they cannot be represented losslessly).
+
+## Visual groups
+
+A group member's `position.x` and `position.y` are relative to the group its `parentGroupName`
+names, and a group's own to its parent group (the page for a top-level group); `z`, `width`,
+`height` and `tabOrder` are not. Seen in Power BI Desktop 2.161.851.0 (Store) on 2026-12-18:
+Format › Group on a card and a chart both at (40, 40) saved the group at (40, 40) and each member
+at (0, 0); a project whose members held page positions opened with them drawn at their numbers
+plus the group's. Desktop's upgrade of a legacy layout (2.159.883.0, the committed
+`crates/engine/tests/fixtures/layout-oracle/groups` case) keeps the legacy containers' numbers, a
+group at (20, 30) inside one at (100, 50) and cards at (10, 10) in it, so the legacy layout holds
+them the same way ([legacy-layout-bb.md](legacy-layout-bb.md)).
+
+BIcraft's report model keeps **page positions**, so the engine, the canvas, the renderer and the
+snapshot never add offsets. The conversion happens at the file boundary, in
+`bicraft_report::groups`: the PBIR and legacy-layout readers add the positions of a visual's
+groups (`positions_to_page`, from the outermost group in), and their writers save its page
+position less its parent group's (`file_xy`). Where a floating-point sum is not exactly
+invertible, the page keeps the numbers read (`Page.read_positions`, never serialized) and a
+visual that did not move, in a group that did not move, is saved with them, so a round trip keeps
+Desktop's file. A `parentGroupName` naming no visual of the page, or a chain of groups that loops,
+leaves the visual at its own numbers on reading and writing alike. Group names match exactly,
+then ignoring ASCII case, as the engine matches them. Checked in Power BI Desktop 2.161.851.0
+(Store) on 2026-12-18 with a nested group `visual.group` made, saved as a PBIP and as a PBIX:
+Desktop drew every member at BIcraft's page positions and saved them back unchanged; a member's
+`mobile.json` position is its own place on the phone canvas, never relative to a group (groups
+do not go on the phone layout), and bookmarks hold no position
+([interaction-oracle.md](../interaction-oracle.md#selections-over-several-tables-points-without-data-bookmarks-groups)).
 
 ## Fields
 
@@ -657,6 +686,85 @@ display name is the card's `displayName`, else the column or measure name, compa
 case. Ordinals are kept when the order goes back to A to Z. The snapshot lists each level's
 cards in this order with `filter_sort` (`ascending`, `descending`, `custom`). A legacy layout
 stores `filterSortOrder` as the codes 1, 2, 3 (`legacy-layout-bb.md`) and keeps the ordinals.
+
+## Include and Exclude
+
+Sources: the public `filterConfiguration` schema 1.3.0 (`FilterContainer.type` lists `Include`
+and `Exclude`; `howCreated` lists `Include`, "created by including a data point in a visual",
+and `Exclude`; `field` is optional; vendored under `crates/pbir/schemas/filterConfiguration/1.3.0/`),
+the semantic query schema's `In`, `Not` and `Or`, and black-box observation: Power BI Desktop
+2.161.851.0 (Microsoft Store, French UI), 2026-12-18, Include and Exclude picked from a data
+point's right-click menu on our synthetic report (one table, `Sales[Category]`,
+`Sales[Product]`, a measure; a column chart by Category, one with Product in the legend, a table
+and a matrix), the PBIX saved after each step and its `visual.json` read. The steps and the cards
+Desktop saved are recorded in `crates/engine/tests/desktop/include_exclude.json`. A second
+session the same day (same version) on a report of two related tables, with whole number,
+decimal, date and true/false columns and group columns (the report of docs/formats/groups.md
+"Group data", saved as a PBIP) is recorded in `crates/engine/tests/desktop/group_data.json`.
+
+**The card.** Include and Exclude each add one visual-level filter card:
+
+| Key | Include | Exclude |
+|---|---|---|
+| `name` | a new 20-hex-digit name, kept while the card is joined | the same |
+| `type`, `howCreated` | `Include` | `Exclude` |
+| `field` | none, also for a point of one column | none |
+| `filter` | `Version` 2, one `From` entry per table (`{Name, Entity, Type: 0}`, aliased by its first letter: `s` for `Sales`), in the order of the `In`'s columns, one `Where` whose condition is an `In` over the point's grouping columns with one row of literals per point | the same `In` under a `Not` |
+
+The point's columns are those of the data point right-clicked: a column chart's category
+(`[Category]`), a column of a chart with a legend (axis then legend: `[Category, Product]`), a
+table's row (its grouping columns, whichever cell of the row is right-clicked), a matrix's value
+cell (row then column field), a matrix's row header (the row field only). Points selected with
+Ctrl+click are the `In`'s rows, in the order they were selected. The literals are written as a
+cross-filter's: `'text'`, `1L` (a whole number), `3.25D` (a decimal),
+`datetime'2026-01-05T00:00:00'` (a date), `true` and `false` (all observed), `null`. A point of two
+tables (Region on the axis, Category in the legend) gives `From: [s Sales, p Product]` and the `In`
+over `s.Region` and `p.Category`; a matrix's value of `Product[Category]` by `Sales[Region]` gives
+`[p, s]`. A point of a chart whose legend shows a group as a `GroupRef` (Group data's) lists the
+group column as a plain `Column` among the `In`'s columns, with the group's name as its value
+(`[Qty, Qty (groups)]`, `[1L, '1 & 3']`).
+
+*Ctrl+click on a matrix* does not mix a row header with values: Ctrl+click on a value after a row
+header (or on a row header after a value) selects that point alone, so Exclude then removes that
+value only. BIcraft's Ctrl+click on a point of other columns than the selection's does the same
+(`view.interact`, every visual).
+
+**A visual has at most one card of each type.**
+
+- *Exclude when an Exclude card is there* joins it, under the same name: when its condition is
+  `Not(In)` over the same columns, the new points become further rows of that `In`; otherwise
+  (a matrix row header after a cell, or a cell after a row header) the excluded condition becomes
+  `Or(Left: <the excluded condition>, Right: In(<new points>))` under the one `Not`, and later
+  exclusions keep extending that chain on the right, also when their columns are those of an
+  earlier `In` of it (`Or(Or(Or(In₁, In₂), In₃), In₄)`).
+- *Include when an Include card is there* keeps the same card and name and writes the new points
+  as its `In`'s only rows (two points included, then one of them: the card holds that one).
+  Desktop only draws the points already included, so this equals keeping, of the included
+  points, those picked. An Include over other columns than the card's (a matrix's row header
+  after a value) rewrites the card the same way: same name, its `From` and `In` those of the new
+  point only (`Product` alone, `In` over Category), so the visual shows that row's every value.
+- *The other type's card is kept*: Include after an Exclude adds an Include card after it, and
+  Exclude after an Include joins (or adds) the Exclude card and leaves the Include card as it was.
+  The visual keeps both, ANDed as every visual-level filter.
+
+**The Filters pane** lists the card on the visual's level with a title of the type and the
+number of points ("Excluded (2)", "Included (1)" in our words) and, below it, the points, each
+written `value (column)` and a point of two columns `Toys (Category) + Gamma (Product)`, joined by
+commas, in the order of the condition (left to right). Expanded, the card lists the same points,
+one per line, as plain items: a click on one changes nothing, and the card has no filter type to
+pick. Its buttons are Remove, Lock and Hide (no Clear). Desktop sorts it among the level's cards
+by its title.
+
+**BIcraft.** `visual.include` and `visual.exclude {page, visual, points? | point?}`
+(`crates/engine/src/point_filter.rs`; a data point's right-click menu) write these cards: a new
+card as in the table; an exclusion joined to the Exclude card, as further rows or an `Or` (at most
+24 `In`s chained, the depth the preview reads); an inclusion rewriting the Include card's
+condition. A card Desktop saved is read back as it is written. The snapshot lists an Include or
+Exclude card with `kind: points`, `type: include | exclude` and `condition: {points: [[{field,
+value}]]}` (`point_filter::card_points`); the viewer evaluates its condition as any other `In`,
+`Not` and `Or` (`preview_filters.rs`). The Filters pane shows the card as Desktop does, read-only;
+its Remove, Lock and Hide buttons run `visual.clear_filters {card}` and `visual.filter {card,
+locked | hidden}` (`card` is a card's name: these cards have no field).
 
 ## Validation
 

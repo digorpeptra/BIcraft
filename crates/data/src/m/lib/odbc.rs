@@ -19,6 +19,12 @@ use std::rc::Rc;
 
 use bicraft_sqlite::{Affinity, ColumnInfo, Database, Error as SqlError};
 
+use crate::m::local_sql::exec::{
+    Catalog, ColMeta, Fam, Found, Rel, TableKey, ViewDef, run_query as run_sql, run_view, to_table,
+};
+use crate::m::local_sql::val::{self, Val};
+use crate::m::local_sql::{Dialect, parse, parse_view};
+
 use super::files::{file_contents, file_to_stream};
 use super::misc::binary;
 use super::table::{col, make};
@@ -293,15 +299,26 @@ fn m_type(c: &ColumnInfo) -> MType {
     }
 }
 
-/// A stored value as M: each keeps its own storage class (no coercion to the column's type).
-fn m_value(v: bicraft_sqlite::Value) -> Value {
+/// A stored value for the SQL evaluator: each keeps its own storage class.
+fn sql_value(v: bicraft_sqlite::Value) -> Val {
     use bicraft_sqlite::Value as S;
     match v {
-        S::Null => Value::Null,
-        S::Integer(i) => Value::Number(Num::int(i128::from(i))),
-        S::Real(r) => Value::num(r),
-        S::Text(t) => Value::text(t),
-        S::Blob(b) => Value::bytes(b),
+        S::Null => Val::Null,
+        S::Integer(i) => val::int64(i),
+        S::Real(r) => Val::Real(r),
+        S::Text(t) => Val::Text(Rc::from(t)),
+        S::Blob(b) => Val::Blob(Rc::from(b)),
+    }
+}
+
+/// SQLite's affinity letter of a column (`i`, `r`, `n`, `t`, or `b` for BLOB, which is none).
+fn affinity_letter(a: Affinity) -> char {
+    match a {
+        Affinity::Integer => 'i',
+        Affinity::Real => 'r',
+        Affinity::Numeric => 'n',
+        Affinity::Text => 't',
+        Affinity::Blob => 'b',
     }
 }
 
@@ -318,8 +335,8 @@ fn read_err<T>(table: &str, e: SqlError) -> Res<T> {
     }
 }
 
-/// A table's rows as an M table, typed by its declared columns.
-fn read_table(interp: &mut crate::m::eval::Interp, db: &Database, name: &str) -> Res<Rc<Table>> {
+/// A table's rows and columns, typed by its declared columns, for the SQL evaluator.
+fn read_rel(interp: &mut crate::m::eval::Interp, db: &Database, name: &str) -> Res<Rel> {
     let Some(info) = db.table(name) else {
         return err(
             "DataSource.Error",
@@ -339,138 +356,131 @@ fn read_table(interp: &mut crate::m::eval::Interp, db: &Database, name: &str) ->
         };
         interp.check_rows(rows.len().saturating_add(1))?;
         interp.tick(width.max(1))?;
-        let mut values: Vec<Value> = row.values.into_iter().map(m_value).collect();
-        values.resize(info.columns.len(), Value::Null);
+        let mut values: Vec<Val> = row.values.into_iter().map(sql_value).collect();
+        values.resize(info.columns.len(), Val::Null);
         rows.push(values);
     }
-    let columns = info
+    let cols = info
         .columns
         .iter()
-        .map(|c| col(Rc::from(c.name.as_str()), m_type(c)))
+        .map(|c| ColMeta {
+            name: Rc::from(c.name.as_str()),
+            ty: m_type(c),
+            typed: true,
+            aff: affinity_letter(c.affinity),
+            fam: Fam::Any,
+            unnamed: None,
+        })
         .collect();
-    match make(interp, columns, rows)? {
-        Value::Table(t) => Ok(t),
-        other => conv_err(&other, "Table"),
-    }
+    Ok(Rel { cols, rows })
 }
 
-/// Words, quoted identifiers and punctuation of a short SQL statement (`--` and `/* */`
-/// comments skipped); `None` when a quote is not closed.
-fn sql_tokens(sql: &str) -> Option<Vec<(bool, String)>> {
-    let mut out = Vec::new();
-    let mut it = sql.char_indices().peekable();
-    while let Some((i, c)) = it.next() {
-        match c {
-            c if c.is_whitespace() => {}
-            '-' if it.peek().map(|&(_, c)| c) == Some('-') => {
-                for (_, c) in it.by_ref() {
-                    if c == '\n' {
-                        break;
-                    }
-                }
-            }
-            '/' if it.peek().map(|&(_, c)| c) == Some('*') => {
-                it.next();
-                let rest = sql.get(i + 2..)?;
-                let end = rest.find("*/")?;
-                while it.peek().is_some_and(|&(j, _)| j < i + 2 + end + 2) {
-                    it.next();
-                }
-            }
-            '"' | '[' | '`' => {
-                let close = if c == '[' { ']' } else { c };
-                let mut name = String::new();
-                loop {
-                    let (_, d) = it.next()?;
-                    if d == close {
-                        if close != ']' && it.peek().map(|&(_, n)| n) == Some(close) {
-                            it.next();
-                            name.push(close);
-                            continue;
-                        }
-                        break;
-                    }
-                    name.push(d);
-                }
-                out.push((true, name));
-            }
-            c if c.is_alphanumeric() || c == '_' => {
-                let mut word = String::from(c);
-                while let Some(&(_, d)) = it.peek() {
-                    if d.is_alphanumeric() || d == '_' || d == '$' {
-                        word.push(d);
-                        it.next();
-                    } else {
-                        break;
-                    }
-                }
-                out.push((false, word));
-            }
-            c => out.push((false, c.to_string())),
+/// A table's rows as an M table, typed by its declared columns.
+fn read_table(interp: &mut crate::m::eval::Interp, db: &Database, name: &str) -> Res<Rc<Table>> {
+    let rel = read_rel(interp, db, name)?;
+    to_table(interp, rel)
+}
+
+/// The tables and views of a SQLite file, as the SQL evaluator reads them.
+struct SqliteCatalog(Rc<Database>);
+
+impl Catalog for SqliteCatalog {
+    fn dialect(&self) -> Dialect {
+        Dialect::Sqlite
+    }
+
+    fn find(&self, schema: Option<&str>, name: &str, _scope: Option<&str>) -> Res<Found> {
+        if let Some(s) = schema
+            && !s.eq_ignore_ascii_case("main")
+        {
+            return unsupported(format!(
+                "BIcraft's SQL subset does not run the schema `{s}` (a SQLite file has `main` only)"
+            ));
         }
+        for e in self.0.schema() {
+            if !e.name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            match e.kind.as_str() {
+                "table" => {
+                    return Ok(Found::Table(TableKey {
+                        schema: "main".into(),
+                        name: e.name.clone(),
+                    }));
+                }
+                "view" => {
+                    return Ok(Found::View(ViewDef {
+                        schema: "main".into(),
+                        name: e.name.clone(),
+                        sql: e.sql.clone(),
+                        columns: Vec::new(),
+                    }));
+                }
+                _ => {}
+            }
+        }
+        err(
+            "DataSource.Error",
+            format!("The SQLite database has no table or view `{name}`."),
+        )
     }
-    Some(out)
+
+    fn read(&self, interp: &mut crate::m::eval::Interp, key: &TableKey) -> Res<Rel> {
+        // a declared collation would change how text compares, sorts and groups
+        if self
+            .0
+            .table(&key.name)
+            .is_some_and(|t| t.sql.to_ascii_uppercase().contains("COLLATE"))
+        {
+            return unsupported(format!(
+                "BIcraft's SQL subset does not run SQL over the SQLite table `{}`, which declares \
+                 a collation (COLLATE)",
+                key.name
+            ));
+        }
+        read_rel(interp, &self.0, &key.name)
+    }
 }
 
-/// The table of `SELECT * FROM <table>` (the name may be quoted and prefixed by `main.`; one
-/// trailing `;`), from the tokens of a statement.
-fn select_star(t: &[(bool, String)]) -> Option<String> {
-    match select_star_in(t)? {
-        (Some(schema), _) if !schema.eq_ignore_ascii_case("main") => None,
-        (_, name) => Some(name),
+/// A view or statement refused or failed inside a `Data` value: a catchable error, so the
+/// Navigator lists the view as not loadable.
+pub(super) fn as_data_error<T>(r: Res<T>) -> Res<T> {
+    match r {
+        Err(Flow::Fatal(crate::Error::UnsupportedSource(m))) => err("DataSource.Error", format!("{m}.")),
+        other => other,
     }
 }
 
-/// The schema (when named) and table of `SELECT * FROM [<schema>.]<table>` (names may be
-/// quoted; one trailing `;`), from the tokens of a statement.
-fn select_star_in(t: &[(bool, String)]) -> Option<(Option<String>, String)> {
-    let kw = |i: usize, w: &str| t.get(i).is_some_and(|(q, s)| !q && s.eq_ignore_ascii_case(w));
-    if !(kw(0, "SELECT") && kw(1, "*") && kw(2, "FROM")) {
-        return None;
-    }
-    let is_name =
-        |quoted: bool, name: &str| quoted || name.starts_with(|c: char| c.is_alphanumeric() || c == '_');
-    let mut rest = t.get(3..)?;
-    let mut schema = None;
-    if let [(quoted, s), (false, dot), tail @ ..] = rest
-        && dot == "."
-        && is_name(*quoted, s)
-    {
-        schema = Some(s.clone());
-        rest = tail;
-    }
-    let ((quoted, name), tail) = rest.split_first()?;
-    let is_name = is_name(*quoted, name);
-    match tail {
-        [] if is_name => Some((schema, name.clone())),
-        [(false, semi)] if is_name && semi == ";" => Some((schema, name.clone())),
-        _ => None,
-    }
-}
-
-/// The table a view reads when it is just `SELECT * FROM <table>` (no column list).
-fn trivial_view(sql: &str) -> Option<String> {
-    let t = sql_tokens(sql)?;
-    let as_at = t.iter().position(|(q, s)| !q && s.eq_ignore_ascii_case("AS"))?;
-    // CREATE [TEMP] VIEW [IF NOT EXISTS] name AS …: a `(` before AS is a column list
-    if t.get(..as_at)?.iter().any(|(q, s)| !q && s == "(") {
-        return None;
-    }
-    select_star(t.get(as_at + 1..)?)
-}
-
-/// The error kept in the `Data` of a view BIcraft does not run.
-fn view_error(name: &str) -> Value {
+/// The error kept in the `Data` of a view BIcraft does not run, naming why.
+pub(super) fn view_error(name: &str, why: &str) -> Value {
     match err::<Value>(
         "DataSource.Error",
         format!(
-            "BIcraft does not run SQL views: `{name}` is not loadable (load the tables it reads \
-             and rebuild it in Power Query)."
+            "BIcraft does not run the SQL view `{name}`: {why}. Load the tables it reads and \
+             rebuild it in Power Query."
         ),
     ) {
         Err(Flow::Err(e)) => Value::Error(e),
         _ => Value::Null,
     }
+}
+
+/// A view's `Data`: its query, run the first time it is used, or the error naming the SQL
+/// BIcraft does not run.
+fn view_data(db: &Rc<Database>, name: &str, sql: &str) -> Value {
+    if let Err(e) = parse_view(sql, Dialect::Sqlite) {
+        return view_error(name, &e.to_string());
+    }
+    let def = ViewDef {
+        schema: "main".into(),
+        name: name.to_string(),
+        sql: sql.to_string(),
+        columns: Vec::new(),
+    };
+    let cat = SqliteCatalog(Rc::clone(db));
+    Value::Lazy(Rc::new(LazyTable::new(Box::new(move |interp| {
+        as_data_error(run_view(interp, &cat, &def).and_then(|rel| to_table(interp, rel)))
+    }))))
 }
 
 /// `Odbc.DataSource(connectionString, options)` with a SQLite driver: the database's tables
@@ -513,10 +523,7 @@ pub(super) fn run_source(
             continue;
         }
         let data = match kind {
-            "View" => match trivial_view(&e.sql) {
-                Some(target) => lazy(&db, target),
-                None => view_error(&e.name),
-            },
+            "View" => view_data(&db, &e.name, &e.sql),
             // a virtual table's `Data` is the error saying BIcraft does not read it
             _ => lazy(&db, e.name.clone()),
         };
@@ -562,8 +569,8 @@ fn lazy(db: &Rc<Database>, table: String) -> Value {
     }))))
 }
 
-/// `Odbc.Query(connectionString, query, options)` with a SQLite driver: runs only
-/// `SELECT * FROM <table>` (BIcraft has no SQL engine); any other query is refused.
+/// `Odbc.Query(connectionString, query, options)` with a SQLite driver: runs the statement with
+/// BIcraft's SQL subset (docs/formats/local-sql.md); SQL outside it is refused by name.
 fn odbc_query(interp: &mut crate::m::eval::Interp, a: &[Value]) -> Res<Value> {
     let pairs = pairs_of(arg(a, 0))?;
     run_query(interp, "Odbc.Query", pairs, arg(a, 1), arg(a, 2))
@@ -585,21 +592,17 @@ pub(super) fn run_query(
     };
     let path = match conn {
         Conn::Sqlite(path) => path,
-        Conn::Duckdb(path) => {
-            let table = sql_tokens(&query).and_then(|t| select_star_in(&t));
-            return super::duckdb::query(interp, function, &path, table, options);
-        }
+        Conn::Duckdb(path) => return super::duckdb::query(interp, function, &path, &query, options),
         Conn::Mapped(t) => return mapped_query(interp, function, &t, &query, options),
     };
     check_options(function, options, &[])?;
-    let Some(table) = sql_tokens(&query).and_then(|t| select_star(&t)) else {
-        return unsupported(format!(
-            "`{function}` over a SQLite file runs only `SELECT * FROM <table>` (BIcraft has no SQL \
-             engine); load the table with Odbc.DataSource and shape it in Power Query"
-        ));
+    let q = match parse(&query, Dialect::Sqlite) {
+        Ok(q) => q,
+        Err(e) => return unsupported(format!("`{function}` over a SQLite file: {e}")),
     };
-    let db = open(interp, &path)?;
-    Ok(Value::Table(read_table(interp, &db, &table)?))
+    let db = Rc::new(open(interp, &path)?);
+    let rel = run_sql(interp, &SqliteCatalog(db), &q)?;
+    Ok(Value::Table(to_table(interp, rel)?))
 }
 
 /// A statement over a mapped connector call, for `function`: as `Value.NativeQuery` over its
@@ -625,29 +628,32 @@ pub(super) fn mapped_query(
     }
 }
 
+/// A statement over a SQLite file, as the SQL evaluator's rows (the tests compare them with
+/// SQLite's own answers).
+#[cfg(test)]
+pub(crate) fn sql_rel(interp: &mut crate::m::eval::Interp, path: &str, sql: &str) -> Res<Rel> {
+    let q = match parse(sql, Dialect::Sqlite) {
+        Ok(q) => q,
+        Err(e) => return unsupported(e.to_string()),
+    };
+    let db = Rc::new(open(interp, path)?);
+    run_sql(interp, &SqliteCatalog(db), &q)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::m::local_sql::{Dialect, parse, parse_view};
 
     #[test]
-    fn only_select_star_is_run() {
-        let t = |s: &str| sql_tokens(s).and_then(|t| select_star(&t));
-        assert_eq!(t("select * from people").as_deref(), Some("people"));
-        assert_eq!(t("SELECT * FROM \"my table\";").as_deref(), Some("my table"));
-        assert_eq!(t("SELECT * FROM main.[x]").as_deref(), Some("x"));
-        assert_eq!(t("SELECT * FROM t -- all\n").as_deref(), Some("t"));
-        assert_eq!(t("SELECT a FROM t"), None);
-        assert_eq!(t("SELECT * FROM t WHERE a = 1"), None);
-        assert_eq!(t("SELECT * FROM t; DROP TABLE t"), None);
-        assert_eq!(t("SELECT * FROM \"open"), None);
-        assert_eq!(
-            trivial_view("CREATE VIEW v AS SELECT * FROM people").as_deref(),
-            Some("people")
-        );
-        assert_eq!(trivial_view("CREATE VIEW v(a) AS SELECT * FROM people"), None);
-        assert_eq!(
-            trivial_view("CREATE VIEW adults AS SELECT * FROM people WHERE age >= 18"),
-            None
-        );
+    fn statements_outside_one_select_are_refused() {
+        let ok = |s: &str| parse(s, Dialect::Sqlite).is_ok();
+        assert!(ok("select * from people"));
+        assert!(ok("SELECT * FROM \"my table\";"));
+        assert!(ok("SELECT * FROM main.[x]"));
+        assert!(ok("SELECT * FROM t -- all\n"));
+        assert!(!ok("SELECT * FROM t; DROP TABLE t"));
+        assert!(!ok("SELECT * FROM \"open"));
+        assert!(!ok("DELETE FROM t"));
+        assert!(parse_view("CREATE VIEW v(a) AS SELECT * FROM people", Dialect::Sqlite).is_ok());
     }
 }

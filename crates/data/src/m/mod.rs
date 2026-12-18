@@ -37,6 +37,7 @@ mod json;
 mod lexer;
 mod lib;
 pub mod lineage;
+pub mod local_sql;
 pub mod navigate;
 pub mod odbc_drivers;
 pub mod oledb_providers;
@@ -161,6 +162,30 @@ pub fn source_keys(expressions: &[String], opts: &SourceOptions) -> Result<(Vec<
             })
             .collect();
         Ok((keys, passed))
+    })
+}
+
+/// The fields of the cube `expression` evaluates to, a connector's cube as navigated
+/// ([`crate::connect::Source::cube_fields`]): its dimensions, hierarchies, levels and measures,
+/// no row read. Any other value, or a connector that does not list them, is an error.
+pub fn cube_fields(expression: &str, opts: &SourceOptions) -> Result<crate::connect::CubeFields, Error> {
+    opts.limits.check_bytes(expression.len(), "M expression")?;
+    let expr = expression.to_string();
+    let opts = opts.clone();
+    on_eval_thread(move || {
+        let main = parser::parse(&expr, &opts.limits)?;
+        let mut interp = eval::Interp::new(&opts, Vec::new());
+        let v = interp
+            .eval(&main, &None)
+            .and_then(Value::check)
+            .map_err(flow_error)?;
+        remote::cube_fields(&mut interp, &v)
+            .map_err(flow_error)?
+            .ok_or_else(|| {
+                Error::UnsupportedSource(
+                    "the query is not a connector's cube as navigated, whose fields bicraft can list".into(),
+                )
+            })
     })
 }
 
@@ -772,9 +797,22 @@ fn cell(v: &Value, declared: Option<DataType>, errors_as_null: bool) -> Result<C
 
 fn to_table_data(t: &Table, errors_as_null: bool) -> Result<TableData, Error> {
     let mut columns = Vec::with_capacity(t.columns.len());
+    // a connector's structured columns (OData navigation, complex, collection, duration
+    // properties) are left out, unread
+    let structured = |c: &value::Column| c.ty.ext.as_ref().is_some_and(|e| e.structured);
+    let left_out: Vec<String> = t
+        .columns
+        .iter()
+        .filter(|c| structured(c))
+        .map(|c| c.name.to_string())
+        .collect();
+    if !left_out.is_empty() && left_out.len() == t.columns.len() {
+        return Err(remote::only_structured(&left_out));
+    }
     let kinds = t
         .columns
         .iter()
+        .filter(|c| !structured(c))
         .map(|c| match c.ty.kind {
             Kind::Date => Some(crate::DateKind::Date),
             Kind::Time => Some(crate::DateKind::Time),
@@ -785,6 +823,9 @@ fn to_table_data(t: &Table, errors_as_null: bool) -> Result<TableData, Error> {
         })
         .collect();
     for (ci, c) in t.columns.iter().enumerate() {
+        if structured(c) {
+            continue;
+        }
         let declared = column_type(&c.ty).map_err(Error::UnsupportedSource)?;
         let mut values = Vec::with_capacity(t.rows.len());
         for (ri, row) in t.rows.iter().enumerate() {
@@ -827,6 +868,7 @@ fn to_table_data(t: &Table, errors_as_null: bool) -> Result<TableData, Error> {
     }
     let mut data = TableData::new(columns)?;
     data.set_date_kinds(kinds);
+    data.set_left_out(left_out);
     Ok(data)
 }
 
@@ -878,6 +920,8 @@ mod tests_library_more;
 mod tests_library_types;
 #[cfg(test)]
 mod tests_lineage;
+#[cfg(test)]
+mod tests_local_sql;
 #[cfg(test)]
 mod tests_navigate;
 #[cfg(test)]

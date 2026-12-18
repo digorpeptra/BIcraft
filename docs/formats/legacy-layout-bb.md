@@ -108,8 +108,8 @@ is not converted (the engine reports it as dropped).
 | container `filters` | `filterConfig.filters` | LO-filters |
 | `cachedFilterDisplayItems` | nothing | LO-filters |
 | `config.singleVisualGroup` `{displayName, groupMode}` | `visualGroup`, `groupMode` spelled | LO-groups |
-| `config.parentGroupName` | `parentGroupName` | LO-groups |
-| groups in a report whose `settings` lack `useStylableVisualContainerHeader: true` | no group containers; each member at its own position plus the positions of all its groups, without `parentGroupName` | LO-visuals; LX-g1, g2, g3, g6, g7, g9 (flattened); LO-groups, LX-g4, g5, g8 (kept) |
+| `config.parentGroupName` | `parentGroupName`; the container's `x`, `y` (and its desktop layout's) are relative to that group, as in PBIR, and the model holds page positions ([pbir.md](pbir.md#visual-groups)) | LO-groups |
+| groups in a report whose `settings` lack `useStylableVisualContainerHeader: true` | no group containers; each member at its own position plus the positions of all its groups (its page position, which the reader already gives), without `parentGroupName` | LO-visuals; LX-g1, g2, g3, g6, g7, g9 (flattened); LO-groups, LX-g4, g5, g8 (kept) |
 | `config.howCreated` | `howCreated` | LO-visuals |
 
 **Query.** `prototypeQuery.From` declares aliases (`{Name, Entity, Schema?, Type: 0}`);

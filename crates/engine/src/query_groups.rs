@@ -513,6 +513,88 @@ pub(crate) fn query_set_group(s: &mut Session, p: &Value) -> Result<Value, Strin
     })
 }
 
+/// The query group of query `name` (a shared M expression or a table loaded by M), none when
+/// it is in no group; `Err` when the model has no such query.
+fn group_of(m: &SemanticModel, name: &str) -> Result<Option<String>, String> {
+    if let Some(e) = m
+        .expressions
+        .iter()
+        .find(|e| same(&e.name, name) && (e.kind.is_empty() || is_m(&e.kind)))
+    {
+        return Ok(e
+            .extra
+            .get("queryGroup")
+            .and_then(Value::as_str)
+            .map(str::to_string));
+    }
+    match m
+        .tables
+        .iter()
+        .find(|t| same(&t.name, name) && t.partitions.iter().any(|x| is_m(&x.source_type)))
+    {
+        Some(t) => Ok(table_group(t).map(str::to_string)),
+        None => Err(format!("the model has no Power Query (M) query `{name}`")),
+    }
+}
+
+fn same_group(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
+/// `query.move {name, to: up | down | place}`: a query moved among the queries of its group (the
+/// queries in no group at the top level) in the Power Query editor's queries list; the model's
+/// `PBI_QueryOrder` annotation keeps the order (the group's queries take their new order in the
+/// places they held in it).
+pub(crate) fn query_move(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["name", "to"])?;
+    let name = str_param(p, "name")?;
+    let m = crate::commands::model(s)?;
+    let group = group_of(m, name)?;
+    let mut order = crate::mquery::query_order(m);
+    let mut slots: Vec<usize> = Vec::new();
+    for (i, q) in order.iter().enumerate() {
+        if same_group(group_of(m, q)?.as_deref(), group.as_deref()) {
+            slots.push(i);
+        }
+    }
+    let mut members: Vec<String> = slots.iter().filter_map(|&i| order.get(i).cloned()).collect();
+    let at = members
+        .iter()
+        .position(|q| same(q, name))
+        .ok_or_else(|| format!("query `{name}` is not in the model's query order"))?;
+    let to = match p.get("to") {
+        Some(Value::String(d)) if d == "up" => at
+            .checked_sub(1)
+            .ok_or_else(|| format!("query `{name}` is the first of its group"))?,
+        Some(Value::String(d)) if d == "down" => at
+            .checked_add(1)
+            .filter(|t| *t < members.len())
+            .ok_or_else(|| format!("query `{name}` is the last of its group"))?,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("`to` must be up, down or a place among the group's queries (0 is the first)")?
+            .min(members.len().saturating_sub(1)),
+        _ => {
+            return Err("`to` must be up, down or a place among the group's queries (0 is the first)".into());
+        }
+    };
+    let q = members.remove(at);
+    members.insert(to, q.clone());
+    for (slot, member) in slots.iter().zip(members) {
+        if let Some(x) = order.get_mut(*slot) {
+            *x = member;
+        }
+    }
+    apply(s, &Value::Null, |m| {
+        crate::mquery::write_query_order(m, &order)?;
+        Ok(Edit::new(json!({"query": q, "group": group, "position": to})))
+    })
+}
+
 /// `query.set_load {name, load, data_root?}`: Enable load on or off.
 pub(crate) fn query_set_load(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["name", "load", "data_root"])?;
@@ -668,6 +750,8 @@ fn load_on(s: &mut Session, p: &Value, name: &str) -> Result<Value, String> {
 
 /// Most group operations, moves or load changes one Close & Apply takes.
 const MAX_CHANGES: usize = 200;
+/// Most names `query.apply`'s `order` lists.
+const MAX_ORDERED: usize = 10_000;
 
 /// One query group operation of Close & Apply (`query.apply` `groups`).
 pub(crate) enum GroupOp {
@@ -690,6 +774,10 @@ pub(crate) struct Organize {
     pub loads: Vec<(String, bool)>,
     /// (query, Include in report refresh).
     pub includes: Vec<(String, bool)>,
+    /// The queries in the editor's order (`PBI_QueryOrder`, as `query.move` writes it).
+    pub order: Option<Vec<String>>,
+    /// (query, its description; `None`: none), as `table.set` and `expression.set` write it.
+    pub descriptions: Vec<(String, Option<String>)>,
 }
 
 /// List parameter `key` of `p` (absent or null: empty), at most [`MAX_CHANGES`] items.
@@ -761,11 +849,49 @@ impl Organize {
             }
             out.includes.push((name, include));
         }
+        match p.get("order") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(a)) if a.len() <= MAX_ORDERED => {
+                let mut names: Vec<String> = Vec::with_capacity(a.len());
+                for (i, n) in a.iter().enumerate() {
+                    let n = n
+                        .as_str()
+                        .ok_or_else(|| format!("order[{i}]: a query's name is expected"))?;
+                    if names.iter().any(|x| same(x, n)) {
+                        return Err(format!("order[{i}]: query `{n}` is named twice"));
+                    }
+                    names.push(n.to_string());
+                }
+                out.order = Some(names);
+            }
+            Some(Value::Array(_)) => return Err(format!("`order` holds at most {MAX_ORDERED} names")),
+            Some(_) => return Err("parameter `order` must be a list of query names".into()),
+        }
+        for (i, d) in items(p, "descriptions")?.iter().enumerate() {
+            let at = |e: String| format!("descriptions[{i}]: {e}");
+            allow(d, &["name", "description"]).map_err(at)?;
+            let name = str_param(d, "name").map_err(at)?.to_string();
+            let description = match d.get("description") {
+                None => return Err(at("missing parameter `description` (a text, or null)".into())),
+                Some(Value::Null) => None,
+                Some(Value::String(t)) => Some(t.clone()),
+                Some(_) => return Err(at("parameter `description` must be a string or null".into())),
+            };
+            if out.descriptions.iter().any(|(n, _)| same(n, &name)) {
+                return Err(at(format!("query `{name}` is named twice")));
+            }
+            out.descriptions.push((name, description));
+        }
         Ok(out)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.groups.is_empty() && self.moves.is_empty() && self.loads.is_empty() && self.includes.is_empty()
+        self.groups.is_empty()
+            && self.moves.is_empty()
+            && self.loads.is_empty()
+            && self.includes.is_empty()
+            && self.order.is_none()
+            && self.descriptions.is_empty()
     }
 
     /// The group operations, in order.
@@ -803,6 +929,48 @@ impl Organize {
         for (name, group) in &self.moves {
             query_set_group(s, &json!({"name": name, "group": group}))
                 .map_err(|e| format!("moving `{name}` to a group: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// The descriptions (`table.set` on a table, `expression.set` on a shared query), then the
+    /// order: the queries `order` names first, in its order, then the others as they were.
+    pub(crate) fn descriptions_and_order(&self, s: &mut Session) -> Result<(), String> {
+        for (name, description) in &self.descriptions {
+            let m = crate::commands::model(s)?;
+            let table = m
+                .tables
+                .iter()
+                .find(|t| same(&t.name, name))
+                .map(|t| t.name.clone());
+            let r = match table {
+                Some(t) => crate::edit::table_set(s, &json!({"name": t, "description": description})),
+                None => {
+                    crate::partition::expression_set(s, &json!({"name": name, "description": description}))
+                }
+            };
+            r.map_err(|e| format!("description of `{name}`: {e}"))?;
+        }
+        if let Some(order) = &self.order {
+            let m = crate::commands::model(s)?;
+            let current = crate::mquery::query_order(m);
+            let mut names: Vec<String> = order
+                .iter()
+                .filter_map(|n| current.iter().find(|c| same(c, n)).cloned())
+                .collect();
+            for c in current {
+                if !names.iter().any(|n| same(n, &c)) {
+                    names.push(c);
+                }
+            }
+            if crate::mquery::query_order(m) != names
+                || !m.annotations.iter().any(|a| a.name == crate::mquery::QUERY_ORDER)
+            {
+                apply(s, &Value::Null, |m| {
+                    crate::mquery::write_query_order(m, &names)?;
+                    Ok(Edit::new(json!({"order": names.len()})))
+                })?;
+            }
         }
         Ok(())
     }

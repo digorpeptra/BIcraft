@@ -17,7 +17,9 @@ use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use crate::auth::{SCRAM_SHA_256, Scram, md5_password, sha512_password};
 use bicraft_data::wire::{self, Timed, network};
 
-use crate::proto::{self, Auth, Backend, Field, PRODUCT, Param, ServerError, io_error, protocol};
+use crate::proto::{
+    self, Auth, Backend, DATA_VIRTUALITY, Field, PRODUCT, Param, ServerError, io_error, protocol,
+};
 use crate::types;
 
 /// What [`open`] needs.
@@ -40,6 +42,10 @@ pub struct Target<'a> {
     /// Vertica: its startup message and parameters, its SHA-512 sign-in and row descriptions,
     /// simple queries only (values in text format).
     pub vertica: bool,
+    /// Data Virtuality: PostgreSQL's startup with `user`, `database` and `client_encoding`
+    /// only (the settings its emulation accepts are not documented); the caller sends simple
+    /// queries only.
+    pub datavirtuality: bool,
 }
 
 /// What a Vertica server said about the protocol it runs (its `protocol_version` and
@@ -251,7 +257,13 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         idle: false,
         text_results: t.redshift || t.vertica,
         vertica: t.vertica.then(Vertica::default),
-        product: if t.vertica { "Vertica" } else { PRODUCT },
+        product: if t.vertica {
+            "Vertica"
+        } else if t.datavirtuality {
+            DATA_VIRTUALITY
+        } else {
+            PRODUCT
+        },
     };
     if t.vertica {
         // the parameters vertica-python sends, without the machine's name, user or process:
@@ -282,6 +294,9 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         ];
         if t.redshift {
             startup.retain(|(name, _)| *name != "bytea_output");
+        }
+        if t.datavirtuality {
+            startup.retain(|(name, _)| matches!(*name, "user" | "database" | "client_encoding"));
         }
         c.send(&proto::startup(&startup)?)?;
     }

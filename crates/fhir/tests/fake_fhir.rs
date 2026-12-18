@@ -2,11 +2,16 @@
 //! CapabilityStatement, a search read across Bundle pages, a search query, nested elements as
 //! records, lists and tables, the `<referenceId>` column, bearer sign-in (a wrong token refused and
 //! never shown, anonymous access), and the refusals and bounds (a `next` link to another host or
-//! repeated, endless pages, an answer that is not JSON).
+//! repeated, endless pages, an answer that is not JSON); with the type's StructureDefinition,
+//! typed columns and filters folded into the search parameters the server declares (and only
+//! those), the rows the same as without folding; a row limit that stops the paging.
 
 use std::sync::Arc;
 
-use bicraft_data::connect::{Arg, ConnectErrorKind, Connector, RemoteQuery, RemoteRows, RemoteValue, Source};
+use bicraft_data::connect::{
+    Arg, CmpOp, ConnectErrorKind, Connector, Literal, Pred, RemoteQuery, RemoteRows, RemoteType, RemoteValue,
+    Source,
+};
 use bicraft_fhir::fake::{self, FakeServer, Hostile, Script};
 use bicraft_fhir::{Credential, FhirConnector, Settings, Token};
 use serde_json::{Value, json};
@@ -73,6 +78,16 @@ fn fetch(src: &mut dyn Source, ty: &str) -> Result<RemoteRows, bicraft_data::con
     )
 }
 
+/// The searches of `ty` the server read (not its metadata or definitions).
+fn searches(srv: &FakeServer, ty: &str) -> Vec<fake::Request> {
+    let path = format!("/fhir/{ty}");
+    srv.requests().into_iter().filter(|r| r.path == path).collect()
+}
+
+fn has(r: &fake::Request, name: &str, value: &str) -> bool {
+    r.query.iter().any(|(k, v)| k == name && v == value)
+}
+
 fn cell<'a>(t: &'a RemoteRows, row: usize, column: &str) -> &'a RemoteValue {
     let i = t.columns.iter().position(|c| c.name == column).unwrap();
     &t.rows[row][i]
@@ -115,18 +130,14 @@ fn a_search_reads_every_bundle_page() {
     let ids: Vec<&RemoteValue> = (0..5).map(|r| cell(&t, r, "id")).collect();
     assert_eq!(ids[4], &RemoteValue::Text("p5".into()));
     // pages of 2: three requests, the later ones the next links
-    let searches: Vec<_> = srv
-        .requests()
-        .into_iter()
-        .filter(|r| r.path == "/fhir/Patient")
-        .collect();
-    assert_eq!(searches.len(), 3);
-    assert!(searches[2].query.iter().any(|(k, v)| k == "_offset" && v == "4"));
+    let pages = searches(&srv, "Patient");
+    assert_eq!(pages.len(), 3);
+    assert!(pages[2].query.iter().any(|(k, v)| k == "_offset" && v == "4"));
     // the connector's own page size when the search sets none
     let srv = fake::start(script(None)).unwrap();
     let mut src = open(&connector(None, settings()), &srv, None);
     assert_eq!(fetch(src.as_mut(), "Patient").unwrap().rows.len(), 5);
-    let reqs = srv.requests();
+    let reqs = searches(&srv, "Patient");
     assert_eq!(reqs.len(), 1);
     assert!(reqs[0].query.iter().any(|(k, v)| k == "_count" && v == "1000"));
 }
@@ -154,6 +165,7 @@ fn a_search_query_is_sent_as_written() {
     );
     let reqs = srv.requests();
     assert!(reqs.iter().all(|r| r.path != "/fhir/metadata"), "{reqs:?}");
+    let reqs = searches(&srv, "Patient");
     assert_eq!(reqs.len(), 3, "one resource a page");
     assert!(
         reqs[0].query.iter().any(|(k, v)| k == "gender" && v == "female")
@@ -219,7 +231,7 @@ fn a_next_link_to_another_host_is_refused() {
         e.message.contains("evil.example") && e.message.contains("not on the server's URL"),
         "{e}"
     );
-    assert_eq!(srv.requests().len(), 1, "the link was never followed");
+    assert_eq!(searches(&srv, "Patient").len(), 1, "the link was never followed");
 }
 
 #[test]
@@ -241,7 +253,7 @@ fn repeated_and_endless_links_and_garbage_stop() {
     let mut src = open(&connector(None, bounded), &srv, None);
     let e = fetch(src.as_mut(), "Patient").unwrap_err();
     assert_eq!(e.kind, ConnectErrorKind::Limit, "{e}");
-    assert_eq!(srv.requests().len(), 4);
+    assert_eq!(searches(&srv, "Patient").len(), 4);
 
     let mut sc = script(None);
     sc.hostile = Some(Hostile::Garbage);
@@ -294,4 +306,287 @@ fn plain_http_is_refused_by_default() {
         .unwrap();
     assert!(e.message.contains("plain HTTP"), "{e}");
     assert!(srv.requests().is_empty());
+}
+
+/// A StructureDefinition of Patient written for these tests (the shape of FHIR R4's
+/// `structuredefinition.html`, a few of Patient's elements).
+fn patient_definition() -> Value {
+    let e = |path: &str, max: &str, codes: &[&str]| json!({"path": path, "max": max, "type": codes.iter().map(|c| json!({"code": c})).collect::<Vec<_>>()});
+    json!({"resourceType": "StructureDefinition", "id": "Patient", "type": "Patient", "kind": "resource",
+    "snapshot": {"element": [
+        {"path": "Patient", "max": "*"},
+        e("Patient.id", "1", &["http://hl7.org/fhirpath/System.String"]),
+        e("Patient.meta", "1", &["Meta"]),
+        e("Patient.active", "1", &["boolean"]),
+        e("Patient.name", "*", &["HumanName"]),
+        e("Patient.gender", "1", &["code"]),
+        e("Patient.birthDate", "1", &["date"]),
+        e("Patient.deceased[x]", "1", &["boolean", "dateTime"]),
+    ]}})
+}
+
+/// Patients with birth dates, one partial; the server's definition of Patient, and its search
+/// parameters `birthdate` (unless `undeclared_birthdate`) and `gender`, when `params`.
+fn clinic(params: bool, undeclared_birthdate: bool) -> Script {
+    let p = |id: &str, gender: &str, birth: Option<&str>| {
+        let mut r = json!({"resourceType": "Patient", "id": id, "gender": gender, "active": true});
+        if let Some(b) = birth {
+            r["birthDate"] = json!(b);
+        }
+        r
+    };
+    let mut resources = vec![
+        p("p1", "female", Some("1975-03-02")),
+        p("p2", "male", Some("1970-01-01")),
+        p("p3", "female", Some("1985-06-07")),
+        p("p4", "female", None),
+        p("p5", "male", Some("1979-12-31")),
+        p("p6", "female", Some("1979-12-31")),
+        // a server may match a code in any case: `gender=female` answers it, M's `=` does not
+        p("p7", "FEMALE", Some("1960-01-01")),
+    ];
+    resources[5]["_birthDate"] = json!({"extension": []});
+    resources[2]["deceasedDateTime"] = json!("2020-01-02T03:04:05Z");
+    let mut sc = Script::new(None, &["Patient"], resources);
+    sc.page_size = 2;
+    sc.definitions = vec![patient_definition()];
+    if params {
+        if !undeclared_birthdate {
+            sc.params.push(fake::SearchParam::new(
+                "Patient",
+                "birthdate",
+                "date",
+                "birthDate",
+            ));
+        }
+        sc.params
+            .push(fake::SearchParam::new("Patient", "gender", "token", "gender"));
+    }
+    sc
+}
+
+fn born_before_1980_female() -> Vec<Pred> {
+    vec![Pred::And(vec![
+        Pred::Compare {
+            column: "birthDate".into(),
+            op: CmpOp::Lt,
+            value: Literal::Date {
+                year: 1980,
+                month: 1,
+                day: 1,
+            },
+        },
+        Pred::Compare {
+            column: "gender".into(),
+            op: CmpOp::Eq,
+            value: Literal::Text("female".into()),
+        },
+    ])]
+}
+
+fn filtered(srv: &FakeServer, filter: Vec<Pred>) -> RemoteRows {
+    let mut src = open(&connector(None, small_pages()), srv, None);
+    src.fetch(
+        &RemoteQuery {
+            table: vec!["Patient".into()],
+            filter,
+            ..RemoteQuery::default()
+        },
+        1_000_000,
+    )
+    .unwrap()
+}
+
+fn ids(t: &RemoteRows) -> Vec<String> {
+    (0..t.rows.len())
+        .map(|r| match cell(t, r, "id") {
+            RemoteValue::Text(s) => s.clone(),
+            v => format!("{v:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn the_structure_definition_types_the_columns() {
+    let srv = fake::start(clinic(false, false)).unwrap();
+    let mut src = open(&connector(None, small_pages()), &srv, None);
+    // the columns without reading a row
+    let cols = src.columns(&["Patient".to_string()]).unwrap();
+    assert!(searches(&srv, "Patient").is_empty());
+    let got: Vec<(&str, RemoteType)> = cols.iter().map(|c| (c.name.as_str(), c.ty)).collect();
+    assert_eq!(
+        got,
+        [
+            ("resourceType", RemoteType::Text),
+            ("id", RemoteType::Text),
+            ("meta", RemoteType::Any),
+            ("active", RemoteType::Logical),
+            ("name", RemoteType::Any),
+            ("gender", RemoteType::Text),
+            ("birthDate", RemoteType::Date),
+            ("deceasedBoolean", RemoteType::Logical),
+            ("deceasedDateTime", RemoteType::DateTimeZone),
+            ("<referenceId>", RemoteType::Text)
+        ]
+    );
+    let t = fetch(src.as_mut(), "Patient").unwrap();
+    assert_eq!(t.columns, cols, "the rows read have the definition's columns");
+    assert_eq!(
+        cell(&t, 0, "birthDate"),
+        &RemoteValue::Date {
+            year: 1975,
+            month: 3,
+            day: 2
+        }
+    );
+    assert!(matches!(
+        cell(&t, 2, "deceasedDateTime"),
+        RemoteValue::DateTimeZone {
+            offset_minutes: 0,
+            ..
+        }
+    ));
+    assert_eq!(cell(&t, 3, "birthDate"), &RemoteValue::Null);
+    assert_eq!(
+        cell(&t, 0, "<referenceId>"),
+        &RemoteValue::Text("Patient/p1".into())
+    );
+    // a type the server has no definition of: the elements of its resources, untyped
+    let srv = fake::start(script(None)).unwrap();
+    let mut src = open(&connector(None, settings()), &srv, None);
+    let t = fetch(src.as_mut(), "Patient").unwrap();
+    assert!(
+        t.columns
+            .iter()
+            .all(|c| c.ty == RemoteType::Any || c.name == "<referenceId>")
+    );
+}
+
+#[test]
+fn a_date_and_a_token_filter_fold_into_search_parameters() {
+    let srv = fake::start(clinic(true, false)).unwrap();
+    let t = filtered(&srv, born_before_1980_female());
+    assert_eq!(ids(&t), ["p1", "p6"], "the server's p7 filtered out again");
+    let reqs = searches(&srv, "Patient");
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
+    assert!(
+        has(&reqs[0], "birthdate", "lt1980-01-01") && has(&reqs[0], "gender", "female"),
+        "{reqs:?}"
+    );
+    // the same rows from a server that declares no parameter, where nothing folds
+    let plain = fake::start(clinic(false, false)).unwrap();
+    assert_eq!(filtered(&plain, born_before_1980_female()), t);
+    let reqs = searches(&plain, "Patient");
+    assert!(
+        reqs.iter()
+            .all(|r| r.query.iter().all(|(k, _)| k.starts_with('_'))),
+        "{reqs:?}"
+    );
+    // a filter the server answers loosely is applied again: `List.Contains` folds into a
+    // parameter of two codes, and an `or` part does not fold
+    let srv = fake::start(clinic(true, false)).unwrap();
+    let t = filtered(
+        &srv,
+        vec![Pred::In {
+            column: "gender".into(),
+            values: vec![Literal::Text("male".into()), Literal::Text("x,y".into())],
+        }],
+    );
+    assert_eq!(ids(&t), ["p2", "p5"]);
+    assert!(has(&searches(&srv, "Patient")[0], "gender", "male,x\\,y"));
+}
+
+#[test]
+fn an_undeclared_parameter_is_never_sent() {
+    let srv = fake::start(clinic(true, true)).unwrap();
+    let t = filtered(&srv, born_before_1980_female());
+    assert_eq!(ids(&t), ["p1", "p6"], "the date filter applied to the rows read");
+    let reqs = searches(&srv, "Patient");
+    assert!(
+        reqs.iter().all(|r| r.query.iter().all(|(k, _)| k != "birthdate")),
+        "{reqs:?}"
+    );
+    assert!(has(&reqs[0], "gender", "female"), "{reqs:?}");
+}
+
+#[test]
+fn a_row_limit_stops_the_paging() {
+    let pages_of_two = Settings {
+        page_size: Some(2),
+        ..settings()
+    };
+    let limited = |limit: u64, filter: Vec<Pred>| RemoteQuery {
+        table: vec!["Patient".into()],
+        filter,
+        limit: Some(limit),
+        ..RemoteQuery::default()
+    };
+    // no definition: pages of two, three of them for five patients; a limit of 3 reads two
+    let srv = fake::start(script(None)).unwrap();
+    let mut src = open(&connector(None, pages_of_two.clone()), &srv, None);
+    let t = src.fetch(&limited(3, Vec::new()), 100).unwrap();
+    assert_eq!(t.rows.len(), 3);
+    assert_eq!(searches(&srv, "Patient").len(), 2);
+    // a limit below the page size asks pages of that size, and reads one
+    let srv = fake::start(script(None)).unwrap();
+    let mut src = open(&connector(None, settings()), &srv, None);
+    assert_eq!(src.fetch(&limited(1, Vec::new()), 100).unwrap().rows.len(), 1);
+    let reqs = searches(&srv, "Patient");
+    assert_eq!(reqs.len(), 1);
+    assert!(has(&reqs[0], "_count", "1"), "{reqs:?}");
+    // a filter applied here: pages until the limit's rows are kept (p3 is on the second page)
+    let srv = fake::start(clinic(false, false)).unwrap();
+    let mut src = open(&connector(None, pages_of_two.clone()), &srv, None);
+    let after_1980 = vec![Pred::Compare {
+        column: "birthDate".into(),
+        op: CmpOp::Gt,
+        value: Literal::Date {
+            year: 1980,
+            month: 1,
+            day: 1,
+        },
+    }];
+    assert_eq!(ids(&src.fetch(&limited(1, after_1980), 100).unwrap()), ["p3"]);
+    assert_eq!(searches(&srv, "Patient").len(), 2);
+    // a limit of 0 with a definition: the columns, no search
+    let t = src.fetch(&limited(0, Vec::new()), 100).unwrap();
+    assert!(t.rows.is_empty() && t.columns.len() == 10);
+    assert_eq!(searches(&srv, "Patient").len(), 2);
+}
+
+#[test]
+fn m_filters_and_previews_fold() {
+    let load = |srv: &FakeServer, m: &str| {
+        let mut connectors = bicraft_data::connect::Connectors::new();
+        connectors.push(Arc::new(connector(None, small_pages())));
+        let o = bicraft_data::SourceOptions {
+            connectors,
+            ..bicraft_data::SourceOptions::default()
+        };
+        let m = m.replace("URL", &srv.url());
+        bicraft_data::m::load_m_with(&m, &o).unwrap()
+    };
+    let m = "let Patients = Fhir.Contents(\"URL\", null){[Name = \"Patient\"]}[Data] in \
+             Table.SelectColumns(Table.SelectRows(Patients, each [birthDate] < #date(1980, 1, 1) and \
+             [gender] = \"female\"), {\"id\", \"birthDate\"})";
+    let srv = fake::start(clinic(true, false)).unwrap();
+    let folded = load(&srv, m);
+    assert_eq!(folded.row_count(), 2);
+    let reqs = searches(&srv, "Patient");
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
+    assert!(
+        has(&reqs[0], "birthdate", "lt1980-01-01") && has(&reqs[0], "gender", "female"),
+        "{reqs:?}"
+    );
+    let plain = fake::start(clinic(false, false)).unwrap();
+    assert_eq!(load(&plain, m), folded, "the same table without folding");
+    // a preview's `Table.FirstN` reads one page of the server's three
+    let srv = fake::start(script(None)).unwrap();
+    let t = load(
+        &srv,
+        "Table.SelectColumns(Table.FirstN(Fhir.Contents(\"URL\", null){[Name = \"Patient\"]}[Data], 2), \
+         {\"id\", \"gender\"})",
+    );
+    assert_eq!(t.row_count(), 2);
+    assert_eq!(searches(&srv, "Patient").len(), 1);
 }

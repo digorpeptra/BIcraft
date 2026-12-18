@@ -1,14 +1,21 @@
 //! A data-point selection in a bookmark: the container's `highlight` (public PBIR schema
 //! `bookmark` 2.1.0, `VisualContainerState.highlight`, "Cross-highlights captured in the
-//! bookmark"): `{selection: [SelectorsByColumn]}`, one entry per selected point whose `dataMap`
-//! gives, for each grouping column (keyed by its `Table.Column` query name), a
-//! `DataRepetitionSelector` `{scopeId: <Comparison expression>}` equal to the point's value.
+//! bookmark"): `{selection: [SelectorsByColumn], filterExpressionMetadata}`, one entry per
+//! selected point whose `dataMap` gives `DataRepetitionSelector`s `{scopeId: <expression>}` and
+//! whose `metadata` lists the visual's measures (`Table.Measure`).
+//!
+//! The shape is the one Power BI Desktop 2.161.851.0 (Store) wrote on 2026-12-18 for our
+//! synthetic report (docs/interaction-oracle.md, "Selections over several tables", point 4;
+//! `tests/desktop/interactions_g29.json`): a chart's point has one key per grouping column
+//! (`Table.Column`), each scope that column's `Comparison`; a table row has one key, its first
+//! column, whose scope is the left-nested `And` of every column's `Comparison`;
+//! `filterExpressionMetadata` lists the columns (`expressions`) and, per point, its scopes and
+//! values (`cachedValueItems`).
 //!
 //! `bookmark.capture` writes the selection the session shows (the source visual's container);
 //! applying a bookmark (`bookmark.apply`, a reader's bookmark) selects those points again in
-//! that visual. The shape follows the public schema; how Desktop fills it is not observed
-//! (docs/gaps.md G29). A selection BIcraft cannot read back (another selector form, a column the
-//! visual no longer has) is left out.
+//! that visual, from either form of scope. A selection BIcraft cannot read back (another
+//! selector form, a column the visual no longer has) is left out.
 
 use bicraft_model::DataType;
 use bicraft_report::{FieldRef, Page, Visual};
@@ -16,28 +23,102 @@ use serde_json::{Map, Value, json};
 
 use super::{Interactions, MAX_POINT_COLUMNS, MAX_POINTS, Pv, Selection, value_literal};
 
-/// The `highlight` of visual `visual` on page `page`: the session's data-point selection there,
+/// The `Comparison` scope of one grouping value.
+fn comparison(x: &Pv) -> Value {
+    json!({"Comparison": {
+        "ComparisonKind": 0,
+        "Left": {"Column": {"Expression": {"SourceRef": {"Entity": x.table}}, "Property": x.column}},
+        "Right": {"Literal": {"Value": value_literal(&x.value, x.ty)}},
+    }})
+}
+
+/// The `highlight` of visual `v` on page `page`: the session's data-point selection there,
 /// `None` when the visual is not its source.
-pub(crate) fn capture(view: &Interactions, page: &str, visual: &str) -> Option<Value> {
-    let sel = view.selections.get(page).filter(|s| s.visual == visual)?;
-    let selection: Vec<Value> = sel
-        .points
+pub(crate) fn capture(view: &Interactions, page: &str, v: &Visual) -> Option<Value> {
+    let sel = view.selections.get(page).filter(|s| s.visual == v.name)?;
+    // a table's row is one scope over all its columns (Desktop's table rows)
+    let one_scope = v
+        .visual_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("tableEx"));
+    let metadata: Vec<Value> = v
+        .fields
         .iter()
-        .take(MAX_POINTS)
-        .map(|p| {
-            let mut map = Map::new();
-            for x in p {
-                let scope = json!({"Comparison": {
-                    "ComparisonKind": 0,
-                    "Left": {"Column": {"Expression": {"SourceRef": {"Entity": x.table}}, "Property": x.column}},
-                    "Right": {"Literal": {"Value": value_literal(&x.value, x.ty)}},
-                }});
-                map.insert(format!("{}.{}", x.table, x.column), json!([{"scopeId": scope}]));
-            }
-            json!({"dataMap": map})
-        })
+        .filter(|b| matches!(b.field, FieldRef::Measure { .. } | FieldRef::Aggregation { .. }))
+        .filter_map(|b| bicraft_report::query::default_query_ref(&b.field))
+        .map(Value::String)
         .collect();
-    (!selection.is_empty()).then(|| json!({"selection": selection}))
+    let mut expressions: Vec<Value> = Vec::new();
+    let mut seen: Vec<usize> = Vec::new();
+    let mut selection = Vec::new();
+    let mut cached = Vec::new();
+    for p in sel.points.iter().take(MAX_POINTS) {
+        let mut cols: Vec<&Pv> = p.iter().collect();
+        cols.sort_by_key(|x| x.c);
+        for x in &cols {
+            if !seen.contains(&x.c) {
+                seen.push(x.c);
+                expressions.push(json!({"Column": {"Expression": {"SourceRef": {"Entity": x.table}}, "Property": x.column}}));
+            }
+        }
+        let mut map = Map::new();
+        let mut identities = Vec::new();
+        if one_scope {
+            let mut scope: Option<Value> = None;
+            for x in &cols {
+                let c = comparison(x);
+                scope = Some(match scope {
+                    None => c,
+                    Some(left) => json!({"And": {"Left": left, "Right": c}}),
+                });
+            }
+            if let (Some(first), Some(scope)) = (cols.first(), scope) {
+                identities.push(json!({"scopeId": scope}));
+                map.insert(
+                    format!("{}.{}", first.table, first.column),
+                    json!([{"scopeId": scope}]),
+                );
+            }
+        } else {
+            for x in &cols {
+                let scope = json!({"scopeId": comparison(x)});
+                identities.push(scope.clone());
+                map.insert(format!("{}.{}", x.table, x.column), json!([scope]));
+            }
+        }
+        let values: Map<String, Value> = cols
+            .iter()
+            .enumerate()
+            // text as Desktop wrote it; how it shows numbers and dates is not observed
+            .map(|(i, x)| (i.to_string(), x.value.clone()))
+            .collect();
+        cached.push(json!({"identities": identities, "valueMap": values}));
+        selection.push(json!({"dataMap": map, "metadata": metadata}));
+    }
+    (!selection.is_empty()).then(|| {
+        json!({"selection": selection, "filterExpressionMetadata": {
+            "expressions": expressions, "cachedValueItems": cached}})
+    })
+}
+
+/// The `Comparison`s of a scope: itself, or every leaf of an `And` of them (a table row's
+/// scope), at most [`MAX_POINT_COLUMNS`].
+fn comparisons(scope: &Value) -> Vec<&Value> {
+    let mut out = Vec::new();
+    let mut stack = vec![scope];
+    while let Some(s) = stack.pop() {
+        if out.len() >= MAX_POINT_COLUMNS || stack.len() > MAX_POINT_COLUMNS {
+            break;
+        }
+        if let Some(c) = s.get("Comparison") {
+            out.push(c);
+        } else if let Some(and) = s.get("And") {
+            // right first, so the left (first) column comes out first
+            stack.extend(and.get("Right"));
+            stack.extend(and.get("Left"));
+        }
+    }
+    out
 }
 
 /// A literal's value and the type it is written in (`'text'`, `12L`, `1.5D`, `2M`,
@@ -88,14 +169,12 @@ fn points_of(v: &Visual, highlight: &Value) -> Vec<Vec<Pv>> {
             continue;
         };
         let mut point: Vec<Pv> = Vec::new();
-        for sel in map.values().take(MAX_POINT_COLUMNS) {
-            let Some(cmp) = sel
-                .as_array()
+        let scopes = map.values().take(MAX_POINT_COLUMNS).filter_map(|sel| {
+            sel.as_array()
                 .and_then(|l| l.first())
-                .and_then(|x| x.pointer("/scopeId/Comparison"))
-            else {
-                continue;
-            };
+                .and_then(|x| x.get("scopeId"))
+        });
+        for cmp in scopes.flat_map(comparisons) {
             let col = cmp.pointer("/Left/Column");
             let table = col
                 .and_then(|c| c.pointer("/Expression/SourceRef/Entity"))

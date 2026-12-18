@@ -22,6 +22,9 @@ pub enum Class {
 pub const TABLE: &[(&str, Class)] = &[
     ("bicraft-env", Class::Foundation),
     ("bicraft-mem", Class::Foundation),
+    // the text order and identity of Power BI's engine, shared by the DAX evaluator (`locale`) and
+    // the VertiPaq writer's attribute hierarchies and relationship keys (`vertipaq`)
+    ("bicraft-collation", Class::Foundation),
     ("bicraft-opc", Class::Layer(0)),
     ("bicraft-locale", Class::Layer(0)),
     ("bicraft-lucide", Class::Layer(0)),

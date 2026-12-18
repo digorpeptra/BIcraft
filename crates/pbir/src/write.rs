@@ -175,7 +175,7 @@ pub(crate) fn write(report: &Report) -> Vec<(String, Vec<u8>)> {
             push(
                 &mut out,
                 path,
-                json::to_bytes(&Value::Object(visual_json(visual, &visual_schema))),
+                json::to_bytes(&Value::Object(visual_json(page, visual, &visual_schema))),
             );
         }
     }
@@ -265,11 +265,13 @@ fn page_json(page: &Page, default_schema: &Value) -> Map<String, Value> {
     merge(&PAGE_ORDER, typed, &page.extra, &[])
 }
 
-fn visual_json(visual: &Visual, default_schema: &Value) -> Map<String, Value> {
+/// A group member's `x`, `y` are written relative to its group (the model keeps page positions).
+fn visual_json(page: &Page, visual: &Visual, default_schema: &Value) -> Map<String, Value> {
     let p = &visual.position;
+    let (x, y) = bicraft_report::groups::file_xy(page, visual);
     let mut pos = vec![
-        ("x", number(p.x)),
-        ("y", number(p.y)),
+        ("x", number(x)),
+        ("y", number(y)),
         ("z", number(p.z)),
         ("height", number(p.height)),
         ("width", number(p.width)),

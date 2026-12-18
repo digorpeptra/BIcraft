@@ -197,3 +197,116 @@ fn refusals() {
     assert!(e.contains("AzureResourceGraph.Query"), "{e}");
     assert!(srv.seen().requests.is_empty());
 }
+
+/// Azure Cost Management (G21): `source.navigate {kind: costmanagement}` lists the scope's tables
+/// without a request, an item previews and loads through `allow_connectors: ["costmanagement"]`
+/// with the Resource Graph token, and the session's one `AzureCostManagement` source takes a
+/// privacy level and shows in Data source settings with that token.
+#[test]
+fn cost_management_from_navigator_to_load() {
+    use bicraft_resourcegraph::fake::cost as fake_cost;
+    let mut script = fake_cost::Script::new(TOKEN).list(
+        "reservationTransactions",
+        vec![
+            json!({"eventDate": "2026-01-02T00:00:00Z", "quantity": 1, "description": "first"}),
+            json!({"eventDate": "2026-01-03T00:00:00Z", "quantity": 2, "description": "second"}),
+            json!({"eventDate": "2026-01-04T00:00:00Z", "quantity": 3, "description": "third"}),
+        ],
+    );
+    script.page_size = 2;
+    let srv = fake_cost::start(script).unwrap();
+    let mut s = session(&srv.url());
+    let browse = json!({
+        "kind": "costmanagement",
+        "scope": "Enrollment Number",
+        "scope_value": "100",
+        "months": 0,
+        "start_date": "2026-01-01",
+        "end_date": "2026-01-31",
+    });
+    let nav = run(&mut s, "source.navigate", browse);
+    assert_eq!(nav["allow_connectors"], json!(["costmanagement"]));
+    let items = nav["items"].as_array().unwrap();
+    let item = items
+        .iter()
+        .find(|i| i["name"] == "RI transactions")
+        .unwrap_or_else(|| panic!("{nav}"));
+    assert!(items.iter().all(|i| i["name"] != "Charges"), "{nav}");
+    let m = item["m"].as_str().unwrap().to_string();
+    assert!(
+        m.contains(
+            "AzureCostManagement.Tables(\"Enrollment Number\", \"100\", 0, [startDate = #date(2026, 1, 1), endDate = \
+             #date(2026, 1, 31)])"
+        ) && m.contains("Source{[Key=\"ritransactions\"]}[Data]"),
+        "{m}"
+    );
+    assert!(srv.seen().requests.is_empty());
+    for bad in [
+        json!({"kind": "costmanagement", "scope": "Billing Profile Id", "scope_value": "P", "months": 1}),
+        json!({"kind": "costmanagement", "scope": "Enrollment Number", "scope_value": "100"}),
+        json!({"kind": "costmanagement", "scope": "Enrollment Number", "scope_value": "100", "months": 0,
+               "start_date": "2026-02-01", "end_date": "2026-01-01"}),
+    ] {
+        assert!(s.execute("source.navigate", &bad).is_err(), "{bad}");
+    }
+
+    // no token yet: the error says how to give one, and nothing is sent
+    let p = json!({"expression": m, "allow_connectors": ["costmanagement"]});
+    let e = s.execute("query.preview", &p).unwrap_err();
+    assert!(e.contains("source.sign_in"), "{e}");
+    run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "resourcegraph", "token": TOKEN}),
+    );
+    let preview = run(&mut s, "query.preview", p);
+    let cols: Vec<&str> = preview["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str().or(c.as_str()))
+        .collect();
+    let at = cols
+        .iter()
+        .position(|c| *c == "description")
+        .unwrap_or_else(|| panic!("{preview}"));
+    let rows = preview["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{preview}");
+    assert_eq!(rows[2][at], "third", "{preview}");
+    let seen = srv.seen().requests;
+    assert!(
+        seen.iter()
+            .all(|(target, ok)| *ok && target.contains("eventDate%20ge%202026-01-01"))
+    );
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Reservations", "m": m}], "allow_connectors": ["costmanagement"]}),
+    );
+    let dir = TempDir::new("engine-costmanagement-save");
+    run(&mut s, "file.save_as", json!({"path": dir.join("costs.pbip")}));
+    run(
+        &mut s,
+        "model.refresh",
+        json!({"tables": ["Reservations"], "allow_connectors": ["costmanagement"]}),
+    );
+    let loaded = run(&mut s, "table.rows", json!({"table": "Reservations"}));
+    assert_eq!(loaded["rows"].as_array().map(Vec::len), Some(3), "{loaded}");
+
+    let level = run(
+        &mut s,
+        "source.privacy",
+        json!({"kind": "costmanagement", "source": "AzureCostManagement", "level": "organizational"}),
+    );
+    assert_eq!(level["kind"], "costmanagement", "{level}");
+    let settings = run(&mut s, "source.settings", json!({}));
+    let source = settings["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "costmanagement")
+        .unwrap_or_else(|| panic!("{settings}"));
+    assert_eq!(source["source"], "AzureCostManagement", "{settings}");
+    assert_eq!(source["credential"], "token", "{settings}");
+    assert!(!settings.to_string().contains(TOKEN));
+}

@@ -268,23 +268,58 @@ impl Engine<'_, '_> {
             "CONTAINS" => {
                 let t = self.table(need(args, 0, up)?, s)?;
                 let cols = self.tab_cols(&t);
-                let mut want: Vec<(usize, V)> = Vec::new();
+                // a constant is looked up as the column stores texts (Desktop 2.161.732.0:
+                // `CONTAINS(Words, Words[Word], "ωmega")` not true of `Ωmega` alone)
+                let mut want: Vec<(usize, V, bool)> = Vec::new();
                 let mut i = 1usize;
                 while i < args.len() {
-                    let c = self.col_arg(need(args, i, up)?, s.rc, up)?;
-                    let Some(pos) = cols.iter().position(|x| x.lin == Some(c)) else {
-                        return unsupported("CONTAINS() of a column that is not in the table");
+                    let ce = need(args, i, up)?;
+                    // a model column of the table, or `[name]` naming a column the table computes
+                    let (pos, lin) = match self.col_arg(ce, s.rc, up) {
+                        Ok(c) => match cols.iter().position(|x| x.lin == Some(c)) {
+                            Some(pos) => (pos, Some(c)),
+                            None => return unsupported("CONTAINS() of a column that is not in the table"),
+                        },
+                        Err(err) => match ce {
+                            Expr::Column {
+                                table: None,
+                                name,
+                                variation: None,
+                                ..
+                            } => match cols
+                                .iter()
+                                .position(|x| x.lin.is_none() && self.tcol_name(x).eq_ignore_ascii_case(name))
+                            {
+                                Some(pos) => (pos, None),
+                                None => return Err(err),
+                            },
+                            _ => return Err(err),
+                        },
                     };
-                    let v = self.scalar(need(args, i.saturating_add(1), up)?, s)?;
-                    want.push((pos, v));
+                    let e = need(args, i.saturating_add(1), up)?;
+                    let v = self.scalar(e, s)?;
+                    let stored = match lin.filter(|c| self.imported_col(*c)) {
+                        Some(c) => {
+                            let ct = self.col_table(c)?;
+                            self.is_constant(e, ct, s)?
+                        }
+                        None => false,
+                    };
+                    want.push((pos, v, stored));
                     i = i.saturating_add(2);
                 }
+                let keys = self.text_keys();
                 let rows = self.tab_values(&t)?;
                 for r in rows.iter() {
                     let mut all = true;
-                    for (pos, v) in &want {
+                    for (pos, v, stored) in &want {
                         let cell = r.get(*pos).cloned().unwrap_or(V::Blank);
-                        if !strictly_equal(&cell, v).unwrap_or(false) {
+                        let same = if *stored {
+                            super::same_value(&cell, v, &keys, true)
+                        } else {
+                            strictly_equal(&cell, v)
+                        };
+                        if !same.unwrap_or(false) {
                             all = false;
                             break;
                         }
@@ -297,19 +332,39 @@ impl Engine<'_, '_> {
             }
             "CONTAINSROW" => {
                 let t = self.table(need(args, 0, up)?, s)?;
+                // a constant against a model column's values is looked up as the column stores
+                // texts (Desktop 2.161.732.0), other values compare by `==`
+                let lins: Vec<Option<ColId>> = self.tab_cols(&t).iter().map(|c| c.lin).collect();
                 let mut want = Vec::new();
                 for i in 1..args.len() {
-                    want.push(self.scalar(need(args, i, up)?, s)?);
+                    let e = need(args, i, up)?;
+                    let stored = match lins
+                        .get(i.saturating_sub(1))
+                        .copied()
+                        .flatten()
+                        .filter(|c| self.imported_col(*c))
+                    {
+                        Some(c) => {
+                            let ct = self.col_table(c)?;
+                            self.is_constant(e, ct, s)?
+                        }
+                        None => false,
+                    };
+                    want.push((self.scalar(e, s)?, stored));
                 }
+                let keys = self.text_keys();
                 let rows = self.tab_values(&t)?;
                 for r in rows.iter() {
                     if r.len() != want.len() {
                         return dax_error("CONTAINSROW(): the table and the values have different widths");
                     }
-                    if r.iter()
-                        .zip(&want)
-                        .all(|(a, b)| strictly_equal(a, b).unwrap_or(false))
-                    {
+                    if r.iter().zip(&want).all(|(a, (b, stored))| {
+                        if *stored {
+                            super::same_value(a, b, &keys, true).unwrap_or(false)
+                        } else {
+                            strictly_equal(a, b).unwrap_or(false)
+                        }
+                    }) {
                         return Ok(V::Bool(true));
                     }
                 }
@@ -457,15 +512,20 @@ impl Engine<'_, '_> {
         let rc = self.col_arg(need(args, 0, f)?, s.rc, f)?;
         let t = self.col_table(rc)?;
         let pairs = args.len().saturating_sub(1) / 2;
-        let mut search: Vec<(ColId, V)> = Vec::with_capacity(pairs);
+        // a constant is looked up as the column stores texts (Desktop 2.161.732.0:
+        // `LOOKUPVALUE(Words[N], Words[Word], "ωmega")` found `ωmega` alone), another value by `=`
+        let mut search: Vec<(ColId, V, bool)> = Vec::with_capacity(pairs);
         for k in 0..pairs {
             let c = self.col_arg(need(args, 1 + 2 * k, f)?, s.rc, f)?;
             if self.col_table(c)? != t {
                 return unsupported("LOOKUPVALUE() with a search column of another table");
             }
-            let v = self.scalar(need(args, 2 + 2 * k, f)?, s)?;
-            search.push((c, v));
+            let e = need(args, 2 + 2 * k, f)?;
+            let v = self.scalar(e, s)?;
+            let stored = self.imported_col(c) && self.is_constant(e, t, s)?;
+            search.push((c, v, stored));
         }
+        let keys = self.text_keys();
         let alternate = args
             .len()
             .is_multiple_of(2)
@@ -475,17 +535,22 @@ impl Engine<'_, '_> {
         self.tick(n.saturating_mul(search.len().max(1)))?;
         let datas = search
             .iter()
-            .map(|(c, _)| self.col(*c))
+            .map(|(c, _, _)| self.col(*c))
             .collect::<Result<Vec<_>, _>>()?;
         let result = self.col(rc)?;
         let mut found: Option<u32> = None;
         let mut several = false;
         for row in 0..n {
             let mut all = true;
-            for (d, (_, v)) in datas.iter().zip(&search) {
+            for (d, (_, v, stored)) in datas.iter().zip(&search) {
                 let code = d.codes.get(row).unwrap_or(0);
                 let cell = d.values.get(code as usize).map_or(V::Blank, V::of_cell);
-                if !strictly_equal(&cell, v)? {
+                let same = if *stored {
+                    super::same_value(&cell, v, &keys, true)?
+                } else {
+                    strictly_equal(&cell, v)?
+                };
+                if !same {
                     all = false;
                     break;
                 }

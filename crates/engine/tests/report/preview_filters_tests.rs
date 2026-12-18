@@ -770,3 +770,90 @@ fn a_slicer_search_narrows_only_its_own_items() {
     // the other visuals see the selection, not the search
     assert_eq!(rows(&visual_json(&snap, &card)["data"]), vec![json!([5])]);
 }
+
+/// Include and Exclude on a data point (G166): the point of two fields from two tables is
+/// removed as a pair (another product of the same category stays), a second exclusion keeps the
+/// first, Include keeps only its point, and undo takes each card back.
+#[test]
+fn include_and_exclude_filter_the_point_of_several_fields() {
+    let mut s = shop();
+    let t = add_visual(
+        &mut s,
+        "tableEx",
+        json!([{"role": "Values", "field": "Product[Category]"}, {"role": "Values", "field": "Sales[Product]"},
+               {"role": "Values", "field": "[Total]"}]),
+    );
+    let pairs = |s: &Session| -> Vec<(Value, Value)> {
+        rows(&data(s, &t))
+            .iter()
+            .map(|r| (r[0].clone(), r[1].clone()))
+            .collect()
+    };
+    let wheels = |p: &str| (json!("Wheels"), json!(p));
+    let all = pairs(&s);
+    assert!(
+        all.contains(&wheels("Bike")) && all.contains(&wheels("Car")),
+        "{all:?}"
+    );
+    let point = |c: &str, p: &str| json!([{"c": 0, "v": c}, {"c": 1, "v": p}]);
+    let r = run(
+        &mut s,
+        "visual.exclude",
+        json!({"page": "Main", "visual": t, "point": point("Wheels", "Bike")}),
+    );
+    assert_eq!(r["changed"], true, "{r}");
+    let after = pairs(&s);
+    assert!(!after.contains(&wheels("Bike")), "{after:?}");
+    assert!(after.contains(&wheels("Car")), "{after:?}");
+    assert_eq!(after.len() + 1, all.len(), "{after:?}");
+    // the card Desktop's Exclude adds: type and origin Exclude, the pair under a Not
+    let card = |s: &Session, i: usize| {
+        let v = s
+            .report
+            .as_ref()
+            .unwrap()
+            .pages
+            .iter()
+            .find(|p| p.display_name == "Main")
+            .unwrap();
+        let v = v.visuals.iter().find(|v| v.name == t).unwrap();
+        v.filter_config.as_ref().unwrap()["filters"][i].clone()
+    };
+    let c = card(&s, 0);
+    assert_eq!(
+        (&c["type"], &c["howCreated"]),
+        (&json!("Exclude"), &json!("Exclude")),
+        "{c}"
+    );
+    let cond = &c["filter"]["Where"][0]["Condition"]["Not"]["Expression"]["In"];
+    assert_eq!(cond["Expressions"].as_array().map(Vec::len), Some(2), "{c}");
+    assert_eq!(c["filter"]["From"].as_array().map(Vec::len), Some(2), "{c}");
+    // a second exclusion keeps the first
+    run(
+        &mut s,
+        "visual.exclude",
+        json!({"page": "Main", "visual": t, "point": point("Wheels", "Car")}),
+    );
+    let both = pairs(&s);
+    assert!(
+        !both.contains(&wheels("Bike")) && !both.contains(&wheels("Car")),
+        "{both:?}"
+    );
+    assert_eq!(both.len() + 2, all.len(), "{both:?}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(pairs(&s), all);
+    // Include keeps the one point
+    run(
+        &mut s,
+        "visual.include",
+        json!({"page": "Main", "visual": t, "point": point("Toys", "Ball")}),
+    );
+    assert_eq!(pairs(&s), vec![(json!("Toys"), json!("Ball"))]);
+    assert_eq!(card(&s, 0)["type"], "Include");
+    // nothing picked: refused
+    let e = s
+        .execute("visual.exclude", &json!({"page": "Main", "visual": t}))
+        .unwrap_err();
+    assert!(e.contains("selected"), "{e}");
+}

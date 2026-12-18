@@ -148,6 +148,8 @@ pub struct Out {
     pub sel: Option<Option<Sel>>,
     /// A command through the app's invoke (its form when a value is missing).
     pub picked: Option<(&'static str, Value)>,
+    /// Unhide all or Properties (`object_menus::Extra`).
+    pub extra: Option<crate::object_menus::Extra>,
     /// A command's form with these values.
     pub form: Option<(&'static str, Value)>,
     /// A command sent as it is (a calculation item dropped on another).
@@ -971,6 +973,16 @@ impl Explorer {
                 }
             }
             items(ui, cx, out, &menu);
+            ui.separator();
+            let more = crate::object_menus::table_model_items(&name, yes(t, "hidden"), l);
+            if let Some(p) = crate::object_menus::show(ui, &more, |id| state(cx, id), l) {
+                out.picked = Some(p);
+            }
+            let unhide = crate::object_menus::unhide_all_item(ui, cx.model, &name, |id| state(cx, id), l);
+            let props = crate::object_menus::properties_item(ui, Sel::Table(name.clone()), l);
+            if let Some(x) = props.or(unhide) {
+                out.extra = Some(x);
+            }
         });
         if !open {
             return;
@@ -1002,42 +1014,50 @@ impl Explorer {
             );
             self.drawing.push(sel.clone());
             if resp.clicked() {
-                pick(ui, out, sel);
+                pick(ui, out, sel.clone());
             }
-            menu_on(
-                &resp,
-                cx,
-                out,
-                &[
-                    (
-                        "column.rename",
-                        json!({"table": name, "name": cname}),
-                        Via::Invoke,
-                    ),
-                    (
-                        "column.remove",
-                        json!({"table": name, "name": cname}),
-                        Via::Invoke,
-                    ),
-                    // also on the Table tab; Desktop's column menu has them (G127)
-                    (
-                        "hierarchy.add",
-                        json!({"table": name, "levels": [cname]}),
-                        Via::Invoke,
-                    ),
-                    (
-                        "column.group",
-                        json!({"table": name, "column": cname}),
-                        Via::Invoke,
-                    ),
-                    // the Value styles dialog (G152)
-                    (
-                        "column.set_value_styles",
-                        json!({"table": name, "column": cname}),
-                        Via::Invoke,
-                    ),
-                ],
-            );
+            let menu = [
+                (
+                    "column.rename",
+                    json!({"table": name, "name": cname}),
+                    Via::Invoke,
+                ),
+                (
+                    "column.remove",
+                    json!({"table": name, "name": cname}),
+                    Via::Invoke,
+                ),
+                // also on the Table tab; Desktop's column menu has them (G127)
+                (
+                    "hierarchy.add",
+                    json!({"table": name, "levels": [cname]}),
+                    Via::Invoke,
+                ),
+                (
+                    "column.group",
+                    json!({"table": name, "column": cname}),
+                    Via::Invoke,
+                ),
+                // the Value styles dialog (G152)
+                (
+                    "column.set_value_styles",
+                    json!({"table": name, "column": cname}),
+                    Via::Invoke,
+                ),
+            ];
+            // and Hide or Unhide (New group is in the list above)
+            let hide = crate::object_menus::column_items(&name, cname, yes(c, "hidden"), cx.l);
+            let hide = hide.get(..1).unwrap_or_default();
+            crate::keyboard::context_menu(&resp, |ui| {
+                ui.set_min_width(200.0);
+                items(ui, cx, out, &menu);
+                if let Some(p) = crate::object_menus::show(ui, hide, |id| state(cx, id), cx.l) {
+                    out.picked = Some(p);
+                }
+                if let Some(x) = crate::object_menus::properties_item(ui, sel.clone(), cx.l) {
+                    out.extra = Some(x);
+                }
+            });
         }
         // hierarchies, each with its levels
         for (_, h) in objects(t, "hierarchy_levels") {
@@ -1148,31 +1168,38 @@ fn measure_row(ui: &mut Ui, cx: &Cx<'_>, out: &mut Out, table: &str, x: &Value, 
     };
     let bases = json!({"measures": bases});
     if resp.clicked() {
-        pick(ui, out, sel);
+        pick(ui, out, sel.clone());
     }
-    menu_on(
-        &resp,
-        cx,
-        out,
-        &[
-            (crate::bulk_dialog::TEMPLATE, bases, Via::Invoke),
-            (
-                "measure.rename",
-                json!({"table": table, "name": name}),
-                Via::Invoke,
-            ),
-            (
-                "measure.remove",
-                json!({"table": table, "name": name}),
-                Via::Invoke,
-            ),
-            (
-                "tmdl.script",
-                json!({"objects": [{"kind": "measure", "table": table, "name": name}]}),
-                Via::Invoke,
-            ),
-        ],
-    );
+    let menu = [
+        (crate::bulk_dialog::TEMPLATE, bases, Via::Invoke),
+        (
+            "measure.rename",
+            json!({"table": table, "name": name}),
+            Via::Invoke,
+        ),
+        (
+            "measure.remove",
+            json!({"table": table, "name": name}),
+            Via::Invoke,
+        ),
+        (
+            "tmdl.script",
+            json!({"objects": [{"kind": "measure", "table": table, "name": name}]}),
+            Via::Invoke,
+        ),
+    ];
+    // and Hide or Unhide
+    let hide = crate::object_menus::measure_items(table, name, yes(x, "hidden"), cx.l);
+    crate::keyboard::context_menu(&resp, |ui| {
+        ui.set_min_width(200.0);
+        items(ui, cx, out, &menu);
+        if let Some(p) = crate::object_menus::show(ui, &hide, |id| state(cx, id), cx.l) {
+            out.picked = Some(p);
+        }
+        if let Some(x) = crate::object_menus::properties_item(ui, sel, cx.l) {
+            out.extra = Some(x);
+        }
+    });
 }
 
 fn state(cx: &Cx<'_>, id: &str) -> Result<(), String> {

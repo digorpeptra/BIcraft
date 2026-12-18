@@ -5,24 +5,34 @@
 //! Role: load duckdb connector
 //!
 //! The file is read like `File.Contents` reads one: under the allowed file roots, within the
-//! byte cap, stamped for the refresh cache and under the privacy firewall as a file. A database
-//! whose `.wal` file still holds changes is refused, since its rows are not all in the file yet.
+//! byte cap, stamped for the refresh cache and under the privacy firewall as a file. The changes
+//! its `.wal` file still holds are applied, read the same way, with the `.wal.checkpoint` of a
+//! checkpoint DuckDB stopped in, as DuckDB's recovery replays them; a log holding a change
+//! BIcraft does not replay is refused rather than giving stale rows.
 //! With `HierarchicalNavigation=true` the navigation goes database, schema, then tables and
 //! views; without it, one flat table of every table and view with its schema.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use bicraft_duckdb::{Database, Error as DuckError, TableInfo, Type, ViewInfo};
 
 use super::conv_err;
-use super::files::{file_contents, file_to_stream};
+use super::files::{companion_contents, file_contents, file_to_stream};
 use super::misc::binary;
+use super::odbc::{as_data_error, view_error};
 use super::parquet::{UNIX_DAY, ranged};
 use super::table::{col, make};
 use crate::m::decimal::Dec;
 use crate::m::eval::{Interp, MS_PER_DAY};
-use crate::m::value::{Facet, Flow, Kind, LazyTable, MType, Num, Res, Table, Value, err, unsupported};
+use crate::m::local_sql::exec::{
+    Catalog, ColMeta, Fam, Found, Rel, TableKey, ViewDef, run_query, run_view, to_table,
+};
+use crate::m::local_sql::val::{IntTy, Val};
+use crate::m::local_sql::{Dialect, parse, parse_view};
+use crate::m::value::{
+    Facet, Flow, Kind, LazyTable, MType, Num, Record, Res, Table, Value, err, unsupported,
+};
 
 /// The options `Odbc.DataSource` takes over a DuckDB file, and whether navigation is
 /// hierarchical (logical values only).
@@ -46,40 +56,78 @@ fn options(function: &str, v: &Value, allowed: &[&str]) -> Res<bool> {
     Ok(hierarchical)
 }
 
-/// The database at `path`; refused while its write-ahead log holds changes.
+/// The database at `path`, with the changes its `.wal` file still holds applied, and those of the
+/// `.wal.checkpoint` a checkpoint DuckDB stopped in left next to it; refused when a log holds a
+/// change BIcraft does not replay.
 fn open(interp: &mut Interp, path: &str) -> Res<Database> {
     let (full, _) = file_to_stream(interp, path)?;
-    let mut wal = full.into_os_string();
-    wal.push(".wal");
-    let wal = std::path::PathBuf::from(wal);
-    // stamped even when missing, so a log that appears later is not hidden by the cache
+    let beside = |suffix: &str| {
+        let mut p = full.clone().into_os_string();
+        p.push(suffix);
+        PathBuf::from(p)
+    };
+    let filled = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0);
+    // stamped even when missing, so a log that appears later is not hidden by the cache; the
+    // `.wal.recovery` DuckDB writes while it merges the two is a scratch copy it never reads
+    let wal = beside(".wal");
+    let checkpoint = beside(".wal.checkpoint");
     interp.mark_source(crate::stamp::SourceKind::File, &wal);
-    if std::fs::metadata(&wal).is_ok_and(|m| m.is_file() && m.len() > 0) {
-        return err(
-            "DataSource.Error",
-            format!(
-                "The DuckDB database '{path}' has changes still in its write-ahead log ('{}'): open it \
-                 in DuckDB and run CHECKPOINT (or close DuckDB), then refresh.",
-                wal.to_string_lossy()
-            ),
-        );
-    }
+    interp.mark_source(crate::stamp::SourceKind::File, &checkpoint);
     let bytes = binary(&file_contents(interp, &[Value::text(path)])?)?;
     if bytes.get(8..12) != Some(b"DUCK") {
         return err("DataFormat.Error", format!("'{path}' is not a DuckDB database."));
     }
     let bytes = Rc::try_unwrap(bytes).unwrap_or_else(|b| (*b).clone());
-    match Database::open(bytes) {
-        Ok(db) => Ok(db),
-        Err(e @ DuckError::Unsupported(_)) => err(
-            "DataSource.Error",
-            format!("BIcraft does not read the DuckDB database '{path}': {e}."),
-        ),
-        Err(e) => err(
-            "DataFormat.Error",
-            format!("'{path}' is not a readable DuckDB database: {e}."),
-        ),
+    let mut db = match Database::open(bytes) {
+        Ok(db) => db,
+        Err(e @ DuckError::Unsupported(_)) => {
+            return err(
+                "DataSource.Error",
+                format!("BIcraft does not read the DuckDB database '{path}': {e}."),
+            );
+        }
+        Err(e) => {
+            return err(
+                "DataFormat.Error",
+                format!("'{path}' is not a readable DuckDB database: {e}."),
+            );
+        }
+    };
+    if filled(&wal) {
+        // read like the database, under the allowed roots and the byte cap, as part of the
+        // database's own source (the privacy firewall sees the database file only)
+        let log = binary(&companion_contents(interp, &format!("{path}.wal"))?)?;
+        let next = if filled(&checkpoint) {
+            binary(&companion_contents(interp, &format!("{path}.wal.checkpoint"))?)?
+        } else {
+            Rc::new(Vec::new())
+        };
+        match db.replay_wal_with_checkpoint(&log, &next) {
+            Ok(()) => {}
+            Err(e @ DuckError::Unsupported(_)) => {
+                return err(
+                    "DataSource.Error",
+                    format!(
+                        "BIcraft does not replay the write-ahead log of the DuckDB database \
+                         '{path}' ('{}'): {e}. Open it in DuckDB and run CHECKPOINT (or close \
+                         DuckDB), then refresh.",
+                        wal.to_string_lossy()
+                    ),
+                );
+            }
+            Err(e) => {
+                return err(
+                    "DataFormat.Error",
+                    format!(
+                        "The write-ahead log of the DuckDB database '{path}' ('{}') is not \
+                         readable: {e}.",
+                        wal.to_string_lossy()
+                    ),
+                );
+            }
+        }
     }
+    Ok(db)
 }
 
 /// The M type of a column (docs/formats/duckdb.md, *Types*); `any` for a column BIcraft does not
@@ -101,10 +149,37 @@ fn m_type(t: &Type) -> MType {
         Type::Blob => MType::prim(Kind::Binary),
         Type::Date => MType::prim(Kind::Date),
         Type::Time => MType::prim(Kind::Time),
-        Type::Timestamp => MType::prim(Kind::DateTime),
+        Type::Timestamp | Type::TimestampNs => MType::prim(Kind::DateTime),
         Type::TimestampTz => MType::prim(Kind::DateTimeZone),
-        Type::Unsupported(_) => MType::any(),
+        Type::Interval => MType::prim(Kind::Duration),
+        Type::Uuid | Type::Enum(_) => MType::prim(Kind::Text),
+        Type::List(_) | Type::Array(..) | Type::Map(..) => MType::prim(Kind::List),
+        Type::Struct(_) => MType::prim(Kind::Record),
+        // a UNION's members may each have their own type
+        Type::Union(_) | Type::Unsupported(_) => MType::any(),
     }
+}
+
+/// A UUID as DuckDB prints it: lowercase hexadecimal, grouped 8-4-4-4-12.
+fn uuid_text(u: u128) -> String {
+    let hex = format!("{u:032x}");
+    let part = |a: usize, b: usize| hex.get(a..b).unwrap_or_default();
+    format!(
+        "{}-{}-{}-{}-{}",
+        part(0, 8),
+        part(8, 12),
+        part(12, 16),
+        part(16, 20),
+        part(20, 32)
+    )
+}
+
+/// An INTERVAL as an M duration, to the millisecond: a month counts 30 days, as DuckDB counts
+/// one when it turns an interval into a length of time (`Interval::DAYS_PER_MONTH`).
+fn interval_millis(months: i32, days: i32, micros: i64) -> Option<i64> {
+    let days = i128::from(months) * 30 + i128::from(days);
+    let micros = days * i128::from(MS_PER_DAY) * 1000 + i128::from(micros);
+    i64::try_from(micros / 1000).ok()
 }
 
 /// A DuckDB timestamp (microseconds since 1970) as M milliseconds since 1899-12-30, floored.
@@ -153,6 +228,31 @@ fn m_value(v: bicraft_duckdb::Value) -> Res<Value> {
             Some(ms) => ranged(Value::DateTimeZone(ms, 0))?,
             None => out_of_range(),
         },
+        // ±infinity, like any value outside M's years, are error cells
+        D::TimestampNs(ns) if ns == i64::MAX || ns == -i64::MAX => out_of_range(),
+        D::TimestampNs(ns) => match m_millis(ns.div_euclid(1000)) {
+            Some(ms) => ranged(Value::DateTime(ms))?,
+            None => out_of_range(),
+        },
+        D::Interval { months, days, micros } => match interval_millis(months, days, micros) {
+            Some(ms) => Value::Duration(ms),
+            None => cell_error("A DuckDB interval is outside the range of M durations.".into()),
+        },
+        D::Uuid(u) => Value::text(uuid_text(u)),
+        D::List(items) => Value::list(items.into_iter().map(m_value).collect::<Res<_>>()?),
+        D::Struct(fields) => Value::Record(Rc::new(Record::new(
+            fields
+                .into_iter()
+                .map(|(name, v)| Ok((Rc::from(name.as_str()), m_value(v)?)))
+                .collect::<Res<_>>()?,
+        ))),
+        // a MAP's entries as records [Key, Value]: their keys need not be text
+        D::Map(entries) => Value::list(
+            entries
+                .into_iter()
+                .map(|(k, v)| Ok(Value::record(vec![("Key", m_value(k)?), ("Value", m_value(v)?)])))
+                .collect::<Res<_>>()?,
+        ),
     })
 }
 
@@ -230,22 +330,217 @@ fn lazy_table(db: &Rc<Database>, schema: &str, name: &str) -> Value {
     }))))
 }
 
-/// A view's `Data`: the table it reads when it is `SELECT * FROM` one table, else the error
-/// saying BIcraft does not run its SQL.
+/// A view's `Data`: its query, run with BIcraft's SQL subset the first time it is used, or the
+/// error naming the SQL BIcraft does not run. A view whose SQL DuckDB did not record loads its
+/// table when it is `SELECT * FROM` one table.
 fn view_data(db: &Rc<Database>, v: &ViewInfo) -> Value {
-    match db.view_table(v) {
-        Some(t) => lazy_table(db, &t.schema, &t.name),
-        None => match err::<Value>(
-            "DataSource.Error",
-            format!(
-                "BIcraft does not run SQL views: `{}.{}` is not loadable (load the tables it reads and \
-                 rebuild it in Power Query).",
-                v.schema, v.name
-            ),
-        ) {
-            Err(Flow::Err(e)) => Value::Error(e),
-            _ => Value::Null,
+    let shown = format!("{}.{}", v.schema, v.name);
+    if v.sql.trim().is_empty() {
+        return match db.view_table(v) {
+            Some(t) => lazy_table(db, &t.schema, &t.name),
+            None => view_error(&shown, "DuckDB recorded no SQL for it"),
+        };
+    }
+    if let Err(e) = parse_view(&v.sql, Dialect::Duckdb) {
+        return view_error(&shown, &e.to_string());
+    }
+    let def = ViewDef {
+        schema: v.schema.clone(),
+        name: v.name.clone(),
+        sql: v.sql.clone(),
+        columns: v.columns.clone(),
+    };
+    let cat = DuckCatalog(Rc::clone(db));
+    Value::Lazy(Rc::new(LazyTable::new(Box::new(move |interp| {
+        as_data_error(run_view(interp, &cat, &def).and_then(|rel| to_table(interp, rel)))
+    }))))
+}
+
+/// The SQL family of a column type.
+fn fam(t: &Type) -> Fam {
+    match t {
+        Type::Boolean => Fam::Bool,
+        Type::TinyInt
+        | Type::SmallInt
+        | Type::Integer
+        | Type::BigInt
+        | Type::HugeInt
+        | Type::UTinyInt
+        | Type::USmallInt
+        | Type::UInteger
+        | Type::UBigInt
+        | Type::UHugeInt => Fam::Int,
+        Type::Float => Fam::Float,
+        Type::Double => Fam::Double,
+        Type::Decimal { .. } => Fam::Dec,
+        Type::Varchar => Fam::Text,
+        Type::Blob => Fam::Blob,
+        Type::Date => Fam::Date,
+        Type::Time => Fam::Time,
+        Type::Timestamp => Fam::Ts,
+        Type::TimestampTz => Fam::TsTz,
+        _ => Fam::Other,
+    }
+}
+
+fn int_ty(t: &Type) -> IntTy {
+    let (bits, signed) = match t {
+        Type::TinyInt => (8, true),
+        Type::SmallInt => (16, true),
+        Type::Integer => (32, true),
+        Type::HugeInt => (128, true),
+        Type::UTinyInt => (8, false),
+        Type::USmallInt => (16, false),
+        Type::UInteger => (32, false),
+        Type::UBigInt => (64, false),
+        Type::UHugeInt => (128, false),
+        _ => (64, true),
+    };
+    IntTy { bits, signed }
+}
+
+/// A stored value for the SQL evaluator; values it does not compute with pass through as M.
+fn sql_value(v: bicraft_duckdb::Value, t: &Type) -> Res<Val> {
+    use bicraft_duckdb::Value as D;
+    let other = |v: D, name: &'static str| -> Res<Val> { Ok(Val::Other(m_value(v)?, name)) };
+    Ok(match (v, t) {
+        (D::Null, _) => Val::Null,
+        (D::Bool(b), _) => Val::Bool(b),
+        (D::Int(i), t) => Val::Int(i128::from(i), int_ty(t), false),
+        (D::UInt(u), t) => Val::Int(i128::from(u), int_ty(t), false),
+        (D::Int128(i), t) => Val::Int(i, int_ty(t), false),
+        (D::UInt128(u), t) => match i128::try_from(u) {
+            Ok(i) => Val::Int(i, int_ty(t), false),
+            Err(_) => return other(D::UInt128(u), "UHUGEINT"),
         },
+        (D::Float(x), _) => Val::Float(x),
+        (D::Double(x), _) => Val::Real(x),
+        (D::Decimal { value, scale }, _) => Val::Dec(value, scale),
+        (D::Text(s), Type::Enum(_)) => other(D::Text(s), "ENUM")?,
+        (D::Text(s), _) => Val::Text(Rc::from(s)),
+        (D::Blob(b), _) => Val::Blob(Rc::from(b)),
+        // ±infinity stay M values (error cells), not dates to compute with
+        (D::Date(d), _) if d == i32::MAX || d == -i32::MAX => other(D::Date(d), "DATE")?,
+        (D::Date(d), _) => Val::Date(d),
+        (D::Time(us), _) => Val::Time(us),
+        (D::Timestamp(us), _) if us == i64::MAX || us == -i64::MAX => other(D::Timestamp(us), "TIMESTAMP")?,
+        (D::Timestamp(us), _) => Val::Ts(us),
+        (D::TimestampTz(us), _) => Val::TsTz(us),
+        (v @ D::TimestampNs(_), _) => other(v, "TIMESTAMP_NS")?,
+        (v @ D::Interval { .. }, _) => other(v, "INTERVAL")?,
+        (v @ D::Uuid(_), _) => other(v, "UUID")?,
+        (v, _) => other(v, "nested")?,
+    })
+}
+
+/// A table's rows and columns for the SQL evaluator; a column BIcraft does not read keeps its
+/// place, each cell an error value.
+fn read_rel(interp: &mut Interp, db: &Database, t: &TableInfo) -> Res<Rel> {
+    let shown = format!("{}.{}", t.schema, t.name);
+    let readable: Vec<usize> = (0..t.columns.len())
+        .filter(|&i| t.columns.get(i).is_some_and(|c| c.unsupported.is_none()))
+        .collect();
+    let rows_iter = match db.rows(t, &readable) {
+        Ok(r) => r,
+        Err(e) => return read_err(&shown, e),
+    };
+    let width = t.columns.len() as u64;
+    let mut rows = Vec::new();
+    for row in rows_iter {
+        let row = match row {
+            Ok(r) => r,
+            Err(e) => return read_err(&shown, e),
+        };
+        interp.check_rows(rows.len().saturating_add(1))?;
+        interp.tick(width.max(1))?;
+        let mut cells = row.into_iter();
+        let mut values = Vec::with_capacity(t.columns.len());
+        for c in &t.columns {
+            values.push(match &c.unsupported {
+                Some(why) => Val::Other(
+                    cell_error(format!("BIcraft does not read this DuckDB column: {why}.")),
+                    "unreadable",
+                ),
+                None => sql_value(cells.next().unwrap_or_default(), &c.ty)?,
+            });
+        }
+        rows.push(values);
+    }
+    let cols = t
+        .columns
+        .iter()
+        .map(|c| ColMeta {
+            name: Rc::from(c.name.as_str()),
+            ty: m_type(&c.ty),
+            typed: true,
+            aff: ' ',
+            fam: if c.unsupported.is_some() {
+                Fam::Other
+            } else {
+                fam(&c.ty)
+            },
+            unnamed: None,
+        })
+        .collect();
+    Ok(Rel { cols, rows })
+}
+
+/// The tables and views of a DuckDB file, as the SQL evaluator reads them: an unqualified name
+/// is looked up in the schema of the view being expanded, then in `main`.
+struct DuckCatalog(Rc<Database>);
+
+impl DuckCatalog {
+    fn find_in(&self, schema: &str, name: &str) -> Option<Found> {
+        if let Ok(t) = self.0.table(schema, name) {
+            return Some(Found::Table(TableKey {
+                schema: t.schema.clone(),
+                name: t.name.clone(),
+            }));
+        }
+        self.0
+            .views()
+            .iter()
+            .find(|v| v.schema.eq_ignore_ascii_case(schema) && v.name.eq_ignore_ascii_case(name))
+            .map(|v| {
+                Found::View(ViewDef {
+                    schema: v.schema.clone(),
+                    name: v.name.clone(),
+                    sql: v.sql.clone(),
+                    columns: v.columns.clone(),
+                })
+            })
+    }
+}
+
+impl Catalog for DuckCatalog {
+    fn dialect(&self) -> Dialect {
+        Dialect::Duckdb
+    }
+
+    fn find(&self, schema: Option<&str>, name: &str, scope: Option<&str>) -> Res<Found> {
+        let found = match schema {
+            Some(s) => self.find_in(s, name),
+            None => scope
+                .and_then(|s| self.find_in(s, name))
+                .or_else(|| self.find_in("main", name)),
+        };
+        match found {
+            Some(f) => Ok(f),
+            None => err(
+                "DataSource.Error",
+                format!(
+                    "The DuckDB database has no table or view `{}{name}`.",
+                    schema.map(|s| format!("{s}.")).unwrap_or_default()
+                ),
+            ),
+        }
+    }
+
+    fn read(&self, interp: &mut Interp, key: &TableKey) -> Res<Rel> {
+        match self.0.table(&key.schema, &key.name) {
+            Ok(t) => read_rel(interp, &self.0, t),
+            Err(e) => err("DataSource.Error", format!("{e}.")),
+        }
     }
 }
 
@@ -326,41 +621,27 @@ pub(super) fn source(interp: &mut Interp, function: &str, path: &str, opts: &Val
     )
 }
 
-/// `Odbc.Query` over a DuckDB file: runs only `SELECT * FROM [schema.]table` (BIcraft has no
-/// SQL engine); any other statement is refused. `table` is what [`super::odbc`] read from the
-/// statement.
-pub(super) fn query(
-    interp: &mut Interp,
-    function: &str,
-    path: &str,
-    table: Option<(Option<String>, String)>,
-    opts: &Value,
-) -> Res<Value> {
+/// `Odbc.Query` over a DuckDB file: runs the statement with BIcraft's SQL subset
+/// (docs/formats/local-sql.md); SQL outside it is refused by name.
+pub(super) fn query(interp: &mut Interp, function: &str, path: &str, sql: &str, opts: &Value) -> Res<Value> {
     options(function, opts, &[])?;
-    let Some((schema, name)) = table else {
-        return unsupported(format!(
-            "`{function}` over a DuckDB file runs only `SELECT * FROM <table>` (BIcraft has no SQL \
-             engine); load the table with Odbc.DataSource and shape it in Power Query"
-        ));
+    let q = match parse(sql, Dialect::Duckdb) {
+        Ok(q) => q,
+        Err(e) => return unsupported(format!("`{function}` over a DuckDB file: {e}")),
     };
-    let db = open(interp, path)?;
-    let schema = schema.unwrap_or_else(|| "main".into());
-    let t = match db.table(&schema, &name) {
-        Ok(t) => t.clone(),
-        Err(_) => match db
-            .views()
-            .iter()
-            .find(|v| v.schema.eq_ignore_ascii_case(&schema) && v.name.eq_ignore_ascii_case(&name))
-            .and_then(|v| db.view_table(v))
-        {
-            Some(t) => t.clone(),
-            None => {
-                return err(
-                    "DataSource.Error",
-                    format!("The DuckDB database has no table `{schema}.{name}` BIcraft reads."),
-                );
-            }
-        },
+    let db = Rc::new(open(interp, path)?);
+    let rel = run_query(interp, &DuckCatalog(db), &q)?;
+    Ok(Value::Table(to_table(interp, rel)?))
+}
+
+/// A statement over a DuckDB file, as the SQL evaluator's rows (the tests compare them with
+/// DuckDB's recorded answers).
+#[cfg(test)]
+pub(crate) fn sql_rel(interp: &mut Interp, path: &str, sql: &str) -> Res<Rel> {
+    let q = match parse(sql, Dialect::Duckdb) {
+        Ok(q) => q,
+        Err(e) => return unsupported(e.to_string()),
     };
-    Ok(Value::Table(read_table(interp, &db, &t)?))
+    let db = Rc::new(open(interp, path)?);
+    run_query(interp, &DuckCatalog(db), &q)
 }

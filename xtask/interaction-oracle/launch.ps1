@@ -6,7 +6,8 @@
 param([string]$File, [int]$DevTools = 9334, [int]$Wait = 240, [string]$Out = '')
 $ErrorActionPreference = 'Stop'
 $item = Get-Item -LiteralPath $File -ErrorAction SilentlyContinue
-if (-not $item -or $item.Length -lt 1024) { "no such report file (or empty): $File"; exit 1 }
+# a .pbip is a small pointer to its project folders
+if (-not $item -or ($item.Extension -ne '.pbip' -and $item.Length -lt 1024)) { "no such report file (or empty): $File"; exit 1 }
 $File = $item.FullName
 $before = @(Get-Process PBIDesktop -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
 $started = Get-Date

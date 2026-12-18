@@ -1,0 +1,1 @@
+SELECT trim(b), ltrim(b, 'A'), rtrim(b, NULL), replace(b, 'o', 'oo'), instr(b, 'o'), strpos(b, ''), concat(a, b, d, e), sign(c), floor(d), ceil(c), ceiling(a), greatest(a, 1, 300), least(d, 2), max(a, b), min(1, 1.0), typeof(b) FROM t

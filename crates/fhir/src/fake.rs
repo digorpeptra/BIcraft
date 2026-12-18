@@ -1,9 +1,14 @@
 //! A scripted FHIR server on 127.0.0.1 for tests (feature `fake-server`), its base
 //! `http://127.0.0.1:<port>/fhir`: `GET /fhir/metadata` answers a CapabilityStatement of the
-//! script's resource types (each searchable, and `Binary`, read only); `GET /fhir/<Type>?…`
-//! answers a searchset Bundle of the script's resources of that type whose top-level text
-//! elements equal every other parameter (`gender=female`), `_count` at a time (the script's page
-//! size when the search sets none), each page's `next` link carrying `_offset`. With a token,
+//! script's resource types (each searchable, with the script's search parameters, and `Binary`,
+//! read only); `GET /fhir/StructureDefinition/<Type>` answers the script's definition of that id,
+//! else 404; `GET /fhir/<Type>?…` answers a searchset Bundle of the script's resources of that
+//! type that match every other parameter, `_count` at a time (the script's page size when the
+//! search sets none), each page's `next` link carrying `_offset`. A declared search parameter
+//! matches its element as FHIR R4's `search.html` describes, loosely: a `date` by its prefix
+//! (`lt1980-01-01`; a partial date always matches), a `token` one of its `,`-separated codes
+//! in any case (`\` escapes), a `string` the texts that start with it in any case; any other parameter matches
+//! the top-level text element of its name exactly (`gender=female`). With a token,
 //! every request must carry `Authorization: Bearer <token>`, else 401 with an OperationOutcome
 //! that repeats the token it was given (so a client that shows server messages must mask it).
 //! Hostile modes answer a `next` link to another host, the same `next` link again, a `next` link
@@ -44,6 +49,31 @@ pub struct Script {
     /// Resources per page when the search sets no `_count`.
     pub page_size: usize,
     pub hostile: Option<Hostile>,
+    /// StructureDefinitions served by id.
+    pub definitions: Vec<Value>,
+    /// The search parameters the CapabilityStatement declares.
+    pub params: Vec<SearchParam>,
+}
+
+/// A search parameter of the CapabilityStatement, over a top-level element.
+#[derive(Debug, Clone)]
+pub struct SearchParam {
+    pub resource_type: String,
+    pub name: String,
+    /// `date`, `token` or `string`.
+    pub kind: String,
+    pub element: String,
+}
+
+impl SearchParam {
+    pub fn new(resource_type: &str, name: &str, kind: &str, element: &str) -> Self {
+        Self {
+            resource_type: resource_type.into(),
+            name: name.into(),
+            kind: kind.into(),
+            element: element.into(),
+        }
+    }
 }
 
 impl Script {
@@ -54,6 +84,8 @@ impl Script {
             resources,
             page_size: 1000,
             hostile: None,
+            definitions: Vec::new(),
+            params: Vec::new(),
         }
     }
 }
@@ -66,6 +98,8 @@ pub struct Request {
     pub query: Vec<(String, String)>,
     /// It carried an `Authorization` header.
     pub bearer: bool,
+    /// The bearer token it carried (for a test to check whose it is).
+    pub token: Option<String>,
     pub authorized: bool,
 }
 
@@ -147,12 +181,85 @@ fn capability(script: &Script) -> Value {
     let mut resources: Vec<Value> = script
         .types
         .iter()
-        .map(|t| json!({"type": t, "interaction": [{"code": "read"}, {"code": "search-type"}]}))
+        .map(|t| {
+            let params: Vec<Value> = script
+                .params
+                .iter()
+                .filter(|p| &p.resource_type == t)
+                .map(|p| {
+                    json!({"name": p.name, "type": p.kind,
+                        "definition": format!("http://hl7.org/fhir/SearchParameter/{t}-{}", p.name)})
+                })
+                .collect();
+            json!({"type": t, "interaction": [{"code": "read"}, {"code": "search-type"}], "searchParam": params})
+        })
         .collect();
     resources.push(json!({"type": "Binary", "interaction": [{"code": "read"}]}));
     json!({"resourceType": "CapabilityStatement", "status": "active", "kind": "instance",
         "fhirVersion": "4.0.1", "format": ["json"],
         "rest": [{"mode": "server", "resource": resources}]})
+}
+
+/// The values of a token or string parameter: split at `,`, `\` escaping the next character.
+fn values(v: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut c = v.chars();
+    while let Some(x) = c.next() {
+        match x {
+            '\\' => {
+                if let (Some(n), Some(last)) = (c.next(), out.last_mut()) {
+                    last.push(n);
+                }
+            }
+            ',' => out.push(String::new()),
+            _ => {
+                if let Some(last) = out.last_mut() {
+                    last.push(x);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether the declared parameter `p` matches `r` for the value `v`.
+fn matches(p: &SearchParam, r: &Value, v: &str) -> bool {
+    let e = &r[p.element.as_str()];
+    match p.kind.as_str() {
+        "date" => {
+            let Some(target) = e.as_str() else {
+                return false;
+            };
+            let (op, date) = match v.get(..2) {
+                Some(op) if op.chars().all(|c| c.is_ascii_lowercase()) => (op, v.get(2..).unwrap_or("")),
+                _ => ("eq", v),
+            };
+            if target.len() < 10 {
+                return true;
+            }
+            let t = target.get(..10).unwrap_or(target);
+            match op {
+                "lt" => t < date,
+                "le" => t <= date,
+                "gt" => t > date,
+                "ge" => t >= date,
+                _ => t == date,
+            }
+        }
+        "token" => {
+            let text = match e {
+                Value::Bool(b) => b.to_string(),
+                Value::String(s) => s.clone(),
+                _ => return false,
+            };
+            values(v).iter().any(|x| x.eq_ignore_ascii_case(&text))
+        }
+        _ => e.as_str().is_some_and(|t| {
+            values(v)
+                .iter()
+                .any(|x| t.to_lowercase().starts_with(&x.to_lowercase()))
+        }),
+    }
 }
 
 fn search(script: &Script, ty: &str, req: &Request, port: u16) -> Value {
@@ -170,7 +277,16 @@ fn search(script: &Script, ty: &str, req: &Request, port: u16) -> Value {
             req.query
                 .iter()
                 .filter(|(k, _)| !k.starts_with('_'))
-                .all(|(k, v)| r[k.as_str()].as_str() == Some(v.as_str()))
+                .all(|(k, v)| {
+                    match script
+                        .params
+                        .iter()
+                        .find(|p| p.resource_type == ty && &p.name == k)
+                    {
+                        Some(p) => matches(p, r, v),
+                        None => r[k.as_str()].as_str() == Some(v.as_str()),
+                    }
+                })
         })
         .collect();
     let entries: Vec<Value> = matched
@@ -246,6 +362,10 @@ fn serve(conn: TcpStream, script: &Script, seen: &Mutex<Vec<Request>>, port: u16
         path: decode(raw_path),
         query,
         bearer: presented.is_some(),
+        token: presented
+            .as_deref()
+            .and_then(|p| p.strip_prefix("Bearer "))
+            .map(str::to_string),
         authorized,
     };
     match seen.lock() {
@@ -270,6 +390,12 @@ fn serve(conn: TcpStream, script: &Script, seen: &Mutex<Vec<Request>>, port: u16
     let rest = req.path.strip_prefix("/fhir/").unwrap_or("");
     if rest == "metadata" {
         return send(&mut out, 200, capability(script).to_string().as_bytes());
+    }
+    if let Some(id) = rest.strip_prefix("StructureDefinition/") {
+        return match script.definitions.iter().find(|d| d["id"] == id) {
+            Some(d) => send(&mut out, 200, d.to_string().as_bytes()),
+            None => outcome(&mut out, 404, "not-found", "no such StructureDefinition"),
+        };
     }
     if script.types.iter().any(|t| t == rest) {
         let body = search(script, rest, &req, port);

@@ -1975,6 +1975,8 @@ fn expand_table_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     for r in &t.rows {
         interp.tick(1)?;
         let cell = r.get(c).cloned().unwrap_or(Value::Null).check()?;
+        // a table a connector reads when it is used (an OData navigation column)
+        let cell = crate::m::remote::force_value(interp, cell)?;
         let push = |rows: &mut Vec<Vec<Value>>, vals: Vec<Value>| {
             let mut row = Vec::with_capacity(r.len() + vals.len());
             row.extend(r.iter().take(c).cloned());
@@ -2028,6 +2030,8 @@ fn expand_record_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     for r in &t.rows {
         interp.tick(1)?;
         let cell = r.get(c).cloned().unwrap_or(Value::Null).check()?;
+        // a record a connector reads when it is used (an OData navigation column)
+        let cell = interp.read(cell)?;
         let vals: Vec<Value> = match &cell {
             Value::Null => vec![Value::Null; fields.len()],
             Value::Record(rec) => fields

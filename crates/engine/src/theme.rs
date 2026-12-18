@@ -766,6 +766,7 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
                 ("title", &["showTitle"]),
                 ("title_text", &["titleText"]),
                 ("labels_color", &["labelColor"]),
+                ("font_size", &["fontSize"]),
             ],
         ),
         (

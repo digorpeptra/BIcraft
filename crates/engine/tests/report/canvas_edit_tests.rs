@@ -448,6 +448,78 @@ fn group_and_ungroup_round_trip_through_pbip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The `x`, `y` saved in visual `name`'s `visual.json` of page 0 of the `Shop` project in `dir`.
+fn saved_xy(dir: &TempDir, s: &Session, name: &str) -> (f64, f64) {
+    let path = dir
+        .join("Shop.Report/definition/pages")
+        .join(page(s, 0))
+        .join("visuals")
+        .join(name)
+        .join("visual.json");
+    let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    (
+        v["position"]["x"].as_f64().unwrap(),
+        v["position"]["y"].as_f64().unwrap(),
+    )
+}
+
+/// Power BI Desktop saves a group member's position relative to its group (2.161.851.0): groups
+/// made, moved and undone here are saved that way and open where they were (G188).
+#[test]
+fn groups_are_saved_with_their_members_relative_to_them() {
+    let dir = TempDir::new("canvas-group-relative");
+    let mut s = session();
+    let a = chart(&mut s, [40.0, 40.0, 200.0, 100.0]);
+    let b = chart(&mut s, [320.0, 40.0, 200.0, 100.0]);
+    let c = chart(&mut s, [10.0, 300.0, 200.0, 100.0]);
+    let p0 = page(&s, 0);
+    let inner = run(&mut s, "visual.group", json!({"page": p0, "visuals": [a, b]}))["group"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let outer = run(&mut s, "visual.group", json!({"page": p0, "visuals": [inner, c]}))["group"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(
+        &mut s,
+        "project.new",
+        json!({"dir": dir.path(), "name": "Shop", "format": "tmsl"}),
+    );
+    assert_eq!(saved_xy(&dir, &s, &outer), (10.0, 40.0));
+    assert_eq!(saved_xy(&dir, &s, &inner), (30.0, 0.0));
+    assert_eq!(saved_xy(&dir, &s, &a), (0.0, 0.0));
+    assert_eq!(saved_xy(&dir, &s, &b), (280.0, 0.0));
+    assert_eq!(saved_xy(&dir, &s, &c), (0.0, 260.0));
+
+    let mut fresh = Session::new();
+    run(&mut fresh, "file.open", json!({"path": dir.join("Shop.pbip")}));
+    assert_eq!(pos(&fresh, 0, &a), (40.0, 40.0, 200.0, 100.0));
+    assert_eq!(pos(&fresh, 0, &b), (320.0, 40.0, 200.0, 100.0));
+    assert_eq!(pos(&fresh, 0, &c), (10.0, 300.0, 200.0, 100.0));
+
+    // Moving the outer group moves its members on the page; their saved places stay.
+    run(
+        &mut fresh,
+        "visual.move",
+        json!({"page": p0, "visuals": [{"visual": outer, "x": 110, "y": 140}]}),
+    );
+    assert_eq!(pos(&fresh, 0, &b), (420.0, 140.0, 200.0, 100.0));
+    run(&mut fresh, "file.save", json!({}));
+    assert_eq!(saved_xy(&dir, &fresh, &outer), (110.0, 140.0));
+    assert_eq!(saved_xy(&dir, &fresh, &inner), (30.0, 0.0));
+    assert_eq!(saved_xy(&dir, &fresh, &b), (280.0, 0.0));
+
+    // Ungrouped, the visuals are saved at their page positions.
+    run(&mut fresh, "visual.ungroup", json!({"page": p0, "visual": outer}));
+    run(&mut fresh, "visual.ungroup", json!({"page": p0, "visual": inner}));
+    run(&mut fresh, "file.save", json!({}));
+    assert_eq!(saved_xy(&dir, &fresh, &a), (140.0, 140.0));
+    assert_eq!(saved_xy(&dir, &fresh, &b), (420.0, 140.0));
+    assert_eq!(saved_xy(&dir, &fresh, &c), (110.0, 400.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn pasted_and_moved_visuals_round_trip_through_pbix() {
     let dir = TempDir::new("canvas-pbix");

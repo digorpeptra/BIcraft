@@ -152,6 +152,15 @@ fn sort_cmp(a: &V, b: &V) -> Ordering {
     }
 }
 
+/// [`sort_cmp`] for an `ORDER BY` key that is a model column (`stored`): texts in the column's own
+/// sort ([`super::stored_text_cmp`]), as Desktop 2.161.732.0 ordered `VALUES(Words[Word])`.
+fn order_cmp(stored: bool, a: &V, b: &V) -> Ordering {
+    match (a, b) {
+        (V::Text(x), V::Text(y)) if stored => super::stored_text_cmp(x, y),
+        _ => sort_cmp(a, b),
+    }
+}
+
 /// `YYYY-MM-DDTHH:MM:SS[.fff]` of a serial date.
 fn iso_date(x: f64) -> Value {
     if !x.is_finite() || x.abs() > 3_000_000.0 {
@@ -490,6 +499,7 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
     let limits = PreviewLimits {
         rows_per_visual: max_rows,
         top_rows: false,
+        offset: 0,
         table_rows: MAX_TABLE_ROWS,
         fallback_rows: MAX_TABLE_ROWS,
         budget: timeout,
@@ -606,7 +616,7 @@ fn run_query(
                 } else if eng.is_table_expr(expr, &env) {
                     eng.table(expr, &scope).map(Bind::T)
                 } else {
-                    eng.scalar(expr, &scope).map(Bind::S)
+                    eng.scalar_bind(expr, &scope)
                 };
                 Some((name, b))
             }
@@ -633,7 +643,7 @@ fn run_query(
             let cols = match &b {
                 Bind::T(t) => Some(eng.tab_cols(t)),
                 Bind::L(l) => eng.static_cols(&l.expr, 0),
-                Bind::S(_) => None,
+                Bind::S(_) | Bind::C(_) => None,
             };
             eng.type_tables.push((name.to_string(), cols));
             env.push((name.to_lowercase(), b));
@@ -907,6 +917,16 @@ fn evaluate_statement(
                 keys.push(k);
             }
         }
+        // a key that is a model column sorts its texts in the column's own order
+        let lins: Vec<bool> = eng.tab_cols(&tab).iter().map(|c| c.lin.is_some()).collect();
+        let mut stored: Vec<bool> = Vec::with_capacity(src.len());
+        for (key, s) in stmt.order_by.iter().zip(&src) {
+            stored.push(match s {
+                Some(j) => lins.get(*j).copied().unwrap_or(false),
+                None => eng.col_ref(&key.expr).is_some(),
+            });
+        }
+        let stored_at = |k: usize| stored.get(k).copied().unwrap_or(false);
         // slot of each key: a result column, or its place among the evaluated keys
         let mut slots: Vec<(bool, usize, Option<usize>)> = Vec::with_capacity(src.len());
         let mut e = 0usize;
@@ -938,7 +958,7 @@ fn evaluate_statement(
                 return Ordering::Equal;
             }
             for k in 0..slots.len() {
-                let o = desc_cmp(k, sort_cmp(key_of(*a, k), key_of(*b, k)));
+                let o = desc_cmp(k, order_cmp(stored_at(k), key_of(*a, k), key_of(*b, k)));
                 if o != Ordering::Equal {
                     return o;
                 }
@@ -966,7 +986,7 @@ fn evaluate_statement(
                         return true;
                     }
                     for (k, s) in start.iter().enumerate() {
-                        let o = desc_cmp(k, sort_cmp(key_of(*i, k), s));
+                        let o = desc_cmp(k, order_cmp(stored_at(k), key_of(*i, k), s));
                         if o != Ordering::Equal {
                             return o != Ordering::Less;
                         }

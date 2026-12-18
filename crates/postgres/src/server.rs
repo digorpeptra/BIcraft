@@ -1,6 +1,6 @@
 //! The server text of `PostgreSQL.Database`: `host`, `host:port`, `[IPv6]:port` or a bare IPv6
 //! address; the port defaults to 5432 (5439 for Amazon Redshift, 5433 for Vertica, 5480 for IBM
-//! Netezza).
+//! Netezza, 35433 for Data Virtuality).
 
 /// PostgreSQL's default port.
 pub const DEFAULT_PORT: u16 = 5432;
@@ -40,6 +40,22 @@ pub fn parse_vertica(text: &str) -> Result<Server, String> {
 /// case, the port defaulting to 5433.
 pub fn vertica_key(text: &str) -> String {
     bicraft_data::wire::host_key(text, VERTICA_PORT)
+}
+
+/// Data Virtuality's default port (Microsoft Learn's Data Virtuality LDW connector; the
+/// server's encrypted PostgreSQL-protocol port, `dv-odbc-ssl`).
+pub const DATA_VIRTUALITY_PORT: u16 = 35433;
+
+/// Parses the server text of `DataVirtuality.Database`: the port defaults to 35433.
+pub fn parse_datavirtuality(text: &str) -> Result<Server, String> {
+    let (host, port) = bicraft_data::wire::host_port(text, "Data Virtuality", DATA_VIRTUALITY_PORT)?;
+    Ok(Server { host, port })
+}
+
+/// The name a Data Virtuality server's credentials and privacy level are kept under:
+/// `host:port`, lower case, the port defaulting to 35433.
+pub fn datavirtuality_key(text: &str) -> String {
+    bicraft_data::wire::host_key(text, DATA_VIRTUALITY_PORT)
 }
 
 /// IBM Netezza's default port (Microsoft Learn's sample server `netezza:5480`).
@@ -144,5 +160,7 @@ mod tests {
         assert_eq!(vertica_key("vdb:5433"), vertica_key("Vdb"));
         assert_eq!(parse_netezza("NZ").map(|s| s.port), Ok(5480));
         assert_eq!(netezza_key("nz:5480"), netezza_key("NZ"));
+        assert_eq!(parse_datavirtuality("DV").map(|s| s.port), Ok(35433));
+        assert_eq!(datavirtuality_key("dv:35433"), datavirtuality_key("DV"));
     }
 }

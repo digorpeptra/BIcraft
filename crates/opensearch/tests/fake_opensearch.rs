@@ -3,8 +3,10 @@
 //! recomputes each signature), a wrong secret refused, secrets kept out of errors, a row limit
 //! that closes its cursor, and the bounds that stop a cursor that never ends. Then the
 //! Elasticsearch dialect against the same fake in its Elasticsearch mode: the index list, a read
-//! across cursor pages with the cursor closed, types, `keyColumnName`, Basic sign-in, a wrong
-//! password refused and kept out of errors.
+//! across cursor pages with the cursor closed, types, Basic sign-in, a wrong password refused and
+//! kept out of errors; `keyColumnName` read through the search API (a point in time, pages after
+//! the last hit, the same values as the SQL path plus each `_id`, the point in time closed however
+//! the read ends), arrays refused by name, and a URL's path prefix kept on every request.
 
 use std::sync::Arc;
 
@@ -508,8 +510,19 @@ fn elasticsearch_indexes_are_listed_and_read_across_cursor_pages() {
     assert_eq!(server.seen().closed.len(), 1, "{:?}", server.seen());
 }
 
+fn es_open_with(c: &ElasticsearchConnector, url: &str, key: Option<&str>) -> Box<dyn Source> {
+    c.open(
+        elastic::FUNCTION,
+        &[
+            Arg::Text(url.into()),
+            key.map_or(Arg::Null, |k| Arg::Text(k.into())),
+        ],
+    )
+    .unwrap()
+}
+
 #[test]
-fn elasticsearch_nested_fields_are_refused_by_name_and_key_column_name_is_refused() {
+fn elasticsearch_nested_fields_are_refused_by_name() {
     let server = fake::start(Script::elasticsearch(es_indexes(), Auth::None)).unwrap();
     let c = es_connector(Credential::Anonymous);
     let mut s = es_open(&c, server.port());
@@ -530,21 +543,277 @@ fn elasticsearch_nested_fields_are_refused_by_name_and_key_column_name_is_refuse
     );
     let e = s.fetch(&table("missing"), 1000).unwrap_err();
     assert_eq!(e.kind, ConnectErrorKind::DataSource, "{}", e.message);
-    // the document identifier: refused with the reason, before any request
+    // a keyColumnName that is not text: refused before any request
     let before = server.seen().sign_ins.len();
     let e = c
         .open(
             elastic::FUNCTION,
             &[
                 Arg::Text(format!("http://127.0.0.1:{}", server.port())),
-                Arg::Text("ID".into()),
+                Arg::Number(1.0),
             ],
         )
         .err()
         .unwrap();
     assert_eq!(e.kind, ConnectErrorKind::Unsupported);
-    assert!(e.message.contains("_id"), "{}", e.message);
+    assert!(e.message.contains("keyColumnName"), "{}", e.message);
     assert_eq!(server.seen().sign_ins.len(), before);
+}
+
+#[test]
+fn elasticsearch_key_column_reads_document_ids_through_the_search_api() {
+    let server = fake::start(Script::elasticsearch(
+        es_indexes(),
+        Auth::Basic {
+            user: USER.into(),
+            password: ES_PASSWORD.into(),
+        },
+    ))
+    .unwrap();
+    let c = es_connector(Credential::Basic {
+        user: USER.into(),
+        password: Password::new(ES_PASSWORD),
+    });
+    let url = format!("http://127.0.0.1:{}", server.port());
+    let mut sql = es_open_with(&c, &url, None);
+    let mut keyed = es_open_with(&c, &url, Some("ID"));
+    // the key column first, then the columns the SQL path gives
+    let plain = sql.columns(&["logs-2026".into()]).unwrap();
+    let cols = keyed.columns(&["logs-2026".into()]).unwrap();
+    assert_eq!(
+        cols.first().map(|c| (c.name.as_str(), c.ty)),
+        Some(("ID", RemoteType::Text))
+    );
+    assert_eq!(cols.get(1..), Some(plain.as_slice()));
+    let read: Vec<String> = ES_READ.iter().map(|c| c.to_string()).collect();
+    let by_sql = sql
+        .fetch(
+            &RemoteQuery {
+                columns: Some(read.clone()),
+                ..table("logs-2026")
+            },
+            1000,
+        )
+        .unwrap();
+    let statements = server.seen().queries.len();
+    let mut with_key = read.clone();
+    with_key.insert(2, "ID".into());
+    let rows = keyed
+        .fetch(
+            &RemoteQuery {
+                columns: Some(with_key),
+                ..table("logs-2026")
+            },
+            1000,
+        )
+        .unwrap();
+    assert_eq!(rows.rows.len(), 7, "every page is read");
+    let ids: Vec<Option<&RemoteValue>> = rows.rows.iter().map(|r| r.get(2)).collect();
+    let expected: Vec<RemoteValue> = (1..=7)
+        .map(|i| RemoteValue::Text(format!("logs-2026-{i}")))
+        .collect();
+    assert_eq!(ids, expected.iter().map(Some).collect::<Vec<_>>());
+    // the same values as the SQL path, the date included
+    for (k, p) in rows.rows.iter().zip(&by_sql.rows) {
+        let mut k = k.clone();
+        k.remove(2);
+        assert_eq!(&k, p);
+    }
+    let mut types: Vec<RemoteType> = rows.columns.iter().map(|c| c.ty).collect();
+    types.remove(2);
+    assert_eq!(types, by_sql.columns.iter().map(|c| c.ty).collect::<Vec<_>>());
+    let seen = server.seen();
+    assert_eq!(seen.queries.len(), statements, "no SQL statement reads the rows");
+    assert_eq!(seen.pits_opened, ["logs-2026"]);
+    assert!(seen.searches.len() >= 3, "pages of 3 hits: {:?}", seen.searches);
+    assert_eq!(server.open_pits(), 0, "a point in time read to the end is closed");
+    assert!(seen.sign_ins.iter().all(|ok| *ok), "every request signs in");
+    let first = seen.searches.first().unwrap();
+    assert_eq!(first["_source"], json!(false));
+    assert!(first.get("search_after").is_none());
+    assert!(
+        first["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["field"] == "at" && f["format"].is_string()),
+        "the date is asked in one format: {first}"
+    );
+    assert!(seen.searches.get(1).unwrap().get("search_after").is_some());
+}
+
+#[test]
+fn elasticsearch_key_column_stops_early_closes_its_point_in_time_and_refuses_by_name() {
+    let mut indexes = es_indexes();
+    indexes.push(Index::new(
+        "tagged",
+        &[("code", "keyword"), ("tags", "keyword")],
+        &[vec![json!("a"), json!("x")], vec![json!("b"), json!(["y", "z"])]],
+    ));
+    let server = fake::start(Script::elasticsearch(indexes, Auth::None)).unwrap();
+    let c = es_connector(Credential::Anonymous);
+    let url = format!("http://127.0.0.1:{}", server.port());
+    let mut sql = es_open_with(&c, &url, None);
+    let mut keyed = es_open_with(&c, &url, Some("ID"));
+    let id_and_code = Some(vec!["ID".to_string(), "code".to_string()]);
+    // a row limit: one page, the point in time closed
+    let rows = keyed
+        .fetch(
+            &RemoteQuery {
+                columns: id_and_code.clone(),
+                limit: Some(2),
+                ..table("logs-2026")
+            },
+            1000,
+        )
+        .unwrap();
+    assert_eq!(rows.rows.len(), 2);
+    assert_eq!(server.seen().searches.len(), 1);
+    assert_eq!(server.open_pits(), 0, "{:?}", server.seen());
+    // more rows than the caller takes: a limit error, the point in time closed
+    let e = keyed
+        .fetch(
+            &RemoteQuery {
+                columns: id_and_code.clone(),
+                ..table("logs-2026")
+            },
+            5,
+        )
+        .unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Limit, "{}", e.message);
+    assert_eq!(server.open_pits(), 0);
+    // filters stay in the evaluator with a key column
+    let not_null = Pred::NotNull("code".into());
+    assert!(sql.folds_filter(&not_null) && !keyed.folds_filter(&not_null));
+    // an array: refused by the field's and the document's name, the point in time closed; the
+    // SQL path passes the cluster's refusal on
+    let e = keyed.fetch(&table("tagged"), 1000).unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::DataSource, "{}", e.message);
+    assert!(
+        e.message.contains("`tags`") && e.message.contains("tagged-2") && e.message.contains("array"),
+        "{}",
+        e.message
+    );
+    assert_eq!(server.open_pits(), 0);
+    let e = sql.fetch(&table("tagged"), 1000).unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::DataSource, "{}", e.message);
+    assert!(e.message.contains("tags"), "{}", e.message);
+    // a nested field: refused by name before any search
+    let searches = server.seen().searches.len();
+    let e = keyed
+        .fetch(
+            &RemoteQuery {
+                columns: Some(vec!["ID".into(), "items.sku".into()]),
+                ..table("logs-2026")
+            },
+            1000,
+        )
+        .unwrap_err();
+    assert!(
+        e.message.contains("items.sku") && e.message.contains("nested"),
+        "{}",
+        e.message
+    );
+    assert_eq!(server.seen().searches.len(), searches);
+    // a key column named as a field of the index: refused by name
+    let e = es_open_with(&c, &url, Some("code"))
+        .columns(&["logs-2026".into()])
+        .unwrap_err();
+    assert!(e.message.contains("`code`"), "{}", e.message);
+}
+
+#[test]
+fn elasticsearch_url_with_a_path_prefix_sends_every_request_under_it() {
+    let mut script = Script::elasticsearch(es_indexes(), Auth::None);
+    script.prefix = "/proxy/es".into();
+    let server = fake::start(script).unwrap();
+    let c = es_connector(Credential::Anonymous);
+    let url = format!("http://127.0.0.1:{}/proxy/es/", server.port());
+    let mut s = es_open_with(&c, &url, None);
+    assert_eq!(s.list(&[]).unwrap().len(), 2);
+    let rows = s
+        .fetch(
+            &RemoteQuery {
+                columns: Some(vec!["code".into()]),
+                limit: Some(4),
+                ..table("logs-2026")
+            },
+            1000,
+        )
+        .unwrap();
+    assert_eq!(rows.rows.len(), 4);
+    let rows = es_open_with(&c, &url, Some("ID"))
+        .fetch(
+            &RemoteQuery {
+                columns: Some(vec!["ID".into()]),
+                ..table("logs-2026")
+            },
+            1000,
+        )
+        .unwrap();
+    assert_eq!(rows.rows.len(), 7);
+    let seen = server.seen();
+    assert!(
+        seen.paths.iter().all(|p| p
+            .split_once(' ')
+            .is_some_and(|(_, p)| p.starts_with("/proxy/es/"))),
+        "{:?}",
+        seen.paths
+    );
+    for p in [
+        "POST /proxy/es/_sql",
+        "POST /proxy/es/_sql/close",
+        "POST /proxy/es/logs-2026/_pit",
+        "POST /proxy/es/_search",
+        "DELETE /proxy/es/_pit",
+    ] {
+        assert!(seen.paths.iter().any(|x| x == p), "{p}: {:?}", seen.paths);
+    }
+    // the same cluster named without its prefix: nothing answers there
+    let e = es_open_with(&c, &format!("http://127.0.0.1:{}", server.port()), None)
+        .list(&[])
+        .unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::DataSource, "{}", e.message);
+}
+
+#[test]
+fn elasticsearch_search_pages_that_never_end_stop_at_the_cap() {
+    let mut script = Script::elasticsearch(es_indexes(), Auth::None);
+    script.raw = Some(Arc::new(|body: &str| {
+        body.contains("_shard_doc").then(|| {
+            (
+                200,
+                r#"{"pit_id":"latest","hits":{"hits":[{"_id":"x","sort":[1]}]}}"#.to_string(),
+            )
+        })
+    }));
+    let server = fake::start(script).unwrap();
+    let c = ElasticsearchConnector::new(
+        Arc::new(|_| Ok(Credential::Anonymous)),
+        Settings {
+            fetch_size: 1,
+            max_pages: 20,
+            ..Settings::default()
+        },
+    );
+    let url = format!("http://127.0.0.1:{}", server.port());
+    let e = es_open_with(&c, &url, Some("ID"))
+        .fetch(
+            &RemoteQuery {
+                columns: Some(vec!["ID".into()]),
+                ..table("logs-2026")
+            },
+            1_000_000,
+        )
+        .unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Limit, "{}", e.message);
+    let seen = server.seen();
+    assert!(seen.sign_ins.len() <= 24, "the pages stop at the cap");
+    assert_eq!(
+        seen.pits_closed,
+        ["latest"],
+        "the point in time is closed under its latest id"
+    );
 }
 
 #[test]

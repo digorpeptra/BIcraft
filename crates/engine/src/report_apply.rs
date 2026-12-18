@@ -554,6 +554,8 @@ struct Ctx<'a> {
     model: Option<&'a SemanticModel>,
     force: bool,
     prune: Prune,
+    /// The report's "Drilling filters other visuals", which new visuals take.
+    drill_filters: bool,
     /// The report's own measures, which fields may name too.
     measures: Vec<crate::report_measures::ReportMeasure>,
 }
@@ -996,10 +998,19 @@ fn build_visual(
     let errors_before = plan.error_count;
     let mut v = match base {
         Some(b) => b.clone(),
-        None => Visual {
-            name: name.to_string(),
-            ..Default::default()
-        },
+        None => {
+            let mut v = Visual {
+                name: name.to_string(),
+                ..Default::default()
+            };
+            // a visual Desktop adds takes the report's "Drilling filters other visuals" (a
+            // group is no visual)
+            if ctx.drill_filters && !vs.group {
+                v.visual_extra
+                    .insert("drillFilterOtherVisuals".into(), json!(true));
+            }
+            v
+        }
     };
     let is_group = base.is_some_and(|b| b.visual_type.is_none());
     if vs.group && base.is_none() {
@@ -1378,6 +1389,7 @@ fn run_apply(s: &mut Session, p: &Value, dry_run: bool) -> Result<Value, String>
         model,
         force: ctx_force,
         prune,
+        drill_filters: crate::interact::drill_filters_default(r),
         measures: crate::report_measures::report_measures(r),
     };
     let plan = make_plan(r, &spec, &ctx);
@@ -1473,6 +1485,7 @@ pub(crate) fn report_check(s: &Session, p: &Value) -> Result<Value, String> {
         model: s.model.as_ref(),
         force: ctx_force,
         prune,
+        drill_filters: crate::interact::drill_filters_default(r),
         measures: crate::report_measures::report_measures(r),
     };
     let plan = make_plan(r, &spec, &ctx);

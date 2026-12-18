@@ -32,6 +32,9 @@ pub const GROUPS_HEADER: &str = "X-Bicraft-Gateway-Groups";
 pub const ACCESS_GROUP_PREFIX: &str = "bicraft-gateway-";
 pub const EDITOR_GROUP: &str = "bicraft-gateway-editor";
 pub const READER_GROUP: &str = "bicraft-gateway-reader";
+/// The owner group, sent only when the pods take embed tokens (an owner issues and revokes them,
+/// docs/embedding.md); otherwise an owner is an editor on the pod.
+pub const OWNER_GROUP: &str = "bicraft-gateway-owner";
 /// Largest configuration file.
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
@@ -162,6 +165,14 @@ pub struct PodSettings {
     /// `--local-offset` (Power Query's local clock); empty: UTC, as in the Power BI service.
     #[serde(default)]
     pub local_offset: String,
+    /// `--embed-origin`: the origins allowed to frame a workspace's embed page
+    /// (docs/embedding.md), each `scheme://host[:port]`.
+    #[serde(default)]
+    pub embed_origins: Vec<String>,
+    /// The embed tokens' signing secret, from this Secret in the controller's namespace, mounted
+    /// as a file (`BICRAFT_EMBED_SECRET_FILE`); `None`: no embed tokens.
+    #[serde(default)]
+    pub embed_secret: Option<SecretKey>,
 }
 
 /// The recovery journals of unsaved edits (docs/recovery.md): a claim per workspace of its own,
@@ -225,6 +236,8 @@ impl Default for PodSettings {
             allow_autosave: false,
             viewer_control: None,
             local_offset: String::new(),
+            embed_origins: Vec::new(),
+            embed_secret: None,
         }
     }
 }
@@ -419,6 +432,14 @@ impl Config {
         {
             return Err(format!("pod.viewerControl: Secret `{}` key `{}`", s.name, s.key));
         }
+        for o in &self.pod.embed_origins {
+            bicraft_auth::check_embed_origin(o).map_err(|e| format!("pod.embedOrigins: {e}"))?;
+        }
+        if let Some(s) = &self.pod.embed_secret
+            && (!dns_subdomain(&s.name) || s.key.trim().is_empty())
+        {
+            return Err(format!("pod.embedSecret: Secret `{}` key `{}`", s.name, s.key));
+        }
         if !self.pod.local_offset.is_empty() && !offset_text(&self.pod.local_offset) {
             return Err(format!(
                 "pod.localOffset `{}`: ±HH:MM, minutes, UTC or machine",
@@ -581,7 +602,8 @@ pub(crate) mod tests {
         assert_eq!(c.pod.viewer_control, None);
         let mut v: Value = serde_json::from_str(&sample_json()).unwrap();
         v["pod"] = serde_json::json!({"maxViewsPerUser": 4, "maxViews": 16, "viewIdleSeconds": 600,
-            "allowAutosave": true, "viewerControl": {"name": "ctl", "key": "token"}, "localOffset": "+02:00"});
+            "allowAutosave": true, "viewerControl": {"name": "ctl", "key": "token"}, "localOffset": "+02:00",
+            "embedOrigins": ["https://portal.example.com"], "embedSecret": {"name": "embed", "key": "secret"}});
         v["recovery"] = serde_json::json!({"volumeSize": "2Gi", "storageClass": "fast"});
         let c = Config::from_json(&v.to_string()).unwrap();
         assert_eq!(
@@ -590,6 +612,11 @@ pub(crate) mod tests {
         );
         assert!(c.pod.allow_autosave);
         assert_eq!(c.pod.viewer_control.as_ref().unwrap().name, "ctl");
+        assert_eq!(
+            c.pod.embed_origins,
+            vec!["https://portal.example.com".to_string()]
+        );
+        assert_eq!(c.pod.embed_secret.as_ref().unwrap().key, "secret");
         for (key, bad) in [
             ("localOffset", serde_json::json!("Europe/Paris")),
             ("localOffset", serde_json::json!("+2:00")),
@@ -598,6 +625,15 @@ pub(crate) mod tests {
                 serde_json::json!({"name": "Bad_Name", "key": "k"}),
             ),
             ("viewIdleSeconds", serde_json::json!(31 * 86_400)),
+            ("embedOrigins", serde_json::json!(["*"])),
+            (
+                "embedOrigins",
+                serde_json::json!(["https://portal.example.com/app"]),
+            ),
+            (
+                "embedSecret",
+                serde_json::json!({"name": "Bad_Name", "key": "secret"}),
+            ),
         ] {
             let mut w = v.clone();
             w["pod"][key] = bad;

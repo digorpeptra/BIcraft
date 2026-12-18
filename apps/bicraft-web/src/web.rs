@@ -61,6 +61,9 @@ pub fn start() {
             if let Ok(h) = window.history() {
                 let _ = h.replace_state_with_url(&JsValue::NULL, "", Some(&format!("{pathname}{search}")));
             }
+            if token.is_some() {
+                listen_for_renewals(&window);
+            }
             EMBED.with(|e| *e.borrow_mut() = token);
         }
         let mut app = App::new(&lang, shell());
@@ -1099,6 +1102,44 @@ fn with_bearer(h: &web_sys::Headers) -> Result<(), JsValue> {
         Some(t) => h.set("Authorization", &format!("Bearer {t}")),
         None => Ok(()),
     })
+}
+
+/// Takes the renewed embed tokens the embedding page posts (docs/embedding.md, "Renewal in the
+/// frame"): from the frame's parent only, checked by [`protocol::renewal`] against the origins
+/// the server allows to frame the page; the next requests carry the new token, and the open event
+/// stream takes it when it reconnects. The answer goes back to the parent, at an allowed origin
+/// only.
+fn listen_for_renewals(window: &web_sys::Window) {
+    let allowed = protocol::embed_origins(&meta("bicraft-embed-origins").unwrap_or_default());
+    let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
+        let Some(parent) = web_sys::window().and_then(|w| w.parent().ok().flatten()) else {
+            return;
+        };
+        if !e.source().is_some_and(|s| js_sys::Object::is(&s, &parent)) {
+            return;
+        }
+        let data = js_sys::JSON::stringify(&e.data())
+            .ok()
+            .and_then(|s| s.as_string())
+            .unwrap_or_default();
+        let origin = e.origin();
+        let current = EMBED.with(|x| x.borrow().clone());
+        let answer = match protocol::renewal(&origin, &data, &allowed, current.as_deref()) {
+            Ok(None) => return,
+            Ok(Some(token)) => {
+                EMBED.with(|x| *x.borrow_mut() = Some(token));
+                serde_json::json!({"type": protocol::RENEW_RESULT, "accepted": true})
+            }
+            Err(why) => serde_json::json!({"type": protocol::RENEW_RESULT, "accepted": false, "reason": why}),
+        };
+        if allowed.iter().any(|a| a.eq_ignore_ascii_case(&origin))
+            && let Ok(message) = js_sys::JSON::parse(&answer.to_string())
+        {
+            let _ = parent.post_message(&message, &origin);
+        }
+    });
+    let _ = window.add_event_listener_with_callback("message", on_message.as_ref().unchecked_ref());
+    on_message.forget();
 }
 
 thread_local! {

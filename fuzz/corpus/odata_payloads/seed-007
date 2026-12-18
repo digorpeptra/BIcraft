@@ -1,0 +1,1 @@
+{"@odata.context":"http://localhost/feed/$metadata#Customers/$entity","ID":1,"Name":"Ann","City":"Lyon","Zip":"69001","Geo":{"Lat":45.75,"Lon":4.85},"Orders":[{"ID":10,"Amount":"12.50","Customer":{"Name":"Ann","Orders":[{"ID":11,"Customer":null}]}}],"Orders@odata.nextLink":"Me/Orders?$skiptoken=1"}

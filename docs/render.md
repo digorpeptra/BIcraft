@@ -41,8 +41,9 @@ the visual.
 
 **Bodies.** Cards (classic, new, multi-row), KPI, gauge, clustered / stacked / 100 % bar and
 column, ribbon (ranked columns joined by ribbons), line, area (stacked, 100 %), line-and-column combos (secondary
-axis), pie, donut, treemap (squarified), funnel, waterfall (a breakdown splits each step into its
-items' changes, the five largest first and the rest as "Other"), scatter (bubble size, legend
+axis), pie, donut, treemap (squarified), funnel, waterfall (with a breakdown, a column per
+category and between two the items' changes, the `breakdown.maxBreakdowns` largest and the rest
+as "Other", as Desktop draws it), scatter (bubble size, legend
 colours, trend line), table and matrix (column widths from content, totals, subtotals of a
 two-level matrix, data bars, background and font colours, icons, web-URL underlines, column
 styles), slicers (`slicers.rs`: the classic slicer as a list with check boxes, "Select all",
@@ -534,8 +535,8 @@ the bars off the selected node's path are drawn at 40 %; a highlighted tree draw
 renderer: it still shows the tree as a labelled box (the egui UI replaces it, docs/webui.md).
 
 **Scrolling and Collapse (2026-11-26, G34).** A level's scroll arrows send `decomp_scroll`
-with the window before or after the one shown (the size of the window: BIcraft's choice, Desktop's
-step was not measured); a selected member scrolled out of the window keeps the levels below it,
+with the window before or after the one shown (the size of the window: Desktop 2.161.732.0's
+step: a full window per click, kept inside the level); a selected member scrolled out of the window keeps the levels below it,
 hung from the end of the bar area it went past. A tree wider than the visual gets an arrow on
 each side it is cut (BIcraft's own: Desktop clips it, D21, and scrolls in a way not recorded),
 which scroll it by one level (`decomp_scroll {shift}`; the last level always stays); regions
@@ -548,9 +549,48 @@ under North", "Remove the level Region", "Scroll Region down", "Scroll the tree 
 reached with Tab and pressed with Enter or Space; the "+" opens the "Expand by" popup ("High
 value", "Low value", the fields left; the first item focused, Escape closes it).
 
-**Left.** The window of a long level without a selected member follows an empirical rule;
-negative bars and `axisStart` / `axisEnd` are not reproduced; the lightbulb and cross are drawn
-shapes, not Desktop's icon font.
+**Negative bars, axis range, tooltips (2026-12-17, Desktop 2.161.732.0, G34).** Fourteen trees
+of ours (X01–X14, [formats/decomposition-tree-bb.md](formats/decomposition-tree-bb.md#tests),
+values in `crates/render/tests/desktop/decomp_tree.json`) drawn as Desktop did: a level holding
+a negative value grows its bars both ways from the middle, the largest absolute value filling
+half the bar, negative bars in the theme's second colour (#12239E) unless `negativeBarColor` is
+set (`NodeBox::from`); `dataBars.axisStart` / `axisEnd` fill a bar over that range, the root
+included; a bar's tooltip lists the Tooltips fields (measures and aggregations, evaluated per
+member by the engine) after the member and the analysed measure. The window of a long level
+with no selected member and the scroll step agree with the eleven windows and twenty clicks
+recorded.
+
+**2.161 geometry, windows, measure colours (2026-12-17, Desktop 2.161.732.0, G34).** D01–D23
+recorded again on 2.161.732.0 with ten new trees (D24–D33; `testsupport/decomp_oracle/corpus.json`,
+the 2.159.1231.0 recording kept as `corpus-2.159.json`, whose values are still compared). BIcraft
+now draws 2.161's geometry, which the corpus test checks bar by bar: bars 10 px thick and 62 px
+apart (49.6 dense, 74.4 sparse), centred on `(body + 16.2) / 2`, the bars that fit
+`(body − 125) / 62`, a body under 341 px laid out as if 341 px high, the tree element 8.6 px into
+the body, the level headers 9.8 px lower than 2.159's, the up arrow 27 px above the first bar's
+centre and the down arrow 60 px below the last (at 300 px high, below the visual's edge: D18,
+D33). A long level with no selected member ends its window at the tenth member, or four before
+its last when that comes first (15, 28 and 42 members: D29–D32; 14 members end at both). Bars
+scaled to the parent or the root under a negative level (D24, D25), and an axis range around
+zero (D26, −5 000 to 15 000: zero a quarter into the bar, each bar from zero to its value, both
+kept inside the range, the root too) match. A measure on `dataBars.positiveBarColor` (D27) is
+evaluated at the tree's total, the one colour Desktop drew every positive bar and the root in
+(the engine's bound values, `Slot::DecompBarColor`). Column tooltip fields (D28: the sum of Cost
+and the first Category) are evaluated per member as Desktop listed them.
+
+A text column's Min and Max are named its first and last since 2026-12-17: Desktop 2.161.732.0
+(French UI) named a column chart's tooltip fields over a text column "Premier Product" and
+"Dernier Product" (Min, Max) and "Nombre de Product" (both counts), over a number column "Min de
+Qty", "Max de Qty" and "Nombre de Qty"; BIcraft writes "First Product" and "Last Product" in
+English and Desktop's words in French (`ui_lang::UiLanguage::aggregation`, the column's type from
+the model in the snapshot; `a_text_columns_min_and_max_are_its_first_and_last`).
+
+A tree wider than its visual (2026-12-17, Desktop 2.161.732.0, seven saved trees of two to five
+levels, 300 to 1,000 px wide): Desktop keeps every level at its 185.25 px pitch and cuts the tree
+at the visual's right edge, with no scroll bar or arrow, and neither a sideways wheel nor
+Shift+wheel moved it. BIcraft clips the same way; its sideways arrows are its own reader control.
+Whether Desktop pans the tree when a level is added by hand was not observed.
+
+**Left.** The lightbulb and cross are drawn shapes, not Desktop's icon font.
 
 ## Maps (2026-11-20)
 
@@ -957,8 +997,8 @@ gauge's maximum (both fixed: *Desktop capture of the render test report* below).
 
 Fixed the same day (branch `fix/g146-render-layout`): the waterfall's legend drawn over its
 category labels (it now keeps its own band, as the other cartesian charts do); the waterfall's
-breakdown, drawn as a waterfall without one (see *Bodies*; `breakdown.maxBreakdowns` is not read
-yet, the order of a category's steps is BIcraft's reading of Learn); the list, button and text
+breakdown, drawn as a waterfall without one (see *Bodies*; then BIcraft's reading of Learn, and
+Desktop's steps and `breakdown.maxBreakdowns` since the *Third reading*); the list, button and text
 slicers' header cut at the top (its line box now starts at the body's top). The list slicer with
 Select all, the horizontal tiles and the button slicer showed one item because the page's
 single-select slicer took its first item, as Desktop 2.161.732.0 does, and filtered them: the
@@ -998,7 +1038,8 @@ in a navigator are Desktop's own colours: the
 render checks accept those pairs (`DESKTOP_COLOURS` in `xtask/src/oracles/rendertest_tests.rs`,
 each with its reason) instead of listing them as findings. The waterfall draws Desktop's colours
 too: increases in the theme's `good`, decreases in its `bad` (#9FD89F and #EEACB2 under Fluent 2,
-#5CD6B8 and #FF8A8A under dusk; the breakdown's "Other" step #FDCFB4, not drawn by BIcraft).
+#5CD6B8 and #FF8A8A under dusk; the breakdown's "Other" step #FDCFB4, drawn since the *Third
+reading*).
 
 Page by page, BIcraft's drawing (`bicraft-cli render`, before this lot's changes) against
 Desktop's, on the report as written (Fluent 2). Sizes are page pixels; "matches" means the same
@@ -1006,23 +1047,23 @@ structure, texts and colours at a look, not pixel equality:
 
 | Page | Visual | Matches | Differs in BIcraft |
 |---|---|---|---|
-| Columns and bars | all six | titles split, axes, legends, colours; the 1 px white gap between stacked segments (now drawn) | columns and bars about twice as thick |
+| Columns and bars | all six | titles split, axes, legends, colours; the 1 px white gap between stacked segments (now drawn); bar width and category gap (now Desktop's, *Second reading*) | none seen |
 | Lines and areas | line | smooth 3 px lines, legend | none seen |
 | | area, stacked and 100 % areas, both combos | areas, legends, secondary axis; smooth 3 px lines (now drawn) | no vertical gridlines on the stacked areas |
-| Ribbon waterfall funnel scatter | ribbon | ribbons and order | no value axis or gridlines (Desktop draws both) |
+| Ribbon waterfall funnel scatter | ribbon | ribbons and order; the value axis and gridlines (now drawn) | none seen |
 | | waterfall | steps and connectors | green #1AAB40 increases (Desktop: the theme's good, now drawn); the legend over the category labels |
-| | waterfall with breakdown | | drawn as a waterfall without breakdown (Desktop: a step per category within each region, rotated labels, a scroll bar, an "Other" step) |
+| | waterfall with breakdown | a column per region and the products' changes between two, an "Other" step (now drawn, *Third reading*); a label per step, −35° or −90° with a scroll bar (now drawn, *Waterfall breakdown labels*) | none seen |
 | | funnel | stages, labels, conversion rates | labels 12 px (Desktop: 14 px category and value labels) |
-| | scatter, scatter with size | points, axes | the title names the Y measure only ("Total"; Desktop: "Units et Total", "Units, Total et Margin %"); larger points |
-| Pie donut treemap | pie, donut | slices, colours; the legend shown, labels "value (percent)" (now drawn) | the legend in a row above the plot (Desktop: a column at the right); the donut's ring thicker, without the total in its centre |
-| | treemap, treemap with details | tiles, label colour | no legend (Desktop: under the tiles); labels bold (Desktop: regular 14 px); with details, a colour per product (Desktop: a colour per category, the product names at the tiles' bottom) |
-| Cards KPI gauge | card, multi-row card | values, labels | the multi-row card's region names grey and bold (Desktop: #118DFF, regular) |
-| | new card | values and labels | each value in its own outlined box (Desktop: no boxes) |
-| | KPI | trend area, goal, distance | the colours (now Desktop's); the value bold and the goal line bold 10.7 px (Desktop: regular 28 px and 16.8 px) |
-| | gauges | arc, labels | the subtitle repeated the title (now gone); the callout bold #242424 (Desktop: regular #616161) |
+| | scatter, scatter with size | points, axes; the title naming the X, Y and size measures ("Units et Total", "Units, Total et Margin %", now drawn) | larger points |
+| Pie donut treemap | pie, donut | slices, colours; the legend shown, labels "value (percent)" (now drawn); the legend a column at the right, the donut's ring and its total (now drawn) | none seen |
+| | treemap, treemap with details | tiles, label colour; the legend under the tiles, regular 14 px labels; with details, the products nested in their category's block, a colour per category, the product names at the tiles' bottom (now drawn) | none seen |
+| Cards KPI gauge | card, multi-row card | values, labels; the multi-row card's #118DFF regular titles, its rule and text sizes (now drawn, *Third reading*) | none seen |
+| | new card | values and labels; Desktop's tiles in a row, no frame (now drawn, *Third reading*) | none seen |
+| | KPI | trend area, goal, distance; the colours, the value 28 px semibold, the goal and distance 16.8 px regular (now Desktop's) | none seen |
+| | gauges | arc, labels | the subtitle repeated the title (now gone); the callout bold #242424 (Desktop: its light face, #616161; now drawn light #616161, and the ends and target 16.8 px) |
 | Tables and matrices | table | the band, header, rows, total | none seen beyond the face |
-| | matrices | values, totals | header bold (Desktop: regular, the total column bold); banded rows (Desktop: none); the expanded hierarchy matrix shows no +/- icons (Desktop: collapsed, with + boxes) |
-| Slicers | all | items, header, selection | range handles are bars (Desktop: 20 px circles); the dropdown's box without its outline; the list slicer with Select all, the tiles and the button slicer show one item in Desktop too (so "Bikes not drawn" is Desktop's look as well) |
+| | matrices | values, totals; regular headers, no banding, + boxes; the total column's header bold, the rules under the header and after the row headers, the hierarchy matrix collapsed (drawn so when read again on 2026-12-16) | none seen |
+| Slicers | all | items, header, selection; range handles 24 px round on a 3.5 px track (now drawn) | the dropdown's box without its outline; the list slicer with Select all, the tiles and the button slicer show one item in Desktop too (so "Bikes not drawn" is Desktop's look as well) |
 | Text shapes buttons | text box | text | none seen |
 | | rectangle, oval, arrow | shape, fill; no frame, the shape filling the box, a #0D6ABF outline (now drawn) | none seen |
 | | buttons | icons, text; no frame, filled #0E71CC, white icon and text (now drawn) | none seen |
@@ -1030,14 +1071,14 @@ structure, texts and colours at a look, not pixel equality:
 | Maps | both | | map visuals are turned off in this Desktop's security options: both showed their title over a notice, so only the titles were compared (the bubble map's "Total par Country" unsplit, the filled map's "Country et Region" without subtitle; BIcraft's auto title of a map without measures joins the fields with ", ") |
 | Decomposition and influencers | decomposition tree | the root bar and its value | the root's name bold (Desktop: regular #242424, value #616161) |
 | | key influencers | tabs, question | BIcraft's placeholder (Desktop ran the analysis and found no influencer) |
-| Titles | all six | split, custom, centred, off | the divider inside the padding, light grey (Desktop: the visual's full width, darker); with the title off Desktop draws larger axis labels |
+| Titles | all six | split, custom, centred, off; the divider across the visual, #848484 (now drawn) | with the title off Desktop draws larger axis labels |
 | Data labels | all six | positions, colours (now) | labels that do not fit are cut by Desktop at the column's edge ("0,30M" over a 40 px column); BIcraft writes "0…" |
-| Axes and gridlines | log scale 1,000 to 30,000 | log ticks | the axis runs to 100K (Desktop: ends at the 30,000 set) |
-| | Y axis off | | gridlines drawn (Desktop: none with the Y axis off) |
-| Legends | left, right | | the legend in a row above the plot (Desktop: a column at the plot's left or right) |
+| Axes and gridlines | log scale 1,000 to 30,000 | log ticks; the axis ends at the 30,000 set (now drawn) | none seen |
+| | Y axis off | no gridlines (now drawn) | none seen |
+| Legends | left, right | a column at the plot's left or right (now drawn) | none seen |
 | Conditional formatting | icons | | coloured dots (Desktop drew a broken image for each: the icon our generator writes is not one it knows) |
-| | column gradient | the colours | no gradient legend (Desktop: "0,07M ▭ 0,3M" under the plot) |
-| Small multiples | all three | panels, titles | each panel its own value axis (Desktop: one shared axis, panels separated by rules, category labels rotated); the 2 by 2 bars show one region a panel (Desktop: two, with a scroll bar) |
+| | column gradient | the colours; the gradient legend under the plot, lowest value, bar, highest value; the bar's and the text's sizes (now drawn, *Third reading*) | none seen |
+| Small multiples | all three | panels, titles; one value scale shared by the panels, its labels drawn once; the rules between the panels, their ends, the titles 5 px in, the columns' category labels at −90° in every panel (now drawn, *Third reading*) | the 2 by 2 bars show one region a panel (Desktop: two, with a scroll bar) |
 | Page 4 by 3, letter, custom tall | all | page sizes, visuals | as the pages above |
 
 Under dusk (BIcraft's dark theme written as a custom theme), Desktop drew the titles in the theme's
@@ -1060,6 +1101,308 @@ Not fixed, for want of an observation: the bar thickness (Desktop's bar width or
 page pixels for the six visuals is needed; "about twice as thick" is not enough to set
 `innerPadding`), the legend as a column at the right (the left and right legends' layout, a
 separate lot), and the donut's total (its text, size and colour were not recorded).
+
+#### Second reading (2026-12-16, Desktop 2.161.732.0)
+
+The same report captured again in Power BI Desktop 2.161.732.0 (Store, French UI), with two extra
+pages of column and bar charts at 3, 5 and 6 categories and 300 to 1,240 px wide (generated for
+the reading, not committed), read with `geometry.mjs`, `checks.mjs`, `fonts.mjs` and the capture's
+pixels. In 2.161 the SVG boxes `geometry.mjs` reports are relative to the report area's origin (the
+visual container has no size), so they were placed by the area's origin; sizes below are page
+pixels (CSS pixels × 1280 / 1317.32). The values the tests read are in `rendertest.json`
+(`fluent2_layout`). What BIcraft draws now follows them under the Fluent 2 base theme; the classic
+look keeps its own rules, which were not observed again.
+
+**Bar width and category gap.** Columns and bars have a category gap of half the band
+(`innerPadding` 50, the base theme's columns, bars, combos and waterfall): the categories' centres
+are `plot / (n + 0.8 − 0.5)` apart, each bar (a cluster's group) is `0.5 × plot / (n + 0.8)` wide,
+its left edge 0.4 step into the plot, the category label at the band's centre. Eight charts agreed
+within half a pixel (3 categories on 329 px: 43.24 px bars, 99.69 px apart; 6 on 329 px: 24.19 px;
+5 on 1,169 px: 100.76 px). Clustered series are parted by a tenth of a bar (two series in a
+43.24 px group: 20.5 px bars, 2.24 px apart). BIcraft lays them so (`axes::Bands::laid`,
+`charts::cluster`). The ribbon chart's inner padding read 60 % (drawn since the *Third reading*).
+
+**Donut total and legends.** The donut's hole is 80 % of its radius (`slices.innerRadiusRatio`
+80), with the total of its values in the labels' units in the hole ("910K", 28 px Segoe UI
+Semibold, #242424, centred; `parts::donut_total`, left out when it does not fit). Pie and donut
+legends at the right are a column of 14 px #616161 items 26 px apart, centred on the plot's height
+(the base theme's legend `fontSize` 10.5 pt). A column chart's legend at the left or the right is
+a column of 12 px items 24 px apart, its title first, starting at the height of a top legend's row;
+the plot starts 10.3 px after a left legend's widest label, and a right legend's widest label ends
+10.7 px before the content edge (`charts::side_legend`, used by column, bar, line, scatter, ribbon,
+pie, donut and treemap charts). A treemap's legend is a row of 14 px items under the tiles, in the
+tiles' order (shown by the base theme).
+
+**KPI and treemap.** A KPI's value is 28 px semibold and its goal and distance 16.8 px regular
+in the text colour, their centre 23 px under the value's (drawn so since the *Third reading*). Treemap
+tile labels are 14 px regular.
+
+**Matrices, slicers and dividers.** Matrix column headers are regular 14 px, rows are not banded,
+and the row headers show their + boxes (the base theme's `pivotTable` style). A "between" range
+slicer draws round handles 24 px across, white with a 2 px #242424 outline, centred 23.5 px from
+the slicer's left and 15.7 px from its right, joined by a 3.5 px #242424 track
+(`slicers::range`). A title's divider is 1 px #848484 across the whole visual inside its
+border.
+
+**Axes, legends and small multiples.** A log value axis set from 1,000 to 30,000 ends at 30,000,
+its ticks 1K and 10K (`charts::value_scale`, in every look). With the value axis off, Desktop draws
+no gridlines unless they are set on (`data::vis_format`, Fluent 2 only).
+
+Recorded then, measured in the *Third reading*: small multiples' rules between the panels and
+their category labels' rotation; the new card's tiles and the multi-row card's titles and values
+(both drawn since). Drawn since (below):
+the treemap's details, the gradient legend, the small multiples' shared scale, the scatter's
+title and the ribbon's value axis; the matrix's bold total header, its rules and its collapsed
+hierarchy were already drawn so when this reading was compared again.
+
+**Recorded items drawn (2026-12-16, branch `fix/g146-recorded-items`).** From the recorded
+values alone (`rendertest.json`: `fluent2_layout` `treemap`, `gradient_legend`,
+`small_multiples`, `ribbon`; `scatter_titles`), no new Desktop session:
+
+- A treemap with details (a second category column) lays its groups out first (squarified by
+  their totals, largest first), then each group's details inside its block; every tile takes its
+  group's colour, the legend lists the groups, the group's name sits at its block's top left
+  (measured in the *Third reading*) and each detail's name at its
+  tile's bottom left, 12.67 px under Fluent 2 (`parts::treemap_groups`). In every look.
+- A column or bar chart whose data colours follow a gradient (`data_color`) draws, in its legend's
+  row (under the plot with the base theme), the rule field's lowest value, a bar of the gradient
+  and its highest value (`charts::gradient_legend`), from the engine's `data.gradient_legend`
+  (the field's range over every row and the gradient's colours at its ends and middle,
+  [view-snapshot.md](view-snapshot.md)). The labels' formatting (the axis formatter's units) is
+  BIcraft's choice; the bar's and the labels' sizes are Desktop's under Fluent 2 since the *Third
+  reading* (the classic look keeps a 48 × 8 px bar).
+- Small multiples of columns, bars, lines and areas share one value scale (`Axis::shared`: the
+  range of every panel's values, `charts::panel_range`) and draw its labels once, beside each
+  row's first panel, or under the last row for bars (`Axis::bare`: the other panels keep the
+  labels' room, so every plot has the first panel's size; Desktop draws one axis strip beside the
+  panels instead, not measured); 100 % charts share theirs
+  (0 to 1) the same way; combos keep a scale per panel. In every look.
+- A scatter chart's automatic title names its X, Y and size measures in that order ("Units,
+  Total and Margin % by Region"; the engine's `ui_lang::visual_auto_title`).
+- Under a Fluent 2 base theme the ribbon chart draws its value axis and gridlines as a column
+  chart's (`ribbon::ribbon_chart`); the classic look keeps Desktop 2.158's ribbon without them.
+
+With the legend now a column at the right, a pie's plot is as narrow as Desktop's, and a label
+that did not fit beside its slice's middle was cut ("(26.51…", "(33.33…": eight render-test
+findings, four per Fluent 2 look). Desktop places such labels differently (*Pie and donut
+labels* below), now drawn.
+
+#### Pie and donut labels (2026-12-16, Desktop 2.161.732.0)
+
+Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-16: the render test report's four pies
+and donuts and three extra pages of our own (not committed: pies and donuts of 3 to 10 slices of
+one-table data, 200 to 970 px wide and 200 to 430 px tall, legend at the right or off, labels in
+the base theme's "Data value, percent of total" style, the category style and all details),
+saved as a PBIX by `bicraft-cli`, captured with `tools/render-oracle/capture.mjs` and read from
+the page's DOM (label texts and boxes, the leader polylines, the slices' paths). 23 pies and 137
+labels are recorded with the pie's centre, radius and label box in `rendertest.json`
+(`fluent2_layout.pie_labels`). In our words:
+
+- **Leader and text.** A leader starts on the label's angle at 1.025 radii, runs out along it to
+  1.125 radii, then 12 px across, away from the pie; the text starts 4 px after it, on the
+  right of a right-hand label and ending there on the left. A label's lines are 17.33 px apart
+  and centred on the leader's end. Labels are 9.5 pt (12.67 px) Segoe UI, regular, #616161; the
+  leader is a thin #242424 line drawn light grey. Percentages of the total have up to two
+  decimals, trailing zeros dropped ("(15,1%)", "(45,2%)").
+- **Where along the slice.** A label's angle is its slice's middle, or a quarter or three
+  quarters of the way along the slice (no other angle was seen in 137 labels). Labels near the
+  middle of a wide plot stayed at the middle; a label at the middle that would reach far toward
+  the plot's side moved to a quarter or three quarters, the one that reaches least, even when it
+  would have fitted ("40K (39,33%)" moved off 162° in a 500 px pie).
+- **Wrapping, cutting, leaving out.** A label that does not fit on one line wraps after its
+  value (or its category, for all details): "30K" over "(29,66%)", "Birch" over "30K (29,66%)".
+  One that does not fit on two lines either is cut with "…" a few pixels short of the plot's
+  side, a percentage inside its parentheses ("(39,3…)", "182K (1…)", "70K (…)", "C…"). Labels
+  that find no room clear of the others are left out (in a 220 × 200 pie of three slices only
+  the largest kept its label, "70K (…)"; the smallest slices of a 10-slice pie lost theirs).
+  Labels never overlap one another and stay inside the plot (the visual less its padding, the
+  legend and the title).
+
+A later reading (2026-12-17, Desktop 2.161.732.0, French UI) made the 57 pies of the two earlier
+readings again with 16 more of our own (50/50 and near ties, small slices to the right, left and
+top, 8 to 16 even slices, long category names, category-only labels) on ten synthetic pages
+(not committed), and read each pie's own plot box from the page and its slices in their drawing
+order, by category. 73 pies and 377 labels are recorded in `rendertest.json`
+(`fluent2_layout.pie_labels`, which replaces the second reading's `pie_labels_more`). In our
+words:
+
+- **Leaders are always straight.** Every leader runs along its angle from 1.025 to 1.125 radii,
+  then 12 px across; every angle is a slice's middle, quarter or three quarters. The moved texts
+  and bent leaders the second reading reported came from reading the slices in the wrong order.
+- **The middle first.** A label stays at its slice's middle on one line when it fits there with
+  about 7 px to spare toward the plot's side (kept with 7.34 px, moved or cut with 6.6 px) and is
+  clear of the labels before it; on two-slice pies this holds up to 0.94 of the plot's half width.
+- **Ties.** Where three quarters and a quarter reach as far (a 50/50 pie), the first slice's label
+  takes three quarters and the second's a quarter.
+- **Not explained.** On the first reading's pies, 19 labels that fit at the middle with 7 to
+  28 px to spare were moved toward the nearer vertical or wrapped (e.g. "40K (39,33%)" at 162° in
+  a 500 px pie); neither the reach, the room left, the slices' sizes nor their neighbours
+  separates them from the 167 labels kept at the middle.
+
+BIcraft follows this under the Fluent 2 base theme (`pie_labels`): the leader, text gap, line
+pitch, label size and percentages as measured; each label in the slices' order goes to its
+slice's middle on one line when it fits there with 7 px to spare, else to the place (middle,
+three quarters, a quarter) and form (one line within 0.86 of the plot's half width, before two
+lines) that reaches least among those inside the plot with 7 px to spare and clear of the labels
+placed before it, else is cut where it has the most room, else left out (also when cut down to a
+lone "…"). The 7 px and 0.86 are BIcraft's reading, not Desktop's rule: replayed with Desktop's
+own centres, radii, plot boxes and texts, 322 of the 377 labels take Desktop's place and form,
+against 307 with the rule of 2026-12-16 (`pie_labels::tests`). The others: the unexplained moves
+above, and labels Desktop cuts or leaves out in crowded pies where BIcraft finds room. The
+classic look keeps its own labels (not observed again).
+Inside labels ("inside", "prefer inside") follow Desktop since the *Third reading* below. The
+pie's radius was BIcraft's already within 2 px on all but one case (a 900 × 360 pie of 10
+slices: Desktop 105.6 px, BIcraft about 115; the third reading found the radius rule right and
+the plot box different).
+
+#### Gauge (2026-12-16, Desktop 2.161.732.0)
+
+Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-16, a synthetic page of cards, a KPI
+and two gauges ("Margin %" from 0 % to 100 %; "Total and Goal" from 0 to 2M with a target),
+read from the text Desktop drew: the ends and the target are 16.8 px Segoe UI regular in
+#616161 (the theme's `foregroundNeutralSecondary`), and the callout is in the light face of
+Desktop's StandardFont in the same #616161, its size set by the hole (58 px on the render test
+report's Margin gauge, 52.2 px on a smaller one, 46 px on the "Total and Goal" gauge).
+`rendertest.json` `fluent2_layout.gauge` keeps the values.
+
+Under the Fluent 2 base theme BIcraft now draws the ends and the target at 16.8 px, leaves the
+room under the arc their row needs (the row's centre 13.3 px under the ends), and draws the
+callout in Segoe UI Light in the secondary text colour, still sized by the hole (its rule,
+*Gauge* under the layout rules below, is unchanged; Desktop's StandardFont is not ours to
+ship). The places of the ends and the target were not measured again.
+
+#### Third reading (2026-12-16, Desktop 2.161.732.0)
+
+Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-16: the render test report with four
+extra pages of our own (not committed: pies of 3, 5 and 10 slices at six sizes, inside labels
+on pies of 5 and 10 slices and a donut of 3, waterfalls with a breakdown and `maxBreakdowns`
+unset, 2 and 10, and new cards of 1 to 3 values at four sizes), saved as a PBIX by
+`bicraft-cli`, captured with `tools/render-oracle/capture.mjs` and read from the page's DOM
+(boxes, computed styles, the SVG paths). Sizes are page pixels; the values the tests read are in
+`rendertest.json` (`fluent2_layout`: `new_card`, `multi_row_card`, `kpi_goal`, `pie_radius`,
+`pie_inside`, `small_multiples_rules`, `gradient_legend_bar`, `treemap_group_label`,
+`waterfall_breakdown`, `ribbon_bands`). In our words:
+
+- **New card.** No frame round the visual. Its values are tiles in one row whatever the visual's
+  shape, each `floor((width − 8 (n − 1)) / n)` px wide and the visual's full height, 8 px apart:
+  white, rounded 8 px, a 1 px #E6E6E6 outline. In each tile the label (16 px Segoe UI, #616161)
+  sits over the value (28 px Semibold, #242424), 17 px from the tile's left, the pair centred on
+  the tile's height; long texts are cut with "…". **Drawn** under the Fluent 2 base theme
+  (`bodies::card_new_body`, the theme's `cardVisual` style without frame); the classic look keeps
+  its own tiles.
+- **Multi-row card.** Each card starts with a 2 px #BDBDBD rule at its left; its title (16 px
+  regular, the first data colour #118DFF) and its items (value 16.8 px #242424 over its name
+  16.8 px #616161, lines 22 px apart, up to three a row) start 12 px after the rule; the title's
+  line is 16 px, the items start 21 px under its top, and cards are 85 px apart; a scrolling card
+  shows an 8 px #ADADAD thumb. **Drawn** under Fluent 2 (`bodies::multi_row_fluent2`; the title in
+  Segoe UI, Desktop's StandardFont not being ours to ship).
+- **KPI goal.** The goal line's centre is 23.0 px under the value's line centre on three KPI
+  sizes. **Drawn** (`parts::kpi_chart`, from the value font's own metrics; it was 24.8 px). The
+  KPI's title (20 px) sits on a 22 px line, where BIcraft's title band was 28 px (its text's line
+  box 26.6 px), which put the body about 6 px lower. **Drawn** under Fluent 2: a KPI's title line
+  is 1.1 times its size (`lib::FLUENT2_KPI_TITLE_LINE`, 22 px for the base theme's title; only
+  that size was measured); other visuals keep their title line.
+- **Pie radius.** Desktop's radius on six pies (900 × 360 to 300 × 300, 3 to 10 slices) is
+  BIcraft's rule (80 % of the plot's smaller side over 2 plus a logistic of its aspect) applied
+  to Desktop's plot box, within 0.1 px: the rule stands; where BIcraft's radius differs, its
+  plot box differs (legend and title room). Outside labels are #616161 (BIcraft drew #666666;
+  **drawn** #616161 under Fluent 2).
+- **Inside labels.** Each label is two lines, the value over the percent, 12.67 px white, 15.33 px
+  apart, on a box of #E6E6E6 at 50 % opacity 4 px wider than the text on each side and 2 px
+  taller above and below; the box is centred on the slice's middle angle at half or three
+  quarters of the radius, by turns from the last slice (the last at half, the one before at three
+  quarters, and so on; a donut's in the middle of its ring). A label whose text would overlap one
+  placed before it is left out; a line whose box would reach past the pie's left or right is cut
+  with "…" ("(26,…)"), while one may reach past the arc above or below. With "prefer inside" the
+  labels left out are drawn outside as outside labels are. All 15 recorded inside labels follow
+  this. **Drawn** under Fluent 2 (`pie_labels::place_inside`, `draw_inside`); the classic look
+  keeps white text on a dark box.
+- **Small multiples.** Panels are parted by 1 px #D1D1D1 rules: a vertical one in the middle of
+  the 25 px gap between two panels' plots (12 px after the left plot's end), from 11 px above
+  the panel titles to 11 px under the plots; a horizontal one between rows. Panel titles are 12 px
+  #242424, 5 px into the panel. Category labels turn the same way in every panel (columns' region
+  names at −90°; lines' and bars' labels flat). **Drawn** under Fluent 2: the 25 px gap, its
+  rules (vertical between two panels, horizontal between rows, on whole pixels) and the titles
+  (`lib::small_multiples`); a vertical rule runs from 11 px above its panel's title line (never
+  above the body or into the gap's upper half) to 11 px under the plot the chart reports
+  (`Canvas::plot_bottom`; a panel without a plot keeps its full height); column and combo panels
+  turn labels that do not lie flat or wrap to −90° (`Axis::upright`), so every panel turns them
+  alike. The classic look keeps its own rules and turns.
+- **Gradient legend.** At the plot's bottom left: the lowest value, 3 px, a 72 × 18 px bar of the
+  gradient, 3 px, the highest value; the values 12 px #616161, centred on the bar. **Drawn** under
+  Fluent 2 (`charts::gradient_legend`); the classic look keeps its 48 × 8 px bar.
+- **Treemap group label.** A group's name (14 px) sits with its line box 5 px from its block's
+  left and 3.66 px under its top. **Drawn** under Fluent 2 (`parts::treemap_chart`).
+- **Waterfall breakdown.** The first category is a column from zero in the total colour. Each
+  next category gets, for each breakdown item, its change from the previous category: the
+  `maxBreakdowns` largest by size (5 when unset), the rest summed into one "Other" step, these
+  steps in decreasing order of their change (Other among them by its own value), then the
+  category's own total column; no final total. Other is #FDCFB4 whatever its sign; the legend
+  lists Increase, Decrease, Total and Other. Labels turn −35°, or −90° with a scroll bar when
+  crowded. **Drawn** in every look (`charts::waterfall_breakdown`, `waterfall_chart`): the engine
+  sends `breakdown.maxBreakdowns` as `format.waterfall.max_breakdowns`
+  ([view-snapshot.md](view-snapshot.md)); replayed on the render test report's data (Total by
+  Region with Product), the three recorded cases give Desktop's steps and order. Other is #FDCFB4
+  in every look (only Fluent 2 and dusk were captured). The labels' −35° and −90° turns and the
+  scroll bar: measured and drawn since (*Waterfall breakdown labels* below).
+- **Ribbon.** The ribbon chart lays its columns with an inner padding of 60 % (5 categories on a
+  329 px plot: 22.69 px columns 63.27 px apart), the ribbons filling the gaps. **Drawn** under
+  Fluent 2 on a category axis (`ribbon::columns`); the classic look and a date axis keep their own
+  spacing.
+
+#### Waterfall breakdown labels, KPI title lines, Fluent 2 details (2026-12-17, Desktop 2.161.732.0)
+
+Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-17: a synthetic report of our own (not
+committed: six pages on the Fluent 2 base theme, a table of regions, long region names,
+categories, products, an 8-item field, month codes and month names), saved as a PBIX by
+`bicraft-cli`, captured with `tools/render-oracle/capture.mjs` and read from the page's DOM
+(text boxes and rotations, SVG shapes, strokes and fills). Sizes are page pixels; the values the
+tests read are in `rendertest.json` (`fluent2_layout`: `waterfall_labels`, `kpi_goal.title_lines`,
+`fluent2_details`). In our words:
+
+- **Waterfall breakdown labels.** Thirteen waterfalls with a breakdown (250 to 1,240 px wide).
+  Every step has its own label under its bar: the item's name under a change ("Autre" under
+  Other), the category's name under its column. The labels lie flat when each fits its step;
+  else they turn −35° when every step fits the plot, −90° with a scroll bar when not. A plot of
+  `len` px shows every step while there are at most `⌊len / 20 − 0.6⌋` (an empirical fit of the
+  eight scrolling cases), else that many, `len / (shown + 0.3)` apart, the first bar 0.4 step in,
+  each bar 10 px wide, and an 8 px scroll bar under the labels, its thumb `shown / steps` of the
+  track. A −90° label starts 6.3 px under the plot and the band holds the longest label, then
+  12 px to the scroll bar; a −35° label's box has its top 1.6 px under the plot. The value axis
+  spans the steps' ends and the columns' tops, not zero (70K to 86K for steps between 74K and
+  85K, the columns cut at the plot's bottom). The automatic title names the breakdown after the
+  category ("Total par Region et Category"). **Drawn** (`axes::Bands::stepped`,
+  `axes::step_labels`, `charts::waterfall_chart`; the title in the engine's
+  `ui_lang::role_class`): the steps shown, their bars and step match the eleven recorded plots
+  within 0.1 px, every step its label at its bar's centre, flat, −35° or −90° as Desktop
+  chose, the axis without zero, and since 2026-12-17 the 8 px scroll bar, its track #E1E1E1 at
+  50 % and its thumb black at 24 % over it (`axes::stepped_scroll_bar`; other charts keep the
+  9 px bar measured on 2.158). A turned label that would hang past the body's left edge is cut
+  there. A later reading (2026-12-17, 24 waterfalls of our own 480 to 720 px wide, first
+  region names from 2 to 35 characters, value axes whose labels are 19.4 to 37.3 px wide;
+  `rendertest.json` `waterfall_labels.first_turned`) found the rule for −35° labels: when the
+  first label does not fit, the plot starts 45 px past the plot box's left edge (the visual's
+  edge plus its 16.23 px padding), whatever the value axis's width, unless the axis takes more
+  (48 px beside 37.3 px labels); a first label that fits ("Ab") moves nothing, and no move part
+  of the way was seen. The first label is then cut so that its run across (its width times
+  cos 35°) stays within its bar's centre less 9.06 px from the plot box's edge (16.0 to 16.2 px
+  past its text's anchor, on 20 cut labels): "Central m…" at 480 and 560 px, "Central me…" at
+  640, "Central met…" at 720. **Drawn** since then (`charts::turned_plot_left`, the first
+  label's cut in `charts::waterfall_chart`): the first bars of the 18 shifted waterfalls within
+  1.5 px of Desktop's, the first labels cut to that room in BIcraft's own font
+  (`a_waterfall_moves_its_plot_for_its_first_turned_label`). Not explained: a 560 × 450
+  waterfall cut its first label shorter ("Central …") than the 250 and 330 px high ones.
+- **KPI title lines.** Six KPIs with their title at 9, 12, 15, 18 and 24 pt (12 to 32 px): the
+  subtitle's line starts 14, 18, 22, 26.66 and 34.66 px under the title's (the title's text box
+  and 2 px); the body moves down by half the change. **Drawn** under Fluent 2: a KPI's title
+  line is interpolated between the measured sizes (`lib::fluent2_kpi_title_line`).
+- **Fluent 2 details.** Area, stacked and 100 % stacked areas and both combos draw 3 px lines
+  (as BIcraft did); every area, a lone series' too, is filled with its line's colour at 40 %
+  opacity and follows the line's shape (smooth when `lineChartType` is unset or smooth, steps,
+  straight segments), as BIcraft drew them already except the lone area's fill (30 %). A text
+  box's text without a set size is 14 px Segoe UI regular #242424, its lines 18.65 px apart
+  from the box's top left. **Drawn** under Fluent 2: the lone area at 40 % (`charts`), the text
+  box's 14 px (`bodies::text_body`); the classic look keeps its 30 % and the theme's size.
 
 ## Fidelity oracle (Power BI Desktop)
 
@@ -1358,7 +1701,8 @@ number formats), funnel 0.958 (its label style is not read yet).
   beside the ends. Axis numbers in auto display units picked per value (zero takes the
   maximum's: "0M") with no decimals, percentages with their format string; callout Light at
   0.51 × the hole's radius (at most 57 px), centred 0.263 hole radii above the centre; target
-  line from the hole to the rim, #374649 classic.
+  line from the hole to the rim, #374649 classic. Under the Fluent 2 base theme the ends and
+  target are 16.8 px and the callout Light in the secondary text colour (*Gauge* above).
 - **KPI.** Nothing without a trend axis; the trend area fills the plot (maximum at the top), the
   value centred (raised when a goal shows), "Goal: … (±x %)" semibold #333 under it (the
   distance in the culture's percent pattern: "(-33,33 %)" in fr-FR), a check
@@ -1421,8 +1765,9 @@ axes") (ribbon charts: see "Ribbon chart"). A hierarchical axis (several project
 role with `active` flags) is queried, sorted and auto-titled at the level(s) marked `active`
 (the top one when no drill state is saved), like Desktop; the merge rule of combo axes (overlap
 of a tenth) is inferred from a few reports. Other renderer formatting keys (new-card images, reference
-labels and the table / cards `layout.style` difference) are not used yet; themed pie labels are
-placed by angle where Desktop sometimes moves them further round; the KPI's goal word is
+labels and the table / cards `layout.style` difference) are not used yet; pie labels under
+the Fluent 2 base theme move along their slice as Desktop does (*Pie and donut labels*), the
+classic look's do not; the KPI's goal word is
 English outside `ui.strings.goal`; slicers use the snapshot's `search_box`,
 `header_show`, `range` (Desktop's displayed bounds; a `filter_only` range shows the domain, the
 `*_exclusive` flags are not displayed), `domain` (slider ends) and `relative` (range, duration,

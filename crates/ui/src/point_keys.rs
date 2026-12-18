@@ -102,6 +102,10 @@ pub fn keys(app: &mut App, ui: &Ui) -> bool {
     let Some((_, at)) = now else {
         set_focus(&ctx, None);
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::ArrowRight)) {
+            // a slicer's items (crate::slicer_items)
+            if crate::slicer_items::enter(app, &ctx, &visual) {
+                return true;
+            }
             if targets(app, &visual).is_empty() {
                 app.status = app
                     .lang

@@ -58,5 +58,924 @@
       {"type": "gauge", "auto_title": "Total and Goal", "title": "Total and Goal", "subtitle": null},
       {"type": "filledMap", "auto_title": "Country and Region", "title": "Country and Region", "subtitle": null}
     ]
+  },
+  "scatter_titles": {
+    "note": "Scatter charts (category Region) with an automatic title, French UI, Fluent 2 base theme: the title, the part before any by part, names the X, Y and size measures in that order.",
+    "cases": [
+      {"category": "Region", "x": "Units", "y": "Total", "size": null, "title": "Units et Total"},
+      {"category": "Region", "x": "Units", "y": "Total", "size": "Margin %", "title": "Units, Total et Margin %"}
+    ]
+  },
+  "fluent2_layout": {
+    "note": "Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-16, the render test report as written (Fluent 2 base theme) and two extra pages of column and bar charts at 3, 5 and 6 categories and 300 to 1,240 px wide (generated for this reading, not committed), read with tools/render-oracle geometry.mjs, checks.mjs and fonts.mjs and the capture's pixels. Sizes in report-page pixels (the DOM's CSS pixels times 1280 / 1317.32). docs/render.md, \"Desktop capture of the render test report\", second reading.",
+    "bars": {
+      "note": "Columns and bars: the categories' centres one step apart, step = plot / (n + 2 outer - inner) with outer 0.4 and inner 0.5; each bar (a cluster's group) (1 - inner) * plot / (n + 2 outer) wide, its left edge 0.4 step into the plot, the category label at the band's centre; clustered series bars parted by a tenth of a bar.",
+      "inner": 0.5,
+      "outer": 0.4,
+      "series_gap": 0.1,
+      "cases": [
+        {
+          "type": "clusteredColumnChart",
+          "n": 3,
+          "plot": 329,
+          "bar": 43.24,
+          "step": 99.69
+        },
+        {
+          "type": "clusteredColumnChart",
+          "n": 5,
+          "plot": 329,
+          "bar": 28.37,
+          "step": 62.09
+        },
+        {
+          "type": "clusteredColumnChart",
+          "n": 6,
+          "plot": 329,
+          "bar": 24.19,
+          "step": 52.23
+        },
+        {
+          "type": "clusteredColumnChart",
+          "n": 5,
+          "plot": 1169.01,
+          "bar": 100.76,
+          "step": 220.57
+        },
+        {
+          "type": "clusteredColumnChart",
+          "n": 3,
+          "plot": 229,
+          "bar": 30.12,
+          "step": 69.38
+        },
+        {
+          "type": "clusteredBarChart",
+          "n": 6,
+          "plot": 206.66,
+          "bar": 15.16,
+          "step": 32.79
+        },
+        {
+          "type": "lineClusteredColumnComboChart",
+          "n": 5,
+          "plot": 296,
+          "bar": 25.52,
+          "step": 55.85
+        },
+        {
+          "type": "waterfallChart",
+          "n": 6,
+          "plot": 329,
+          "bar": 24.19,
+          "step": 52.23
+        }
+      ],
+      "clusters": [
+        {
+          "series": 2,
+          "group": 43.24,
+          "bar": 20.5,
+          "gap": 2.23
+        },
+        {
+          "series": 3,
+          "group": 28.37,
+          "bar": 8.84,
+          "gap": 0.92
+        }
+      ],
+      "ribbon_inner": 0.6
+    },
+    "gradient_legend": {
+      "note": "A column chart (Total by Region) whose data colours follow a gradient on Total (#DEEFFF to #0B5394), legend not set: under the plot the lowest and the highest Total, a bar of the gradient between them (\"0,07M ▭ 0,3M\"); the bar's size and the text's were not measured.",
+      "position": "bottom",
+      "texts": ["0,07M", "0,3M"]
+    },
+    "small_multiples": {
+      "note": "Small multiples of a column, a line and a bar chart (Total by Region per Category): one value axis shared by the panels, drawn once beside them, the panels parted by rules and their category labels rotated; widths and colours of the rules and the labels' angle were not measured.",
+      "shared_value_axis": true,
+      "value_labels_once": true,
+      "rules_between_panels": true,
+      "category_labels_rotated": true
+    },
+    "ribbon": {
+      "note": "A ribbon chart (Total by Region and Category, styles not set): a value axis at the left with its labels and horizontal gridlines, as a column chart's.",
+      "value_axis": true,
+      "gridlines": true
+    },
+    "donut": {
+      "note": "The donut's hole 80 % of its radius (64.96 / 81.20 and 67.37 / 84.22 in the path data); the total of its values in the hole, in the labels' units, Segoe UI Semibold, the theme's foreground, centred; slices parted by 2 px white strokes.",
+      "inner_radius_ratio": 0.8,
+      "total_text": "910K",
+      "total_px": 28,
+      "total_weight": 600,
+      "total_color": "#242424"
+    },
+    "legends": {
+      "note": "A pie's and a donut's legend at the right (the base theme's position): a column of items, 14 px #616161 text, 26 px apart, centred on the plot's height, its widest label 10.6 px before the visual's content edge. A column chart's legend at the left or the right: a column of 12 px items 24 px apart, starting where a top legend's row is, 5 px dots, text 12.5 px after the column's start; the plot 10.3 px after a left legend's widest label, a right legend's widest label 10.7 px before the content edge. A treemap's legend under the tiles in one row of 14 px items, in the tiles' order.",
+      "pie": {
+        "position": "right",
+        "layout": "column",
+        "centred": true,
+        "text_px": 14,
+        "pitch": 26,
+        "color": "#616161"
+      },
+      "chart": {
+        "layout": "column",
+        "centred": false,
+        "text_px": 12,
+        "pitch": 24,
+        "dot_px": 10,
+        "text_after": 12.5,
+        "plot_gap": 10.3,
+        "edge_gap": 10.7
+      },
+      "treemap": {
+        "position": "bottom",
+        "layout": "row",
+        "text_px": 14
+      }
+    },
+    "kpi": {
+      "note": "A KPI that meets its goal: the value 28 px Segoe UI Semibold in the theme's good colour, the goal (\"Objectif: 74 356\") and the distance (\"(+5,26 %)\") 16.8 px regular in the foreground, their centre 23 px under the value's.",
+      "value_px": 28,
+      "value_weight": 600,
+      "goal_px": 16.8,
+      "goal_weight": 400,
+      "goal_color": "#242424",
+      "goal_dy": 23
+    },
+    "gauge": {
+      "note": "Two gauges (\"Margin %\" with its ends \"0,0%\" and \"100,0%\"; \"Total and Goal\" with \"0M\", \"2M\" and the target \"865K\"): the ends and the target 16.8 px Segoe UI regular in #616161; the callout (\"38,0%\", \"910K\") in the light StandardFont face, #616161, sized by the hole (58 px and 52.2 px for the Margin gauge in two captures of different sizes, 46 px for the other). BIcraft draws the light Segoe UI face at its own hole size.",
+      "label_px": 16.8,
+      "label_weight": 400,
+      "label_color": "#616161",
+      "callout_weight": 300,
+      "callout_color": "#616161"
+    },
+    "treemap": {
+      "note": "Tile labels 14 px regular in the background colour; with details, the tiles coloured by their group (the legend lists the groups) and each detail's name 12.67 px at its tile's bottom left.",
+      "label_px": 14,
+      "label_weight": 400,
+      "detail_px": 12.67,
+      "details_coloured_by": "group"
+    },
+    "matrix": {
+      "note": "A matrix: the column headers regular 14 px (the row total's header bold), rows without banding, the totals bold, the row headers' + boxes beside collapsed members, a rule under the header and one after the row headers.",
+      "header_weight": 400,
+      "banded": false,
+      "expand_icons": true
+    },
+    "range_slicer": {
+      "note": "A 300 px \"between\" slicer: round handles 24 px across, white with a 2 px #242424 outline, centred 23.5 px from the slicer's left and 15.7 px from its right, joined by a 3.5 px #242424 track.",
+      "handle_px": 24,
+      "handle_outline_px": 2,
+      "handle_fill": "#FFFFFF",
+      "handle_outline": "#242424",
+      "track_px": 3.5,
+      "start": 23.5,
+      "end": 15.7
+    },
+    "divider": {
+      "note": "A title's divider: 1 px, #848484 at full coverage, across the whole visual inside its 1 px border.",
+      "px": 1,
+      "color": "#848484",
+      "full_width": true
+    },
+    "axes": {
+      "note": "A log value axis from 1,000 to 30,000 ends at 30,000 (its ticks 1K and 10K; columns past it reach the plot's top); a value axis turned off draws no gridlines.",
+      "log_min": 1000,
+      "log_max": 30000,
+      "log_ticks": [
+        1000,
+        10000
+      ],
+      "y_off_gridlines": false
+    },
+    "pie_labels": {
+      "note": "Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-17: 73 pies and donuts of our own read again on ten synthetic pages (generated for this reading, not committed): the 23 pies of the 2026-12-16 reading (lot 2026-12-16) and the 34 of the day's first reading (lot 2026-12-17a) made again, and 16 more (lot 2026-12-17b: 50/50 and near ties, small slices to the right, left and top, 8 to 16 even slices, long category names, category-only labels), labels outside, read with tools/render-oracle capture.mjs and a reader of the label texts, leader polylines, slice paths and the plot's own box. Sizes in page pixels. Every leader runs straight along its angle from 1.025 to 1.125 radii, then 12 px across, the text 4 px after it, its lines 17.33 px apart and centred on the leader's end; the angle is always the slice's middle or a quarter or three quarters along it (the bent leaders seen in the first reading of 2026-12-17 came from reading the slices in the wrong order). A label that does not fit wraps after the value (or the category), is cut with an ellipsis (a percentage inside its parentheses), or is left out. Per case: the visual's size, the pie's centre and radius, the box its labels stay in (the plot's box as drawn), and per slice in drawing order (by category) its share, label parts, where along its slice the label went and its lines, or no place when it was left out. docs/render.md \"Pie and donut labels\".",
+      "font_px": 12.67,
+      "font_weight": 400,
+      "color": "#616161",
+      "line_px": 17.33,
+      "leader": {"from": 1.025, "bend": 1.125, "across": 12.0, "gap": 4.0},
+      "along": [0.5, 0.75, 0.25],
+      "percent": "up to two decimals, trailing zeros dropped: (15,1%), (45,2%)",
+      "cases": [
+        {"id": "C01", "lot": "2026-12-16", "key": "Pie, Total by Region", "width": 400, "height": 330, "legend": true, "donut": false, "cx": 165.73, "cy": 193.9, "r": 83.75, "left": 16.23, "right": 315.23, "top": 75.57, "bottom": 312.24, "slices": [
+          {"name": "Central", "share": 0.0716, "l1": "65K", "l2": "(7,16%)", "along": 0.5, "lines": ["65K (7,16%)"]},
+          {"name": "East", "share": 0.199547, "l1": "182K", "l2": "(19,95%)", "along": 0.25, "lines": ["182K (19…)"]},
+          {"name": "North", "share": 0.329209, "l1": "300K", "l2": "(32,92%)", "along": 0.75, "lines": ["300K (32,92%)"]},
+          {"name": "South", "share": 0.265147, "l1": "241K", "l2": "(26,51%)", "along": 0.25, "lines": ["242K", "(26,51%)"]},
+          {"name": "West", "share": 0.134497, "l1": "122K", "l2": "(13,45%)", "along": 0.75, "lines": ["123K (13,45%)"]}
+        ]},
+        {"id": "C02", "lot": "2026-12-16", "key": "Donut, Total by Category", "width": 400, "height": 330, "legend": true, "donut": true, "cx": 152.07, "cy": 193.9, "r": 80.8, "left": 16.07, "right": 288.07, "top": 75.57, "bottom": 312.24, "slices": [
+          {"name": "Accessories", "share": 0.452028, "l1": "411K", "l2": "(45,2%)", "along": 0.25, "lines": ["411K", "(45,2%)"]},
+          {"name": "Bikes", "share": 0.214639, "l1": "195K", "l2": "(21,46%)", "along": 0.25, "lines": ["195K (21,46%)"]},
+          {"name": "Clothing", "share": 0.333333, "l1": "303K", "l2": "(33,33%)", "along": 0.75, "lines": ["303K", "(33,33%)"]}
+        ]},
+        {"id": "C03", "lot": "2026-12-16", "key": "Pie with labels, Total by Category", "width": 400, "height": 330, "legend": true, "donut": false, "cx": 151.91, "cy": 193.9, "r": 80.8, "left": 15.91, "right": 287.91, "top": 75.57, "bottom": 312.24, "slices": [
+          {"name": "Accessories", "share": 0.452028, "l1": "411K", "l2": "(45,2%)", "along": 0.25, "lines": ["411K", "(45,2%)"]},
+          {"name": "Bikes", "share": 0.214639, "l1": "195K", "l2": "(21,46%)", "along": 0.25, "lines": ["195K (21,46%)"]},
+          {"name": "Clothing", "share": 0.333333, "l1": "303K", "l2": "(33,33%)", "along": 0.75, "lines": ["303K", "(33,33%)"]}
+        ]},
+        {"id": "C04", "lot": "2026-12-16", "key": "Donut with legend at the right, Total by Region", "width": 400, "height": 330, "legend": true, "donut": true, "cx": 165.73, "cy": 193.57, "r": 83.75, "left": 16.23, "right": 315.23, "top": 75.24, "bottom": 311.91, "slices": [
+          {"name": "Central", "share": 0.0716, "l1": "65K", "l2": "(7,16%)", "along": 0.5, "lines": ["65K (7,16%)"]},
+          {"name": "East", "share": 0.199547, "l1": "182K", "l2": "(19,95%)", "along": 0.25, "lines": ["182K (19…)"]},
+          {"name": "North", "share": 0.329209, "l1": "300K", "l2": "(32,92%)", "along": 0.75, "lines": ["300K (32,92%)"]},
+          {"name": "South", "share": 0.265147, "l1": "241K", "l2": "(26,51%)", "along": 0.25, "lines": ["242K", "(26,51%)"]},
+          {"name": "West", "share": 0.134497, "l1": "122K", "l2": "(13,45%)", "along": 0.75, "lines": ["123K (13,45%)"]}
+        ]},
+        {"id": "C05", "lot": "2026-12-16", "key": "Pie 3 slices 220", "width": 220, "height": 200, "legend": true, "donut": false, "cx": 81.07, "cy": 128.57, "r": 37.27, "left": 16.07, "right": 146.07, "top": 75.24, "bottom": 181.91, "slices": [
+          {"name": "Birch", "share": 0.250679, "l1": "25K", "l2": "(25,07%)"},
+          {"name": "Maple", "share": 0.053669, "l1": "5K", "l2": "(5,37%)"},
+          {"name": "Oak", "share": 0.695652, "l1": "70K", "l2": "(69,57%)", "along": 0.25, "lines": ["70K (…)"]}
+        ]},
+        {"id": "C06", "lot": "2026-12-16", "key": "Pie 5 slices 400", "width": 400, "height": 330, "legend": true, "donut": false, "cx": 168.31, "cy": 193.57, "r": 84.03, "left": 17.31, "right": 319.31, "top": 75.24, "bottom": 311.91, "slices": [
+          {"name": "Birch", "share": 0.296644, "l1": "30K", "l2": "(29,66%)", "along": 0.25, "lines": ["30K", "(29,66%)"]},
+          {"name": "Cedar", "share": 0.055705, "l1": "6K", "l2": "(5,57%)", "along": 0.75, "lines": ["6K", "(5,57%)"]},
+          {"name": "Maple", "share": 0.151007, "l1": "15K", "l2": "(15,1%)", "along": 0.5, "lines": ["15K (15,1%)"]},
+          {"name": "Oak", "share": 0.393288, "l1": "40K", "l2": "(39,33%)", "along": 0.25, "lines": ["40K", "(39,33%)"]},
+          {"name": "Willow", "share": 0.103356, "l1": "11K", "l2": "(10,34%)", "along": 0.5, "lines": ["11K (10,34%)"]}
+        ]},
+        {"id": "C07", "lot": "2026-12-16", "key": "Donut 8 slices 620", "width": 620, "height": 330, "legend": true, "donut": true, "cx": 277.24, "cy": 194.84, "r": 91.87, "left": 16.23, "right": 538.23, "top": 76.51, "bottom": 313.18, "slices": [
+          {"name": "Ash", "share": 0.029505, "l1": "3K", "l2": "(2,95%)", "along": 0.5, "lines": ["3K (2,95%)"]},
+          {"name": "Birch", "share": 0.193211, "l1": "20K", "l2": "(19,32%)", "along": 0.5, "lines": ["20K (19,32%)"]},
+          {"name": "Cedar", "share": 0.101828, "l1": "11K", "l2": "(10,18%)", "along": 0.5, "lines": ["11K (10,18%)"]},
+          {"name": "Elm", "share": 0.047259, "l1": "5K", "l2": "(4,73%)", "along": 0.5, "lines": ["5K (4,73%)"]},
+          {"name": "Maple", "share": 0.146867, "l1": "15K", "l2": "(14,69%)", "along": 0.5, "lines": ["15K (14,69%)"]},
+          {"name": "Oak", "share": 0.287205, "l1": "30K", "l2": "(28,72%)", "along": 0.5, "lines": ["30K (28,72%)"]},
+          {"name": "Pine", "share": 0.074544, "l1": "8K", "l2": "(7,45%)", "along": 0.5, "lines": ["8K (7,45%)"]},
+          {"name": "Willow", "share": 0.119582, "l1": "13K", "l2": "(11,96%)", "along": 0.5, "lines": ["12K (11,96%)"]}
+        ]},
+        {"id": "C08", "lot": "2026-12-16", "key": "Pie 10 slices 900", "width": 900, "height": 360, "legend": true, "donut": false, "cx": 417.23, "cy": 207.9, "r": 105.63, "left": 16.23, "right": 818.23, "top": 73.57, "bottom": 342.24, "slices": [
+          {"name": "Ash", "share": 0.047389, "l1": "5K", "l2": "(4,74%)", "along": 0.5, "lines": ["5K (4,74%)"]},
+          {"name": "Birch", "share": 0.188534, "l1": "20K", "l2": "(18,85%)", "along": 0.5, "lines": ["20K (18,85%)"]},
+          {"name": "Cedar", "share": 0.080764, "l1": "9K", "l2": "(8,08%)", "along": 0.5, "lines": ["9K (8,08%)"]},
+          {"name": "Elm", "share": 0.055415, "l1": "6K", "l2": "(5,54%)", "along": 0.5, "lines": ["6K (5,54%)"]},
+          {"name": "Fir", "share": 0.039364, "l1": "4K", "l2": "(3,94%)", "along": 0.5, "lines": ["4K (3,94%)"]},
+          {"name": "Maple", "share": 0.115414, "l1": "12K", "l2": "(11,54%)", "along": 0.5, "lines": ["12K (11,54%)"]},
+          {"name": "Oak", "share": 0.280253, "l1": "30K", "l2": "(28,03%)", "along": 0.5, "lines": ["30K (28,03%)"]},
+          {"name": "Pine", "share": 0.06344, "l1": "7K", "l2": "(6,34%)", "along": 0.5, "lines": ["7K (6,34%)"]},
+          {"name": "Willow", "share": 0.098089, "l1": "11K", "l2": "(9,81%)", "along": 0.5, "lines": ["11K (9,81%)"]},
+          {"name": "Yew", "share": 0.031339, "l1": "3K", "l2": "(3,13%)"}
+        ]},
+        {"id": "C09", "lot": "2026-12-16", "key": "Donut 4 slices 350", "width": 350, "height": 360, "legend": true, "donut": true, "cx": 142.81, "cy": 207.9, "r": 78.08, "left": 16.81, "right": 268.81, "top": 73.57, "bottom": 342.24, "slices": [
+          {"name": "Birch", "share": 0.347973, "l1": "35K", "l2": "(34,8%)", "along": 0.25, "lines": ["35K", "(34,8%)"]},
+          {"name": "Maple", "share": 0.201351, "l1": "20K", "l2": "(20,14%)", "along": 0.75, "lines": ["20K (20,14%)"]},
+          {"name": "Oak", "share": 0.395946, "l1": "40K", "l2": "(39,59%)", "along": 0.25, "lines": ["40K", "(39,…)"]},
+          {"name": "Willow", "share": 0.05473, "l1": "6K", "l2": "(5,47%)", "along": 0.5, "lines": ["6K (5,47%)"]}
+        ]},
+        {"id": "C10", "lot": "2026-12-16", "key": "Pie 5 outside all detail", "width": 400, "height": 330, "legend": false, "donut": false, "cx": 199.23, "cy": 192.87, "r": 88.83, "left": 16.23, "right": 382.23, "top": 73.54, "bottom": 312.21, "slices": [
+          {"name": "Birch", "share": 0.296644, "l1": "Birch", "l2": "30K (29,66%)", "along": 0.25, "lines": ["Birch", "30K (29,66%)"]},
+          {"name": "Cedar", "share": 0.055705, "l1": "Cedar", "l2": "6K (5,57%)", "along": 0.75, "lines": ["Cedar", "6K (5,5…)"]},
+          {"name": "Maple", "share": 0.151007, "l1": "Maple", "l2": "15K (15,1%)", "along": 0.75, "lines": ["Maple 15K (15,1%)"]},
+          {"name": "Oak", "share": 0.393288, "l1": "Oak", "l2": "40K (39,33%)", "along": 0.25, "lines": ["Oak", "40K (39,33%)"]},
+          {"name": "Willow", "share": 0.103356, "l1": "Willow", "l2": "11K (10,34%)", "along": 0.5, "lines": ["Willow", "11K (10,34%)"]}
+        ]},
+        {"id": "C12", "lot": "2026-12-16", "key": "Pie 6 prefer outside 900", "width": 970, "height": 330, "legend": false, "donut": false, "cx": 484.24, "cy": 192.55, "r": 94.36, "left": 16.23, "right": 952.23, "top": 73.21, "bottom": 311.88, "slices": [
+          {"name": "Birch", "share": 0.19707, "l1": "Birch", "l2": "20K (19,71%)", "along": 0.5, "lines": ["20K (19,71%)"]},
+          {"name": "Cedar", "share": 0.035819, "l1": "Cedar", "l2": "4K (3,58%)", "along": 0.5, "lines": ["4K (3,58%)"]},
+          {"name": "Maple", "share": 0.1498, "l1": "Maple", "l2": "15K (14,98%)", "along": 0.5, "lines": ["15K (14,98%)"]},
+          {"name": "Oak", "share": 0.487349, "l1": "Oak", "l2": "50K (48,73%)", "along": 0.5, "lines": ["50K (48,73%)"]},
+          {"name": "Pine", "share": 0.027431, "l1": "Pine", "l2": "3K (2,74%)", "along": 0.5, "lines": ["3K (2,74%)"]},
+          {"name": "Willow", "share": 0.10253, "l1": "Willow", "l2": "11K (10,25%)", "along": 0.5, "lines": ["11K (10,25%)"]}
+        ]},
+        {"id": "C13", "lot": "2026-12-16", "key": "Pie 5 width 200", "width": 200, "height": 300, "legend": true, "donut": false, "cx": 74.98, "cy": 177.54, "r": 31.12, "left": 16.98, "right": 132.98, "top": 73.21, "bottom": 281.88, "slices": [
+          {"name": "Birch", "share": 0.296644, "l1": "30K", "l2": "(29,66%)", "along": 0.25, "lines": ["30K", "(2…)"]},
+          {"name": "Cedar", "share": 0.055705, "l1": "6K", "l2": "(5,57%)"},
+          {"name": "Maple", "share": 0.151007, "l1": "15K", "l2": "(15,1%)"},
+          {"name": "Oak", "share": 0.393288, "l1": "40K", "l2": "(39,33%)", "along": 0.25, "lines": ["40K", "(…)"]},
+          {"name": "Willow", "share": 0.103356, "l1": "11K", "l2": "(10,34%)", "along": 0.75, "lines": ["11K", "(10,…)"]}
+        ]},
+        {"id": "C14", "lot": "2026-12-16", "key": "Pie 5 width 300", "width": 300, "height": 300, "legend": true, "donut": false, "cx": 117.23, "cy": 177.9, "r": 63.59, "left": 16.23, "right": 218.23, "top": 73.57, "bottom": 282.24, "slices": [
+          {"name": "Birch", "share": 0.296644, "l1": "30K", "l2": "(29,66%)", "along": 0.25, "lines": ["30K", "(29,66%)"]},
+          {"name": "Cedar", "share": 0.055705, "l1": "6K", "l2": "(5,57%)", "along": 0.75, "lines": ["6K", "(5…)"]},
+          {"name": "Maple", "share": 0.151007, "l1": "15K", "l2": "(15,1%)", "along": 0.75, "lines": ["15K", "(15,1%)"]},
+          {"name": "Oak", "share": 0.393288, "l1": "40K", "l2": "(39,33%)", "along": 0.25, "lines": ["40K", "(39,3…)"]},
+          {"name": "Willow", "share": 0.103356, "l1": "11K", "l2": "(10,34%)", "along": 0.75, "lines": ["11K", "(10,34%)"]}
+        ]},
+        {"id": "C15", "lot": "2026-12-16", "key": "Pie 5 width 500", "width": 500, "height": 300, "legend": true, "donut": false, "cx": 218.2, "cy": 177.9, "r": 80.15, "left": 17.2, "right": 419.2, "top": 73.57, "bottom": 282.24, "slices": [
+          {"name": "Birch", "share": 0.296644, "l1": "30K", "l2": "(29,66%)", "along": 0.5, "lines": ["30K (29,66%)"]},
+          {"name": "Cedar", "share": 0.055705, "l1": "6K", "l2": "(5,57%)", "along": 0.5, "lines": ["6K (5,57%)"]},
+          {"name": "Maple", "share": 0.151007, "l1": "15K", "l2": "(15,1%)", "along": 0.5, "lines": ["15K (15,1%)"]},
+          {"name": "Oak", "share": 0.393288, "l1": "40K", "l2": "(39,33%)", "along": 0.25, "lines": ["40K (39,33%)"]},
+          {"name": "Willow", "share": 0.103356, "l1": "11K", "l2": "(10,34%)", "along": 0.5, "lines": ["11K (10,34%)"]}
+        ]},
+        {"id": "C16", "lot": "2026-12-16", "key": "Donut 6 width 230", "width": 230, "height": 300, "legend": true, "donut": true, "cx": 84.41, "cy": 177.9, "r": 37.38, "left": 15.91, "right": 152.91, "top": 73.57, "bottom": 282.24, "slices": [
+          {"name": "Birch", "share": 0.19707, "l1": "20K", "l2": "(19,71%)", "along": 0.25, "lines": ["20K", "(19,…)"]},
+          {"name": "Cedar", "share": 0.035819, "l1": "4K", "l2": "(3,58%)"},
+          {"name": "Maple", "share": 0.1498, "l1": "15K", "l2": "(14,98%)", "along": 0.75, "lines": ["1…", "(…)"]},
+          {"name": "Oak", "share": 0.487349, "l1": "50K", "l2": "(48,73%)", "along": 0.25, "lines": ["50K", "(48,73%)"]},
+          {"name": "Pine", "share": 0.027431, "l1": "3K", "l2": "(2,74%)", "along": 0.75, "lines": ["3K", "(2…)"]},
+          {"name": "Willow", "share": 0.10253, "l1": "11K", "l2": "(10,25%)"}
+        ]},
+        {"id": "C17", "lot": "2026-12-16", "key": "Pie 6 width 700", "width": 700, "height": 380, "legend": true, "donut": false, "cx": 317.24, "cy": 218.87, "r": 111.62, "left": 16.23, "right": 618.23, "top": 74.54, "bottom": 363.21, "slices": [
+          {"name": "Birch", "share": 0.19707, "l1": "20K", "l2": "(19,71%)", "along": 0.5, "lines": ["20K (19,71%)"]},
+          {"name": "Cedar", "share": 0.035819, "l1": "4K", "l2": "(3,58%)", "along": 0.5, "lines": ["4K (3,58%)"]},
+          {"name": "Maple", "share": 0.1498, "l1": "15K", "l2": "(14,98%)", "along": 0.5, "lines": ["15K (14,98%)"]},
+          {"name": "Oak", "share": 0.487349, "l1": "50K", "l2": "(48,73%)", "along": 0.5, "lines": ["50K (48,73%)"]},
+          {"name": "Pine", "share": 0.027431, "l1": "3K", "l2": "(2,74%)", "along": 0.5, "lines": ["3K (2,74%)"]},
+          {"name": "Willow", "share": 0.10253, "l1": "11K", "l2": "(10,25%)", "along": 0.5, "lines": ["11K (10,25%)"]}
+        ]},
+        {"id": "C18", "lot": "2026-12-16", "key": "Donut 3 width 540", "width": 540, "height": 380, "legend": true, "donut": true, "cx": 237.88, "cy": 218.88, "r": 107.51, "left": 15.88, "right": 459.88, "top": 74.54, "bottom": 363.21, "slices": [
+          {"name": "Birch", "share": 0.250679, "l1": "25K", "l2": "(25,07%)", "along": 0.5, "lines": ["25K (25,07%)"]},
+          {"name": "Maple", "share": 0.053669, "l1": "5K", "l2": "(5,37%)", "along": 0.5, "lines": ["5K", "(5,37%)"]},
+          {"name": "Oak", "share": 0.695652, "l1": "70K", "l2": "(69,57%)", "along": 0.5, "lines": ["70K (69,57%)"]}
+        ]},
+        {"id": "C19", "lot": "2026-12-16", "key": "Pie 5 height 200", "width": 400, "height": 200, "legend": true, "donut": false, "cx": 167.23, "cy": 127.98, "r": 42.63, "left": 16.23, "right": 318.23, "top": 73.64, "bottom": 182.31, "slices": [
+          {"name": "Birch", "share": 0.296644, "l1": "30K", "l2": "(29,66%)", "along": 0.25, "lines": ["30K (29,66%)"]},
+          {"name": "Cedar", "share": 0.055705, "l1": "6K", "l2": "(5,57%)", "along": 0.5, "lines": ["6K (5,57%)"]},
+          {"name": "Maple", "share": 0.151007, "l1": "15K", "l2": "(15,1%)", "along": 0.5, "lines": ["15K (15,1%)"]},
+          {"name": "Oak", "share": 0.393288, "l1": "40K", "l2": "(39,33%)", "along": 0.25, "lines": ["40K (39,33%)"]},
+          {"name": "Willow", "share": 0.103356, "l1": "11K", "l2": "(10,34%)", "along": 0.5, "lines": ["11K (10,34%)"]}
+        ]},
+        {"id": "C20", "lot": "2026-12-16", "key": "Pie 5 height 260", "width": 400, "height": 260, "legend": true, "donut": false, "cx": 167.07, "cy": 157.98, "r": 64.28, "left": 16.07, "right": 318.07, "top": 73.64, "bottom": 242.31, "slices": [
+          {"name": "Birch", "share": 0.296644, "l1": "30K", "l2": "(29,66%)", "along": 0.25, "lines": ["30K", "(29,66%)"]},
+          {"name": "Cedar", "share": 0.055705, "l1": "6K", "l2": "(5,57%)", "along": 0.75, "lines": ["6K", "(5,57%)"]},
+          {"name": "Maple", "share": 0.151007, "l1": "15K", "l2": "(15,1%)", "along": 0.5, "lines": ["15K (15,1%)"]},
+          {"name": "Oak", "share": 0.393288, "l1": "40K", "l2": "(39,33%)", "along": 0.25, "lines": ["40K", "(39,33%)"]},
+          {"name": "Willow", "share": 0.103356, "l1": "11K", "l2": "(10,34%)", "along": 0.5, "lines": ["11K (10,34%)"]}
+        ]},
+        {"id": "C21", "lot": "2026-12-16", "key": "Pie 5 legend off", "width": 400, "height": 330, "legend": false, "donut": false, "cx": 198.91, "cy": 192.98, "r": 88.83, "left": 15.91, "right": 381.91, "top": 73.64, "bottom": 312.31, "slices": [
+          {"name": "Birch", "share": 0.296644, "l1": "30K", "l2": "(29,66%)", "along": 0.25, "lines": ["30K (29,66%)"]},
+          {"name": "Cedar", "share": 0.055705, "l1": "6K", "l2": "(5,57%)", "along": 0.75, "lines": ["6K", "(5,57%)"]},
+          {"name": "Maple", "share": 0.151007, "l1": "15K", "l2": "(15,1%)", "along": 0.5, "lines": ["15K (15,1%)"]},
+          {"name": "Oak", "share": 0.393288, "l1": "40K", "l2": "(39,33%)", "along": 0.25, "lines": ["40K (39,33%)"]},
+          {"name": "Willow", "share": 0.103356, "l1": "11K", "l2": "(10,34%)", "along": 0.5, "lines": ["11K (10,34%)"]}
+        ]},
+        {"id": "C22", "lot": "2026-12-16", "key": "Pie 10 tall 250", "width": 250, "height": 430, "legend": false, "donut": false, "cx": 124.23, "cy": 242.9, "r": 58.68, "left": 16.23, "right": 232.23, "top": 73.57, "bottom": 412.24, "slices": [
+          {"name": "Ash", "share": 0.047389, "l1": "5K", "l2": "(4,74%)", "along": 0.25, "lines": ["5K", "(4,74%)"]},
+          {"name": "Birch", "share": 0.188534, "l1": "20K", "l2": "(18,85%)", "along": 0.5, "lines": ["20K", "(18,8…)"]},
+          {"name": "Cedar", "share": 0.080764, "l1": "9K", "l2": "(8,08%)", "along": 0.75, "lines": ["9K", "(8,…)"]},
+          {"name": "Elm", "share": 0.055415, "l1": "6K", "l2": "(5,54%)"},
+          {"name": "Fir", "share": 0.039364, "l1": "4K", "l2": "(3,94%)", "along": 0.75, "lines": ["4K", "(3,94%)"]},
+          {"name": "Maple", "share": 0.115414, "l1": "12K", "l2": "(11,54%)"},
+          {"name": "Oak", "share": 0.280253, "l1": "30K", "l2": "(28,03%)", "along": 0.25, "lines": ["30K", "(28,03%)"]},
+          {"name": "Pine", "share": 0.06344, "l1": "7K", "l2": "(6,34%)", "along": 0.75, "lines": ["7K", "(6,3…)"]},
+          {"name": "Willow", "share": 0.098089, "l1": "11K", "l2": "(9,81%)"},
+          {"name": "Yew", "share": 0.031339, "l1": "3K", "l2": "(3,13%)", "along": 0.5, "lines": ["3K", "(3,13%)"]}
+        ]},
+        {"id": "C23", "lot": "2026-12-16", "key": "Pie 5 height 450", "width": 300, "height": 360, "legend": true, "donut": false, "cx": 117.17, "cy": 207.9, "r": 56.92, "left": 16.17, "right": 218.17, "top": 73.57, "bottom": 342.24, "slices": [
+          {"name": "Birch", "share": 0.296644, "l1": "30K", "l2": "(29,66%)", "along": 0.25, "lines": ["30K", "(29,66%)"]},
+          {"name": "Cedar", "share": 0.055705, "l1": "6K", "l2": "(5,57%)", "along": 0.75, "lines": ["6K", "(5,…)"]},
+          {"name": "Maple", "share": 0.151007, "l1": "15K", "l2": "(15,1%)", "along": 0.75, "lines": ["15K (15…)"]},
+          {"name": "Oak", "share": 0.393288, "l1": "40K", "l2": "(39,33%)", "along": 0.25, "lines": ["40K", "(39,3…)"]},
+          {"name": "Willow", "share": 0.103356, "l1": "11K", "l2": "(10,34%)", "along": 0.75, "lines": ["11K", "(10,34%)"]}
+        ]},
+        {"id": "C24", "lot": "2026-12-16", "key": "Donut 10 legend off 300", "width": 280, "height": 360, "legend": false, "donut": true, "cx": 140.14, "cy": 207.9, "r": 75.31, "left": 17.14, "right": 263.14, "top": 73.57, "bottom": 342.24, "slices": [
+          {"name": "Ash", "share": 0.047389, "l1": "5K", "l2": "(4,74%)", "along": 0.5, "lines": ["5K (4,74%)"]},
+          {"name": "Birch", "share": 0.188534, "l1": "20K", "l2": "(18,85%)", "along": 0.5, "lines": ["20K", "(18,8…)"]},
+          {"name": "Cedar", "share": 0.080764, "l1": "9K", "l2": "(8,08%)", "along": 0.75, "lines": ["9K", "(8…)"]},
+          {"name": "Elm", "share": 0.055415, "l1": "6K", "l2": "(5,54%)", "along": 0.75, "lines": ["6K (…)"]},
+          {"name": "Fir", "share": 0.039364, "l1": "4K", "l2": "(3,94%)"},
+          {"name": "Maple", "share": 0.115414, "l1": "12K", "l2": "(11,54%)", "along": 0.75, "lines": ["12K (11,54%)"]},
+          {"name": "Oak", "share": 0.280253, "l1": "30K", "l2": "(28,03%)", "along": 0.25, "lines": ["30K", "(28,03%)"]},
+          {"name": "Pine", "share": 0.06344, "l1": "7K", "l2": "(6,34%)", "along": 0.75, "lines": ["7K", "(6,3…)"]},
+          {"name": "Willow", "share": 0.098089, "l1": "11K", "l2": "(9,81%)", "along": 0.75, "lines": ["11K (9,8…)"]},
+          {"name": "Yew", "share": 0.031339, "l1": "3K", "l2": "(3,13%)"}
+        ]},
+        {"id": "C25", "lot": "2026-12-17a", "key": "Two 6, 300", "width": 300, "height": 340, "legend": false, "donut": false, "cx": 150.38, "cy": 197.9, "r": 82.23, "left": 17.38, "right": 283.38, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "A", "share": 0.06, "l1": "60K", "l2": "(6%)", "along": 0.5, "lines": ["60K (6%)"]},
+          {"name": "B", "share": 0.94, "l1": "940K", "l2": "(94%)", "along": 0.5, "lines": ["940K (94%)"]}
+        ]},
+        {"id": "C26", "lot": "2026-12-17a", "key": "Two 14, 300", "width": 300, "height": 340, "legend": false, "donut": false, "cx": 149.24, "cy": 198.04, "r": 82.23, "left": 16.23, "right": 282.23, "top": 73.71, "bottom": 322.38, "slices": [
+          {"name": "A", "share": 0.14, "l1": "140K", "l2": "(14%)", "along": 0.5, "lines": ["140K (14%)"]},
+          {"name": "B", "share": 0.86, "l1": "860K", "l2": "(86%)", "along": 0.5, "lines": ["860K (86%)"]}
+        ]},
+        {"id": "C27", "lot": "2026-12-17a", "key": "Two 24, 300", "width": 300, "height": 340, "legend": false, "donut": false, "cx": 150.2, "cy": 198.04, "r": 82.23, "left": 17.2, "right": 283.2, "top": 73.71, "bottom": 322.38, "slices": [
+          {"name": "A", "share": 0.24, "l1": "240K", "l2": "(24%)", "along": 0.25, "lines": ["240K (24%)"]},
+          {"name": "B", "share": 0.76, "l1": "760K", "l2": "(76%)", "along": 0.25, "lines": ["760K (76%)"]}
+        ]},
+        {"id": "C28", "lot": "2026-12-17a", "key": "Two 36, 300", "width": 300, "height": 340, "legend": false, "donut": false, "cx": 149.58, "cy": 198.04, "r": 82.23, "left": 16.58, "right": 282.58, "top": 73.71, "bottom": 322.38, "slices": [
+          {"name": "A", "share": 0.36, "l1": "360K", "l2": "(36%)", "along": 0.25, "lines": ["360K", "(36%)"]},
+          {"name": "B", "share": 0.64, "l1": "640K", "l2": "(64%)", "along": 0.25, "lines": ["640K (64%)"]}
+        ]},
+        {"id": "C29", "lot": "2026-12-17a", "key": "Two 50, 300", "width": 300, "height": 340, "legend": false, "donut": false, "cx": 148.95, "cy": 198.04, "r": 82.23, "left": 15.95, "right": 281.95, "top": 73.71, "bottom": 322.38, "slices": [
+          {"name": "A", "share": 0.5, "l1": "500K", "l2": "(50%)", "along": 0.75, "lines": ["500K", "(50%)"]},
+          {"name": "B", "share": 0.5, "l1": "500K", "l2": "(50%)", "along": 0.25, "lines": ["500K", "(50%)"]}
+        ]},
+        {"id": "C30", "lot": "2026-12-17a", "key": "Two 64, 300", "width": 300, "height": 340, "legend": false, "donut": false, "cx": 149.24, "cy": 198.88, "r": 82.23, "left": 16.23, "right": 282.23, "top": 74.54, "bottom": 323.21, "slices": [
+          {"name": "A", "share": 0.64, "l1": "640K", "l2": "(64%)", "along": 0.75, "lines": ["640K (64%)"]},
+          {"name": "B", "share": 0.36, "l1": "360K", "l2": "(36%)", "along": 0.75, "lines": ["360K", "(36%)"]}
+        ]},
+        {"id": "C31", "lot": "2026-12-17a", "key": "Two 76, 300", "width": 300, "height": 340, "legend": false, "donut": false, "cx": 150.2, "cy": 198.88, "r": 82.23, "left": 17.2, "right": 283.2, "top": 74.54, "bottom": 323.21, "slices": [
+          {"name": "A", "share": 0.76, "l1": "760K", "l2": "(76%)", "along": 0.75, "lines": ["760K (76%)"]},
+          {"name": "B", "share": 0.24, "l1": "240K", "l2": "(24%)", "along": 0.75, "lines": ["240K (24%)"]}
+        ]},
+        {"id": "C32", "lot": "2026-12-17a", "key": "Two 90, 300", "width": 300, "height": 340, "legend": false, "donut": false, "cx": 149.58, "cy": 198.88, "r": 82.23, "left": 16.58, "right": 282.58, "top": 74.54, "bottom": 323.21, "slices": [
+          {"name": "A", "share": 0.9, "l1": "900K", "l2": "(90%)", "along": 0.5, "lines": ["900K (90%)"]},
+          {"name": "B", "share": 0.1, "l1": "100K", "l2": "(10%)", "along": 0.5, "lines": ["100K (10%)"]}
+        ]},
+        {"id": "C33", "lot": "2026-12-17a", "key": "Two 6, 400", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 199.23, "cy": 197.9, "r": 91.78, "left": 16.23, "right": 382.23, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "A", "share": 0.06, "l1": "60K", "l2": "(6%)", "along": 0.5, "lines": ["60K (6%)"]},
+          {"name": "B", "share": 0.94, "l1": "940K", "l2": "(94%)", "along": 0.5, "lines": ["940K (94%)"]}
+        ]},
+        {"id": "C34", "lot": "2026-12-17a", "key": "Two 14, 400", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 199.07, "cy": 197.9, "r": 91.78, "left": 16.07, "right": 382.07, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "A", "share": 0.14, "l1": "140K", "l2": "(14%)", "along": 0.5, "lines": ["140K (14%)"]},
+          {"name": "B", "share": 0.86, "l1": "860K", "l2": "(86%)", "along": 0.5, "lines": ["860K (86%)"]}
+        ]},
+        {"id": "C35", "lot": "2026-12-17a", "key": "Two 24, 400", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 198.91, "cy": 197.9, "r": 91.78, "left": 15.91, "right": 381.91, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "A", "share": 0.24, "l1": "240K", "l2": "(24%)", "along": 0.5, "lines": ["240K (24%)"]},
+          {"name": "B", "share": 0.76, "l1": "760K", "l2": "(76%)", "along": 0.5, "lines": ["760K (76%)"]}
+        ]},
+        {"id": "C36", "lot": "2026-12-17a", "key": "Two 36, 400", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 199.23, "cy": 198.74, "r": 91.78, "left": 16.23, "right": 382.23, "top": 74.4, "bottom": 323.07, "slices": [
+          {"name": "A", "share": 0.36, "l1": "360K", "l2": "(36%)", "along": 0.5, "lines": ["360K (36%)"]},
+          {"name": "B", "share": 0.64, "l1": "640K", "l2": "(64%)", "along": 0.5, "lines": ["640K (64%)"]}
+        ]},
+        {"id": "C37", "lot": "2026-12-17a", "key": "Two 50, 400", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 199.08, "cy": 198.74, "r": 91.78, "left": 16.07, "right": 382.07, "top": 74.4, "bottom": 323.07, "slices": [
+          {"name": "A", "share": 0.5, "l1": "500K", "l2": "(50%)", "along": 0.75, "lines": ["500K (50%)"]},
+          {"name": "B", "share": 0.5, "l1": "500K", "l2": "(50%)", "along": 0.25, "lines": ["500K (50%)"]}
+        ]},
+        {"id": "C38", "lot": "2026-12-17a", "key": "Two 64, 400", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 198.91, "cy": 198.74, "r": 91.78, "left": 15.91, "right": 381.91, "top": 74.4, "bottom": 323.07, "slices": [
+          {"name": "A", "share": 0.64, "l1": "640K", "l2": "(64%)", "along": 0.5, "lines": ["640K (64%)"]},
+          {"name": "B", "share": 0.36, "l1": "360K", "l2": "(36%)", "along": 0.5, "lines": ["360K (36%)"]}
+        ]},
+        {"id": "C39", "lot": "2026-12-17a", "key": "Two 6, 250", "width": 250, "height": 340, "legend": false, "donut": false, "cx": 124.23, "cy": 197.98, "r": 64.47, "left": 16.23, "right": 232.23, "top": 73.64, "bottom": 322.31, "slices": [
+          {"name": "A", "share": 0.06, "l1": "60K", "l2": "(6%)", "along": 0.5, "lines": ["60K (6%)"]},
+          {"name": "B", "share": 0.94, "l1": "940K", "l2": "(94%)", "along": 0.5, "lines": ["940K (94%)"]}
+        ]},
+        {"id": "C40", "lot": "2026-12-17a", "key": "Two 14, 250", "width": 250, "height": 340, "legend": false, "donut": false, "cx": 124.17, "cy": 197.98, "r": 64.47, "left": 16.17, "right": 232.17, "top": 73.64, "bottom": 322.31, "slices": [
+          {"name": "A", "share": 0.14, "l1": "140K", "l2": "(14%)", "along": 0.25, "lines": ["140K (14%)"]},
+          {"name": "B", "share": 0.86, "l1": "860K", "l2": "(86%)", "along": 0.5, "lines": ["860K", "(86%)"]}
+        ]},
+        {"id": "C41", "lot": "2026-12-17a", "key": "Two 24, 250", "width": 250, "height": 340, "legend": false, "donut": false, "cx": 124.11, "cy": 197.98, "r": 64.47, "left": 16.11, "right": 232.11, "top": 73.64, "bottom": 322.31, "slices": [
+          {"name": "A", "share": 0.24, "l1": "240K", "l2": "(24%)", "along": 0.25, "lines": ["240K", "(24%)"]},
+          {"name": "B", "share": 0.76, "l1": "760K", "l2": "(76%)", "along": 0.25, "lines": ["760K", "(76%)"]}
+        ]},
+        {"id": "C42", "lot": "2026-12-17a", "key": "Two 36, 250", "width": 250, "height": 340, "legend": false, "donut": false, "cx": 124.05, "cy": 197.98, "r": 64.47, "left": 16.05, "right": 232.05, "top": 73.64, "bottom": 322.31, "slices": [
+          {"name": "A", "share": 0.36, "l1": "360K", "l2": "(36%)", "along": 0.25, "lines": ["360K", "(36%)"]},
+          {"name": "B", "share": 0.64, "l1": "640K", "l2": "(64%)", "along": 0.25, "lines": ["640K (64%)"]}
+        ]},
+        {"id": "C43", "lot": "2026-12-17a", "key": "Two 50, 250", "width": 250, "height": 340, "legend": false, "donut": false, "cx": 124.23, "cy": 197.91, "r": 64.47, "left": 16.23, "right": 232.23, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "A", "share": 0.5, "l1": "500K", "l2": "(50%)", "along": 0.75, "lines": ["500K", "(50%)"]},
+          {"name": "B", "share": 0.5, "l1": "500K", "l2": "(50%)", "along": 0.25, "lines": ["500K", "(50%)"]}
+        ]},
+        {"id": "C44", "lot": "2026-12-17a", "key": "Two 64, 250", "width": 250, "height": 340, "legend": false, "donut": false, "cx": 124.17, "cy": 197.91, "r": 64.47, "left": 16.17, "right": 232.17, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "A", "share": 0.64, "l1": "640K", "l2": "(64%)", "along": 0.75, "lines": ["640K (64%)"]},
+          {"name": "B", "share": 0.36, "l1": "360K", "l2": "(36%)", "along": 0.75, "lines": ["360K", "(36%)"]}
+        ]},
+        {"id": "C45", "lot": "2026-12-17a", "key": "Two 76, 250", "width": 250, "height": 340, "legend": false, "donut": false, "cx": 124.11, "cy": 197.91, "r": 64.47, "left": 16.11, "right": 232.11, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "A", "share": 0.76, "l1": "760K", "l2": "(76%)", "along": 0.75, "lines": ["760K", "(76%)"]},
+          {"name": "B", "share": 0.24, "l1": "240K", "l2": "(24%)", "along": 0.75, "lines": ["240K", "(24%)"]}
+        ]},
+        {"id": "C46", "lot": "2026-12-17a", "key": "Two 90, 250", "width": 250, "height": 340, "legend": false, "donut": false, "cx": 124.05, "cy": 197.91, "r": 64.47, "left": 16.05, "right": 232.05, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "A", "share": 0.9, "l1": "900K", "l2": "(90%)", "along": 0.5, "lines": ["900K", "(90%)"]},
+          {"name": "B", "share": 0.1, "l1": "100K", "l2": "(10%)", "along": 0.75, "lines": ["100K (10%)"]}
+        ]},
+        {"id": "C47", "lot": "2026-12-17a", "key": "Crowd O1, 400", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 199.23, "cy": 198.74, "r": 91.78, "left": 16.23, "right": 382.23, "top": 74.4, "bottom": 323.07, "slices": [
+          {"name": "S1", "share": 0.4, "l1": "400K", "l2": "(40%)", "along": 0.25, "lines": ["400K (40%)"]},
+          {"name": "S2", "share": 0.02, "l1": "20K", "l2": "(2%)", "along": 0.5, "lines": ["20K (2%)"]},
+          {"name": "S3", "share": 0.025, "l1": "25K", "l2": "(2,5%)"},
+          {"name": "S4", "share": 0.03, "l1": "30K", "l2": "(3%)"},
+          {"name": "S5", "share": 0.035, "l1": "35K", "l2": "(3,5%)", "along": 0.75, "lines": ["35K (3,5%)"]},
+          {"name": "S6", "share": 0.04, "l1": "40K", "l2": "(4%)"},
+          {"name": "S7", "share": 0.45, "l1": "450K", "l2": "(45%)", "along": 0.75, "lines": ["450K (45%)"]}
+        ]},
+        {"id": "C48", "lot": "2026-12-17a", "key": "Crowd O1r, 400", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 199.08, "cy": 198.74, "r": 91.78, "left": 16.07, "right": 382.07, "top": 74.4, "bottom": 323.07, "slices": [
+          {"name": "S1", "share": 0.4, "l1": "400K", "l2": "(40%)", "along": 0.25, "lines": ["400K (40%)"]},
+          {"name": "S2", "share": 0.04, "l1": "40K", "l2": "(4%)", "along": 0.5, "lines": ["40K (4%)"]},
+          {"name": "S3", "share": 0.035, "l1": "35K", "l2": "(3,5%)"},
+          {"name": "S4", "share": 0.03, "l1": "30K", "l2": "(3%)"},
+          {"name": "S5", "share": 0.025, "l1": "25K", "l2": "(2,5%)", "along": 0.5, "lines": ["25K (2,5%)"]},
+          {"name": "S6", "share": 0.02, "l1": "20K", "l2": "(2%)"},
+          {"name": "S7", "share": 0.45, "l1": "450K", "l2": "(45%)", "along": 0.75, "lines": ["450K (45%)"]}
+        ]},
+        {"id": "C49", "lot": "2026-12-17a", "key": "Crowd O2, 400", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 198.91, "cy": 198.74, "r": 91.78, "left": 15.91, "right": 381.91, "top": 74.4, "bottom": 323.07, "slices": [
+          {"name": "S1", "share": 0.02, "l1": "20K", "l2": "(2%)", "along": 0.5, "lines": ["20K (2%)"]},
+          {"name": "S2", "share": 0.025, "l1": "25K", "l2": "(2,5%)"},
+          {"name": "S3", "share": 0.03, "l1": "30K", "l2": "(3%)"},
+          {"name": "S4", "share": 0.035, "l1": "35K", "l2": "(3,5%)", "along": 0.5, "lines": ["35K (3,5%)"]},
+          {"name": "S5", "share": 0.04, "l1": "40K", "l2": "(4%)", "along": 0.75, "lines": ["40K (4%)"]},
+          {"name": "S6", "share": 0.4, "l1": "400K", "l2": "(40%)", "along": 0.5, "lines": ["400K (40%)"]},
+          {"name": "S7", "share": 0.45, "l1": "450K", "l2": "(45%)", "along": 0.75, "lines": ["450K (45%)"]}
+        ]},
+        {"id": "C50", "lot": "2026-12-17a", "key": "Crowd O2r, 400", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 199.23, "cy": 197.98, "r": 91.78, "left": 16.23, "right": 382.23, "top": 73.64, "bottom": 322.31, "slices": [
+          {"name": "S1", "share": 0.04, "l1": "40K", "l2": "(4%)", "along": 0.5, "lines": ["40K (4%)"]},
+          {"name": "S2", "share": 0.035, "l1": "35K", "l2": "(3,5%)"},
+          {"name": "S3", "share": 0.03, "l1": "30K", "l2": "(3%)", "along": 0.75, "lines": ["30K (3%)"]},
+          {"name": "S4", "share": 0.025, "l1": "25K", "l2": "(2,5%)"},
+          {"name": "S5", "share": 0.02, "l1": "20K", "l2": "(2%)", "along": 0.5, "lines": ["20K (2%)"]},
+          {"name": "S6", "share": 0.4, "l1": "400K", "l2": "(40%)", "along": 0.5, "lines": ["400K (40%)"]},
+          {"name": "S7", "share": 0.45, "l1": "450K", "l2": "(45%)", "along": 0.75, "lines": ["450K (45%)"]}
+        ]},
+        {"id": "C51", "lot": "2026-12-17a", "key": "Crowd O3, 400", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 199.08, "cy": 197.98, "r": 91.78, "left": 16.07, "right": 382.07, "top": 73.64, "bottom": 322.31, "slices": [
+          {"name": "S1", "share": 0.45, "l1": "450K", "l2": "(45%)", "along": 0.25, "lines": ["450K (45%)"]},
+          {"name": "S2", "share": 0.4, "l1": "400K", "l2": "(40%)", "along": 0.5, "lines": ["400K (40%)"]},
+          {"name": "S3", "share": 0.02, "l1": "20K", "l2": "(2%)", "along": 0.5, "lines": ["20K (2%)"]},
+          {"name": "S4", "share": 0.025, "l1": "25K", "l2": "(2,5%)"},
+          {"name": "S5", "share": 0.03, "l1": "30K", "l2": "(3%)", "along": 0.5, "lines": ["30K (3%)"]},
+          {"name": "S6", "share": 0.035, "l1": "35K", "l2": "(3,5%)"},
+          {"name": "S7", "share": 0.04, "l1": "40K", "l2": "(4%)", "along": 0.5, "lines": ["40K", "(4%)"]}
+        ]},
+        {"id": "C52", "lot": "2026-12-17a", "key": "Crowd O4, 400", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 198.91, "cy": 197.98, "r": 91.78, "left": 15.91, "right": 381.91, "top": 73.64, "bottom": 322.31, "slices": [
+          {"name": "S1", "share": 0.02, "l1": "20K", "l2": "(2%)", "along": 0.5, "lines": ["20K (2%)"]},
+          {"name": "S2", "share": 0.4, "l1": "400K", "l2": "(40%)", "along": 0.25, "lines": ["400K (40%)"]},
+          {"name": "S3", "share": 0.025, "l1": "25K", "l2": "(2,5%)", "along": 0.5, "lines": ["25K (2,5%)"]},
+          {"name": "S4", "share": 0.03, "l1": "30K", "l2": "(3%)"},
+          {"name": "S5", "share": 0.45, "l1": "450K", "l2": "(45%)", "along": 0.25, "lines": ["450K (45%)"]},
+          {"name": "S6", "share": 0.035, "l1": "35K", "l2": "(3,5%)", "along": 0.5, "lines": ["35K (3,5%)"]},
+          {"name": "S7", "share": 0.04, "l1": "40K", "l2": "(4%)", "along": 0.75, "lines": ["40K", "(4%)"]}
+        ]},
+        {"id": "C53", "lot": "2026-12-17a", "key": "Crowd O1, 300", "width": 300, "height": 340, "legend": false, "donut": false, "cx": 149.23, "cy": 197.9, "r": 82.23, "left": 16.23, "right": 282.23, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "S1", "share": 0.4, "l1": "400K", "l2": "(40%)", "along": 0.25, "lines": ["400K", "(40%)"]},
+          {"name": "S2", "share": 0.02, "l1": "20K", "l2": "(2%)", "along": 0.5, "lines": ["20K (2%)"]},
+          {"name": "S3", "share": 0.025, "l1": "25K", "l2": "(2,5%)"},
+          {"name": "S4", "share": 0.03, "l1": "30K", "l2": "(3%)"},
+          {"name": "S5", "share": 0.035, "l1": "35K", "l2": "(3,5%)", "along": 0.75, "lines": ["35K (3,5%)"]},
+          {"name": "S6", "share": 0.04, "l1": "40K", "l2": "(4%)"},
+          {"name": "S7", "share": 0.45, "l1": "450K", "l2": "(45%)", "along": 0.75, "lines": ["450K", "(45%)"]}
+        ]},
+        {"id": "C54", "lot": "2026-12-17a", "key": "Crowd O1r, 300", "width": 300, "height": 340, "legend": false, "donut": false, "cx": 150.2, "cy": 197.9, "r": 82.23, "left": 17.2, "right": 283.2, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "S1", "share": 0.4, "l1": "400K", "l2": "(40%)", "along": 0.25, "lines": ["400K", "(40%)"]},
+          {"name": "S2", "share": 0.04, "l1": "40K", "l2": "(4%)", "along": 0.5, "lines": ["40K (4%)"]},
+          {"name": "S3", "share": 0.035, "l1": "35K", "l2": "(3,5%)"},
+          {"name": "S4", "share": 0.03, "l1": "30K", "l2": "(3%)"},
+          {"name": "S5", "share": 0.025, "l1": "25K", "l2": "(2,5%)", "along": 0.5, "lines": ["25K (2,5%)"]},
+          {"name": "S6", "share": 0.02, "l1": "20K", "l2": "(2%)"},
+          {"name": "S7", "share": 0.45, "l1": "450K", "l2": "(45%)", "along": 0.75, "lines": ["450K", "(45%)"]}
+        ]},
+        {"id": "C55", "lot": "2026-12-17a", "key": "Crowd O2, 300", "width": 300, "height": 340, "legend": false, "donut": false, "cx": 149.58, "cy": 197.9, "r": 82.23, "left": 16.58, "right": 282.58, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "S1", "share": 0.02, "l1": "20K", "l2": "(2%)", "along": 0.5, "lines": ["20K (2%)"]},
+          {"name": "S2", "share": 0.025, "l1": "25K", "l2": "(2,5%)"},
+          {"name": "S3", "share": 0.03, "l1": "30K", "l2": "(3%)"},
+          {"name": "S4", "share": 0.035, "l1": "35K", "l2": "(3,5%)", "along": 0.75, "lines": ["35K (3,…)"]},
+          {"name": "S5", "share": 0.04, "l1": "40K", "l2": "(4%)"},
+          {"name": "S6", "share": 0.4, "l1": "400K", "l2": "(40%)", "along": 0.75, "lines": ["400K (40%)"]},
+          {"name": "S7", "share": 0.45, "l1": "450K", "l2": "(45%)", "along": 0.75, "lines": ["450K", "(45%)"]}
+        ]},
+        {"id": "C56", "lot": "2026-12-17a", "key": "Crowd O2r, 300", "width": 300, "height": 340, "legend": false, "donut": false, "cx": 148.95, "cy": 197.9, "r": 82.23, "left": 15.95, "right": 281.95, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "S1", "share": 0.04, "l1": "40K", "l2": "(4%)", "along": 0.5, "lines": ["40K (4%)"]},
+          {"name": "S2", "share": 0.035, "l1": "35K", "l2": "(3,5%)"},
+          {"name": "S3", "share": 0.03, "l1": "30K", "l2": "(3%)"},
+          {"name": "S4", "share": 0.025, "l1": "25K", "l2": "(2,5%)", "along": 0.5, "lines": ["25K", "(2,5%)"]},
+          {"name": "S5", "share": 0.02, "l1": "20K", "l2": "(2%)"},
+          {"name": "S6", "share": 0.4, "l1": "400K", "l2": "(40%)", "along": 0.75, "lines": ["400K (40%)"]},
+          {"name": "S7", "share": 0.45, "l1": "450K", "l2": "(45%)", "along": 0.75, "lines": ["450K", "(45%)"]}
+        ]},
+        {"id": "C57", "lot": "2026-12-17a", "key": "Crowd O3, 300", "width": 300, "height": 340, "legend": false, "donut": false, "cx": 149.23, "cy": 198.74, "r": 82.23, "left": 16.23, "right": 282.23, "top": 74.4, "bottom": 323.07, "slices": [
+          {"name": "S1", "share": 0.45, "l1": "450K", "l2": "(45%)", "along": 0.25, "lines": ["450K", "(45%)"]},
+          {"name": "S2", "share": 0.4, "l1": "400K", "l2": "(40%)", "along": 0.25, "lines": ["400K (40%)"]},
+          {"name": "S3", "share": 0.02, "l1": "20K", "l2": "(2%)", "along": 0.75, "lines": ["20K", "(2%)"]},
+          {"name": "S4", "share": 0.025, "l1": "25K", "l2": "(2,5%)"},
+          {"name": "S5", "share": 0.03, "l1": "30K", "l2": "(3%)"},
+          {"name": "S6", "share": 0.035, "l1": "35K", "l2": "(3,5%)", "along": 0.75, "lines": ["35K (3,5%)"]},
+          {"name": "S7", "share": 0.04, "l1": "40K", "l2": "(4%)"}
+        ]},
+        {"id": "C58", "lot": "2026-12-17a", "key": "Crowd O4, 300", "width": 300, "height": 340, "legend": false, "donut": false, "cx": 150.2, "cy": 198.74, "r": 82.23, "left": 17.2, "right": 283.2, "top": 74.4, "bottom": 323.07, "slices": [
+          {"name": "S1", "share": 0.02, "l1": "20K", "l2": "(2%)", "along": 0.5, "lines": ["20K (2%)"]},
+          {"name": "S2", "share": 0.4, "l1": "400K", "l2": "(40%)", "along": 0.25, "lines": ["400K", "(40%)"]},
+          {"name": "S3", "share": 0.025, "l1": "25K", "l2": "(2,5%)", "along": 0.499, "lines": ["25K (2,5%)"]},
+          {"name": "S4", "share": 0.03, "l1": "30K", "l2": "(3%)"},
+          {"name": "S5", "share": 0.45, "l1": "450K", "l2": "(45%)", "along": 0.25, "lines": ["450K", "(45%)"]},
+          {"name": "S6", "share": 0.035, "l1": "35K", "l2": "(3,5%)", "along": 0.5, "lines": ["35K (3,5%)"]},
+          {"name": "S7", "share": 0.04, "l1": "40K", "l2": "(4%)", "along": 0.75, "lines": ["40K", "(4%)"]}
+        ]},
+        {"id": "C59", "lot": "2026-12-17b", "key": "Tie 49", "width": 300, "height": 340, "legend": false, "donut": false, "cx": 149.58, "cy": 198.74, "r": 82.23, "left": 16.58, "right": 282.58, "top": 74.4, "bottom": 323.07, "slices": [
+          {"name": "A", "share": 0.49, "l1": "490K", "l2": "(49%)", "along": 0.25, "lines": ["490K", "(49%)"]},
+          {"name": "B", "share": 0.51, "l1": "510K", "l2": "(51%)", "along": 0.25, "lines": ["510K", "(51%)"]}
+        ]},
+        {"id": "C60", "lot": "2026-12-17b", "key": "Tie 51", "width": 300, "height": 340, "legend": false, "donut": false, "cx": 148.95, "cy": 198.74, "r": 82.23, "left": 15.95, "right": 281.95, "top": 74.4, "bottom": 323.07, "slices": [
+          {"name": "A", "share": 0.51, "l1": "510K", "l2": "(51%)", "along": 0.75, "lines": ["510K", "(51%)"]},
+          {"name": "B", "share": 0.49, "l1": "490K", "l2": "(49%)", "along": 0.75, "lines": ["490K", "(49%)"]}
+        ]},
+        {"id": "C61", "lot": "2026-12-17b", "key": "Tie 50 wide", "width": 600, "height": 340, "legend": false, "donut": false, "cx": 299.23, "cy": 197.97, "r": 96.7, "left": 16.23, "right": 582.23, "top": 73.64, "bottom": 322.31, "slices": [
+          {"name": "A", "share": 0.5, "l1": "500K", "l2": "(50%)", "along": 0.5, "lines": ["500K (50%)"]},
+          {"name": "B", "share": 0.5, "l1": "500K", "l2": "(50%)", "along": 0.5, "lines": ["500K (50%)"]}
+        ]},
+        {"id": "C62", "lot": "2026-12-17b", "key": "Small top", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 200.0, "cy": 197.98, "r": 91.77, "left": 17.01, "right": 383.01, "top": 73.64, "bottom": 322.31, "slices": [
+          {"name": "A", "share": 0.03, "l1": "30K", "l2": "(3%)", "along": 0.5, "lines": ["30K (3%)"]},
+          {"name": "B", "share": 0.03, "l1": "30K", "l2": "(3%)"},
+          {"name": "C", "share": 0.03, "l1": "30K", "l2": "(3%)"},
+          {"name": "D", "share": 0.91, "l1": "910K", "l2": "(91%)", "along": 0.5, "lines": ["910K (91%)"]}
+        ]},
+        {"id": "C63", "lot": "2026-12-17b", "key": "Small right", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 199.23, "cy": 197.9, "r": 91.78, "left": 16.23, "right": 382.23, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "A", "share": 0.22, "l1": "220K", "l2": "(22%)", "along": 0.5, "lines": ["220K (22%)"]},
+          {"name": "B", "share": 0.03, "l1": "30K", "l2": "(3%)", "along": 0.5, "lines": ["30K (3%)"]},
+          {"name": "C", "share": 0.03, "l1": "30K", "l2": "(3%)", "along": 0.5, "lines": ["30K (3%)"]},
+          {"name": "D", "share": 0.03, "l1": "30K", "l2": "(3%)", "along": 0.501, "lines": ["30K (3%)"]},
+          {"name": "E", "share": 0.69, "l1": "690K", "l2": "(69%)", "along": 0.5, "lines": ["690K (69%)"]}
+        ]},
+        {"id": "C64", "lot": "2026-12-17b", "key": "Small bottom", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 199.08, "cy": 197.9, "r": 91.78, "left": 16.07, "right": 382.07, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "A", "share": 0.46, "l1": "460K", "l2": "(46%)", "along": 0.25, "lines": ["460K (46%)"]},
+          {"name": "B", "share": 0.03, "l1": "30K", "l2": "(3%)", "along": 0.5, "lines": ["30K (3%)"]},
+          {"name": "C", "share": 0.03, "l1": "30K", "l2": "(3%)", "along": 0.5, "lines": ["30K (3%)"]},
+          {"name": "D", "share": 0.03, "l1": "30K", "l2": "(3%)"},
+          {"name": "E", "share": 0.45, "l1": "450K", "l2": "(45%)", "along": 0.75, "lines": ["450K (45%)"]}
+        ]},
+        {"id": "C65", "lot": "2026-12-17b", "key": "Small left", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 198.91, "cy": 197.9, "r": 91.78, "left": 15.91, "right": 381.91, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "A", "share": 0.72, "l1": "720K", "l2": "(72%)", "along": 0.5, "lines": ["720K (72%)"]},
+          {"name": "B", "share": 0.03, "l1": "30K", "l2": "(3%)", "along": 0.5, "lines": ["30K (3%)"]},
+          {"name": "C", "share": 0.03, "l1": "30K", "l2": "(3%)", "along": 0.5, "lines": ["30K (3%)"]},
+          {"name": "D", "share": 0.03, "l1": "30K", "l2": "(3%)", "along": 0.499, "lines": ["30K (3%)"]},
+          {"name": "E", "share": 0.19, "l1": "190K", "l2": "(19%)", "along": 0.5, "lines": ["190K (19%)"]}
+        ]},
+        {"id": "C66", "lot": "2026-12-17b", "key": "Many small", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 199.23, "cy": 198.74, "r": 91.78, "left": 16.23, "right": 382.23, "top": 74.4, "bottom": 323.07, "slices": [
+          {"name": "A", "share": 0.510204, "l1": "500K", "l2": "(51,02%)", "along": 0.75, "lines": ["500K", "(51,02%)"]},
+          {"name": "B", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,08%)"]},
+          {"name": "C", "share": 0.040816, "l1": "40K", "l2": "(4,08%)"},
+          {"name": "D", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,08%)"]},
+          {"name": "E", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,0…)"]},
+          {"name": "F", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.75, "lines": ["40K", "(4,08%)"]},
+          {"name": "G", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.75, "lines": ["40K (4,…)"]},
+          {"name": "H", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.75, "lines": ["40K", "(4,08%)"]},
+          {"name": "I", "share": 0.040816, "l1": "40K", "l2": "(4,08%)"},
+          {"name": "J", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.75, "lines": ["40K (4,08%)"]},
+          {"name": "K", "share": 0.040816, "l1": "40K", "l2": "(4,08%)"},
+          {"name": "L", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,08%)"]},
+          {"name": "M", "share": 0.040816, "l1": "40K", "l2": "(4,08%)"}
+        ]},
+        {"id": "C67", "lot": "2026-12-17b", "key": "Many small 600", "width": 600, "height": 340, "legend": false, "donut": false, "cx": 299.08, "cy": 198.73, "r": 96.7, "left": 16.07, "right": 582.07, "top": 74.4, "bottom": 323.07, "slices": [
+          {"name": "A", "share": 0.510204, "l1": "500K", "l2": "(51,02%)", "along": 0.5, "lines": ["500K (51,02%)"]},
+          {"name": "B", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,08%)"]},
+          {"name": "C", "share": 0.040816, "l1": "40K", "l2": "(4,08%)"},
+          {"name": "D", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,08%)"]},
+          {"name": "E", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,08%)"]},
+          {"name": "F", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,08%)"]},
+          {"name": "G", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,08%)"]},
+          {"name": "H", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,08%)"]},
+          {"name": "I", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,08%)"]},
+          {"name": "J", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,08%)"]},
+          {"name": "K", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,08%)"]},
+          {"name": "L", "share": 0.040816, "l1": "40K", "l2": "(4,08%)"},
+          {"name": "M", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,08%)"]}
+        ]},
+        {"id": "C68", "lot": "2026-12-17b", "key": "Many small tall", "width": 400, "height": 600, "legend": false, "donut": false, "cx": 199.24, "cy": 327.9, "r": 101.83, "left": 16.23, "right": 382.23, "top": 73.57, "bottom": 582.24, "slices": [
+          {"name": "A", "share": 0.510204, "l1": "500K", "l2": "(51,02%)", "along": 0.75, "lines": ["500K", "(51,02%)"]},
+          {"name": "B", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,08%)"]},
+          {"name": "C", "share": 0.040816, "l1": "40K", "l2": "(4,08%)"},
+          {"name": "D", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,08%)"]},
+          {"name": "E", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,…)"]},
+          {"name": "F", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.75, "lines": ["40K", "(4,08%)"]},
+          {"name": "G", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.75, "lines": ["40K (…)"]},
+          {"name": "H", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.75, "lines": ["40K", "(4,08%)"]},
+          {"name": "I", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.75, "lines": ["40K (4,…)"]},
+          {"name": "J", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.75, "lines": ["40K (4,0…)"]},
+          {"name": "K", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.75, "lines": ["40K (4,08%)"]},
+          {"name": "L", "share": 0.040816, "l1": "40K", "l2": "(4,08%)"},
+          {"name": "M", "share": 0.040816, "l1": "40K", "l2": "(4,08%)", "along": 0.5, "lines": ["40K (4,08%)"]}
+        ]},
+        {"id": "C69", "lot": "2026-12-17b", "key": "Even 8", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 199.08, "cy": 197.9, "r": 91.78, "left": 16.07, "right": 382.07, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "A", "share": 0.125, "l1": "125K", "l2": "(12,5%)", "along": 0.5, "lines": ["125K (12,5%)"]},
+          {"name": "B", "share": 0.125, "l1": "125K", "l2": "(12,5%)", "along": 0.25, "lines": ["125K", "(12,5%)"]},
+          {"name": "C", "share": 0.125, "l1": "125K", "l2": "(12,5%)", "along": 0.75, "lines": ["125K", "(12,5%)"]},
+          {"name": "D", "share": 0.125, "l1": "125K", "l2": "(12,5%)", "along": 0.5, "lines": ["125K (12,5%)"]},
+          {"name": "E", "share": 0.125, "l1": "125K", "l2": "(12,5%)", "along": 0.5, "lines": ["125K (12,5%)"]},
+          {"name": "F", "share": 0.125, "l1": "125K", "l2": "(12,5%)", "along": 0.25, "lines": ["125K", "(12,5%)"]},
+          {"name": "G", "share": 0.125, "l1": "125K", "l2": "(12,5%)", "along": 0.75, "lines": ["125K", "(12,5%)"]},
+          {"name": "H", "share": 0.125, "l1": "125K", "l2": "(12,5%)", "along": 0.5, "lines": ["125K (12,5%)"]}
+        ]},
+        {"id": "C70", "lot": "2026-12-17b", "key": "Even 12", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 198.91, "cy": 197.9, "r": 91.78, "left": 15.91, "right": 381.91, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "A", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "B", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "C", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.25, "lines": ["83K", "(8,33%)"]},
+          {"name": "D", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.75, "lines": ["83K", "(8,33%)"]},
+          {"name": "E", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "F", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "G", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "H", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "I", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.25, "lines": ["83K", "(8,33%)"]},
+          {"name": "J", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.75, "lines": ["83K", "(8,33%)"]},
+          {"name": "K", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "L", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]}
+        ]},
+        {"id": "C71", "lot": "2026-12-17b", "key": "Even 12 wide", "width": 700, "height": 340, "legend": false, "donut": false, "cx": 349.23, "cy": 198.67, "r": 97.43, "left": 16.23, "right": 682.23, "top": 74.34, "bottom": 323.01, "slices": [
+          {"name": "A", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "B", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "C", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "D", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "E", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "F", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "G", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "H", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "I", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "J", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "K", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]},
+          {"name": "L", "share": 0.083333, "l1": "83K", "l2": "(8,33%)", "along": 0.5, "lines": ["83K (8,33%)"]}
+        ]},
+        {"id": "C72", "lot": "2026-12-17b", "key": "Even 16", "width": 500, "height": 400, "legend": false, "donut": false, "cx": 248.88, "cy": 228.67, "r": 114.53, "left": 15.88, "right": 481.88, "top": 74.34, "bottom": 383.01, "slices": [
+          {"name": "A", "share": 0.0625, "l1": "62K", "l2": "(6,25%)", "along": 0.5, "lines": ["63K (6,25%)"]},
+          {"name": "B", "share": 0.0625, "l1": "62K", "l2": "(6,25%)", "along": 0.5, "lines": ["63K (6,25%)"]},
+          {"name": "C", "share": 0.0625, "l1": "62K", "l2": "(6,25%)", "along": 0.5, "lines": ["63K (6,25%)"]},
+          {"name": "D", "share": 0.0625, "l1": "62K", "l2": "(6,25%)", "along": 0.5, "lines": ["63K (6,25%)"]},
+          {"name": "E", "share": 0.0625, "l1": "62K", "l2": "(6,25%)", "along": 0.5, "lines": ["63K (6,25%)"]},
+          {"name": "F", "share": 0.0625, "l1": "62K", "l2": "(6,25%)", "along": 0.5, "lines": ["63K (6,25%)"]},
+          {"name": "G", "share": 0.0625, "l1": "62K", "l2": "(6,25%)", "along": 0.5, "lines": ["63K (6,25%)"]},
+          {"name": "H", "share": 0.0625, "l1": "62K", "l2": "(6,25%)", "along": 0.5, "lines": ["63K (6,25%)"]},
+          {"name": "I", "share": 0.0625, "l1": "62K", "l2": "(6,25%)", "along": 0.5, "lines": ["63K (6,25%)"]},
+          {"name": "J", "share": 0.0625, "l1": "62K", "l2": "(6,25%)", "along": 0.5, "lines": ["63K (6,25%)"]},
+          {"name": "K", "share": 0.0625, "l1": "62K", "l2": "(6,25%)", "along": 0.5, "lines": ["63K (6,25%)"]},
+          {"name": "L", "share": 0.0625, "l1": "62K", "l2": "(6,25%)", "along": 0.5, "lines": ["63K (6,25%)"]},
+          {"name": "M", "share": 0.0625, "l1": "62K", "l2": "(6,25%)", "along": 0.5, "lines": ["63K (6,25%)"]},
+          {"name": "N", "share": 0.0625, "l1": "62K", "l2": "(6,25%)", "along": 0.5, "lines": ["63K (6,25%)"]},
+          {"name": "O", "share": 0.0625, "l1": "62K", "l2": "(6,25%)", "along": 0.5, "lines": ["63K (6,25%)"]},
+          {"name": "P", "share": 0.0625, "l1": "62K", "l2": "(6,25%)", "along": 0.5, "lines": ["63K (6,25%)"]}
+        ]},
+        {"id": "C73", "lot": "2026-12-17b", "key": "Long names 5", "width": 400, "height": 340, "legend": false, "donut": false, "cx": 199.23, "cy": 197.9, "r": 91.78, "left": 16.23, "right": 382.23, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "Alpha centauri long", "share": 0.3, "l1": "Alpha centauri long", "l2": "", "along": 0.25, "lines": ["Alpha centauri long"]},
+          {"name": "Beta", "share": 0.056, "l1": "Beta", "l2": "", "along": 0.5, "lines": ["Beta"]},
+          {"name": "Delta", "share": 0.2, "l1": "Delta", "l2": "", "along": 0.5, "lines": ["Delta"]},
+          {"name": "Epsilon eridani far", "share": 0.293, "l1": "Epsilon eridani far", "l2": "", "along": 0.25, "lines": ["Epsilon eridani…"]},
+          {"name": "Gamma ray burst", "share": 0.151, "l1": "Gamma ray burst", "l2": "", "along": 0.5, "lines": ["Gamma ray burst"]}
+        ]},
+        {"id": "C74", "lot": "2026-12-17b", "key": "Long names 5 all", "width": 500, "height": 340, "legend": false, "donut": false, "cx": 249.07, "cy": 197.9, "r": 95.25, "left": 16.07, "right": 482.07, "top": 73.57, "bottom": 322.24, "slices": [
+          {"name": "Alpha centauri long", "share": 0.3, "l1": "Alpha centauri long", "l2": "300K (30%)", "along": 0.5, "lines": ["Alpha centauri long", "300K (30%)"]},
+          {"name": "Beta", "share": 0.056, "l1": "Beta", "l2": "56K (5,6%)", "along": 0.5, "lines": ["Beta 56K (5,6%)"]},
+          {"name": "Delta", "share": 0.2, "l1": "Delta", "l2": "200K (20%)", "along": 0.5, "lines": ["Delta 200K (20%)"]},
+          {"name": "Epsilon eridani far", "share": 0.293, "l1": "Epsilon eridani far", "l2": "293K (29,3%)", "along": 0.5, "lines": ["Epsilon eridani far", "293K (29,3%)"]},
+          {"name": "Gamma ray burst", "share": 0.151, "l1": "Gamma ray burst", "l2": "151K (15,1%)", "along": 0.5, "lines": ["Gamma ray burst", "151K (15,1%)"]}
+        ]}
+      ]
+    },
+    "third_reading": "Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-16: the render test report as written (Fluent 2 base theme) and four extra pages of our own (not committed: pies of ten slices at 900 x 360, 320 x 340 and 600 x 300 and of five and three slices at 300 x 300; pies and a donut with inside and prefer-inside labels; waterfalls of Region by Product with breakdown.maxBreakdowns unset, 2 and 10; new cards of one to three measures at 200 x 120 to 300 x 400, a multi-row card and KPIs at 300 x 200 and 600 x 260), read from the page's DOM (element boxes and computed styles, SVG paths) with a reader of our own like geometry.mjs and frames.mjs. Sizes in page pixels. docs/render.md, \"Third reading\".",
+    "new_card": {
+      "note": "The new card (cardVisual), styles not set: no frame round the visual; one tile per measure, in a row whatever the visual's shape (three tiles side by side in 300 x 400), each floor((width - 8 (n - 1)) / n) px wide and 8 px apart, the visual's full height, framed as a visual (white, a 1 px #E6E6E6 outline, 8 px corners); in each, the label (16 px Segoe UI regular, #616161) over the value (28 px Segoe UI Semibold, #242424), 2 px apart, left-aligned 17 px from the tile's left, the pair centred in the tile's height; texts too long for the tile cut with an ellipsis (\"Margi…\", \"38,…\"). Per case: the visual's size, its measures, the tile width and step, and the label's and value's line-box tops below the tile's top.",
+      "label_px": 16,
+      "label_weight": 400,
+      "label_color": "#616161",
+      "value_px": 28,
+      "value_weight": 600,
+      "value_color": "#242424",
+      "inset": 17,
+      "gap": 8,
+      "radius": 8,
+      "border": "#E6E6E6",
+      "frame": false,
+      "cases": [
+        {"width": 600, "height": 160, "n": 3, "tile": 194, "step": 202, "label_top": 49.67, "value_top": 73.01},
+        {"width": 300, "height": 400, "n": 3, "tile": 94, "step": 102, "label_top": 169.68, "value_top": 193.0},
+        {"width": 500, "height": 150, "n": 2, "tile": 246, "step": 254, "label_top": 44.67, "value_top": 68.0},
+        {"width": 200, "height": 120, "n": 1, "tile": 200, "step": 200, "label_top": 29.67, "value_top": 53.01}
+      ]
+    },
+    "multi_row_card": {
+      "note": "A multi-row card (Category, Total and Units; 600 x 230), styles not set, in the visual's usual frame: per category a card with a 2 px #BDBDBD rule at its left, the title (16 px regular, #118DFF, the theme's first data colour; Desktop's StandardFont face) on a 16 px line, then 5 px lower the items in columns sharing the card's width (here two of 277.33 px), each the value (16.8 px regular, #242424) over the field's name (16.8 px regular, #616161) on 22 px lines; text 12 px after the rule's left edge; cards 85 px apart (65 px card, 20 px gap); an 8 px #ADADAD scroll thumb at the content's right when the cards overflow (153 of 198 px for three cards).",
+      "title_px": 16,
+      "title_weight": 400,
+      "title_color": "#118DFF",
+      "value_px": 16.8,
+      "value_color": "#242424",
+      "name_px": 16.8,
+      "name_color": "#616161",
+      "rule_px": 2,
+      "rule_color": "#BDBDBD",
+      "text_x": 12,
+      "title_line": 16,
+      "items_dy": 21,
+      "line": 22,
+      "pitch": 85,
+      "thumb_px": 8,
+      "thumb_color": "#ADADAD"
+    },
+    "kpi_goal": {
+      "note": "The KPI's goal line measured to the pixel on three KPIs (440 x 250, 300 x 200, 600 x 260): the goal's 22 px line box starts 30.67 px under the top of the value's 37.33 px line box, so their centres are 23.0 px apart (22.99 to 23.0); the value's centre 3.6 px above the middle of the space under the subtitle.",
+      "centre_dy": 23.0,
+      "tolerance": 0.1,
+      "title_note": "The KPI's title (the base theme's 20 px) on a 22 px line box, where BIcraft's title band was 28 px (its text run's line box 26.6 px): BIcraft's body sat about 6 px lower.",
+      "title_px": 20,
+      "title_line": 22,
+      "title_lines_note": "Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-17, a synthetic page of six KPIs of our own (Total against Goal by Date, 400 x 250 and 300 x 180) with the title set to 9, 12, 15, 18 and 24 pt: the automatic subtitle's line box starts this many page pixels under the title's (the title's line box and 2 px), [title px, line]; the value moves down by half the change.",
+      "title_lines": [[12, 14], [16, 18], [20, 22], [24, 26.66], [32, 34.66]]
+    },
+    "pie_radius": {
+      "note": "Pies with outside labels and a legend at the right: the plot is the visual's content less the title and the legend's column (62 px for the ten tree names, 67 for the regions, 80 for the categories); the pie's centre is the plot's centre and its radius 0.8 * min(w, h) / (2 + 1 / (1 + exp(-5 (h / w - 1)))), BIcraft's rule, on all six cases within 0.05 px. Per case: the visual's size, slices, the plot's size, the radius.",
+      "cases": [
+        {"width": 900, "height": 360, "slices": 10, "plot_w": 804, "plot_h": 268.66, "r": 105.64},
+        {"width": 320, "height": 340, "slices": 10, "plot_w": 224, "plot_h": 248.67, "r": 68.03},
+        {"width": 600, "height": 300, "slices": 10, "plot_w": 504, "plot_h": 208.67, "r": 81.4},
+        {"width": 300, "height": 300, "slices": 5, "plot_w": 199, "plot_h": 208.67, "r": 62.18},
+        {"width": 300, "height": 300, "slices": 3, "plot_w": 186, "plot_h": 208.67, "r": 56.2},
+        {"width": 400, "height": 330, "slices": 5, "plot_w": 299, "plot_h": 238.67, "r": 84.22}
+      ]
+    },
+    "pie_inside": {
+      "note": "Labels inside (pies of 5 and 10 slices, a donut of 3; labels.position inside and preferInside): each label's two lines, the value over the percent, 12.67 px Segoe UI regular in white, 15.33 px apart, on a box of #E6E6E6 at 50 % opacity, 4 px wider than the text on each side and 2 px taller above and below (56.04 x 38.66 round \"182K\" / \"(19,95%)\"), the box centred on the slice's middle angle at half or three quarters of the radius (a donut's at 0.9 to 0.95, in its ring); the text cut with an ellipsis where its box would reach past the pie's left or right (a label may reach past the arc above or below: \"(14,75%)\") (\"(26,…)\"); labels that find no room left out (inside) or, with preferInside, drawn outside with a leader as outside labels are (\"122K (13,45%)\", \"50K (4,61%)\", \"90K (8,29%)\"). Each label takes one distance, by turns from the last slice: the last at half the radius, the one before at three quarters, and so on; a label whose text (its two 17.33 px line boxes, its widest line) would overlap a label placed before it is left out, as is one whose line is cut to nothing (the cases below: the slices' arcs in degrees clockwise from 12 o'clock, their texts, the distance Desktop took or null when left out, and the cut texts).",
+      "font_px": 12.67,
+      "color": "#FFFFFF",
+      "box": "#E6E6E6",
+      "box_opacity": 0.5,
+      "pad_x": 4,
+      "pad_y": 2,
+      "line": 15.33,
+      "radii": [0.5, 0.75],
+      "widths": {"300K": 28.49, "220K": 28.49, "160K": 28.49, "120K": 28.49, "182K": 28.49, "241K": 28.49, "70K": 21.65, "65K": 21.65, "25K": 21.65, "90K": 21.65, "(27,65%)": 48.07, "(20,28%)": 48.07, "(14,75%)": 48.07, "(11,06%)": 48.07, "(19,95%)": 48.07, "(32,92%)": 48.07, "(6,45%)": 41.25, "(7,16%)": 41.25, "(8,29%)": 41.25, "(2,3%)": 34.42, "(26,…)": 33.34},
+      "cases": [
+        {"name": "Pie10 inside, 400 x 330", "r": 84.69, "slices": [[99.5, "300K", "(27,65%)"], [73.0, "220K", "(20,28%)"], [53.1, "160K", "(14,75%)"], [39.8, "120K", "(11,06%)"], [29.9, "90K", "(8,29%)"], [23.2, "70K", "(6,45%)"], [16.6, "50K", "(4,61%)"], [11.6, "35K", "(3,23%)"], [8.3, "25K", "(2,3%)"], [5.0, "15K", "(1,38%)"]], "at": [0.75, 0.5, 0.75, 0.5, null, 0.5, null, null, 0.75, null], "cut": {}},
+        {"name": "Pie5 inside, 400 x 330", "r": 84.22, "slices": [[25.8, "65K", "(7,16%)"], [71.8, "182K", "(19,95%)"], [118.5, "300K", "(32,92%)"], [95.5, "241K", "(26,51%)"], [48.4, "122K", "(13,45%)"]], "at": [0.5, 0.75, 0.5, 0.75, null], "cut": {"3": "(26,…)"}}
+      ]
+    },
+    "small_multiples_rules": {
+      "note": "Small multiples (3 panels of columns and of lines on 610 x 330, 2 by 2 bars on 1240 x 330): the panels parted by 1 px #D1D1D1 rules, a vertical one in the middle of the 25 px gap between two panels' plots (12 px after the left plot's end), running from the panels' top (11 px above the panel titles) to 11 px under the plots (the category labels' row left out); a horizontal one between rows across the panels' width; the panel titles 12 px #242424 (StandardFont), 5 px into the panel. Category labels: the same in every panel: columns' region names turned -90 degrees, lines' dates flat, bars' values flat.",
+      "rule_px": 1,
+      "rule_color": "#D1D1D1",
+      "panel_gap": 25,
+      "rule_after": 12,
+      "rule_over": 11,
+      "title_px": 12,
+      "title_inset": 5,
+      "column_label_angle": -90
+    },
+    "gradient_legend_bar": {
+      "note": "The gradient legend of a column chart (Total by Region, gradient on Total, legend not set), at the bottom left of the plot: the lowest value, 3 px, a 72 x 18 px bar of the gradient, 3 px, the highest value; the values 12 px Segoe UI regular #616161, their line centred on the bar.",
+      "bar_w": 72,
+      "bar_h": 18,
+      "gap": 3,
+      "text_px": 12,
+      "text_color": "#616161"
+    },
+    "treemap_group_label": {
+      "note": "A treemap with details: each group's name (14 px regular, the background colour) at its block's top left, its line box 5 px from the block's left and 3.66 px under its top; each detail's name (12.67 px) at its tile's bottom left, 5 px in.",
+      "dx": 5,
+      "dy": 3.66
+    },
+    "waterfall_breakdown": {
+      "note": "Waterfalls of Total by Region with Product (6 items) as breakdown: the first category a total-coloured column from zero; then for each next category the change of each breakdown item from the previous category, the maxBreakdowns largest by size (5 when unset) and the rest summed into one step named Other (\"Autre\"), these steps in decreasing order of their change (the largest increase first, the largest decrease last, Other among them by its own change), then the category itself as a total-coloured column to its value; no final total column. Increases #9FD89F, decreases #EEACB2, the Other step #FDCFB4 whatever its sign, the categories #118DFF; the legend Increase, Decrease, Total, Other (Other even with no Other step); the labels the item names and the categories, turned -35 degrees, or -90 with a scroll bar when crowded.",
+      "max_default": 5,
+      "other": "#FDCFB4",
+      "cases": [
+        {"max": null, "bars": 29, "sequence": "T+++++OT+++++OTO-----TO-----T"},
+        {"max": 2, "bars": 17, "sequence": "TO++TO++T--OT--OT"},
+        {"max": 10, "order_east_to_north": ["Helmet", "Jersey", "Lights", "Gloves", "Road Bike", "City Bike"], "order_north_to_south": ["City Bike", "Road Bike", "Gloves", "Lights", "Jersey", "Helmet"]}
+      ]
+    },
+    "waterfall_labels": {
+      "note": "Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-17: thirteen waterfalls with a breakdown on a synthetic report of our own (Total by Region, Category, a 12-month code, a month name, long region names, an 8-item field or Product, 250 to 1,240 px wide, 330 high; breakdown.maxBreakdowns unset or 2), read from the page's DOM. Every step has its label under its bar: the breakdown item's name (\"Autre\" for Other) under a change, the category's name under its column. When every label fits its step the labels lie flat; else they turn -35 degrees when every step fits the plot, -90 degrees with a scroll bar when not. A plot of `plot` px shows every step while steps <= floor(plot / 20 - 0.6); past that it shows that many, 'step' px apart (plot / (shown + 0.3)), the first bar 0.4 step in, each bar 10 px wide, and an 8 px scroll bar under the labels whose thumb is shown / steps of the track (track #E1E1E1 at 50 %, thumb black at 24 %). A -90 label starts 6.3 px under the plot and the labels' band holds the longest label, then 12 px to the scroll bar; a -35 label's box has its top 1.6 px under the plot and its top right 3.1 px left of its bar's centre. The value axis spans the steps' ends and the columns' tops, not zero (70K to 86K for steps between 74K and 85K, the columns cut at the plot's bottom). plot, step and bar in page pixels.",
+      "min_category": 20,
+      "scroll_bar_px": 8,
+      "scroll_track": {"color": "#E1E1E1", "opacity": 0.5},
+      "scroll_thumb": {"color": "#000000", "opacity": 0.24},
+      "first_turned": {
+        "note": "Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-17: 24 waterfalls of our own with a breakdown and 35 degree labels, 480 to 720 px wide and 330 high (generated for this reading, not committed): the sum of `amounts` by region and category, the first region named `first` and the others `regions`, the categories `categories`, the sum times `scale` (#,0 or 0.00), read from the page's DOM. `plot_left` is where the plot starts, `bar_left` the first bar's left edge and `bar` its width, both from the plot box's left edge (the visual's left edge plus its 16.23 px padding), `label` the first label as drawn. Where the first label is long, the plot starts 45 px in whatever the value axis's width (its labels 19.4 to 32.8 px wide), unless the axis takes more (48 px for 37.3 px labels); a short one (\"Ab\") leaves the plot where its value axis puts it (37 px). The first label is cut so that its run across (its width times cos 35 degrees) stays within its bar's centre less 9.06 px from the plot box's left edge.",
+        "regions": ["Eastern seaboard", "Northern plains", "Southern coast", "Western mountains"],
+        "categories": ["Bikes", "Clothing", "Accessories"],
+        "amounts": [[20000, 33800, 28700], [35500, 30400, 44200], [32100, 27000, 40800], [28700, 42500, 37400], [25300, 39100, 34000]],
+        "cases": [
+          {"key": "RL0 WK 480", "first": "Central metropolitan area", "scale": 1, "width": 480, "plot_left": 45.0, "bar_left": 54.28, "bar": 11.26, "step": 23.18, "label": "Central m…"},
+          {"key": "RL1 WK 480", "first": "Ab", "scale": 1, "width": 480, "plot_left": 37.0, "bar_left": 46.46, "bar": 11.49, "step": 23.65, "label": "Ab"},
+          {"key": "RL2 WK 480", "first": "Abcdefgh klm", "scale": 1, "width": 480, "plot_left": 45.0, "bar_left": 54.28, "bar": 11.26, "step": 23.18, "label": "Abcdefgh…"},
+          {"key": "RL3 WK 480", "first": "Abcdefghijklmnopqrs tuvwxyz abcdefg", "scale": 1, "width": 480, "plot_left": 45.0, "bar_left": 54.28, "bar": 11.26, "step": 23.18, "label": "Abcdefgh…"},
+          {"key": "RL4 WK 480", "first": "Abcdefghijklmnopqr", "scale": 1, "width": 480, "plot_left": 45.0, "bar_left": 54.28, "bar": 11.26, "step": 23.18, "label": "Abcdefgh…"},
+          {"key": "RL0 WK 560", "first": "Central metropolitan area", "scale": 1, "width": 560, "plot_left": 45.0, "bar_left": 56.13, "bar": 13.51, "step": 27.8, "label": "Central m…"},
+          {"key": "RL1 WK 560", "first": "Ab", "scale": 1, "width": 560, "plot_left": 37.0, "bar_left": 48.31, "bar": 13.74, "step": 28.27, "label": "Ab"},
+          {"key": "RL2 WK 560", "first": "Abcdefgh klm", "scale": 1, "width": 560, "plot_left": 45.0, "bar_left": 56.12, "bar": 13.51, "step": 27.81, "label": "Abcdefgh …"},
+          {"key": "RL3 WK 560", "first": "Abcdefghijklmnopqrs tuvwxyz abcdefg", "scale": 1, "width": 560, "plot_left": 45.0, "bar_left": 56.13, "bar": 13.51, "step": 27.8, "label": "Abcdefghi…"},
+          {"key": "RL4 WK 560", "first": "Abcdefghijklmnopqr", "scale": 1, "width": 560, "plot_left": 45.0, "bar_left": 56.12, "bar": 13.51, "step": 27.81, "label": "Abcdefghi…"},
+          {"key": "RL0 WK 640", "first": "Central metropolitan area", "scale": 1, "width": 640, "plot_left": 45.0, "bar_left": 57.98, "bar": 15.76, "step": 32.42, "label": "Central me…"},
+          {"key": "RL1 WK 640", "first": "Ab", "scale": 1, "width": 640, "plot_left": 37.0, "bar_left": 50.16, "bar": 15.98, "step": 32.89, "label": "Ab"},
+          {"key": "RL2 WK 640", "first": "Abcdefgh klm", "scale": 1, "width": 640, "plot_left": 45.0, "bar_left": 57.98, "bar": 15.76, "step": 32.42, "label": "Abcdefgh k…"},
+          {"key": "RL3 WK 640", "first": "Abcdefghijklmnopqrs tuvwxyz abcdefg", "scale": 1, "width": 640, "plot_left": 45.0, "bar_left": 57.98, "bar": 15.76, "step": 32.42, "label": "Abcdefghij…"},
+          {"key": "RL4 WK 640", "first": "Abcdefghijklmnopqr", "scale": 1, "width": 640, "plot_left": 45.0, "bar_left": 57.98, "bar": 15.76, "step": 32.42, "label": "Abcdefghij…"},
+          {"key": "RL0 WK 720", "first": "Central metropolitan area", "scale": 1, "width": 720, "plot_left": 45.0, "bar_left": 59.83, "bar": 18.01, "step": 37.05, "label": "Central met…"},
+          {"key": "RL1 WK 720", "first": "Ab", "scale": 1, "width": 720, "plot_left": 37.0, "bar_left": 52.01, "bar": 18.23, "step": 37.52, "label": "Ab"},
+          {"key": "RL2 WK 720", "first": "Abcdefgh klm", "scale": 1, "width": 720, "plot_left": 45.0, "bar_left": 59.83, "bar": 18.01, "step": 37.05, "label": "Abcdefgh kl…"},
+          {"key": "RL3 WK 720", "first": "Abcdefghijklmnopqrs tuvwxyz abcdefg", "scale": 1, "width": 720, "plot_left": 45.0, "bar_left": 59.83, "bar": 18.01, "step": 37.05, "label": "Abcdefghijk…"},
+          {"key": "RL4 WK 720", "first": "Abcdefghijklmnopqr", "scale": 1, "width": 720, "plot_left": 45.0, "bar_left": 59.83, "bar": 18.01, "step": 37.05, "label": "Abcdefghijk…"},
+          {"key": "RL0 WD 480", "first": "Central metropolitan area", "scale": 0.001, "width": 480, "plot_left": 45.0, "bar_left": 54.28, "bar": 11.26, "step": 23.18, "label": "Central m…"},
+          {"key": "RL0 WB 480", "first": "Central metropolitan area", "scale": 1000000, "width": 480, "plot_left": 48.0, "bar_left": 57.21, "bar": 11.18, "step": 23.01, "label": "Central m…"},
+          {"key": "RL0 WD 640", "first": "Central metropolitan area", "scale": 0.001, "width": 640, "plot_left": 45.0, "bar_left": 57.98, "bar": 15.76, "step": 32.42, "label": "Central me…"},
+          {"key": "RL0 WB 640", "first": "Central metropolitan area", "scale": 1000000, "width": 640, "plot_left": 48.0, "bar_left": 60.91, "bar": 15.67, "step": 32.26, "label": "Central met…"}
+        ]
+      },
+      "cases": [
+        {"key": "Region x Category, 400", "steps": 17, "plot": 328.92, "shown": 15, "step": 21.5, "bar": 10, "angle": -90},
+        {"key": "Category x Region, 300", "steps": 13, "plot": 228.94, "shown": 10, "step": 22.23, "bar": 10, "angle": -90},
+        {"key": "Region x 8 items, 500", "steps": 29, "plot": 428.89, "shown": 20, "step": 21.13, "bar": 10, "angle": -90},
+        {"key": "12 month codes x Category, 400", "steps": 45, "plot": 335.92, "shown": 16, "step": 20.61, "bar": 10, "angle": -90},
+        {"key": "12 month names x Category, 820", "steps": 45, "plot": 755.82, "shown": 37, "step": 20.26, "bar": 10, "angle": -90},
+        {"key": "Region x Category, 1240", "steps": 17, "plot": 1168.8, "shown": 17, "step": 67.56, "bar": 32.83, "angle": 0},
+        {"key": "Region x Category, 250", "steps": 17, "plot": 178.95, "shown": 8, "step": 21.56, "bar": 10, "angle": -90},
+        {"key": "long region names x Category, 600", "steps": 17, "plot": 520.9, "shown": 17, "step": 30.11, "bar": 14.63, "angle": -35},
+        {"key": "Region x Category, maxBreakdowns 2, 350", "steps": 17, "plot": 278.93, "shown": 13, "step": 20.97, "bar": 10, "angle": -90},
+        {"key": "Category x Region, 600", "steps": 13, "plot": 520.8, "shown": 13, "step": 39.16, "bar": 18.87, "angle": -35},
+        {"key": "Region x Product, 620", "steps": 29, "plot": 548.87, "shown": 26, "step": 20.87, "bar": 10, "angle": -90}
+      ],
+      "titles": [
+        {"category": "Region", "breakdown": "Category", "title": "Total par Region et Category"},
+        {"category": "Category", "breakdown": "Region", "title": "Total par Category et Region"},
+        {"category": "Region", "breakdown": "Item", "title": "Total par Region et Item"},
+        {"category": "Mon", "breakdown": null, "title": "Total par Mon"}
+      ],
+      "not_drawn": "The plot's left edge moved about 8 px right for -35 labels, and the first long label cut with an ellipsis about 14 px from the visual's left (\"Central me…\"): BIcraft keeps its plot and cuts a turned label at its body's left edge."
+    },
+    "fluent2_details": {
+      "note": "Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-17, two synthetic pages of our own on the Fluent 2 base theme (area charts with lineStyles.lineChartType unset, step, smooth and linear; stacked areas unset, step and smooth; a 100 % stacked area; line and clustered and line and stacked column combos, one with two line values; a text box of two paragraphs without a set size), read from the page's DOM: every line 3 px (area, stacked and 100 % areas, combos); every area, a lone series' too, filled with its line's colour at 40 % opacity, following the line's shape (smooth curve, steps or straight segments; unset is smooth); the text box's text 14 px Segoe UI regular #242424, its lines 18.65 px apart, from the box's top left.",
+      "line_px": 3,
+      "area_fill_opacity": 0.4,
+      "area_fill_on_white": "#A0D1FF",
+      "text_box_px": 14,
+      "text_box_color": "#242424",
+      "text_box_line": 18.65
+    },
+    "ribbon_bands": {
+      "note": "A ribbon chart of 5 categories on a 329 px plot (Total by Region and Category, 400 x 330): columns 22.69 px wide, 63.27 px apart, the first 0.4 step into the plot; the ribbons fill the 40.58 px between two columns: the column layout's rule with an inner padding of 0.6.",
+      "n": 5,
+      "plot": 329,
+      "bar": 22.69,
+      "step": 63.27,
+      "inner": 0.6
+    },
+    "not_drawn": "Recorded, not drawn by BIcraft yet: the plot moved right for a waterfall breakdown's -35 degree labels and its first long label cut at the visual's edge (waterfall_labels.not_drawn)."
   }
 }

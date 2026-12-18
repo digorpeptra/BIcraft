@@ -205,6 +205,8 @@ pub struct ModelView {
     pub menu_states: HashMap<&'static str, Result<(), String>>,
     /// The menu item clicked: the app runs its command on the selection.
     pub picked: Option<(&'static str, serde_json::Value)>,
+    /// A menu's Unhide all or Properties (the diagram's or the Data pane's): the app runs it.
+    pub extra: Option<crate::object_menus::Extra>,
     /// A command the diagram or the Properties pane asks for, with all its values: the app sends
     /// it as it is (a card dropped: `diagram.move`; a column dropped on another table's:
     /// `relationship.add`; Delete on a relationship; a property changed: its `*.set`).
@@ -358,6 +360,7 @@ impl Default for ModelView {
             mentions: None,
             menu_states: HashMap::new(),
             picked: None,
+            extra: None,
             run: None,
             form: None,
             editable: false,
@@ -732,6 +735,9 @@ impl ModelView {
         }
         if out.picked.is_some() {
             self.picked = out.picked;
+        }
+        if out.extra.is_some() {
+            self.extra = out.extra;
         }
         if out.form.is_some() {
             self.form = out.form;
@@ -1166,6 +1172,16 @@ impl ModelView {
         crate::keyboard::context_menu(&resp, |ui| {
             if let Some(p) = crate::menus::model_menu(ui, l, self.sel.as_ref(), &self.menu_states, model) {
                 self.picked = Some(p);
+            }
+            if let Some(p) =
+                crate::object_menus::model_menu(ui, l, self.sel.as_ref(), &self.menu_states, model)
+            {
+                self.picked = Some(p);
+            }
+            if let Some(x) =
+                crate::object_menus::model_extras(ui, l, self.sel.as_ref(), &self.menu_states, model)
+            {
+                self.extra = Some(x);
             }
         });
         // a double click's first click selected the object (the formula bar may have moved the

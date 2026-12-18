@@ -276,6 +276,7 @@ impl Chunk {
             columns,
             rows: self.rows,
             date_kinds: self.date_kinds,
+            left_out: Vec::new(),
         })
     }
 }

@@ -1,12 +1,16 @@
 //! Get data › SQL database in Fabric, Fabric SQL analytics endpoint, OneLake Files, Amazon Athena,
-//! Delta Sharing, OpenSearch Project, Amazon OpenSearch Service, Elasticsearch and FHIR (G21, G58)
-//! through the accessibility tree, on an engine session whose connectors talk to the scripted fakes
-//! of `bicraft-sqlserver` (its TDS server and Fabric REST API), `bicraft-azstorage`,
-//! `bicraft-athena`, `bicraft-deltasharing`, `bicraft-opensearch` (also in its Elasticsearch mode)
-//! and `bicraft-fhir` (never a real service): each entry's fields,
-//! Connect storing the credential typed (kept out of the history) then running `source.navigate`
-//! with the entry's kind, the function the Navigator's items write, a preview and Load; and Data
-//! source settings editing the Athena, Delta Sharing and OpenSearch credentials.
+//! Delta Sharing, OpenSearch Project, Amazon OpenSearch Service, Elasticsearch, FHIR and Intune
+//! Data Warehouse (v2) (G21, G58) through the accessibility tree, on an engine session whose
+//! connectors talk to the scripted fakes of `bicraft-sqlserver` (its TDS server and Fabric REST
+//! API), `bicraft-azstorage`, `bicraft-athena`, `bicraft-deltasharing`, `bicraft-opensearch` (also
+//! in its Elasticsearch mode), `bicraft-fhir` and `bicraft-webdata` (its Intune Data Warehouse),
+//! never a real service: each entry's fields, Connect storing the credential typed (kept out of
+//! the history) then running `source.navigate` with the entry's kind, the function the
+//! Navigator's items write, a preview and Load; Data source settings editing the Athena,
+//! Delta Sharing and OpenSearch credentials; and the shared Sign in with Microsoft Entra ID
+//! section (FHIR, BigQuery (Microsoft Entra ID), OData feed, Dataverse, Intune, Common Data
+//! Service (legacy), Business Central, the Fabric entries) against `bicraft-auth`'s local
+//! provider.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -29,7 +33,10 @@ use crate::shell::Caps;
 
 /// The app on the tests' model, on the Home tab; `setup` points the session's connectors at the
 /// fakes.
-fn new_app(lang: &str, setup: impl Fn(&mut bicraft_engine::Session) + 'static) -> Harness<'static, App> {
+pub(super) fn new_app(
+    lang: &str,
+    setup: impl Fn(&mut bicraft_engine::Session) + 'static,
+) -> Harness<'static, App> {
     let make = move || {
         let mut s = session();
         setup(&mut s);
@@ -51,7 +58,7 @@ fn new_app(lang: &str, setup: impl Fn(&mut bicraft_engine::Session) + 'static) -
 }
 
 /// Whether a parameter the app sent holds `secret` (the history keeps none).
-fn secret_kept(h: &Harness<'_, App>, secret: &str) -> bool {
+pub(super) fn secret_kept(h: &Harness<'_, App>, secret: &str) -> bool {
     h.state()
         .sent
         .iter()
@@ -68,7 +75,7 @@ fn password_field(h: &Harness<'_, App>, label: &str) {
     h.get_by(|n| n.role() == Role::PasswordInput && n.label().as_deref() == Some(label));
 }
 
-fn connect_off(h: &Harness<'_, App>) -> bool {
+pub(super) fn connect_off(h: &Harness<'_, App>) -> bool {
     h.get_by_label("Connect").accesskit_node().is_disabled()
 }
 
@@ -765,7 +772,8 @@ fn data_source_settings_edit_athena_delta_sharing_and_opensearch() {
 /// workspace id to its SQL database id, from Amazon Athena's DSN to its access key id, secret and
 /// session token, from OpenSearch's server to its port, from Elasticsearch's URL to its
 /// authentication and from its user name to its password, and from FHIR's URL to its search query
-/// and access token.
+/// and access token, and from the Intune Data Warehouse's feed URL to its days of history and
+/// access token.
 #[test]
 fn the_service_entries_fields_take_tab() {
     let mut h = new_app("en-US", |_| {});
@@ -801,6 +809,8 @@ fn the_service_entries_fields_take_tab() {
     click(&mut h, "Elasticsearch");
     start(&mut h, "URL");
     tab(&mut h);
+    assert!(focused(&h, "Key column name"));
+    tab(&mut h);
     assert!(
         h.get_by_role_and_label(Role::ComboBox, "Authentication")
             .is_focused()
@@ -815,6 +825,15 @@ fn the_service_entries_fields_take_tab() {
         tab(&mut h);
         assert!(focused(&h, next), "{next}");
     }
+    click(&mut h, "Intune Data Warehouse (v2)");
+    start(&mut h, "Feed URL");
+    tab(&mut h);
+    assert!(
+        h.get_by_role_and_label(Role::ComboBox, "Days of history")
+            .is_focused()
+    );
+    tab(&mut h);
+    assert!(focused(&h, "Access token"));
 }
 
 /// The new entries' names and fields in French.
@@ -846,12 +865,18 @@ fn the_service_entries_speak_french() {
     h.get_by_role_and_label(Role::ComboBox, "Authentification");
     click(&mut h, "Elasticsearch");
     field(&h, "URL");
+    field(&h, "Nom de la colonne clé");
     pick(&mut h, "Authentification", "De base");
     field(&h, "Nom d'utilisateur");
     field(&h, "Mot de passe");
     click(&mut h, "FHIR");
     field(&h, "Requête de recherche");
     field(&h, "Jeton d'accès");
+    h.get_by_label("Compte professionnel");
+    click(&mut h, "Entrepôt de données Intune (v2)");
+    field(&h, "URL du flux");
+    field(&h, "Jeton d'accès");
+    pick(&mut h, "Jours d'historique", "7 jours");
     h.get_by_label("Compte professionnel");
 }
 
@@ -1053,4 +1078,699 @@ fn the_fhir_entry_stores_the_token_and_loads_a_plain_type() {
     h.get_by(|n| n.role() == Role::Status && n.label().is_some_and(|l| l == warning));
     assert!(!secret_kept(&h, FHIR_TOKEN));
     assert!(srv.requests().iter().all(|r| r.authorized));
+}
+
+/// Get data › Intune Data Warehouse (v2): the feed URL, the days of history and an organizational
+/// account's token; Connect refuses a URL without its scheme before anything runs, then stores
+/// the token for the feed (`source.credentials {kind: web, url, authentication: organizational}`,
+/// out of the history, the field emptied), lists the collections through `source.navigate {kind:
+/// intune, url, max_history_days}`, each an `IntuneV2.Contents(url, [maxHistoryDays = n])` query
+/// that previews (the days applied by the warehouse) and loads through the OData connector, every
+/// request with the token.
+#[test]
+fn the_intune_entry_stores_the_token_and_loads_a_collection() {
+    use bicraft_webdata::fake;
+    let srv = fake::start_intune().unwrap();
+    let url = srv.url(&format!("{}?api-version=v1.0", fake::INTUNE_FEED));
+    let mut h = new_app("en-US", |_| {});
+    click(&mut h, "Get data");
+    click(&mut h, "Intune Data Warehouse (v2)");
+    assert!(connect_off(&h));
+    password_field(&h, "Access token");
+    type_into(
+        &mut h,
+        "Feed URL",
+        "fef.example.test/ReportingService/DataWarehouseFEService",
+    );
+    click(&mut h, "Connect");
+    let problem = h.state().cmd.get_data.as_ref().and_then(|d| d.problem.clone());
+    assert!(
+        problem.is_some_and(|p| p.contains("https://"))
+            && count_sent(&h, "source.navigate") == 0
+            && count_sent(&h, "source.credentials") == 0,
+        "a URL without its scheme is refused before anything runs"
+    );
+    type_into(&mut h, "Feed URL", &url);
+    pick(&mut h, "Days of history", "2 days");
+    type_into(&mut h, "Access token", fake::INTUNE_TOKEN);
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the token");
+    assert_eq!(
+        (
+            c["kind"].as_str(),
+            c["url"].as_str(),
+            c["authentication"].as_str()
+        ),
+        (Some("web"), Some(url.as_str()), Some("organizational")),
+        "{c}"
+    );
+    assert!(c["token"].is_null(), "{c}");
+    assert!(
+        h.state()
+            .cmd
+            .get_data
+            .as_ref()
+            .is_some_and(|d| d.service.secret.0.is_empty()),
+        "the token field is emptied once sent"
+    );
+    until(&mut h, "the collections", |a| listed(a, 2));
+    assert_eq!(
+        last_sent(&h, "source.navigate").unwrap(),
+        json!({"kind": "intune", "url": url, "max_history_days": 2})
+    );
+    let m = item_m(h.state(), "dates");
+    assert!(
+        m.contains(&format!("IntuneV2.Contents(\"{url}\", [maxHistoryDays = 2])")),
+        "{m}"
+    );
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("dates  (table)"))
+        .click();
+    steps(&mut h, 3);
+    until(&mut h, "the preview", previewed);
+    assert_eq!(
+        last_sent(&h, "query.preview").unwrap()["allow_connectors"],
+        json!(["odata"])
+    );
+    // the warehouse keeps the last two of its five days
+    assert_eq!(preview_rows(h.state()), 2);
+    load(&mut h, "dates", "dates");
+    assert!(!secret_kept(&h, fake::INTUNE_TOKEN));
+    let bearer = format!("Bearer {}", fake::INTUNE_TOKEN);
+    let seen = srv.seen();
+    assert!(
+        !seen.is_empty()
+            && seen
+                .iter()
+                .all(|r| r.header("Authorization") == Some(bearer.as_str()))
+    );
+}
+
+/// A session whose sign-ins are remembered in a memory store, never the user's.
+pub(super) fn memory_sign_ins(s: &mut bicraft_engine::Session) {
+    s.sign_ins = bicraft_engine::signin::SignIns::with_store(Arc::new(
+        bicraft_auth::signin_store::MemoryStore::default(),
+    ));
+}
+
+/// The Get data sign-in's state (`pending`, `signed_in`, `failed`).
+pub(super) fn sign_in_state(a: &App) -> Option<String> {
+    a.cmd
+        .get_data
+        .as_ref()
+        .and_then(|d| d.sign_in.state.as_ref())
+        .map(|s| s.state.clone())
+}
+
+/// Types the fake provider's application, tenant and authority, runs Sign in with Microsoft
+/// Entra ID, plays the browser on the page it opened and waits for the account.
+fn sign_in_in_the_browser(h: &mut Harness<'_, App>, p: &bicraft_auth::fake_provider::FakeProvider) {
+    use bicraft_auth::fake_provider::{self, ACCOUNT, CLIENT_ID};
+    type_into(h, "Application ID", CLIENT_ID);
+    type_into(h, "Tenant", "contoso.example");
+    type_into(h, "Authority", &p.authority());
+    click(h, "Sign in with Microsoft Entra ID");
+    until(h, "the sign-in page", |a| {
+        a.cmd
+            .get_data
+            .as_ref()
+            .is_some_and(|d| d.sign_in.opened.is_some())
+    });
+    let page = h
+        .state()
+        .cmd
+        .get_data
+        .as_ref()
+        .and_then(|d| d.sign_in.opened.clone())
+        .unwrap_or_default();
+    assert!(page.starts_with(&p.authority()), "{page}");
+    h.get_by_label("Open the sign-in page again");
+    assert_eq!(fake_provider::browse(&page).unwrap(), 200);
+    until(h, "signed in", |a| {
+        sign_in_state(a).as_deref() == Some("signed_in")
+    });
+    steps(h, 2);
+    h.get_by_label(&format!("Signed in as {ACCOUNT}"));
+}
+
+/// Get data › FHIR › Sign in with Microsoft Entra ID: `source.sign_in {kind: fhir, url}` with the
+/// application, tenant and authority typed (the browser flow, remembered), the page opened, the
+/// sign-in followed until the account shows; Connect then stores no credential and the server
+/// receives the sign-in's token, its audience the server's base URL; previews and Load read with
+/// it, and no issued token reaches the command history.
+#[test]
+fn the_fhir_entry_signs_in_with_microsoft_entra_id() {
+    use bicraft_fhir::fake::{self, Script};
+    let p = Arc::new(bicraft_auth::fake_provider::start().unwrap());
+    let resources = vec![
+        json!({"resourceType": "Location", "id": "l1", "status": "active"}),
+        json!({"resourceType": "Location", "id": "l2", "status": "inactive"}),
+    ];
+    let srv = fake::start(Script::new(None, &["Location"], resources)).unwrap();
+    let url = srv.url();
+    let mut h = new_app("en-US", |s| {
+        memory_sign_ins(s);
+        s.fhir_settings = Some(bicraft_engine::FhirSettings {
+            encrypt: false,
+            page_size: None,
+            ..bicraft_engine::FhirSettings::default()
+        });
+    });
+    click(&mut h, "Get data");
+    click(&mut h, "FHIR");
+    // no server typed: nothing to sign in to
+    assert!(
+        h.get_by_label("Sign in with Microsoft Entra ID")
+            .accesskit_node()
+            .is_disabled()
+    );
+    type_into(&mut h, "URL", &url);
+    sign_in_in_the_browser(&mut h, &p);
+    let sent = last_sent(&h, "source.sign_in").expect("Sign in runs source.sign_in");
+    assert_eq!(
+        (
+            sent["kind"].as_str(),
+            sent["url"].as_str(),
+            sent["flow"].as_str(),
+            sent["remember"].as_bool(),
+            sent["client_id"].as_str()
+        ),
+        (
+            Some("fhir"),
+            Some(url.as_str()),
+            Some("browser"),
+            Some(true),
+            Some(bicraft_auth::fake_provider::CLIENT_ID)
+        ),
+        "{sent}"
+    );
+    click(&mut h, "Connect");
+    assert_eq!(count_sent(&h, "source.credentials"), 0);
+    until(&mut h, "the resource types", |a| listed(a, 1));
+    until(&mut h, "the preview", previewed);
+    assert_eq!(preview_rows(h.state()), 2);
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| has_table(a, "Location"));
+    let scope = format!("{url}/user_impersonation");
+    let asked = srv.requests();
+    assert!(
+        !asked.is_empty()
+            && asked
+                .iter()
+                .all(|r| r.token.as_deref().is_some_and(|t| p.valid(t, &scope))),
+        "{asked:?}"
+    );
+    assert!(p.issued().iter().all(|t| !secret_kept(&h, t)));
+}
+
+// tokens of the fake STS and BigQuery server only
+const BQ_ENTRA: &str = "eyJ.ui-bigquery-entra-token.sig";
+const BQ_GOOGLE: &str = "ya29.ui-bigquery-google-token";
+const BQ_AUDIENCE: &str = "//iam.googleapis.com/locations/global/workforcePools/bq-pool/providers/entra";
+const BQ_SCOPE: &str = "api://bq-federation/.default";
+
+fn bigquery_answer(q: &str) -> bicraft_bigquery::fake::Reply {
+    use bicraft_bigquery::fake::Reply;
+    if q.starts_with("SELECT `id`, `qty` FROM `proj-1`.`shop`.`orders`") {
+        let rows = [vec![Some("1"), Some("3")], vec![Some("2"), Some("5")]];
+        return Reply::rows(&[("id", "INT64"), ("qty", "INT64")], &rows);
+    }
+    Reply::error(400, "invalidQuery", &format!("the fake cannot run `{q}`"))
+}
+
+/// Get data › Google BigQuery (Microsoft Entra ID), next to Google BigQuery: Connect waits for the
+/// billing project; a pasted Entra token is stored for `GoogleBigQueryAad` (out of the history,
+/// the field emptied); the advanced options go to `source.navigate {kind: bigquery_entra}` and
+/// into the function's record; Sign in with Microsoft Entra ID asks for the scope typed
+/// (`source.sign_in {kind: bigquery, scope}`) and replaces the pasted token; the fake STS
+/// exchanges the sign-in's token, and the table previews and loads in the billing project.
+#[test]
+fn the_bigquery_entra_entry_signs_in_and_loads() {
+    use bicraft_bigquery::fake;
+    let p = Arc::new(bicraft_auth::fake_provider::start().unwrap());
+    let cols = [("id", "INT64"), ("qty", "INT64")];
+    let mut script = fake::Script::new(
+        BQ_GOOGLE,
+        &["proj-1"],
+        vec![fake::Table::new("proj-1", "shop", "orders", &cols)],
+        Arc::new(bigquery_answer),
+    );
+    script.sts = Some(fake::Sts {
+        subject_token: BQ_ENTRA.into(),
+        audience: BQ_AUDIENCE.into(),
+    });
+    let check = Arc::clone(&p);
+    script.subject_check = Some(Arc::new(move |t: &str| t == BQ_ENTRA || check.valid(t, BQ_SCOPE)));
+    let srv = fake::start(script).unwrap();
+    let (root, sts) = (srv.root(), srv.sts_url());
+    let mut h = new_app("en-US", move |s| {
+        memory_sign_ins(s);
+        s.bigquery_settings = Some(bicraft_engine::BigQuerySettings {
+            api_root: root.clone(),
+            sts_url: sts.clone(),
+            ..bicraft_engine::BigQuerySettings::default()
+        });
+    });
+    click(&mut h, "Get data");
+    // the entry sits right after Google BigQuery's
+    let after = crate::get_data::Source::ALL
+        .iter()
+        .position(|s| *s == crate::get_data::Source::BigQuery)
+        .and_then(|i| crate::get_data::Source::ALL.get(i + 1).copied());
+    assert_eq!(after, Some(crate::get_data::Source::BigQueryEntra));
+    click(&mut h, "Google BigQuery (Microsoft Entra ID)");
+    assert!(connect_off(&h));
+    password_field(&h, "Access token");
+    type_into(&mut h, "Billing project ID", "bill-7");
+    type_into(&mut h, "Audience URI", BQ_AUDIENCE);
+    h.get_by(|n| n.role() == Role::CheckBox && n.label().as_deref() == Some("Use Storage API"))
+        .click();
+    steps(&mut h, 2);
+    type_into(&mut h, "Connection timeout (seconds)", "0");
+    click(&mut h, "Connect");
+    let problem = h.state().cmd.get_data.as_ref().and_then(|d| d.problem.clone());
+    assert!(
+        problem.is_some_and(|p| p.contains("86400")) && count_sent(&h, "source.navigate") == 0,
+        "a timeout out of range is refused before anything runs"
+    );
+    type_into(&mut h, "Connection timeout (seconds)", "30");
+    type_into(&mut h, "Command timeout (seconds)", "90");
+    type_into(&mut h, "Access token", BQ_ENTRA);
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the token");
+    assert_eq!(
+        (c["kind"].as_str(), c["server"].as_str()),
+        (Some("bigquery"), Some("GoogleBigQueryAad")),
+        "{c}"
+    );
+    assert!(c["token"].is_null(), "{c}");
+    assert!(
+        h.state()
+            .cmd
+            .get_data
+            .as_ref()
+            .is_some_and(|d| d.service.secret.0.is_empty()),
+        "the token field is emptied once sent"
+    );
+    until(&mut h, "the items", |a| listed(a, 1));
+    assert_eq!(
+        last_sent(&h, "source.navigate").unwrap(),
+        json!({
+            "kind": "bigquery_entra",
+            "billing_project": "bill-7",
+            "audience": BQ_AUDIENCE,
+            "use_storage_api": false,
+            "connection_timeout": 30,
+            "command_timeout": 90,
+        })
+    );
+    let m = item_m(h.state(), "proj-1.shop.orders");
+    assert!(
+        m.contains(&format!(
+            "GoogleBigQueryAad.Database(\"bill-7\", [BYOID_AudienceUri=\"{BQ_AUDIENCE}\", UseStorageApi=false, ConnectionTimeout=#duration(0, 0, 0, 30), CommandTimeout=#duration(0, 0, 1, 30)])"
+        )),
+        "{m}"
+    );
+    assert!(!secret_kept(&h, BQ_ENTRA));
+
+    // the sign-in: its scope is required, then it replaces the pasted token
+    click(&mut h, "Back");
+    assert!(
+        h.get_by_label("Sign in with Microsoft Entra ID")
+            .accesskit_node()
+            .is_disabled()
+    );
+    type_into(&mut h, "Scope", BQ_SCOPE);
+    sign_in_in_the_browser(&mut h, &p);
+    let sent = last_sent(&h, "source.sign_in").expect("Sign in runs source.sign_in");
+    assert_eq!(
+        (sent["kind"].as_str(), sent["scope"].as_str()),
+        (Some("bigquery"), Some(BQ_SCOPE)),
+        "{sent}"
+    );
+    let stored = count_sent(&h, "source.credentials");
+    click(&mut h, "Connect");
+    assert_eq!(count_sent(&h, "source.credentials"), stored);
+    until(&mut h, "the items again", |a| listed(a, 1));
+    until(&mut h, "the preview", previewed);
+    assert_eq!(
+        last_sent(&h, "query.preview").unwrap()["allow_connectors"],
+        json!(["bigquery"])
+    );
+    assert_eq!(preview_rows(h.state()), 2);
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| has_table(a, "orders"));
+    let seen = srv.seen();
+    let last = seen
+        .exchanges
+        .last()
+        .and_then(|(f, _)| f.get("subject_token").cloned())
+        .unwrap_or_default();
+    assert!(p.valid(&last, BQ_SCOPE), "the sign-in's token is exchanged");
+    assert!(seen.signed.iter().all(|ok| *ok), "{:?}", seen.requests);
+    assert!(
+        !seen.queries.is_empty() && seen.queries.iter().all(|(q, _)| q == "bill-7"),
+        "{:?}",
+        seen.queries
+    );
+    assert!(p.issued().iter().all(|t| !secret_kept(&h, t)));
+}
+
+/// A control Tab should reach: its role and its label.
+type Stop = (fn(Role) -> bool, &'static str);
+
+/// Tab moves through every field of the BigQuery (Microsoft Entra ID) and FHIR entries, the
+/// sign-in's included, then through the sign-in of the Fabric (its host first) and OData entries.
+#[test]
+fn the_entra_sign_in_fields_take_tab() {
+    let mut h = new_app("en-US", |_| {});
+    let focused = |h: &Harness<'_, App>, role: fn(Role) -> bool, label: &str| {
+        h.get_by(|n| role(n.role()) && n.label().as_deref() == Some(label))
+            .is_focused()
+    };
+    let tab = |h: &mut Harness<'_, App>| {
+        h.key_press_modifiers(Modifiers::NONE, Key::Tab);
+        steps(h, 2);
+    };
+    let radio = |r: Role| r == Role::RadioButton;
+    let check = |r: Role| r == Role::CheckBox;
+    let button = |r: Role| r == Role::Button;
+    let sign_in: [Stop; 6] = [
+        (radio, "In the browser"),
+        (radio, "With a device code"),
+        (text_input, "Application ID"),
+        (text_input, "Tenant"),
+        (text_input, "Authority"),
+        (text_input, "Scope"),
+    ];
+    click(&mut h, "Get data");
+    click(&mut h, "Google BigQuery (Microsoft Entra ID)");
+    type_into(&mut h, "Scope", BQ_SCOPE);
+    h.get_by(|n| text_input(n.role()) && n.label().as_deref() == Some("Billing project ID"))
+        .click();
+    steps(&mut h, 2);
+    let bigquery: [Stop; 5] = [
+        (text_input, "Audience URI"),
+        (check, "Use Storage API"),
+        (text_input, "Connection timeout (seconds)"),
+        (text_input, "Command timeout (seconds)"),
+        (text_input, "Access token"),
+    ];
+    let end: [Stop; 2] = [
+        (check, "Stay signed in (kept in this computer's credential store)"),
+        (button, "Sign in with Microsoft Entra ID"),
+    ];
+    for (role, next) in bigquery.iter().chain(sign_in.iter()).chain(end.iter()) {
+        tab(&mut h);
+        assert!(focused(&h, *role, next), "{next}");
+    }
+    click(&mut h, "FHIR");
+    type_into(&mut h, "URL", "https://fhir.example.test/r4");
+    h.get_by(|n| text_input(n.role()) && n.label().as_deref() == Some("Access token"))
+        .click();
+    steps(&mut h, 2);
+    for (role, next) in sign_in.iter().take(5).chain(end.iter()) {
+        tab(&mut h);
+        assert!(focused(&h, *role, next), "{next}");
+    }
+    // the Fabric entries pick the host first
+    click(&mut h, "SQL database in Fabric");
+    h.get_by(|n| text_input(n.role()) && n.label().as_deref() == Some("SQL database ID"))
+        .click();
+    steps(&mut h, 2);
+    let fabric: [Stop; 2] = [
+        (radio, "api.fabric.microsoft.com"),
+        (radio, "fabric.microsoft.com"),
+    ];
+    for (role, next) in fabric.iter().chain(sign_in.iter().take(5)).chain(end.iter()) {
+        tab(&mut h);
+        assert!(focused(&h, *role, next), "{next}");
+    }
+    // OData: the feed, its authentication, then the sign-in
+    click(&mut h, "OData feed");
+    type_into(&mut h, "Feed URL", "https://odata.example.test/feed/");
+    tab(&mut h);
+    assert!(
+        h.get_by_role_and_label(Role::ComboBox, "Authentication")
+            .is_focused()
+    );
+    for (role, next) in sign_in.iter().take(5).chain(end.iter()) {
+        tab(&mut h);
+        assert!(focused(&h, *role, next), "{next}");
+    }
+}
+
+/// The sign-in entries' names in French: BigQuery (Microsoft Entra ID), FHIR, OData, Fabric.
+#[test]
+fn the_entra_sign_in_entries_speak_french() {
+    let mut h = new_app("fr-FR", |_| {});
+    let field = |h: &Harness<'_, App>, label: &str| {
+        h.get_by(|n| text_input(n.role()) && n.label().as_deref() == Some(label));
+    };
+    click(&mut h, "Obtenir des données");
+    click(&mut h, "Google BigQuery (Microsoft Entra ID)");
+    for f in [
+        "ID du projet de facturation",
+        "URI d'audience",
+        "Délai de connexion (secondes)",
+        "Délai de la commande (secondes)",
+        "Jeton d'accès",
+        "ID d'application",
+        "Locataire",
+        "Autorité",
+        "Étendue",
+    ] {
+        field(&h, f);
+    }
+    h.get_by(|n| n.role() == Role::CheckBox && n.label().as_deref() == Some("Utiliser l'API Storage"));
+    h.get_by(|n| n.role() == Role::RadioButton && n.label().as_deref() == Some("Avec un code d'appareil"));
+    h.get_by_label("Options avancées");
+    h.get_by_label("Se connecter avec Microsoft Entra ID");
+    click(&mut h, "FHIR");
+    field(&h, "ID d'application");
+    assert!(
+        h.query_by(|n| text_input(n.role()) && n.label().as_deref() == Some("Étendue"))
+            .is_none(),
+        "FHIR's scope is its server's"
+    );
+    h.get_by_label("Se connecter avec Microsoft Entra ID");
+    click(&mut h, "Flux OData");
+    field(&h, "ID d'application");
+    h.get_by_label("Se connecter avec Microsoft Entra ID");
+    click(&mut h, "Base de données SQL dans Fabric");
+    h.get_by_label("Se connecter à");
+    h.get_by(|n| n.role() == Role::RadioButton && n.label().as_deref() == Some("fabric.microsoft.com"));
+    h.get_by_label("Se connecter avec Microsoft Entra ID");
+}
+
+/// The Navigator's preview: its column names and its rows.
+fn preview_of(a: &App) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
+    a.cmd
+        .get_data
+        .as_ref()
+        .and_then(|d| d.nav.as_ref())
+        .and_then(|n| n.preview.as_ref())
+        .and_then(|p| p.as_ref().ok())
+        .map(|p| (p.columns.iter().map(|c| c.0.clone()).collect(), p.rows.clone()))
+        .unwrap_or_default()
+}
+
+/// Get data › Elasticsearch › Key column name: Connect sends the name typed, trimmed
+/// (`source.navigate {kind: elasticsearch, url, key_column}`), each item writes
+/// `ElasticSearch.Database(url, "ID")`, and the preview's first column holds the documents'
+/// identifiers, read through the fake cluster's search API (a point in time opened, then closed).
+#[test]
+fn the_elasticsearch_entry_reads_document_ids_into_the_key_column() {
+    use bicraft_opensearch::fake::{self, Auth, Index, Script};
+    let rows: Vec<Vec<serde_json::Value>> = (1..=3)
+        .map(|i: i64| vec![json!(format!("North{i}")), json!(i * 10)])
+        .collect();
+    let srv = fake::start(Script::elasticsearch(
+        vec![Index::new(
+            "orders",
+            &[("region", "keyword"), ("amount", "long")],
+            &rows,
+        )],
+        Auth::None,
+    ))
+    .unwrap();
+    let url = format!("http://127.0.0.1:{}", srv.port());
+    let mut h = new_app("en-US", |_| {});
+    click(&mut h, "Get data");
+    click(&mut h, "Elasticsearch");
+    type_into(&mut h, "URL", &url);
+    type_into(&mut h, "Key column name", " ID ");
+    click(&mut h, "Connect");
+    until(&mut h, "the index", |a| listed(a, 1));
+    assert_eq!(
+        last_sent(&h, "source.navigate").unwrap(),
+        json!({"kind": "elasticsearch", "url": url, "key_column": "ID"})
+    );
+    let m = item_m(h.state(), "orders");
+    assert!(
+        m.contains(&format!("ElasticSearch.Database(\"{url}\", \"ID\")")),
+        "{m}"
+    );
+    until(&mut h, "the preview", previewed);
+    let (columns, rows) = preview_of(h.state());
+    assert_eq!(columns, ["ID", "region", "amount"]);
+    let ids: Vec<&serde_json::Value> = rows.iter().filter_map(|r| r.first()).collect();
+    assert_eq!(ids, [&json!("orders-1"), &json!("orders-2"), &json!("orders-3")]);
+    assert_eq!(srv.seen().pits_opened, ["orders"]);
+    assert_eq!(srv.open_pits(), 0);
+}
+
+/// Get data › OData feed › Sign in with Microsoft Entra ID: `source.sign_in {kind: odata, url}`
+/// for the feed typed, the page opened and the sign-in followed until the account shows;
+/// Connect (anonymous: nothing stored) then lists the entity sets and previews one through a
+/// server that answers only the sign-in's token for its host (`<base>/.default`), and no issued
+/// token reaches the command history.
+#[test]
+fn the_odata_entry_signs_in_with_microsoft_entra_id() {
+    let p = Arc::new(bicraft_auth::fake_provider::start().unwrap());
+    let p2 = Arc::clone(&p);
+    let srv = bicraft_webdata::fake::start(Arc::new(move |r, base| {
+        let scope = format!("{base}/.default");
+        let signed = r
+            .header("authorization")
+            .and_then(|h| h.strip_prefix("Bearer "))
+            .is_some_and(|t| p2.valid(t, &scope));
+        if signed {
+            bicraft_webdata::fake::shop(r, base)
+        } else {
+            bicraft_webdata::fake::Reply::status(401)
+        }
+    }))
+    .unwrap();
+    let feed = srv.url("/odata/");
+    let mut h = new_app("en-US", memory_sign_ins);
+    click(&mut h, "Get data");
+    click(&mut h, "OData feed");
+    assert!(
+        h.get_by_label("Sign in with Microsoft Entra ID")
+            .accesskit_node()
+            .is_disabled(),
+        "no feed typed: nothing to sign in to"
+    );
+    type_into(&mut h, "Feed URL", &feed);
+    sign_in_in_the_browser(&mut h, &p);
+    let sent = last_sent(&h, "source.sign_in").expect("Sign in runs source.sign_in");
+    assert_eq!(
+        (sent["kind"].as_str(), sent["url"].as_str(), sent["flow"].as_str()),
+        (Some("odata"), Some(feed.as_str()), Some("browser")),
+        "{sent}"
+    );
+    assert!(sent.get("scope").is_none(), "the engine's default: {sent}");
+    click(&mut h, "Connect");
+    assert_eq!(count_sent(&h, "source.credentials"), 0);
+    until(&mut h, "the entity sets", |a| listed(a, 2));
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Products  (table)"))
+        .click();
+    steps(&mut h, 3);
+    until(&mut h, "the preview", previewed);
+    assert!(preview_rows(h.state()) > 0);
+    assert!(p.issued().iter().all(|t| !secret_kept(&h, t)));
+}
+
+/// Get data › Dataverse › Sign in with Microsoft Entra ID: `source.sign_in {kind: sqlserver,
+/// server}` for the environment typed (the engine's scope: the environment's own URL, Azure SQL's
+/// for this test server), then Connect lists the environment's tables and previews one through
+/// the SQL Server connector, every login with the sign-in's token.
+#[test]
+fn the_dataverse_entry_signs_in_with_microsoft_entra_id() {
+    use bicraft_sqlserver::fake::{self, Script};
+    let p = Arc::new(bicraft_auth::fake_provider::start().unwrap());
+    let p2 = Arc::clone(&p);
+    let srv = fake::start(Script {
+        token: Some(Arc::new(move |t: &str| {
+            p2.valid(t, bicraft_auth::signin::AZURE_SQL_SCOPE)
+        })),
+        ..Script::new("unused", "unused-pw", Arc::new(sql_answer))
+    })
+    .unwrap();
+    let server = srv.server();
+    let mut h = new_app("en-US", |s| {
+        memory_sign_ins(s);
+        s.sql_settings = Some(bicraft_engine::SqlSettings {
+            extra_roots: bicraft_sqlserver::tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..bicraft_engine::SqlSettings::default()
+        });
+    });
+    click(&mut h, "Get data");
+    click(&mut h, "Dataverse");
+    assert!(
+        h.get_by_label("Sign in with Microsoft Entra ID")
+            .accesskit_node()
+            .is_disabled()
+    );
+    type_into(&mut h, "Environment domain", &server);
+    sign_in_in_the_browser(&mut h, &p);
+    let sent = last_sent(&h, "source.sign_in").expect("Sign in runs source.sign_in");
+    assert_eq!(
+        (sent["kind"].as_str(), sent["server"].as_str()),
+        (Some("sqlserver"), Some(server.as_str())),
+        "{sent}"
+    );
+    click(&mut h, "Connect");
+    until(&mut h, "the tables", |a| listed(a, 2));
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Orders  (table)"))
+        .click();
+    steps(&mut h, 3);
+    until(&mut h, "the preview", previewed);
+    assert_eq!(preview_rows(h.state()), 2);
+    let auth = srv.seen().auth;
+    assert!(!auth.is_empty() && auth.iter().all(|a| a == "token"), "{auth:?}");
+    assert!(p.issued().iter().all(|t| !secret_kept(&h, t)));
+}
+
+/// Sign in with Microsoft Entra ID on the Intune, Common Data Service (legacy), Business Central
+/// and Fabric entries runs `source.sign_in` for each one's own source: the feed or environment
+/// typed (a URL without its scheme refused before anything runs), Business Central's API, and
+/// the Fabric host picked (the REST API by default, or the SQL endpoints').
+#[test]
+fn each_entra_entry_signs_in_for_its_own_source() {
+    let p = bicraft_auth::fake_provider::start().unwrap();
+    let mut h = new_app("en-US", memory_sign_ins);
+    let sign_in = |h: &mut Harness<'_, App>| {
+        let before = count_sent(h, "source.sign_in");
+        click(h, "Sign in with Microsoft Entra ID");
+        if count_sent(h, "source.sign_in") == before {
+            return None;
+        }
+        let v = last_sent(h, "source.sign_in").unwrap_or_default();
+        Some((
+            v["kind"].as_str().map(str::to_string),
+            v["url"].as_str().or(v["server"].as_str()).map(str::to_string),
+        ))
+    };
+    let some = |kind: &str, at: &str| Some((Some(kind.to_string()), Some(at.to_string())));
+    click(&mut h, "Get data");
+    click(&mut h, "Intune Data Warehouse (v2)");
+    type_into(&mut h, "Application ID", bicraft_auth::fake_provider::CLIENT_ID);
+    type_into(&mut h, "Authority", &p.authority());
+    let feed = "https://fef.example.test/ReportingService/DataWarehouseFEService?api-version=v1.0";
+    type_into(&mut h, "Feed URL", feed);
+    assert_eq!(sign_in(&mut h), some("web", feed));
+    click(&mut h, "Common Data Service (legacy)");
+    type_into(&mut h, "Environment URL", "org.crm.example.test");
+    assert_eq!(sign_in(&mut h), None, "a URL without its scheme");
+    let problem = h.state().cmd.get_data.as_ref().and_then(|d| d.problem.clone());
+    assert!(problem.is_some_and(|p| p.contains("https://")));
+    type_into(&mut h, "Environment URL", "https://org.crm.example.test/");
+    assert_eq!(sign_in(&mut h), some("web", "https://org.crm.example.test/"));
+    click(&mut h, "Dynamics 365 Business Central");
+    assert_eq!(
+        sign_in(&mut h),
+        some("web", "https://api.businesscentral.dynamics.com/")
+    );
+    click(&mut h, "SQL database in Fabric");
+    assert_eq!(sign_in(&mut h), some("sqlserver", "api.fabric.microsoft.com"));
+    h.get_by(|n| n.role() == Role::RadioButton && n.label().as_deref() == Some("fabric.microsoft.com"))
+        .click();
+    steps(&mut h, 2);
+    assert_eq!(sign_in(&mut h), some("sqlserver", "fabric.microsoft.com"));
+    click(&mut h, "Fabric SQL analytics endpoint");
+    h.get_by(|n| n.role() == Role::RadioButton && n.label().as_deref() == Some("api.fabric.microsoft.com"))
+        .click();
+    steps(&mut h, 2);
+    assert_eq!(sign_in(&mut h), some("sqlserver", "api.fabric.microsoft.com"));
 }

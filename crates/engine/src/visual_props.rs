@@ -2345,7 +2345,7 @@ fn parse_container(c: &Value) -> Option<Typed> {
 }
 
 /// A short alias for `entity` (its first letter, like Desktop), not in `taken`.
-fn alias_for(entity: &str, taken: &[String]) -> String {
+pub(crate) fn alias_for(entity: &str, taken: &[String]) -> String {
     let base = entity
         .chars()
         .next()
@@ -3034,9 +3034,11 @@ pub(crate) fn extract_filters(cfg: Option<&Value>) -> Option<Value> {
 /// One filter card of a `filterConfig` as the snapshot lists it (docs/view-snapshot.md, "Filters
 /// pane"): `{name, field, kind, table, column | measure, function, type, condition, how_created,
 /// hidden, locked}`. `type` is `basic`, `advanced`, `topn` or `relative` for a condition BIcraft reads,
-/// `none` for a card without one, `other` for one it does not (kept as written); `condition` is
-/// the condition in `visual.filter`'s parameters (`in` / `not_in`, `op` + `value` or
-/// `conditions` + `logic`, `top` + `by` + `direction`, `relative`).
+/// `include` or `exclude` for an Include or Exclude card (`kind: points`, the condition
+/// `{points: [[{field, value}]]}`, docs/formats/pbir.md "Include and Exclude"), `none` for a card
+/// without one, `other` for one it does not (kept as written); `condition` is the condition in
+/// `visual.filter`'s parameters (`in` / `not_in`, `op` + `value` or `conditions` + `logic`, `top`
+/// + `by` + `direction`, `relative`).
 pub(crate) fn card_json(c: &Value) -> Value {
     let field = c.get("field").and_then(|f| field_from_json(f, &Vec::new(), None));
     let mut o = Map::new();
@@ -3072,7 +3074,19 @@ pub(crate) fn card_json(c: &Value) -> Value {
             };
             (ty, j)
         }
-        (Some(_), None) => ("other", Value::Null),
+        (Some(_), None) => match crate::point_filter::card_points(c) {
+            // Include and Exclude: the points, as Desktop's Filters pane lists them
+            Some(points) => {
+                o.insert("kind".into(), json!("points"));
+                let ty = if c.get("type").and_then(Value::as_str) == Some("Exclude") {
+                    "exclude"
+                } else {
+                    "include"
+                };
+                (ty, json!({ "points": points }))
+            }
+            None => ("other", Value::Null),
+        },
     };
     o.insert("type".into(), json!(ty));
     o.insert("condition".into(), condition);
@@ -3412,9 +3426,16 @@ pub(crate) fn has_condition(p: &Value) -> bool {
 }
 
 pub(crate) fn visual_filter(s: &mut Session, p: &Value) -> Result<Value, String> {
-    let mut keys = vec!["page", "visual"];
+    let mut keys = vec!["page", "visual", "card"];
     keys.extend_from_slice(FILTER_PARAMS);
     allow(p, &keys)?;
+    if p.get("card").is_some_and(|c| !c.is_null()) {
+        // a card by its name (Include and Exclude have no field): its lock and eye only
+        if p.get("field").is_some_and(|f| !f.is_null()) || has_condition(p) {
+            return Err("`card` takes only `hidden` and `locked` (a condition is set with `field`)".into());
+        }
+        return crate::filter_edit::named_card(s, p, false);
+    }
     if !has_condition(p) {
         return crate::filter_edit::filter_card(s, p, crate::filter_edit::Scope::Visual);
     }
@@ -3451,7 +3472,16 @@ pub(crate) fn add_filter(v: &mut Visual, item: Value, model: Option<&SemanticMod
 }
 
 pub(crate) fn visual_clear_filters(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["page", "visual", "field", "keep_cards"])?;
+    allow(p, &["page", "visual", "field", "keep_cards", "card"])?;
+    if p.get("card").is_some_and(|c| !c.is_null()) {
+        // a card by its name (Include and Exclude have no field): removed
+        if p.get("field").is_some_and(|f| !f.is_null())
+            || crate::params::opt_bool(p, "keep_cards")? == Some(true)
+        {
+            return Err("`card` removes that card; it takes neither `field` nor `keep_cards`".into());
+        }
+        return crate::filter_edit::named_card(s, p, true);
+    }
     let text = p.get("field").and_then(Value::as_str).map(str::to_string);
     if p.get("field").is_some_and(|f| !f.is_null() && !f.is_string()) {
         return Err("parameter `field` must be a string".into());

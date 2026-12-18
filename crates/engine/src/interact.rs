@@ -138,8 +138,9 @@ pub struct Interactions {
     trees: HashMap<(String, String), Value>,
     /// Bumped by every change (the viewer's `interaction.seq`).
     seq: u64,
-    /// The reader's drill state of each drilled visual, by (page, visual) ([`drill`]).
-    drills: HashMap<(String, String), drill::Drill>,
+    /// The reader's drill states of each drilled visual, by (page, visual): one per drill role
+    /// (a matrix's Rows and Columns keep their own, as in Desktop) ([`drill`]).
+    drills: HashMap<(String, String), Vec<drill::Drill>>,
     /// The filters of each drillthrough page, set by the last drillthrough to it.
     through: HashMap<String, drill::Through>,
     /// The report-page tooltip shown (the hovered point).
@@ -709,12 +710,21 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                         .cloned()
                         .ok_or("a point has 1 grouping value or more")?;
                     let key = (page.name.clone(), v.name.clone());
-                    // drill mode: a click drills into the point (at the lowest level it selects)
-                    let mut drilled = false;
-                    if let Some(mut d) = next.drills.get(&key).filter(|d| d.mode).cloned() {
+                    // drill mode: a click drills into the point; at the lowest level it does
+                    // nothing, it never selects (Desktop 2.161.851.0,
+                    // docs/formats/drill-desktop.md)
+                    let mut drill_mode = false;
+                    if let Some(mut d) = next
+                        .drills
+                        .get(&key)
+                        .and_then(|ds| ds.iter().find(|d| d.mode))
+                        .cloned()
+                    {
+                        drill_mode = true;
                         let shown = displayed(s.model.as_ref(), &shown_full);
-                        if drill::down(&mut d, &shown, &point).is_ok() {
-                            next.drills.insert(key, d);
+                        let drilled = drill::down(&mut d, &shown, &point).is_ok();
+                        if drilled {
+                            drill::put(next.drills.entry(key).or_default(), d);
                             if next
                                 .selections
                                 .get(&page.name)
@@ -722,11 +732,10 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                             {
                                 next.selections.remove(&page.name);
                             }
-                            result.insert("drilled".into(), json!(true));
-                            drilled = true;
                         }
+                        result.insert("drilled".into(), json!(drilled));
                     }
-                    if !drilled {
+                    if !drill_mode {
                         if group.len() > 1 {
                             select_points(&mut next, &page.name, &v.name, group, ctrl);
                         } else {
@@ -742,9 +751,9 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
             let role = p.get("role").and_then(Value::as_str);
             let key = (page.name.clone(), v.name.clone());
             let model = s.model.as_ref();
-            let mut d = match next.drills.get(&key) {
-                Some(d) if role.is_none_or(|r| d.hier.role.eq_ignore_ascii_case(r)) => d.clone(),
-                _ => {
+            let mut d = match next.drills.get(&key).and_then(|ds| drill::pick(ds, role)) {
+                Some(d) => d.clone(),
+                None => {
                     let h = drill::hierarchy(model, v, role).ok_or_else(|| {
                         format!(
                             "visual `{}` has no drill hierarchy (two or more columns in a drill role: an axis, \
@@ -788,7 +797,7 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
             {
                 next.selections.remove(&page.name);
             }
-            next.drills.insert(key, d);
+            drill::put(next.drills.entry(key).or_default(), d);
         }
         "drillthrough" => {
             let (page, v) = find_visual(report, p)?;
@@ -1226,7 +1235,7 @@ pub(crate) fn view_keep_drill(s: &mut Session, p: &Value) -> Result<Value, Strin
     let mut kept = Vec::new();
     if let Some(r) = s.report.as_mut() {
         for k in &keys {
-            let Some(d) = s.interactions.drills.get(k) else {
+            let Some(ds) = s.interactions.drills.get(k) else {
                 continue;
             };
             let Some(v) = r
@@ -1238,7 +1247,9 @@ pub(crate) fn view_keep_drill(s: &mut Session, p: &Value) -> Result<Value, Strin
                 continue;
             };
             let before = v.clone();
-            drill::apply(v, d);
+            for d in ds {
+                drill::apply(v, d);
+            }
             desktop_drill_names(v, &k.0, &k.1);
             if *v != before {
                 kept.push(json!({"page": k.0, "visual": k.1}));
@@ -1329,7 +1340,12 @@ impl Interactions {
     /// expansion), as the data report evaluates it.
     fn shown_visual(&self, page: &Page, v: &Visual) -> Visual {
         let mut x = v.clone();
-        if let Some(d) = self.drills.get(&(page.name.clone(), v.name.clone())) {
+        for d in self
+            .drills
+            .get(&(page.name.clone(), v.name.clone()))
+            .into_iter()
+            .flatten()
+        {
             drill::apply(&mut x, d);
         }
         x
@@ -1377,14 +1393,15 @@ impl Interactions {
                     continue;
                 }
                 let key = (page_name.clone(), name.clone());
-                let d = match self.drills.get(&key) {
+                let mine = self.drills.get(&key).map_or(&[][..], Vec::as_slice);
+                let d = match drill::pick(mine, None) {
                     Some(d) => Some(d.clone()),
                     None => drill::hierarchy(model, v, None).map(|h| drill::stored(v, &h)),
                 };
                 let Some(o) = vj.as_object_mut() else { continue };
                 if let Some(d) = &d {
                     let mut j = drill::drill_json(d, false);
-                    let roles = drill::roles_json(model, v, self.drills.get(&key));
+                    let roles = drill::roles_json(model, v, mine);
                     if let (false, Some(jo)) = (roles.is_empty(), j.as_object_mut()) {
                         jo.insert("roles".into(), Value::Array(roles));
                     }
@@ -2500,12 +2517,21 @@ pub(crate) fn resolve_point(
     Ok(out)
 }
 
-/// The category values of data points of a visual, for Group data (`visual.group_points`):
-/// `points` (`[[{c, v}]]`), else the page's data-point selection when it is in that visual
-/// (Ctrl+click), else `point` (`[{c, v}]`, the point right-clicked). The category is the model column of the first point's first
-/// grouping value; each point gives its value of that column, once. Returns (table, column,
-/// values).
-pub(crate) fn point_values(s: &Session, p: &Value) -> Result<(String, String, Vec<Value>), String> {
+/// The fields of the visual of `p` as its data points' entries index them (`c`): at its
+/// displayed drill level, as bound (a `GroupRef` or a hierarchy level as written, not read as its
+/// column), for Group data (`visual.group_points`).
+pub(crate) fn point_fields(s: &Session, p: &Value) -> Result<Vec<FieldRef>, String> {
+    let report = s.report.as_ref().ok_or("no report is open")?;
+    let (page, v) = find_visual(report, p)?;
+    let shown = s.interactions.shown_visual(page, v);
+    let d = crate::preview::at_drill_level(&shown).unwrap_or(shown);
+    Ok(d.fields.into_iter().map(|b| b.field).collect())
+}
+
+/// The data points of a visual a command acts on: `points` (`[[{c, v}]]`), else the page's
+/// data-point selection when it is in that visual (Ctrl+click), else `point` (`[{c, v}]`, the
+/// point right-clicked).
+pub(crate) fn given_points(s: &Session, p: &Value) -> Result<Vec<Vec<Pv>>, String> {
     let report = s.report.as_ref().ok_or("no report is open")?;
     let (page, v) = find_visual(report, p)?;
     let shown = s.interactions.shown_visual(page, v);
@@ -2538,22 +2564,60 @@ pub(crate) fn point_values(s: &Session, p: &Value) -> Result<(String, String, Ve
             ));
         }
     };
+    Ok(points)
+}
+
+/// The `In` that matches the data points `points` (Include and Exclude, docs/formats/pbir.md
+/// "Include and Exclude"): one expression per grouping column of the first point, one row of
+/// values per point (a point already listed once is not repeated). `from` holds the filter's
+/// sources (alias, table): a table it lacks is added with a new alias, aliased as the visual's
+/// own filters are. Every point gives a value of each of those columns.
+pub(crate) fn points_in(points: &[Vec<Pv>], from: &mut Vec<(String, String)>) -> Result<Value, String> {
     let first = points
         .first()
-        .and_then(|x| x.first())
+        .filter(|x| !x.is_empty())
         .ok_or("no data point is given")?;
-    let (table, column) = (first.table.clone(), first.column.clone());
-    let mut values: Vec<Value> = Vec::new();
-    for pt in &points {
-        let pv = pt
+    let mut exprs = Vec::with_capacity(first.len());
+    for x in first {
+        let alias = match from.iter().find(|(_, t)| *t == x.table) {
+            Some((a, _)) => a.clone(),
+            None => {
+                let taken: Vec<String> = from.iter().map(|(a, _)| a.clone()).collect();
+                let a = crate::visual_props::alias_for(&x.table, &taken);
+                from.push((a.clone(), x.table.clone()));
+                a
+            }
+        };
+        exprs.push(col_expr(&alias, &x.column));
+    }
+    let mut rows: Vec<Value> = Vec::with_capacity(points.len());
+    for pt in points {
+        let row = first
             .iter()
-            .find(|x| x.table == table && x.column == column)
-            .ok_or_else(|| format!("a point has no value of '{table}'[{column}]"))?;
-        if !values.iter().any(|x| same_value(x, &pv.value)) {
-            values.push(pv.value.clone());
+            .map(|x| {
+                pt.iter()
+                    .find(|y| y.table == x.table && y.column == x.column)
+                    .map(|y| literal(&value_literal(&y.value, x.ty)))
+                    .ok_or_else(|| format!("a point has no value of '{}'[{}]", x.table, x.column))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let row = Value::Array(row);
+        if !rows.contains(&row) {
+            rows.push(row);
         }
     }
-    Ok((table, column, values))
+    Ok(json!({"In": {"Expressions": exprs, "Values": rows}}))
+}
+
+/// A filter (`Version` 2) over the sources `from` (alias, table) with the one condition `cond`.
+pub(crate) fn sources_filter(from: &[(String, String)], cond: Value) -> Value {
+    let from: Vec<(&str, &str)> = from.iter().map(|(a, t)| (a.as_str(), t.as_str())).collect();
+    where_filter(&from, vec![cond])
+}
+
+/// Whether two points give values of the same data columns.
+fn same_columns(a: &[Pv], b: &[Pv]) -> bool {
+    a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| x.c == y.c))
 }
 
 fn same_point(a: &[Pv], b: &[Pv]) -> bool {
@@ -2587,7 +2651,13 @@ fn select_point(st: &mut Interactions, page: &str, visual: &str, point: Vec<Pv>,
     let current = st.selections.get(page).filter(|s| s.visual == visual).cloned();
     let mut points = current.map(|s| s.points).unwrap_or_default();
     let at = points.iter().position(|p| same_point(p, &point));
-    if ctrl {
+    // Desktop keeps no selection of points of other columns: Ctrl+click on a matrix's value
+    // after a row header (or on a row header after a value) selects that point alone (Power BI
+    // Desktop 2.161.851.0, docs/formats/pbir.md "Include and Exclude")
+    let other_columns = points.first().is_some_and(|p| !same_columns(p, &point));
+    if ctrl && other_columns {
+        points = vec![point];
+    } else if ctrl {
         match at {
             Some(i) => {
                 points.remove(i);

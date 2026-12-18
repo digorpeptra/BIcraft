@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+  <edmx:DataServices>
+    <Schema Namespace="Sales" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+      <ComplexType Name="Point">
+        <Property Name="Lat" Type="Edm.Double"/>
+        <Property Name="Lon" Type="Edm.Double"/>
+      </ComplexType>
+      <ComplexType Name="Address">
+        <Property Name="City" Type="Edm.String"/>
+        <Property Name="Zip" Type="Edm.String"/>
+        <Property Name="Geo" Type="Sales.Point"/>
+      </ComplexType>
+      <EntityType Name="Customer">
+        <Key><PropertyRef Name="ID"/></Key>
+        <Property Name="ID" Type="Edm.Int32" Nullable="false"/>
+        <Property Name="Name" Type="Edm.String"/>
+        <Property Name="Address" Type="Sales.Address"/>
+        <Property Name="Tags" Type="Collection(Edm.String)"/>
+        <Property Name="Visits" Type="Collection(Sales.Address)"/>
+        <Property Name="Wait" Type="Edm.Duration"/>
+        <NavigationProperty Name="Orders" Type="Collection(Sales.Order)" Partner="Customer"/>
+        <NavigationProperty Name="Manager" Type="Sales.Customer"/>
+      </EntityType>
+      <EntityType Name="Order">
+        <Key><PropertyRef Name="ID"/></Key>
+        <Property Name="ID" Type="Edm.Int32" Nullable="false"/>
+        <Property Name="Amount" Type="Edm.Decimal"/>
+        <NavigationProperty Name="Customer" Type="Sales.Customer" Nullable="false" Partner="Orders"/>
+      </EntityType>
+      <EntityContainer Name="Container">
+        <EntitySet Name="Customers" EntityType="Sales.Customer">
+          <NavigationPropertyBinding Path="Orders" Target="Orders"/>
+          <NavigationPropertyBinding Path="Manager" Target="Customers"/>
+        </EntitySet>
+        <EntitySet Name="Orders" EntityType="Sales.Order">
+          <NavigationPropertyBinding Path="Customer" Target="Customers"/>
+        </EntitySet>
+      </EntityContainer>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>

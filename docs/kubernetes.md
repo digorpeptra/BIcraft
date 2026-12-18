@@ -573,6 +573,7 @@ with the first and set `crd.install=false` on the others, all with the same `crd
 | `workspaces.pod.allowAutosave` | `false` | `--allow-autosave` |
 | `workspaces.pod.localOffset` | `""` | `--local-offset` (empty: UTC) |
 | `workspaces.pod.viewerControl.existingSecret`, `.key` | `""`, `token` | `--viewer-control` with the token from this Secret (`BICRAFT_VIEWER_CONTROL_TOKEN`, at least 32 characters); the gateway forwards `X-Bicraft-Control` |
+| `workspaces.pod.embed.origins`, `.existingSecret`, `.key` | `[]`, `""`, `secret` | embedding (docs/embedding.md), as the `bicraft` chart's `viewer.embed`: `--embed-origin` for every workspace pod, and embed tokens on with the signing secret from this Secret, mounted read-only into each workspace pod and into the controller (`BICRAFT_EMBED_SECRET_FILE`), whose gateway forwards the embed page without credentials and an embed token once it has checked its signature and workspace; owners then reach the pods as owners (they issue and revoke the tokens) |
 | `workspaces.recovery.enabled`, `volumeSize`, `storageClass` | `true`, `1Gi`, the workspace's | the claim `bws-<id>-recovery` and `--recovery-dir` |
 | `service.*`, `ingress.*`, `httpRoute.*` | ClusterIP 7878; off | the gateway's route (`/w/`, `/api/`, `/.well-known/oauth-protected-resource`) |
 | `networkPolicy.enabled`, `ingressFrom`, `apiServer.cidrs`/`ports`, `dns`, `egressCidrs` | on, any pod, any address on 443/6443 | the controller's own policy: egress to DNS, its workspace pods and the API server |

@@ -117,8 +117,8 @@ BIcraft is pre-1.0 and under active development (see the [roadmap](ROADMAP.md)).
   model from CSV, Excel, JSON, XML, Parquet, PDF tables, Access databases, SQLite databases, DuckDB databases, R data files and
   folders, and, when the caller allows it, from SQL Server (with Azure SQL, Synapse and Managed
   Instance), PostgreSQL and MySQL (with their Azure services, Azure HorizonDB and Amazon Redshift), MariaDB, SingleStore,
-  Vertica, ClickHouse, Starburst, IBM Db2, IBM Informix, IBM Netezza, SAP HANA, Oracle Database, Exasol, Spark, Impala, Hive LLAP,
-  Snowflake, Databricks, Google BigQuery, Salesforce, Google Sheets, Google Analytics, Azure Data Explorer, Microsoft Fabric (Warehouse, Lakehouse, SQL database, SQL analytics endpoint, KQL Database), SQL Server Analysis Services (a DAX or MDX statement over HTTP), Azure Blob Storage, Azure Data Lake Storage Gen2, Azure Table Storage, Azure HDInsight (HDFS), OneLake Files, Azure Cosmos DB (and its v2 connector), Azure Resource Graph, Active Directory, Amazon S3, Amazon Athena, Delta Sharing, OpenSearch (Project and Amazon OpenSearch Service), FHIR, Elasticsearch, Dataverse, Business Central (online and on-premises), Dynamics NAV, Intune Data Warehouse (v2), Web, OData, SharePoint and Hadoop (HDFS), and Python and R scripts in the user's own
+  Vertica, Data Virtuality LDW, ClickHouse, Starburst, IBM Db2, IBM Informix, IBM Netezza, SAP HANA, Oracle Database, Exasol, Spark, Impala, Hive LLAP,
+  Snowflake, Databricks, Google BigQuery (and with Microsoft Entra ID), Salesforce, Google Sheets, Google Analytics, Smartsheet, SIS-CC SDMX, Azure Data Explorer, Microsoft Fabric (Warehouse, Lakehouse, SQL database, SQL analytics endpoint, KQL Database), Azure Synapse Analytics workspace, SQL Server Analysis Services (a DAX or MDX statement over HTTP), AtScale cubes, Azure Blob Storage, Azure Data Lake Storage Gen2, Azure Table Storage, Azure HDInsight (HDFS), OneLake Files, Azure Cosmos DB (and its v2 connector), Azure Resource Graph, Azure Cost Management, Active Directory, Amazon S3, Amazon Athena, Delta Sharing, OpenSearch (Project and Amazon OpenSearch Service), FHIR, Elasticsearch, Dataverse, Business Central (online and on-premises), Dynamics NAV, Intune Data Warehouse (v2), Cognite Data Fusion (OData), Power BI datamarts, Microsoft Outlook Calendar, Web, OData, SharePoint and Hadoop (HDFS), and Python and R scripts in the user's own
   interpreter, with query folding, sign-in with a Microsoft
   Entra ID account or Windows authentication, privacy levels and the privacy firewall. The
   Power Query editor, the Navigator and `.pbids` files lead to the same queries; DirectQuery
@@ -192,16 +192,18 @@ validated edits, each one undo step:
 - **Not a full Analysis Services engine.** BIcraft's DAX evaluator serves previews, calculated
   data and refresh, and a few DAX forms are left (G30). DirectQuery tables are read live only
   from sources the session allows; visuals of simple aggregates and of iterators over products,
-  sums, `RELATED` columns and simple `FILTER` conditions are grouped at the source, the rest read
-  rows (capped), and none of it has been compared with Desktop (G10, G141).
+  sums, `RELATED` columns and simple `FILTER` conditions are grouped at the source, over
+  partitions, snowflaked dimensions, `USERELATIONSHIP`, text keys and both-direction
+  relationships filtered on the fact too; the rest read rows (capped), and none of it has been
+  compared with Desktop (G10, G141).
 - **Data sources: connectors tested against fake and test servers only.** SQL Server (with
   Entra ID and Windows NTLM logins), Web, OData and SharePoint are tested only against local
   test servers and a local sign-in provider, never a real tenant, Azure SQL, SharePoint Online
   or a domain server; no Kerberos. Databricks has not been tried against a real workspace,
   Snowflake against one trial account only, PostgreSQL and MySQL against one local test server each,
   and Azure SQL, Synapse, Azure PostgreSQL and MySQL, Azure HorizonDB, Amazon Redshift, IBM Db2, IBM Informix,
-  SAP HANA, Oracle Database, Spark, Impala, Hive LLAP, MariaDB, SingleStore, Vertica, ClickHouse, Exasol, IBM Netezza, Starburst (with Entra ID), Google BigQuery, Salesforce, Azure Data Explorer, Microsoft Fabric, SQL Server Analysis Services, Azure Blob Storage, Azure Data Lake Storage Gen2, Azure Table Storage, Azure HDInsight (HDFS), Azure Cosmos DB (v1 and v2), Azure Resource Graph, Active Directory, Amazon S3, Amazon Athena, Delta Sharing, OpenSearch (Project and Amazon), FHIR, Elasticsearch, Dataverse (its SQL endpoint and,
-  through Common Data Service (legacy), its Web API), Business Central (online and on-premises), Dynamics NAV, Intune Data Warehouse (v2), HDFS, Google Sheets and Google Analytics against a fake
+  SAP HANA, Oracle Database, Spark, Impala, Hive LLAP, MariaDB, SingleStore, Vertica, Data Virtuality LDW, ClickHouse, Exasol, IBM Netezza, Starburst (with Entra ID), Google BigQuery (with Entra ID), Salesforce, Azure Data Explorer, Microsoft Fabric, Azure Synapse Analytics workspace, SQL Server Analysis Services, AtScale cubes, Azure Blob Storage, Azure Data Lake Storage Gen2, Azure Table Storage, Azure HDInsight (HDFS), Azure Cosmos DB (v1 and v2), Azure Resource Graph, Azure Cost Management, Active Directory, Amazon S3, Amazon Athena, Delta Sharing, OpenSearch (Project and Amazon), FHIR, Elasticsearch, Dataverse (its SQL endpoint and,
+  through Common Data Service (legacy), its Web API), Business Central (online and on-premises), Dynamics NAV, Intune Data Warehouse (v2), Cognite Data Fusion (OData), Power BI datamarts, Microsoft Outlook Calendar, HDFS, Google Sheets, Google Analytics, Smartsheet and SIS-CC SDMX against a fake
   server of BIcraft's own only. Access databases, SQLite and DuckDB databases, PDF tables and R data files are read by
   BIcraft's own readers and not compared with Desktop; R scripts were never run in BIcraft's
   tests. The privacy firewall has not been compared with
@@ -213,8 +215,10 @@ validated edits, each one undo step:
   certificates, revocation lists and OCSP only against test authorities and responders of
   BIcraft's own; one controller replica, no state shared between replicas.
 - **Platforms.** Windows and Linux on x86-64, and macOS (Apple silicon and Intel) built and
-  tested on GitHub's macOS runners only: nobody has run BIcraft on a Mac by hand; macOS
-  archives since v0.3.0 (G133).
+  tested on GitHub's macOS runners; on a Mac by hand, the Intel command-line tool has run (on
+  macOS 10.12, where the desktop app does not start: it needs macOS 11) and, on macOS 11, the
+  desktop app's offscreen render, but not its window (wgpu failed there; the OpenGL fallback
+  ships in v0.10.0, not yet tried on that Mac); macOS archives since v0.3.0 (G133).
 - **Power BI.** Files and visuals are checked in Power BI Desktop; the Power BI service and
   Report Server are not tested. BIcraft's visuals are not certified, so they cannot be exported
   to PowerPoint or PDF from the service.
@@ -392,14 +396,17 @@ ranked; [CHANGELOG.md](CHANGELOG.md) has the changes by release and
 
 ## Downloads
 
-The current release is **v0.9.0** (2026-12-16), with 32 more connectors (72 of about 211 in
-Desktop's Get data run), DuckDB database files in Get data, a report embedded in another site, a
-view-only viewer for the server's readers and a Linux AppImage (v0.1.0 came out on 2026-11-28,
+The current release is **v0.10.0** (2026-12-18), with visuals that scroll through all their
+content (#35), right-click menus where Power BI Desktop has one (#36), ten more connectors (82 of
+about 211 in Desktop's Get data run), SQL over local SQLite and DuckDB files and more DirectQuery
+visuals answered at the source (v0.1.0 came out on 2026-11-28,
 v0.2.0 and v0.3.0, the first with macOS archives, on 2026-12-02, v0.4.0, with the report
 templates, on 2026-12-04, v0.5.0, with faster loads and a portable mode, on 2026-12-09, v0.6.0,
 with server access levels and an IBM Db2 connector, on 2026-12-12, v0.7.0, with fourteen more
 database connectors, Access databases and PDF tables, on 2026-12-14, v0.8.0, with nine more
-connectors and SQLite database files, on 2026-12-15). Its archives are
+connectors and SQLite database files, on 2026-12-15, v0.9.0, with 32 more connectors, DuckDB
+database files, embedding, a viewer for the server's readers and a Linux AppImage, on
+2026-12-16). Its archives are
 on the [releases page](https://github.com/digorpeptra/BIcraft/releases), with `SHA256SUMS`, one
 checksum per archive, and, since v0.6.0, a CycloneDX bill of materials of both programs
 (`bicraft-<version>.cdx.json`). Each archive holds both programs: `bicraft`, the desktop app, and
@@ -407,10 +414,10 @@ checksum per archive, and, since v0.6.0, a CycloneDX bill of materials of both p
 
 | Platform | Archive | Holds |
 |---|---|---|
-| Windows x64 (Windows 10 or later) | `bicraft-0.9.0-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
-| Linux x64 (glibc) | `bicraft-0.9.0-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
-| Linux x64 (glibc), no install | `bicraft-0.9.0-x86_64.AppImage` | the Linux archive's two programs, menu entry and icons in one file that runs as it is (see below) |
-| macOS, Apple silicon or Intel | `bicraft-0.9.0-macos-arm64.tar.gz`, `bicraft-0.9.0-macos-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| Windows x64 (Windows 10 or later) | `bicraft-0.10.0-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
+| Linux x64 (glibc) | `bicraft-0.10.0-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| Linux x64 (glibc), no install | `bicraft-0.10.0-x86_64.AppImage` | the Linux archive's two programs, menu entry and icons in one file that runs as it is (see below) |
+| macOS, Apple silicon or Intel | `bicraft-0.10.0-macos-arm64.tar.gz`, `bicraft-0.10.0-macos-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
 
 Both run from the extracted folder. `install.ps1` copies the two programs to
 `%LOCALAPPDATA%\bicraft\bin`; `install.sh` copies `bin/` and `share/` under `~/.local` (or a
@@ -436,9 +443,9 @@ render of a project, `bicraft FILE --render`), but not yet run in a full Linux d
 archive, is the same two programs and desktop files in one file that runs without installing:
 
 ```sh
-chmod +x bicraft-0.9.0-x86_64.AppImage
-./bicraft-0.9.0-x86_64.AppImage Sales.pbix        # the desktop app
-./bicraft-0.9.0-x86_64.AppImage cli --version     # the CLI: `cli` first, or a link named bicraft-cli
+chmod +x bicraft-0.10.0-x86_64.AppImage
+./bicraft-0.10.0-x86_64.AppImage Sales.pbix        # the desktop app
+./bicraft-0.10.0-x86_64.AppImage cli --version     # the CLI: `cli` first, or a link named bicraft-cli
 ```
 
 It mounts itself with FUSE (`fusermount3` or `fusermount`, from the `fuse3` or `fuse` package).
@@ -446,8 +453,13 @@ Where FUSE is missing (containers, some minimal installs), add `--appimage-extra
 first argument: it extracts to a temporary folder and runs from there. Like the archive, it bundles
 no system library: it needs the same glibc, graphical session and driver.
 
-**macOS.** The macOS archives are built and smoke-tested on GitHub's macOS runners only; nobody
-has run them on a Mac by hand. They are not signed with an Apple Developer ID nor notarized, so
+**macOS.** The desktop app needs macOS 11 (Big Sur) or later: it links a system library that
+macOS 11 added (`UniformTypeIdentifiers`), and on an older release it stops at launch with a
+"Library not loaded" error. The command-line tool also runs on older releases: the Intel
+archive's `bicraft-cli` ran on macOS 10.12. Apart from that run and the desktop app's offscreen
+render on macOS 11, the macOS archives are built and smoke-tested on GitHub's macOS runners only;
+the desktop app's window has not opened on a Mac by hand yet. They
+are not signed with an Apple Developer ID nor notarized, so
 macOS (Gatekeeper) refuses the first run of a downloaded program. Allow it once, either way:
 
 - in Terminal, in the extracted folder: `xattr -dr com.apple.quarantine .` (removes the download
@@ -457,7 +469,10 @@ macOS (Gatekeeper) refuses the first run of a downloaded program. Allow it once,
   the file in Finder does the same.
 
 `install.sh` copies `bin/` and `share/` under `~/.local` (or a prefix you give). There is no
-`.app` bundle yet: start the desktop app from Terminal (`bicraft Sales.pbix`).
+`.app` bundle yet: start the desktop app from Terminal (`bicraft Sales.pbix`). When the
+graphics card is one wgpu cannot use (seen on a 2014 Intel Mac: `WGPU error: Parent device is
+lost`), the app starts again with OpenGL by itself; `bicraft --renderer gl` (or
+`BICRAFT_RENDERER=gl`) asks for OpenGL from the start.
 
 The archives are built by `cargo xtask dist`, locally or by the GitHub workflow
 `.github/workflows/release.yml` for a `v*` tag; [docs/releasing.md](docs/releasing.md) describes

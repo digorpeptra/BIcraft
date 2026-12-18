@@ -7,8 +7,9 @@
 //! `howCreated: "Drillthrough"` filters given a value), so the evaluator reads them as it reads a
 //! saved file. `view.keep_drill` writes the drill state into the report on request.
 //!
-//! Desktop's behaviour as Microsoft Learn documents it (read 2026-11-06; not recorded in Desktop,
-//! "documented, not measured" in the parity rows):
+//! Desktop's behaviour as Microsoft Learn documents it (read 2026-11-06), checked against Power
+//! BI Desktop 2.160.1151.0 (2026-12-01) and 2.161.851.0 (2026-12-17: drill mode, the header icons,
+//! a matrix's expansion and the saved state; `docs/formats/drill-desktop.md`):
 //! - *Drill up* goes one level up; *drill mode* (the ↓ toggle) makes a click on a data point drill
 //!   into it; *go to the next level* replaces the level by the next one for every point;
 //!   *expand all down one level* keeps the level and adds the next one under it. Drilling does not
@@ -89,6 +90,11 @@ pub(crate) struct Drill {
     pub bottom: usize,
     /// The values drilled into, by level (levels above `top`).
     pub path: Vec<(usize, Value)>,
+    /// Levels drilled into that are no longer shown above the displayed ones: Desktop
+    /// 2.161.851.0 keeps a drilled level shown (a chart's outer axis label, a matrix's expanded
+    /// parent row) until *Show next level* hides it, its filter kept
+    /// (docs/formats/drill-desktop.md).
+    pub hidden: Vec<usize>,
     /// Drill mode: a click on a point drills into it.
     pub mode: bool,
     /// A matrix's expansion as the reader set it (`None`: the saved one).
@@ -263,8 +269,7 @@ pub(crate) fn stored(v: &Visual, hier: &Hier) -> Drill {
         .flatten()
         .filter(|f| f.get("howCreated").and_then(Value::as_str) == Some("Drill"))
     {
-        let field = bicraft_report::query::field_ref(f.get("field"));
-        let FieldRef::Column { table, column } = field else {
+        let Some((table, column)) = drill_column(f) else {
             continue;
         };
         let Some(level) = hier
@@ -289,14 +294,89 @@ pub(crate) fn stored(v: &Visual, hier: &Hier) -> Drill {
     path.sort_by_key(|(l, _)| *l);
     let top = path.last().map_or(top, |(l, _)| top.max(l.saturating_add(1)));
     let bottom = bottom.max(top);
+    // a level drilled into and not marked active is hidden (Desktop after Show next level)
+    let hidden = path
+        .iter()
+        .map(|(l, _)| *l)
+        .filter(|l| flags.iter().any(Option::is_some) && flags.get(*l).copied().flatten() != Some(true))
+        .collect();
     Drill {
         hier: hier.clone(),
         top: top.min(n.saturating_sub(1)),
         bottom: bottom.clamp(top, n.saturating_sub(1)),
         path,
+        hidden,
         mode: false,
         exp: None,
     }
+}
+
+/// The column a saved drill filter is on: its field's, or, for a field Desktop 2.161.851.0 names
+/// as a hierarchy level, the column its condition tests.
+fn drill_column(f: &Value) -> Option<(String, String)> {
+    if let FieldRef::Column { table, column } = bicraft_report::query::field_ref(f.get("field")) {
+        return Some((table, column));
+    }
+    let body = f.get("filter")?;
+    let column = body.pointer("/Where/0/Condition/In/Expressions/0/Column")?;
+    let source = column.pointer("/Expression/SourceRef/Source")?.as_str()?;
+    let table = body
+        .get("From")?
+        .as_array()?
+        .iter()
+        .find(|x| x.get("Name").and_then(Value::as_str) == Some(source))?
+        .get("Entity")?
+        .as_str()?;
+    Some((table.to_string(), column.get("Property")?.as_str()?.to_string()))
+}
+
+/// The reader's drill of role `role` among a visual's (`None`: the one in drill mode, else the
+/// first).
+pub(crate) fn pick<'a>(ds: &'a [Drill], role: Option<&str>) -> Option<&'a Drill> {
+    match role {
+        Some(r) => ds.iter().find(|d| d.hier.role.eq_ignore_ascii_case(r)),
+        None => ds.iter().find(|d| d.mode).or_else(|| ds.first()),
+    }
+}
+
+/// Sets the reader's drill of `d`'s role; drill mode is on for one role at most (Desktop's
+/// header drills the role "Drill on" names).
+pub(crate) fn put(ds: &mut Vec<Drill>, d: Drill) {
+    if d.mode {
+        for x in ds.iter_mut() {
+            x.mode = false;
+        }
+    }
+    match ds
+        .iter_mut()
+        .find(|x| x.hier.role.eq_ignore_ascii_case(&d.hier.role))
+    {
+        Some(x) => *x = d,
+        None => ds.push(d),
+    }
+}
+
+/// The levels drilled into that stay shown above the displayed ones, top first.
+pub(crate) fn parents(d: &Drill) -> Vec<usize> {
+    d.path
+        .iter()
+        .map(|(l, _)| *l)
+        .filter(|l| *l < d.top && !d.hidden.contains(l))
+        .collect()
+}
+
+/// Whether *Show next level* is offered: Desktop 2.161.851.0 greys it at the lowest level and
+/// while levels are expanded (docs/formats/drill-desktop.md).
+pub(crate) fn can_next(d: &Drill) -> bool {
+    d.bottom.saturating_add(1) < d.hier.levels.len() && d.bottom == d.top
+}
+
+/// Whether *Expand all down one level* is offered: not at the lowest level, and only when every
+/// level above the displayed ones was drilled into (Desktop greys it after *Show next level*
+/// skipped one).
+pub(crate) fn can_expand(d: &Drill) -> bool {
+    d.bottom.saturating_add(1) < d.hier.levels.len()
+        && (0..d.top).all(|l| d.path.iter().any(|(p, _)| *p == l))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -353,22 +433,49 @@ fn level_literal(l: Option<&Level>, x: &Value) -> Value {
 }
 
 /// The `expansionStates` entry of a matrix's expansion over its displayed levels.
+/// The levels the parents drilled into show above the displayed ones are listed first, expanded,
+/// and the toggled members' paths start with their values (Desktop 2.161.851.0); every level but
+/// the last names its column in `identityKeys`, as Desktop writes it.
 fn expansion_json(d: &Drill, e: &MExp) -> Value {
-    let shown: Vec<&Level> = d
-        .hier
-        .levels
+    let above = parents(d);
+    let prefix: Vec<Value> = above
         .iter()
-        .skip(d.top)
-        .take(d.bottom.saturating_sub(d.top).saturating_add(1))
+        .filter_map(|l| d.path.iter().find(|(p, _)| p == l).map(|(_, x)| x.clone()))
         .collect();
+    let shown: Vec<&Level> = above
+        .iter()
+        .filter_map(|l| d.hier.levels.get(*l))
+        .chain(
+            d.hier
+                .levels
+                .iter()
+                .skip(d.top)
+                .take(d.bottom.saturating_sub(d.top).saturating_add(1)),
+        )
+        .collect();
+    let k = above.len();
+    let last = shown.len().saturating_sub(1);
     let levels: Vec<Value> = shown
         .iter()
         .enumerate()
         .map(|(i, l)| {
             let mut o = Map::new();
             o.insert("queryRefs".into(), json!([l.query_ref]));
-            if !e.open.get(i).copied().unwrap_or(false) {
+            let open = match i.checked_sub(k) {
+                None => true,
+                Some(j) => e.open.get(j).copied().unwrap_or(false),
+            };
+            if !open {
                 o.insert("isCollapsed".into(), json!(true));
+            }
+            if i < last {
+                o.insert(
+                    "identityKeys".into(),
+                    json!([bicraft_report::query::field_json(&FieldRef::Column {
+                        table: l.table.clone(),
+                        column: l.column.clone(),
+                    })]),
+                );
             }
             o.insert("isPinned".into(), json!(true));
             Value::Object(o)
@@ -376,7 +483,11 @@ fn expansion_json(d: &Drill, e: &MExp) -> Value {
         .collect();
     // the toggled members as a tree, parents before children
     let mut root: Vec<Value> = Vec::new();
-    let mut paths = e.toggled.clone();
+    let mut paths: Vec<Vec<Value>> = e
+        .toggled
+        .iter()
+        .map(|p| prefix.iter().chain(p).cloned().collect())
+        .collect();
     paths.sort_by_key(Vec::len);
     for p in paths.iter().take(MAX_TOGGLED) {
         let mut list = &mut root;
@@ -423,7 +534,13 @@ fn expansion_json(d: &Drill, e: &MExp) -> Value {
         }
     }
     prune(&mut root);
-    json!({"roles": [d.hier.role], "levels": levels, "root": {"children": root}})
+    // Desktop writes an empty root without `children`
+    let root = if root.is_empty() {
+        json!({})
+    } else {
+        json!({"children": root})
+    };
+    json!({"roles": [d.hier.role], "levels": levels, "root": root})
 }
 
 /// `v` with drill state `d`: the role's `active` flags, its `Drill` filters, a matrix's
@@ -450,20 +567,37 @@ pub(crate) fn apply(v: &mut Visual, d: &Drill) {
         .and_then(|r| r.get_mut("projections"))
         .and_then(Value::as_array_mut)
     {
-        // a chart's levels drilled into stay active, as Desktop saves them (2.160)
+        // the levels drilled into stay active (a chart's outer axis labels, a matrix's expanded
+        // parent rows) until Show next level hides them, as Desktop saves them (2.160, 2.161)
+        let shown_parents = parents(d);
         for (k, p) in ps.iter_mut().enumerate() {
-            let drilled = !d.hier.matrix && d.path.iter().any(|(l, _)| *l == k);
+            let drilled = shown_parents.contains(&k);
             if let Some(o) = p.as_object_mut() {
                 o.insert("active".into(), json!(drilled || (k >= d.top && k <= d.bottom)));
             }
         }
     }
     if let Some(list) = filters_mut(v) {
-        list.retain(|f| f.get("howCreated").and_then(Value::as_str) != Some("Drill"));
+        // the drill filters of this hierarchy's levels (a matrix's other axis keeps its own)
+        let ours = |f: &Value| {
+            f.get("howCreated").and_then(Value::as_str) == Some("Drill")
+                && drill_column(f).is_none_or(|(t, c)| {
+                    d.hier
+                        .levels
+                        .iter()
+                        .any(|l| l.table.eq_ignore_ascii_case(&t) && l.column.eq_ignore_ascii_case(&c))
+                })
+        };
+        list.retain(|f| !ours(f));
         list.extend(drill_containers(d, DRILL));
     }
     if d.hier.matrix {
-        let entry = d.exp.as_ref().map(|e| expansion_json(d, e));
+        // a matrix drilled into shows the member it drilled into as an expanded parent row
+        let fresh = (!parents(d).is_empty()).then(|| MExp {
+            open: vec![false; d.bottom.saturating_sub(d.top).saturating_add(1)],
+            toggled: Vec::new(),
+        });
+        let entry = d.exp.as_ref().or(fresh.as_ref()).map(|e| expansion_json(d, e));
         let states = v
             .visual_extra
             .entry("expansionStates".to_string())
@@ -500,20 +634,22 @@ pub(crate) fn apply_all(st: &Interactions, r: &mut Report) {
     for page in &mut r.pages {
         let mut others: Vec<(String, Vec<Value>)> = Vec::new();
         for v in &mut page.visuals {
-            let Some(d) = st.drills.get(&(page.name.clone(), v.name.clone())) else {
+            let Some(ds) = st.drills.get(&(page.name.clone(), v.name.clone())) else {
                 continue;
             };
-            apply(v, d);
-            let filters_others = v
-                .visual_extra
-                .get("drillFilterOtherVisuals")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if filters_others && !d.path.is_empty() {
-                others.push((
-                    v.name.clone(),
-                    drill_containers(d, &format!("{DRILL_OTHER}-{}", v.name)),
-                ));
+            for d in ds {
+                apply(v, d);
+                let filters_others = v
+                    .visual_extra
+                    .get("drillFilterOtherVisuals")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if filters_others && !d.path.is_empty() {
+                    others.push((
+                        v.name.clone(),
+                        drill_containers(d, &format!("{DRILL_OTHER}-{}-{}", v.name, d.hier.role)),
+                    ));
+                }
             }
         }
         for (source, containers) in others {
@@ -871,6 +1007,8 @@ pub(crate) fn down(d: &mut Drill, shown: &Visual, point: &[Pv]) -> Result<(), St
         return Err("the point holds no value of the hierarchy's displayed level".into());
     }
     d.path.retain(|(l, _)| *l < d.top);
+    let top = d.top;
+    d.hidden.retain(|l| *l < top);
     d.path.extend(got);
     d.top = d.bottom.saturating_add(1);
     d.bottom = d.top;
@@ -897,16 +1035,24 @@ pub(crate) fn up(d: &mut Drill) -> Result<(), String> {
     }
     d.top -= 1;
     d.bottom = d.top;
-    d.path.retain(|(l, _)| *l < d.top);
+    let top = d.top;
+    d.path.retain(|(l, _)| *l < top);
+    d.hidden.retain(|l| *l < top);
     d.exp = None;
     Ok(())
 }
 
-/// "Go to the next level": every point moves down one level.
+/// "Go to the next level": every point moves down one level; the levels drilled into keep their
+/// filter but are no longer shown (Desktop 2.161.851.0). Refused while levels are expanded, as
+/// Desktop greys it.
 pub(crate) fn next(d: &mut Drill) -> Result<(), String> {
     if d.bottom.saturating_add(1) >= d.hier.levels.len() {
         return Err("the visual is at the lowest level of its hierarchy".into());
     }
+    if !can_next(d) {
+        return Err("Show next level is not available while levels are expanded; drill up first".into());
+    }
+    d.hidden = d.path.iter().map(|(l, _)| *l).collect();
     d.top = d.bottom.saturating_add(1);
     d.bottom = d.top;
     d.exp = None;
@@ -917,6 +1063,12 @@ pub(crate) fn next(d: &mut Drill) -> Result<(), String> {
 pub(crate) fn expand_all(d: &mut Drill) -> Result<(), String> {
     if d.bottom.saturating_add(1) >= d.hier.levels.len() {
         return Err("the visual is at the lowest level of its hierarchy".into());
+    }
+    if !can_expand(d) {
+        return Err(
+            "Expand all down one level is not available after Show next level skipped a level; drill up first"
+                .into(),
+        );
     }
     d.bottom += 1;
     if d.hier.matrix {
@@ -935,9 +1087,18 @@ pub(crate) fn current_exp(d: &Drill, shown: &Visual) -> MExp {
         return e.clone();
     }
     let n = d.bottom - d.top + 1;
-    match crate::preview::matrix_expansion(shown, &d.hier.role, n) {
-        Some((open, toggled)) => MExp { open, toggled },
-        None => MExp {
+    // the saved expansion lists the parent rows a drill keeps shown first
+    let k = if d.hier.matrix { parents(d).len() } else { 0 };
+    match crate::preview::matrix_expansion(shown, &d.hier.role, n.saturating_add(k)) {
+        Some((open, toggled)) if open.len() == n.saturating_add(k) => MExp {
+            open: open.into_iter().skip(k).collect(),
+            toggled: toggled
+                .into_iter()
+                .filter(|p| p.len() > k)
+                .map(|p| p.into_iter().skip(k).collect())
+                .collect(),
+        },
+        _ => MExp {
             open: vec![false; n],
             toggled: Vec::new(),
         },
@@ -974,8 +1135,13 @@ pub(crate) fn matrix(d: &mut Drill, shown: &Visual, expand: bool, p: &Value) -> 
         true
     };
     e.open.resize(shown_n(d), false);
+    // the parent rows a drill keeps shown above the displayed levels (their values, top first)
+    let above: Vec<Value> = parents(d)
+        .iter()
+        .filter_map(|l| d.path.iter().find(|(p, _)| p == l).map(|(_, x)| x.clone()))
+        .collect();
     if let Some(path) = p.get("path").filter(|x| !x.is_null()) {
-        let path: Vec<Value> = path
+        let mut path: Vec<Value> = path
             .as_array()
             .ok_or("`path` must be the member's values, top level first")?
             .iter()
@@ -984,6 +1150,15 @@ pub(crate) fn matrix(d: &mut Drill, shown: &Visual, expand: bool, p: &Value) -> 
             .collect();
         if path.is_empty() || path.iter().any(|x| x.is_array() || x.is_object()) {
             return Err("`path` must hold 1 or more values (numbers, text, booleans, null)".into());
+        }
+        // a path from the rows shown starts with the parent rows' values
+        if !above.is_empty() {
+            let k = above.len();
+            if path.len() > k && path.get(..k).is_some_and(|h| same_path(h, &above)) {
+                path.drain(..k);
+            } else if above.get(..path.len()).is_some_and(|h| same_path(&path, h)) {
+                return Err("the member is a level drilled into: drill up to collapse it".into());
+            }
         }
         if path.len() > shown_n(d) {
             return Err("`path` is deeper than the levels shown".into());
@@ -1005,6 +1180,10 @@ pub(crate) fn matrix(d: &mut Drill, shown: &Visual, expand: bool, p: &Value) -> 
             .as_u64()
             .and_then(|x| usize::try_from(x).ok())
             .ok_or("`level` must be a level index (0: the top level shown)")?;
+        // the parent rows a drill keeps shown count as levels shown
+        let level = level
+            .checked_sub(above.len())
+            .ok_or("the level is a level drilled into: drill up to collapse it")?;
         if level >= shown_n(d) {
             return Err("`level` is beyond the levels shown".into());
         }
@@ -1018,6 +1197,9 @@ pub(crate) fn matrix(d: &mut Drill, shown: &Visual, expand: bool, p: &Value) -> 
     } else if p.get("all").and_then(Value::as_bool) == Some(true) {
         if expand {
             while grow(d, &mut e) {}
+        } else {
+            // Collapse > All leaves the levels under the top one inactive (Desktop 2.161.851.0)
+            d.bottom = d.top;
         }
         let k = shown_n(d);
         e.open = (0..k).map(|i| expand && i + 1 < k).collect();
@@ -1051,7 +1233,10 @@ pub(crate) fn drill_json(d: &Drill, stored_mode: bool) -> Value {
         "mode": d.mode || stored_mode,
         "can_up": d.bottom > d.top || d.top > 0,
         "can_down": d.bottom + 1 < n,
+        "can_next": can_next(d),
+        "can_expand": can_expand(d),
         "path": d.path.iter().map(|(l, v)| json!({"level": l, "value": v})).collect::<Vec<_>>(),
+        "hidden": d.hidden,
         "matrix": d.hier.matrix,
         "expansion": exp,
     })
@@ -1060,7 +1245,7 @@ pub(crate) fn drill_json(d: &Drill, stored_mode: bool) -> Value {
 /// The drill roles of a visual that has several (a matrix's Rows and Columns), each with what
 /// its header icons can do: the reader's state for the role it drills, the saved one for the
 /// others (Desktop's header "Drill on" choice). Empty with one role.
-pub(crate) fn roles_json(model: Option<&SemanticModel>, v: &Visual, state: Option<&Drill>) -> Vec<Value> {
+pub(crate) fn roles_json(model: Option<&SemanticModel>, v: &Visual, state: &[Drill]) -> Vec<Value> {
     let Some(vt) = v.visual_type.as_deref().and_then(bicraft_visuals::visual) else {
         return Vec::new();
     };
@@ -1070,15 +1255,16 @@ pub(crate) fn roles_json(model: Option<&SemanticModel>, v: &Visual, state: Optio
         .filter(|r| r.drill)
         .filter_map(|r| {
             let h = hierarchy(model, v, Some(&r.name))?;
-            let d = match state {
-                Some(d) if d.hier.role.eq_ignore_ascii_case(&h.role) => d.clone(),
-                _ => stored(v, &h),
-            };
+            let d = pick(state, Some(&h.role))
+                .cloned()
+                .unwrap_or_else(|| stored(v, &h));
             let n = d.hier.levels.len();
             Some(json!({
                 "role": d.hier.role,
                 "can_up": d.bottom > d.top || d.top > 0,
                 "can_down": d.bottom + 1 < n,
+                "can_next": can_next(&d),
+                "can_expand": can_expand(&d),
                 "mode": d.mode,
             }))
         })
@@ -1097,10 +1283,13 @@ pub(crate) fn same(a: &Interactions, b: &Interactions) -> bool {
 }
 
 /// Every drill state as JSON (`view.interactions`).
-pub(crate) fn drills_json(m: &HashMap<(String, String), Drill>) -> Vec<Value> {
+pub(crate) fn drills_json(m: &HashMap<(String, String), Vec<Drill>>) -> Vec<Value> {
     let mut out: Vec<Value> = m
         .iter()
-        .map(|((p, v), d)| json!({"page": p, "visual": v, "drill": drill_json(d, false)}))
+        .flat_map(|((p, v), ds)| {
+            ds.iter()
+                .map(move |d| json!({"page": p, "visual": v, "drill": drill_json(d, false)}))
+        })
         .collect();
     out.sort_by_key(|x| x.to_string());
     out
@@ -1154,7 +1343,7 @@ pub(crate) struct Captured {
 /// The drill state of visual `v` of `page` the session shows, as a bookmark holds it (`None`:
 /// not drilled by the reader).
 pub(crate) fn capture(view: &Interactions, page: &str, v: &Visual) -> Option<Captured> {
-    let d = view.drills.get(&(page.to_string(), v.name.clone()))?;
+    let d = pick(view.drills.get(&(page.to_string(), v.name.clone()))?, None)?;
     let mut shown = v.clone();
     apply(&mut shown, d);
     let fields: Vec<Value> = projections(&shown, &d.hier.role)?
@@ -1294,16 +1483,16 @@ pub(crate) fn restore<'a>(
             .and_then(|h| c.and_then(|c| from_container(v, h, c)));
         let before = view.drills.get(&key).cloned();
         // the drill mode stays as it was (Desktop's bookmarks do not hold it)
-        let mode = before.as_ref().is_some_and(|d| d.mode);
+        let mode = before.as_ref().is_some_and(|ds| ds.iter().any(|d| d.mode));
         match (want, hier) {
             (Some(mut d), _) => {
                 d.mode = mode;
-                view.drills.insert(key.clone(), d);
+                view.drills.insert(key.clone(), vec![d]);
             }
             (None, Some(h)) if mode => {
                 let mut d = stored(v, &h);
                 d.mode = true;
-                view.drills.insert(key.clone(), d);
+                view.drills.insert(key.clone(), vec![d]);
             }
             (None, _) => {
                 view.drills.remove(&key);

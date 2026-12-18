@@ -349,7 +349,9 @@ image-webp (MIT OR Apache-2.0), all pure Rust, through Cargo.
 
 `bicraft` (`apps/bicraft-desktop`, docs/desktop.md) also links, from crates.io and
 unmodified: egui, eframe, egui-wgpu, egui-winit, epaint, emath, ecolor and wgpu (MIT OR
-Apache-2.0), winit and its platform crates (Apache-2.0 and MIT), accesskit (MIT OR Apache-2.0),
+Apache-2.0), eframe's OpenGL renderer: egui_glow (MIT OR Apache-2.0), glow (MIT OR Apache-2.0
+OR Zlib), glutin and its platform crates (Apache-2.0, MIT OR Apache-2.0) and glutin-winit (MIT),
+winit and its platform crates (Apache-2.0 and MIT), accesskit (MIT OR Apache-2.0),
 rfd (MIT), sys-locale (MIT OR Apache-2.0), windows-registry (MIT OR Apache-2.0, Windows only),
 zbus (MIT, Linux only: the desktop portal's contrast setting; already linked through accesskit),
 the same HTTPS client as the Databricks connector (below), and at build time resvg, tiny-skia and
@@ -416,11 +418,11 @@ and a comment naming the icon and its licence. The French search words in
 
 | | |
 |---|---|
-| Component | The storage, serialization and compression sources of DuckDB (`src/storage/`, `src/common/serializer/`, `src/include/duckdb/storage/`) and its FSST library (`third_party/fsst`), read on 2026-12-16 as documentation of the file format |
+| Component | The storage, serialization and compression sources of DuckDB (`src/storage/`, `src/common/serializer/`, `src/include/duckdb/storage/`) and its FSST library (`third_party/fsst`), read on 2026-12-16 and 2026-12-17 as documentation of the file format |
 | Upstream | <https://github.com/duckdb/duckdb>, release `v1.5.6` |
 | Commit | `069cc9f9b5be802405797faecc284961b07c70ef` |
 | License | MIT. Copyright 2018-2025 Stichting DuckDB Foundation (the repository's `LICENSE`); FSST: MIT, Copyright (c) 2018-2020, CWI, TU Munich, FSU Jena. |
-| Used in | `crates/duckdb` (docs/formats/duckdb.md): the header, block and metadata layouts, the checksum, the field ids of the serialized catalog and table data, and the layouts of the Uncompressed, Constant, RLE, BitPacking, Dictionary, FSST, ALP and ALPRD segments (with ALP's exponent limits and the order of its decoding multiplications). Only these facts are used; no text or code is copied. The test fixtures were written by DuckDB's command-line shell from synthetic SQL (`crates/duckdb/tests/fixtures/SOURCE.txt`). |
+| Used in | `crates/duckdb` (docs/formats/duckdb.md): the header, block and metadata layouts, the checksum, the field ids of the serialized catalog and table data, the layouts of nested columns (LIST, MAP, ARRAY, STRUCT, UNION) and of UUID, INTERVAL and ENUM values, and the layouts of the Uncompressed, Constant, RLE, BitPacking (128-bit values included), Dictionary, FSST, ALP, ALPRD, Chimp and Patas segments (with ALP's exponent limits and the order of its decoding multiplications). Only these facts are used; no text or code is copied. The test fixtures were written by DuckDB's command-line shell (v1.5.6, and v0.9.2 for the Chimp and Patas fixture) from synthetic SQL (`crates/duckdb/tests/fixtures/SOURCE.txt`). |
 
 ## HTTPS client of the Databricks, Web and OData connectors, TLS of the SQL Server, PostgreSQL and MySQL connectors
 
@@ -478,11 +480,12 @@ copied):
 |---|---|
 | `yaml-rust2`, `arraydeque`, `hashlink` | MIT OR Apache-2.0 |
 
-## ZSTD decoder of the Parquet reader
+## ZSTD decoder of the Parquet and DuckDB readers
 
-`crates/parquet` (`bicraft-parquet`, which reads Parquet files for `Parquet.Document`), and so
-every binary that evaluates Power Query M, links this crate from crates.io, unmodified and under
-its own permissive licence (no source was copied); GZIP pages use `flate2`, already linked:
+`crates/parquet` (`bicraft-parquet`, which reads Parquet files for `Parquet.Document`) and
+`crates/duckdb` (`bicraft-duckdb`, which reads DuckDB database files' ZSTD string segments), and
+so every binary that evaluates Power Query M, link this crate from crates.io, unmodified and
+under its own permissive licence (no source was copied); GZIP pages use `flate2`, already linked:
 
 | Crate | Licence |
 |---|---|

@@ -16,6 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod groups;
 pub mod query;
 
 /// Unmodelled properties, keyed by PBIR property name, in source order.
@@ -81,12 +82,19 @@ pub struct Page {
     /// Unmodelled `page.json` properties (objects, pageBinding, type, …).
     #[serde(default, skip_serializing_if = "Properties::is_empty")]
     pub extra: Properties,
+    /// What the file's reader changed in group members' positions, so its writer gives back the
+    /// file's own numbers ([`groups`]). Bookkeeping, not report content: never serialized, and
+    /// equal to any other.
+    #[serde(skip)]
+    pub read_positions: groups::ReadPositions,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Visual {
     /// Stable identifier, also the folder name (`visuals/<name>/`).
     pub name: String,
+    /// Where the visual is on the page. A group member's position is a page position here, while
+    /// the files hold it relative to its group ([`groups`]).
     #[serde(default)]
     pub position: Position,
     /// `visual.visualType` (e.g. `card`, `clusteredColumnChart`, `tableEx`, `slicer`); `None` for

@@ -629,7 +629,8 @@ pub(crate) fn group(s: &mut Session, p: &Value) -> Result<Value, String> {
                 };
                 set_metadata(&mut col, ext.clone());
                 set_design_state(&mut col, design.as_deref());
-                crate::desktop_defaults::new_column(&mut col, true, None);
+                // `SummarizationSetBy` Automatic, as Desktop 2.161.851.0 writes it on its groups
+                crate::desktop_defaults::new_column(&mut col, false, None);
                 t.columns.push(col);
             }
         }
@@ -669,7 +670,7 @@ fn joined_name(values: &[Value], dt: DataType) -> String {
         return name;
     }
     let head: Vec<String> = all.iter().take(3).map(|s| s.chars().take(30).collect()).collect();
-    format!("{} & â€¦", head.join(" & "))
+    format!("{} & …", head.join(" & "))
 }
 
 /// The key that tells two values of a `dt` column apart as the group's DAX compares them (a date
@@ -682,22 +683,160 @@ fn member_key(v: &Value, dt: DataType) -> String {
     }
 }
 
+/// Most group columns of one column Group data numbers (`… (groups) 2`, `… (groups) 3`…).
+const MAX_GROUP_COLUMNS: usize = 1_000;
+
+/// Visual types that offer no Group data in Power BI Desktop 2.161.851.0 (a table's row, a
+/// matrix's row header or value; docs/formats/groups.md "Group data").
+const NO_GROUP_DATA: &[&str] = &["tableEx", "table", "pivotTable", "matrix"];
+
+/// What Group data groups: the points' column, and the group columns of it the visual shows
+/// (Desktop's `GroupRef` legend), which Group data joins.
+struct PointColumn {
+    table: String,
+    column: String,
+    /// Group columns of `column` the point also gives a value of.
+    shown_groups: Vec<String>,
+}
+
+/// The column Group data groups for the data points of a visual, from the fields the points'
+/// entries index (`fields`, as bound): as Power BI Desktop 2.161.851.0 offers it, a point of one
+/// column, or of one column and a group of it shown as a `GroupRef` (a group column bound as a
+/// plain `Column` is another column there: Desktop offers no Group data on such a point).
+fn point_column(
+    fields: &[bicraft_report::FieldRef],
+    points: &[Vec<crate::interact::Pv>],
+) -> Result<PointColumn, String> {
+    use bicraft_report::FieldRef;
+    let first = points
+        .first()
+        .filter(|x| !x.is_empty())
+        .ok_or("no data point is given")?;
+    // each entry: (table, column, the columns its GroupRef groups)
+    type Entry<'a> = (&'a str, &'a str, Vec<(String, String)>);
+    let entries: Vec<Entry> = first
+        .iter()
+        .map(|x| {
+            let grouped = match fields.get(x.c) {
+                Some(FieldRef::Other { raw }) => bicraft_report::query::group_ref_grouped(raw),
+                _ => Vec::new(),
+            };
+            (x.table.as_str(), x.column.as_str(), grouped)
+        })
+        .collect();
+    let same = |(t, c): (&str, &str), (t2, c2): (&str, &str)| {
+        t.eq_ignore_ascii_case(t2) && c.eq_ignore_ascii_case(c2)
+    };
+    // the grouped column: the entry that is no GroupRef (on a point of a GroupRef alone, its
+    // group column: a group of groups, as on a group column bound as a column)
+    let mut grouped: Option<(&str, &str)> = None;
+    for (t, c, _) in entries.iter().filter(|e| e.2.is_empty()) {
+        match grouped {
+            Some(g) if !same(g, (t, c)) => {
+                return Err(format!(
+                    "Group data takes data points of one column (and a group of it the visual shows); these points are of '{}'[{}] and '{t}'[{c}]",
+                    g.0, g.1
+                ));
+            }
+            _ => grouped = Some((t, c)),
+        }
+    }
+    let (table, column) = match grouped {
+        Some(x) => x,
+        None => entries
+            .first()
+            .map(|(t, c, _)| (*t, *c))
+            .ok_or("no data point is given")?,
+    };
+    let groups_it = |by: &[(String, String)]| by.iter().any(|(bt, bc)| same((bt, bc), (table, column)));
+    for (t, c, by) in entries.iter().filter(|e| !e.2.is_empty()) {
+        if !same((t, c), (table, column)) && !(t.eq_ignore_ascii_case(table) && groups_it(by)) {
+            return Err(format!(
+                "Group data takes data points of one column (and a group of it the visual shows); '{t}'[{c}] does not group '{table}'[{column}]"
+            ));
+        }
+    }
+    // the groups of the column the visual shows (`GroupRef`s), whatever the points' entries
+    let mut shown_groups: Vec<String> = Vec::new();
+    for f in fields {
+        if let FieldRef::Other { raw } = f
+            && let Some((t, g)) = bicraft_report::query::group_ref(raw)
+            && t.eq_ignore_ascii_case(table)
+            && !g.eq_ignore_ascii_case(column)
+            && groups_it(&bicraft_report::query::group_ref_grouped(raw))
+            && !shown_groups.iter().any(|x| x.eq_ignore_ascii_case(&g))
+        {
+            shown_groups.push(g);
+        }
+    }
+    Ok(PointColumn {
+        table: table.to_string(),
+        column: column.to_string(),
+        shown_groups,
+    })
+}
+
+/// The first of `<column> (groups)`, `<column> (groups) 2`, `<column> (groups) 3`… that no column
+/// or measure of `t` is named, as Power BI Desktop names the group columns Group data makes (in
+/// its UI language).
+fn free_group_name(t: &bicraft_model::Table, column: &str) -> String {
+    let base = format!("{column} (groups)");
+    let taken = |n: &str| {
+        t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(n))
+            || t.measures.iter().any(|x| x.name.eq_ignore_ascii_case(n))
+    };
+    if !taken(&base) {
+        return base;
+    }
+    (2..=MAX_GROUP_COLUMNS)
+        .map(|i| format!("{base} {i}"))
+        .find(|n| !taken(n))
+        .unwrap_or(base)
+}
+
 /// `visual.group_points {page, visual, points?, point?, name?, group?, other?}`: Group data on
-/// the data points selected in a visual (Ctrl+click, then the point's menu): a list group of the
-/// category column holding their values, through [`group`]. When the group column `name` already
-/// groups that column, the new group joins its groups (its values leave the groups that listed
-/// them, a group of the same name takes them).
+/// the data points selected in a visual (Ctrl+click, then the point's menu), as Power BI Desktop
+/// 2.161.851.0 does it (docs/formats/groups.md "Group data"): a list group of the points' column
+/// holding their values, through [`group`]. When the visual shows a group of that column with it
+/// (Desktop's `GroupRef` legend), the new group joins that group column: its values leave the
+/// groups that listed them (a group left empty goes), a group of the same name takes them, and
+/// the visual is left as it is. Otherwise a new group column is made, named `<column> (groups)`
+/// (`… 2`, `… 3` when taken), and shown in the visual. `name` picks the group column instead
+/// (joined when it is a list group of the column). Refused where Desktop offers no Group data:
+/// tables and matrices, points of several columns, a true/false column.
 pub(crate) fn group_points(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(
         p,
         &["page", "visual", "points", "point", "name", "group", "other"],
     )?;
-    let (table, column, values) = crate::interact::point_values(s, p)?;
+    let points = crate::interact::given_points(s, p)?;
+    let fields = crate::interact::point_fields(s, p)?;
     let (page_name, visual_name) = {
         let r = s.report.as_ref().ok_or("no report is open")?;
         let (page, v) = crate::interact::find_visual(r, p)?;
+        if let Some(t) = v
+            .visual_type
+            .as_deref()
+            .filter(|t| NO_GROUP_DATA.iter().any(|x| x.eq_ignore_ascii_case(t)))
+        {
+            return Err(format!(
+                "Group data takes the data points of a chart, not of a {t} (Power BI Desktop offers it on charts only)"
+            ));
+        }
         (page.name.clone(), v.name.clone())
     };
+    let pc = point_column(&fields, &points)?;
+    let (table, column) = (pc.table.clone(), pc.column.clone());
+    let mut values: Vec<Value> = Vec::new();
+    for pt in &points {
+        let pv = pt
+            .iter()
+            .find(|x| x.table.eq_ignore_ascii_case(&table) && x.column.eq_ignore_ascii_case(&column))
+            .ok_or_else(|| format!("a point has no value of '{table}'[{column}]"))?;
+        if !values.iter().any(|x| x == &pv.value) {
+            values.push(pv.value.clone());
+        }
+    }
     let (column, dt, existing) = {
         let m = crate::commands::model(s)?;
         let t = m
@@ -708,9 +847,18 @@ pub(crate) fn group_points(s: &mut Session, p: &Value) -> Result<Value, String> 
             .iter()
             .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(&column))
             .ok_or_else(|| format!("table `{table}` has no column `{column}`"))?;
+        if c.data_type == DataType::Boolean {
+            return Err(format!(
+                "'{table}'[{}] holds true and false: Group data makes no group of it (Power BI Desktop offers none)",
+                c.name
+            ));
+        }
         let name = match opt_str(p, "name")? {
             Some(n) => n.to_string(),
-            None => format!("{} (groups)", c.name),
+            None => match pc.shown_groups.first() {
+                Some(g) => g.clone(),
+                None => free_group_name(t, &c.name),
+            },
         };
         let existing = t
             .columns
@@ -784,12 +932,19 @@ pub(crate) fn group_points(s: &mut Session, p: &Value) -> Result<Value, String> 
         .and_then(Value::as_str)
         .unwrap_or(&name)
         .to_string();
-    let bound = match show_group(s, &page_name, &visual_name, &table, &column, &written) {
-        Ok(b) => b,
-        Err(e) => {
-            // the group and the visual change together, or not at all
-            (s.model, s.model_error, s.dirty) = saved;
-            return Err(e);
+    // a group the visual shows already: the visual stays as it is, as in Desktop
+    let shown = pc.shown_groups.iter().any(|g| g.eq_ignore_ascii_case(&written));
+    let bound = if shown {
+        s.interactions.clear_selection_in(&page_name, &visual_name);
+        Vec::new()
+    } else {
+        match show_group(s, &page_name, &visual_name, &table, &column, &written) {
+            Ok(b) => b,
+            Err(e) => {
+                // the group and the visual change together, or not at all
+                (s.model, s.model_error, s.dirty) = saved;
+                return Err(e);
+            }
         }
     };
     if let Some(o) = r.as_object_mut() {
@@ -800,13 +955,14 @@ pub(crate) fn group_points(s: &mut Session, p: &Value) -> Result<Value, String> 
     Ok(r)
 }
 
-/// Shows group column `group` in the visual Group data ran on. A visual whose `Category` shows
-/// `'table'[column]` and whose legend (`Series`) is empty keeps the column and takes the group as
-/// its legend, as Power BI Desktop 2.160.1151.0 does (docs/formats/groups.md "Group data in
-/// Desktop"). Otherwise (BIcraft's own choice, Desktop not observed) the group takes the
-/// column's place in each role that shows it; a role that already shows the group column only
-/// loses the grouped one. The page's selection of points in that visual is cleared: its points
-/// name values the visual now groups. Returns the roles changed.
+/// Shows group column `group` in the visual Group data ran on, as Power BI Desktop's `GroupRef`
+/// field (`{"GroupRef": {…, "Property": group, "GroupedColumns": [<the column>]}}`). A visual
+/// whose `Category` shows `'table'[column]` and whose legend (`Series`) is empty keeps the column
+/// and takes the group as its legend, as Power BI Desktop 2.161.851.0 does (docs/formats/groups.md
+/// "Group data"). Otherwise (a chart without a legend role; BIcraft's own choice, Desktop not
+/// observed) the group takes the column's place in each role that shows it; a role that already
+/// shows the group column only loses the grouped one. The page's selection of points in that
+/// visual is cleared: its points name values the visual now groups. Returns the roles changed.
 fn show_group(
     s: &mut Session,
     page: &str,
@@ -816,9 +972,16 @@ fn show_group(
     group: &str,
 ) -> Result<Vec<Value>, String> {
     use bicraft_report::FieldRef;
-    let is_col = |f: &FieldRef, c: &str| {
-        matches!(f, FieldRef::Column { table: t, column: x }
-            if t.eq_ignore_ascii_case(table) && x.eq_ignore_ascii_case(c))
+    let is_col = |f: &FieldRef, c: &str| match f {
+        FieldRef::Column { table: t, column: x } => {
+            t.eq_ignore_ascii_case(table) && x.eq_ignore_ascii_case(c)
+        }
+        FieldRef::Other { raw } => bicraft_report::query::group_ref(raw)
+            .is_some_and(|(t, x)| t.eq_ignore_ascii_case(table) && x.eq_ignore_ascii_case(c)),
+        _ => false,
+    };
+    let group_field = FieldRef::Other {
+        raw: bicraft_report::query::group_ref_json(table, group, &[(table, column)]),
     };
     let r = s.report.as_mut().ok_or("no report is open")?;
     let v = r
@@ -847,10 +1010,7 @@ fn show_group(
             .ok_or("internal: the grouped column left the visual")?;
         b.role = "Series".to_string();
         b.show_as = None;
-        b.field = FieldRef::Column {
-            table: table.to_string(),
-            column: group.to_string(),
-        };
+        b.field = group_field;
         b.display_name = None;
         v.fields.push(b);
         s.report_dirty = true;
@@ -870,10 +1030,7 @@ fn show_group(
             .any(|o| o.role.eq_ignore_ascii_case(&b.role) && is_col(&o.field, group));
         if !shown {
             let mut b = b.clone();
-            b.field = FieldRef::Column {
-                table: table.to_string(),
-                column: group.to_string(),
-            };
+            b.field = group_field.clone();
             b.display_name = None;
             fields.push(b);
         }

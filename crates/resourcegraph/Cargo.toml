@@ -1,6 +1,6 @@
 [package]
 name = "bicraft-resourcegraph"
-description = "Azure Resource Graph connector of BIcraft's Power Query evaluator (AzureResourceGraph.Query over the Resource Graph REST API, a Microsoft Entra token), run only when explicitly allowed"
+description = "Azure Resource Graph and Azure Cost Management connectors of BIcraft's Power Query evaluator (AzureResourceGraph.Query and AzureCostManagement.Tables over Azure Resource Manager's REST APIs, a Microsoft Entra token), run only when explicitly allowed"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

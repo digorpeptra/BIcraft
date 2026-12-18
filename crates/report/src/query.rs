@@ -140,7 +140,7 @@ fn scope_field(b: &FieldBinding) -> bool {
     b.show_as.is_none()
         && match &b.field {
             FieldRef::Column { .. } => true,
-            FieldRef::Other { raw } => hierarchy_level(raw).is_some(),
+            FieldRef::Other { raw } => hierarchy_level(raw).is_some() || group_ref(raw).is_some(),
             _ => false,
         }
 }
@@ -596,6 +596,38 @@ pub fn hierarchy_level(raw: &Value) -> Option<(String, String, String)> {
     Some((entity.to_string(), hierarchy.to_string(), level.to_string()))
 }
 
+/// `(Entity, Property)` of a `GroupRef` field over an entity: a group column shown as the group
+/// of the columns it groups, as Power BI Desktop writes the field its Group data adds
+/// (docs/formats/groups.md "Group data").
+pub fn group_ref(raw: &Value) -> Option<(String, String)> {
+    let g = raw.get("GroupRef")?;
+    let entity = g.get("Expression")?.get("SourceRef")?.get("Entity")?.as_str()?;
+    let property = g.get("Property")?.as_str()?;
+    Some((entity.to_string(), property.to_string()))
+}
+
+/// The `GroupRef` field of group column `group` of table `table`, grouping `grouped` (table,
+/// column) pairs.
+pub fn group_ref_json(table: &str, group: &str, grouped: &[(&str, &str)]) -> Value {
+    let grouped: Vec<Value> = grouped
+        .iter()
+        .map(|(t, c)| json!({"Column": property_json(t, c)}))
+        .collect();
+    json!({"GroupRef": {
+        "Expression": {"SourceRef": {"Entity": table}},
+        "Property": group,
+        "GroupedColumns": grouped,
+    }})
+}
+
+/// The (table, column) pairs a `GroupRef` field lists as the columns it groups.
+pub fn group_ref_grouped(raw: &Value) -> Vec<(String, String)> {
+    raw.pointer("/GroupRef/GroupedColumns")
+        .and_then(Value::as_array)
+        .map(|l| l.iter().filter_map(|c| property(c.get("Column")?)).collect())
+        .unwrap_or_default()
+}
+
 /// The PBIR field of level `level` of hierarchy `hierarchy` of table `table`.
 pub fn hierarchy_level_json(table: &str, hierarchy: &str, level: &str) -> Value {
     json!({"HierarchyLevel": {
@@ -662,10 +694,14 @@ fn binding_refs(binding: &FieldBinding, fallback: usize) -> (String, String) {
     }
 }
 
-/// `(Entity, Property)` of a raw `Measure` / `Column` expression whose source is an entity
-/// (report-level measures carry `"Schema": "extension"` next to `Entity`).
+/// `(Entity, Property)` of a raw `Measure` / `Column` / `GroupRef` expression whose source is an
+/// entity (report-level measures carry `"Schema": "extension"` next to `Entity`; a `GroupRef` is
+/// named as its group column, `Product.Category (groups)`, as Desktop saves it).
 fn other_name(raw: &Value) -> Option<(String, String)> {
-    let body = raw.get("Measure").or_else(|| raw.get("Column"))?;
+    let body = raw
+        .get("Measure")
+        .or_else(|| raw.get("Column"))
+        .or_else(|| raw.get("GroupRef"))?;
     let entity = body
         .get("Expression")?
         .get("SourceRef")?

@@ -30,6 +30,8 @@ const MAX_LEVELS: usize = 16;
 pub(super) const MAX_NODES: usize = 1000;
 /// Most fields an AI level compares.
 const MAX_CANDIDATES: usize = 32;
+/// Most tooltip fields evaluated per member.
+const MAX_TIPS: usize = 16;
 
 /// How an AI level picks its field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,6 +282,8 @@ struct Level {
     auto: bool,
     /// The reader's scroll position (the first member shown).
     start: Option<usize>,
+    /// Each member's tooltip fields, in the order of `tooltip_fields`.
+    tips: Tips,
 }
 
 fn reason(f: Fail) -> String {
@@ -326,7 +330,7 @@ fn run(
     };
     let rules = format::Rules::of(v, None);
     let mut notes = Vec::new();
-    let d = finish_data(ctx, v, grid, &[], &level_plan, &rules, Vec::new(), &[], false);
+    let d = finish_data(ctx, v, grid, &[], &level_plan, &rules, Vec::new(), &[], false, 0);
     if let Some(r) = d.get("filters_ignored_reason").and_then(Value::as_str) {
         notes.push(r.to_string());
     }
@@ -370,8 +374,25 @@ pub(super) fn same_member(a: &Value, b: &Value) -> bool {
 
 /// A level's `(member, measure)` pairs.
 type Members = Vec<(Value, Value)>;
-/// A level's members, its member count before the cap, and the filters it could not apply.
-type LevelRows = (Members, usize, Vec<String>);
+/// Each member's tooltip fields.
+type Tips = Vec<Vec<Value>>;
+/// A level's members, its member count before the cap, the filters it could not apply, and
+/// each member's tooltip fields.
+type LevelRows = (Members, usize, Vec<String>, Tips);
+
+/// The visual's tooltip fields that a member's row can evaluate (measures and aggregations: a
+/// bare column would split the members), as indices in `Visual::fields`. Desktop 2.161.732.0
+/// lists them in a bar's tooltip under the level's field and the analysed measure.
+fn tooltip_fields(v: &Visual) -> Vec<usize> {
+    v.fields
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.role.eq_ignore_ascii_case("Tooltips"))
+        .filter(|(_, b)| !matches!(b.field, FieldRef::Column { .. } | FieldRef::Other { .. }))
+        .map(|(i, _)| i)
+        .take(MAX_TIPS)
+        .collect()
+}
 
 /// The members of `field` and the measure under `filters`.
 fn level_nodes(
@@ -385,17 +406,20 @@ fn level_nodes(
     let (Some(f), Some(m)) = (v.fields.get(field), v.fields.get(analyze)) else {
         return Err("a level names no field of the visual".into());
     };
-    let pv = sub_visual(v, vec![f.clone(), m.clone()]);
+    let tips = tooltip_fields(v);
+    let mut fields = vec![f.clone(), m.clone()];
+    fields.extend(tips.iter().filter_map(|t| v.fields.get(*t)).cloned());
+    let pv = sub_visual(v, fields);
     let (rows, total, notes) = run(ctx, &pv, filters, plan)?;
-    let nodes = rows
-        .into_iter()
-        .map(|r| {
-            let a = r.as_array();
-            let cell = |i: usize| a.and_then(|a| a.get(i)).cloned().unwrap_or(Value::Null);
-            (cell(0), cell(1))
-        })
-        .collect();
-    Ok((nodes, total, notes))
+    let mut nodes = Vec::with_capacity(rows.len());
+    let mut cells = Vec::with_capacity(rows.len());
+    for r in rows {
+        let a = r.as_array();
+        let cell = |i: usize| a.and_then(|a| a.get(i)).cloned().unwrap_or(Value::Null);
+        nodes.push((cell(0), cell(1)));
+        cells.push((0..tips.len()).map(|k| cell(k.saturating_add(2))).collect());
+    }
+    Ok((nodes, total, notes, cells))
 }
 
 /// An AI split's score of `nodes`: the extreme measure (absolute mode) or the extreme ratio of a
@@ -510,15 +534,15 @@ pub(super) fn compute(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan, notes: Vec<Str
                     break;
                 };
                 match level_nodes(ctx, v, f, analyze, &filters, plan) {
-                    Ok((nodes, total, n)) => {
+                    Ok((nodes, total, n, tips)) => {
                         notes.extend(n);
-                        Some((f, nodes, total))
+                        Some((f, nodes, total, tips))
                     }
                     Err(r) => return super::status("unsupported", r),
                 }
             }
             Some(ai) => {
-                let mut best: Option<(f64, usize, Members, usize)> = None;
+                let mut best: Option<(f64, usize, Members, usize, Tips)> = None;
                 for f in spec
                     .explain
                     .iter()
@@ -526,7 +550,7 @@ pub(super) fn compute(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan, notes: Vec<Str
                     .filter(|f| !used.contains(f) && !later.contains(f))
                     .take(MAX_CANDIDATES)
                 {
-                    let (nodes, total, n) = match level_nodes(ctx, v, f, analyze, &filters, plan) {
+                    let (nodes, total, n, tips) = match level_nodes(ctx, v, f, analyze, &filters, plan) {
                         Ok(x) => x,
                         Err(r) => return super::status("unsupported", r),
                     };
@@ -542,16 +566,17 @@ pub(super) fn compute(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan, notes: Vec<Str
                         },
                     };
                     if better {
-                        best = Some((x, f, nodes, total));
+                        best = Some((x, f, nodes, total, tips));
                     }
                 }
-                best.map(|(_, f, nodes, total)| (f, nodes, total))
+                best.map(|(_, f, nodes, total, tips)| (f, nodes, total, tips))
             }
         };
-        let Some((field, mut nodes, total)) = chosen else {
+        let Some((field, mut nodes, total, mut tips)) = chosen else {
             break;
         };
         nodes.truncate(MAX_NODES);
+        tips.truncate(MAX_NODES);
         let saved = spec.path.get(i);
         let (selected, auto) = match saved {
             Some(p) => (nodes.iter().position(|(m, _)| same_member(m, p)), false),
@@ -570,6 +595,7 @@ pub(super) fn compute(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan, notes: Vec<Str
             selected,
             auto,
             start: spec.scroll.get(i).copied().flatten(),
+            tips,
         });
         let Some(member) = next else {
             break;
@@ -616,9 +642,15 @@ fn to_json(
         *slot = root.clone();
     }
     rows.push(Value::Array(root_row));
+    let tip_fields = tooltip_fields(v);
     for l in levels {
-        for (m, x) in &l.nodes {
+        for (k, (m, x)) in l.nodes.iter().enumerate() {
             let mut r = base.clone();
+            for (t, cell) in tip_fields.iter().zip(l.tips.get(k).into_iter().flatten()) {
+                if let Some(slot) = r.get_mut(*t) {
+                    *slot = cell.clone();
+                }
+            }
             if let Some(slot) = r.get_mut(l.field) {
                 *slot = m.clone();
             }

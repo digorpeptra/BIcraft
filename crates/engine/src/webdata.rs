@@ -1,15 +1,18 @@
 //! The Web, OData and SharePoint connectors of the session (lot 11): `allow_connectors: ["web"]`
 //! registers `Web.Contents`, `["odata"]` registers `OData.Feed`, `["sharepoint"]` registers
 //! `SharePoint.Files`, `SharePoint.Contents` and `SharePoint.Tables`, `["hdfs"]` registers
-//! `Hdfs.Files` and `Hdfs.Contents` (`refresh::connectors`).
+//! `Hdfs.Files` and `Hdfs.Contents`, `["sdmx"]` registers `SDMX.Contents` (`refresh::connectors`).
 //! Each request carries the credential the session holds for its URL (`source.credentials {kind:
 //! web}`, anonymous otherwise). All need network access (refused in server mode unless the server
 //! allows it). See docs/formats/odata.md, docs/formats/sharepoint.md, docs/formats/hdfs.md and
-//! docs/formats/data-sources.md, *Web*.
+//! docs/formats/data-sources.md, *Web*. The SDMX connector is anonymous only (Microsoft Learn's
+//! *SIS-CC SDMX* page): it sends no stored credential (docs/formats/sdmx.md).
 
 use std::sync::Arc;
 
-use bicraft_webdata::{HdfsConnector, ODataConnector, Settings, SharePointConnector, WebConnector};
+use bicraft_webdata::{
+    HdfsConnector, ODataConnector, SdmxConnector, Settings, SharePointConnector, WebConnector,
+};
 
 use crate::Session;
 
@@ -42,6 +45,12 @@ pub(crate) fn odata(s: &Session) -> Result<Arc<ODataConnector>, String> {
             .map_err(|e| format!("{BUSINESS_CENTRAL_ROOT_ENV}: {}", e.message))?,
         _ => c,
     };
+    let c = match &s.graph_root {
+        Some(root) => c
+            .with_graph_root(root)
+            .map_err(|e| format!("graph_root: {}", e.message))?,
+        None => c,
+    };
     Ok(Arc::new(c))
 }
 
@@ -56,4 +65,9 @@ pub(crate) fn sharepoint(s: &Session) -> Result<Arc<SharePointConnector>, String
 pub(crate) fn hdfs(s: &Session) -> Result<Arc<HdfsConnector>, String> {
     crate::sandbox::require_network(s, "the HDFS connector")?;
     Ok(Arc::new(HdfsConnector::new(Settings::default(), Some(lookup(s)))))
+}
+
+pub(crate) fn sdmx(s: &Session) -> Result<Arc<SdmxConnector>, String> {
+    crate::sandbox::require_network(s, "the SDMX connector")?;
+    Ok(Arc::new(SdmxConnector::new(Settings::default())))
 }

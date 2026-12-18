@@ -202,6 +202,16 @@ impl V {
         Key::of(&self.to_cell())
     }
 
+    /// The key of the value as the engine identifies stored values (`DISTINCT`, grouping): texts
+    /// are one value when `keys` stores them as one (en-US: equal up to ASCII case only), where
+    /// [`V::key`] equates them as `=` does.
+    fn stored_key(&self, keys: &bicraft_vertipaq::system::TextStorage) -> Option<Key> {
+        match self {
+            V::Text(t) => Some(Key::Related(keys.equivalence_key(t))),
+            other => other.key(),
+        }
+    }
+
     fn is_blank(&self) -> bool {
         matches!(self, V::Blank)
     }
@@ -291,10 +301,11 @@ fn text_of(v: &V) -> String {
 /// Text order of DAX's `<` and `=`, as Power BI Desktop 2.161.732.0's engine compared 118 texts
 /// (docs/formats/export-data.md, "Text order"): `bicraft_locale::collation::compare_without_case`
 /// (case ignored in every script, accents kept, ligatures as their letters, `-` and `'` a last
-/// difference). ASCII text without `-` or `'` compares its characters' weights without building
-/// the keys: such texts have no accent and nothing passed over, so the weights decide alone.
+/// difference). ASCII text without `-`, `'` or a control character other than a blank compares its
+/// characters' weights without building the keys: such texts have no accent and nothing passed
+/// over, so the weights decide alone.
 fn cmp_text(a: &str, b: &str) -> Ordering {
-    let plain = |s: &str| s.is_ascii() && !s.contains(['-', '\'']);
+    let plain = bicraft_locale::collation::is_plain_ascii;
     if plain(a) && plain(b) {
         // equal bytes have equal weights: skip the common prefix first
         let (x, y) = (a.as_bytes(), b.as_bytes());
@@ -304,6 +315,18 @@ fn cmp_text(a: &str, b: &str) -> Ordering {
         return x.iter().map(w).cmp(y.iter().map(w));
     }
     bicraft_locale::collation::compare_without_case(a, b)
+}
+
+/// The order of a model column's own sort, which `ORDER BY` of the column follows (Power BI
+/// Desktop 2.161.732.0, docs/formats/export-data.md): `bicraft_locale::collation::compare`, DAX's
+/// order with texts equal under `=` by code unit (`Áx` before `áx`; Desktop listed such texts in
+/// an order of its own). Plain ASCII compares as [`cmp_text`], then by bytes.
+fn stored_text_cmp(a: &str, b: &str) -> Ordering {
+    let plain = bicraft_locale::collation::is_plain_ascii;
+    if plain(a) && plain(b) {
+        return cmp_text(a, b).then_with(|| a.cmp(b));
+    }
+    bicraft_locale::collation::compare(a, b)
 }
 
 /// DAX `=` / `<` … comparison: blank is 0, "" or FALSE next to a value of that type.
@@ -351,6 +374,23 @@ fn strictly_equal(a: &V, b: &V) -> Result<bool, Fail> {
         return Ok(a.is_blank() && b.is_blank());
     }
     Ok(compare_vals(a, b)? == Ordering::Equal)
+}
+
+/// `a == b` (`strict`) or `a = b` where a model column is compared with a constant: two texts are
+/// equal when the column stores them as one value (`keys`; en-US: equal up to ASCII case only),
+/// as Desktop 2.161.732.0's engine looked constants up in a column (`Words[Word] = "ωmega"` kept
+/// `ωmega`, not `Ωmega`; docs/formats/export-data.md). Other values compare as the operator does.
+fn same_value(
+    a: &V,
+    b: &V,
+    keys: &bicraft_vertipaq::system::TextStorage,
+    strict: bool,
+) -> Result<bool, Fail> {
+    match (a, b) {
+        (V::Text(x), V::Text(y)) => Ok(keys.equivalent(x, y)),
+        _ if strict => strictly_equal(a, b),
+        _ => Ok(compare_vals(a, b)? == Ordering::Equal),
+    }
 }
 
 /// The Currency kind of a value for [`currency::binary`] (`None`: text or a date, which Currency
@@ -730,12 +770,42 @@ enum RowB {
 #[derive(Debug, Clone)]
 enum Bind {
     S(V),
+    /// A scalar computed from the model's data ([`reads_data`]): a column compared with it
+    /// compares by `=`, not as a constant (Power BI Desktop 2.161.732.0, dax_text_more.json).
+    C(V),
     T(Tab),
     /// A table evaluated on first use (`topn::Lazy`).
     L(Rc<topn::Lazy>),
 }
 
 type Env = Vec<(String, Bind)>;
+
+/// Whether `e` reads the model's data: a column, a measure, a table, or a variable holding a
+/// table or a value computed from data ([`Bind::C`]); literals, variables holding constants and
+/// functions over them do not. Desktop 2.161.732.0 matched a stored column against
+/// `VAR v = UPPER("ω")` as against a constant, and by `=` against `VAR v = UPPER(Pairs[A])` or
+/// `VAR v = MAXX(…)` (dax_text_more.json).
+fn reads_data(e: &Expr, env: &Env, depth: usize) -> bool {
+    if depth > 64 {
+        return true;
+    }
+    let d = depth.saturating_add(1);
+    match e {
+        Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } => false,
+        Expr::Name { name, .. } => {
+            let lower = name.to_lowercase();
+            !matches!(env.iter().rev().find(|(n, _)| *n == lower), Some((_, Bind::S(_))))
+        }
+        Expr::Unary { operand, .. } => reads_data(operand, env, d),
+        Expr::Binary { lhs, rhs, .. } => reads_data(lhs, env, d) || reads_data(rhs, env, d),
+        Expr::Call { args, .. } => args.iter().flatten().any(|a| reads_data(a, env, d)),
+        Expr::TableCtor { rows: items, .. } | Expr::Tuple { items, .. } => {
+            items.iter().any(|a| reads_data(a, env, d))
+        }
+        // a nested `VAR` (BIcraft's reading: taken as reading data)
+        Expr::Column { .. } | Expr::Var { .. } => true,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dir {
@@ -907,6 +977,9 @@ struct Engine<'c, 'a> {
     measures: HashMap<String, Option<Rc<MeasureDef>>>,
     /// Column references already resolved, by expression address.
     refs: HashMap<usize, ColId>,
+    /// Whether a column reference and an expression compared with it are a model column and a
+    /// constant ([`Engine::column_against_constant`]), by the two expressions' addresses.
+    against_constant: HashMap<(usize, usize), bool>,
     group_cols: Vec<ColId>,
     /// The `SUMMARIZE` group rows being evaluated, innermost last: the columns of their row
     /// context (the tuple's) and the columns their subtotal row rolls up (`ISSUBTOTAL`).
@@ -1145,6 +1218,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             rels: reg.rels.clone(),
             measures: HashMap::new(),
             refs: HashMap::new(),
+            against_constant: HashMap::new(),
             group_cols: Vec::new(),
             rolled: Vec::new(),
             type_scope: Vec::new(),
@@ -1529,10 +1603,15 @@ impl<'c, 'a> Engine<'c, 'a> {
                 d.values.len().saturating_mul(48),
             )?;
         }
+        // texts keyed as the column stores them (en-US: ASCII case only), so every stored value
+        // has its own key: a value looked up (`TREATAS`, a table of values as a filter) finds the
+        // stored value it is, as Desktop 2.161.732.0 matched `TREATAS({"ΩMEGA"}, …)` to `Ωmega`
+        // only (docs/formats/export-data.md)
+        let keys = self.text_keys();
         let m = Arc::clone(dv.index.get_or_init(|| {
             let mut m = HashMap::with_capacity(d.values.len());
             for (code, v) in d.values.iter().enumerate().skip(1) {
-                if let (Some(k), Ok(code)) = (Key::of(v), u32::try_from(code)) {
+                if let (Some(k), Ok(code)) = (V::of_cell(v).stored_key(&keys), u32::try_from(code)) {
                     m.entry(k).or_insert(code);
                 }
             }
@@ -1587,14 +1666,16 @@ impl<'c, 'a> Engine<'c, 'a> {
         let dv = d.derived.get();
         Arc::clone(dv.ranks.get_or_init(|| {
             let mut order: Vec<usize> = (0..d.values.len()).collect();
-            // each value's sort key once (`compare`'s: blank, numbers, text without case,
-            // booleans), not two copies of the values and their lower-cased text per comparison
-            let keys: Vec<(u8, f64, Option<String>)> = d
+            // each value's sort key once (`compare`'s: blank, numbers, text in a stored column's
+            // own order, `bicraft_locale::collation::sort_key`, which `MIN`, `MAX` and `TOPN` of
+            // the column follow in Desktop 2.161.732.0, docs/formats/export-data.md; booleans),
+            // not two copies of the values and their keys per comparison
+            let keys: Vec<(u8, f64, Option<Vec<u32>>)> = d
                 .values
                 .iter()
                 .map(|v| match v {
                     CellValue::Null => (0, 0.0, None),
-                    CellValue::Text(s) => (2, 0.0, Some(s.to_lowercase())),
+                    CellValue::Text(s) => (2, 0.0, Some(bicraft_locale::collation::sort_key(s))),
                     CellValue::Bool(b) => (3, f64::from(u8::from(*b)), None),
                     other => (1, as_num(other).unwrap_or(0.0), None),
                 })
@@ -1604,7 +1685,11 @@ impl<'c, 'a> Engine<'c, 'a> {
                 (Some(x), Some(y)) => {
                     x.0.cmp(&y.0)
                         .then_with(|| x.1.partial_cmp(&y.1).unwrap_or(Ordering::Equal))
-                        .then_with(|| x.2.as_deref().unwrap_or("").cmp(y.2.as_deref().unwrap_or("")))
+                        .then_with(|| {
+                            x.2.as_deref()
+                                .unwrap_or_default()
+                                .cmp(y.2.as_deref().unwrap_or_default())
+                        })
                 }
                 _ => Ordering::Equal,
             };
@@ -1653,10 +1738,155 @@ impl<'c, 'a> Engine<'c, 'a> {
 
     /// Code of a value in a column (`Some(0)`: blank; `None`: not in the column).
     fn code_of(&mut self, c: ColId, v: &V) -> Result<Option<u32>, Fail> {
-        let Some(k) = v.key() else {
+        let Some(k) = v.stored_key(&self.text_keys()) else {
             return Ok(Some(0));
         };
         Ok(self.index(c)?.get(&k).copied())
+    }
+
+    /// Whether `e` is a constant: it reads no column (of `t` or any other) and is pure, as the
+    /// predicate compiler takes constants (literals, scalar variables, operators and pure
+    /// functions over them).
+    /// A variable counts when its own expression did ([`reads_data`]).
+    fn is_constant(&mut self, e: &Expr, t: TabId, s: &Scope) -> Result<bool, Fail> {
+        if reads_data(e, s.env, 0) {
+            return Ok(false);
+        }
+        let mut deps = Vec::new();
+        Ok(self.row_deps(e, t, s.env, &mut deps, 0)? && deps.is_empty())
+    }
+
+    /// The binding of a scalar variable: [`Bind::C`] when its expression reads data.
+    fn scalar_bind(&mut self, e: &Expr, s: &Scope) -> Result<Bind, Fail> {
+        let v = self.scalar(e, s)?;
+        Ok(if reads_data(e, s.env, 0) {
+            Bind::C(v)
+        } else {
+            Bind::S(v)
+        })
+    }
+
+    /// Whether `col` names a model column and `value` is a constant: `col = value`, `==`, `<>`
+    /// and `IN` then match texts as the column stores them ([`same_value`]). Desktop
+    /// 2.161.732.0 did so for literals, a variable holding one and `"ЖуК" & ""`, but compared by
+    /// `=` (case ignored in every script) a value read from a row or computed from columns
+    /// (`UPPER(Words[Word])`, `MINX(…)`, `[W]`), and ranges always (docs/formats/export-data.md).
+    fn column_against_constant(&mut self, col: &Expr, value: &Expr, s: &Scope) -> Result<bool, Fail> {
+        let at = (col as *const Expr as usize, value as *const Expr as usize);
+        if let Some(b) = self.against_constant.get(&at) {
+            return Ok(*b);
+        }
+        let b = match self.model_col_of(col, s).filter(|c| self.imported_col(*c)) {
+            Some(c) => {
+                let t = self.col_table(c)?;
+                self.is_constant(value, t, s)?
+            }
+            None => false,
+        };
+        self.against_constant.insert(at, b);
+        Ok(b)
+    }
+
+    /// Whether column `c` holds imported rows (its table is not DirectQuery): such a column
+    /// stores its texts as the engine identifies them, which a constant is matched against
+    /// ([`same_value`]). A DirectQuery column compares by `=`, as its source is folded
+    /// (`preview_dq.rs`; Desktop's own rule was observed on an imported column only).
+    fn imported_col(&self, c: ColId) -> bool {
+        let Some(name) = self
+            .cols
+            .get(c)
+            .and_then(|i| self.tabs.get(i.table))
+            .map(|t| &t.name)
+        else {
+            return false;
+        };
+        !self
+            .model
+            .tables
+            .iter()
+            .find(|t| t.name == *name)
+            .is_some_and(|t| crate::storage_mode::is_direct_query(self.model, t))
+    }
+
+    /// The model column `e` reads: `T[c]`, or `[c]` naming one in the row context
+    /// (`FILTER(ALL(T[c]), [c] = …)`); `None` for anything else.
+    fn model_col_of(&mut self, e: &Expr, s: &Scope) -> Option<ColId> {
+        match e {
+            Expr::Column {
+                table: None,
+                name,
+                variation: None,
+                ..
+            } if self.measure_def(None, name).is_none() => self.resolve_col(e, None, name, s.rc).ok(),
+            _ => self.col_ref(e),
+        }
+    }
+
+    /// Whether `lhs IN rhs` matches texts as a column stores them ([`same_value`]): each item of
+    /// `lhs` (one, or a tuple's) is a model column against a constructor whose cells in its place
+    /// are constants (`Words[Word] IN {"x"}`, `(T[a], T[b]) IN {("x", "y")}`), or each is a
+    /// constant against a table whose column in its place is a model column's (`"x" IN
+    /// VALUES(Words[Word])`, `("x", "y") IN SUMMARIZE(T, T[a], T[b])`). Desktop 2.161.732.0
+    /// matched these so, and by `=` a row's values (`[W] IN VALUES(…)`, `(T[a], T[b]) IN {([p],
+    /// [q])}`), a computed table (`"x" IN {"X"}`) and a tuple with one computed item, its other
+    /// items too (`(UPPER(T[a]), T[b]) IN {("Ω", "Ж")}` kept `ω, Ж` and `Ω, ж`).
+    fn in_stored(&mut self, lhs: &Expr, rhs: &Expr, t: &Tab, s: &Scope) -> Result<bool, Fail> {
+        Ok(self.in_stored_items(lhs, rhs, t, s)?.iter().all(|b| *b))
+    }
+
+    /// [`Engine::in_stored`] item by item.
+    fn in_stored_items(&mut self, lhs: &Expr, rhs: &Expr, t: &Tab, s: &Scope) -> Result<Vec<bool>, Fail> {
+        let items: Vec<&Expr> = match lhs {
+            Expr::Tuple { items, .. } => items.iter().collect(),
+            other => vec![other],
+        };
+        let mut out = Vec::with_capacity(items.len());
+        if let Expr::TableCtor { rows, .. } = rhs {
+            for (i, item) in items.iter().enumerate() {
+                let mut stored = self.model_col_of(item, s).is_some();
+                for r in rows {
+                    if !stored {
+                        break;
+                    }
+                    let cell = match r {
+                        Expr::Tuple { items: cells, .. } => cells.get(i),
+                        other if items.len() == 1 => Some(other),
+                        _ => None,
+                    };
+                    stored = match cell {
+                        Some(c) => self.column_against_constant(item, c, s)?,
+                        None => false,
+                    };
+                }
+                out.push(stored);
+            }
+            return Ok(out);
+        }
+        let cols = self.tab_cols(t);
+        for (i, item) in items.iter().enumerate() {
+            let lin = cols
+                .get(i)
+                .filter(|_| cols.len() == items.len())
+                .and_then(|c| c.lin)
+                .filter(|c| self.imported_col(*c));
+            out.push(match lin {
+                Some(c) => {
+                    let tt = self.col_table(c)?;
+                    self.is_constant(item, tt, s)?
+                }
+                None => false,
+            });
+        }
+        Ok(out)
+    }
+
+    /// How the engine stores the texts DAX computes in this model ([`V::stored_key`]): texts
+    /// equal under the model culture's `TextStorage` (en-US: ASCII case only) are one value.
+    fn text_keys(&self) -> bicraft_vertipaq::system::TextStorage {
+        bicraft_vertipaq::system::TextStorage::for_culture(
+            self.model.culture.as_deref().unwrap_or("en-US"),
+            false,
+        )
     }
 
     /// Code map of a relationship: `from_to` maps from-column codes to to-column codes.
@@ -2643,7 +2873,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             Expr::Name { name, .. } => {
                 let lower = name.to_lowercase();
                 match s.env.iter().rev().find(|(n, _)| *n == lower) {
-                    Some((_, Bind::S(v))) => Ok(v.clone()),
+                    Some((_, Bind::S(v) | Bind::C(v))) => Ok(v.clone()),
                     Some((_, Bind::T(t))) => {
                         let t = t.clone();
                         self.tab_scalar(&t)
@@ -2733,7 +2963,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                         if self.is_table_expr(&b.value, &env) {
                             Bind::T(self.table(&b.value, &inner)?)
                         } else {
-                            Bind::S(self.scalar(&b.value, &inner)?)
+                            self.scalar_bind(&b.value, &inner)?
                         }
                     };
                     env.push((b.name.to_lowercase(), val));
@@ -2784,6 +3014,8 @@ impl<'c, 'a> Engine<'c, 'a> {
                     other => vec![self.scalar(other, s)?],
                 };
                 let t = self.table(rhs, s)?;
+                let stored = self.in_stored(lhs, rhs, &t, s)?;
+                let keys = self.text_keys();
                 let rows = self.tab_values(&t)?;
                 for r in rows.iter() {
                     if r.len() != left.len() {
@@ -2791,7 +3023,12 @@ impl<'c, 'a> Engine<'c, 'a> {
                     }
                     let mut all = true;
                     for (a, b) in left.iter().zip(r) {
-                        if !strictly_equal(a, b)? {
+                        let same = if stored {
+                            same_value(a, b, &keys, true)?
+                        } else {
+                            strictly_equal(a, b)?
+                        };
+                        if !same {
                             all = false;
                             break;
                         }
@@ -2805,6 +3042,14 @@ impl<'c, 'a> Engine<'c, 'a> {
             "=" | "==" | "<>" | "<" | "<=" | ">" | ">=" => {
                 let a = self.scalar(lhs, s)?;
                 let b = self.scalar(rhs, s)?;
+                if matches!(upper.as_str(), "=" | "==" | "<>")
+                    && matches!((&a, &b), (V::Text(_), V::Text(_)))
+                    && (self.column_against_constant(lhs, rhs, s)?
+                        || self.column_against_constant(rhs, lhs, s)?)
+                {
+                    let same = same_value(&a, &b, &self.text_keys(), true)?;
+                    return Ok(V::Bool(same != (upper == "<>")));
+                }
                 if upper == "==" {
                     return Ok(V::Bool(strictly_equal(&a, &b)?));
                 }
@@ -4186,7 +4431,9 @@ impl<'c, 'a> Engine<'c, 'a> {
                             let l = Rc::clone(l);
                             self.force_lazy(&l)
                         }
-                        Bind::S(_) => unsupported(format!("`{name}` is a scalar where a table is expected")),
+                        Bind::S(_) | Bind::C(_) => {
+                            unsupported(format!("`{name}` is a scalar where a table is expected"))
+                        }
                     };
                 }
                 match self.table_id(name) {
@@ -4214,10 +4461,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                     out.push(vals);
                 }
                 let cols = self.ctor_cols(rows, width.unwrap_or(1), 0);
-                let keys = bicraft_vertipaq::system::TextStorage::for_culture(
-                    self.model.culture.as_deref().unwrap_or("en-US"),
-                    false,
-                );
+                let keys = self.text_keys();
                 for (i, c) in cols.iter().enumerate() {
                     if c.ty == Some(DataType::String) {
                         for r in &mut out {
@@ -4240,7 +4484,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                         if self.is_table_expr(&b.value, &env) {
                             Bind::T(self.table(&b.value, &inner)?)
                         } else {
-                            Bind::S(self.scalar(&b.value, &inner)?)
+                            self.scalar_bind(&b.value, &inner)?
                         }
                     };
                     env.push((b.name.to_lowercase(), val));
@@ -5806,3 +6050,7 @@ mod iterx_tests;
 #[cfg(test)]
 #[path = "preview_eval_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "preview_eval_text_tests.rs"]
+mod text_tests;

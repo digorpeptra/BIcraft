@@ -1,12 +1,12 @@
 //! The SQL text the connectors share for a folded [`RemoteQuery`]: predicates in M semantics,
-//! `WHERE`, `LEFT JOIN`, `ORDER BY` and `GROUP BY` clauses, and the whole `SELECT … [LIMIT n]`
+//! `WHERE`, `LEFT JOIN`, `ORDER BY` and `GROUP BY` clauses, the `UNION ALL` of a union's branches, and the whole `SELECT … [LIMIT n]`
 //! of the dialects that end with `LIMIT` and of the statement APIs. Each connector supplies its [`Dialect`]: how it quotes
 //! identifiers and writes (or binds) constants; its types, casts and aggregates stay in its
 //! crate.
 //!
 //! Role: write sql
 
-use crate::connect::{CmpOp, Grouping, Join, Literal, Pred, RemoteColumn, RemoteQuery, SortKey};
+use crate::connect::{Branch, CmpOp, Grouping, Join, Literal, Pred, RemoteColumn, RemoteQuery, SortKey};
 
 /// How one SQL dialect writes names and constants.
 pub trait Dialect {
@@ -26,6 +26,14 @@ pub trait Dialect {
     /// The condition of an empty `IN` list.
     fn never(&self) -> &'static str {
         "FALSE"
+    }
+    /// `operand` upper-cased ([`crate::connect::UpperKey`]): `UPPER(operand)`.
+    fn upper(&self, operand: &str) -> String {
+        format!("UPPER({operand})")
+    }
+    /// `operand` without its trailing spaces: `RTRIM(operand)`.
+    fn trim_end(&self, operand: &str) -> String {
+        format!("RTRIM({operand})")
     }
     /// A table's (or a schema's) quoted path: its names quoted and joined with `.`.
     fn path(&self, names: &[String]) -> String {
@@ -97,6 +105,12 @@ impl<D: Dialect + ?Sized> Dialect for Collating<'_, D> {
     fn never(&self) -> &'static str {
         self.d.never()
     }
+    fn upper(&self, operand: &str) -> String {
+        self.d.upper(operand)
+    }
+    fn trim_end(&self, operand: &str) -> String {
+        self.d.trim_end(operand)
+    }
     fn path(&self, names: &[String]) -> String {
         self.d.path(names)
     }
@@ -132,9 +146,12 @@ pub fn where_clause<D: Dialect + ?Sized>(
 }
 
 /// ` LEFT JOIN (SELECT key AS alias, …, column AS name, … FROM table [WHERE …]) AS
-/// bicraft_join<i> ON left = alias …` of the `i`-th join, `from` being the joined table's quoted
-/// name: the joined table's columns under their new names, its keys under names no other column
-/// has, so no reference is ambiguous. `flatten` as in [`where_clause`].
+/// bicraft_join<i> ON left = alias …` of the `i`-th join (a key with a collation compared as
+/// `left COLLATE c = alias COLLATE c`, [`crate::connect::JoinKey::collation`]), `from` being
+/// the joined table's quoted name: the joined table's columns under their new names, its keys
+/// under names no other column has, so no reference is ambiguous. An upper-cased key
+/// ([`crate::connect::JoinKey::upper`]) is `UPPER([RTRIM(]column[ COLLATE c][)])` on both sides,
+/// the right one selected so under its alias. `flatten` as in [`where_clause`].
 pub fn left_join<D: Dialect + ?Sized>(
     d: &mut D,
     i: usize,
@@ -145,7 +162,7 @@ pub fn left_join<D: Dialect + ?Sized>(
     let mut items: Vec<String> = j
         .keys
         .iter()
-        .map(|k| format!("{} AS {}", d.ident(&k.right), d.ident(&k.alias)))
+        .map(|k| format!("{} AS {}", key_operand(d, &k.right, k), d.ident(&k.alias)))
         .collect();
     items.extend(
         j.columns
@@ -156,13 +173,63 @@ pub fn left_join<D: Dialect + ?Sized>(
     let on: Vec<String> = j
         .keys
         .iter()
-        .map(|k| format!("{} = {}", d.ident(&k.left), d.ident(&k.alias)))
+        .map(|k| match k.collation {
+            Some(c) => format!(
+                "{} = {}",
+                d.collate(&key_operand(d, &k.left, k), c),
+                d.collate(&d.ident(&k.alias), c)
+            ),
+            None => format!("{} = {}", key_operand(d, &k.left, k), d.ident(&k.alias)),
+        })
         .collect();
     Ok(format!(
         " LEFT JOIN (SELECT {} FROM {from}{filter}) AS {} ON {}",
         items.join(", "),
         d.ident(&format!("bicraft_join{i}")),
         on.join(" AND ")
+    ))
+}
+
+/// The column `name` as key `k` compares it: its identifier, or, upper-cased, the dialect's
+/// `UPPER` of it (of its `RTRIM` with [`crate::connect::UpperKey::trim_end`]), read under the
+/// key's collation when it has one, so the source's case mapping is that collation's.
+fn key_operand<D: Dialect + ?Sized>(d: &D, name: &str, k: &crate::connect::JoinKey) -> String {
+    let Some(u) = k.upper else {
+        return d.ident(name);
+    };
+    let column = match k.collation {
+        Some(c) => d.collate(&d.ident(name), c),
+        None => d.ident(name),
+    };
+    d.upper(&if u.trim_end { d.trim_end(&column) } else { column })
+}
+
+/// `(SELECT c, … FROM t1 [WHERE …] UNION ALL SELECT c, … FROM t2 [WHERE …] …) AS
+/// bicraft_union` of a [`RemoteQuery::union`], `names` holding each branch's table as the
+/// statement names it (quoted), its constants in the order of the text; `flatten` as in
+/// [`where_clause`].
+pub fn union_all<D: Dialect + ?Sized>(
+    d: &mut D,
+    branches: &[Branch],
+    names: &[String],
+    flatten: bool,
+) -> Result<String, String> {
+    if branches.len() < 2 || names.len() != branches.len() {
+        return Err("a union needs two tables or more, each named".into());
+    }
+    let mut parts = Vec::with_capacity(branches.len());
+    for (b, table) in branches.iter().zip(names) {
+        if b.columns.is_empty() {
+            return Err("a union's table returns no column".into());
+        }
+        let cols: Vec<String> = b.columns.iter().map(|c| d.ident(c)).collect();
+        let filter = where_clause(d, &b.filter, flatten)?;
+        parts.push(format!("SELECT {} FROM {table}{filter}", cols.join(", ")));
+    }
+    Ok(format!(
+        "({}) AS {}",
+        parts.join(" UNION ALL "),
+        d.ident("bicraft_union")
     ))
 }
 
@@ -340,7 +407,13 @@ pub fn select_bound<D: Dialect + ?Sized>(
     } else {
         cols
     };
-    let mut sql = format!("SELECT {cols} FROM {}", d.path(&q.table));
+    let from = if q.union.is_empty() {
+        d.path(&q.table)
+    } else {
+        let names: Vec<String> = q.union.iter().map(|b| d.path(&b.table)).collect();
+        union_all(d, &q.union, &names, true)?
+    };
+    let mut sql = format!("SELECT {cols} FROM {from}");
     if let Some(a) = &own {
         sql.push_str(&format!(" AS {a}"));
     }

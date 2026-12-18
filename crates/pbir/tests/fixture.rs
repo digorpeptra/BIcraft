@@ -818,3 +818,91 @@ fn object_names_must_be_word_characters_or_hyphens() {
         "{issues:?}"
     );
 }
+
+/// The `x`, `y` of `visual`'s `visual.json` in `docs`.
+fn saved_xy(docs: &Docs, page: &str, visual: &str) -> (f64, f64) {
+    let path = format!("definition/pages/{page}/visuals/{visual}/visual.json");
+    let (_, bytes) = docs.iter().find(|(p, _)| *p == path).unwrap();
+    let v: Value = serde_json::from_slice(bytes).unwrap();
+    (
+        v["position"]["x"].as_f64().unwrap(),
+        v["position"]["y"].as_f64().unwrap(),
+    )
+}
+
+fn page_xy(page: &Page, visual: &str) -> (f64, f64) {
+    let p = page.visual(visual).unwrap().position;
+    (p.x, p.y)
+}
+
+#[test]
+fn group_members_are_page_positions_in_memory_and_relative_in_files() {
+    // The fixture's slicer is at (10, 10) in its group at (780, 20), as Desktop saves members.
+    let (slicer, group) = ("c0ffee00000000000004", "c0ffee00000000000005");
+    let mut report = read_documents(&fixture_docs()).unwrap();
+    let page = report.page_mut(PAGE_A).unwrap();
+    assert_eq!(page_xy(page, group), (780.0, 20.0));
+    assert_eq!(page_xy(page, slicer), (790.0, 30.0));
+
+    // Moving the group moves its member on the page; the member's saved place stays.
+    for v in &mut page.visuals {
+        if v.name == slicer || v.name == group {
+            v.position.x += 100.0;
+            v.position.y += 50.0;
+        }
+    }
+    let docs = write_documents(&report);
+    assert_eq!(saved_xy(&docs, PAGE_A, group), (880.0, 70.0));
+    assert_eq!(saved_xy(&docs, PAGE_A, slicer), (10.0, 10.0));
+    let back = read_documents(&docs).unwrap();
+    assert_eq!(page_xy(back.page(PAGE_A).unwrap(), slicer), (890.0, 80.0));
+
+    // Out of its group, the slicer is saved at its page position.
+    let page = report.page_mut(PAGE_A).unwrap();
+    page.visuals.retain(|v| v.name != group);
+    page.visual_mut(slicer).unwrap().parent_group = None;
+    let docs = write_documents(&report);
+    assert_eq!(saved_xy(&docs, PAGE_A, slicer), (890.0, 80.0));
+}
+
+#[test]
+fn a_new_group_saves_its_members_relative_to_it_as_desktop_does() {
+    // Power BI Desktop 2.161.851.0, Format › Group on a card at (40, 40) and a chart at
+    // (320, 40): the group is saved at (40, 40), the card at (0, 0), the chart at (280, 0).
+    let v = |name: &str, x: f64, parent: Option<&str>| Visual {
+        name: name.into(),
+        position: Position {
+            x,
+            y: 40.0,
+            width: 200.0,
+            height: 100.0,
+            ..Default::default()
+        },
+        visual_type: parent.map(|_| "card".to_string()),
+        parent_group: parent.map(str::to_string),
+        ..Default::default()
+    };
+    let mut group = v("g", 40.0, None);
+    group
+        .extra
+        .insert("visualGroup".into(), json!({"displayName": "Group 1"}));
+    let report = Report {
+        pages: vec![Page {
+            name: "p".into(),
+            display_name: "P".into(),
+            width: 1280.0,
+            height: 720.0,
+            visuals: vec![group, v("card", 40.0, Some("g")), v("chart", 320.0, Some("g"))],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let docs = write_documents(&report);
+    assert_eq!(saved_xy(&docs, "p", "g"), (40.0, 40.0));
+    assert_eq!(saved_xy(&docs, "p", "card"), (0.0, 0.0));
+    assert_eq!(saved_xy(&docs, "p", "chart"), (280.0, 0.0));
+    let back = read_documents(&docs).unwrap();
+    let page = back.page("p").unwrap();
+    assert_eq!(page_xy(page, "card"), (40.0, 40.0));
+    assert_eq!(page_xy(page, "chart"), (320.0, 40.0));
+}

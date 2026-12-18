@@ -15,12 +15,15 @@
 //! | `iat`, `exp` | issued and expiry times (Unix seconds); at most [`MAX_TTL_SECS`] apart |
 //! | `roles` | the model roles the viewer reads the data through (may be empty) |
 //! | `user` | the name `USERPRINCIPALNAME()` returns under those roles (needs `roles`) |
-//! | `jti` | 128 random bits, so two tokens are never equal |
+//! | `jti` | the token's id: 128 random bits, so two tokens are never equal |
 //!
-//! Nothing is stored on the server: a token is valid while its signature and times hold, so
-//! changing the secret invalidates every token signed with the old one. The checks are coarse on
-//! purpose: a refusal names its class ([`EmbedDenial`]), never a claim value or the secret.
+//! A token is valid while its signature and times hold, so changing the secret invalidates every
+//! token signed with the old one. An owner can also revoke one token by its id before it expires:
+//! the server keeps the revoked ids ([`RevokedIds`], at most [`MAX_REVOKED`]) until each token's
+//! own expiry. The checks are coarse on purpose: a refusal names its class ([`EmbedDenial`]),
+//! never a claim value or the secret.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -44,6 +47,10 @@ const MAX_TOKEN_BYTES: usize = 8 * 1024;
 /// Model roles a token may carry at most, and the longest name.
 const MAX_ROLES: usize = 64;
 const MAX_NAME: usize = 256;
+/// The longest token id (`jti`).
+const MAX_ID: usize = 64;
+/// Revoked token ids a server keeps at most (each until its token's expiry, 24 h at most).
+pub const MAX_REVOKED: usize = 4096;
 /// What the signature covers before the payload.
 const CONTEXT: &str = "bicraft-embed-v1.";
 
@@ -111,6 +118,28 @@ pub struct EmbedGrant {
     pub user: Option<String>,
     /// Expiry (Unix seconds).
     pub expires: u64,
+    /// The token's id (`jti`), by which an owner revokes it.
+    pub id: String,
+}
+
+impl EmbedGrant {
+    /// What the token grants, as a short stable key (hex SHA-256 of the workspace, the file, the
+    /// roles and the user): two tokens with the same scope open the same report the same way, so
+    /// a frame handed a renewed token keeps its view (docs/embedding.md, "Renewal in the frame").
+    pub fn scope(&self) -> String {
+        let doc = json!([self.workspace, self.file, self.roles, self.user]).to_string();
+        b64::hex(&tokens::digest(&doc))
+    }
+}
+
+/// A token just signed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issued {
+    pub token: String,
+    /// Expiry (Unix seconds).
+    pub expires_at: u64,
+    /// Its id (`jti`), by which an owner revokes it.
+    pub id: String,
 }
 
 /// What to put in a new token.
@@ -135,13 +164,15 @@ pub enum EmbedDenial {
     WrongWorkspace,
     /// Valid, but asking more than reader access: 403.
     NotReader,
+    /// Valid, but revoked by an owner: 401.
+    Revoked,
 }
 
 impl EmbedDenial {
     /// The HTTP status the refusal answers with.
     pub fn status(self) -> u16 {
         match self {
-            EmbedDenial::Invalid | EmbedDenial::Expired => 401,
+            EmbedDenial::Invalid | EmbedDenial::Expired | EmbedDenial::Revoked => 401,
             EmbedDenial::WrongWorkspace | EmbedDenial::NotReader => 403,
         }
     }
@@ -153,6 +184,7 @@ impl EmbedDenial {
             EmbedDenial::Expired => "embed token expired",
             EmbedDenial::WrongWorkspace => "this embed token is for another workspace",
             EmbedDenial::NotReader => "an embed token gives reader access only",
+            EmbedDenial::Revoked => "embed token revoked",
         }
     }
 }
@@ -180,6 +212,14 @@ fn valid_file(f: &str) -> bool {
         && !f.contains(':')
         && !f.chars().any(char::is_control)
         && f.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
+}
+
+/// A token id: 1 to [`MAX_ID`] ASCII letters, digits, `-` or `_`.
+pub fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_ID
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn valid_name(s: &str) -> bool {
@@ -216,13 +256,13 @@ pub fn check_request(r: &EmbedRequest) -> Result<(), String> {
     Ok(())
 }
 
-/// Signs a token for `r`, issued now. Returns the token and its expiry (Unix seconds).
-pub fn issue(key: &EmbedKey, r: &EmbedRequest) -> Result<(String, u64), String> {
+/// Signs a token for `r`, issued now.
+pub fn issue(key: &EmbedKey, r: &EmbedRequest) -> Result<Issued, String> {
     issue_at(key, r, now_secs())
 }
 
 /// [`issue`] at time `now` (tests).
-pub fn issue_at(key: &EmbedKey, r: &EmbedRequest, now: u64) -> Result<(String, u64), String> {
+pub fn issue_at(key: &EmbedKey, r: &EmbedRequest, now: u64) -> Result<Issued, String> {
     check_request(r)?;
     let exp = now.saturating_add(r.ttl_secs);
     let jti = tokens::random_hex(16)?;
@@ -237,7 +277,11 @@ pub fn issue_at(key: &EmbedKey, r: &EmbedRequest, now: u64) -> Result<(String, u
         "user": r.user,
         "jti": jti,
     });
-    Ok((sign_payload(key, &payload), exp))
+    Ok(Issued {
+        token: sign_payload(key, &payload),
+        expires_at: exp,
+        id: jti,
+    })
 }
 
 /// Signs any payload (tests build tampered and editor-scoped tokens with it).
@@ -307,23 +351,99 @@ pub fn verify_at(key: &EmbedKey, token: &str, workspace: &str, now: u64) -> Resu
         Some(Value::String(u)) if valid_name(u) && !roles.is_empty() => Some(u.clone()),
         Some(_) => return Err(Invalid),
     };
+    let id = text("jti").filter(|j| valid_id(j)).ok_or(Invalid)?;
     Ok(EmbedGrant {
         workspace: ws.to_string(),
         file: file.to_string(),
         roles,
         user,
         expires: exp,
+        id: id.to_string(),
     })
 }
 
-/// A short stable key of a token, for the views it opens (never the token): the first 16 bytes
-/// of its SHA-256, in hex.
-pub fn token_key(token: &str) -> String {
-    tokens::digest(token)
-        .iter()
-        .take(16)
-        .map(|b| format!("{b:02x}"))
-        .collect()
+/// The ids of revoked tokens, by workspace, each kept until its token's expiry (Unix seconds)
+/// and forgotten after it (an expired token is refused anyway). At most [`MAX_REVOKED`]: past
+/// that, a revocation is refused and the owner rotates the secret instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RevokedIds {
+    ids: HashMap<(String, String), u64>,
+}
+
+impl RevokedIds {
+    /// Revokes token `id` of `workspace` until `until`; a token revoked again keeps the later
+    /// time. Expired entries are forgotten first. `Err` when the list is full.
+    pub fn revoke(&mut self, workspace: &str, id: &str, until: u64, now: u64) -> Result<(), String> {
+        if !valid_id(id) {
+            return Err("a token id is 1 to 64 letters, digits, `-` or `_`".into());
+        }
+        self.purge(now);
+        let key = (workspace.to_string(), id.to_string());
+        if let Some(t) = self.ids.get_mut(&key) {
+            *t = (*t).max(until);
+            return Ok(());
+        }
+        if self.ids.len() >= MAX_REVOKED {
+            return Err(format!(
+                "{MAX_REVOKED} embed tokens are revoked already: rotate the embed secret to end them all"
+            ));
+        }
+        self.ids.insert(key, until);
+        Ok(())
+    }
+
+    /// Whether token `id` of `workspace` is revoked at `now`.
+    pub fn contains(&self, workspace: &str, id: &str, now: u64) -> bool {
+        self.ids
+            .get(&(workspace.to_string(), id.to_string()))
+            .is_some_and(|until| now < *until)
+    }
+
+    /// Forgets the ids whose token expired.
+    pub fn purge(&mut self, now: u64) {
+        self.ids.retain(|_, until| now < *until);
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// The list as JSON (`{"version": 1, "revoked": [{"workspace", "id", "until"}]}`), to keep it
+    /// across restarts.
+    pub fn to_json(&self) -> Value {
+        let mut list: Vec<(&(String, String), &u64)> = self.ids.iter().collect();
+        list.sort();
+        let list: Vec<Value> = list
+            .into_iter()
+            .map(|((ws, id), until)| json!({"workspace": ws, "id": id, "until": until}))
+            .collect();
+        json!({"version": 1, "revoked": list})
+    }
+
+    /// The list [`Self::to_json`] wrote, without the entries expired at `now` or malformed, at
+    /// most [`MAX_REVOKED`]; `None` when it is not such a document.
+    pub fn from_json(doc: &Value, now: u64) -> Option<RevokedIds> {
+        let list = doc.get("revoked")?.as_array()?;
+        let mut out = RevokedIds::default();
+        for e in list.iter().take(MAX_REVOKED) {
+            let entry = || -> Option<(String, String, u64)> {
+                let ws = e.get("workspace")?.as_str()?;
+                let id = e.get("id")?.as_str().filter(|i| valid_id(i))?;
+                let until = e.get("until")?.as_u64()?;
+                (!ws.is_empty() && ws.len() <= 128).then(|| (ws.to_string(), id.to_string(), until))
+            };
+            if let Some((ws, id, until)) = entry()
+                && now < until
+            {
+                out.ids.insert((ws, id), until);
+            }
+        }
+        Some(out)
+    }
 }
 
 #[cfg(test)]
@@ -346,21 +466,26 @@ mod tests {
 
     #[test]
     fn a_token_round_trips_and_names_nothing_secret() {
-        let (t, exp) = issue_at(&key(), &request(), 1_000_000).unwrap();
+        let Issued {
+            token: t,
+            expires_at: exp,
+            id,
+        } = issue_at(&key(), &request(), 1_000_000).unwrap();
         assert!(t.starts_with(PREFIX));
         assert_eq!(exp, 1_003_600);
         let g = verify_at(&key(), &t, "sales", 1_000_100).unwrap();
+        assert_eq!(g.id, id);
         assert_eq!(g.file, "Sales.pbix");
         assert_eq!(g.roles, vec!["West".to_string()]);
         assert_eq!(g.user.as_deref(), Some("ana@example.com"));
         // two tokens for the same request differ
-        assert_ne!(issue_at(&key(), &request(), 1_000_000).unwrap().0, t);
+        assert_ne!(issue_at(&key(), &request(), 1_000_000).unwrap().token, t);
         assert!(!format!("{:?}", key()).contains("7"));
     }
 
     #[test]
     fn refusals() {
-        let (t, _) = issue_at(&key(), &request(), 1_000_000).unwrap();
+        let t = issue_at(&key(), &request(), 1_000_000).unwrap().token;
         // expired, or issued in the future
         assert_eq!(
             verify_at(&key(), &t, "sales", 1_003_600),
@@ -411,6 +536,56 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn a_revoked_id_is_kept_until_its_tokens_expiry_then_forgotten() {
+        let mut r = RevokedIds::default();
+        r.revoke("sales", "abc", 2_000, 1_000).unwrap();
+        assert!(r.contains("sales", "abc", 1_999));
+        // per workspace, per id
+        assert!(!r.contains("hr", "abc", 1_500));
+        assert!(!r.contains("sales", "abd", 1_500));
+        // at the expiry the token is refused as expired: its id is forgotten
+        assert!(!r.contains("sales", "abc", 2_000));
+        r.revoke("sales", "other", 5_000, 2_000).unwrap();
+        assert_eq!(r.len(), 1, "the expired id is purged by the next revocation");
+        // kept across a restart, without the expired entries or malformed ones
+        let mut doc = r.to_json();
+        doc["revoked"].as_array_mut().unwrap().extend([
+            json!({"workspace": "sales", "id": "gone", "until": 10}),
+            json!({"id": "x y"}),
+        ]);
+        let back = RevokedIds::from_json(&doc, 2_500).unwrap();
+        assert_eq!(back, r);
+        assert!(RevokedIds::from_json(&json!({"nope": 1}), 0).is_none());
+        // bounded: a full list refuses, until ids expire
+        let mut full = RevokedIds::default();
+        for i in 0..MAX_REVOKED {
+            full.revoke("sales", &format!("id{i}"), 3_000, 1_000).unwrap();
+        }
+        assert!(full.revoke("sales", "one-more", 3_000, 1_000).is_err());
+        // revoking an id already there takes no room
+        full.revoke("sales", "id0", 4_000, 1_000).unwrap();
+        assert!(full.contains("sales", "id0", 3_500));
+        full.revoke("sales", "one-more", 9_000, 3_000).unwrap();
+        assert_eq!(full.len(), 2);
+        assert!(r.clone().revoke("sales", "not an id", 9, 1).is_err());
+    }
+
+    #[test]
+    fn the_scope_names_what_a_token_opens() {
+        let a = issue_at(&key(), &request(), 1_000_000).unwrap().token;
+        let b = issue_at(&key(), &request(), 1_000_500).unwrap().token;
+        let ga = verify_at(&key(), &a, "sales", 1_000_600).unwrap();
+        let gb = verify_at(&key(), &b, "sales", 1_000_600).unwrap();
+        assert_ne!(ga.id, gb.id);
+        assert_eq!(ga.scope(), gb.scope());
+        let mut r = request();
+        r.roles = vec!["East".into()];
+        let c = issue_at(&key(), &r, 1_000_000).unwrap().token;
+        let gc = verify_at(&key(), &c, "sales", 1_000_600).unwrap();
+        assert_ne!(ga.scope(), gc.scope());
     }
 
     #[test]

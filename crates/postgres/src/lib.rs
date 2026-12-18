@@ -34,6 +34,14 @@
 //! or view (`Name`, `Kind`), Vertica's catalogue ([`sql::VERTICA_OBJECTS`]) and dialect
 //! ([`sql::select_vertica`]); no native query, no foreign keys, sorts not folded.
 //!
+//! [`PostgresConnector::data_virtuality`] runs Data Virtuality's `DataVirtuality.Database(server,
+//! database, options)` (`allow_connectors: ["datavirtuality"]`) over PostgreSQL's protocol, which
+//! Data Virtuality's server speaks: PostgreSQL's startup with fewer settings, simple queries only
+//! (values in text format), port 35433 by default. Navigation by schema then table or view
+//! (`Name`, `Kind`) from `information_schema.tables` ([`sql::DATAVIRTUALITY_OBJECTS`]); columns,
+//! filters other than text comparisons and row limits fold ([`sql::select_datavirtuality`]); no
+//! native query, no foreign keys.
+//!
 //! [`netezza::NetezzaConnector`] runs IBM Netezza's `Netezza.Database(server, database, options)`
 //! (`allow_connectors: ["netezza"]`) over Netezza's own protocol ([`nz_proto`]): its handshake,
 //! TLS, an MD5 or SHA-256 hashed password, text rows and binary records; port 5480 by default.
@@ -72,8 +80,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bicraft_data::connect::{
-    Arg, Chunks, ColumnChunks, ConnectError, ConnectErrorKind, Connector, ForeignKey, NativeQuery, NavEntry,
-    RemoteColumn, RemoteQuery, RemoteRows, RemoteValue, Source,
+    Arg, Chunks, ColumnChunks, ConnectError, ConnectErrorKind, Connector, ForeignKey, Literal, NativeQuery,
+    NavEntry, Pred, RemoteColumn, RemoteQuery, RemoteRows, RemoteValue, Source,
 };
 use bicraft_data::sql_params::{Lexis, placeholders};
 use rustls::ClientConfig;
@@ -140,6 +148,13 @@ pub const VERTICA_FUNCTION: &str = "Vertica.Database";
 /// The variables of a Vertica user and password ([`PostgresConnector::vertica`]'s credentials).
 pub const VERTICA_USER_ENV: &str = "BICRAFT_VERTICA_USER";
 pub const VERTICA_PASSWORD_ENV: &str = "BICRAFT_VERTICA_PASSWORD";
+/// The M function of Power Query's Data Virtuality LDW connector (Microsoft Learn, "Data
+/// Virtuality LDW"), run by [`PostgresConnector::data_virtuality`].
+pub const DATAVIRTUALITY_FUNCTION: &str = "DataVirtuality.Database";
+/// The variables of a Data Virtuality user and password
+/// ([`PostgresConnector::data_virtuality`]'s credentials).
+pub const DATAVIRTUALITY_USER_ENV: &str = "BICRAFT_DATAVIRTUALITY_USER";
+pub const DATAVIRTUALITY_PASSWORD_ENV: &str = "BICRAFT_DATAVIRTUALITY_PASSWORD";
 
 /// A password. Its `Debug` output hides it; it has no `Display`.
 #[derive(Clone)]
@@ -225,7 +240,8 @@ impl Settings {
     }
 }
 
-/// The PostgreSQL connector ([`Connector`] named `postgresql`), or Vertica's (`vertica`).
+/// The PostgreSQL connector ([`Connector`] named `postgresql`), Vertica's (`vertica`) or Data
+/// Virtuality's (`datavirtuality`).
 pub struct PostgresConnector {
     credentials: CredentialProvider,
     settings: Settings,
@@ -233,6 +249,8 @@ pub struct PostgresConnector {
     pool: Pool,
     /// Runs `Vertica.Database` only (the connector named `vertica`).
     vertica: bool,
+    /// Runs `DataVirtuality.Database` only (the connector named `datavirtuality`).
+    datavirtuality: bool,
 }
 
 impl PostgresConnector {
@@ -243,6 +261,7 @@ impl PostgresConnector {
             tls: Mutex::new(None),
             pool: Pool::default(),
             vertica: false,
+            datavirtuality: false,
         }
     }
 
@@ -252,6 +271,16 @@ impl PostgresConnector {
     pub fn vertica(credentials: CredentialProvider, settings: Settings) -> Self {
         Self {
             vertica: true,
+            ..Self::new(credentials, settings)
+        }
+    }
+
+    /// The Data Virtuality connector: `DataVirtuality.Database` over PostgreSQL's protocol, with
+    /// these credentials (`BICRAFT_DATAVIRTUALITY_USER` / `_PASSWORD` in the engine) and the
+    /// PostgreSQL connector's encryption settings.
+    pub fn data_virtuality(credentials: CredentialProvider, settings: Settings) -> Self {
+        Self {
+            datavirtuality: true,
             ..Self::new(credentials, settings)
         }
     }
@@ -336,6 +365,58 @@ impl PostgresConnector {
             tables: HashMap::new(),
             redshift: false,
             vertica: true,
+            datavirtuality: false,
+        }))
+    }
+
+    /// `DataVirtuality.Database(server, database, optional options)`: Microsoft Learn describes
+    /// none of the options record's fields, so the record must be empty.
+    fn open_datavirtuality(&self, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        let f = DATAVIRTUALITY_FUNCTION;
+        let text = |i: usize, what: &str| match args.get(i) {
+            Some(Arg::Text(t)) => Ok(t.clone()),
+            _ => Err(unsupported(format!("{f}: the {what} must be text"))),
+        };
+        let server_text = text(0, "server")?;
+        let server = server::parse_datavirtuality(&server_text).map_err(unsupported)?;
+        let database = text(1, "database")?;
+        if database.trim().is_empty() || database.len() > 128 || database.contains('\0') {
+            return Err(unsupported(format!(
+                "{f}: the virtual database name must be 1 to 128 bytes"
+            )));
+        }
+        if args.len() > 3 {
+            return Err(unsupported(format!("{f} takes at most 3 arguments")));
+        }
+        match args.get(2) {
+            None | Some(Arg::Null) => {}
+            Some(Arg::Record(fields)) => {
+                if let Some((n, _)) = fields.first() {
+                    return Err(unsupported(format!(
+                        "{f}: option `{n}` is not supported by bicraft (Microsoft Learn documents none)"
+                    )));
+                }
+            }
+            Some(_) => return Err(unsupported(format!("{f}: the options must be a record"))),
+        }
+        Ok(Box::new(PgSource {
+            server,
+            server_text,
+            database,
+            query: None,
+            params: Vec::new(),
+            fold: false,
+            settings: self.settings.clone(),
+            credentials: Arc::clone(&self.credentials),
+            tls: self.tls()?,
+            conn: None,
+            pool: self.pool.clone(),
+            key: None,
+            listing: None,
+            tables: HashMap::new(),
+            redshift: false,
+            vertica: false,
+            datavirtuality: true,
         }))
     }
 }
@@ -350,12 +431,21 @@ const IGNORED_OPTIONS: &[&str] = &["CreateNavigationProperties", "NavigationProp
 
 impl Connector for PostgresConnector {
     fn name(&self) -> &'static str {
-        if self.vertica { "vertica" } else { "postgresql" }
+        if self.vertica {
+            "vertica"
+        } else if self.datavirtuality {
+            "datavirtuality"
+        } else {
+            "postgresql"
+        }
     }
 
     fn handles(&self, function: &str) -> bool {
         if self.vertica {
             return function == VERTICA_FUNCTION;
+        }
+        if self.datavirtuality {
+            return function == DATAVIRTUALITY_FUNCTION;
         }
         function == FUNCTION
             || function == AZURE_FUNCTION
@@ -366,6 +456,9 @@ impl Connector for PostgresConnector {
     fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
         if self.vertica {
             return self.open_vertica(args);
+        }
+        if self.datavirtuality {
+            return self.open_datavirtuality(args);
         }
         let text = |i: usize, what: &str| match args.get(i) {
             Some(Arg::Text(t)) => Ok(t.clone()),
@@ -490,6 +583,7 @@ impl Connector for PostgresConnector {
             tables: HashMap::new(),
             redshift,
             vertica: false,
+            datavirtuality: false,
         }))
     }
 }
@@ -529,6 +623,9 @@ struct PgSource {
     /// `Vertica.Database`: schema then table navigation, Vertica's protocol, catalog and
     /// dialect, simple queries only.
     vertica: bool,
+    /// `DataVirtuality.Database`: schema then table navigation, PostgreSQL's protocol with simple
+    /// queries only, `information_schema` and Data Virtuality's SQL.
+    datavirtuality: bool,
 }
 
 /// Most navigation entries listed.
@@ -559,6 +656,7 @@ impl PgSource {
                 max_value: self.settings.max_value_bytes,
                 redshift: self.redshift,
                 vertica: self.vertica,
+                datavirtuality: self.datavirtuality,
             };
             // a native query may change the session: its connection is its own
             let key = self.query.is_none().then(|| {
@@ -573,7 +671,7 @@ impl PgSource {
                     ),
                     (target.tls.is_some(), s.trust_server_certificate, &s.extra_roots),
                     (target.command_timeout, target.max_message, target.max_value),
-                    (target.redshift, target.vertica),
+                    (target.redshift, target.vertica, target.datavirtuality),
                 ))
             });
             let reused = key.and_then(|k| self.pool.0.take(k));
@@ -599,9 +697,21 @@ impl PgSource {
         r
     }
 
-    /// The server in errors: Vertica, else PostgreSQL (Amazon Redshift's too).
+    /// The server in errors: Vertica, Data Virtuality, else PostgreSQL (Amazon Redshift's too).
     fn product(&self) -> &'static str {
-        if self.vertica { "Vertica" } else { "PostgreSQL" }
+        if self.vertica {
+            "Vertica"
+        } else if self.datavirtuality {
+            proto::DATA_VIRTUALITY
+        } else {
+            "PostgreSQL"
+        }
+    }
+
+    /// Whether the navigation goes by schema, then table: Amazon Redshift's, Vertica's and Data
+    /// Virtuality's.
+    fn by_schema(&self) -> bool {
+        self.redshift || self.vertica || self.datavirtuality
     }
 
     fn objects(&mut self) -> Result<Vec<Object>, ConnectError> {
@@ -612,6 +722,8 @@ impl PgSource {
             sql::REDSHIFT_OBJECTS
         } else if self.vertica {
             sql::VERTICA_OBJECTS
+        } else if self.datavirtuality {
+            sql::DATAVIRTUALITY_OBJECTS
         } else {
             sql::OBJECTS
         };
@@ -637,9 +749,9 @@ impl PgSource {
         if let (true, [], Some(q)) = (self.fold, path, &self.query) {
             return Ok(sql::derived(q));
         }
-        // PostgreSQL navigates `schema.item` in one step, Redshift and Vertica the schema then
-        // the item
-        let (schema, item) = match (self.redshift || self.vertica, path) {
+        // PostgreSQL navigates `schema.item` in one step, Redshift, Vertica and Data Virtuality
+        // the schema then the item
+        let (schema, item) = match (self.by_schema(), path) {
             (false, [name]) => (None, name.as_str()),
             (true, [schema, item]) => (Some(schema.as_str()), item.as_str()),
             _ => return Err(unsupported("this PostgreSQL navigation path is not a table")),
@@ -666,8 +778,8 @@ impl PgSource {
         }
         let text = sql::columns(name);
         let params = self.params.clone();
-        // Vertica: the statement run as a simple query, any row of it refused
-        let cols: Vec<RemoteColumn> = if self.vertica {
+        // Vertica and Data Virtuality: the statement run as a simple query, any row of it refused
+        let cols: Vec<RemoteColumn> = if self.vertica || self.datavirtuality {
             self.with(|c| c.simple_query(&text, 0))?.columns
         } else {
             self.with(|c| c.describe(&text, &params))?
@@ -680,7 +792,8 @@ impl PgSource {
     }
 
     /// The statement that reads `q`'s rows and whether it is sent as a simple query, values in
-    /// text format (the native query without parameters, and every statement to Vertica).
+    /// text format (the native query without parameters, and every statement to Vertica and Data
+    /// Virtuality).
     fn statement(&mut self, q: &RemoteQuery) -> Result<(String, bool), ConnectError> {
         if q.table.is_empty() && !(self.fold && !NativeQuery::plain(q)) {
             let Some(native) = self.query.clone() else {
@@ -688,13 +801,20 @@ impl PgSource {
             };
             return Ok((native, self.params.is_empty()));
         }
-        Ok((self.select(q)?, self.vertica))
+        Ok((self.select(q)?, self.vertica || self.datavirtuality))
     }
 
     /// The statement of a folded query, with the tables it joins.
     fn select(&mut self, q: &RemoteQuery) -> Result<String, ConnectError> {
-        let name = self.table(&q.table)?;
-        let cols = self.table_columns(&name)?;
+        let mut name = self.table(&q.table)?;
+        let cols = q.own_columns(self.table_columns(&name)?);
+        if !q.union.is_empty() {
+            let mut names = Vec::with_capacity(q.union.len());
+            for b in &q.union {
+                names.push(self.table(&b.table)?);
+            }
+            name = sql::union(q, &names).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))?;
+        }
         let mut joined = Vec::with_capacity(q.joins.len());
         for j in &q.joins {
             let n = self.table(&j.table)?;
@@ -705,6 +825,8 @@ impl PgSource {
             sql::select_redshift
         } else if self.vertica {
             sql::select_vertica
+        } else if self.datavirtuality {
+            sql::select_datavirtuality
         } else {
             sql::select
         };
@@ -713,8 +835,9 @@ impl PgSource {
 }
 
 impl PgSource {
-    /// Amazon Redshift's and Vertica's navigation (Power Query's connectors): the root lists the
-    /// schemas (`Kind` `Schema`), a schema its tables and views, each named by itself.
+    /// Amazon Redshift's, Vertica's and Data Virtuality's navigation (Power Query's connectors):
+    /// the root lists the schemas (`Kind` `Schema`), a schema its tables and views, each named by
+    /// itself.
     fn schema_list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
         let list = self.objects()?;
         match path {
@@ -744,13 +867,24 @@ impl PgSource {
                 .collect()),
             _ => Err(unsupported(format!(
                 "this {} navigation path has no children",
-                if self.vertica {
-                    "Vertica"
-                } else {
+                if self.redshift {
                     "Amazon Redshift"
+                } else {
+                    self.product()
                 }
             ))),
         }
+    }
+}
+
+/// Whether `pred` compares a text: with a text constant, or under a collation.
+fn compares_text(pred: &Pred) -> bool {
+    match pred {
+        Pred::Compare { value, .. } => matches!(value, Literal::Text(_)),
+        Pred::In { values, .. } => values.iter().any(|v| matches!(v, Literal::Text(_))),
+        Pred::IsNull(_) | Pred::NotNull(_) => false,
+        Pred::And(v) | Pred::Or(v) => v.iter().any(compares_text),
+        Pred::Collated { .. } => true,
     }
 }
 
@@ -779,7 +913,7 @@ impl Source for PgSource {
     }
 
     fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
-        if self.redshift || self.vertica {
+        if self.by_schema() {
             return self.schema_list(path);
         }
         if !path.is_empty() {
@@ -872,28 +1006,47 @@ impl Source for PgSource {
         self.select(q).map(Some)
     }
 
-    /// Not on Vertica: where its `ORDER BY` puts nulls is not settled here (M puts them first
-    /// ascending), so the evaluator sorts.
+    /// Not on Vertica and Data Virtuality: where their `ORDER BY` puts nulls (and Data
+    /// Virtuality's text order) is not settled here (M puts nulls first ascending), so the
+    /// evaluator sorts.
     fn folds_sort(&self) -> bool {
-        !self.vertica
+        !self.vertica && !self.datavirtuality
     }
 
+    /// Not a text comparison on Data Virtuality, whose collation is not documented.
+    fn folds_filter(&self, pred: &Pred) -> bool {
+        !(self.datavirtuality && compares_text(pred))
+    }
+
+    /// Not on Data Virtuality: its keys may be text, compared under an undocumented collation.
     fn folds_group(&self) -> bool {
-        true
+        !self.datavirtuality
     }
 
     fn folds_products(&self) -> bool {
-        true
+        !self.datavirtuality
     }
 
     /// PostgreSQL's `COLLATE "C"` (the bytes of the database's encoding) and Vertica's binary
-    /// collation; not Redshift, whose `COLLATE(c, 'case_sensitive')` order is not documented.
+    /// collation; not Redshift, whose `COLLATE(c, 'case_sensitive')` order is not documented, nor
+    /// Data Virtuality, whose collation is not.
     fn folds_text_order(&self) -> bool {
-        !self.redshift
+        !self.redshift && !self.datavirtuality
     }
 
+    /// Not on Data Virtuality: the join's keys may be text.
     fn folds_join(&self) -> bool {
-        self.query.is_none()
+        self.query.is_none() && !self.datavirtuality
+    }
+
+    /// PostgreSQL's own dialect only (its `UPPER` under `COLLATE "C"`).
+    fn folds_upper_key(&self) -> bool {
+        self.query.is_none() && !self.redshift && !self.vertica && !self.datavirtuality
+    }
+
+    /// PostgreSQL's own dialect only (its [`sql::union`]).
+    fn folds_union(&self) -> bool {
+        self.query.is_none() && !self.redshift && !self.vertica && !self.datavirtuality
     }
 
     fn root_is_table(&self) -> bool {
@@ -908,8 +1061,8 @@ impl Source for PgSource {
     /// `tables`); the tables are named `schema.item`, as navigated.
     fn foreign_keys(&mut self, _tables: &[Vec<String>]) -> Result<Option<Vec<ForeignKey>>, ConnectError> {
         // the listing unnests key arrays, which Redshift's SQL lacks (its keys are informational);
-        // Vertica's catalogue is not PostgreSQL's
-        if self.redshift || self.vertica {
+        // Vertica's and Data Virtuality's catalogues are not PostgreSQL's
+        if self.by_schema() {
             return Ok(None);
         }
         let r = self.with(|c| c.simple_query(sql::FOREIGN_KEYS, MAX_LISTING))?;
@@ -930,6 +1083,12 @@ impl Source for PgSource {
             // Microsoft Learn documents no native query for Vertica.Database
             return Err(unsupported(
                 "Value.NativeQuery: bicraft runs no native query on Vertica.Database",
+            ));
+        }
+        if self.datavirtuality {
+            // Microsoft Learn documents no native query for DataVirtuality.Database
+            return Err(unsupported(
+                "Value.NativeQuery: bicraft runs no native query on DataVirtuality.Database",
             ));
         }
         if !path.is_empty() || self.query.is_some() {
@@ -964,6 +1123,7 @@ impl Source for PgSource {
             tables: HashMap::new(),
             redshift: self.redshift,
             vertica: self.vertica,
+            datavirtuality: self.datavirtuality,
         })))
     }
 }

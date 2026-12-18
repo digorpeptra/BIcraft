@@ -16,7 +16,8 @@
 //!   then fetches `/api/state`). Comment keepalives are sent every 15 s.
 //! - `GET /api/contrast/<page>`: page `<page>` (0-based) of the latest snapshot drawn in high
 //!   contrast by the renderer, with its hit map, for the page's high-contrast option
-//!   (`contrast.rs`); its image is served at `/api/asset/<id>`.
+//!   (`contrast.rs`); its image is served at `/api/asset/<id>`. The query's `s` holds the
+//!   reader's scroll positions the page is drawn from (#35, `contrast.rs` `scroll_of`).
 //! - `GET /api/drawn/<page>`: the same in the page's own colours, for page.html's report-page
 //!   tooltips (the tooltip page under the hovered point).
 //! - `POST /api/open-in-desktop`: opens the session's saved file with the OS default application
@@ -141,15 +142,19 @@ pub fn contrast_page(rest: &str) -> Option<usize> {
 /// palette of `report.render {high_contrast}`) or in its own colours, with its hit map: the JSON
 /// answer of [`CONTRAST_ROUTE`] (`{seq, page, asset, width, height, hits}`) and the PNG to serve
 /// at `api/asset/<asset>`. `seq` must differ between drawings of one run, so asset ids do.
-/// `Err` holds the status and message when there is nothing to draw.
+/// `scroll` is the query's `s`: the reader's scroll positions the page is drawn from (#35):
+/// entries `<visual>.<first>` or `<visual>.<first>.<across>` joined by `-`, `<visual>` the
+/// visual's index in the page's `visuals`, checked as hostile input. `Err` holds the status and message when there is nothing to draw or
+/// `scroll` is malformed (400).
 pub fn draw_page(
     snapshot: &Value,
     assets: &HashMap<String, Arc<[u8]>>,
     seq: u64,
     page: usize,
     high_contrast: bool,
+    scroll: Option<&str>,
 ) -> Result<(Value, Vec<u8>), (Status, String)> {
-    contrast::draw(snapshot, assets, seq, page, high_contrast)
+    contrast::draw(snapshot, assets, seq, page, high_contrast, scroll)
 }
 
 /// The page's `Content-Security-Policy` (also in server mode).
@@ -846,6 +851,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
                 shared,
                 path.trim_start_matches(contrast::ROUTE),
                 true,
+                request.scroll.as_deref(),
             );
         }
         path if path.starts_with(contrast::DRAWN_ROUTE) => {
@@ -854,6 +860,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
                 shared,
                 path.trim_start_matches(contrast::DRAWN_ROUTE),
                 false,
+                request.scroll.as_deref(),
             );
         }
         "/api/events" => {
@@ -1232,6 +1239,8 @@ struct Request {
     method: String,
     /// Path without the query string.
     path: String,
+    /// The query's `s`: the reader's scroll positions a drawing route draws from.
+    scroll: Option<String>,
     host: Option<String>,
     if_none_match: Option<String>,
     accept_encoding: Option<String>,
@@ -1251,6 +1260,7 @@ impl Request {
     fn from_head(head: bicraft_http::Head) -> Self {
         let get = |name: &str| head.header(name).map(str::to_string);
         Request {
+            scroll: head.query_param("s").map(str::to_string),
             host: get("host"),
             if_none_match: get("if-none-match"),
             accept_encoding: get("accept-encoding"),
@@ -1418,6 +1428,7 @@ mod tests {
         let req = |origin: Option<&str>, token: Option<&str>, site: Option<&str>| Request {
             method: "POST".into(),
             path: OPEN_ROUTE.into(),
+            scroll: None,
             host: Some("127.0.0.1:8080".into()),
             if_none_match: None,
             accept_encoding: None,

@@ -2,7 +2,8 @@
 //! REST server of `bicraft-bigquery` (feature `fake-server`): the token kept in memory only, the
 //! Navigator's tables and views and the M it writes, preview, load and refresh with
 //! `allow_connectors: ["bigquery"]`, the folded statement, privacy levels and Data source
-//! settings, and the refusals (no token, another connector allowed).
+//! settings, and the refusals (no token, another connector allowed); and `GoogleBigQueryAad.Database`,
+//! its Microsoft Entra token exchanged at the fake STS.
 
 use std::sync::Arc;
 
@@ -205,4 +206,116 @@ fn a_billing_project_runs_the_queries() {
     ] {
         assert!(s.execute("source.navigate", &bad).is_err(), "{bad}");
     }
+}
+
+/// A Microsoft Entra access token as the fake STS expects it (a JWT naming tenant `tenant-1`).
+const ENTRA: &str = "eyJhbGciOiJSUzI1NiJ9.eyJ0aWQiOiJ0ZW5hbnQtMSIsImF1ZCI6ImFwaTovL2JxIn0.c2lnbmVk";
+const AUDIENCE: &str = "//iam.googleapis.com/locations/global/workforcePools/bq-pool/providers/entra";
+
+/// Google BigQuery (Microsoft Entra ID): refused without an Entra token before any request; with
+/// a pasted one, the Navigator writes `GoogleBigQueryAad.Database`, and preview reads the rows
+/// with the Google token the STS gave for it, in the billing project.
+#[test]
+fn bigquery_entra_exchanges_the_entra_token_for_get_data() {
+    let mut view = Table::new("proj-1", "shop", "recent", &COLS);
+    view.kind = "VIEW".into();
+    let mut script = Script::new(
+        TOKEN,
+        &["proj-1"],
+        vec![Table::new("proj-1", "shop", "orders", &COLS), view],
+        Arc::new(answer),
+    );
+    script.sts = Some(fake::Sts {
+        subject_token: ENTRA.into(),
+        audience: AUDIENCE.into(),
+    });
+    let srv = fake::start(script).unwrap();
+    let mut s = session(srv.root());
+    if let Some(st) = s.bigquery_settings.as_mut() {
+        st.sts_url = srv.sts_url();
+    }
+    let browse = json!({"kind": "bigquery_entra", "billing_project": "bill-7", "audience": AUDIENCE});
+    let e = s.execute("source.navigate", &browse).unwrap_err();
+    assert!(
+        e.contains("Microsoft Entra") && e.contains("source.sign_in"),
+        "{e}"
+    );
+    assert!(srv.seen().requests.is_empty() && srv.seen().exchanges.is_empty());
+    // the sign-in names the scope of the Entra application the workforce pool trusts
+    let e = s
+        .execute(
+            "source.sign_in",
+            &json!({"kind": "bigquery", "client_id": "00000000-0000-0000-0000-000000000001"}),
+        )
+        .unwrap_err();
+    assert!(e.contains("scope"), "{e}");
+
+    let c = run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "bigquery", "server": "GoogleBigQueryAad", "token": ENTRA}),
+    );
+    assert_eq!(c["server"], "GoogleBigQueryAad", "{c}");
+    assert!(!c.to_string().contains(ENTRA) && !format!("{:?}", s.bigquery_credentials).contains(ENTRA));
+    assert!(
+        !s.bigquery_credentials.has(),
+        "the Entra token is not the Google one"
+    );
+
+    let nav = run(&mut s, "source.navigate", browse);
+    assert_eq!(
+        (nav["kind"].as_str(), nav["allow_connectors"].clone()),
+        (Some("bigquery_entra"), json!(["bigquery"])),
+        "{nav}"
+    );
+    let m = nav["items"][0]["m"].as_str().unwrap().to_string();
+    assert!(
+        m.contains(&format!(
+            "Source = GoogleBigQueryAad.Database(\"bill-7\", [BYOID_AudienceUri=\"{AUDIENCE}\"])"
+        )),
+        "{m}"
+    );
+    let preview = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "allow_connectors": ["bigquery"]}),
+    );
+    assert_eq!(preview["rows"], json!([[1, 3], [2, 5]]), "{preview}");
+    let seen = srv.seen();
+    assert!(
+        !seen.exchanges.is_empty() && seen.signed.iter().all(|ok| *ok),
+        "{seen:?}"
+    );
+    assert!(
+        seen.queries.iter().all(|(p, _)| p == "bill-7"),
+        "{:?}",
+        seen.queries
+    );
+
+    let settings = run(&mut s, "source.settings", json!({}));
+    let source = settings["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["source"] == "GoogleBigQueryAad")
+        .cloned()
+        .unwrap_or_else(|| panic!("{settings}"));
+    assert_eq!(
+        (source["kind"].as_str(), source["credential"].as_str()),
+        (Some("bigquery"), Some("token"))
+    );
+    for bad in [
+        json!({"kind": "bigquery_entra"}),
+        json!({"kind": "bigquery_entra", "billing_project": "b", "audience": "https://evil.example/"}),
+        json!({"kind": "bigquery", "audience": AUDIENCE}),
+    ] {
+        assert!(s.execute("source.navigate", &bad).is_err(), "{bad}");
+    }
+    let c = run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "bigquery", "server": "GoogleBigQueryAad", "clear": true}),
+    );
+    assert_eq!(c["cleared"], true, "{c}");
+    assert!(!s.bigquery_credentials.has_entra());
 }

@@ -286,8 +286,8 @@ fn write_json(interp: &mut Interp, v: &Value, out: &mut String, depth: usize) ->
             let t = Value::Table(l.force(interp)?);
             write_json(interp, &t, out, depth)?;
         }
-        Value::QueryRef(_) => {
-            let q = interp.resolve(v.clone())?;
+        Value::QueryRef(_) | Value::Deferred(_) => {
+            let q = interp.read(v.clone())?;
             write_json(interp, &q, out, depth)?;
         }
         Value::Function(_) | Value::Type(_) | Value::Remote(_) => {

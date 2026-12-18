@@ -5,8 +5,10 @@
 //! `pageToken`). It refuses a request without the script's bearer token with HTTP 401 and
 //! answers each query with what the script gives: rows (after a number of polls answered
 //! `jobComplete: false`), an API error, pages whose tokens never end, a job that never
-//! completes, an answer sent one byte at a time, or raw bytes. Written for these tests from the
-//! public API reference; no Google service is involved.
+//! completes, an answer sent one byte at a time, or raw bytes. With [`Sts`], it also serves the
+//! token exchange of Google's Security Token Service (`POST /v1/token`): it checks the RFC 8693
+//! fields, the audience and the subject token, and answers the script's token, or refuses with
+//! HTTP 400. Written for these tests from the public API reference; no Google service is involved.
 //!
 //! Role: serve connector (test)
 
@@ -115,7 +117,23 @@ pub struct Script {
     pub list_page: usize,
     /// Listings name a next page forever.
     pub endless_listing: bool,
+    /// The token exchange the fake STS (`POST /v1/token`) accepts, when it serves one.
+    pub sts: Option<Sts>,
+    /// Accepts these subject tokens instead of [`Sts::subject_token`].
+    pub subject_check: Option<SubjectCheck>,
 }
+
+/// What the fake STS accepts: RFC 8693's fields as Google's STS takes them, the Entra token
+/// `subject_token` of type JWT for `audience`; it answers the script's token.
+#[derive(Debug, Clone)]
+pub struct Sts {
+    pub subject_token: String,
+    pub audience: String,
+}
+
+/// Which Entra tokens the fake STS accepts, when not only [`Sts::subject_token`] (a sign-in's,
+/// issued while the test runs).
+pub type SubjectCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 impl Script {
     pub fn new(token: &str, projects: &[&str], tables: Vec<Table>, answer: Answer) -> Self {
@@ -128,6 +146,8 @@ impl Script {
             page_rows: 1000,
             list_page: 1000,
             endless_listing: false,
+            sts: None,
+            subject_check: None,
         }
     }
 }
@@ -141,6 +161,9 @@ pub struct Seen {
     pub signed: Vec<bool>,
     /// The SQL of each query that passed the sign-in, with the project it was run in.
     pub queries: Vec<(String, String)>,
+    /// The form fields of each token exchange the STS received (decoded), with whether the
+    /// request carried an `Authorization` header (it must not).
+    pub exchanges: Vec<(HashMap<String, String>, bool)>,
 }
 
 impl Seen {
@@ -175,6 +198,11 @@ impl FakeServer {
     /// The API root clients use: `http://127.0.0.1:<port>/bigquery/v2/`.
     pub fn root(&self) -> String {
         format!("http://127.0.0.1:{}/bigquery/v2/", self.port)
+    }
+
+    /// The token exchange URL clients use: `http://127.0.0.1:<port>/v1/token`.
+    pub fn sts_url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1/token", self.port)
     }
 
     pub fn seen(&self) -> Seen {
@@ -292,6 +320,13 @@ fn serve(conn: TcpStream, script: &Script, state: &Mutex<State>) -> std::io::Res
             .min(16 << 20);
         let mut body = vec![0; len];
         r.read_exact(&mut body)?;
+        if method == "POST" && target == "/v1/token" {
+            let reply = exchange(&body, !header("authorization").is_empty(), script, state);
+            if !send(&mut out, &reply)? {
+                return Ok(());
+            }
+            continue;
+        }
         let signed = header("authorization") == format!("Bearer {}", script.token);
         {
             let mut s = lock(state);
@@ -310,6 +345,75 @@ fn serve(conn: TcpStream, script: &Script, state: &Mutex<State>) -> std::io::Res
         if !send(&mut out, &reply)? {
             return Ok(());
         }
+    }
+}
+
+/// The fake STS's answer to a token exchange: the script's token when every field is as Google's
+/// STS wants it, else HTTP 400 with RFC 6749's `error` and `error_description`.
+fn exchange(body: &[u8], authorization: bool, script: &Script, state: &Mutex<State>) -> Out {
+    let fields: HashMap<String, String> = String::from_utf8_lossy(body)
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (decode(k), decode(&v.replace('+', " "))))
+        .collect();
+    lock(state).seen.exchanges.push((fields.clone(), authorization));
+    let refuse = |error: &str, about: &str| Out {
+        status: 400,
+        body: json!({"error": error, "error_description": about})
+            .to_string()
+            .into_bytes(),
+        gap: None,
+    };
+    let Some(sts) = &script.sts else {
+        return error(404, "notFound", "the fake serves no token exchange");
+    };
+    let field = |k: &str| fields.get(k).map(String::as_str).unwrap_or("");
+    let user_project = serde_json::from_str::<Value>(field("options"))
+        .ok()
+        .and_then(|o| o.get("userProject").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default();
+    if authorization {
+        refuse(
+            "invalid_request",
+            "the token exchange takes no Authorization header",
+        )
+    } else if field("grant_type") != crate::sts::GRANT_TYPE {
+        refuse("unsupported_grant_type", "grant_type must be token-exchange")
+    } else if field("requested_token_type") != crate::sts::REQUESTED_TOKEN_TYPE {
+        refuse("invalid_request", "requested_token_type must be an access token")
+    } else if field("subject_token_type") != crate::sts::SUBJECT_TOKEN_TYPE {
+        refuse("invalid_request", "Invalid subject_token_type")
+    } else if field("scope") != crate::sts::SCOPE {
+        refuse("invalid_scope", "scope must be cloud-platform")
+    } else if field("audience") != sts.audience {
+        refuse(
+            "invalid_target",
+            "The audience in the request does not match a workforce pool provider",
+        )
+    } else if !script
+        .subject_check
+        .as_ref()
+        .map_or(field("subject_token") == sts.subject_token, |c| {
+            c(field("subject_token"))
+        })
+    {
+        // a hostile answer: the refused token echoed back (the client must hide it)
+        refuse(
+            "invalid_grant",
+            &format!(
+                "The subject token {} could not be verified",
+                field("subject_token")
+            ),
+        )
+    } else if user_project.is_empty() {
+        refuse("invalid_request", "options must name a userProject")
+    } else {
+        ok(json!({
+            "access_token": script.token,
+            "issued_token_type": crate::sts::REQUESTED_TOKEN_TYPE,
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        }))
     }
 }
 

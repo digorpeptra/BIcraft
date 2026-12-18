@@ -103,13 +103,14 @@ pub(crate) fn path(names: &[String]) -> String {
     names.iter().map(|n| ident(n)).collect::<Vec<_>>().join(".")
 }
 
-fn literal(st: &mut Statement, v: &Literal) -> String {
-    match v {
+fn literal(st: &mut Statement, v: &Literal) -> Result<String, String> {
+    Ok(match v {
         Literal::Logical(b) => st.param(b.to_string(), "BOOLEAN"),
         Literal::Int(n) => st.param(n.to_string(), "BIGINT"),
         Literal::Text(t) => st.param(t.clone(), "STRING"),
         Literal::Date { year, month, day } => st.param(format!("{year:04}-{month:02}-{day:02}"), "DATE"),
-    }
+        Literal::DateTime { .. } => return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into()),
+    })
 }
 
 impl Dialect for Statement {
@@ -118,7 +119,7 @@ impl Dialect for Statement {
     }
 
     fn literal(&mut self, v: &Literal) -> Result<String, String> {
-        Ok(literal(self, v))
+        literal(self, v)
     }
 }
 
@@ -139,7 +140,7 @@ pub fn select(q: &RemoteQuery, columns: &[RemoteColumn]) -> Result<Statement, St
 fn group_list(st: &mut Statement, g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> {
     // a row expression's texts are bound, the select list being the first text bound
     let st = std::cell::RefCell::new(st);
-    let text = |t: &str| Ok(literal(&mut st.borrow_mut(), &Literal::Text(t.to_string())));
+    let text = |t: &str| literal(&mut st.borrow_mut(), &Literal::Text(t.to_string()));
     let mut items: Vec<String> = g
         .keys
         .iter()
@@ -444,6 +445,8 @@ mod join_tests {
                     left: "cust".into(),
                     right: "cid".into(),
                     alias: "bicraft_join0_key0".into(),
+                    collation: None,
+                    upper: None,
                 }],
                 columns: vec![("re`gion".into(), "region".into())],
             }],
@@ -478,6 +481,8 @@ mod join_tests {
                         left: "cust".into(),
                         right: "cid".into(),
                         alias: "bicraft_join0_key0".into(),
+                        collation: None,
+                        upper: None,
                     }],
                     columns: vec![("name".into(), "cname".into())],
                 }],

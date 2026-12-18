@@ -41,6 +41,7 @@ mod parts;
 mod pdf;
 pub mod pdf_read;
 pub mod phone;
+mod pie_labels;
 mod ribbon;
 mod shapes;
 mod slicers;
@@ -178,6 +179,21 @@ pub struct RenderOptions {
     /// its time line's zoom ([`gantt::View`]); the app's view state, never written to a file.
     /// Empty: every Gantt from its first line over its whole time line.
     pub gantt: HashMap<String, gantt::View>,
+    /// The reader's scroll position in each visual of the page whose items overflow it, by
+    /// visual name: the first item shown (a table's or matrix's body row, a multi-row card's
+    /// card, a chart's category or a waterfall's step), clamped so that the last item given
+    /// ends the view; a grid's first column shown under [`hits::across_key`]. The app's view
+    /// state, never written to a file (#35). Empty: every visual from its first item.
+    pub scroll: HashMap<String, usize>,
+    /// The visuals whose rows past those the snapshot gives the app reads as the reader scrolls
+    /// (`visual.rows`, #35), by visual name: a table's scroll range then spans its whole result
+    /// (`data.total_rows`), and the rows not given yet are left blank until they come
+    /// ([`RenderOptions::windows`]). The app's view state; empty for files and exports.
+    pub read_further: std::collections::HashSet<String>,
+    /// A window of a visual's rows read past those the snapshot gives (the `data` of
+    /// `visual.rows`, its `offset` the window's first row in the whole result), by visual name:
+    /// drawn instead of the snapshot's `data`. The app's view state; empty for files and exports.
+    pub windows: HashMap<String, std::sync::Arc<Value>>,
     /// The reader's today (an OLE serial day, local date): the Gantts draw a today line where it
     /// falls on their time line. The app's view option; `None` (files, exports, goldens): no line.
     pub today: Option<f64>,
@@ -216,6 +232,9 @@ impl Default for RenderOptions {
             high_contrast: false,
             pointer: None,
             gantt: HashMap::new(),
+            scroll: HashMap::new(),
+            read_further: std::collections::HashSet::new(),
+            windows: HashMap::new(),
             today: None,
             grid: None,
         }
@@ -811,6 +830,21 @@ pub const DISABLED_ALPHA: f32 = 0.45;
 /// (docs/formats/spec-visual.md).
 const OWN_VISUAL_REACH: f32 = 17.3;
 
+/// Visual `v` with `data` instead of its own (a window of its rows, [`RenderOptions::windows`]).
+fn with_data(v: &Value, data: &Value) -> Value {
+    let mut o: serde_json::Map<String, Value> = v
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(k, _)| k.as_str() != "data")
+                .map(|(k, x)| (k.clone(), x.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    o.insert("data".into(), data.clone());
+    Value::Object(o)
+}
+
 fn draw_page(
     snap: &Value,
     index: usize,
@@ -838,6 +872,8 @@ fn draw_page(
     let mut ctx = Ctx::new(snap, fonts, opts.culture.as_deref());
     ctx.pointer = opts.pointer.clone();
     ctx.gantt = opts.gantt.clone();
+    ctx.scroll = opts.scroll.clone();
+    ctx.read_further = opts.read_further.clone();
     ctx.today = opts.today.filter(|t| t.is_finite());
     let ctx = ctx;
     ctx.ix.scope.borrow_mut().on = opts.hits;
@@ -948,6 +984,9 @@ fn draw_page(
         if !shown(v) {
             continue;
         }
+        // a window of its rows read past the snapshot's (#35): drawn instead of its data
+        let windowed = opts.windows.get(sk(v, "name")).map(|w| with_data(v, w));
+        let v = windowed.as_ref().unwrap_or(v);
         let opacity = match spotlight {
             Some(name) if sk(v, "name") != name => SPOTLIGHT_OPACITY,
             _ => 1.0,
@@ -1015,6 +1054,33 @@ fn font_from(spec: &data::FontSpec, ctx: &Ctx<'_>, size: f32, default_weight: u1
     Font::new(spec.family.as_deref().unwrap_or(&ctx.font), size)
         .weight(spec.weight.unwrap_or(default_weight))
         .italic(spec.italic)
+}
+
+/// A KPI's title line box under the Fluent 2 base theme, by its text size: Power BI Desktop
+/// 2.161.732.0 drew 12, 16, 20, 24 and 32 px KPI titles on 14, 18, 22, 26.66 and 34.66 px lines
+/// (docs/render.md, *KPI title lines*), where other visuals' titles keep 1.42 times their size.
+/// Between two measured sizes the line is interpolated, beyond them it keeps the nearest one's
+/// extra height.
+const FLUENT2_KPI_TITLE_LINES: [(f32, f32); 5] = [
+    (12.0, 14.0),
+    (16.0, 18.0),
+    (20.0, 22.0),
+    (24.0, 26.66),
+    (32.0, 34.66),
+];
+
+fn fluent2_kpi_title_line(size: f32) -> f32 {
+    let mut prev: Option<(f32, f32)> = None;
+    for (s, l) in FLUENT2_KPI_TITLE_LINES {
+        if size <= s {
+            return match prev {
+                Some((s0, l0)) if s > s0 => l0 + (l - l0) * (size - s0) / (s - s0),
+                _ => size + (l - s),
+            };
+        }
+        prev = Some((s, l));
+    }
+    prev.map_or(size, |(s, l)| size + (l - s))
 }
 
 fn draw_header_line(
@@ -1180,7 +1246,12 @@ fn draw_visual(
             sk(v, "title").to_string()
         };
         if !t.is_empty() {
-            let th = (f.title.size * 1.42).round();
+            // a Fluent 2 KPI's title line is Desktop's (22 px for its 20 px title)
+            let th = if ctx.fluent2 && !ctx.classic && kname == "kpi" {
+                fluent2_kpi_title_line(f.title.size)
+            } else {
+                (f.title.size * 1.42).round()
+            };
             draw_header_line(
                 &mut cv,
                 ctx,
@@ -1237,7 +1308,14 @@ fn draw_visual(
             "dotted" => Some((*width, *width)),
             _ => None,
         };
-        cv.line(pl, top + width / 2.0, w - pr, top + width / 2.0, *c, *width, dash);
+        // Fluent 2: across the whole visual inside its border (Desktop 2.161.732.0)
+        let (x0, x1) = if ctx.fluent2 && !ctx.classic {
+            let e = if f.border.0 { 1.0 } else { 0.0 };
+            (e, w - e)
+        } else {
+            (pl, w - pr)
+        };
+        cv.line(x0, top + width / 2.0, x1, top + width / 2.0, *c, *width, dash);
         top += width + 2.0;
     }
     // the body starts under the header (with Desktop's gap) or at the top padding
@@ -1584,6 +1662,7 @@ fn background_hit(cv: &mut Canvas, ctx: &Ctx<'_>, v: &Value, w: f32, h: f32) {
         tip_head: None,
         tip_marks: Vec::new(),
         item: None,
+        check: None,
     }));
 }
 
@@ -1740,6 +1819,16 @@ fn button_fallback(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
     }
 }
 
+/// Small multiples under the Fluent 2 base theme, as Power BI Desktop 2.161.732.0 drew them
+/// (docs/render.md "Third reading"): 25 px between two panels' plots, parted by a 1 px #D1D1D1
+/// rule 12 px after the first, from 11 px above the panel titles to 11 px under the plots; the
+/// panel titles 12 px, 5 px into the panel.
+const SM_FLUENT2_GAP: f32 = 25.0;
+const SM_FLUENT2_RULE_OVER: f32 = 11.0;
+const SM_FLUENT2_RULE: Rgb = Rgb(0xD1, 0xD1, 0xD1);
+const SM_FLUENT2_RULE_AFTER: f32 = 12.0;
+const SM_FLUENT2_TITLE: (f32, f32) = (12.0, 5.0);
+
 /// Small multiples: one panel per value of the split column, each drawn by the chart's renderer.
 fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, k: &str) {
     let Some((ci, sm_rows, sm_cols)) = f.sm else {
@@ -1788,7 +1877,9 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
     } else {
         n.div_ceil(cols)
     };
-    let gap = 6.0;
+    // Fluent 2: Desktop 2.161.732.0's 25 px between two panels, a rule in it (below)
+    let fluent2 = charts::fluent2_bars(ctx);
+    let gap = if fluent2 { SM_FLUENT2_GAP } else { 6.0 };
     let px = ctx.px;
     let pw = (b.w - gap * (cols - 1) as f32) / cols as f32;
     let ph = (b.h - gap * (rows_n.max(1) - 1) as f32) / rows_n.max(1) as f32;
@@ -1843,22 +1934,67 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
             }
         }
     }
+    // the panels share one value scale and draw its labels once: beside each row's first panel,
+    // or under the last row for bars (Power BI Desktop 2.161.732.0, docs/render.md "Desktop
+    // capture of the render test report")
+    let n_shown = groups.len().min(cols * rows_n);
+    sub.y.shared = groups
+        .iter()
+        .take(n_shown)
+        .filter_map(|(_, rows, _)| {
+            let pds = data::Dataset {
+                cols: cols2.clone(),
+                rows: rows.clone(),
+                ..data::Dataset::default()
+            };
+            charts::panel_range(&pds, &sub, ctx, k)
+        })
+        .reduce(|a, z| (a.0.min(z.0), a.1.max(z.1)));
+    // Fluent 2 column panels turn their category labels upright, all alike (Desktop 2.161.732.0)
+    sub.x.upright = fluent2 && matches!(k, "col" | "colS" | "colP" | "combo" | "comboS");
+    let one_axis = sub.y.shared.is_some() || matches!(k, "colP" | "barP" | "areaP");
+    let horiz = matches!(k, "bar" | "barS" | "barP");
     let ccol = ds.cols.get(ci).map(|c| c.cf());
     for (i, (value, rows, at_rows)) in groups.iter().take(cols * rows_n).enumerate() {
         let (gx, gy) = ((i % cols) as f32 * (pw + gap), (i / cols) as f32 * (ph + gap));
         let label = crate::fmt::fmt_cell(value, ccol.as_ref(), &ctx.loc, false);
         let label = if label.is_empty() { ctx.blank() } else { label };
-        let t = charts::fit(ctx, &label, pw, px);
-        charts::tx(
-            cv,
-            ctx,
-            gx + pw / 2.0,
-            gy + th / 2.0,
-            &t,
-            px,
-            ctx.fg2,
-            Anchor::Middle,
-        );
+        if fluent2 {
+            // Fluent 2: the title 12 px in the text colour, 5 px into the panel
+            let (tpx, inset) = SM_FLUENT2_TITLE;
+            let t = charts::fit(ctx, &label, (pw - inset).max(0.0), tpx);
+            charts::tx(cv, ctx, gx + inset, gy + th / 2.0, &t, tpx, ctx.fg, Anchor::Start);
+        } else {
+            let t = charts::fit(ctx, &label, pw, px);
+            charts::tx(
+                cv,
+                ctx,
+                gx + pw / 2.0,
+                gy + th / 2.0,
+                &t,
+                px,
+                ctx.fg2,
+                Anchor::Middle,
+            );
+        }
+        // Fluent 2: a rule in the gap after the panel, beside it and under it, on whole pixels
+        // so that it stays one crisp pixel wide; the one beside it runs from 11 px above the
+        // panel's title (its line box) to 11 px under its plot (drawn below)
+        let mut side_rule = None;
+        if fluent2 {
+            let (rule, after) = (SM_FLUENT2_RULE, SM_FLUENT2_RULE_AFTER);
+            if i % cols + 1 < cols && i + 1 < n_shown {
+                let title_top = gy + th / 2.0 - axes::line_h(SM_FLUENT2_TITLE.0) / 2.0;
+                side_rule = Some((
+                    (gx + pw + after).round(),
+                    (title_top - SM_FLUENT2_RULE_OVER).max(gy - gap / 2.0),
+                ));
+            }
+            if i + cols < n_shown {
+                let w = pw + if i % cols + 1 < cols { gap } else { 0.0 };
+                cv.rect(gx, (gy + ph + after).round(), w, 1.0, rule, 1.0);
+            }
+        }
         let pb = Bx {
             w: pw.max(4.0),
             h: (ph - th).max(4.0),
@@ -1898,12 +2034,30 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
             hl,
             ..data::Dataset::default()
         };
+        let mut psub = sub.clone();
+        psub.y.bare = one_axis
+            && if horiz {
+                i.saturating_add(cols) < n_shown
+            } else {
+                i % cols != 0
+            };
+        let mut plot_bottom = None;
         if let Some(mut panel) = cv.layer(gx, gy + th, pb.w, pb.h) {
             // the panel's points are the visual's, with the panel's value
             ctx.ix.set_panel(Some((ci, value.clone())));
-            draw_body(&mut panel, &pds, pb, &sub, ctx, &Value::Null, k);
+            draw_body(&mut panel, &pds, pb, &psub, ctx, &Value::Null, k);
             ctx.ix.set_panel(None);
             cv.draw(&panel, gx, gy + th, 1.0);
+            plot_bottom = panel.plot_bottom;
+        }
+        if let Some((x, top)) = side_rule {
+            // without a plot (a panel too small for one), down the panel's height
+            let top = top.max(0.0).round();
+            let end = plot_bottom
+                .map_or(gy + ph, |p| gy + th + p + SM_FLUENT2_RULE_OVER)
+                .min(gy + ph)
+                .round();
+            cv.rect(x, top, 1.0, (end - top).max(0.0), SM_FLUENT2_RULE, 1.0);
         }
     }
 }

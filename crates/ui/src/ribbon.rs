@@ -669,8 +669,13 @@ pub fn opens_form(c: &Cmd, params: &Value) -> bool {
     let has_required = c.form.iter().any(|p| p.required);
     let left = c.form.iter().any(|p| params.get(p.name).is_none());
     // Group names its group itself (Group 1, Group 2…), as Desktop's button; Group data names
-    // its group from its values
-    has_required && left && !matches!(c.id, "page.add" | "visual.group" | "visual.group_points")
+    // its group from its values; Include and Exclude act on the points right-clicked or selected
+    has_required
+        && left
+        && !matches!(
+            c.id,
+            "page.add" | "visual.group" | "visual.group_points" | "visual.include" | "visual.exclude"
+        )
 }
 
 /// Runs command `id` as its button does: the File view's flows for the file commands, the form
@@ -842,10 +847,10 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
         send(app, c, Value::Object(o));
         return;
     }
-    // Group data: the point right-clicked, which the engine uses when nothing is selected in the
-    // visual (the selection comes first)
+    // Group data, Include and Exclude: the point right-clicked, which the engine uses when
+    // nothing is selected in the visual (the selection comes first)
     let mut params = params;
-    if c.id == "visual.group_points"
+    if matches!(c.id, "visual.group_points" | "visual.include" | "visual.exclude")
         && params.get("points").is_none()
         && params.get("point").is_none()
         && let (Some(o), Some(pt)) = (params.as_object_mut(), app.cmd.point.clone())

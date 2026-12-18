@@ -10,7 +10,9 @@ The maintainers have no Mac, and Apple's SDK licence rules out building macOS bi
 hardware, so macOS is built and tested only on GitHub's macOS runners: the `test (macos-latest)`
 job of `ci.yml` on the public repository, and the macOS archives of `release.yml`
 ([releasing.md](releasing.md)). The tests that need Windows or Power BI Desktop skip there as they
-do on Linux. Nobody has run BIcraft on a Mac by hand (gap G133).
+do on Linux. By hand, the Intel command-line tool has run on a Mac (macOS 10.12, 2026-12-17);
+the desktop app needs macOS 11, where its offscreen render ran but its window did not open
+(wgpu's `Parent device is lost`; the OpenGL fallback since then has not run on a Mac, gap G133).
 
 Locally, a check of the macOS targets catches Rust-level breakage (a `cfg(windows)` branch with no
 macOS side, a Windows-only API) without a Mac:
@@ -72,8 +74,11 @@ macos_dialog`; the step fails on an abort or a signal), and `release.yml` sets
 test run (nextest, or `cargo test`) `macos_dialog` lists one test and prints its note.
 
 GitHub's macOS runners are virtual machines and may have no Metal device. When wgpu cannot
-create a surface, the app ends with eframe's `WGPU error: …`, and both tests say "no GPU surface
-on this runner" so it is not taken for a BIcraft bug. Neither test has run yet (2026-12-16): the
+open the window, the app starts again with OpenGL by itself (`--renderer gl`, G133), so the smoke
+test's window check also tries OpenGL with no change of its own; `macos_dialog` builds its own
+window with wgpu and does not. When no renderer starts, the app ends with eframe's
+`WGPU error: …` (and OpenGL's error), and both tests say "no GPU surface on this runner" so it is
+not taken for a BIcraft bug. Neither test has run yet (2026-12-16): the
 first run is a manual workflow run on the public repository, and what it shows goes here.
 
 ## The gate

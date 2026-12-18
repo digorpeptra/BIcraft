@@ -26,6 +26,7 @@
         }
       ]
     },
+    "drillFilterOtherVisuals": true,
     "query": {
       "queryState": {
         "Values": {

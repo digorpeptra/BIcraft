@@ -3,11 +3,15 @@
 //! [`crate::legacy`]), with the credential stored for its URL.
 //!
 //! - The service document lists the entity sets: the navigation table (`Name`, `Data`,
-//!   `Signature` `"table"`, `Kind` `"Table"`). A feed URL that is an entity set (its
-//!   `@odata.context` has a `#` fragment) is that table itself, and nothing folds into it.
+//!   `Signature` `"table"`, `Kind` `"Table"`), then its singletons (`Data` the entity, a record
+//!   read when used; `Signature` `"record"`, `Kind` `"Record"`) and the function imports of
+//!   `$metadata` (`Data` an M function, [`crate::odata_nav::Function`]; `Kind` `"Function"`).
+//!   A feed URL that is an entity set (its `@odata.context` has a `#` fragment) is that table
+//!   itself, and nothing folds into it.
 //! - `$metadata` (CSDL, [`crate::csdl`]) gives the columns and their M types.
 //! - The folded query of a table ([`RemoteQuery`]) becomes the system query options `$select`,
-//!   `$filter` (comparisons with `eq ne lt le gt ge`, `null` tests, `and`), `$orderby` and `$top`;
+//!   `$filter` (comparisons with `eq ne lt le gt ge`, `null` tests, `and`; dates and
+//!   `dateTimeOffset` values among the literals), `$orderby` and `$top`;
 //!   server-driven paging (`@odata.nextLink`) is followed on the feed's own origin.
 //!
 //! See docs/formats/odata.md.
@@ -17,18 +21,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bicraft_data::connect::{
-    Arg, CmpOp, ConnectError, ConnectErrorKind, Literal, NavEntry, Pred, RemoteColumn, RemoteQuery,
-    RemoteRows, RemoteType, RemoteValue, SortKey, Source,
+    Arg, CmpOp, ConnectError, ConnectErrorKind, Lazy, Literal, NavData, NavEntry, Pred, RemoteColumn,
+    RemoteQuery, RemoteRows, RemoteType, RemoteValue, SortKey, Source,
 };
 use serde_json::Value;
 
 use crate::csdl::{self, Metadata, Property};
 use crate::http::{self, Client, Request, net, source, unsupported};
+use crate::odata_nav::{self, Service};
 
 /// JSON light first; a v2 or v3 service without it answers in verbose JSON or Atom XML
 /// ([`crate::legacy`]).
 const ACCEPT_JSON: &str = "application/json;odata.metadata=minimal;IEEE754Compatible=true, \
 application/json;q=0.9, application/atom+xml;q=0.8, application/atomsvc+xml;q=0.8, application/xml;q=0.7";
+
+/// The system query option that reads navigation properties inline, the only one `Query` takes.
+const EXPAND: &str = "$expand";
 
 /// The checked arguments of an `OData.Feed` call.
 #[derive(Debug, Clone, PartialEq)]
@@ -108,7 +116,8 @@ pub fn options(args: &[Arg]) -> Result<Options, ConnectError> {
         Some(_) => return Err(unsupported("OData.Feed: the options must be a record")),
     }
     http::check_headers(&out.headers)?;
-    if out.query.iter().any(|(k, _)| k.starts_with('$')) {
+    // `$expand` reads navigation properties inline (sent with the entity sets' requests only)
+    if out.query.iter().any(|(k, _)| k.starts_with('$') && k != EXPAND) {
         return Err(unsupported(
             "OData.Feed: system query options ($select, $filter, …) are not custom query options",
         ));
@@ -116,12 +125,17 @@ pub fn options(args: &[Arg]) -> Result<Options, ConnectError> {
     Ok(out)
 }
 
-/// An entity set of the service document.
+/// An entity set or a singleton of the service document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
     name: String,
     url: String,
+    singleton: bool,
 }
+
+/// The `Kind` of a singleton's and of a function import's navigation entries.
+const RECORD: &str = "Record";
+const FUNCTION: &str = "Function";
 
 enum Root {
     Service(Vec<Entry>),
@@ -150,13 +164,18 @@ pub struct Feed {
     /// A v2 or v3 service (no `@odata.context`): dates fold as `datetime'…'` literals.
     legacy: bool,
     metadata_url: String,
-    metadata: Option<Metadata>,
+    metadata: Option<Arc<Metadata>>,
+    /// What the values of the feed's rows share ([`Feed::service`]).
+    service: Option<Arc<Service>>,
     /// Columns in name order instead of `$metadata` order.
     sorted: bool,
     /// Annotation columns by entity set ([`Feed::annotate`]).
     annotated: HashMap<String, Vec<Annotated>>,
     /// Whether `$metadata` is read with the custom query options too ([`Feed::query_on_metadata`]).
     metadata_query: bool,
+    /// The only properties a `$filter` may compare, with `lt le eq ge gt` joined by `and`, and no
+    /// `$orderby` ([`Feed::filter_only`]); `None`: the OData connector's whole folding.
+    filter_only: Option<&'static [&'static str]>,
 }
 
 /// The feed URL as a base for relative URLs: without query, ending with `/`.
@@ -169,7 +188,7 @@ fn base(url: &str) -> String {
 }
 
 /// The folder of a URL (up to the last `/` of its path), for relative references.
-fn folder(url: &str) -> String {
+pub(crate) fn folder(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let host_end = path
         .find("://")
@@ -187,7 +206,7 @@ fn context(v: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-fn next_link(v: &Value) -> Option<&str> {
+pub(crate) fn next_link(v: &Value) -> Option<&str> {
     v.get("@odata.nextLink")
         .or_else(|| v.get("odata.nextLink"))
         .and_then(Value::as_str)
@@ -226,7 +245,7 @@ fn error_message(body: &[u8]) -> Option<String> {
 impl Feed {
     /// Opens a feed: reads the document at its URL to tell a service from an entity set.
     pub fn open(client: Arc<Client>, opts: Options) -> Result<Self, ConnectError> {
-        let url = http::with_query(&opts.url, &opts.query);
+        let url = http::with_query(&opts.url, &custom(&opts.query));
         let doc = get_json(&client, &opts, &url)?;
         let legacy = doc.get("@odata.context").is_none();
         let ctx = context(&doc).map(str::to_string);
@@ -269,9 +288,11 @@ impl Feed {
             legacy,
             metadata_url,
             metadata: None,
+            service: None,
             sorted: false,
             annotated: HashMap::new(),
             metadata_query: false,
+            filter_only: None,
         })
     }
 
@@ -293,6 +314,14 @@ impl Feed {
         self.metadata_query = true;
     }
 
+    /// Folds only the row filters a service that filters on `properties` alone accepts (each
+    /// condition `lt`, `le`, `eq`, `ge` or `gt` on one of them, named in any case, joined by
+    /// `and`) and no sort: the Intune Data Warehouse ([`crate::intune`]). The evaluator filters
+    /// and sorts the rest once the rows are read.
+    pub fn filter_only(&mut self, properties: &'static [&'static str]) {
+        self.filter_only = Some(properties);
+    }
+
     /// Whether [`Feed::annotate`] was called for `set`.
     pub fn is_annotated(&self, set: &str) -> bool {
         self.annotated.contains_key(set)
@@ -301,7 +330,11 @@ impl Feed {
     /// The entity sets of the service document, by name (none for a feed that is one).
     pub fn set_names(&self) -> Vec<String> {
         match &self.root {
-            Root::Service(list) => list.iter().map(|e| e.name.clone()).collect(),
+            Root::Service(list) => list
+                .iter()
+                .filter(|e| !e.singleton)
+                .map(|e| e.name.clone())
+                .collect(),
             Root::Table { .. } => Vec::new(),
         }
     }
@@ -311,7 +344,7 @@ impl Feed {
     pub fn rebase_sets(&mut self, under: &str) {
         if let Root::Service(list) = &mut self.root {
             let root = base(&self.opts.url);
-            for e in list.iter_mut() {
+            for e in list.iter_mut().filter(|e| !e.singleton) {
                 e.url = format!("{}{}/{}", root, under.trim_matches('/'), e.name);
             }
         }
@@ -325,7 +358,7 @@ impl Feed {
     fn metadata(&mut self) -> Result<&Metadata, ConnectError> {
         if self.metadata.is_none() {
             let url = if self.metadata_query {
-                http::with_query(&self.metadata_url, &self.opts.query)
+                http::with_query(&self.metadata_url, &custom(&self.opts.query))
             } else {
                 self.metadata_url.clone()
             };
@@ -341,11 +374,60 @@ impl Feed {
             let text = std::str::from_utf8(&resp.body)
                 .map_err(|_| net("OData.Feed: the metadata is not UTF-8 text"))?;
             let m = csdl::parse(text.trim_start_matches('\u{feff}')).map_err(net)?;
-            self.metadata = Some(m);
+            self.metadata = Some(Arc::new(m));
         }
         self.metadata
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| net("OData.Feed: the metadata could not be read"))
+    }
+
+    /// What the values of the feed's rows share: the client, the metadata and the request
+    /// options without `$expand`.
+    fn service(&mut self) -> Result<Arc<Service>, ConnectError> {
+        if let Some(s) = &self.service {
+            return Ok(Arc::clone(s));
+        }
+        self.metadata()?;
+        let metadata = self
+            .metadata
+            .clone()
+            .ok_or_else(|| net("OData.Feed: the metadata could not be read"))?;
+        let mut opts = self.opts.clone();
+        opts.query = custom(&opts.query);
+        let s = Arc::new(Service {
+            client: Arc::clone(&self.client),
+            opts,
+            metadata,
+            legacy: self.legacy,
+            offline: false,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        self.service = Some(Arc::clone(&s));
+        Ok(s)
+    }
+
+    /// The custom query options and the system query options of `q` for the entity set `set`
+    /// (`$expand` from `Query` after them).
+    fn pairs(&mut self, set: &str, q: &RemoteQuery) -> Result<Vec<(String, String)>, ConnectError> {
+        let m = self.metadata()?;
+        let keys = m
+            .set(set)
+            .and_then(|s| m.entities.get(&s.entity_type))
+            .map(|t| t.key.clone())
+            .unwrap_or_default();
+        let navigation: Vec<String> = self
+            .properties(set)?
+            .into_iter()
+            .filter(Property::is_navigation)
+            .map(|p| p.name)
+            .collect();
+        let mut pairs = custom(&self.opts.query);
+        pairs.extend(system_options_for(
+            &selected(&self.sent(set, q), &navigation, &keys),
+            self.legacy,
+        ));
+        pairs.extend(self.opts.query.iter().filter(|(k, _)| k == EXPAND).cloned());
+        Ok(pairs)
     }
 
     /// The entity set at `path` (`[]` for a feed that is one) and its URL.
@@ -354,7 +436,7 @@ impl Feed {
             (Root::Table { set, .. }, []) => Ok((set.clone(), None)),
             (Root::Service(list), [name]) => list
                 .iter()
-                .find(|e| e.name == *name)
+                .find(|e| e.name == *name && !e.singleton)
                 .map(|e| (e.name.clone(), Some(e.url.clone())))
                 .ok_or_else(|| source(format!("OData.Feed: the service has no entity set `{name}`"))),
             _ => Err(source(format!("OData.Feed: nothing at {}", path.join(" › ")))),
@@ -377,6 +459,7 @@ impl Feed {
                     name: a.column.clone(),
                     edm: "Edm.String".into(),
                     ty: RemoteType::Text,
+                    shape: csdl::Shape::Primitive,
                 })
                 .collect();
             props.extend(added);
@@ -415,6 +498,32 @@ impl Feed {
     }
 }
 
+/// The custom query options of `query` (without `$expand`).
+fn custom(query: &[(String, String)]) -> Vec<(String, String)> {
+    query.iter().filter(|(k, _)| k != EXPAND).cloned().collect()
+}
+
+/// `q` with its navigation columns out of `$select` (they are not structural: an `$expand` or
+/// their own URL reads them), and the key properties in when one was asked for (their URLs
+/// follow from the key); no `$select` when nothing structural is left.
+fn selected(q: &RemoteQuery, navigation: &[String], keys: &[String]) -> RemoteQuery {
+    let mut out = q.clone();
+    if let Some(cols) = &mut out.columns
+        && cols.iter().any(|c| navigation.contains(c))
+    {
+        cols.retain(|c| !navigation.contains(c));
+        for k in keys {
+            if !cols.contains(k) {
+                cols.push(k.clone());
+            }
+        }
+        if cols.is_empty() {
+            out.columns = None;
+        }
+    }
+    out
+}
+
 fn with_header(headers: &[(String, String)], name: &str, value: &str) -> Vec<(String, String)> {
     let mut h: Vec<(String, String)> = headers
         .iter()
@@ -448,19 +557,33 @@ pub(crate) fn check_status(r: &http::Response, url: &str) -> Result<(), ConnectE
 }
 
 pub(crate) fn get_json(client: &Client, opts: &Options, url: &str) -> Result<Value, ConnectError> {
+    let resp = client.send(&json_request(opts, url), usize::MAX, false)?;
+    check_status(&resp, url)?;
+    parse_payload(&resp.body, url)
+}
+
+fn json_request(opts: &Options, url: &str) -> Request {
     let mut headers = with_header(&opts.headers, "Accept", ACCEPT_JSON);
     headers.push(("OData-MaxVersion".into(), "4.0".into()));
     headers.push(("MaxDataServiceVersion".into(), "3.0".into()));
-    let r = Request {
+    Request {
         url: url.to_string(),
         headers,
         body: None,
         timeout: opts.timeout,
         api_key_name: None,
-    };
-    let resp = client.send(&r, usize::MAX, false)?;
+    }
+}
+
+/// The entity at `url` (a single-valued navigation property's): `None` when the service
+/// answers 204 No Content (no related entity, OData v4 *Part 1: Protocol*, §11.2.7).
+pub(crate) fn get_entity(client: &Client, opts: &Options, url: &str) -> Result<Option<Value>, ConnectError> {
+    let resp = client.send(&json_request(opts, url), usize::MAX, false)?;
+    if resp.status == 204 {
+        return Ok(None);
+    }
     check_status(&resp, url)?;
-    parse_payload(&resp.body, url)
+    parse_payload(&resp.body, url).map(Some)
 }
 
 /// A response body from `url` in any format a service may answer with (JSON light, verbose
@@ -478,7 +601,8 @@ pub fn parse_json(body: &[u8]) -> Result<Value, ConnectError> {
     serde_json::from_slice(body).map_err(|e| net(format!("OData.Feed: the response is not JSON: {e}")))
 }
 
-/// The entity sets of a service document (singletons and function imports are not listed).
+/// The entity sets and singletons of a service document (its function imports come from
+/// `$metadata`).
 fn entries(doc: &Value, feed: &str) -> Result<Vec<Entry>, ConnectError> {
     let Some(list) = doc.get("value").and_then(Value::as_array) else {
         return Err(net(format!(
@@ -490,7 +614,7 @@ fn entries(doc: &Value, feed: &str) -> Result<Vec<Entry>, ConnectError> {
     let mut out = Vec::new();
     for e in list.iter().take(bicraft_data::m::navigate::MAX_ITEMS) {
         let kind = e.get("kind").and_then(Value::as_str).unwrap_or("EntitySet");
-        if kind != "EntitySet" {
+        if kind != "EntitySet" && kind != "Singleton" {
             continue;
         }
         let (Some(name), Some(url)) = (
@@ -510,12 +634,15 @@ fn entries(doc: &Value, feed: &str) -> Result<Vec<Entry>, ConnectError> {
         out.push(Entry {
             name: name.to_string(),
             url,
+            singleton: kind == "Singleton",
         });
     }
     Ok(out)
 }
 
 /// A literal in the OData URL syntax (v2 and v3 have no date type: a date is a `datetime`).
+/// A `datetimezone` is a v4 `dateTimeOffset` (v2/v3 `datetimeoffset'…'`), its offset kept; a
+/// `datetime` exists only in v2 and v3 (`datetime'…'`): [`Feed`] folds none into a v4 filter.
 fn literal(l: &Literal, legacy: bool) -> String {
     match l {
         Literal::Logical(b) => b.to_string(),
@@ -525,6 +652,57 @@ fn literal(l: &Literal, legacy: bool) -> String {
             format!("datetime'{year:04}-{month:02}-{day:02}T00:00:00'")
         }
         Literal::Date { year, month, day } => format!("{year:04}-{month:02}-{day:02}"),
+        Literal::DateTime {
+            year,
+            month,
+            day,
+            millis,
+            offset_minutes,
+        } => {
+            let at = format!("{year:04}-{month:02}-{day:02}T{}", clock(*millis));
+            match offset_minutes {
+                None => format!("datetime'{at}'"),
+                Some(o) if legacy => format!("datetimeoffset'{at}{}'", zone(*o)),
+                Some(o) => format!("{at}{}", zone(*o)),
+            }
+        }
+    }
+}
+
+/// Milliseconds since midnight as `hh:mm:ss`, then `.fff` when they are not whole seconds.
+fn clock(millis: u32) -> String {
+    let (s, ms) = (millis / 1000, millis % 1000);
+    let hms = format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60);
+    if ms == 0 { hms } else { format!("{hms}.{ms:03}") }
+}
+
+/// An offset from UTC as `Z` or `±hh:mm`.
+fn zone(minutes: i16) -> String {
+    if minutes == 0 {
+        return "Z".into();
+    }
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let m = minutes.unsigned_abs();
+    format!("{sign}{:02}:{:02}", m / 60, m % 60)
+}
+
+/// Whether `p` compares a column with a `datetime` (no offset): a v4 service has no such type.
+fn compares_local_datetime(p: &Pred) -> bool {
+    let local = |l: &Literal| {
+        matches!(
+            l,
+            Literal::DateTime {
+                offset_minutes: None,
+                ..
+            }
+        )
+    };
+    match p {
+        Pred::Compare { value, .. } => local(value),
+        Pred::In { values, .. } => values.iter().any(local),
+        Pred::And(v) | Pred::Or(v) => v.iter().any(compares_local_datetime),
+        Pred::Collated { pred, .. } => compares_local_datetime(pred),
+        Pred::IsNull(_) | Pred::NotNull(_) => false,
     }
 }
 
@@ -576,6 +754,18 @@ pub fn filter_for(p: &Pred, legacy: bool) -> String {
     }
 }
 
+/// Whether `p` compares only `properties` (in any case) with `lt le eq ge gt`, joined by `and`
+/// ([`Feed::filter_only`]).
+fn accepted(p: &Pred, properties: &[&str]) -> bool {
+    match p {
+        Pred::Compare { column, op, .. } => {
+            !matches!(op, CmpOp::Ne) && properties.iter().any(|n| n.eq_ignore_ascii_case(column))
+        }
+        Pred::And(parts) => parts.iter().all(|p| accepted(p, properties)),
+        Pred::IsNull(_) | Pred::NotNull(_) | Pred::In { .. } | Pred::Or(_) | Pred::Collated { .. } => false,
+    }
+}
+
 /// The system query options of a folded query.
 pub fn system_options(q: &RemoteQuery) -> Vec<(String, String)> {
     system_options_for(q, false)
@@ -620,7 +810,7 @@ pub fn system_options_for(q: &RemoteQuery, legacy: bool) -> Vec<(String, String)
     out
 }
 
-fn column(p: &Property) -> RemoteColumn {
+pub(crate) fn column(p: &Property) -> RemoteColumn {
     RemoteColumn {
         name: p.name.clone(),
         ty: p.ty,
@@ -639,26 +829,145 @@ fn column(p: &Property) -> RemoteColumn {
     }
 }
 
+impl Feed {
+    /// The singletons of the service document that `$metadata` describes, with their URLs and
+    /// entity types.
+    fn singletons(&mut self) -> Result<Vec<(String, String, String)>, ConnectError> {
+        let Root::Service(list) = &self.root else {
+            return Ok(Vec::new());
+        };
+        let listed: Vec<Entry> = list.iter().filter(|e| e.singleton).cloned().collect();
+        if listed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let m = self.metadata()?;
+        Ok(listed
+            .into_iter()
+            .filter_map(|e| {
+                let ty = m.singleton(&e.name)?.entity_type.clone();
+                m.entities.contains_key(&ty).then_some((e.name, e.url, ty))
+            })
+            .collect())
+    }
+}
+
+/// The `Signature` of a function import's navigation entry: its M function type
+/// (`function (Rating as number, optional Name as nullable text) as table`).
+fn signature(f: &csdl::FunctionImport) -> String {
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| {
+            let ty = odata_nav::type_name(p.ty.unwrap_or(RemoteType::Any));
+            let nullable = if p.nullable && ty != "any" {
+                "nullable "
+            } else {
+                ""
+            };
+            let optional = if p.optional { "optional " } else { "" };
+            format!("{optional}{} as {nullable}{ty}", p.name)
+        })
+        .collect();
+    format!(
+        "function ({}) as {}",
+        params.join(", "),
+        odata_nav::type_name(odata_nav::returns(&f.returns))
+    )
+}
+
 impl Source for Feed {
-    fn lookup(&mut self, _: &[String], _: &str, _: Option<&str>) -> Result<Option<NavEntry>, ConnectError> {
+    /// An action import named alone (`Source{[Name = "Reset"]}`) is refused by name: an action
+    /// changes the service's data, and a query does not run it.
+    fn lookup(
+        &mut self,
+        path: &[String],
+        name: &str,
+        _: Option<&str>,
+    ) -> Result<Option<NavEntry>, ConnectError> {
+        let Root::Service(list) = &self.root else {
+            return Ok(None);
+        };
+        if !path.is_empty() || list.iter().any(|e| e.name == name) {
+            return Ok(None);
+        }
+        if self.metadata()?.actions.iter().any(|a| a == name) {
+            return Err(source(format!(
+                "OData.Feed: `{name}` is an action import: an action changes the service's data, and a query does not run it"
+            )));
+        }
         Ok(None)
     }
 
     fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
-        match (&self.root, path) {
-            (Root::Service(list), []) => Ok(list
-                .iter()
-                .map(|e| NavEntry {
-                    name: e.name.clone(),
-                    kind: "Table".into(),
-                    leaf: true,
-                    fields: vec![("Signature".into(), "table".into())],
-                })
-                .collect()),
-            _ => Err(source(format!(
+        let Root::Service(list) = &self.root else {
+            return Err(source(format!(
                 "OData.Feed: nothing to list at {}",
                 path.join(" › ")
-            ))),
+            )));
+        };
+        if !path.is_empty() {
+            return Err(source(format!(
+                "OData.Feed: nothing to list at {}",
+                path.join(" › ")
+            )));
+        }
+        let entry = |name: &str, kind: &str, leaf: bool, signature: String| NavEntry {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            leaf,
+            fields: vec![("Signature".into(), signature)],
+        };
+        let mut out: Vec<NavEntry> = list
+            .iter()
+            .filter(|e| !e.singleton)
+            .map(|e| entry(&e.name, "Table", true, "table".into()))
+            .collect();
+        for (name, _, _) in self.singletons()? {
+            out.push(entry(&name, RECORD, false, "record".into()));
+        }
+        // the function imports come from `$metadata`
+        let functions = self.metadata()?.functions.clone();
+        for f in &functions {
+            out.push(entry(&f.name, FUNCTION, false, signature(f)));
+        }
+        out.truncate(bicraft_data::m::navigate::MAX_ITEMS);
+        Ok(out)
+    }
+
+    /// A singleton's entity (a record read when used) or a function import (an M function).
+    fn item(&mut self, parent: &[String], entry: &NavEntry) -> Result<Option<NavData>, ConnectError> {
+        if !parent.is_empty() || !matches!(self.root, Root::Service(_)) {
+            return Ok(None);
+        }
+        match entry.kind.as_str() {
+            RECORD => {
+                let Some((_, url, ty)) = self.singletons()?.into_iter().find(|s| s.0 == entry.name) else {
+                    return Ok(None);
+                };
+                let svc = self.service()?;
+                Ok(Some(NavData::Value(odata_nav::singleton(svc, url, ty))))
+            }
+            FUNCTION => {
+                let sig = entry.fields.first().map(|(_, v)| v.as_str());
+                let Some(f) = self
+                    .metadata()?
+                    .functions
+                    .iter()
+                    .find(|f| f.name == entry.name && Some(signature(f).as_str()) == sig)
+                    .cloned()
+                else {
+                    return Ok(None);
+                };
+                let svc = self.service()?;
+                let root = match &self.root {
+                    Root::Service(_) => base(&self.opts.url),
+                    Root::Table { .. } => return Ok(None),
+                };
+                Ok(Some(NavData::Function(Lazy(Arc::new(odata_nav::Function::new(
+                    svc, f, root,
+                ))))))
+            }
+            _ => Ok(None),
         }
     }
 
@@ -667,8 +976,43 @@ impl Source for Feed {
         Ok(self.properties(&set)?.iter().map(column).collect())
     }
 
+    /// The navigation, complex and collection properties, which had no column before G69: a
+    /// model load leaves them out, so an entity set loads the columns it loaded before.
+    fn structured(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        let (set, _) = self.set_at(path)?;
+        Ok(self
+            .properties(&set)?
+            .into_iter()
+            .filter(|p| !matches!(p.shape, csdl::Shape::Primitive | csdl::Shape::Duration))
+            .map(|p| p.name)
+            .collect())
+    }
+
+    /// The `Edm.Duration` (v2/v3 `Edm.Time`) properties: typed `duration`, loaded as Power Query
+    /// loads a duration.
+    fn durations(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        let (set, _) = self.set_at(path)?;
+        Ok(self
+            .properties(&set)?
+            .into_iter()
+            .filter(|p| matches!(p.shape, csdl::Shape::Duration))
+            .map(|p| p.name)
+            .collect())
+    }
+
     fn folds_sort(&self) -> bool {
+        self.filter_only.is_none()
+    }
+
+    /// A `datetimezone` column is an `Edm.DateTimeOffset` property, a `datetime` one a v2/v3
+    /// `Edm.DateTime`: both compare by value as M does (a `datetimezone` by its UTC instant).
+    fn folds_datetime(&self) -> bool {
         true
+    }
+
+    fn folds_filter(&self, pred: &Pred) -> bool {
+        self.filter_only.is_none_or(|props| accepted(pred, props))
+            && (self.legacy || !compares_local_datetime(pred))
     }
 
     fn root_is_table(&self) -> bool {
@@ -677,11 +1021,9 @@ impl Source for Feed {
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
         let (set, url) = self.set_at(&q.table)?;
-        let q = &self.sent(&set, q);
         Ok(Some(match url {
             Some(u) => {
-                let mut pairs = self.opts.query.clone();
-                pairs.extend(system_options_for(q, self.legacy));
+                let pairs = self.pairs(&set, q)?;
                 http::with_query(&u, &pairs)
             }
             // an entity-set URL given to OData.Feed: sent as it is
@@ -709,11 +1051,21 @@ impl Source for Feed {
             });
         }
         let ann = self.annotated_of(&set).to_vec();
-        let sent = self.sent(&set, q);
+        let svc = self.service()?;
+        let entity_type = svc
+            .metadata
+            .set(&set)
+            .map(|s| s.entity_type.clone())
+            .unwrap_or_default();
+        let place = odata_nav::Place {
+            collection: Some(url.as_deref().unwrap_or(&self.opts.url).to_string()),
+            links: 0,
+        };
+        // the collection values of the rows read share the row cap
+        let mut budget = max_rows;
         let (first, mut at) = match (&self.root, url) {
             (_, Some(u)) => {
-                let mut pairs = self.opts.query.clone();
-                pairs.extend(system_options_for(&sent, self.legacy));
+                let pairs = self.pairs(&set, q)?;
                 let u = http::with_query(&u, &pairs);
                 (get_json(&self.client, &self.opts, &u)?, u)
             }
@@ -747,7 +1099,37 @@ impl Source for Feed {
                         format!("OData.Feed: the entity set `{set}` has more than {max_rows} rows"),
                     ));
                 }
-                rows.push(row_with(e, &wanted, &ann)?);
+                let obj = e
+                    .as_object()
+                    .ok_or_else(|| net("OData.Feed: an entity is not a JSON object"))?;
+                if ann.is_empty() {
+                    rows.push(odata_nav::entity_row(
+                        obj,
+                        &entity_type,
+                        &wanted,
+                        &svc,
+                        &place,
+                        &mut budget,
+                    )?);
+                } else {
+                    // an annotation column reads its property's annotation
+                    let mut obj = obj.clone();
+                    for a in &ann {
+                        let v = obj
+                            .get(&format!("{}@{}", a.property, a.annotation))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        obj.insert(a.column.clone(), v);
+                    }
+                    rows.push(odata_nav::entity_row(
+                        &obj,
+                        &entity_type,
+                        &wanted,
+                        &svc,
+                        &place,
+                        &mut budget,
+                    )?);
+                }
             }
             if rows.len() >= limit {
                 break;
@@ -997,6 +1379,69 @@ pub fn time(s: &str) -> Option<u32> {
     Some(((h * 60 + m) * 60 + sec) * 1000 + ms)
 }
 
+/// An ISO 8601 day-time duration `[-]P[nD][T[nH][nM][n[.f]S]]` (an `Edm.Duration`, a v3
+/// `Edm.Time`) in milliseconds (the fraction cut to milliseconds). Years and months, which have
+/// no fixed length, do not read.
+pub fn duration(s: &str) -> Option<i64> {
+    let (neg, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s),
+    };
+    let rest = rest.strip_prefix('P')?;
+    let (days, clock) = match rest.split_once('T') {
+        Some((d, c)) => (d, Some(c)),
+        None => (rest, None),
+    };
+    let mut ms: i64 = 0;
+    let mut any = false;
+    if !days.is_empty() {
+        let n = days.strip_suffix('D')?;
+        if n.is_empty() || n.len() > 9 || !n.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        ms = n.parse::<i64>().ok()?.checked_mul(86_400_000)?;
+        any = true;
+    }
+    if let Some(mut c) = clock {
+        if c.is_empty() {
+            return None;
+        }
+        for (unit, scale) in [('H', 3_600_000i64), ('M', 60_000)] {
+            if let Some(at) = c.find(unit) {
+                let n = c.get(..at)?;
+                if n.is_empty() || n.len() > 12 || !n.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                ms = ms.checked_add(n.parse::<i64>().ok()?.checked_mul(scale)?)?;
+                c = c.get(at + 1..)?;
+                any = true;
+            }
+        }
+        if !c.is_empty() {
+            let n = c.strip_suffix('S')?;
+            let (whole, frac) = n.split_once('.').unwrap_or((n, ""));
+            if whole.is_empty()
+                || whole.len() > 12
+                || frac.len() > 12
+                || !whole.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let part = frac
+                .bytes()
+                .chain(std::iter::repeat(b'0'))
+                .take(3)
+                .fold(0i64, |a, b| a * 10 + i64::from(b - b'0'));
+            ms = ms.checked_add(whole.parse::<i64>().ok()?.checked_mul(1000)?.checked_add(part)?)?;
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    Some(if neg { -ms } else { ms })
+}
+
 /// Milliseconds since 1970-01-01 UTC as a civil date and time of day.
 fn from_unix_ms(ms: &str) -> Option<(i32, u8, u8, u32)> {
     let ms: i64 = ms.parse().ok()?;
@@ -1120,6 +1565,33 @@ mod tests {
     }
 
     #[test]
+    fn durations() {
+        assert_eq!(duration("PT1H30M"), Some(5_400_000));
+        assert_eq!(duration("P1DT0.5S"), Some(86_400_500));
+        assert_eq!(duration("-PT2.0019S"), Some(-2_001));
+        assert_eq!(duration("P3D"), Some(259_200_000));
+        assert_eq!(duration("PT13H20M"), Some(48_000_000));
+        for bad in [
+            "",
+            "P",
+            "PT",
+            "P1Y",
+            "P1M",
+            "PT1H1H",
+            "1H",
+            "PT-1S",
+            "PT1.5M",
+            "P999999999999D",
+        ] {
+            assert_eq!(duration(bad), None, "{bad}");
+        }
+        assert_eq!(
+            duration(&format!("PT{}S", "9".repeat(12))),
+            Some(999_999_999_999_000)
+        );
+    }
+
+    #[test]
     fn folded_options() {
         let q = RemoteQuery {
             table: vec!["Products".into()],
@@ -1152,6 +1624,7 @@ mod tests {
             limit: Some(10),
             group: None,
             joins: Vec::new(),
+            union: Vec::new(),
         };
         // a v2/v3 service has no date literal: a date compares as a datetime at midnight
         let date = Pred::Compare {
@@ -1173,6 +1646,37 @@ mod tests {
             filter_for(&date, true),
             "Released ge datetime'2024-03-01T00:00:00'"
         );
+        // a datetimezone is a dateTimeOffset, its offset kept (v2/v3: `datetimeoffset'…'`);
+        // a datetime exists only in v2/v3
+        let at = |millis, offset_minutes| Pred::Compare {
+            column: "Modified".into(),
+            op: CmpOp::Ge,
+            value: Literal::DateTime {
+                year: 2025,
+                month: 1,
+                day: 3,
+                millis,
+                offset_minutes,
+            },
+        };
+        assert_eq!(
+            filter_for(&at(30_600_500, Some(0)), false),
+            "Modified ge 2025-01-03T08:30:00.500Z"
+        );
+        assert_eq!(
+            filter_for(&at(0, Some(-330)), false),
+            "Modified ge 2025-01-03T00:00:00-05:30"
+        );
+        assert_eq!(
+            filter_for(&at(45_296_000, Some(60)), true),
+            "Modified ge datetimeoffset'2025-01-03T12:34:56+01:00'"
+        );
+        assert_eq!(
+            filter_for(&at(45_296_007, None), true),
+            "Modified ge datetime'2025-01-03T12:34:56.007'"
+        );
+        assert!(compares_local_datetime(&Pred::And(vec![at(0, None)])));
+        assert!(!compares_local_datetime(&at(0, Some(0))));
         let o = system_options(&q);
         assert_eq!(
             o,

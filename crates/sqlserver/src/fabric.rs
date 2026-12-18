@@ -27,6 +27,10 @@
 //! endpoint host must be under `fabric.microsoft.com` (or, for tests, the configured API's own
 //! loopback host), so a token never goes elsewhere. See `docs/formats/fabric.md`.
 //!
+//! The REST client (`Client`, described by a `RestApi`) and the Microsoft-Entra-only SQL
+//! source (`entra_source`) also serve the Azure Synapse Analytics workspace entry
+//! ([`crate::synapse`]), whose Azure Resource Manager listings page by `nextLink`.
+//!
 //! Role: connect connector
 
 use std::collections::HashMap;
@@ -169,16 +173,26 @@ fn name(text: &str) -> Option<String> {
 
 /// A listing page: an object whose `value` is an array, with an optional `continuationToken`.
 pub fn page(bytes: &[u8]) -> Result<Page, String> {
+    read_page(bytes, PRODUCT, Next::Continuation)
+}
+
+/// A listing page of `product`: an object whose `value` is an array, with the optional field
+/// naming the next page (`continuationToken` or `nextLink`, as `next` says) in `continuation`.
+pub(crate) fn read_page(bytes: &[u8], product: &str, next: Next) -> Result<Page, String> {
     let v: Value =
-        serde_json::from_slice(bytes).map_err(|e| format!("{PRODUCT}: the answer is not JSON ({e})"))?;
+        serde_json::from_slice(bytes).map_err(|e| format!("{product}: the answer is not JSON ({e})"))?;
     let Some(values) = v.get("value").and_then(Value::as_array) else {
-        return Err(format!("{PRODUCT}: the answer has no `value` list"));
+        return Err(format!("{product}: the answer has no `value` list"));
     };
-    let continuation = match v.get("continuationToken") {
+    let (field, what) = match next {
+        Next::Continuation => ("continuationToken", "continuation token"),
+        Next::Link => ("nextLink", "next page's link"),
+    };
+    let continuation = match v.get(field) {
         None | Some(Value::Null) => None,
         Some(Value::String(t)) if t.is_empty() => None,
         Some(Value::String(t)) if t.len() <= MAX_TOKEN => Some(t.clone()),
-        Some(_) => return Err(format!("{PRODUCT}: the continuation token is not usable")),
+        Some(_) => return Err(format!("{product}: the {what} is not usable")),
     };
     Ok(Page {
         values: values.clone(),
@@ -270,7 +284,7 @@ pub fn api_error(status: u16, body: &[u8]) -> ConnectError {
 }
 
 /// `text` as a URL query component.
-fn encode(text: &str) -> String {
+pub(crate) fn encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for b in text.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -282,13 +296,48 @@ fn encode(text: &str) -> String {
     out
 }
 
-fn net(message: impl Into<String>) -> ConnectError {
+pub(crate) fn net(message: impl Into<String>) -> ConnectError {
     ConnectError::new(ConnectErrorKind::Network, message.into())
 }
 
 fn unsupported(message: impl Into<String>) -> ConnectError {
     ConnectError::new(ConnectErrorKind::Unsupported, message)
 }
+
+/// A REST API the listings are read from: its product name, the name its token is asked with,
+/// the domain its SQL endpoints are under, how it pages and how it writes its errors.
+pub(crate) struct RestApi {
+    pub(crate) product: &'static str,
+    /// The name the credential provider is asked with for the API's token.
+    pub(crate) token_name: &'static str,
+    /// The domain every SQL endpoint the API names must be under.
+    pub(crate) domain: &'static str,
+    pub(crate) next: Next,
+    /// The error of an HTTP error status and its body.
+    pub(crate) error: fn(u16, &[u8]) -> ConnectError,
+    /// How to sign in, shown when the credential is not a Microsoft Entra token.
+    pub(crate) sign_in: &'static str,
+}
+
+/// How a listing names its next page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// `continuationToken`, sent back as `?continuationToken=` (the Fabric REST API).
+    Continuation,
+    /// `nextLink`, the whole URL of the next page (Azure Resource Manager).
+    Link,
+}
+
+/// The Fabric REST API.
+const FABRIC: RestApi = RestApi {
+    product: PRODUCT,
+    token_name: API_HOST,
+    domain: DOMAIN,
+    next: Next::Continuation,
+    error: api_error,
+    sign_in: "sign in to api.fabric.microsoft.com (Data source settings › Sign in…, source.sign_in \
+              {kind: sqlserver, server: api.fabric.microsoft.com})",
+};
 
 /// The host of an `http://` base URL when it is a loopback address (a test server).
 fn loopback_host(base: &str) -> Option<String> {
@@ -302,8 +351,9 @@ fn loopback_host(base: &str) -> Option<String> {
     matches!(host, "127.0.0.1" | "localhost" | "::1").then(|| host.to_string())
 }
 
-/// The Fabric REST API as one connector call reaches it.
-struct Client {
+/// A REST API (the Fabric REST API, Azure Resource Manager) as one connector call reaches it.
+pub(crate) struct Client {
+    api: &'static RestApi,
     agent: ureq::Agent,
     base: String,
     /// The test server's host when the base is a loopback `http://` URL.
@@ -314,12 +364,19 @@ struct Client {
 }
 
 impl Client {
-    fn new(settings: &Settings, credentials: CredentialProvider) -> Result<Self, ConnectError> {
-        let base = settings.fabric_api.trim().trim_end_matches('/').to_string();
+    /// The client of `api` at `base` (`https://`, or `http://` to a loopback test server).
+    pub(crate) fn new(
+        api: &'static RestApi,
+        base: &str,
+        settings: &Settings,
+        credentials: CredentialProvider,
+    ) -> Result<Self, ConnectError> {
+        let product = api.product;
+        let base = base.trim().trim_end_matches('/').to_string();
         let loopback = loopback_host(&base);
         if loopback.is_none() && !base.starts_with("https://") {
             return Err(unsupported(format!(
-                "{PRODUCT}: the REST API must be reached over https (`{}`)",
+                "{product}: the REST API must be reached over https (`{}`)",
                 base.chars().take(80).collect::<String>()
             )));
         }
@@ -332,6 +389,7 @@ impl Client {
             .build()
             .into();
         Ok(Self {
+            api,
             agent,
             base,
             loopback,
@@ -350,12 +408,12 @@ impl Client {
             return Ok(t.clone());
         }
         let refused = |why: String| ConnectError::new(ConnectErrorKind::Credentials, why);
-        let token = match (self.credentials)(API_HOST).map_err(refused)? {
+        let token = match (self.credentials)(self.api.token_name).map_err(refused)? {
             Credential::AccessToken(t) => t,
             _ => {
                 return Err(refused(format!(
-                    "{PRODUCT} signs in with a Microsoft Entra ID account only: sign in to {API_HOST} \
-                     (Data source settings › Sign in…, source.sign_in {{kind: sqlserver, server: {API_HOST}}})"
+                    "{} signs in with a Microsoft Entra ID account only: {}",
+                    self.api.product, self.api.sign_in
                 )));
             }
         };
@@ -364,7 +422,8 @@ impl Client {
     }
 
     /// Every entry of the listing at `path` (under the base URL), page after page.
-    fn list(&self, path: &str) -> Result<Vec<Value>, ConnectError> {
+    pub(crate) fn list(&self, path: &str) -> Result<Vec<Value>, ConnectError> {
+        let product = self.api.product;
         let token = self.token()?;
         let deadline = Instant::now() + self.timeout;
         let (mut pages, mut bytes) = (0usize, 0u64);
@@ -375,28 +434,47 @@ impl Client {
             if pages > MAX_PAGES {
                 return Err(ConnectError::new(
                     ConnectErrorKind::Limit,
-                    format!("{PRODUCT}: the listing takes more than {MAX_PAGES} pages"),
+                    format!("{product}: the listing takes more than {MAX_PAGES} pages"),
                 ));
             }
-            let url = match &continuation {
-                Some(c) => format!("{}{path}?continuationToken={}", self.base, encode(c)),
-                None => format!("{}{path}", self.base),
+            let url = match (&continuation, self.api.next) {
+                (Some(c), Next::Continuation) => {
+                    format!("{}{path}?continuationToken={}", self.base, encode(c))
+                }
+                // the next page's link goes nowhere but the API's own base: the token follows it
+                (Some(link), Next::Link) => {
+                    if !link
+                        .get(..self.base.len().saturating_add(1))
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&format!("{}/", self.base)))
+                    {
+                        return Err(ConnectError::new(
+                            ConnectErrorKind::DataSource,
+                            format!(
+                                "{product}: the next page's link leaves {}; bicraft sends no token there",
+                                self.base
+                            ),
+                        ));
+                    }
+                    link.clone()
+                }
+                (None, _) => format!("{}{path}", self.base),
             };
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(net(format!(
-                    "{PRODUCT}: the listing did not finish within its timeout ({} s)",
+                    "{product}: the listing did not finish within its timeout ({} s)",
                     self.timeout.as_secs()
                 )));
             }
             let room = MAX_LISTING_BYTES.saturating_sub(bytes).min(MAX_RESPONSE_BYTES);
             let body = self.get(&url, &token, left.min(REQUEST_TIMEOUT), room)?;
             bytes = bytes.saturating_add(u64::try_from(body.len()).unwrap_or(u64::MAX));
-            let p = page(&body).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))?;
+            let p = read_page(&body, product, self.api.next)
+                .map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))?;
             if out.len().saturating_add(p.values.len()) > MAX_ENTRIES {
                 return Err(ConnectError::new(
                     ConnectErrorKind::Limit,
-                    format!("{PRODUCT}: the listing has more than {MAX_ENTRIES} entries"),
+                    format!("{product}: the listing has more than {MAX_ENTRIES} entries"),
                 ));
             }
             out.extend(p.values);
@@ -404,9 +482,13 @@ impl Client {
                 // a token that does not move would page forever
                 Some(next) if continuation.as_ref() != Some(&next) => continuation = Some(next),
                 Some(_) => {
+                    let what = match self.api.next {
+                        Next::Continuation => "continuation token",
+                        Next::Link => "next page's link",
+                    };
                     return Err(ConnectError::new(
                         ConnectErrorKind::DataSource,
-                        format!("{PRODUCT}: the listing gave the same continuation token twice"),
+                        format!("{product}: the listing gave the same {what} twice"),
                     ));
                 }
                 None => return Ok(out),
@@ -421,18 +503,19 @@ impl Client {
         timeout: Duration,
         limit: u64,
     ) -> Result<Vec<u8>, ConnectError> {
+        let product = self.api.product;
         if limit == 0 {
-            return Err(too_large());
+            return Err(too_large(product));
         }
         let redact = |t: String| bicraft_data::remote_sql::redact(t, Some(token.text()));
         let failed = |e: ureq::Error| match e {
             ureq::Error::Timeout(_) => net(format!(
-                "{PRODUCT}: the request did not finish within its timeout ({} s)",
+                "{product}: the request did not finish within its timeout ({} s)",
                 timeout.as_secs()
             )),
-            ureq::Error::BodyExceedsLimit(_) => too_large(),
+            ureq::Error::BodyExceedsLimit(_) => too_large(product),
             e => net(redact(format!(
-                "{PRODUCT}: the request to {} failed: {}",
+                "{product}: the request to {} failed: {}",
                 url.split('?').next().unwrap_or(""),
                 e.to_string().chars().take(300).collect::<String>()
             ))),
@@ -456,28 +539,80 @@ impl Client {
             .read_to_vec()
             .map_err(failed)?;
         if !(200..300).contains(&status) {
-            let mut e = api_error(status, &body);
+            let mut e = (self.api.error)(status, &body);
             e.message = redact(e.message);
             return Err(e);
         }
         Ok(body)
     }
 
-    /// Whether `host` (an endpoint the API named) may receive a token: under
-    /// `fabric.microsoft.com`, or the test server's own host.
-    fn endpoint_allowed(&self, host: &str) -> bool {
+    /// Whether `host` (an endpoint the API named) may receive a token: under the API's domain,
+    /// or the test server's own host.
+    pub(crate) fn endpoint_allowed(&self, host: &str) -> bool {
         let h = host.trim_end_matches('.').to_ascii_lowercase();
-        h.strip_suffix(DOMAIN)
+        h.strip_suffix(self.api.domain)
             .is_some_and(|sub| sub.ends_with('.') && sub.len() > 1)
             || self.loopback.as_deref() == Some(h.as_str())
     }
 }
 
-fn too_large() -> ConnectError {
+fn too_large(product: &str) -> ConnectError {
     ConnectError::new(
         ConnectErrorKind::Limit,
-        format!("{PRODUCT}: the answer is larger than the connector reads"),
+        format!("{product}: the answer is larger than the connector reads"),
     )
+}
+
+/// A SQL endpoint a REST API named, and what to open there.
+pub(crate) struct EntraEndpoint {
+    pub(crate) server: server::Server,
+    /// The endpoint as the API gave it (the server text credentials are asked with).
+    pub(crate) text: String,
+    /// The database to log in to; `None`: the endpoint's databases first, as `Sql.Databases`
+    /// lists them.
+    pub(crate) database: Option<String>,
+    pub(crate) hierarchical: bool,
+}
+
+/// The source of a database on an endpoint of `product`, read as `Sql.Database` (or, without a
+/// database, `Sql.Databases`) reads it, logged in with a Microsoft Entra token only: a SQL Server
+/// or Windows login the provider gives is refused, never sent; the refusal asks to sign in to
+/// `sign_in` (the server whose credential serves the endpoint).
+pub(crate) fn entra_source(
+    e: EntraEndpoint,
+    settings: &Settings,
+    credentials: &CredentialProvider,
+    (tls, pool): (&Arc<ClientConfig>, &Pool),
+    (product, sign_in): (&'static str, String),
+) -> SqlSource {
+    let base = Arc::clone(credentials);
+    let credentials: CredentialProvider = Arc::new(move |server: &str| match base(server)? {
+        c @ Credential::AccessToken(_) => Ok(c),
+        _ => Err(format!(
+            "{product}: `{server}` signs in with a Microsoft Entra ID account only, not a SQL Server \
+             or Windows login: sign in to it (Data source settings › Sign in…, source.sign_in \
+             {{kind: sqlserver, server: {sign_in}}})"
+        )),
+    });
+    SqlSource {
+        server: e.server,
+        server_text: e.text,
+        all: e.database.is_none(),
+        database: e.database,
+        query: None,
+        prelude: String::new(),
+        fold: false,
+        hierarchical: e.hierarchical,
+        dataverse: false,
+        settings: settings.clone(),
+        credentials,
+        tls: Arc::clone(tls),
+        conn: None,
+        pool: pool.clone(),
+        key: None,
+        listings: HashMap::new(),
+        tables: HashMap::new(),
+    }
 }
 
 impl SqlServerConnector {
@@ -611,7 +746,12 @@ impl SqlServerConnector {
             kind,
             hierarchical,
             pinned,
-            client: Client::new(&settings, Arc::clone(&self.credentials))?,
+            client: Client::new(
+                &FABRIC,
+                &settings.fabric_api,
+                &settings,
+                Arc::clone(&self.credentials),
+            )?,
             settings,
             credentials: Arc::clone(&self.credentials),
             tls: self.tls()?,
@@ -745,34 +885,18 @@ impl FabricSource {
                 ));
             }
             // Fabric's SQL endpoints take Microsoft Entra tokens only (Learn): a login never leaves
-            let base = Arc::clone(&self.credentials);
-            let credentials: CredentialProvider = Arc::new(move |server: &str| match base(server)? {
-                c @ Credential::AccessToken(_) => Ok(c),
-                _ => Err(format!(
-                    "{PRODUCT}: `{server}` signs in with a Microsoft Entra ID account only, not a SQL \
-                     Server or Windows login: sign in to it (Data source settings › Sign in…, \
-                     source.sign_in {{kind: sqlserver, server: {DOMAIN}}})"
-                )),
-            });
-            let source = SqlSource {
-                server: srv,
-                server_text: endpoint,
-                all: false,
-                database: Some(database),
-                query: None,
-                prelude: String::new(),
-                fold: false,
-                hierarchical: self.hierarchical,
-                dataverse: false,
-                settings: self.settings.clone(),
-                credentials,
-                tls: Arc::clone(&self.tls),
-                conn: None,
-                pool: self.pool.clone(),
-                key: None,
-                listings: HashMap::new(),
-                tables: HashMap::new(),
-            };
+            let source = entra_source(
+                EntraEndpoint {
+                    server: srv,
+                    text: endpoint,
+                    database: Some(database),
+                    hierarchical: self.hierarchical,
+                },
+                &self.settings,
+                &self.credentials,
+                (&self.tls, &self.pool),
+                (FABRIC.product, FABRIC.domain.to_string()),
+            );
             self.inner.insert(key.clone(), source);
         }
         self.inner
@@ -990,7 +1114,7 @@ mod tests {
     #[test]
     fn endpoints_must_be_fabric_hosts() {
         let creds: CredentialProvider = Arc::new(|_| Err("none".into()));
-        let real = Client::new(&Settings::default(), Arc::clone(&creds)).unwrap();
+        let real = Client::new(&FABRIC, API, &Settings::default(), Arc::clone(&creds)).unwrap();
         assert!(real.endpoint_allowed("x1.datawarehouse.fabric.microsoft.com"));
         assert!(real.endpoint_allowed("X1.DataWarehouse.Fabric.Microsoft.Com."));
         for bad in [
@@ -1006,7 +1130,7 @@ mod tests {
             ..Settings::default()
         };
         assert!(
-            Client::new(&test, Arc::clone(&creds))
+            Client::new(&FABRIC, &test.fabric_api, &test, Arc::clone(&creds))
                 .unwrap()
                 .endpoint_allowed("127.0.0.1")
         );
@@ -1015,6 +1139,6 @@ mod tests {
             fabric_api: "http://api.fabric.microsoft.com/v1".into(),
             ..Settings::default()
         };
-        assert!(Client::new(&plain, creds).is_err());
+        assert!(Client::new(&FABRIC, &plain.fabric_api, &plain, creds).is_err());
     }
 }

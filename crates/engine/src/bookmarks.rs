@@ -876,7 +876,7 @@ fn state_of(
                 st.insert("singleVisual".into(), Value::Object(single));
             }
             // the data points selected in it (interact_highlight.rs)
-            if let Some(h) = crate::interact::highlight::capture(view, &pg.name, &v.name) {
+            if let Some(h) = crate::interact::highlight::capture(view, &pg.name, v) {
                 st.insert("highlight".into(), h);
             }
             if let Some(f) = v

@@ -1196,7 +1196,7 @@ fn a_fluent2_base_theme_gives_desktops_navigator_frame_and_sentiment_colours() {
 /// tests/desktop/rendertest.json `fluent2_marks`): under the Fluent 2 base theme the areas' and
 /// the combos' lines are smooth and 3 px, pies and donuts show their legend at the right with
 /// "value (percent)" labels, and shapes and buttons have no frame, a button filled #0E71CC with
-/// white text.
+/// white text; the new card has no frame either (the third reading).
 #[test]
 fn a_fluent2_base_theme_gives_desktops_area_pie_shape_and_button_defaults() {
     let rec: Value =
@@ -1216,6 +1216,7 @@ fn a_fluent2_base_theme_gives_desktops_area_pie_shape_and_button_defaults() {
         "donutChart",
         "shape",
         "actionButton",
+        "cardVisual",
     ];
     let mut names = Vec::new();
     for t in types {
@@ -1240,7 +1241,12 @@ fn a_fluent2_base_theme_gives_desktops_area_pie_shape_and_button_defaults() {
                     "{t}: {f}"
                 );
             }
-            "shape" | "actionButton" => {
+            // the new card: no frame round the visual (its tiles are framed instead; the third
+            // reading's `new_card.frame`)
+            "shape" | "actionButton" | "cardVisual" => {
+                if *t == "cardVisual" {
+                    assert_eq!(rec["fluent2_layout"]["new_card"]["frame"], false);
+                }
                 assert_eq!(f["background"]["show"], false, "{t}: {f}");
                 assert_eq!(f["border"]["show"], false, "{t}: {f}");
                 for side in ["top", "bottom", "left", "right"] {
@@ -1259,6 +1265,87 @@ fn a_fluent2_base_theme_gives_desktops_area_pie_shape_and_button_defaults() {
                     "{t}: {f}"
                 );
             }
+        }
+    }
+}
+
+/// The Fluent 2 base theme gives what Desktop drew on the render test report's second reading:
+/// a category gap of half the band on columns, bars, combos and waterfalls, 14 px pie, donut and
+/// treemap legends (a treemap's shown), the donut's hole 80 % of its radius, and matrices with
+/// regular headers, unbanded rows and +/- icons.
+#[test]
+fn a_fluent2_base_theme_gives_desktops_bar_gap_legends_donut_and_matrix() {
+    let rec: Value =
+        serde_json::from_str(include_str!("../../../render/tests/desktop/rendertest.json")).unwrap();
+    let l = &rec["fluent2_layout"];
+    let pt = |px: &Value| px.as_f64().unwrap() * 0.75;
+    let mut s = model_session();
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let types = [
+        "clusteredColumnChart",
+        "columnChart",
+        "hundredPercentStackedColumnChart",
+        "clusteredBarChart",
+        "barChart",
+        "hundredPercentStackedBarChart",
+        "lineClusteredColumnComboChart",
+        "lineStackedColumnComboChart",
+        "waterfallChart",
+        "pieChart",
+        "donutChart",
+        "treemap",
+        "pivotTable",
+    ];
+    let mut names = Vec::new();
+    for t in types {
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": page, "visual_type": t, "x": 0, "y": 0, "width": 300, "height": 200}),
+        );
+        names.push((t, v["visual"].clone()));
+    }
+    let snap = s.snapshot();
+    let visuals = snap["report"]["pages"][0]["visuals"].as_array().unwrap().clone();
+    let format = |name: &Value| visuals.iter().find(|x| x["name"] == *name).unwrap()["format"].clone();
+    let inner = l["bars"]["inner"].as_f64().unwrap() * 100.0;
+    for (t, name) in &names {
+        let f = format(name);
+        match *t {
+            "pieChart" | "donutChart" => {
+                assert_eq!(
+                    f["legend"]["font_size"].as_f64(),
+                    Some(pt(&l["legends"]["pie"]["text_px"])),
+                    "{t}: {f}"
+                );
+                let hole = f["pie"]["inner_radius"].as_f64();
+                let want = l["donut"]["inner_radius_ratio"].as_f64().unwrap() * 100.0;
+                assert_eq!(hole == Some(want), *t == "donutChart", "{t}: {f}");
+            }
+            "treemap" => {
+                assert_eq!(f["legend"]["show"], true, "{t}: {f}");
+                assert_eq!(
+                    f["legend"]["font_size"].as_f64(),
+                    Some(pt(&l["legends"]["treemap"]["text_px"])),
+                    "{t}: {f}"
+                );
+            }
+            "pivotTable" => {
+                let m = &l["matrix"];
+                let tb = &f["table"];
+                assert_eq!(
+                    tb["header"]["bold"],
+                    m["header_weight"].as_u64().unwrap() >= 600,
+                    "{f}"
+                );
+                let v = &tb["values"];
+                let banded = v["background_primary"] != v["background_secondary"]
+                    || v["color_primary"] != v["color_secondary"];
+                assert_eq!(banded, m["banded"], "{f}");
+                assert_eq!(tb["expand_buttons"], m["expand_icons"], "{f}");
+            }
+            _ => assert_eq!(f["x_axis"]["inner_padding"].as_f64(), Some(inner), "{t}: {f}"),
         }
     }
 }

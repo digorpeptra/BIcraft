@@ -1,0 +1,2423 @@
+{
+ "source": "Power BI Desktop 2.161.851.0 (Microsoft Store, French UI), 2026-12-18: our synthetic report (`model`, `visuals`) built by bicraft-cli and saved as PBIX, opened in Desktop; each step right-clicks a data point (or Ctrl+clicks points first) and picks Include or Exclude, then saves; `cards` are the Include and Exclude filter cards of the step's visual in the visual.json Desktop saved (the other cards, Desktop's automatic ones for the bound fields, left out), `shown` the grouping values of the points the visual drew afterwards (read from the page). Steps are cumulative. Our own observation; no Desktop file is kept. docs/formats/pbir.md \"Include and Exclude\".",
+ "model": {
+  "table": "Sales",
+  "columns": [
+   "Category",
+   "Product",
+   "Amount"
+  ],
+  "rows": [
+   [
+    "Books",
+    "Alpha",
+    70
+   ],
+   [
+    "Books",
+    "Beta",
+    80
+   ],
+   [
+    "Books",
+    "Gamma",
+    90
+   ],
+   [
+    "Gear",
+    "Alpha",
+    40
+   ],
+   [
+    "Gear",
+    "Beta",
+    50
+   ],
+   [
+    "Gear",
+    "Gamma",
+    60
+   ],
+   [
+    "Toys",
+    "Alpha",
+    10
+   ],
+   [
+    "Toys",
+    "Beta",
+    20
+   ],
+   [
+    "Toys",
+    "Gamma",
+    30
+   ]
+  ],
+  "measure": {
+   "name": "Total",
+   "expression": "SUM(Sales[Amount])"
+  }
+ },
+ "visuals": {
+  "col": {
+   "type": "clusteredColumnChart",
+   "fields": [
+    [
+     "Category",
+     "Sales[Category]"
+    ],
+    [
+     "Y",
+     "[Total]"
+    ]
+   ]
+  },
+  "leg": {
+   "type": "clusteredColumnChart",
+   "fields": [
+    [
+     "Category",
+     "Sales[Category]"
+    ],
+    [
+     "Series",
+     "Sales[Product]"
+    ],
+    [
+     "Y",
+     "[Total]"
+    ]
+   ]
+  },
+  "tbl": {
+   "type": "tableEx",
+   "fields": [
+    [
+     "Values",
+     "Sales[Category]"
+    ],
+    [
+     "Values",
+     "Sales[Product]"
+    ],
+    [
+     "Values",
+     "[Total]"
+    ]
+   ]
+  },
+  "mtx": {
+   "type": "pivotTable",
+   "fields": [
+    [
+     "Rows",
+     "Sales[Category]"
+    ],
+    [
+     "Columns",
+     "Sales[Product]"
+    ],
+    [
+     "Values",
+     "[Total]"
+    ]
+   ]
+  }
+ },
+ "steps": [
+  {
+   "visual": "col",
+   "action": "exclude",
+   "note": "a column of a one-field chart",
+   "points": [
+    {
+     "Sales[Category]": "Books"
+    }
+   ],
+   "grouping": [
+    "Sales[Category]"
+   ],
+   "shown": [
+    [
+     "Gear"
+    ],
+    [
+     "Toys"
+    ]
+   ],
+   "cards": [
+    {
+     "name": "254f6a2690e88308a29e",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Category"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "'Books'"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    }
+   ]
+  },
+  {
+   "visual": "col",
+   "action": "exclude",
+   "note": "a second exclusion on the same chart",
+   "points": [
+    {
+     "Sales[Category]": "Gear"
+    }
+   ],
+   "grouping": [
+    "Sales[Category]"
+   ],
+   "shown": [
+    [
+     "Toys"
+    ]
+   ],
+   "cards": [
+    {
+     "name": "254f6a2690e88308a29e",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Category"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "'Books'"
+               }
+              }
+             ],
+             [
+              {
+               "Literal": {
+                "Value": "'Gear'"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    }
+   ]
+  },
+  {
+   "visual": "col",
+   "action": "include",
+   "note": "Include after an Exclude",
+   "points": [
+    {
+     "Sales[Category]": "Toys"
+    }
+   ],
+   "grouping": [
+    "Sales[Category]"
+   ],
+   "shown": [
+    [
+     "Toys"
+    ]
+   ],
+   "cards": [
+    {
+     "name": "254f6a2690e88308a29e",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Category"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "'Books'"
+               }
+              }
+             ],
+             [
+              {
+               "Literal": {
+                "Value": "'Gear'"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    },
+    {
+     "name": "d647702cad4ee355aed1",
+     "type": "Include",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "s"
+              }
+             },
+             "Property": "Category"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "'Toys'"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Include"
+    }
+   ]
+  },
+  {
+   "visual": "leg",
+   "action": "exclude",
+   "note": "a column of a chart with a legend (axis and legend fields)",
+   "points": [
+    {
+     "Sales[Category]": "Books",
+     "Sales[Product]": "Beta"
+    }
+   ],
+   "grouping": [
+    "Sales[Category]",
+    "Sales[Product]"
+   ],
+   "shown": [
+    [
+     "Books",
+     "Alpha"
+    ],
+    [
+     "Books",
+     "Gamma"
+    ],
+    [
+     "Gear",
+     "Alpha"
+    ],
+    [
+     "Gear",
+     "Beta"
+    ],
+    [
+     "Gear",
+     "Gamma"
+    ],
+    [
+     "Toys",
+     "Alpha"
+    ],
+    [
+     "Toys",
+     "Beta"
+    ],
+    [
+     "Toys",
+     "Gamma"
+    ]
+   ],
+   "cards": [
+    {
+     "name": "6b533f8c1c78205d113e",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Category"
+              }
+             },
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Product"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "'Books'"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "'Beta'"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    }
+   ]
+  },
+  {
+   "visual": "leg",
+   "action": "include",
+   "note": "Include on two columns selected with Ctrl+click",
+   "points": [
+    {
+     "Sales[Category]": "Gear",
+     "Sales[Product]": "Alpha"
+    },
+    {
+     "Sales[Category]": "Toys",
+     "Sales[Product]": "Gamma"
+    }
+   ],
+   "grouping": [
+    "Sales[Category]",
+    "Sales[Product]"
+   ],
+   "shown": [
+    [
+     "Gear",
+     "Alpha"
+    ],
+    [
+     "Toys",
+     "Gamma"
+    ]
+   ],
+   "cards": [
+    {
+     "name": "6b533f8c1c78205d113e",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Category"
+              }
+             },
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Product"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "'Books'"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "'Beta'"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    },
+    {
+     "name": "315e71425ac54c061ee8",
+     "type": "Include",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "s"
+              }
+             },
+             "Property": "Category"
+            }
+           },
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "s"
+              }
+             },
+             "Property": "Product"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "'Gear'"
+             }
+            },
+            {
+             "Literal": {
+              "Value": "'Alpha'"
+             }
+            }
+           ],
+           [
+            {
+             "Literal": {
+              "Value": "'Toys'"
+             }
+            },
+            {
+             "Literal": {
+              "Value": "'Gamma'"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Include"
+    }
+   ]
+  },
+  {
+   "visual": "leg",
+   "action": "include",
+   "note": "a second Include, of one of the two included",
+   "points": [
+    {
+     "Sales[Category]": "Gear",
+     "Sales[Product]": "Alpha"
+    }
+   ],
+   "grouping": [
+    "Sales[Category]",
+    "Sales[Product]"
+   ],
+   "shown": [
+    [
+     "Gear",
+     "Alpha"
+    ]
+   ],
+   "cards": [
+    {
+     "name": "6b533f8c1c78205d113e",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Category"
+              }
+             },
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Product"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "'Books'"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "'Beta'"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    },
+    {
+     "name": "315e71425ac54c061ee8",
+     "type": "Include",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "s"
+              }
+             },
+             "Property": "Category"
+            }
+           },
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "s"
+              }
+             },
+             "Property": "Product"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "'Gear'"
+             }
+            },
+            {
+             "Literal": {
+              "Value": "'Alpha'"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Include"
+    }
+   ]
+  },
+  {
+   "visual": "tbl",
+   "action": "exclude",
+   "note": "a table row (its value cell)",
+   "points": [
+    {
+     "Sales[Category]": "Gear",
+     "Sales[Product]": "Beta"
+    }
+   ],
+   "grouping": [
+    "Sales[Category]",
+    "Sales[Product]"
+   ],
+   "shown": [
+    [
+     "Books",
+     "Alpha"
+    ],
+    [
+     "Books",
+     "Beta"
+    ],
+    [
+     "Books",
+     "Gamma"
+    ],
+    [
+     "Gear",
+     "Alpha"
+    ],
+    [
+     "Gear",
+     "Gamma"
+    ],
+    [
+     "Toys",
+     "Alpha"
+    ],
+    [
+     "Toys",
+     "Beta"
+    ],
+    [
+     "Toys",
+     "Gamma"
+    ]
+   ],
+   "cards": [
+    {
+     "name": "6a3ed496cd56d7d23908",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Category"
+              }
+             },
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Product"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "'Gear'"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "'Beta'"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    }
+   ]
+  },
+  {
+   "visual": "tbl",
+   "action": "exclude",
+   "note": "a table row, right-clicked on its Category cell",
+   "points": [
+    {
+     "Sales[Category]": "Toys",
+     "Sales[Product]": "Alpha"
+    }
+   ],
+   "grouping": [
+    "Sales[Category]",
+    "Sales[Product]"
+   ],
+   "shown": [
+    [
+     "Books",
+     "Alpha"
+    ],
+    [
+     "Books",
+     "Beta"
+    ],
+    [
+     "Books",
+     "Gamma"
+    ],
+    [
+     "Gear",
+     "Alpha"
+    ],
+    [
+     "Gear",
+     "Gamma"
+    ],
+    [
+     "Toys",
+     "Beta"
+    ],
+    [
+     "Toys",
+     "Gamma"
+    ]
+   ],
+   "cards": [
+    {
+     "name": "6a3ed496cd56d7d23908",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Category"
+              }
+             },
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Product"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "'Gear'"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "'Beta'"
+               }
+              }
+             ],
+             [
+              {
+               "Literal": {
+                "Value": "'Toys'"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "'Alpha'"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    }
+   ]
+  },
+  {
+   "visual": "mtx",
+   "action": "exclude",
+   "note": "a matrix value cell (row and column fields)",
+   "points": [
+    {
+     "Sales[Category]": "Toys",
+     "Sales[Product]": "Gamma"
+    }
+   ],
+   "grouping": [
+    "Sales[Category]",
+    "Sales[Product]"
+   ],
+   "shown": [
+    [
+     "Books",
+     "Alpha"
+    ],
+    [
+     "Books",
+     "Beta"
+    ],
+    [
+     "Books",
+     "Gamma"
+    ],
+    [
+     "Gear",
+     "Alpha"
+    ],
+    [
+     "Gear",
+     "Beta"
+    ],
+    [
+     "Gear",
+     "Gamma"
+    ],
+    [
+     "Toys",
+     "Alpha"
+    ],
+    [
+     "Toys",
+     "Beta"
+    ]
+   ],
+   "cards": [
+    {
+     "name": "4255aaf0518a16d8c555",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Category"
+              }
+             },
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Product"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "'Toys'"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "'Gamma'"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    }
+   ]
+  },
+  {
+   "visual": "mtx",
+   "action": "exclude",
+   "note": "a matrix row header (the row field only)",
+   "points": [
+    {
+     "Sales[Category]": "Gear"
+    }
+   ],
+   "grouping": [
+    "Sales[Category]",
+    "Sales[Product]"
+   ],
+   "shown": [
+    [
+     "Books",
+     "Alpha"
+    ],
+    [
+     "Books",
+     "Beta"
+    ],
+    [
+     "Books",
+     "Gamma"
+    ],
+    [
+     "Toys",
+     "Alpha"
+    ],
+    [
+     "Toys",
+     "Beta"
+    ]
+   ],
+   "cards": [
+    {
+     "name": "4255aaf0518a16d8c555",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "Or": {
+            "Left": {
+             "In": {
+              "Expressions": [
+               {
+                "Column": {
+                 "Expression": {
+                  "SourceRef": {
+                   "Source": "s"
+                  }
+                 },
+                 "Property": "Category"
+                }
+               },
+               {
+                "Column": {
+                 "Expression": {
+                  "SourceRef": {
+                   "Source": "s"
+                  }
+                 },
+                 "Property": "Product"
+                }
+               }
+              ],
+              "Values": [
+               [
+                {
+                 "Literal": {
+                  "Value": "'Toys'"
+                 }
+                },
+                {
+                 "Literal": {
+                  "Value": "'Gamma'"
+                 }
+                }
+               ]
+              ]
+             }
+            },
+            "Right": {
+             "In": {
+              "Expressions": [
+               {
+                "Column": {
+                 "Expression": {
+                  "SourceRef": {
+                   "Source": "s"
+                  }
+                 },
+                 "Property": "Category"
+                }
+               }
+              ],
+              "Values": [
+               [
+                {
+                 "Literal": {
+                  "Value": "'Gear'"
+                 }
+                }
+               ]
+              ]
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    }
+   ]
+  },
+  {
+   "visual": "mtx",
+   "action": "exclude",
+   "note": "a matrix value cell after a row header",
+   "points": [
+    {
+     "Sales[Category]": "Books",
+     "Sales[Product]": "Alpha"
+    }
+   ],
+   "grouping": [
+    "Sales[Category]",
+    "Sales[Product]"
+   ],
+   "shown": [
+    [
+     "Books",
+     "Beta"
+    ],
+    [
+     "Books",
+     "Gamma"
+    ],
+    [
+     "Toys",
+     "Alpha"
+    ],
+    [
+     "Toys",
+     "Beta"
+    ]
+   ],
+   "cards": [
+    {
+     "name": "4255aaf0518a16d8c555",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "Or": {
+            "Left": {
+             "Or": {
+              "Left": {
+               "In": {
+                "Expressions": [
+                 {
+                  "Column": {
+                   "Expression": {
+                    "SourceRef": {
+                     "Source": "s"
+                    }
+                   },
+                   "Property": "Category"
+                  }
+                 },
+                 {
+                  "Column": {
+                   "Expression": {
+                    "SourceRef": {
+                     "Source": "s"
+                    }
+                   },
+                   "Property": "Product"
+                  }
+                 }
+                ],
+                "Values": [
+                 [
+                  {
+                   "Literal": {
+                    "Value": "'Toys'"
+                   }
+                  },
+                  {
+                   "Literal": {
+                    "Value": "'Gamma'"
+                   }
+                  }
+                 ]
+                ]
+               }
+              },
+              "Right": {
+               "In": {
+                "Expressions": [
+                 {
+                  "Column": {
+                   "Expression": {
+                    "SourceRef": {
+                     "Source": "s"
+                    }
+                   },
+                   "Property": "Category"
+                  }
+                 }
+                ],
+                "Values": [
+                 [
+                  {
+                   "Literal": {
+                    "Value": "'Gear'"
+                   }
+                  }
+                 ]
+                ]
+               }
+              }
+             }
+            },
+            "Right": {
+             "In": {
+              "Expressions": [
+               {
+                "Column": {
+                 "Expression": {
+                  "SourceRef": {
+                   "Source": "s"
+                  }
+                 },
+                 "Property": "Category"
+                }
+               },
+               {
+                "Column": {
+                 "Expression": {
+                  "SourceRef": {
+                   "Source": "s"
+                  }
+                 },
+                 "Property": "Product"
+                }
+               }
+              ],
+              "Values": [
+               [
+                {
+                 "Literal": {
+                  "Value": "'Books'"
+                 }
+                },
+                {
+                 "Literal": {
+                  "Value": "'Alpha'"
+                 }
+                }
+               ]
+              ]
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    }
+   ]
+  },
+  {
+   "visual": "mtx",
+   "action": "exclude",
+   "note": "a third matrix value cell",
+   "points": [
+    {
+     "Sales[Category]": "Books",
+     "Sales[Product]": "Beta"
+    }
+   ],
+   "grouping": [
+    "Sales[Category]",
+    "Sales[Product]"
+   ],
+   "shown": [
+    [
+     "Books",
+     "Gamma"
+    ],
+    [
+     "Toys",
+     "Alpha"
+    ],
+    [
+     "Toys",
+     "Beta"
+    ]
+   ],
+   "cards": [
+    {
+     "name": "4255aaf0518a16d8c555",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "Or": {
+            "Left": {
+             "Or": {
+              "Left": {
+               "Or": {
+                "Left": {
+                 "In": {
+                  "Expressions": [
+                   {
+                    "Column": {
+                     "Expression": {
+                      "SourceRef": {
+                       "Source": "s"
+                      }
+                     },
+                     "Property": "Category"
+                    }
+                   },
+                   {
+                    "Column": {
+                     "Expression": {
+                      "SourceRef": {
+                       "Source": "s"
+                      }
+                     },
+                     "Property": "Product"
+                    }
+                   }
+                  ],
+                  "Values": [
+                   [
+                    {
+                     "Literal": {
+                      "Value": "'Toys'"
+                     }
+                    },
+                    {
+                     "Literal": {
+                      "Value": "'Gamma'"
+                     }
+                    }
+                   ]
+                  ]
+                 }
+                },
+                "Right": {
+                 "In": {
+                  "Expressions": [
+                   {
+                    "Column": {
+                     "Expression": {
+                      "SourceRef": {
+                       "Source": "s"
+                      }
+                     },
+                     "Property": "Category"
+                    }
+                   }
+                  ],
+                  "Values": [
+                   [
+                    {
+                     "Literal": {
+                      "Value": "'Gear'"
+                     }
+                    }
+                   ]
+                  ]
+                 }
+                }
+               }
+              },
+              "Right": {
+               "In": {
+                "Expressions": [
+                 {
+                  "Column": {
+                   "Expression": {
+                    "SourceRef": {
+                     "Source": "s"
+                    }
+                   },
+                   "Property": "Category"
+                  }
+                 },
+                 {
+                  "Column": {
+                   "Expression": {
+                    "SourceRef": {
+                     "Source": "s"
+                    }
+                   },
+                   "Property": "Product"
+                  }
+                 }
+                ],
+                "Values": [
+                 [
+                  {
+                   "Literal": {
+                    "Value": "'Books'"
+                   }
+                  },
+                  {
+                   "Literal": {
+                    "Value": "'Alpha'"
+                   }
+                  }
+                 ]
+                ]
+               }
+              }
+             }
+            },
+            "Right": {
+             "In": {
+              "Expressions": [
+               {
+                "Column": {
+                 "Expression": {
+                  "SourceRef": {
+                   "Source": "s"
+                  }
+                 },
+                 "Property": "Category"
+                }
+               },
+               {
+                "Column": {
+                 "Expression": {
+                  "SourceRef": {
+                   "Source": "s"
+                  }
+                 },
+                 "Property": "Product"
+                }
+               }
+              ],
+              "Values": [
+               [
+                {
+                 "Literal": {
+                  "Value": "'Books'"
+                 }
+                },
+                {
+                 "Literal": {
+                  "Value": "'Beta'"
+                 }
+                }
+               ]
+              ]
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    }
+   ]
+  },
+  {
+   "visual": "mtx",
+   "action": "include",
+   "note": "Include on two matrix cells selected with Ctrl+click",
+   "points": [
+    {
+     "Sales[Category]": "Toys",
+     "Sales[Product]": "Alpha"
+    },
+    {
+     "Sales[Category]": "Books",
+     "Sales[Product]": "Gamma"
+    }
+   ],
+   "grouping": [
+    "Sales[Category]",
+    "Sales[Product]"
+   ],
+   "shown": [
+    [
+     "Books",
+     "Gamma"
+    ],
+    [
+     "Toys",
+     "Alpha"
+    ]
+   ],
+   "cards": [
+    {
+     "name": "4255aaf0518a16d8c555",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "Or": {
+            "Left": {
+             "Or": {
+              "Left": {
+               "Or": {
+                "Left": {
+                 "In": {
+                  "Expressions": [
+                   {
+                    "Column": {
+                     "Expression": {
+                      "SourceRef": {
+                       "Source": "s"
+                      }
+                     },
+                     "Property": "Category"
+                    }
+                   },
+                   {
+                    "Column": {
+                     "Expression": {
+                      "SourceRef": {
+                       "Source": "s"
+                      }
+                     },
+                     "Property": "Product"
+                    }
+                   }
+                  ],
+                  "Values": [
+                   [
+                    {
+                     "Literal": {
+                      "Value": "'Toys'"
+                     }
+                    },
+                    {
+                     "Literal": {
+                      "Value": "'Gamma'"
+                     }
+                    }
+                   ]
+                  ]
+                 }
+                },
+                "Right": {
+                 "In": {
+                  "Expressions": [
+                   {
+                    "Column": {
+                     "Expression": {
+                      "SourceRef": {
+                       "Source": "s"
+                      }
+                     },
+                     "Property": "Category"
+                    }
+                   }
+                  ],
+                  "Values": [
+                   [
+                    {
+                     "Literal": {
+                      "Value": "'Gear'"
+                     }
+                    }
+                   ]
+                  ]
+                 }
+                }
+               }
+              },
+              "Right": {
+               "In": {
+                "Expressions": [
+                 {
+                  "Column": {
+                   "Expression": {
+                    "SourceRef": {
+                     "Source": "s"
+                    }
+                   },
+                   "Property": "Category"
+                  }
+                 },
+                 {
+                  "Column": {
+                   "Expression": {
+                    "SourceRef": {
+                     "Source": "s"
+                    }
+                   },
+                   "Property": "Product"
+                  }
+                 }
+                ],
+                "Values": [
+                 [
+                  {
+                   "Literal": {
+                    "Value": "'Books'"
+                   }
+                  },
+                  {
+                   "Literal": {
+                    "Value": "'Alpha'"
+                   }
+                  }
+                 ]
+                ]
+               }
+              }
+             }
+            },
+            "Right": {
+             "In": {
+              "Expressions": [
+               {
+                "Column": {
+                 "Expression": {
+                  "SourceRef": {
+                   "Source": "s"
+                  }
+                 },
+                 "Property": "Category"
+                }
+               },
+               {
+                "Column": {
+                 "Expression": {
+                  "SourceRef": {
+                   "Source": "s"
+                  }
+                 },
+                 "Property": "Product"
+                }
+               }
+              ],
+              "Values": [
+               [
+                {
+                 "Literal": {
+                  "Value": "'Books'"
+                 }
+                },
+                {
+                 "Literal": {
+                  "Value": "'Beta'"
+                 }
+                }
+               ]
+              ]
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    },
+    {
+     "name": "1ebf20feda10e07e31bd",
+     "type": "Include",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "s"
+              }
+             },
+             "Property": "Category"
+            }
+           },
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "s"
+              }
+             },
+             "Property": "Product"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "'Toys'"
+             }
+            },
+            {
+             "Literal": {
+              "Value": "'Alpha'"
+             }
+            }
+           ],
+           [
+            {
+             "Literal": {
+              "Value": "'Books'"
+             }
+            },
+            {
+             "Literal": {
+              "Value": "'Gamma'"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Include"
+    }
+   ]
+  },
+  {
+   "visual": "mtx",
+   "action": "exclude",
+   "note": "Exclude after an Include",
+   "points": [
+    {
+     "Sales[Category]": "Toys",
+     "Sales[Product]": "Alpha"
+    }
+   ],
+   "grouping": [
+    "Sales[Category]",
+    "Sales[Product]"
+   ],
+   "shown": [
+    [
+     "Books",
+     "Gamma"
+    ]
+   ],
+   "cards": [
+    {
+     "name": "4255aaf0518a16d8c555",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "Or": {
+            "Left": {
+             "Or": {
+              "Left": {
+               "Or": {
+                "Left": {
+                 "Or": {
+                  "Left": {
+                   "In": {
+                    "Expressions": [
+                     {
+                      "Column": {
+                       "Expression": {
+                        "SourceRef": {
+                         "Source": "s"
+                        }
+                       },
+                       "Property": "Category"
+                      }
+                     },
+                     {
+                      "Column": {
+                       "Expression": {
+                        "SourceRef": {
+                         "Source": "s"
+                        }
+                       },
+                       "Property": "Product"
+                      }
+                     }
+                    ],
+                    "Values": [
+                     [
+                      {
+                       "Literal": {
+                        "Value": "'Toys'"
+                       }
+                      },
+                      {
+                       "Literal": {
+                        "Value": "'Gamma'"
+                       }
+                      }
+                     ]
+                    ]
+                   }
+                  },
+                  "Right": {
+                   "In": {
+                    "Expressions": [
+                     {
+                      "Column": {
+                       "Expression": {
+                        "SourceRef": {
+                         "Source": "s"
+                        }
+                       },
+                       "Property": "Category"
+                      }
+                     }
+                    ],
+                    "Values": [
+                     [
+                      {
+                       "Literal": {
+                        "Value": "'Gear'"
+                       }
+                      }
+                     ]
+                    ]
+                   }
+                  }
+                 }
+                },
+                "Right": {
+                 "In": {
+                  "Expressions": [
+                   {
+                    "Column": {
+                     "Expression": {
+                      "SourceRef": {
+                       "Source": "s"
+                      }
+                     },
+                     "Property": "Category"
+                    }
+                   },
+                   {
+                    "Column": {
+                     "Expression": {
+                      "SourceRef": {
+                       "Source": "s"
+                      }
+                     },
+                     "Property": "Product"
+                    }
+                   }
+                  ],
+                  "Values": [
+                   [
+                    {
+                     "Literal": {
+                      "Value": "'Books'"
+                     }
+                    },
+                    {
+                     "Literal": {
+                      "Value": "'Alpha'"
+                     }
+                    }
+                   ]
+                  ]
+                 }
+                }
+               }
+              },
+              "Right": {
+               "In": {
+                "Expressions": [
+                 {
+                  "Column": {
+                   "Expression": {
+                    "SourceRef": {
+                     "Source": "s"
+                    }
+                   },
+                   "Property": "Category"
+                  }
+                 },
+                 {
+                  "Column": {
+                   "Expression": {
+                    "SourceRef": {
+                     "Source": "s"
+                    }
+                   },
+                   "Property": "Product"
+                  }
+                 }
+                ],
+                "Values": [
+                 [
+                  {
+                   "Literal": {
+                    "Value": "'Books'"
+                   }
+                  },
+                  {
+                   "Literal": {
+                    "Value": "'Beta'"
+                   }
+                  }
+                 ]
+                ]
+               }
+              }
+             }
+            },
+            "Right": {
+             "In": {
+              "Expressions": [
+               {
+                "Column": {
+                 "Expression": {
+                  "SourceRef": {
+                   "Source": "s"
+                  }
+                 },
+                 "Property": "Category"
+                }
+               },
+               {
+                "Column": {
+                 "Expression": {
+                  "SourceRef": {
+                   "Source": "s"
+                  }
+                 },
+                 "Property": "Product"
+                }
+               }
+              ],
+              "Values": [
+               [
+                {
+                 "Literal": {
+                  "Value": "'Toys'"
+                 }
+                },
+                {
+                 "Literal": {
+                  "Value": "'Alpha'"
+                 }
+                }
+               ]
+              ]
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    },
+    {
+     "name": "1ebf20feda10e07e31bd",
+     "type": "Include",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "In": {
+          "Expressions": [
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "s"
+              }
+             },
+             "Property": "Category"
+            }
+           },
+           {
+            "Column": {
+             "Expression": {
+              "SourceRef": {
+               "Source": "s"
+              }
+             },
+             "Property": "Product"
+            }
+           }
+          ],
+          "Values": [
+           [
+            {
+             "Literal": {
+              "Value": "'Toys'"
+             }
+            },
+            {
+             "Literal": {
+              "Value": "'Alpha'"
+             }
+            }
+           ],
+           [
+            {
+             "Literal": {
+              "Value": "'Books'"
+             }
+            },
+            {
+             "Literal": {
+              "Value": "'Gamma'"
+             }
+            }
+           ]
+          ]
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Include"
+    }
+   ]
+  },
+  {
+   "visual": "tbl",
+   "action": "exclude",
+   "note": "Exclude on two table rows selected with Ctrl+click",
+   "points": [
+    {
+     "Sales[Category]": "Books",
+     "Sales[Product]": "Alpha"
+    },
+    {
+     "Sales[Category]": "Gear",
+     "Sales[Product]": "Gamma"
+    }
+   ],
+   "grouping": [
+    "Sales[Category]",
+    "Sales[Product]"
+   ],
+   "shown": [
+    [
+     "Books",
+     "Beta"
+    ],
+    [
+     "Books",
+     "Gamma"
+    ],
+    [
+     "Gear",
+     "Alpha"
+    ],
+    [
+     "Toys",
+     "Beta"
+    ],
+    [
+     "Toys",
+     "Gamma"
+    ]
+   ],
+   "cards": [
+    {
+     "name": "6a3ed496cd56d7d23908",
+     "type": "Exclude",
+     "filter": {
+      "Version": 2,
+      "From": [
+       {
+        "Name": "s",
+        "Entity": "Sales",
+        "Type": 0
+       }
+      ],
+      "Where": [
+       {
+        "Condition": {
+         "Not": {
+          "Expression": {
+           "In": {
+            "Expressions": [
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Category"
+              }
+             },
+             {
+              "Column": {
+               "Expression": {
+                "SourceRef": {
+                 "Source": "s"
+                }
+               },
+               "Property": "Product"
+              }
+             }
+            ],
+            "Values": [
+             [
+              {
+               "Literal": {
+                "Value": "'Gear'"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "'Beta'"
+               }
+              }
+             ],
+             [
+              {
+               "Literal": {
+                "Value": "'Toys'"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "'Alpha'"
+               }
+              }
+             ],
+             [
+              {
+               "Literal": {
+                "Value": "'Books'"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "'Alpha'"
+               }
+              }
+             ],
+             [
+              {
+               "Literal": {
+                "Value": "'Gear'"
+               }
+              },
+              {
+               "Literal": {
+                "Value": "'Gamma'"
+               }
+              }
+             ]
+            ]
+           }
+          }
+         }
+        }
+       }
+      ]
+     },
+     "howCreated": "Exclude"
+    }
+   ]
+  }
+ ]
+}

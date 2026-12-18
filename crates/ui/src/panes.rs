@@ -4,8 +4,11 @@
 //!   with their columns, measures (the calculator glyph), hierarchies and levels, grouped by
 //!   display folder. Every field can be dragged; its box, with a visual selected, adds it to the
 //!   visual's default role (or removes it); its right-click menu has New measure, Rename,
-//!   Delete from model and Hide / Unhide, a table's also New column, Mark as date table and (not
-//!   on a calculated table) Incremental refresh.
+//!   Delete from model and Hide / Unhide, Add to filters and (a column) Add to drillthrough, a
+//!   table's also New column, Mark as date table, Unhide all, Expand all, Collapse all and (not
+//!   on a calculated table) Incremental refresh and Edit query; a display folder's Rename (a
+//!   name field in the tree), Delete folder and Unhide all, one `column.set`, `measure.set` or
+//!   `hierarchy.set` per object inside.
 //! - **Build** (Desktop's Visualizations pane) for the visual selected on the canvas, with
 //!   Desktop's two sub-tabs at its top: **Build visual**, its type (a picker over the snapshot's
 //!   `report.visual_types`) and one well per data role of the type (the snapshot's `roles`), each
@@ -81,6 +84,12 @@ pub const COMMANDS: &[&str] = &[
     "table.remove",
     "column.remove",
     "measure.remove",
+    // the Data pane's Add to filters, Add to drillthrough and a table's Edit query (G166)
+    "visual.filter",
+    "page.filter",
+    "report.filter",
+    "page.set_type",
+    "query.list",
 ];
 
 /// The panes' view state (pure UI: never sent anywhere).
@@ -94,8 +103,20 @@ pub struct PanesUi {
     pub open: BTreeSet<String>,
     /// A well's field being renamed.
     pub renaming: Option<Rename>,
+    /// The Data pane's display folder being renamed (its name field in the tree).
+    pub folder_edit: Option<FolderEdit>,
     /// The Build pane's sub-tab and its Format visual tab (`crate::format_pane`).
     pub format: crate::format_pane::FormatUi,
+}
+
+/// A display folder of the Data pane being renamed: its table, its path (`\`-separated), the
+/// name field's text, and whether the field takes the focus (once, when it opens).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FolderEdit {
+    pub table: String,
+    pub path: String,
+    pub text: String,
+    pub focus: bool,
 }
 
 /// A model field the Data pane drags or checks.
@@ -858,15 +879,20 @@ impl Node {
     }
 }
 
-/// Puts `node` under display folder `folder` (`\`-separated levels) of `nodes`.
-fn place(nodes: &mut Vec<Node>, folder: Option<&str>, node: Node) {
-    let parts: Vec<&str> = folder
+/// The levels of display folder `folder` (`\` or `/` separated), as the tree nests them.
+fn folder_parts(folder: Option<&str>) -> Vec<&str> {
+    folder
         .unwrap_or("")
         .split(['\\', '/'])
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .take(8)
-        .collect();
+        .collect()
+}
+
+/// Puts `node` under display folder `folder` (`\`-separated levels) of `nodes`.
+fn place(nodes: &mut Vec<Node>, folder: Option<&str>, node: Node) {
+    let parts = folder_parts(folder);
     let mut at = nodes;
     for p in parts {
         let i = match at.iter().position(|n| matches!(n, Node::Folder(f, _) if f == p)) {
@@ -992,12 +1018,98 @@ struct DataCx {
     bind: Result<(), String>,
     query: String,
     lang: Lang,
+    /// The page shown (a field's Add to filters and Add to drillthrough).
+    page: Option<String>,
+    /// The pages a column can be added to as a drillthrough field ([`drill_pages`]).
+    drill: Vec<DrillPage>,
+}
+
+/// A page a field's Add to drillthrough offers.
+#[derive(Debug, Clone, PartialEq)]
+struct DrillPage {
+    name: String,
+    label: String,
+    /// The page shown (it becomes a drillthrough page if it is not one).
+    current: bool,
+    /// Its drillthrough fields, as `page.set_type` takes them.
+    fields: Vec<String>,
+}
+
+/// Most pages Add to drillthrough lists.
+const MAX_DRILL_PAGES: usize = 50;
+
+/// The pages Add to drillthrough offers, from snapshot `snap`: the page shown `page` first
+/// (unless it is a tooltip page), then the other drillthrough pages.
+fn drill_pages(snap: &Value, page: Option<&str>) -> Vec<DrillPage> {
+    let mut out: Vec<DrillPage> = Vec::new();
+    for p in arr(snap.pointer("/report/pages")).iter().take(1000) {
+        let Some(name) = s(p, "name") else { continue };
+        let kind = p.get("page_type").and_then(Value::as_str).unwrap_or("report");
+        let current = page == Some(name.as_str());
+        if !(kind == "drillthrough" || (current && kind != "tooltip")) {
+            continue;
+        }
+        let fields = arr(p.get("filters"))
+            .iter()
+            .filter(|c| c.get("how_created").and_then(Value::as_str) == Some("Drillthrough"))
+            .filter_map(|c| s(c, "field"))
+            .collect();
+        let label = s(p, "display_name")
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| name.clone());
+        let d = DrillPage {
+            name,
+            label,
+            current,
+            fields,
+        };
+        if current {
+            out.insert(0, d);
+        } else if out.len() < MAX_DRILL_PAGES {
+            out.push(d);
+        }
+    }
+    out
 }
 
 /// What a row asks for after the frame (the app is borrowed while drawing).
 enum Act {
     Toggle(Field),
     Menu(&'static str, Value),
+    /// Expand every table, folder and hierarchy of the pane (`true`), or collapse them all.
+    ExpandAll(bool),
+    /// Properties (`object_menus.rs`): the Model view's Properties pane on the object.
+    Extra(crate::object_menus::Extra),
+    /// A display folder's Rename: its name field in the tree (table, path).
+    RenameFolder(String, String),
+}
+
+/// The keys of every folder and hierarchy of tree `nodes` (depth `depth`) of table `table`, as
+/// [`nodes_ui`] names them.
+fn tree_keys(nodes: &[Node], depth: usize, table: &str, out: &mut BTreeSet<String>) {
+    for n in nodes {
+        match n {
+            Node::Folder(name, kids) => {
+                out.insert(format!("f:{table}/{depth}/{name}"));
+                tree_keys(kids, depth + 1, table, out);
+            }
+            Node::Hierarchy { name, .. } => {
+                out.insert(format!("h:{table}/{name}"));
+            }
+            Node::Field(..) => {}
+        }
+    }
+}
+
+/// The keys that open every table, folder and hierarchy of snapshot `snap`'s Data pane.
+fn all_keys(snap: &Value, show_hidden: bool) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for tv in arr(snap.pointer("/model/tables")).iter().take(MAX_ITEMS) {
+        let table = s(tv, "name").unwrap_or_default();
+        out.insert(format!("t:{table}"));
+        tree_keys(&table_tree(tv, show_hidden), 1, &table, &mut out);
+    }
+    out
 }
 
 fn data_pane(app: &mut App, ui: &mut Ui) {
@@ -1051,17 +1163,21 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
         );
         return;
     }
+    let page = app.page_names().get(app.active_page()).map(|p| p.0.clone());
     let cx = DataCx {
         sel: selected(app),
         bind: ribbon::state(app, "visual.bind"),
         query: app.panes.search.trim().to_lowercase(),
         lang: l,
+        drill: drill_pages(&snap, page.as_deref()),
+        page,
     };
     let menu_states: Vec<(&'static str, Result<(), String>)> =
         COMMANDS.iter().map(|id| (*id, ribbon::state(app, id))).collect();
     let mut acts: Vec<Act> = Vec::new();
     let show_hidden = app.panes.show_hidden;
     let open = &mut app.panes.open;
+    let folder_edit = &mut app.panes.folder_edit;
     // tables left out because they are hidden or show no field (as in Desktop's Data pane)
     let mut left_out = 0usize;
     let mut reveal = false;
@@ -1105,9 +1221,19 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
                         calculated,
                     };
                     table_menu(ui, &table, kind, &menu_states, cx.lang, &mut acts);
+                    table_more(ui, tv, calculated, &menu_states, cx.lang, &mut acts);
+                    let sel = crate::model_view::Sel::Table(table.clone());
+                    if let Some(x) = crate::object_menus::properties_item(ui, sel, cx.lang) {
+                        acts.push(Act::Extra(x));
+                    }
                 });
                 if expanded {
-                    nodes_ui(ui, &tree, 1, &table, &cx, open, &menu_states, &mut acts);
+                    let tree_cx = TreeCx {
+                        tv,
+                        cx: &cx,
+                        states: &menu_states,
+                    };
+                    nodes_ui(ui, &tree, 1, "", &tree_cx, open, folder_edit, &mut acts);
                 }
             }
             if left_out > 0 && cx.query.is_empty() {
@@ -1128,6 +1254,18 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
         match a {
             Act::Toggle(f) => toggle_field(app, &f),
             Act::Menu(id, params) => menu_act(app, id, params),
+            Act::ExpandAll(true) => app.panes.open = all_keys(&snap, app.panes.show_hidden),
+            Act::ExpandAll(false) => app.panes.open.clear(),
+            Act::Extra(x) => crate::object_menus::run_extra(app, x),
+            Act::RenameFolder(table, path) => {
+                let text = path.rsplit('\\').next().unwrap_or_default().to_string();
+                app.panes.folder_edit = Some(FolderEdit {
+                    table,
+                    path,
+                    text,
+                    focus: true,
+                });
+            }
         }
     }
 }
@@ -1194,17 +1332,27 @@ fn tree_row(
     resp
 }
 
+/// What a table's tree rows read: the snapshot table, the pane's state and the menus' states.
+struct TreeCx<'a> {
+    tv: &'a Value,
+    cx: &'a DataCx,
+    states: &'a [(&'static str, Result<(), String>)],
+}
+
 #[allow(clippy::too_many_arguments)]
 fn nodes_ui(
     ui: &mut Ui,
     nodes: &[Node],
     depth: usize,
-    table: &str,
-    cx: &DataCx,
+    parent: &str,
+    tcx: &TreeCx<'_>,
     open: &mut BTreeSet<String>,
-    states: &[(&'static str, Result<(), String>)],
+    edit: &mut Option<FolderEdit>,
     acts: &mut Vec<Act>,
 ) {
+    let (cx, states) = (tcx.cx, tcx.states);
+    let table_name = s(tcx.tv, "name").unwrap_or_default();
+    let table = table_name.as_str();
     let q = cx.query.as_str();
     for n in nodes {
         if !q.is_empty() && !n.matches(q) {
@@ -1212,14 +1360,25 @@ fn nodes_ui(
         }
         match n {
             Node::Folder(name, kids) => {
+                let path = if parent.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{parent}\\{name}")
+                };
                 let key = format!("f:{table}/{depth}/{name}");
                 let expanded = open.contains(&key) || !q.is_empty();
-                let r = tree_row(ui, depth, Icon::Folder, name, expanded, false, false, false);
-                if r.clicked() || keyboard::tree_toggle(ui, &r, expanded) {
-                    toggle(open, &key);
+                let renaming = edit.as_ref().is_some_and(|x| x.table == table && x.path == path);
+                if renaming {
+                    folder_field(ui, depth, tcx, edit, acts);
+                } else {
+                    let r = tree_row(ui, depth, Icon::Folder, name, expanded, false, false, false);
+                    if r.clicked() || keyboard::tree_toggle(ui, &r, expanded) {
+                        toggle(open, &key);
+                    }
+                    crate::keyboard::context_menu(&r, |ui| folder_menu(ui, tcx, &path, acts));
                 }
                 if expanded {
-                    nodes_ui(ui, kids, depth + 1, table, cx, open, states, acts);
+                    nodes_ui(ui, kids, depth + 1, &path, tcx, open, edit, acts);
                 }
             }
             Node::Field(f, hidden) => field_row(ui, depth, f, *hidden, cx, states, acts),
@@ -1271,6 +1430,174 @@ fn nodes_ui(
                 }
             }
         }
+    }
+}
+
+/// The commands that change the display folder of every column, measure and hierarchy of
+/// snapshot table `tv` inside folder `path` (its subfolders too): `to` gives an object's new
+/// folder from the levels after `path`'s. One `column.set`, `measure.set` or `hierarchy.set`
+/// each (an empty folder: none, the table's root).
+fn refolder(tv: &Value, path: &str, to: impl Fn(&[&str]) -> String) -> Vec<(&'static str, Value)> {
+    let table = s(tv, "name").unwrap_or_default();
+    let want = folder_parts(Some(path));
+    let mut out = Vec::new();
+    for (key, id) in [
+        ("columns", "column.set"),
+        ("measures", "measure.set"),
+        ("hierarchy_levels", "hierarchy.set"),
+    ] {
+        for o in arr(tv.get(key)).iter().take(MAX_ITEMS) {
+            let Some(name) = s(o, "name") else { continue };
+            let parts = folder_parts(o.get("display_folder").and_then(Value::as_str));
+            if want.is_empty() || !parts.starts_with(&want) {
+                continue;
+            }
+            let rest = parts.get(want.len()..).unwrap_or_default();
+            let folder = to(rest);
+            let folder = if folder.is_empty() {
+                Value::Null
+            } else {
+                json!(folder)
+            };
+            out.push((
+                id,
+                json!({"table": table, "name": name, "display_folder": folder}),
+            ));
+        }
+    }
+    out
+}
+
+/// The hidden columns, measures and hierarchies inside display folder `path` of snapshot
+/// table `tv`, unhidden (`hidden: false`, one command each).
+fn unhide_folder(tv: &Value, path: &str) -> Vec<(&'static str, Value)> {
+    let table = s(tv, "name").unwrap_or_default();
+    let want = folder_parts(Some(path));
+    let mut out = Vec::new();
+    for (key, id) in [
+        ("columns", "column.set"),
+        ("measures", "measure.set"),
+        ("hierarchy_levels", "hierarchy.set"),
+    ] {
+        for o in arr(tv.get(key)).iter().take(MAX_ITEMS) {
+            let Some(name) = s(o, "name") else { continue };
+            let inside = folder_parts(o.get("display_folder").and_then(Value::as_str)).starts_with(&want);
+            if inside && !want.is_empty() && o.get("hidden").and_then(Value::as_bool) == Some(true) {
+                out.push((id, json!({"table": table, "name": name, "hidden": false})));
+            }
+        }
+    }
+    out
+}
+
+/// The state of a menu item that sends `calls` (the first refused command's reason).
+fn calls_state(
+    calls: &[(&'static str, Value)],
+    states: &[(&'static str, Result<(), String>)],
+) -> Result<(), String> {
+    calls
+        .iter()
+        .map(|(id, _)| {
+            states
+                .iter()
+                .find(|(x, _)| x == id)
+                .map_or_else(|| Err("not available".to_string()), |(_, s)| s.clone())
+        })
+        .find(Result::is_err)
+        .unwrap_or(Ok(()))
+}
+
+/// A display folder's menu (G166): Rename (a name field in the tree), Delete (its objects and
+/// subfolders move up to where it was, none deleted) and Unhide all (its hidden objects), each
+/// one `column.set`, `measure.set` or `hierarchy.set` per object.
+fn folder_menu(ui: &mut Ui, tcx: &TreeCx<'_>, path: &str, acts: &mut Vec<Act>) {
+    let l = tcx.cx.lang;
+    let table = s(tcx.tv, "name").unwrap_or_default();
+    let parent: Vec<&str> = folder_parts(Some(path))
+        .split_last()
+        .map(|(_, p)| p.to_vec())
+        .unwrap_or_default();
+    let moved = refolder(tcx.tv, path, |rest| {
+        parent.iter().chain(rest).copied().collect::<Vec<_>>().join("\\")
+    });
+    let st = calls_state(&moved, tcx.states);
+    if crate::menus::item(ui, l.t("Rename", "Renommer"), &st, l) {
+        acts.push(Act::RenameFolder(table, path.to_string()));
+        ui.close();
+    }
+    if crate::menus::item(ui, l.t("Delete folder", "Supprimer le dossier"), &st, l) {
+        acts.extend(moved.into_iter().map(|(id, p)| Act::Menu(id, p)));
+        ui.close();
+    }
+    let unhide = unhide_folder(tcx.tv, path);
+    let st = if unhide.is_empty() {
+        Err(l
+            .t("nothing in it is hidden.", "rien n'y est masqué.")
+            .to_string())
+    } else {
+        calls_state(&unhide, tcx.states)
+    };
+    if crate::menus::item(ui, l.t("Unhide all", "Tout afficher"), &st, l) {
+        acts.extend(unhide.into_iter().map(|(id, p)| Act::Menu(id, p)));
+        ui.close();
+    }
+}
+
+/// The name field of a display folder being renamed, in its row: Enter renames it (its objects
+/// move to the new folder, one command each), Escape cancels.
+fn folder_field(
+    ui: &mut Ui,
+    depth: usize,
+    tcx: &TreeCx<'_>,
+    edit: &mut Option<FolderEdit>,
+    acts: &mut Vec<Act>,
+) {
+    let l = tcx.cx.lang;
+    let Some(fe) = edit.as_mut() else { return };
+    let mut done = None;
+    ui.horizontal(|ui| {
+        ui.add_space(depth as f32 * INDENT + 16.0);
+        let name = l.t("Folder name", "Nom du dossier");
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut fe.text)
+                .char_limit(256)
+                .desired_width((ui.available_width() - 8.0).max(60.0)),
+        );
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
+        if std::mem::take(&mut fe.focus) {
+            r.request_focus();
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            done = Some(false);
+        } else if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            done = Some(true);
+        } else if r.lost_focus() {
+            // the focus moved elsewhere: nothing renamed
+            done = Some(false);
+        }
+    });
+    let Some(ok) = done else { return };
+    let new = fe.text.trim().replace(['\\', '/'], " ");
+    let path = fe.path.clone();
+    *edit = None;
+    if !ok || new.is_empty() {
+        return;
+    }
+    let parent: Vec<&str> = folder_parts(Some(&path))
+        .split_last()
+        .map(|(_, p)| p.to_vec())
+        .unwrap_or_default();
+    let renamed = refolder(tcx.tv, &path, |rest| {
+        parent
+            .iter()
+            .copied()
+            .chain(std::iter::once(new.as_str()))
+            .chain(rest.iter().copied())
+            .collect::<Vec<_>>()
+            .join("\\")
+    });
+    if calls_state(&renamed, tcx.states).is_ok() {
+        acts.extend(renamed.into_iter().map(|(id, p)| Act::Menu(id, p)));
     }
 }
 
@@ -1425,6 +1752,17 @@ fn field_row(
                 ],
             );
         }
+        add_to_menus(ui, f, cx, states, acts);
+        ui.separator();
+        let (table, name) = (f.table.clone(), f.name.clone());
+        let sel = if f.measure {
+            crate::model_view::Sel::Measure { table, name }
+        } else {
+            crate::model_view::Sel::Column { table, name }
+        };
+        if let Some(x) = crate::object_menus::properties_item(ui, sel, cx.lang) {
+            acts.push(Act::Extra(x));
+        }
     });
 }
 
@@ -1528,6 +1866,175 @@ fn table_menu(
     );
 }
 
+/// The hidden columns' and measures' unhide commands of snapshot table `tv` (`column.set`,
+/// `measure.set` with `hidden: false`).
+pub(crate) fn unhide_all(tv: &Value) -> Vec<(&'static str, Value)> {
+    let table = s(tv, "name").unwrap_or_default();
+    let hidden = |v: &&Value| v.get("hidden").and_then(Value::as_bool) == Some(true);
+    let mut out = Vec::new();
+    for c in arr(tv.get("columns")).iter().take(MAX_ITEMS).filter(hidden) {
+        if let Some(name) = s(c, "name") {
+            out.push((
+                "column.set",
+                json!({"table": table, "name": name, "hidden": false}),
+            ));
+        }
+    }
+    for m in arr(tv.get("measures")).iter().take(MAX_ITEMS).filter(hidden) {
+        if let Some(name) = s(m, "name") {
+            out.push((
+                "measure.set",
+                json!({"table": table, "name": name, "hidden": false}),
+            ));
+        }
+    }
+    out
+}
+
+/// A table's menu, after [`table_menu`] (G166): Edit query (the Power Query editor on the
+/// table's query; not on a calculated table), Unhide all (its hidden columns and measures, one
+/// command each), and the pane's Expand all and Collapse all (view state).
+fn table_more(
+    ui: &mut Ui,
+    tv: &Value,
+    calculated: bool,
+    states: &[(&'static str, Result<(), String>)],
+    l: Lang,
+    acts: &mut Vec<Act>,
+) {
+    let table = s(tv, "name").unwrap_or_default();
+    if !calculated {
+        menu_rows(
+            ui,
+            l,
+            states,
+            acts,
+            &[(
+                "query.list",
+                json!({"query": table}),
+                Some(l.t("Edit query", "Modifier la requête")),
+            )],
+        );
+    }
+    let unhide = unhide_all(tv);
+    if !unhide.is_empty() {
+        let state = |id: &str| {
+            states
+                .iter()
+                .find(|(x, _)| *x == id)
+                .map_or_else(|| Err("not available".to_string()), |(_, s)| s.clone())
+        };
+        let st = unhide
+            .iter()
+            .map(|(id, _)| state(id))
+            .find(Result::is_err)
+            .unwrap_or(Ok(()));
+        if crate::menus::item(ui, l.t("Unhide all", "Tout afficher"), &st, l) {
+            acts.extend(unhide.into_iter().map(|(id, p)| Act::Menu(id, p)));
+            ui.close();
+        }
+    }
+    ui.separator();
+    if ui.button(l.t("Expand all", "Tout développer")).clicked() {
+        acts.push(Act::ExpandAll(true));
+        ui.close();
+    }
+    if ui.button(l.t("Collapse all", "Tout réduire")).clicked() {
+        acts.push(Act::ExpandAll(false));
+        ui.close();
+    }
+}
+
+/// A column's or measure's Add to filters and Add to drillthrough (G166): an empty filter card
+/// on the field, on the selected visual (`visual.filter`), the page shown (`page.filter`) or
+/// every page (`report.filter`), pages and all pages for a column only, as the commands take
+/// them; a column added to a page's drillthrough fields (`page.set_type` with the page's list
+/// and the column), the page shown first (it becomes a drillthrough page), then the other
+/// drillthrough pages.
+fn add_to_menus(
+    ui: &mut Ui,
+    f: &Field,
+    cx: &DataCx,
+    states: &[(&'static str, Result<(), String>)],
+    acts: &mut Vec<Act>,
+) {
+    let l = cx.lang;
+    let state = |id: &str| {
+        states
+            .iter()
+            .find(|(x, _)| *x == id)
+            .map_or_else(|| Err("not available".to_string()), |(_, s)| s.clone())
+    };
+    ui.separator();
+    ui.menu_button(l.t("Add to filters", "Ajouter aux filtres"), |ui| {
+        ui.set_min_width(170.0);
+        let st = match &cx.sel {
+            Some(_) => state("visual.filter"),
+            None => Err(l
+                .t("select a visual first.", "sélectionnez d'abord un visuel.")
+                .to_string()),
+        };
+        if crate::menus::item(ui, l.t("This visual", "Ce visuel"), &st, l)
+            && let Some((sel, _)) = &cx.sel
+        {
+            acts.push(Act::Menu(
+                "visual.filter",
+                json!({"page": sel.page, "visual": sel.visual, "field": f.text}),
+            ));
+            ui.close();
+        }
+        if !f.measure {
+            if let Some(page) = &cx.page
+                && crate::menus::item(ui, l.t("This page", "Cette page"), &state("page.filter"), l)
+            {
+                acts.push(Act::Menu("page.filter", json!({"page": page, "field": f.text})));
+                ui.close();
+            }
+            if crate::menus::item(
+                ui,
+                l.t("All pages", "Toutes les pages"),
+                &state("report.filter"),
+                l,
+            ) {
+                acts.push(Act::Menu("report.filter", json!({"field": f.text})));
+                ui.close();
+            }
+        }
+    });
+    if f.measure || cx.drill.is_empty() {
+        return;
+    }
+    ui.menu_button(l.t("Add to drillthrough", "Ajouter à l'extraction"), |ui| {
+        ui.set_min_width(170.0);
+        for d in &cx.drill {
+            let text = if d.current {
+                format!("{} ({})", d.label, l.t("this page", "cette page"))
+            } else {
+                d.label.clone()
+            };
+            let st = if d.fields.contains(&f.text) {
+                Err(l
+                    .t(
+                        "the page drills through on this field already.",
+                        "la page extrait déjà sur ce champ.",
+                    )
+                    .to_string())
+            } else {
+                state("page.set_type")
+            };
+            if crate::menus::item(ui, &text, &st, l) {
+                let mut fields = d.fields.clone();
+                fields.push(f.text.clone());
+                acts.push(Act::Menu(
+                    "page.set_type",
+                    json!({"page": d.name, "type": "drillthrough", "fields": fields}),
+                ));
+                ui.close();
+            }
+        }
+    });
+}
+
 /// Desktop's name for removing a table, column or measure from the Data pane.
 fn delete_text(l: Lang) -> &'static str {
     l.t("Delete from model", "Supprimer du modèle")
@@ -1560,11 +2067,25 @@ fn menu_rows(
 /// A Data pane menu's action: Hide / Unhide run at once, the others as their buttons do (the
 /// form asks for the new name or the measure's expression).
 fn menu_act(app: &mut App, id: &'static str, params: Value) {
-    if params.get("hidden").is_some() {
+    if params.get("hidden").is_some() || params.get("display_folder").is_some() {
         exec(app, id, params);
     } else if params.get("data_category").is_some() {
         // Mark as date table: the form, for the date column
         crate::form::open(app, id, params);
+    } else if matches!(
+        id,
+        "visual.filter" | "page.filter" | "report.filter" | "page.set_type"
+    ) {
+        // Add to filters and Add to drillthrough: complete, run at once
+        exec(app, id, params);
+    } else if id == "query.list" {
+        // Edit query: the Power Query editor on the table's query
+        let query = params.get("query").and_then(Value::as_str).map(str::to_string);
+        if let Err(why) = ribbon::state(app, id) {
+            app.status = format!("{} {why}", app.lang.t("Unavailable:", "Indisponible :"));
+        } else {
+            crate::pq_editor::open_on(app, query);
+        }
     } else if id == "column.add" {
         // New column is written in the formula bar, as New measure is (Desktop)
         let table = params.get("table").and_then(Value::as_str).map(str::to_string);
@@ -1709,6 +2230,10 @@ fn build_pane(app: &mut App, ui: &mut Ui) {
     match act {
         // the sparkline dialog is the command's form
         Some((id @ ("visual.add_sparkline" | "visual.edit_sparkline"), p)) => crate::form::open(app, id, p),
+        // a well field's Conditional formatting: the dialog, drawn by the Format tab
+        Some((crate::conditional_dialog::COMMAND, p)) => crate::conditional_dialog::open_from_well(app, &p),
+        // a well field's New quick measure: the dialog, the field as its base
+        Some((id @ crate::quick_dialog::QUICK, p)) => ribbon::invoke(app, id, p),
         Some((id, p)) => {
             exec(app, id, p);
         }
@@ -2041,6 +2566,26 @@ struct Well<'a> {
     lang: Lang,
 }
 
+/// The conditional formats a table's or matrix's value takes from its well's menu: the
+/// `visual.conditional` target and its name (EN, FR), as the Format pane's fx buttons name them.
+const CF_TARGETS: &[(&str, &str, &str)] = &[
+    ("background", "Background color", "Couleur d'arrière-plan"),
+    ("font_color", "Font color", "Couleur de police"),
+    ("data_bars", "Data bars", "Barres de données"),
+    ("icon", "Icons", "Icônes"),
+    ("web_url", "Web URL", "URL web"),
+];
+
+/// The field a well item gives the quick measure dialog as its base: a measure's text, a
+/// column's (summarized or not) `Table[Column]`; `None` for a hierarchy level or a sparkline.
+fn quick_base(it: &Item) -> Option<String> {
+    match (it.kind.as_str(), &it.table, &it.name) {
+        ("measure", ..) if !it.text.is_empty() => Some(it.text.clone()),
+        ("column" | "aggregation", Some(t), Some(n)) => Some(column_text(t, n)),
+        _ => None,
+    }
+}
+
 /// Whether column `table[name]` of the snapshot's model holds numbers.
 fn numeric_column(model: Option<&Value>, table: Option<&str>, name: Option<&str>) -> bool {
     let (Some(m), Some(t), Some(n)) = (model, table, name) else {
@@ -2216,6 +2761,10 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
             let mut menu_show_as: Option<&'static str> = None;
             let mut menu_show_all: Option<bool> = None;
             let mut menu_spark = false;
+            let mut menu_remove = false;
+            let mut menu_move: Option<usize> = None;
+            let mut menu_cf: Option<(&'static str, &'static str)> = None;
+            let mut menu_quick = false;
             let value = matches!(it.kind.as_str(), "measure" | "aggregation");
             let category = matches!(it.kind.as_str(), "column" | "hierarchy_level");
             // Desktop's "Add a sparkline" on a table's or matrix's value, "Edit sparkline" on one
@@ -2237,6 +2786,12 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                     menu_restore = true;
                     ui.close();
                 }
+                // the item's × button
+                if ui.button(l.t("Remove field", "Retirer le champ")).clicked() {
+                    menu_remove = true;
+                    ui.close();
+                }
+                menu_move = move_items(ui, l, i, w.items.len());
                 // Desktop's "Show value as" (a value) and "Show items with no data" (a category)
                 if value {
                     ui.separator();
@@ -2268,6 +2823,42 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                         ui.close();
                     }
                 }
+                // Desktop's "Conditional formatting" (a table's or matrix's value: the dialog on
+                // that series) and "New quick measure" (the dialog with the field as its base)
+                ui.separator();
+                if tabular && it.role == "Values" {
+                    ui.menu_button(
+                        l.t("Conditional formatting", "Mise en forme conditionnelle"),
+                        |ui| {
+                            ui.set_min_width(170.0);
+                            for (target, en, fr) in CF_TARGETS {
+                                if ui.button(l.t(en, fr)).clicked() {
+                                    menu_cf = Some((target, l.t(en, fr)));
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+                } else {
+                    let why = l.t(
+                        "this visual's conditional formatting is in the Format pane, by the fx buttons.",
+                        "la mise en forme conditionnelle de ce visuel est dans le volet Format, par les boutons fx.",
+                    );
+                    crate::menus::item(
+                        ui,
+                        l.t("Conditional formatting", "Mise en forme conditionnelle"),
+                        &Err(why.to_string()),
+                        l,
+                    );
+                }
+                if quick_base(it).is_some()
+                    && ui
+                        .button(l.t("New quick measure", "Nouvelle mesure rapide"))
+                        .clicked()
+                {
+                    menu_quick = true;
+                    ui.close();
+                }
                 if category {
                     ui.separator();
                     let mut on = it.show_all;
@@ -2296,6 +2887,16 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                     ),
                 });
             }
+            if let Some((cf_target, name)) = menu_cf {
+                act = Some((
+                    crate::conditional_dialog::COMMAND,
+                    json!({"page": w.sel.page, "visual": w.sel.visual, "target": cf_target,
+                           "series": it.text, "name": name}),
+                ));
+            }
+            if menu_quick && let Some(base) = quick_base(it) {
+                act = Some((crate::quick_dialog::QUICK, json!({"base": base})));
+            }
             if let Some(code) = menu_show_as {
                 let mut p = json!({"page": w.sel.page, "visual": w.sel.visual, "role": it.role, "as": code});
                 target(&mut p);
@@ -2315,6 +2916,17 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                     json!({"page": w.sel.page, "visual": w.sel.visual, "role": it.role, "name": null});
                 target(&mut p);
                 act = Some(("visual.rename_field", p));
+            }
+            if menu_remove {
+                let mut p = json!({"page": w.sel.page, "visual": w.sel.visual, "role": it.role});
+                target(&mut p);
+                act = Some(("visual.unbind", p));
+            }
+            if let Some(to) = menu_move {
+                let mut p = json!({"page": w.sel.page, "visual": w.sel.visual, "role": it.role,
+                                   "to_index": to});
+                target(&mut p);
+                act = Some(("visual.move_field", p));
             }
         }
         if w.edit.is_ok() {
@@ -2460,6 +3072,29 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
         }
     }
     act
+}
+
+/// A well field's Move up and Move down (the field at `index` of `len`), greyed at the well's
+/// ends; returns the position it moves to (`visual.move_field`'s `to_index`).
+fn move_items(ui: &mut Ui, l: Lang, index: usize, len: usize) -> Option<usize> {
+    let up = index.checked_sub(1);
+    let down = index.checked_add(1).filter(|d| *d < len);
+    let mut to = None;
+    if ui
+        .add_enabled(up.is_some(), egui::Button::new(l.t("Move up", "Monter")))
+        .clicked()
+    {
+        to = up;
+        ui.close();
+    }
+    if ui
+        .add_enabled(down.is_some(), egui::Button::new(l.t("Move down", "Descendre")))
+        .clicked()
+    {
+        to = down;
+        ui.close();
+    }
+    to
 }
 
 /// The command a drop on well `w` at position `slot` runs.

@@ -13,6 +13,14 @@
 //! workspace Service's name, the credentials (`Authorization`, identity headers) are removed and
 //! the identity the gateway checked is sent in the `X-Bicraft-Gateway-*` headers, which the pod
 //! accepts from the gateway's address only.
+//!
+//! **Embedding** (docs/embedding.md), when the workspace pods take it (`pod.embedOrigins` or
+//! `pod.embedSecret`): the embed page `/w/<id>/view/embed/` and its files go to the pod without
+//! credentials, and a view request carrying an embed token (`Authorization: Bearer bce_…`) goes
+//! with that header once the gateway has checked the token's signature and workspace with the
+//! same secret (`BICRAFT_EMBED_SECRET_FILE`), so a forged token never wakes a pod; the pod checks
+//! it again, with its revocations and routes ([`embed_request`]). Owners then reach the pod as
+//! owners (they issue and revoke the tokens).
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -30,8 +38,8 @@ use bicraft_http::{
 use serde_json::{Value, json};
 
 use crate::config::{
-    ACCESS_GROUP_PREFIX, EDITOR_GROUP, EMAIL_HEADER, GROUPS_HEADER, KIND, READER_GROUP, Reclaim, USER_HEADER,
-    VERSION,
+    ACCESS_GROUP_PREFIX, EDITOR_GROUP, EMAIL_HEADER, GROUPS_HEADER, KIND, OWNER_GROUP, READER_GROUP, Reclaim,
+    USER_HEADER, VERSION,
 };
 use crate::kube::Resource;
 use crate::reconcile::{Controller, Phase};
@@ -306,6 +314,25 @@ fn handle(ctx: &Arc<Ctx>, mut stream: TcpStream, peer: SocketAddr) {
         finish(stream);
         return;
     }
+    if let Some((ws, tail)) = workspace_of(&head.path) {
+        match embed_request(ctx, &head, ws, tail) {
+            Some(Ok(forward)) => {
+                let ws = ws.to_string();
+                proxy(ctx, stream, &raw, rest, forward, &ws);
+                return;
+            }
+            Some(Err((status, why))) => {
+                let mut extra = Vec::new();
+                if status == Status::Unauthorized {
+                    extra.push(("WWW-Authenticate", "Bearer error=\"invalid_token\""));
+                }
+                json_response(&mut stream, status, &json!({"error": why}), &extra);
+                finish(stream);
+                return;
+            }
+            None => {}
+        }
+    }
     let ws = workspace_of(&head.path).map(|(id, _)| id.to_string());
     let resources: Vec<String> = match (&public, &ws) {
         (Some(p), Some(id)) => vec![format!("{p}/w/{id}/mcp")],
@@ -324,7 +351,7 @@ fn handle(ctx: &Arc<Ctx>, mut stream: TcpStream, peer: SocketAddr) {
         }
     };
     if let Some(ws) = ws {
-        proxy(ctx, stream, &raw, rest, &id, &ws);
+        proxy(ctx, stream, &raw, rest, Forward::As(&id), &ws);
     } else if head.path == "/api/v1/workspaces" || head.path.starts_with("/api/v1/workspaces/") {
         if let Some(o) = head.header("origin")
             && !ctx.cfg.allowed_origins.iter().any(|a| a.eq_ignore_ascii_case(o))
@@ -338,6 +365,62 @@ fn handle(ctx: &Arc<Ctx>, mut stream: TcpStream, peer: SocketAddr) {
         error(&mut stream, Status::NotFound, "not found");
         finish(stream);
     }
+}
+
+/// How a request goes to the pod.
+#[derive(Clone, Copy)]
+enum Forward<'a> {
+    /// With the identity the gateway checked, in its headers.
+    As(&'a Identity),
+    /// Without an identity (the embed page); `bearer`: with its `Authorization` header (an embed
+    /// token the gateway checked).
+    Embed { bearer: bool },
+}
+
+/// Whether the workspace pods take embedding (docs/embedding.md).
+fn embedding(ctx: &Ctx) -> bool {
+    let p = &ctx.ctl.cfg.pod;
+    p.embed_secret.is_some() || !p.embed_origins.is_empty()
+}
+
+/// An embed request for workspace `ws` (path `/w/<ws>/<tail>`), when the pods take embedding: the
+/// embed page and its files (forwarded without credentials: the page reads its token from its
+/// address), or a view request with an embed token, forwarded with it once its signature and
+/// workspace hold (else the refusal, with a coarse reason). `None`: any other request, which
+/// authenticates as usual.
+fn embed_request<'a>(
+    ctx: &Ctx,
+    head: &Head,
+    ws: &str,
+    tail: &str,
+) -> Option<Result<Forward<'a>, (Status, &'static str)>> {
+    if !embedding(ctx) || !tail.starts_with("view/") {
+        return None;
+    }
+    if tail == "view/embed" || tail.starts_with("view/embed/") {
+        return Some(Ok(Forward::Embed { bearer: false }));
+    }
+    let mut values = head.headers_named("authorization");
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let (scheme, token) = value.trim().split_once(' ')?;
+    let token = token.trim();
+    if !scheme.eq_ignore_ascii_case("bearer") || !bicraft_auth::embed::is_embed_token(token) {
+        return None;
+    }
+    let Some(key) = ctx.cfg.auth.embed_key() else {
+        return Some(Err((
+            Status::Unauthorized,
+            "this gateway checks no embed token: give it the embed secret (BICRAFT_EMBED_SECRET_FILE)",
+        )));
+    };
+    Some(match bicraft_auth::embed::verify(key, token, ws) {
+        Ok(_) => Ok(Forward::Embed { bearer: true }),
+        Err(d) if d.status() == 403 => Err((Status::Forbidden, d.describe())),
+        Err(d) => Err((Status::Unauthorized, d.describe())),
+    })
 }
 
 fn deny(ctx: &Ctx, stream: &mut TcpStream, denial: &Denial, ws: Option<&str>) {
@@ -628,12 +711,23 @@ fn clean(v: &str) -> String {
     v.chars().filter(|c| !c.is_control()).take(4096).collect()
 }
 
+/// Who a request reaches the pod as: the identity and its access, or no one (embedding).
+#[derive(Clone, Copy)]
+enum Who<'a> {
+    As(&'a Identity, Access),
+    Embed { bearer: bool },
+}
+
 /// The request head sent to the pod.
-fn upstream_head(ctx: &Ctx, raw: &[u8], id: &Identity, level: Access, host: &str) -> Vec<u8> {
+fn upstream_head(ctx: &Ctx, raw: &[u8], who: Who<'_>, host: &str) -> Vec<u8> {
     let text = String::from_utf8_lossy(raw);
     let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
     let request_line = lines.next().unwrap_or_default();
     let mut drop: Vec<String> = ctx.cfg.auth.unique_headers();
+    if matches!(who, Who::Embed { bearer: true }) {
+        // the embed token the gateway checked: the pod checks it again
+        drop.retain(|h| h != "authorization");
+    }
     for h in [
         "host",
         USER_HEADER,
@@ -665,6 +759,11 @@ fn upstream_head(ctx: &Ctx, raw: &[u8], id: &Identity, level: Access, host: &str
         out.push_str(line);
         out.push_str("\r\n");
     }
+    let Who::As(id, level) = who else {
+        // no identity: the pod's embed page and embed tokens need none
+        out.push_str("\r\n");
+        return out.into_bytes();
+    };
     out.push_str(&format!("{USER_HEADER}: {}\r\n", clean(&id.label())));
     if let Some(e) = &id.email {
         out.push_str(&format!("{EMAIL_HEADER}: {}\r\n", clean(e)));
@@ -680,7 +779,10 @@ fn upstream_head(ctx: &Ctx, raw: &[u8], id: &Identity, level: Access, host: &str
         .collect();
     groups.push(
         match level {
-            // the pod behind the gateway sees no browser login to manage: an owner is an editor there
+            // an owner issues and revokes embed tokens on the pod (docs/embedding.md)
+            Access::Owner if ctx.ctl.cfg.pod.embed_secret.is_some() => OWNER_GROUP,
+            // otherwise the pod behind the gateway sees no browser login to manage: an owner is
+            // an editor there
             Access::Editor | Access::Owner => EDITOR_GROUP,
             Access::Reader => READER_GROUP,
         }
@@ -691,11 +793,17 @@ fn upstream_head(ctx: &Ctx, raw: &[u8], id: &Identity, level: Access, host: &str
     out.into_bytes()
 }
 
-fn proxy(ctx: &Arc<Ctx>, mut stream: TcpStream, raw: &[u8], rest: Vec<u8>, id: &Identity, ws: &str) {
-    let Some(level) = access(ctx, id, ws) else {
-        error(&mut stream, Status::NotFound, "no such workspace");
-        finish(stream);
-        return;
+fn proxy(ctx: &Arc<Ctx>, mut stream: TcpStream, raw: &[u8], rest: Vec<u8>, forward: Forward<'_>, ws: &str) {
+    let who = match forward {
+        Forward::As(id) => match access(ctx, id, ws) {
+            Some(level) => Who::As(id, level),
+            None => {
+                error(&mut stream, Status::NotFound, "no such workspace");
+                finish(stream);
+                return;
+            }
+        },
+        Forward::Embed { bearer } => Who::Embed { bearer },
     };
     // Counted as activity from now on (before the state is read): the idle stop never races a
     // request.
@@ -751,7 +859,7 @@ fn proxy(ctx: &Arc<Ctx>, mut stream: TcpStream, raw: &[u8], rest: Vec<u8>, id: &
     let mut up = upstream;
     let _ = up.set_nodelay(true);
     let _ = up.set_write_timeout(Some(ctx.cfg.upstream_idle));
-    let new_head = upstream_head(ctx, raw, id, level, &host);
+    let new_head = upstream_head(ctx, raw, who, &host);
     if up
         .write_all(&new_head)
         .and_then(|()| up.write_all(&rest))
@@ -913,10 +1021,14 @@ mod tests {
     }
 
     fn env() -> Env {
+        env_with(|_, _| {})
+    }
+
+    /// [`env`] with its controller configuration and its authentication changed by `f`.
+    fn env_with(f: impl FnOnce(&mut crate::config::Config, &mut AuthConfig)) -> Env {
         let kube = Arc::new(FakeKube::new());
         let mut cfg = sample();
         cfg.wake_timeout_seconds = 5;
-        let ctl = Controller::new(cfg, kube.clone(), vec!["127.0.0.1/32".into()]);
         let mut ac = AuthConfig {
             tokens: vec![
                 token_entry("admin", ADMIN),
@@ -931,6 +1043,8 @@ mod tests {
             ..AuthConfig::default()
         };
         ac.acl.grants.push(Grant::parse_text("token:admin=*").unwrap());
+        f(&mut cfg, &mut ac);
+        let ctl = Controller::new(cfg, kube.clone(), vec!["127.0.0.1/32".into()]);
         let auth = Arc::new(Authenticator::new(ac).unwrap());
         let admins = Acl {
             grants: vec![Grant::parse_text("token:admin=*").unwrap()],
@@ -1233,6 +1347,102 @@ mod tests {
             assert!(req.contains("X-Bicraft-Gateway-User: token:agent\r\n"), "{req}");
             assert!(!req.contains("Authorization"), "{req}");
         }
+    }
+
+    /// Embedding (docs/embedding.md): the embed page reaches the pod without credentials, an embed
+    /// token reaches it once the gateway checked it, a forged one never wakes the pod, and owners
+    /// reach the pod as owners.
+    #[test]
+    fn embed_pages_and_checked_embed_tokens_reach_the_pod() {
+        use bicraft_auth::embed::{EmbedKey, EmbedRequest};
+        let secret = b"an embed secret of the gateway tests, long enough";
+        let token_for = |key: &EmbedKey, ws: &str| {
+            let r = EmbedRequest {
+                workspace: ws.into(),
+                file: "a.pbip".into(),
+                roles: Vec::new(),
+                user: None,
+                ttl_secs: 600,
+            };
+            bicraft_auth::embed::issue(key, &r).unwrap().token
+        };
+        let key = EmbedKey::new(secret).unwrap();
+        let workspace = json!({"metadata": {"name": "sales"}, "spec": {"grants": ["token:agent"]}});
+
+        // off: the embed page and embed tokens are any request, authenticated as usual
+        let e = env();
+        e.kube.create(Resource::Workspace, &workspace).unwrap();
+        e.ctl.reconcile_all(Instant::now(), 0).unwrap();
+        e.pod.ready.store(true, Ordering::SeqCst);
+        assert_eq!(send(&e.gw, "GET", "/w/sales/view/embed/", None, "", "").0, 401);
+        let t = token_for(&key, "sales");
+        assert_eq!(
+            send(&e.gw, "GET", "/w/sales/view/api/state?v=x", Some(&t), "", "").0,
+            401
+        );
+        assert!(e.pod.seen.lock().unwrap().is_empty());
+        drop(e);
+
+        let e = env_with(|cfg, ac| {
+            cfg.pod.embed_origins = vec!["https://portal.example.com".into()];
+            cfg.pod.embed_secret = Some(crate::config::SecretKey {
+                name: "embed".into(),
+                key: "secret".into(),
+            });
+            ac.embed_key = Some(EmbedKey::new(secret).unwrap());
+            ac.acl
+                .grants
+                .push(Grant::parse_text_as("token:other=sales", Access::Owner).unwrap());
+        });
+        e.kube.create(Resource::Workspace, &workspace).unwrap();
+        e.ctl.reconcile_all(Instant::now(), 0).unwrap();
+        e.pod.ready.store(true, Ordering::SeqCst);
+        let last = || e.pod.seen.lock().unwrap().last().cloned().unwrap_or_default();
+        // the page, without credentials or identity
+        let (s, b) = send(&e.gw, "GET", "/w/sales/view/embed/?tabs=0", None, "", "");
+        assert_eq!(s, 200, "{b}");
+        let req = last();
+        assert!(
+            req.starts_with("GET /w/sales/view/embed/?tabs=0 HTTP/1.1\r\n"),
+            "{req}"
+        );
+        assert!(
+            !req.contains("X-Bicraft-Gateway-User") && !req.contains("Authorization"),
+            "{req}"
+        );
+        // a checked token, with its header and no identity
+        let (s, b) = send(&e.gw, "GET", "/w/sales/view/api/state?v=x", Some(&t), "", "");
+        assert_eq!(s, 200, "{b}");
+        let req = last();
+        assert!(req.contains(&format!("Authorization: Bearer {t}\r\n")), "{req}");
+        assert!(!req.contains("X-Bicraft-Gateway-User"), "{req}");
+        // forged, for another workspace, or outside the view: never forwarded as a token
+        let before = e.pod.seen.lock().unwrap().len();
+        let other_key = EmbedKey::new(b"another secret, as after a rotation of the key").unwrap();
+        for (token, path, status) in [
+            (token_for(&other_key, "sales"), "/w/sales/view/api/state?v=x", 401),
+            (token_for(&key, "hr"), "/w/sales/view/api/state?v=x", 403),
+            (t.clone(), "/w/sales/mcp", 401),
+            (t.clone(), "/w/sales/files/", 401),
+        ] {
+            let (s, b) = send(&e.gw, "GET", path, Some(&token), "", "");
+            assert_eq!(s, status, "{path}: {b}");
+            assert!(!b.contains(&token));
+        }
+        assert_eq!(
+            e.pod.seen.lock().unwrap().len(),
+            before,
+            "nothing reached the pod"
+        );
+        // an owner reaches the pod as an owner (embed tokens are theirs to issue)
+        let (s, _) = send(&e.gw, "POST", "/w/sales/view/embed-token", Some(OTHER), "", "{}");
+        assert_eq!(s, 200);
+        let req = last();
+        assert!(
+            req.contains(&format!("{GROUPS_HEADER}: {OWNER_GROUP}\r\n")),
+            "{req}"
+        );
+        assert!(!req.contains("Authorization"), "{req}");
     }
 
     #[test]

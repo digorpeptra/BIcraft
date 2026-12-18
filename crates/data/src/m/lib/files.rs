@@ -111,6 +111,19 @@ pub(crate) fn file_contents(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let path = text(arg(a, 0))?;
     let (shown, full) = sandboxed(interp, "File.Contents", path)?;
     interp.fw_access("file", &shown.to_string_lossy())?;
+    lazy_contents(interp, path, full)
+}
+
+/// A file that belongs to a source the query already reached (a DuckDB database's `.wal`), read
+/// as `File.Contents` reads one (the sandbox, the byte cap) but without a privacy source of its
+/// own: the privacy firewall sees the database file only.
+pub(crate) fn companion_contents(interp: &mut Interp, path: &str) -> Res<Value> {
+    let (_, full) = sandboxed(interp, "File.Contents", path)?;
+    lazy_contents(interp, path, full)
+}
+
+/// The file at `full` (shown as `path` in errors), read when its bytes are used.
+fn lazy_contents(interp: &mut Interp, path: &str, full: PathBuf) -> Res<Value> {
     let meta = match std::fs::metadata(&full) {
         Ok(m) => m,
         Err(e) => return err("DataSource.Error", format!("Could not read file '{path}': {e}.")),
@@ -491,6 +504,7 @@ pub(crate) fn external(name: &str) -> Option<&'static str> {
         | "SapBusinessWarehouse"
         | "Snowflake"
         | "GoogleBigQuery"
+        | "GoogleBigQueryAad"
         | "AmazonRedshift"
         | "AzureHorizonDB"
         | "AmazonAthena"
@@ -498,6 +512,7 @@ pub(crate) fn external(name: &str) -> Option<&'static str> {
         | "DatabricksMultiCloud"
         | "Impala"
         | "Vertica"
+        | "DataVirtuality"
         | "ClickHouse"
         | "Spark"
         | "Hive"
@@ -518,12 +533,15 @@ pub(crate) fn external(name: &str) -> Option<&'static str> {
         | "AzureDataExplorer"
         | "Kusto"
         | "AzureSynapse"
+        | "Synapse"
         | "Fabric"
         | "FabricSql"
         | "Lakehouse"
         | "Warehouse" => "a database or analytical server",
         // OneLake's SQL analytics endpoint (its files API, `OneLake.Contents`, is not one)
         "OneLake" if name == "OneLake.SqlAnalytics" => "a database or analytical server",
+        // a Power BI datamart's TDS endpoint (the other `PowerBI` functions are services)
+        "PowerBI" if name == "PowerBI.Datamarts" => "a database or analytical server",
         "Web"
         | "OData"
         | "SharePoint"
@@ -533,6 +551,7 @@ pub(crate) fn external(name: &str) -> Option<&'static str> {
         | "AzureTables"
         | "OneLake"
         | "AzureResourceGraph"
+        | "AzureCostManagement"
         | "AmazonS3"
         | "DeltaSharing"
         | "Fhir"
@@ -551,6 +570,8 @@ pub(crate) fn external(name: &str) -> Option<&'static str> {
         | "DynamicsNav"
         | "Dynamics365BusinessCentralOnPremises"
         | "IntuneV2"
+        | "Cognite"
+        | "MicrosoftGraphCalendar"
         | "GoogleAnalytics"
         | "GoogleSheets"
         | "Hdfs"
@@ -558,6 +579,8 @@ pub(crate) fn external(name: &str) -> Option<&'static str> {
         | "Facebook"
         | "GitHub"
         | "Smartsheet"
+        | "SmartsheetGlobal"
+        | "SDMX"
         | "Marketo"
         | "Zendesk"
         | "Dynamics"

@@ -1219,14 +1219,15 @@ fn token(args: &[String]) -> Result<u8, Failure> {
             let (secret, request) = embed_request(rest)?;
             let key = bicraft_auth::embed::EmbedKey::from_file(&secret)
                 .map_err(|e| (USAGE_ERROR, format!("serve token embed: {e}")))?;
-            let (token, expires) = bicraft_auth::embed::issue(&key, &request)
+            let issued = bicraft_auth::embed::issue(&key, &request)
                 .map_err(|e| (USAGE_ERROR, format!("serve token embed: {e}")))?;
             // printed once on stdout, stored nowhere
-            println!("{token}");
+            println!("{}", issued.token);
             eprintln!(
-                "An embed token for {} in workspace {}, valid until {expires} (Unix time): put it in the \
-                 embed page's URL fragment (#token=…), never in its query (docs/embedding.md).",
-                request.file, request.workspace
+                "An embed token for {} in workspace {}, id {}, valid until {} (Unix time): put it in the \
+                 embed page's URL fragment (#token=…), never in its query; an owner revokes it by its id \
+                 (docs/embedding.md).",
+                request.file, request.workspace, issued.id, issued.expires_at
             );
             return Ok(OK);
         }

@@ -173,6 +173,13 @@ EVALUATE Big ORDER BY Big[Double], Big[Quantity]",
     );
     ok("DEFINE TABLE Pairs = { (1, \"a\"), (2, \"b\") } EVALUATE Pairs ORDER BY Pairs[Value2]");
     ok("DEFINE TABLE One = {1, 2, 3} EVALUATE One ORDER BY One[Value] DESC");
+    // a query table is a table's name to VALUES; a query variable is not (Power BI Desktop
+    // 2.161.732.0, crates/engine/tests/desktop/dax_text_more.json)
+    ok("DEFINE TABLE Big = FILTER(Sales, Sales[Amount] > 10) EVALUATE VALUES(Big)");
+    assert!(
+        errors("DEFINE VAR _t = FILTER(Sales, Sales[Amount] > 10) EVALUATE VALUES(_t)")
+            .contains(&"table-ref-expected")
+    );
     ok("EVALUATE DATATABLE(\"Name\", STRING, \"Score\", INTEGER, {{\"a\", 1}, {\"b\", 2}}) ORDER BY [Score]");
     ok("EVALUATE GENERATESERIES(1, 10) ORDER BY [Value] DESC");
     ok("DEFINE TABLE Cal = CALENDAR(DATE(2024, 1, 1), DATE(2024, 12, 31)) EVALUATE Cal ORDER BY Cal[Date]");

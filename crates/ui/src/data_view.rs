@@ -63,6 +63,10 @@ pub const COMMANDS: &[&str] = &[
     "measure.add",
 ];
 
+/// The model commands of a column header's right-click menu, after its sort, filter and copy
+/// items; each runs on the column right-clicked (selected by the right click).
+pub const HEADER_MENU: &[&str] = &["column.add", "measure.add", "column.rename", "column.remove"];
+
 /// What an answer of the view's commands is for ([`Then::Data`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
@@ -822,6 +826,20 @@ enum Act {
     Menu(usize, egui::Pos2),
     Cell(usize, usize, bool),
     Copy,
+    /// A header menu's Copy column: selects the column and copies it.
+    CopyColumn(usize),
+    /// Every row read and every column, as tab-separated text (the selection kept).
+    CopyTable,
+    /// A header menu's sort (`None`: clear it).
+    Sort(Option<(String, bool)>),
+    /// A header menu's Clear filter on that column.
+    ClearFilter(String),
+    /// A header menu's model command, on the column selected.
+    Run(&'static str),
+    /// A model object's menu item with its parameters (`object_menus.rs`).
+    Object(&'static str, Value),
+    /// Unhide all or Properties (`object_menus.rs`).
+    Extra(crate::object_menus::Extra),
 }
 
 /// The view: the grid at the left, the Data pane at the right.
@@ -869,6 +887,10 @@ fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
     let mut pick_table: Option<String> = None;
     let mut pick_column: Option<(String, String)> = None;
     let mut preview_of: Option<String> = None;
+    let mut object: Option<(&'static str, Value)> = None;
+    let mut extra: Option<crate::object_menus::Extra> = None;
+    let states = crate::object_menus::states(app);
+    let model = app.loaded.as_ref().and_then(|x| x.snap.get("model"));
     let shown = app.cmd.data.table.clone();
     let shown_col = app.cmd.data.column.clone();
     let stat = app.cmd.data.stat.is_some();
@@ -896,6 +918,18 @@ fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                         preview_of = Some(name.clone());
                         ui.close();
                     }
+                    let mut more = crate::object_menus::table_query_items(name, l);
+                    more.extend(crate::object_menus::table_model_items(name, *hidden, l));
+                    ui.separator();
+                    let st = |id: &str| crate::object_menus::state_in(&states, id);
+                    if let Some(p) = crate::object_menus::show(ui, &more, st, l) {
+                        object = Some(p);
+                    }
+                    let unhide = model.and_then(|m| crate::object_menus::unhide_all_item(ui, m, name, st, l));
+                    let sel = crate::model_view::Sel::Table(name.clone());
+                    if let Some(x) = crate::object_menus::properties_item(ui, sel, l).or(unhide) {
+                        extra = Some(x);
+                    }
                 });
                 if on {
                     for (c, calc) in cols {
@@ -913,6 +947,23 @@ fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                         if r.clicked() {
                             pick_column = Some((name.clone(), c.clone()));
                         }
+                        crate::keyboard::context_menu(&r, |ui| {
+                            let hidden =
+                                model.is_some_and(|m| crate::object_menus::is_hidden(m, name, Some(c)));
+                            let mut more = crate::object_menus::column_items(name, c, hidden, l);
+                            more.extend(crate::object_menus::column_edit_items(name, c, l));
+                            let st = |id: &str| crate::object_menus::state_in(&states, id);
+                            if let Some(p) = crate::object_menus::show(ui, &more, st, l) {
+                                object = Some(p);
+                            }
+                            let sel = crate::model_view::Sel::Column {
+                                table: name.clone(),
+                                name: c.clone(),
+                            };
+                            if let Some(x) = crate::object_menus::properties_item(ui, sel, l) {
+                                extra = Some(x);
+                            }
+                        });
                     }
                 }
             }
@@ -941,6 +992,12 @@ fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                 }
             }
         });
+    if let Some((id, p)) = object {
+        crate::object_menus::run(app, id, p);
+    }
+    if let Some(x) = extra {
+        crate::object_menus::run_extra(app, x);
+    }
     if let Some(name) = pick_table {
         open_table(app, &name);
     }
@@ -1082,14 +1139,10 @@ fn grid_ui(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     for a in acts {
         match a {
-            Act::SelectColumn(c) => {
-                if let Some(name) = app.cmd.data.cols().get(c).map(|c| c.name.clone()) {
-                    if app.cmd.data.stat.is_none() {
-                        select_column(app, &ctx, &name);
-                    }
-                    let n = app.cmd.data.rows().unwrap_or(0);
-                    app.cmd.data.sel = n.checked_sub(1).map(|last| ((0, c), (last, c)));
-                }
+            Act::SelectColumn(c) => select_whole_column(app, &ctx, c),
+            Act::CopyColumn(c) => {
+                select_whole_column(app, &ctx, c);
+                copy_selection(app, &ctx);
             }
             Act::Menu(c, at) => {
                 if let Some(name) = app.cmd.data.cols().get(c).map(|c| c.name.clone()) {
@@ -1104,10 +1157,41 @@ fn grid_ui(app: &mut App, ui: &mut Ui) {
                 };
             }
             Act::Copy => copy_selection(app, &ctx),
+            Act::CopyTable => {
+                let kept = app.cmd.data.sel;
+                let (n, c) = (app.cmd.data.rows().unwrap_or(0), app.cmd.data.cols().len());
+                if let (Some(last), Some(right)) = (n.checked_sub(1), c.checked_sub(1)) {
+                    app.cmd.data.sel = Some(((0, 0), (last, right)));
+                    copy_selection(app, &ctx);
+                    app.cmd.data.sel = kept;
+                }
+            }
+            Act::Sort(sort) => set_sort(app, sort),
+            Act::ClearFilter(column) => set_filter(app, &column, None),
+            Act::Run(id) => {
+                if let Some(c) = crate::registry::find(id) {
+                    let p = ribbon::prefill(app, c, None);
+                    ribbon::invoke(app, id, p);
+                }
+            }
+            Act::Object(id, p) => crate::object_menus::run(app, id, p),
+            Act::Extra(x) => crate::object_menus::run_extra(app, x),
         }
     }
     let visible = app.cmd.data.visible.clone();
     ensure(app, visible);
+}
+
+/// Selects column `c` of the grid (the Column tools appear for a table's column) and all its
+/// cells.
+fn select_whole_column(app: &mut App, ctx: &egui::Context, c: usize) {
+    if let Some(name) = app.cmd.data.cols().get(c).map(|c| c.name.clone()) {
+        if app.cmd.data.stat.is_none() {
+            select_column(app, ctx, &name);
+        }
+        let n = app.cmd.data.rows().unwrap_or(0);
+        app.cmd.data.sel = n.checked_sub(1).map(|last| ((0, c), (last, c)));
+    }
 }
 
 fn copy_selection(app: &mut App, ctx: &egui::Context) {
@@ -1197,6 +1281,13 @@ fn grid(app: &mut App, ui: &mut Ui, t: &Tokens, l: Lang) -> Vec<Act> {
                 let filt = filtered.contains(&col.name);
                 let label = col.name.clone();
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &label));
+                // a right click (Shift+F10, the Menu key) selects the column and opens its menu
+                if resp.secondary_clicked() || crate::keyboard::menu_key(&resp).is_some() {
+                    acts.push(Act::SelectColumn(c));
+                }
+                crate::keyboard::context_menu(&resp, |ui| {
+                    header_menu(app, ui, col, c, (sorted, filt, stat), &mut acts);
+                });
                 if on {
                     ui.painter().rect_filled(r, CornerRadius::ZERO, t.selected);
                 } else if resp.hovered() {
@@ -1337,6 +1428,10 @@ fn grid(app: &mut App, ui: &mut Ui, t: &Tokens, l: Lang) -> Vec<Act> {
                                 acts.push(Act::Copy);
                                 ui.close();
                             }
+                            if ui.button(l.t("Copy table", "Copier la table")).clicked() {
+                                acts.push(Act::CopyTable);
+                                ui.close();
+                            }
                         });
                         let mut x = row_r.min.x;
                         for (c, w) in widths.iter().enumerate() {
@@ -1397,6 +1492,82 @@ fn grid(app: &mut App, ui: &mut Ui, t: &Tokens, l: Lang) -> Vec<Act> {
     }
     dv.visible = visible;
     acts
+}
+
+/// A column header's right-click menu: sort, clear its sort or filter, copy the column, then the
+/// model's column commands ([`HEADER_MENU`], a table's only; greyed with the reason when the
+/// session cannot run them). `state`: its sort (`Some(true)` ascending), whether it is filtered,
+/// whether the grid is read once (a preview or See records: no filter, no model command).
+fn header_menu(
+    app: &App,
+    ui: &mut Ui,
+    col: &Col,
+    c: usize,
+    state: (Option<bool>, bool, bool),
+    acts: &mut Vec<Act>,
+) {
+    let (sorted, filtered, stat) = state;
+    let l = app.lang;
+    ui.set_min_width(180.0);
+    let mut pick = |ui: &mut Ui, text: &str, act: Act| {
+        if ui.button(text).clicked() {
+            acts.push(act);
+            ui.close();
+        }
+    };
+    let name = col.name.clone();
+    pick(
+        ui,
+        l.t("Sort ascending", "Tri croissant"),
+        Act::Sort(Some((name.clone(), false))),
+    );
+    pick(
+        ui,
+        l.t("Sort descending", "Tri décroissant"),
+        Act::Sort(Some((name.clone(), true))),
+    );
+    if sorted.is_some() {
+        pick(ui, l.t("Clear sort", "Effacer le tri"), Act::Sort(None));
+    }
+    if filtered {
+        pick(
+            ui,
+            l.t("Clear filter", "Effacer le filtre"),
+            Act::ClearFilter(name),
+        );
+    }
+    ui.separator();
+    pick(ui, l.t("Copy column", "Copier la colonne"), Act::CopyColumn(c));
+    pick(ui, l.t("Copy table", "Copier la table"), Act::CopyTable);
+    if !stat {
+        ui.separator();
+        if let Some(id) = crate::menus::items(app, ui, HEADER_MENU) {
+            acts.push(Act::Run(id));
+        }
+        // Hide, New group, Refresh data and Edit query (`object_menus.rs`)
+        if let Some(table) = app.cmd.data.table.as_deref() {
+            let model = app.loaded.as_ref().and_then(|x| x.snap.get("model"));
+            let hidden = model.is_some_and(|m| crate::object_menus::is_hidden(m, table, Some(&col.name)));
+            let mut more = crate::object_menus::column_items(table, &col.name, hidden, l);
+            more.extend(crate::object_menus::table_query_items(table, l));
+            ui.separator();
+            if let Some((id, p)) = crate::object_menus::show(ui, &more, |id| ribbon::state(app, id), l) {
+                acts.push(Act::Object(id, p));
+            }
+            // the table's Unhide all, the column's Properties
+            let unhide = model.and_then(|m| {
+                crate::object_menus::unhide_all_item(ui, m, table, |id| ribbon::state(app, id), l)
+            });
+            let sel = crate::model_view::Sel::Column {
+                table: table.to_string(),
+                name: col.name.clone(),
+            };
+            let props = crate::object_menus::properties_item(ui, sel, l);
+            if let Some(x) = props.or(unhide) {
+                acts.push(Act::Extra(x));
+            }
+        }
+    }
 }
 
 /// The sort mark: a small triangle pointing up (ascending) or down.

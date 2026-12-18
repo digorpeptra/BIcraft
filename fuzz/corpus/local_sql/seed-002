@@ -1,0 +1,1 @@
+SELECT a, count(*) AS n, sum(c) AS s, avg(d) AS m, min(b), max(e) FROM t GROUP BY a HAVING count(*) > 0

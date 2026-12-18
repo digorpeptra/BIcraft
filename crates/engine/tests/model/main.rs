@@ -61,6 +61,7 @@ mod scripts_tests;
 mod set_properties_tests;
 mod sharepoint_tests;
 mod signin_tests;
+mod smartsheet_tests;
 mod sqlserver_tests;
 mod starburst_tests;
 mod storage_mode_tests;

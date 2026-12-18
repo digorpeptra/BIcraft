@@ -22,8 +22,10 @@
 //! The REGION columns (Sales, Product, Category) may carry a collation of their own ([`Coll`]:
 //! one deaf to trailing spaces, or one deaf to case, accents and trailing spaces) that their
 //! comparisons and groupings follow, as the sources' do, unless an explicit `COLLATE` (binary,
-//! padded on MySQL and SQL Server) is on one side; a joined REGION, under its new name, compares
-//! byte for byte, so the tests check that its lists carry the explicit `COLLATE`.
+//! padded on MySQL and SQL Server) is on one side, also in a join's `ON` (REGION as a key, the
+//! joined select's alias of it keeping its collation); a joined REGION, under its new name,
+//! compares byte for byte elsewhere, so the tests check that its lists carry the explicit
+//! `COLLATE`. Sales[REGION] is also a text key (`text_keyed`).
 
 use super::*;
 
@@ -377,7 +379,7 @@ fn coll_of(e: &E, d: &Dialect) -> Option<(u8, Coll)> {
     match e {
         E::Collate(_) => Some((0, if d.pad { Coll::Pad } else { Coll::Exact })),
         E::Col(c) if c == "REGION" && d.region != Coll::Exact => Some((1, d.region)),
-        E::Cast(x, _) => coll_of(x, d),
+        E::Cast(x, _) | E::Text(_, x) => coll_of(x, d),
         _ => None,
     }
 }
@@ -422,17 +424,23 @@ enum E {
     Collate(Box<E>),
     /// `SIGN`, `FLOOR` or `ABS` of a double.
     Fn(String, Box<E>),
+    /// `UPPER` (every letter, as a Unicode-aware source does) or `RTRIM` (trailing spaces) of a
+    /// text, under its operand's collation.
+    Text(String, Box<E>),
     Agg(String, Option<Box<E>>),
 }
 
-/// A statement: its items, table, joins (select of a table, alias, ON left = right), filter,
-/// group keys and whether it has `HAVING COUNT(*) > 0`.
+/// A statement: its items, table (or the `UNION ALL` of statements), joins (select of a table,
+/// alias, ON left = right, each side with its `COLLATE` if any), filter, group keys and whether
+/// it has `HAVING COUNT(*) > 0`.
 struct Select {
     items: Vec<(E, Option<String>)>,
     /// `TOP (n)`.
     top: Option<usize>,
     table: String,
-    joins: Vec<(Select, String, String)>,
+    /// `FROM (SELECT … UNION ALL SELECT …) AS u`: the statements whose rows the table holds.
+    union: Vec<Select>,
+    joins: Vec<(Select, E, E)>,
     filter: Option<E>,
     group: Vec<E>,
 }
@@ -638,9 +646,25 @@ impl Sql {
         if !self.word("FROM") {
             return None;
         }
-        let mut table = self.ident()?;
-        while self.sym(".") {
+        let mut union = Vec::new();
+        let mut table = String::new();
+        if self.sym("(") {
+            union.push(self.select()?);
+            while self.word("UNION") {
+                if !self.word("ALL") {
+                    return None;
+                }
+                union.push(self.select()?);
+            }
+            if !(self.sym(")") && self.word("AS")) {
+                return None;
+            }
+            self.ident()?;
+        } else {
             table = self.ident()?;
+            while self.sym(".") {
+                table = self.ident()?;
+            }
         }
         let mut joins = Vec::new();
         while self.word("LEFT") {
@@ -655,11 +679,11 @@ impl Sql {
             if !self.word("ON") {
                 return None;
             }
-            let left = self.ident()?;
+            let left = self.collated()?;
             if !self.sym("=") {
                 return None;
             }
-            let right = self.ident()?;
+            let right = self.collated()?;
             joins.push((inner, left, right));
         }
         let filter = if self.word("WHERE") {
@@ -687,6 +711,7 @@ impl Sql {
             items,
             top,
             table,
+            union,
             joins,
             filter,
             group,
@@ -724,16 +749,21 @@ impl Sql {
         self.not_and()
     }
 
-    fn not_and(&mut self) -> Option<E> {
-        let mut a = self.additive()?;
-        // `COLLATE "C"`, `COLLATE utf8mb4_bin`, …: a binary collation
+    /// An operand and the `COLLATE "C"`, `COLLATE utf8mb4_bin`, … after it: a binary collation.
+    fn collated(&mut self) -> Option<E> {
+        let a = self.additive()?;
         if self.word("COLLATE") {
             match self.peek()? {
                 Tok::Ident(_) | Tok::Word(_) => self.at += 1,
                 _ => return None,
             }
-            a = E::Collate(Box::new(a));
+            return Some(E::Collate(Box::new(a)));
         }
+        Some(a)
+    }
+
+    fn not_and(&mut self) -> Option<E> {
+        let a = self.collated()?;
         if self.word("IS") {
             let not = self.word("NOT");
             return self.word("NULL").then(|| E::IsNull(Box::new(a), !not));
@@ -927,6 +957,13 @@ impl Sql {
                 let x = self.expr()?;
                 self.sym(")").then(|| E::Fn(w, Box::new(x)))?
             }
+            Tok::Word(w) if ["UPPER", "RTRIM"].contains(&w.as_str()) => {
+                if !self.sym("(") {
+                    return None;
+                }
+                let x = self.expr()?;
+                self.sym(")").then(|| E::Text(w, Box::new(x)))?
+            }
             Tok::Word(w) if w == "NULLIF" => {
                 if !self.sym("(") {
                     return None;
@@ -1119,6 +1156,18 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
                 })
             }
         },
+        E::Text(f, x) => match eval(x, env, group, d)? {
+            V::Null => V::Null,
+            V::T(i) => {
+                let t = text_at(i).ok_or("no such text")?;
+                V::T(text_id(&if f == "UPPER" {
+                    t.to_uppercase()
+                } else {
+                    t.trim_end_matches(' ').to_string()
+                }))
+            }
+            _ => return Err(format!("{f} of a value that is not a text")),
+        },
         E::Agg(f, arg) => {
             let Some(arg) = arg else {
                 return Ok(V::I(group.len() as i64));
@@ -1190,6 +1239,7 @@ fn ty_of(e: &E, cols: &[(String, Ty)]) -> Option<Ty> {
         E::Coalesce(v) => widest(&mut v.iter().map(t)),
         E::Cast(_, ty) => Some(*ty),
         E::Fn(..) => Some(Ty::F),
+        E::Text(..) => Some(Ty::T),
         E::Agg(f, Some(x)) if f != "COUNT" && f != "COUNT_BIG" => t(x),
         _ => Some(Ty::I),
     }
@@ -1306,14 +1356,55 @@ fn table(name: &str, narrow: bool, many: bool) -> Option<Rows> {
 
 /// The rows and columns of `q` (the joined columns after the table's).
 fn rows_of(q: &Select, d: &Dialect) -> Result<Rows, String> {
-    let (mut cols, mut rows) = table(&q.table, d.narrow.is_some(), d.many).ok_or("no such table")?;
+    let (mut cols, mut rows) = if q.union.is_empty() {
+        table(&q.table, d.narrow.is_some(), d.many).ok_or("no such table")?
+    } else {
+        // the branches' rows one after the other, under the first one's columns
+        let mut all: Option<Rows> = None;
+        for b in &q.union {
+            let (bcols, brows) = answer_select(b, d)?;
+            match &mut all {
+                None => all = Some((bcols, brows)),
+                Some((cols, rows)) => {
+                    if bcols.len() != cols.len() {
+                        return Err("the parts of a UNION ALL have different columns".into());
+                    }
+                    let names: Vec<String> = cols.iter().map(|(n, _)| n.clone()).collect();
+                    rows.extend(
+                        brows
+                            .into_iter()
+                            .map(|r| names.iter().cloned().zip(r.into_iter().map(|(_, v)| v)).collect()),
+                    );
+                }
+            }
+        }
+        all.ok_or("an empty UNION ALL")?
+    };
     for (inner, left, right) in &q.joins {
         let (icols, irows) = answer_select(inner, d)?;
+        // the keys compare under an explicit `COLLATE`, else under the collation of REGION
+        // (the right key keeps the one of the column its select renames), else byte for byte
+        let renamed = match right {
+            E::Col(alias) => inner
+                .items
+                .iter()
+                .find(|(_, a)| a.as_deref() == Some(alias.as_str()))
+                .map_or_else(|| right.clone(), |(e, _)| e.clone()),
+            other => other.clone(),
+        };
+        let coll = coll_among(&[left, &renamed], d);
+        let equal = |a: V, b: V| match (a, b) {
+            (V::T(x), V::T(y)) => match (text_at(x), text_at(y)) {
+                (Some(x), Some(y)) => text_order(&x, &y, coll).is_eq(),
+                _ => false,
+            },
+            _ => compare(a, b).is_some_and(|o| o.is_eq()),
+        };
         for r in &mut rows {
-            let key = get(r, left)?;
+            let key = eval(left, r, &[], d)?;
             let hit: Vec<&Env> = irows
                 .iter()
-                .filter(|ir| compare(key, get(ir, right).unwrap_or(V::Null)).is_some_and(|o| o.is_eq()))
+                .filter(|ir| equal(key, eval(right, ir, &[], d).unwrap_or(V::Null)))
                 .collect();
             if hit.len() > 1 {
                 return Err("the fake joins at most one row".into());
@@ -2092,8 +2183,611 @@ fn check(s: &mut Session, connector: &str, visuals: &[String]) {
     assert_eq!(grouped[2]["rows"].as_array().unwrap().len(), 3, "{}", grouped[2]);
 }
 
-/// Relationships a join does not follow (bidirectional, many-to-many, inactive): the visual of a
-/// `RELATED` measure by group reads the rows, and no grouped joined query is sent.
+/// Sales read from two partitions of its source query, its rows up to ID 5 and from ID 4 (IDs 4
+/// and 5 in both, which `Table.Combine` and `UNION ALL` both keep), then every visual: each
+/// takes the grouped path with the rows' values, every statement that reads Sales (named
+/// `sales` as the dialect quotes it) reads both partitions in one `UNION ALL` with each
+/// partition's condition in its own branch, and the notes say so.
+fn partitioned(
+    s: &mut Session,
+    connector: &str,
+    visuals: &[String],
+    statements: &dyn Fn() -> Vec<String>,
+    sales: &str,
+) {
+    let expr = s
+        .model
+        .as_ref()
+        .and_then(|m| m.tables.iter().find(|t| t.name == "Sales"))
+        .and_then(|t| t.partitions.first())
+        .and_then(|p| p.expression.clone())
+        .unwrap();
+    run(
+        s,
+        "partition.set",
+        json!({"table": "Sales", "expression": format!("Table.SelectRows(\n{expr}\n, each [ID] <= 5)")}),
+    );
+    run(
+        s,
+        "partition.add",
+        json!({"table": "Sales", "name": "Sales-new", "mode": "directQuery",
+               "expression": format!("Table.SelectRows(\n{expr}\n, each [ID] >= 4)")}),
+    );
+    run(
+        s,
+        "view.set_direct_query",
+        json!({"allow_connectors": [connector]}),
+    );
+    let before = statements().len();
+    let grouped = compare_paths(s, connector, visuals);
+    for d in &grouped {
+        assert_eq!(d["status"], "ok", "{d}");
+        assert_eq!(path(d), "aggregate", "{d}");
+        let sales_entry = d["direct_query"]["tables"]
+            .as_array()
+            .and_then(|t| t.iter().find(|e| e["table"] == "Sales"))
+            .unwrap();
+        assert_eq!(sales_entry["partitions"], 2, "{d}");
+        assert_eq!(
+            sales_entry["partitions_combined"], "at the source (UNION ALL)",
+            "{d}"
+        );
+    }
+    let sent: Vec<String> = statements().into_iter().skip(before).collect();
+    // every read of Sales's rows (not the connector's description of its columns)
+    let describes = |q: &str| {
+        (q.starts_with("SELECT * FROM ") && q.ends_with(" LIMIT 0"))
+            || q.starts_with("SELECT TOP (0) * FROM ")
+    };
+    let reads: Vec<&String> = sent
+        .iter()
+        .filter(|q| q.contains(sales) && !describes(q))
+        .collect();
+    assert!(!reads.is_empty(), "{sent:#?}");
+    for q in reads {
+        assert_eq!(q.matches(" UNION ALL ").count(), 1, "{q}");
+        assert_eq!(q.matches(sales).count(), 2, "{q}");
+    }
+    // the rows of IDs 4 and 5 counted twice: groups 1, 2, 3 and the blank group
+    assert_eq!(grouped[0]["rows"].as_array().unwrap().len(), 4, "{}", grouped[0]);
+}
+
+/// Visuals grouped by a column of a dimension of a dimension (a snowflake: Category through
+/// Product, Segment through Product and Category) with [`MEASURES`]. Over every sale, some reach
+/// no category (product 20, 30, none), which go to the group of the blank value (Category 3's
+/// blank FACTOR, Segment 8's blank TIER, rows no group names): each visual takes the grouped path
+/// with the rows' values, Sales from one statement joining each table of the chain after the one
+/// before it, the tables of the chain read whole. Over Sales's partition of the sales of product
+/// 10, whose chain is complete, each takes the grouped path with the rows' values and reads no
+/// dimension whole; with the Product → Category relationship both-direction, they read the rows
+/// again.
+fn snowflaked(s: &mut Session, connector: &str, statements: &dyn Fn() -> Vec<String>) {
+    let mut visuals = Vec::new();
+    for field in ["Category[FACTOR]", "Segment[TIER]"] {
+        let mut fields = vec![json!({"role": "Values", "field": field})];
+        fields.extend(
+            MEASURES
+                .iter()
+                .map(|(n, _)| json!({"role": "Values", "field": format!("[{n}]")})),
+        );
+        visuals.push(
+            run(
+                s,
+                "visual.add",
+                json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 400, "width": 300,
+                       "height": 300, "fields": fields}),
+            )["visual"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let before = statements().len();
+    for d in compare_paths(s, connector, &visuals) {
+        assert_eq!(d["status"], "ok", "{d}");
+        assert_eq!(sales_path(&d), "aggregate", "{d}");
+        assert!(
+            d["rows"].as_array().unwrap().iter().any(|r| r[0].is_null()),
+            "the blank group: {d}"
+        );
+        for t in d["direct_query"]["tables"].as_array().unwrap() {
+            if t["table"] != "Sales" {
+                assert_eq!(t["path"], "rows", "{d}");
+            }
+        }
+    }
+    let sent: Vec<String> = statements().into_iter().skip(before).collect();
+    for joins in [2, 3] {
+        assert!(
+            sent.iter()
+                .any(|q| q.matches(" LEFT JOIN ").count() == joins && q.contains(" GROUP BY ")),
+            "{joins} joins\n{sent:#?}"
+        );
+    }
+    let expr = s
+        .model
+        .as_ref()
+        .and_then(|m| m.tables.iter().find(|t| t.name == "Sales"))
+        .and_then(|t| t.partitions.first())
+        .and_then(|p| p.expression.clone())
+        .unwrap();
+    run(
+        s,
+        "partition.set",
+        json!({"table": "Sales", "expression": format!("Table.SelectRows(\n{expr}\n, each [PK] = 10)")}),
+    );
+    run(
+        s,
+        "view.set_direct_query",
+        json!({"allow_connectors": [connector]}),
+    );
+    let before = statements().len();
+    let grouped = compare_paths(s, connector, &visuals);
+    for d in &grouped {
+        assert_eq!(d["status"], "ok", "{d}");
+        assert_eq!(path(d), "aggregate", "{d}");
+        // the category (or segment) of product 10, every table from the grouped statement
+        assert_eq!(d["rows"].as_array().unwrap().len(), 1, "{d}");
+        for t in d["direct_query"]["tables"].as_array().unwrap() {
+            assert_eq!(t["path"], "aggregate", "{d}");
+        }
+    }
+    let sent: Vec<String> = statements().into_iter().skip(before).collect();
+    for joins in [2, 3] {
+        assert!(
+            sent.iter()
+                .any(|q| q.matches(" LEFT JOIN ").count() == joins && q.contains(" GROUP BY ")),
+            "{joins} joins\n{sent:#?}"
+        );
+    }
+    run(
+        s,
+        "relationship.set",
+        json!({"from": "Product[CAT]", "to": "Category[CAT]", "cross_filter": "both"}),
+    );
+    for v in &visuals {
+        let d = data(s, v);
+        assert_ne!(path(&d), "aggregate", "{d}");
+    }
+}
+
+/// A table related to Sales three times (Code, over the source's category table: CAT 1 and 3), on
+/// GRP (active), on QTY and on ID (inactive), and measures that activate the second
+/// (`USERELATIONSHIP`, its columns in either order) or the third: the visual of the first ones by
+/// Code[CAT] takes the grouped path with the rows' values, from one statement joining Code on QTY.
+/// Visuals mixing them with a measure of the active relationship, or with one activating ID, take
+/// it too, one statement per relationship (joining Code on GRP, QTY and ID), also under a filter
+/// on Sales[PK] that leaves CAT 1 with no sale by QTY (blank there, as with the rows); a
+/// visual mixing them with a distinct count reads the rows. `quote` quotes a name as the dialect
+/// does.
+fn activated(
+    s: &mut Session,
+    connector: &str,
+    statements: &dyn Fn() -> Vec<String>,
+    quote: &dyn Fn(&str) -> String,
+) {
+    let expr = s
+        .model
+        .as_ref()
+        .and_then(|m| m.tables.iter().find(|t| t.name == "Category"))
+        .and_then(|t| t.partitions.first())
+        .and_then(|p| p.expression.clone())
+        .unwrap();
+    run(
+        s,
+        "table.add",
+        json!({"name": "Code", "partition": {"source_type": "m", "expression": expr}}),
+    );
+    for c in ["CAT", "FACTOR"] {
+        run(
+            s,
+            "column.add",
+            json!({"table": "Code", "name": c, "data_type": "int64", "source_column": c}),
+        );
+    }
+    run(
+        s,
+        "table.set_storage_mode",
+        json!({"table": "Code", "mode": "directQuery"}),
+    );
+    run(
+        s,
+        "relationship.add",
+        json!({"from": "Sales[GRP]", "to": "Code[CAT]"}),
+    );
+    for from in ["Sales[QTY]", "Sales[ID]"] {
+        run(
+            s,
+            "relationship.add",
+            json!({"from": from, "to": "Code[CAT]", "active": false}),
+        );
+    }
+    for (name, e) in [
+        (
+            "ByQty",
+            "CALCULATE(SUM(Sales[AMOUNT]), USERELATIONSHIP(Sales[QTY], Code[CAT]))",
+        ),
+        (
+            "RowsByQty",
+            "CALCULATE(COUNTROWS(Sales), USERELATIONSHIP(Code[CAT], Sales[QTY]))",
+        ),
+        (
+            "PlusByQty",
+            "CALCULATE(SUMX(Sales, Sales[GRP] + Sales[PRICE]), USERELATIONSHIP(Sales[QTY], Code[CAT]))",
+        ),
+        ("Total amount", "SUM(Sales[AMOUNT])"),
+        (
+            "ById",
+            "CALCULATE(SUM(Sales[PRICE]), USERELATIONSHIP(Sales[ID], Code[CAT]))",
+        ),
+        ("Prices", "DISTINCTCOUNT(Sales[PRICE])"),
+    ] {
+        run(
+            s,
+            "measure.add",
+            json!({"table": "Sales", "name": name, "expression": e}),
+        );
+    }
+    let visual = |s: &mut Session, measures: &[&str]| {
+        let mut fields = vec![json!({"role": "Values", "field": "Code[CAT]"})];
+        fields.extend(
+            measures
+                .iter()
+                .map(|n| json!({"role": "Values", "field": format!("[{n}]")})),
+        );
+        run(
+            s,
+            "visual.add",
+            json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 400, "width": 300,
+                   "height": 300, "fields": fields}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let by_qty = visual(s, &["ByQty", "RowsByQty", "PlusByQty"]);
+    let mixed = visual(s, &["ByQty", "Total amount"]);
+    let three = visual(s, &["RowsByQty", "Total amount", "ById", "PlusByQty"]);
+    let filtered = visual(s, &["ByQty", "Total amount"]);
+    run(
+        s,
+        "visual.filter",
+        json!({"page": "Main", "visual": filtered, "field": "Sales[PK]", "op": "=", "value": 10}),
+    );
+    let distinct = visual(s, &["ByQty", "Prices"]);
+    run(
+        s,
+        "view.set_direct_query",
+        json!({"allow_connectors": [connector]}),
+    );
+    let before = statements().len();
+    let grouped = compare_paths(s, connector, &[by_qty, mixed, three, filtered]);
+    for d in &grouped {
+        assert_eq!(d["status"], "ok", "{d}");
+        assert_eq!(path(d), "aggregate", "{d}");
+    }
+    // CAT 1 (QTY 1), CAT 3 (QTY 3) and the blank row (every other QTY)
+    assert_eq!(grouped[0]["rows"].as_array().unwrap().len(), 3, "{}", grouped[0]);
+    // CAT 1 and 3 by GRP and by QTY, and the blank row
+    assert_eq!(grouped[1]["rows"].as_array().unwrap().len(), 3, "{}", grouped[1]);
+    // the sales of product 10 (IDs 1, 3, 7: GRP 1, 2, 3; QTY 4, 7, 5; ID 7 without an amount):
+    // CAT 1 by GRP alone, blank for ByQty, and the blank row of both
+    let rows = grouped[3]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{}", grouped[3]);
+    assert!(
+        rows.iter()
+            .any(|r| r[0] == 1 && r[1].is_null() && !r[2].is_null()),
+        "ByQty blank for CAT 1: {}",
+        grouped[3]
+    );
+    let d = data(s, &distinct);
+    assert_eq!(path(&d), "rows", "{d}");
+    let sent: Vec<String> = statements().into_iter().skip(before).collect();
+    for column in ["QTY", "GRP", "ID"] {
+        let on = format!(" ON {} = ", quote(column));
+        assert!(
+            sent.iter()
+                .any(|q| q.contains(" LEFT JOIN ") && q.contains(&on) && q.contains(" GROUP BY ")),
+            "{on}\n{sent:#?}"
+        );
+    }
+    // the mixed visual's note lists both statements
+    let d = &grouped[1];
+    let sales = d["direct_query"]["tables"]
+        .as_array()
+        .and_then(|t| t.iter().find(|e| e["table"] == "Sales"))
+        .unwrap();
+    assert_eq!(sales["queries"].as_array().unwrap().len(), 2, "{d}");
+}
+
+/// Two tables related to Sales on text keys: Sales[REGION] → Zone[REGION] (Zone over the
+/// source's category table: `é` and `e`, spelt one way in Sales too, whose `É` the model keeps
+/// apart from `é`) and Sales[REGION] → Area[REGION] (Area over the source's product of PK 10:
+/// `east`, which the model also finds in Sales as `East`, `east` and `East `). A visual by
+/// Zone[REGION] of measures of Sales (one through `RELATED` of Product) takes the grouped path
+/// with the rows' values, from one statement joining Zone on REGION, whose condition starts
+/// with `left` and ends with `right` as the dialect writes it (an explicit binary collation on
+/// both sides when the column has a case-insensitive one); the same visual by Area[REGION]
+/// reads the rows, as the source's binary match would miss two of the three spellings the
+/// model relates to `east`.
+fn text_keyed(
+    s: &mut Session,
+    connector: &str,
+    statements: &dyn Fn() -> Vec<String>,
+    (left, right): (&str, &str),
+) {
+    let expr_of = |s: &Session, table: &str| {
+        s.model
+            .as_ref()
+            .and_then(|m| m.tables.iter().find(|t| t.name == table))
+            .and_then(|t| t.partitions.first())
+            .and_then(|p| p.expression.clone())
+            .unwrap()
+    };
+    let zone = expr_of(s, "Category");
+    let area = format!("Table.SelectRows(\n{}\n, each [PK] = 10)", expr_of(s, "Product"));
+    for (name, expr, other) in [("Zone", zone, "RATE"), ("Area", area, "WEIGHT")] {
+        run(
+            s,
+            "table.add",
+            json!({"name": name, "partition": {"source_type": "m", "expression": expr}}),
+        );
+        for (c, ty) in [("REGION", "string"), (other, "double")] {
+            run(
+                s,
+                "column.add",
+                json!({"table": name, "name": c, "data_type": ty, "source_column": c}),
+            );
+        }
+        run(
+            s,
+            "table.set_storage_mode",
+            json!({"table": name, "mode": "directQuery"}),
+        );
+        run(
+            s,
+            "relationship.add",
+            json!({"from": "Sales[REGION]", "to": format!("{name}[REGION]")}),
+        );
+    }
+    for (name, e) in [
+        ("KeyAmount", "SUM(Sales[AMOUNT])"),
+        ("KeyRows", "COUNTROWS(Sales)"),
+    ] {
+        run(
+            s,
+            "measure.add",
+            json!({"table": "Sales", "name": name, "expression": e}),
+        );
+    }
+    let visual = |s: &mut Session, by: &str| {
+        let fields: Vec<Value> = [by, "[KeyAmount]", "[KeyRows]", "[Plus]", "[Listed]"]
+            .iter()
+            .map(|f| json!({"role": "Values", "field": f}))
+            .collect();
+        run(
+            s,
+            "visual.add",
+            json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 400, "width": 300,
+                   "height": 300, "fields": fields}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let by_zone = visual(s, "Zone[REGION]");
+    let by_area = visual(s, "Area[REGION]");
+    run(
+        s,
+        "view.set_direct_query",
+        json!({"allow_connectors": [connector]}),
+    );
+    let before = statements().len();
+    let got = compare_paths(s, connector, &[by_zone, by_area]);
+    assert_eq!(got[0]["status"], "ok", "{}", got[0]);
+    assert_eq!(path(&got[0]), "aggregate", "{}", got[0]);
+    // `é` (sale 4), `e` (sale 6) and the blank row (every other sale)
+    assert_eq!(got[0]["rows"].as_array().unwrap().len(), 3, "{}", got[0]);
+    assert_eq!(path(&got[1]), "rows", "{}", got[1]);
+    // `east` and the blank row
+    assert_eq!(got[1]["rows"].as_array().unwrap().len(), 2, "{}", got[1]);
+    // spelt several ways with values outside ASCII (Sales holds `é` and `É`): the note says why
+    let why = got[1]["direct_query"]["rows_because"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(why.contains("spelt several ways"), "{}", got[1]);
+    let sent: Vec<String> = statements().into_iter().skip(before).collect();
+    let conditions = join_conditions;
+    assert!(
+        sent.iter().any(|q| q.contains(" GROUP BY ")
+            && conditions(q)
+                .iter()
+                .any(|c| c.starts_with(left) && c.ends_with(right))),
+        "{left} … {right}\n{sent:#?}"
+    );
+}
+
+/// Each join condition of statement `q`: what follows ` ON ` up to the next clause.
+fn join_conditions(q: &str) -> Vec<String> {
+    q.split(" ON ")
+        .skip(1)
+        .map(|c| {
+            [" LEFT JOIN ", " WHERE ", " GROUP BY "]
+                .iter()
+                .fold(c, |c, end| c.split(end).next().unwrap_or(c))
+                .to_string()
+        })
+        .collect()
+}
+
+/// A text key spelt several ways (G10): Spelt holds the sales of ASCII regions (`East`, `east`,
+/// `West`, a blank, `e`, `East `, `west`: every sale but 4 and 8) and Dir the regions of sales 2
+/// and 3 (`east`, `West`), related on REGION. The model relates `East`, `east` and `East ` to
+/// `east` and `west` to `West`, so the visual by Dir[REGION] is answered by a `GROUP BY` joined on
+/// both keys upper-cased without trailing spaces (an `ON` starting with `on`), with the rows'
+/// values: `east`, `West` and the blank row (`e` and the blank sale).
+fn text_spelt(s: &mut Session, connector: &str, statements: &dyn Fn() -> Vec<String>, on: &str) {
+    let sales = s
+        .model
+        .as_ref()
+        .and_then(|m| m.tables.iter().find(|t| t.name == "Sales"))
+        .and_then(|t| t.partitions.first())
+        .and_then(|p| p.expression.clone())
+        .unwrap();
+    for (name, rows, cols) in [
+        (
+            "Spelt",
+            "[ID] <> 4 and [ID] <> 8",
+            [("REGION", "string"), ("AMOUNT", "decimal"), ("QTY", "int64")].as_slice(),
+        ),
+        (
+            "Dir",
+            "[ID] = 2 or [ID] = 3",
+            [("REGION", "string"), ("PRICE", "double")].as_slice(),
+        ),
+    ] {
+        let expr = format!("Table.SelectRows(\n{sales}\n, each {rows})");
+        run(
+            s,
+            "table.add",
+            json!({"name": name, "partition": {"source_type": "m", "expression": expr}}),
+        );
+        for (c, ty) in cols {
+            run(
+                s,
+                "column.add",
+                json!({"table": name, "name": c, "data_type": ty, "source_column": c}),
+            );
+        }
+        run(
+            s,
+            "table.set_storage_mode",
+            json!({"table": name, "mode": "directQuery"}),
+        );
+    }
+    run(
+        s,
+        "relationship.add",
+        json!({"from": "Spelt[REGION]", "to": "Dir[REGION]"}),
+    );
+    for (name, e) in [
+        ("SpeltAmount", "SUM(Spelt[AMOUNT])"),
+        ("SpeltRows", "COUNTROWS(Spelt)"),
+        ("SpeltQty", "SUM(Spelt[QTY])"),
+    ] {
+        run(
+            s,
+            "measure.add",
+            json!({"table": "Spelt", "name": name, "expression": e}),
+        );
+    }
+    let fields: Vec<Value> = [
+        "Dir[REGION]",
+        "Dir[PRICE]",
+        "[SpeltAmount]",
+        "[SpeltRows]",
+        "[SpeltQty]",
+    ]
+    .iter()
+    .map(|f| json!({"role": "Values", "field": f}))
+    .collect();
+    let v = run(
+        s,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 400, "width": 300,
+               "height": 300, "fields": fields}),
+    )["visual"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(
+        s,
+        "view.set_direct_query",
+        json!({"allow_connectors": [connector]}),
+    );
+    let before = statements().len();
+    let got = compare_paths(s, connector, &[v]);
+    assert_eq!(got[0]["status"], "ok", "{}", got[0]);
+    assert_eq!(path(&got[0]), "aggregate", "{}", got[0]);
+    assert_eq!(got[0]["rows"].as_array().unwrap().len(), 3, "{}", got[0]);
+    let sent: Vec<String> = statements().into_iter().skip(before).collect();
+    assert!(
+        sent.iter()
+            .any(|q| q.contains(" GROUP BY ") && join_conditions(q).iter().any(|c| c.starts_with(on))),
+        "{on}\n{sent:#?}"
+    );
+}
+
+/// A relationship filtering both ways (Sales → Product): the visual by Product[CAT] filtered on
+/// the fact's own column (Sales[GRP] in 1, 2) is answered by a joined `GROUP BY` with the rows'
+/// values (categories 1, 2 and the blank row); filtered on Product[CAT], it reads the rows and its
+/// note says why.
+fn both_ways(s: &mut Session, connector: &str, statements: &dyn Fn() -> Vec<String>) {
+    for (name, e) in [
+        ("BothAmount", "SUM(Sales[AMOUNT])"),
+        ("BothRows", "COUNTROWS(Sales)"),
+    ] {
+        run(
+            s,
+            "measure.add",
+            json!({"table": "Sales", "name": name, "expression": e}),
+        );
+    }
+    run(
+        s,
+        "relationship.set",
+        json!({"from": "Sales[PK]", "to": "Product[PK]", "cross_filter": "both"}),
+    );
+    let mut visuals = Vec::new();
+    for filter in [
+        json!({"field": "Sales[GRP]", "in": [1, 2]}),
+        json!({"field": "Product[CAT]", "in": [2]}),
+    ] {
+        let fields = json!([{"role": "Values", "field": "Product[CAT]"},
+                            {"role": "Values", "field": "[BothAmount]"},
+                            {"role": "Values", "field": "[BothRows]"}]);
+        let v = run(
+            s,
+            "visual.add",
+            json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 400, "width": 300,
+                   "height": 300, "fields": fields}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut f = filter;
+        f["page"] = json!("Main");
+        f["visual"] = json!(v);
+        run(s, "visual.filter", f);
+        visuals.push(v);
+    }
+    run(
+        s,
+        "view.set_direct_query",
+        json!({"allow_connectors": [connector]}),
+    );
+    let before = statements().len();
+    let got = compare_paths(s, connector, &visuals);
+    assert_eq!(got[0]["status"], "ok", "{}", got[0]);
+    assert_eq!(sales_path(&got[0]), "aggregate", "{}", got[0]);
+    assert_eq!(got[0]["rows"].as_array().unwrap().len(), 3, "{}", got[0]);
+    assert!(
+        statements().iter().skip(before).any(|q| is_joined_group(q)),
+        "{:#?}",
+        statements()
+    );
+    assert_eq!(got[1]["status"], "ok", "{}", got[1]);
+    assert_eq!(sales_path(&got[1]), "rows", "{}", got[1]);
+    let why = got[1]["direct_query"]["rows_because"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(why.contains("both ways"), "{}", got[1]);
+}
+
+/// Relationships a join does not follow (bidirectional for a dimension only `RELATED` reads,
+/// many-to-many, inactive): the visual of a `RELATED` measure by group is not answered from
+/// groups, and no grouped joined query is sent (filtering both ways, the page's visual by a
+/// Product column is joined, as [`both_ways`] checks, so only this visual's path is checked).
 fn hostile(s: &mut Session, visual: &str, joined: &dyn Fn() -> usize) {
     for change in [
         json!({"cross_filter": "both"}),
@@ -2107,8 +2801,10 @@ fn hostile(s: &mut Session, visual: &str, joined: &dyn Fn() -> usize) {
         run(s, "relationship.set", p);
         let before = joined();
         let d = data(s, visual);
-        assert_ne!(path(&d), "aggregate", "{change}: {d}");
-        assert_eq!(joined(), before, "{change}");
+        assert_ne!(sales_path(&d), "aggregate", "{change}: {d}");
+        if change["cross_filter"] != "both" {
+            assert_eq!(joined(), before, "{change}");
+        }
     }
 }
 
@@ -2624,6 +3320,131 @@ mod postgres {
             );
         });
         (srv, dir, s, visuals)
+    }
+
+    #[test]
+    fn postgresql_partitions_are_read_in_one_union_all() {
+        let (srv, _dir, mut s, visuals) = start("shop", &PG, MEASURES);
+        partitioned(
+            &mut s,
+            "postgresql",
+            &visuals,
+            &|| srv.seen().prepared,
+            "\"sales\"",
+        );
+    }
+
+    /// A Dual table read alone (no DirectQuery table in the visual): with no imported rows
+    /// stored, from its source, as Desktop does on a cache miss; once a refresh has stored them,
+    /// from those rows, with no statement on it sent, as Desktop does on a cache hit.
+    #[test]
+    fn postgresql_a_dual_table_read_alone_is_read_from_its_source_until_it_has_imported_rows() {
+        let (srv, _dir, mut s, _) = start("shop", &PG, MEASURES);
+        run(
+            &mut s,
+            "table.set_storage_mode",
+            json!({"table": "Product", "mode": "dual"}),
+        );
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Product", "name": "Total weight", "expression": "SUM(Product[WEIGHT])"}),
+        );
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 400, "width": 300, "height": 300,
+                   "fields": [{"role": "Values", "field": "Product[CAT]"}, {"role": "Values", "field": "[Total weight]"}]}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run(
+            &mut s,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["postgresql"]}),
+        );
+        let live = data(&s, &v);
+        assert_eq!(live["status"], "ok", "{live}");
+        // categories 1 and 2
+        assert_eq!(live["rows"].as_array().unwrap().len(), 2, "{live}");
+        assert_eq!(live["direct_query"]["tables"][0]["table"], "Product", "{live}");
+        run(
+            &mut s,
+            "model.refresh",
+            json!({"allow_connectors": ["postgresql"]}),
+        );
+        run(
+            &mut s,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["postgresql"]}),
+        );
+        let before = srv.seen().prepared.len();
+        let cached = data(&s, &v);
+        assert_eq!(cached["status"], "ok", "{cached}");
+        // the fact's keys are still read (whether Product has a blank row), Product no longer;
+        // the page's other visuals join it with the DirectQuery fact, at the source (Dual)
+        let tables = cached["direct_query"]["tables"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(tables.iter().all(|t| t["table"] != "Product"), "{cached}");
+        let sent = srv.seen().prepared;
+        let reads_product = |q: &String| {
+            q.contains("FROM \"public\".\"product\"")
+                && !["LIMIT 0", "COUNT(", "GROUP BY", "JOIN"]
+                    .iter()
+                    .any(|w| q.contains(w))
+        };
+        assert!(sent[..before].iter().any(reads_product), "{sent:#?}");
+        assert!(!sent[before..].iter().any(reads_product), "{sent:#?}");
+        assert!(same(&values(&live), &values(&cached)), "{live}\n{cached}");
+    }
+
+    #[test]
+    fn postgresql_snowflaked_dimensions_are_joined_in_the_group_by() {
+        let (srv, _dir, mut s, _) = start("shop", &PG, MEASURES);
+        snowflaked(&mut s, "postgresql", &|| srv.seen().prepared);
+    }
+
+    #[test]
+    fn postgresql_measures_activating_an_inactive_relationship_are_joined_on_it() {
+        let (srv, _dir, mut s, _) = start("shop", &PG, MEASURES);
+        activated(&mut s, "postgresql", &|| srv.seen().prepared, &|n| {
+            format!("\"{n}\"")
+        });
+    }
+
+    /// `text` columns compare exactly: Zone is joined on them as they are.
+    #[test]
+    fn postgresql_text_keys_are_joined_where_each_value_is_spelt_one_way() {
+        let (srv, _dir, mut s, _) = start("shop", &PG, MEASURES);
+        text_keyed(
+            &mut s,
+            "postgresql",
+            &|| srv.seen().prepared,
+            ("\"REGION\" = \"bicraft_join", "\""),
+        );
+    }
+
+    /// Keys spelt several ways in ASCII: joined on `UPPER(RTRIM(…) COLLATE "C")` of both sides.
+    #[test]
+    fn postgresql_text_keys_spelt_several_ways_are_joined_upper_cased() {
+        let (srv, _dir, mut s, _) = start("shop", &PG, MEASURES);
+        text_spelt(
+            &mut s,
+            "postgresql",
+            &|| srv.seen().prepared,
+            "UPPER(RTRIM(\"REGION\") COLLATE \"C\") = \"bicraft_join",
+        );
+    }
+
+    /// A relationship filtering both ways: joined for a filter on the fact, the rows for one on
+    /// the dimension.
+    #[test]
+    fn postgresql_relationships_filtering_both_ways_are_joined_for_filters_on_the_fact() {
+        let (srv, _dir, mut s, _) = start("shop", &PG, MEASURES);
+        both_ways(&mut s, "postgresql", &|| srv.seen().prepared);
     }
 
     #[test]
@@ -3392,6 +4213,59 @@ mod mysql {
     }
 
     #[test]
+    fn mysql_partitions_are_read_in_one_union_all() {
+        let (srv, _dir, mut s, visuals) = start(MEASURES);
+        partitioned(&mut s, "mysql", &visuals, &|| srv.seen().queries, "`sales`");
+    }
+
+    #[test]
+    fn mysql_snowflaked_dimensions_are_joined_in_the_group_by() {
+        let (srv, _dir, mut s, _) = start(MEASURES);
+        snowflaked(&mut s, "mysql", &|| srv.seen().queries);
+    }
+
+    #[test]
+    fn mysql_measures_activating_an_inactive_relationship_are_joined_on_it() {
+        let (srv, _dir, mut s, _) = start(MEASURES);
+        activated(&mut s, "mysql", &|| srv.seen().queries, &|n| format!("`{n}`"));
+    }
+
+    /// A case- and accent-insensitive collation: Zone is joined under `COLLATE utf8mb4_bin` on
+    /// both sides (the fake matching `É` with `e` and `é` without it).
+    #[test]
+    fn mysql_text_keys_are_joined_under_a_binary_collation() {
+        let (srv, _dir, mut s, _) = start_with(MEASURES, Some(("utf8mb4", "utf8mb4_0900_ai_ci")));
+        text_keyed(
+            &mut s,
+            "mysql",
+            &|| srv.seen().queries,
+            (
+                "`REGION` COLLATE utf8mb4_bin = `bicraft_join",
+                "` COLLATE utf8mb4_bin",
+            ),
+        );
+    }
+
+    /// Keys spelt several ways in ASCII: joined on `UPPER(RTRIM(… COLLATE utf8mb4_bin))` of both
+    /// sides.
+    #[test]
+    fn mysql_text_keys_spelt_several_ways_are_joined_upper_cased() {
+        let (srv, _dir, mut s, _) = start_with(MEASURES, Some(("utf8mb4", "utf8mb4_0900_ai_ci")));
+        text_spelt(
+            &mut s,
+            "mysql",
+            &|| srv.seen().queries,
+            "UPPER(RTRIM(`REGION` COLLATE utf8mb4_bin)) COLLATE utf8mb4_bin = `bicraft_join",
+        );
+    }
+
+    #[test]
+    fn mysql_relationships_filtering_both_ways_are_joined_for_filters_on_the_fact() {
+        let (srv, _dir, mut s, _) = start(MEASURES);
+        both_ways(&mut s, "mysql", &|| srv.seen().queries);
+    }
+
+    #[test]
     fn mysql_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
         let (srv, _dir, mut s, visuals) = start(MEASURES);
         check(&mut s, "mysql", &visuals);
@@ -3758,6 +4632,67 @@ mod snowflake {
     }
 
     #[test]
+    fn snowflake_partitions_are_read_in_one_union_all() {
+        let (server, _dir, mut s, visuals) = start(MEASURES);
+        partitioned(
+            &mut s,
+            "snowflake",
+            &visuals,
+            &|| server.statements(),
+            "\"sales\"",
+        );
+    }
+
+    #[test]
+    fn snowflake_snowflaked_dimensions_are_joined_in_the_group_by() {
+        let (server, _dir, mut s, _) = start(MEASURES);
+        snowflaked(&mut s, "snowflake", &|| server.statements());
+    }
+
+    #[test]
+    fn snowflake_measures_activating_an_inactive_relationship_are_joined_on_it() {
+        let (server, _dir, mut s, _) = start(MEASURES);
+        activated(&mut s, "snowflake", &|| server.statements(), &|n| {
+            format!("\"{n}\"")
+        });
+    }
+
+    /// A case-insensitive collation (`en-ci`): Zone is joined under `COLLATE(…, 'utf8')` on both
+    /// sides.
+    #[test]
+    fn snowflake_text_keys_are_joined_under_a_binary_collation() {
+        let (server, _dir, mut s, _) = start_with(MEASURES, "text en-ci");
+        text_keyed(
+            &mut s,
+            "snowflake",
+            &|| server.statements(),
+            (
+                "COLLATE(\"REGION\", 'utf8') = COLLATE(\"bicraft_join",
+                "\", 'utf8')",
+            ),
+        );
+    }
+
+    /// Keys spelt several ways in ASCII: joined on `UPPER(RTRIM(COLLATE(…, 'utf8')))` of both
+    /// sides.
+    #[test]
+    fn snowflake_text_keys_spelt_several_ways_are_joined_upper_cased() {
+        let (server, _dir, mut s, _) = start_with(MEASURES, "text en-ci");
+        text_spelt(
+            &mut s,
+            "snowflake",
+            &|| server.statements(),
+            "COLLATE(UPPER(RTRIM(COLLATE(\"REGION\", 'utf8'))), 'utf8') = COLLATE(\"bicraft_join",
+        );
+    }
+
+    #[test]
+    fn snowflake_relationships_filtering_both_ways_are_joined_for_filters_on_the_fact() {
+        let (server, _dir, mut s, _) = start(MEASURES);
+        both_ways(&mut s, "snowflake", &|| server.statements());
+    }
+
+    #[test]
     fn snowflake_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
         let (server, _dir, mut s, visuals) = start(&all_measures());
         check(&mut s, "snowflake", &visuals);
@@ -4087,6 +5022,73 @@ mod sqlserver {
     }
 
     #[test]
+    fn sql_server_partitions_are_read_in_one_union_all() {
+        let (srv, _dir, mut s, visuals) = start(MEASURES);
+        partitioned(&mut s, "sqlserver", &visuals, &|| srv.seen().batches, "[sales]");
+    }
+
+    #[test]
+    fn sql_server_snowflaked_dimensions_are_joined_in_the_group_by() {
+        let (srv, _dir, mut s, _) = start(MEASURES);
+        snowflaked(&mut s, "sqlserver", &|| srv.seen().batches);
+    }
+
+    #[test]
+    fn sql_server_measures_activating_an_inactive_relationship_are_joined_on_it() {
+        let (srv, _dir, mut s, _) = start(MEASURES);
+        activated(&mut s, "sqlserver", &|| srv.seen().batches, &|n| format!("[{n}]"));
+    }
+
+    /// A `BIN2` column compares exactly up to trailing spaces: Zone is joined on it as it is; a
+    /// `CI_AS` one under `COLLATE Latin1_General_100_BIN2` on both sides.
+    #[test]
+    fn sql_server_text_keys_are_joined_under_a_binary_collation() {
+        let (srv, _dir, mut s, _) = start(MEASURES);
+        text_keyed(
+            &mut s,
+            "sqlserver",
+            &|| srv.seen().batches,
+            ("[REGION] = [bicraft_join", "]"),
+        );
+        let (srv, _dir, mut s, _) = start_with(MEASURES, NV_CI_AS);
+        text_keyed(
+            &mut s,
+            "sqlserver",
+            &|| srv.seen().batches,
+            (
+                "[REGION] COLLATE Latin1_General_100_BIN2 = [bicraft_join",
+                "] COLLATE Latin1_General_100_BIN2",
+            ),
+        );
+    }
+
+    /// Keys spelt several ways in ASCII: joined on `UPPER(RTRIM(…))` of both sides (a `BIN2`
+    /// column), under `COLLATE Latin1_General_100_BIN2` (a `CI_AS` one).
+    #[test]
+    fn sql_server_text_keys_spelt_several_ways_are_joined_upper_cased() {
+        let (srv, _dir, mut s, _) = start(MEASURES);
+        text_spelt(
+            &mut s,
+            "sqlserver",
+            &|| srv.seen().batches,
+            "UPPER(RTRIM([REGION])) = [bicraft_join",
+        );
+        let (srv, _dir, mut s, _) = start_with(MEASURES, NV_CI_AS);
+        text_spelt(
+            &mut s,
+            "sqlserver",
+            &|| srv.seen().batches,
+            "UPPER(RTRIM([REGION] COLLATE Latin1_General_100_BIN2)) COLLATE Latin1_General_100_BIN2 = [bicraft_join",
+        );
+    }
+
+    #[test]
+    fn sql_server_relationships_filtering_both_ways_are_joined_for_filters_on_the_fact() {
+        let (srv, _dir, mut s, _) = start(MEASURES);
+        both_ways(&mut s, "sqlserver", &|| srv.seen().batches);
+    }
+
+    #[test]
     fn sql_server_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
         let (srv, _dir, mut s, visuals) = start(&all_measures());
         check(&mut s, "sqlserver", &visuals);
@@ -4394,6 +5396,61 @@ mod databricks {
             })));
         });
         (server, dir, s, visuals)
+    }
+
+    #[test]
+    fn databricks_partitions_are_read_in_one_union_all() {
+        let (server, _dir, mut s, visuals) = start(MEASURES);
+        partitioned(&mut s, "databricks", &visuals, &|| server.statements(), "`sales`");
+    }
+
+    #[test]
+    fn databricks_snowflaked_dimensions_are_joined_in_the_group_by() {
+        let (server, _dir, mut s, _) = start(MEASURES);
+        snowflaked(&mut s, "databricks", &|| server.statements());
+    }
+
+    #[test]
+    fn databricks_measures_activating_an_inactive_relationship_are_joined_on_it() {
+        let (server, _dir, mut s, _) = start(MEASURES);
+        activated(&mut s, "databricks", &|| server.statements(), &|n| {
+            format!("`{n}`")
+        });
+    }
+
+    /// A case-insensitive collation (`UTF8_LCASE`): Zone is joined under `COLLATE UTF8_BINARY` on
+    /// both sides.
+    #[test]
+    fn databricks_text_keys_are_joined_under_a_binary_collation() {
+        let (server, _dir, mut s, _) = start_with(MEASURES, "string collate UTF8_LCASE");
+        text_keyed(
+            &mut s,
+            "databricks",
+            &|| server.statements(),
+            (
+                "`REGION` COLLATE UTF8_BINARY = `bicraft_join",
+                "` COLLATE UTF8_BINARY",
+            ),
+        );
+    }
+
+    /// Keys spelt several ways in ASCII: joined on `UPPER(RTRIM(… COLLATE UTF8_BINARY))` of both
+    /// sides.
+    #[test]
+    fn databricks_text_keys_spelt_several_ways_are_joined_upper_cased() {
+        let (server, _dir, mut s, _) = start_with(MEASURES, "string collate UTF8_LCASE");
+        text_spelt(
+            &mut s,
+            "databricks",
+            &|| server.statements(),
+            "UPPER(RTRIM(`REGION` COLLATE UTF8_BINARY)) COLLATE UTF8_BINARY = `bicraft_join",
+        );
+    }
+
+    #[test]
+    fn databricks_relationships_filtering_both_ways_are_joined_for_filters_on_the_fact() {
+        let (server, _dir, mut s, _) = start(MEASURES);
+        both_ways(&mut s, "databricks", &|| server.statements());
     }
 
     #[test]
