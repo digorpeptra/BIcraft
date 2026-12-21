@@ -65,6 +65,7 @@ bicraft-pbir.workspace = true
 bicraft-pbix.workspace = true
 bicraft-pbixwriter.workspace = true
 bicraft-powerpivot.workspace = true
+bicraft-rdl.workspace = true
 bicraft-render.workspace = true
 # Insert › Icons (icon.add, icon.search): the vendored Lucide icon set.
 bicraft-lucide.workspace = true

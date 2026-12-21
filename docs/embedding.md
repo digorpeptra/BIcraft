@@ -291,5 +291,8 @@ Report only** (Esc leaves it). These are view settings of the window, not engine
 - Without `--viewer-logins-dir`, a restart forgets the revoked ids (rotate the secret for a lasting
   cancel).
 - The embed page has no export or print buttons (its view answers a reader's viewer exports).
-- The embed page and its renewal messages were checked by unit and socket tests, not yet in a
-  browser.
+- Checked in a browser on 2026-12-21 (release 0.10.0, Chromium): framing, drawing, cross-highlight,
+  renewal, refusal of another report's token and revocation behave as described. After a
+  revocation or an expiry the frame keeps its last drawing under a technical error line and does
+  not yet say plainly that access has ended; the frame gives screen readers no accessibility tree
+  (G162).

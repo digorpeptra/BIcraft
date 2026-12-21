@@ -264,6 +264,12 @@ fn step_settings_read_back_and_rewrite_the_step() {
         json!({"kind": "column_op", "op": "round", "count": 2, "columns": ["Qty"], "add": false}),
         json!({"kind": "column_op", "op": "multiply", "number": 1.5, "columns": ["Qty"], "add": false}),
         json!({"kind": "column_op", "op": "subtract", "number": -3.0, "columns": ["Qty"], "add": true, "name": "D"}),
+        json!({"kind": "keep_columns", "columns": ["City", "Qty"]}),
+        json!({"kind": "filter_values", "column": "City", "values": ["Paris", null], "exclude": false}),
+        json!({"kind": "filter_values", "column": "Qty", "values": [1.0, 2.0], "exclude": true}),
+        json!({"kind": "column_op", "op": "is_even", "columns": ["Qty"], "add": true, "name": "Even"}),
+        json!({"kind": "add_column", "name": "Twice", "formula": "[Qty] + [Qty]"}),
+        json!({"kind": "add_column", "name": "Label", "formula": "Text.Upper([City]) & \"!\"", "type": "text"}),
     ];
     for step in cases {
         let v = run(&mut s, "query.apply_step", json!({"name": "Sales", "step": step}));

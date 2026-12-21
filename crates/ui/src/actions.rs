@@ -112,6 +112,15 @@ pub fn project_new(dir: &str, name: &str) -> Call {
     call("project.new", json!({"dir": dir, "name": name}))
 }
 
+/// Adds the reader's scroll positions `scroll` to an export's params (`report.render`,
+/// `report.export_pdf`, `report.print` or a viewer's export): each visual is exported as it is
+/// shown, from the first item the reader scrolled it to (#35).
+pub fn put_scroll(params: &mut Value, scroll: &crate::pages::Scrolls) {
+    if !scroll.is_empty() {
+        params["scroll"] = json!(scroll);
+    }
+}
+
 /// Renders one page to a PNG file.
 pub fn report_render(page: &str, out: &str) -> Call {
     call("report.render", json!({"page": page, "out": out}))

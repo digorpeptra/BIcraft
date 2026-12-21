@@ -18,6 +18,9 @@ bicraft-visuals.workspace = true
 # M completion, hover and signature help in the Power Query editor (m_box.rs): the catalogue
 # and the language services the engine's m.complete, m.hover and m.signature also use.
 bicraft-mlang.workspace = true
+# DAX completion and signature help in the formula bar (formula.rs): the services the language
+# server (crates/lsp) also uses.
+bicraft-daxlang.workspace = true
 # Backstage dates through the shared calendar (already in the build through bicraft-render; G37)
 bicraft-locale.workspace = true
 # Insert › Icons (icon_gallery.rs): the vendored Lucide icon set the engine's icon.add inserts.

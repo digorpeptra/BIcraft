@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Report xmlns="http://schemas.microsoft.com/sqlserver/reporting/2008/01/reportdefinition">
+  <DataSources>
+    <DataSource Name="Cube">
+      <ConnectionProperties>
+        <DataProvider>OLEDB-MD</DataProvider>
+        <ConnectString>Provider=MSOLAP;Data Source=olap.example.test;Initial Catalog=Shop</ConnectString>
+        <IntegratedSecurity>true</IntegratedSecurity>
+      </ConnectionProperties>
+    </DataSource>
+  </DataSources>
+  <DataSets>
+    <DataSet Name="Products">
+      <Query>
+        <DataSourceName>Cube</DataSourceName>
+        <CommandText>SELECT [Measures].[Units] ON 0 FROM [Shop]</CommandText>
+      </Query>
+      <Fields>
+        <Field Name="Product"><DataField>Product</DataField></Field>
+        <Field Name="Units"><DataField>Units</DataField></Field>
+      </Fields>
+    </DataSet>
+  </DataSets>
+  <Body>
+    <ReportItems>
+      <Rectangle Name="Frame">
+        <ReportItems>
+          <Tablix Name="ProductList">
+            <TablixBody>
+              <TablixRows>
+                <TablixRow>
+                  <TablixCells>
+                    <TablixCell>
+                      <CellContents>
+                        <Textbox Name="ProductName">
+                          <Paragraphs><Paragraph><TextRuns><TextRun><Value>=Fields!Product.Value &amp; ": " &amp; Fields!Units.Value</Value></TextRun></TextRuns></Paragraph></Paragraphs>
+                        </Textbox>
+                      </CellContents>
+                    </TablixCell>
+                  </TablixCells>
+                </TablixRow>
+              </TablixRows>
+            </TablixBody>
+            <DataSetName>Products</DataSetName>
+          </Tablix>
+        </ReportItems>
+      </Rectangle>
+    </ReportItems>
+  </Body>
+</Report>

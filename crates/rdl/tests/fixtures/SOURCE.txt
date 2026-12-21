@@ -1,0 +1,10 @@
+Hand-written by the BIcraft maintainers from the public Report Definition Language
+specification ([MS-RDL], Microsoft Open Specifications) and its 2008/01 and 2016/01 XML
+namespaces, on 2026-12-21. No file authored by others; no Microsoft tool wrote them. The host
+names (example.test) and the password are made up.
+
+- sales-2016.rdl: two data sources (one embedded with a password to mask, one shared), two
+  datasets (a text query with a parameter and a calculated field, a stored procedure), a title
+  text box, a tablix, a chart, an image, a subreport, a page footer text box, and two report
+  parameters (defaults, allowed values written in the file and read from a dataset).
+- list-2008.rdl: the 2008 layout (Body directly under Report), a rectangle holding a tablix.

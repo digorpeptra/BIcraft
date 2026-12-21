@@ -32,7 +32,9 @@ fn default_rules_run_and_every_rule_is_evaluated() {
     let dir = TempDir::new("engine-analyze-default");
     let mut s = open(&dir);
     let rev = s.revision;
-    let v = s.execute("model.analyze", &json!({})).unwrap();
+    let v = s
+        .execute("model.analyze", &json!({"model_rules": false}))
+        .unwrap();
     assert_eq!(s.revision, rev, "model.analyze is read-only");
     assert_eq!(v["summary"]["rules"], 71);
     assert_eq!(v["summary"]["evaluated"], 71, "{}", v["rules"]);
@@ -54,7 +56,10 @@ fn extra_rule_files_inline_rules_and_filters() {
     )
     .unwrap();
     let v = s
-        .execute("model.analyze", &json!({"rules": file, "default_rules": false}))
+        .execute(
+            "model.analyze",
+            &json!({"rules": file, "default_rules": false, "model_rules": false}),
+        )
         .unwrap();
     assert_eq!(ids(&v), ["MY_TOTAL"]);
     assert_eq!(v["rules"][0]["source"], file.to_string_lossy().as_ref());

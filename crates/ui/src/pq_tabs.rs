@@ -773,6 +773,7 @@ pub fn add_column_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct
                 acts.push(TabAct::Form(Form::Custom {
                     name: l.t("Custom", "Personnalisée").into(),
                     formula: String::new(),
+                    ty: 0,
                 }));
             }
             widgets::rows(ui, |ui| {
@@ -898,11 +899,20 @@ fn filled(mut fields: Vec<Field>, settings: &Value) -> Option<Vec<Field>> {
     Some(fields)
 }
 
+/// Whether the step settings gear opens something for `settings`: a form, or a value-list
+/// filter's column filter menu (`crate::pq_editor::step_settings`).
+pub fn has_settings(v: &Value, l: Lang) -> bool {
+    let values = v.get("kind").and_then(Value::as_str) == Some("filter_values")
+        && v.get("column").and_then(Value::as_str).is_some()
+        && v.get("values").is_some_and(Value::is_array);
+    values || settings_form(v, l).is_some()
+}
+
 /// The step settings gear: the form of `settings` (`query.steps`' `{kind, …}`), filled with its
 /// values, and the columns it reads (the window's picked columns while it is open). None when no
 /// form asks these settings.
 pub fn settings_form(v: &Value, l: Lang) -> Option<(Form, Vec<String>)> {
-    use crate::pq_editor::{AGGS, JOINS, OPS};
+    use crate::pq_editor::{AGGS, JOINS, OPS, TYPES};
     let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let kind = v.get("kind")?.as_str()?;
     let title = |en: &'static str, fr: &'static str| l.t(en, fr).to_string();
@@ -1061,9 +1071,62 @@ pub fn settings_form(v: &Value, l: Lang) -> Option<(Form, Vec<String>)> {
                 ),
             ],
         ),
+        "pivot" => {
+            // Form::Pivot's aggregation: 0 is none, then AGGS in order
+            let agg = match v.get("aggregate").and_then(Value::as_str) {
+                None | Some("none") => 0,
+                Some(a) => AGGS.iter().position(|x| x.0 == a)?.checked_add(1)?,
+            };
+            Some((
+                Form::Pivot {
+                    values: s("values"),
+                    agg,
+                },
+                vec![s("column")],
+            ))
+        }
+        "append" => {
+            let [other] = v.get("others")?.as_array()?.as_slice() else {
+                return None;
+            };
+            Some((
+                Form::Append {
+                    other: other.as_str()?.to_string(),
+                },
+                Vec::new(),
+            ))
+        }
+        "keep_columns" => Some((
+            Form::Choose {
+                names: None,
+                kept: names(v, "columns"),
+            },
+            Vec::new(),
+        )),
+        "add_column" => Some((
+            Form::Custom {
+                name: s("name"),
+                formula: s("formula"),
+                ty: match v.get("type").and_then(Value::as_str) {
+                    None => 0,
+                    Some(t) => TYPES.iter().position(|x| x.0 == t)?.checked_add(1)?,
+                },
+            },
+            Vec::new(),
+        )),
         "column_op" => {
             let op = v.get("op")?.as_str()?;
-            let fields = op_fields(op);
+            let mut fields = op_fields(op);
+            // a new column's name (Year, Is even… ask nothing else)
+            if v.get("add").and_then(Value::as_bool) == Some(true) {
+                fields.push(f(
+                    "name",
+                    "New column name",
+                    "Nom de la nouvelle colonne",
+                    FieldKind::Text,
+                    "",
+                ));
+            }
             if fields.is_empty() {
                 return None;
             }
@@ -1072,7 +1135,12 @@ pub fn settings_form(v: &Value, l: Lang) -> Option<(Form, Vec<String>)> {
                 .chain(&EXTRACT_OPS)
                 .chain(&STANDARD_OPS)
                 .chain(&SCIENTIFIC_OPS)
-                .chain(&ROUNDING_OPS);
+                .chain(&TRIG_OPS)
+                .chain(&ROUNDING_OPS)
+                .chain(&INFO_OPS)
+                .chain(&DATE_OPS)
+                .chain(&TIME_OPS)
+                .chain(&DURATION_OPS);
             let (_, en, fr) = all.copied().find(|x| x.0 == op)?;
             p(l.t(en, fr).trim_end_matches('…').to_string(), fields)
         }

@@ -240,7 +240,7 @@ DETACH f;
 -- nested.duckdb: ENUM (one- and two-byte indexes), INTERVAL, UUID, TIMESTAMP_NS, LIST, nested
 -- LIST, STRUCT, LIST of STRUCT, MAP, ARRAY and UNION, with NULLs at every level, over two row
 -- groups (2048 and 252 rows) with default compressions; table edge: extremes, and a BIT[]
--- column the reader refuses
+-- column (refused until 2026-12-21)
 RESET force_compression;
 ATTACH 'nested.duckdb' AS f (BLOCK_SIZE 16384, ROW_GROUP_SIZE 2048);
 USE f;
@@ -556,6 +556,41 @@ UPDATE s SET st2 = {'p': -1, 'q': NULL}, name = 'both' WHERE i IN (9, 3002);
 ALTER TABLE s DROP COLUMN name;
 SELECT i, st, st2 FROM s WHERE i IN (0, 1, 2, 5, 7, 9, 105, 205, 501, 3000, 3001, 3002) ORDER BY i;
 SELECT count(*), count(st), sum(st.a), sum(st.c.x), count(st.b), count(st.c), count(st.c.y), sum(st2.p), count(st2.q) FROM s;
+USE memory;
+DETACH f;
+-- moretypes.duckdb and moretypes.duckdb.wal: TIME_NS, TIME WITH TIME ZONE, BIT and BIGNUM, alone
+-- and inside a LIST and a STRUCT, over two row groups with default compressions, then edge rows
+-- left in the .wal; tables geo and var, a GEOMETRY and a VARIANT column BIcraft does not read. The answers
+-- DuckDB gives for every row of m are written to moretypes.csv. Runs after the wal section, whose
+-- settings (no checkpoint on shutdown) it keeps.
+ATTACH 'moretypes.duckdb' AS f (BLOCK_SIZE 16384, STORAGE_VERSION 'v1.5.0', ROW_GROUP_SIZE 2048);
+USE f;
+CREATE TABLE m AS SELECT k, tn, tz, b, n, lb,
+    CASE WHEN k % 11 = 0 THEN NULL ELSE {'t': tn, 'z': tz, 'n': n} END AS s
+FROM (SELECT
+    range::INTEGER AS k,
+    CASE WHEN range % 7 = 0 THEN NULL ELSE printf('%02d:%02d:%02d.%09d', range % 24, range * 7 % 60, range * 13 % 60, range * 123456789 % 1000000000)::TIME_NS END AS tn,
+    CASE WHEN range % 9 = 0 THEN NULL ELSE printf('%02d:%02d:%02d.%06d%s%02d:%02d:%02d', range * 5 % 24, range * 11 % 60, range * 17 % 60, range * 4321 % 1000000, CASE WHEN range % 2 = 0 THEN '+' ELSE '-' END, range % 16, range * 3 % 60, range * 7 % 60)::TIMETZ END AS tz,
+    CASE WHEN range % 5 = 0 THEN NULL ELSE ('1' || bin(range) || repeat('0', range % 13))::BIT END AS b,
+    CASE WHEN range % 6 = 0 THEN NULL ELSE (CASE WHEN range % 2 = 0 THEN '-' ELSE '' END || (range + 1) || repeat((range % 10)::VARCHAR, range % 70))::BIGNUM END AS n,
+    CASE WHEN range % 10 = 0 THEN NULL ELSE list_transform(range(range % 3), lambda x: CASE WHEN x = 1 THEN NULL ELSE bin(range + x)::BIT END) END AS lb
+FROM range(2100));
+CREATE TABLE geo AS SELECT range::INTEGER AS k,
+    CASE WHEN range % 4 = 0 THEN NULL ELSE ('POINT(' || range || ' 1)')::GEOMETRY END AS g
+FROM range(10);
+CREATE TABLE var AS SELECT range::INTEGER AS k, CASE WHEN range % 3 = 0 THEN NULL ELSE range::VARIANT END AS v
+FROM range(10);
+CHECKPOINT f;
+INSERT INTO m VALUES
+    (100000, '00:00:00'::TIME_NS, '00:00:00+15:59:59', '1'::BIT, '0'::BIGNUM, [], {'t': '00:00:00', 'z': '00:00:00-15:59:59', 'n': '-1'}),
+    (100001, '23:59:59.999999999', '23:59:59.999999-15:59:59', '0101010101010101'::BIT, repeat('9', 1000)::BIGNUM, ['0'::BIT, NULL], NULL),
+    (100002, '24:00:00', '24:00:00+00', '00000000'::BIT, ('-' || repeat('9', 1000))::BIGNUM, NULL, {'t': NULL, 'z': NULL, 'n': NULL}),
+    (100003, NULL, NULL, NULL, NULL, [NULL], NULL);
+COPY (SELECT k, epoch_ns(tn), epoch_us(tz::TIME), date_part('timezone', tz), b::VARCHAR, n::VARCHAR,
+    array_to_string(list_transform(lb, lambda x: coalesce(x::VARCHAR, 'NULL')), '|'), lb IS NULL,
+    s IS NULL, epoch_ns(s.t), epoch_us(s.z::TIME), date_part('timezone', s.z), s.n::VARCHAR
+    FROM m ORDER BY k) TO 'moretypes.csv' (HEADER false);
+SELECT column_name, segment_type, compression, count(*) AS c FROM pragma_storage_info('m') GROUP BY ALL ORDER BY ALL;
 USE memory;
 DETACH f;
 -- cpsrc.duckdb.wal: an UPDATE and an INSERT logged for a table t like cpheader's, whose framed

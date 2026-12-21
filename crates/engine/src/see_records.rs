@@ -294,6 +294,8 @@ pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> 
             .filter(|n| (1..=MAX_LIMIT).contains(n))
             .ok_or_else(|| format!("`limit` must be a whole number from 1 to {MAX_LIMIT}"))?,
     };
+    // the reader's own View as, as its snapshot is read under it
+    let _view_as = crate::call_scope::view_as(view.view_as().cloned());
     let base = s.report.as_ref().ok_or("no report is open")?;
     // the reader's state (slicer selections, cross-filters), as the visual shows it
     let effective = crate::interact::effective_shown(s, view, base);

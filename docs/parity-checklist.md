@@ -28,7 +28,7 @@ Do not edit between the summary markers: change the rows, then run `cargo xtask 
 target-app-parity.md is stale.
 
 <!-- SUMMARY -->
-**Authoring: 128 of 145 items done (88%), weighted parity 96%** (P0 99%, P1 97%, P2 86%); 15 partial, 2 missing, 9 out of scope. 143 of the 143 items BIcraft has (done or partial) have a button in the app.
+**Authoring: 128 of 145 items done (88%), weighted parity 96%** (P0 99%, P1 97%, P2 87%); 16 partial, 1 missing, 9 out of scope. 144 of the 144 items BIcraft has (done or partial) have a button in the app.
 
 | Area | Items | Done | Partial | Missing | Parity |
 |---|---|---|---|---|---|
@@ -41,7 +41,7 @@ target-app-parity.md is stale.
 | Parameters | 3 | 3 | 0 | 0 | 100% |
 | Security | 2 | 2 | 0 | 0 | 100% |
 | Metadata | 4 | 3 | 1 | 0 | 88% |
-| Storage | 4 | 2 | 1 | 1 | 67% |
+| Storage | 4 | 2 | 2 | 0 | 75% |
 | Power Query | 9 | 8 | 1 | 0 | 94% |
 | Data | 5 | 3 | 2 | 0 | 80% |
 | Views | 6 | 6 | 0 | 0 | 100% |
@@ -82,7 +82,7 @@ Open P0 authoring items: Refresh from databases and online services (SQL Server,
 
 Open P0 viewer items in the app: none.
 
-**Desktop UI inventory** (183 groups, 1615 controls read in Desktop, 127 of them out of scope): of the 1488 in-scope controls, 615 sit in groups BIcraft has done, 681 partial, 192 missing; **coverage 64%** (done 1, partial 0.5, weighted by controls).
+**Desktop UI inventory** (183 groups, 1615 controls read in Desktop, 127 of them out of scope): of the 1488 in-scope controls, 640 sit in groups BIcraft has done, 664 partial, 184 missing; **coverage 65%** (done 1, partial 0.5, weighted by controls).
 
 | Surface | Groups | Controls | Done | Partial | Missing | Out of scope | Coverage |
 |---|---|---|---|---|---|---|---|
@@ -93,10 +93,10 @@ Open P0 viewer items in the app: none.
 | DAX query view | 4 | 34 | 19 | 15 | 0 | 0 | 78% |
 | TMDL view | 3 | 21 | 14 | 7 | 0 | 0 | 83% |
 | Chrome | 4 | 21 | 19 | 0 | 0 | 2 | 100% |
-| Menus | 8 | 87 | 0 | 87 | 0 | 0 | 50% |
+| Menus | 8 | 87 | 17 | 70 | 0 | 0 | 60% |
 | File view | 9 | 36 | 6 | 27 | 0 | 3 | 59% |
 | Panes | 29 | 420 | 296 | 109 | 0 | 15 | 87% |
-| Dialogs | 41 | 480 | 56 | 170 | 185 | 69 | 34% |
+| Dialogs | 41 | 480 | 64 | 170 | 177 | 69 | 36% |
 | Power Query | 22 | 151 | 36 | 102 | 0 | 13 | 63% |
 <!-- /SUMMARY -->
 
@@ -145,7 +145,7 @@ command reached only through a form is **P**.
 | Storage | Storage mode (Import, DirectQuery, Dual), composite models | P1 | D | `table.set_storage_mode` (every partition's `mode`; Desktop's rules: calculated tables Import only, a connector needed, limited relationships and Dual on a fact table warned, `dual_related` sets the DirectQuery dimension tables to Dual); the snapshot's `storage_mode`; TMDL, TMSL and PBIX round trips; DirectQuery tables are read live only when allowed (next row) | yes (Model view › Properties › Advanced › Storage mode, with the switch-to-Import dialog; a mode badge on each card of a composite model) |
 | Storage | DirectQuery execution: visuals query the source live | P1 | P | `view.set_direct_query` (allowed connectors, a row cap): the table's M query runs through the connector with the model's columns and the visual's safe number filters folded, rows cached for the session, DAX over them, a `direct_query` note on the results (`path`); visuals of simple aggregates of one table get groups from a `GROUP BY` instead of rows (BIcraft's own design, not Desktop's SQL) | yes (View › Preview › DirectQuery sources; the status bar notes live values) |
 | Storage | Incremental refresh policy | P2 | D | `table.set_refresh_policy` (archive and refresh periods, only complete periods, real time as a hybrid policy, detect data changes; checks the RangeStart/RangeEnd Date/Time parameters, the Import mode and the filter step, and says what is missing), `table.remove_refresh_policy`; the snapshot's `refresh_policy`; TMDL, TMSL and PBIX round trips; the service applies it (kept and read; its partitions are written) | yes (a table's menu › Incremental refresh in the Data pane and on the model diagram: the dialog with the switch, the periods, the optional settings and the review sentences) |
-| Storage | User-defined aggregations (Manage aggregations, `alternateOf`) | P2 | M | — (BIcraft's own derived aggregations, `dax.aggregations`, are not Desktop's feature) | no |
+| Storage | User-defined aggregations (Manage aggregations, `alternateOf`) | P2 | P | `table.set_aggregations` (each column's summarization and detail column or table, with the dialog's checks from Learn; precedence; hides the table); the snapshot's `aggregation`; TMDL, TMSL and PBIX round trips. Visuals are not answered from the aggregation tables yet (G190; BIcraft's own derived aggregations, `dax.aggregations`, are a different feature) | yes (a table's menu › Manage aggregations in every Data pane and on the model diagram: the dialog) |
 | Power Query | Partitions and queries as M text | P0 | D | `partition.set`, `partition.add`, `partition.remove`, `m.validate` | yes (ribbon, form) |
 | Power Query | Power Query editor: applied steps, transformations, preview | P0 | D | `query.list`, `query.steps`, `query.apply_step`, `query.edit_step`, `query.remove_step`, `query.new`, `query.rename`, `query.apply` (Close & Apply with renames and deletions, one undo step), `query.preview {step}`; 19 transforms writing M (the filter menu's value list as `filter_values`), the user's text kept for untouched steps | yes (Transform data window: queries list with new, duplicate, reference, rename and delete, applied steps, preview with column type and filter menus, formula bar, transform ribbon; closing with changes asks) |
 | Power Query | Advanced editor: edit a query's M with a syntax check | P1 | D | `expression.set`, `partition.set`, `m.validate`; in the Power Query editor `query.steps` checks the whole query's draft; `m.format` lays the M out (comments kept, idempotent, optionally applied in one undo step); `m.complete`, `m.signature`, `m.hover`: completion, signature help and hover from BIcraft's catalogue of the functions its evaluator runs | yes (ribbon, form with an M editor; the Power Query editor's Advanced editor and formula bar, each with a Format button, completion as you type or with Ctrl+Space, the signature of the call being typed and what the name under the pointer is) |
@@ -438,7 +438,7 @@ Publish, Share and sign-in (they need an account).
 | Model view | Diagram: table cards with columns and measures, layout tabs (all tables, new layout), zoom out, zoom in, reset layout, fit to page | 7 | D | Diagram; Saved layouts · none · the diagram, Model › Layouts (placed) |
 | Model view | Properties pane with no selection: database in card headers, related fields when a card is collapsed, pin related fields | 3 | M | Model view and properties pane · none · none · G61 |
 | Model view | Properties of a table (first read): name, description, synonyms, row label, key column, is hidden, storage mode | 7 | D | Table properties (`table.set`: row label and key column too; synonyms through `model.set_properties`) · none · Table tab › Properties (placed) |
-| Model view | A table card's menu (first read): new measure, new column, add related tables, select columns, select measures, hide in report view, is hidden, rename, delete, refresh data, edit query, manage relationships, incremental refresh, manage aggregations, mark as date table, collapse, expand | 17 | P | Model view; User-defined aggregations (M) · none · the model object menu (placed) · G61, G128 |
+| Model view | A table card's menu (first read): new measure, new column, add related tables, select columns, select measures, hide in report view, is hidden, rename, delete, refresh data, edit query, manage relationships, incremental refresh, manage aggregations, mark as date table, collapse, expand | 17 | P | Model view; User-defined aggregations · none · the model object menu (placed) · G61, G128 |
 | Model view | A column's menu (first read) | 12 | P | Columns rows · none · the model object menu (placed) · G61 |
 | Model view | A measure's menu (first read) | 9 | P | Measures rows · none · the model object menu (placed) · G61 |
 | Model view | A relationship line's menu (first read): delete, properties | 2 | D | Manage relationships dialog · none · the model object menu (placed) |
@@ -496,7 +496,7 @@ Publish, Share and sign-in (they need an account).
 | Panes | Quick measure (first read): 27 calculations in six categories | 27 | D | Quick measures (27 kinds) · none; the Copilot hint closed · Home › Calculations › Quick measure (placed) |
 | Menus | A visual's context menu: copy, show as table, analyze, group, summarize, new visual calculation, set up a verified answer | 7 | P | Analyze (P, BIcraft's own ranking); Summarize and verified answers out of scope · none; summarize and verified answers closed (Copilot/AI service) · the visual menu (placed) · G62 |
 | Menus | A visual's More options: export data, show as table, remove, spotlight, sort by, new visual calculation, set up a verified answer | 7 | P | Visual header; verified answers out of scope · none; verified answers closed (Copilot/AI service) · the visual menu (placed) · G47 |
-| Menus | A table's menu in the Data pane: select, new measure, new column, new quick measure, edit query, refresh data, manage relationships, incremental refresh, manage aggregations, rename, delete from model, hide, mark as date table, view hidden, show all, collapse all, expand all | 17 | P | User-defined aggregations (M); the rest done · none · the model object menu (placed) · G128 |
+| Menus | A table's menu in the Data pane: select, new measure, new column, new quick measure, edit query, refresh data, manage relationships, incremental refresh, manage aggregations, rename, delete from model, hide, mark as date table, view hidden, show all, collapse all, expand all | 17 | D | User-defined aggregations; the rest done · none · the model object menu (placed) |
 | Menus | A column's menu in the Data pane (first read), create hierarchy and new group among them | 16 | P | Columns rows; Hierarchies; Groups and bins · none · the model object menu, create hierarchy and new group among its items, also on the Table tab (placed) |
 | Menus | A measure's menu in the Data pane (first read) | 14 | P | Measures rows · none · the model object menu, the Measure tab (placed) · G127 |
 | Menus | A calculated table's menu in the Data pane (first read) | 13 | P | Tables · none · the model object menu (placed) · G127 |
@@ -507,7 +507,7 @@ Publish, Share and sign-in (they need an account).
 | Dialogs | Q&A setup (first read): get started, synonyms, relationships, teach Q&A, review questions, suggest questions | 6 | P | Q&A linguistic schema (P) · none in Desktop; reviewing questions closed (Microsoft cloud/Fabric) · none (misplaced: no Q&A group) · G131 |
 | Dialogs | Numeric range parameter (first read): name, data type, minimum, maximum, increment, default, add a slicer, create, cancel | 9 | D | Field and what-if parameters · none · Model › Parameters › Numeric range (placed) |
 | Dialogs | Fields parameter (first read): name, search, field tree, add a slicer | 4 | D | Field and what-if parameters · none · Model › Parameters › Fields (placed) |
-| Dialogs | Manage aggregations (first read): aggregation table, precedence, summarization per column, detail table, detail column, clear, apply all, cancel | 8 | M | User-defined aggregations (M) · none · none · G128 |
+| Dialogs | Manage aggregations (first read): aggregation table, precedence, summarization per column, detail table, detail column, clear, apply all, cancel | 8 | D | User-defined aggregations · none · a table's menu › Manage aggregations (placed) |
 | Dialogs | Incremental refresh (first read): table, on or off (off until RangeStart and RangeEnd exist), apply, cancel | 4 | D | Incremental refresh policy · none · the model object menu (placed) |
 | Dialogs | Mark as date table (first read): on or off, date column, save, cancel | 4 | D | Table properties · none · Modeling › Calendars, Table tab › Properties (placed) |
 | Dialogs | New calculation group (first read): the prompt about discouraging implicit measures; an item's name, formula and dynamic format string | 4 | D | Calculation groups · none · Model › Calculation groups (placed) |

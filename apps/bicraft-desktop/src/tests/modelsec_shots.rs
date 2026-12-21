@@ -75,7 +75,7 @@ pub(super) fn shop_with(dir: &Path, name: &str, extra: Vec<(&str, Value)>) -> Pa
     path
 }
 
-pub(super) fn open(path: &Path, lang: &str, dark: bool, model: &str) -> Harness<'static, App> {
+pub(super) fn open(path: &Path, lang: &str, dark: bool, tab: &str) -> Harness<'static, App> {
     let mut app = crate::app(lang, None).with_sync_render();
     app.open_path(path);
     let mut h = Harness::builder()
@@ -92,14 +92,23 @@ pub(super) fn open(path: &Path, lang: &str, dark: bool, model: &str) -> Harness<
         h.state_mut().set_theme(bicraft_ui::theme::Brightness::Dark);
     }
     wait(&mut h, "the first snapshot", ready);
-    // the Model ribbon tab (the tab row's, not the view switcher's)
-    let tab = h
-        .get_all_by_label(model)
+    // the ribbon tab (the tab row's, the topmost widget of that label)
+    let at = h
+        .get_all_by_label(tab)
         .map(|n| n.rect())
         .min_by(|a, b| a.center().y.total_cmp(&b.center().y))
         .unwrap();
-    super::click(&mut h, tab.center(), false);
+    super::click(&mut h, at.center(), false);
     steps(&mut h);
+    // the Modeling tab keeps the view: the Model view from the view rail, which keeps the tab (a
+    // second click on the tab would collapse the ribbon)
+    if h.state().ribbon_tab == bicraft_ui::registry::Tab::Model {
+        let rail = bicraft_ui::view_rail::name(bicraft_ui::app::Tab::Model, h.state().lang);
+        h.get_by_label(rail).click();
+        steps(&mut h);
+        assert_eq!(h.state().tab, bicraft_ui::app::Tab::Model);
+        assert_eq!(h.state().ribbon_tab, bicraft_ui::registry::Tab::Model);
+    }
     h
 }
 
@@ -136,9 +145,9 @@ fn autodetect_screenshots() {
         ("en-US", "dark", true),
     ] {
         let (model, row, item) = if lang == "fr-FR" {
-            ("Modèle", "Relations (0)", "Détecter les relations")
+            ("Modélisation", "Relations (0)", "Détecter les relations")
         } else {
-            ("Model", "Relationships (0)", "Autodetect relationships")
+            ("Modeling", "Relationships (0)", "Autodetect relationships")
         };
         let mut h = open(&path, lang, dark, model);
         explorer_menu(&mut h, row, item);
@@ -172,14 +181,14 @@ fn perspectives_screenshots() {
     ] {
         let (model, row, item, members) = if lang == "fr-FR" {
             (
-                "Modèle",
+                "Modélisation",
                 "Perspectives (1)",
                 "Gérer les perspectives",
                 "Membres de Product",
             )
         } else {
             (
-                "Model",
+                "Modeling",
                 "Perspectives (1)",
                 "Manage perspectives",
                 "Members of Product",

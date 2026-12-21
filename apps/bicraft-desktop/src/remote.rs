@@ -188,8 +188,29 @@ impl Client {
         Self::check(self.get(&url).call(), MAX_ASSET_BYTES, true)
     }
 
+    /// Runs engine command `id`: a read under the view's own state (`visual.rows`,
+    /// `visual.records`, [`bicraft_ui::remote::view_read`]) on the view, under the reader's own
+    /// slicers and selections (#35), else on the session ([`Client::command`]). With whether it
+    /// was such a read: it changes nothing, so no snapshot is fetched again.
+    pub fn run_command(&mut self, id: &str, params: &Value) -> (Result<Value, String>, bool) {
+        match bicraft_ui::remote::view_read(id, params) {
+            Some((action, key)) => (
+                self.interact_within(&action, MAX_ANSWER_BYTES)
+                    .map(|r| r.get(key).cloned().unwrap_or(Value::Null))
+                    .map_err(|e| e.to_string()),
+                true,
+            ),
+            None => (self.command(id, params), false),
+        }
+    }
+
     /// Runs a `view.interact` action on the view.
     pub fn interact(&mut self, action: &Value) -> Result<Value, Failure> {
+        self.interact_within(action, 1 << 20)
+    }
+
+    /// [`Client::interact`], its answer read up to `limit` bytes.
+    fn interact_within(&mut self, action: &Value, limit: u64) -> Result<Value, Failure> {
         let body = action.to_string();
         let out = self.with_view(|c, v, t| {
             let url = format!("{}/api/interact?v={v}", c.base);
@@ -198,7 +219,7 @@ impl Client {
                 .header("X-Bicraft-Token", t)
                 .header("Content-Type", "application/json")
                 .send(body.as_bytes());
-            match Self::check(r, 1 << 20, true) {
+            match Self::check(r, limit, true) {
                 // a refused action is a 400 with `{ok: false, error}`
                 Err(Failure::Status(400, m)) => Ok(Err(m)),
                 Err(e) => Err(e),
@@ -357,7 +378,7 @@ pub fn run(server: &Server, link: &Link) {
                         Request::Interact(a) => answers.push(client.interact(&a).map_err(|e| e.to_string())),
                         Request::Command { tag, id, params } => ran.push(Update::Ran {
                             tag,
-                            result: client.command(&id, &params),
+                            result: client.run_command(&id, &params).0,
                         }),
                         Request::ListFiles => ran.push(Update::Files(client.files())),
                         Request::Export { tag, .. } => ran.push(Update::Ran {
@@ -376,8 +397,8 @@ pub fn run(server: &Server, link: &Link) {
                 }
             }
             Ok(Request::Command { tag, id, params }) => {
-                let result = client.command(&id, &params);
-                if result.is_ok() {
+                let (result, read) = client.run_command(&id, &params);
+                if result.is_ok() && !read {
                     refresh(&mut client, &mut assets, &mut connected);
                 }
                 link.send(Update::Ran { tag, result });

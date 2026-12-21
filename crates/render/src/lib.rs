@@ -28,6 +28,7 @@ mod data;
 pub mod decomp;
 mod fmt;
 mod fonts;
+pub mod further;
 pub mod gantt;
 pub mod geo;
 pub mod hits;
@@ -43,6 +44,7 @@ pub mod pdf_read;
 pub mod phone;
 mod pie_labels;
 mod ribbon;
+mod sampling;
 mod shapes;
 mod slicers;
 pub mod spec;
@@ -61,18 +63,27 @@ use serde_json::Value;
 
 pub use crate::canvas::TextRun;
 use crate::canvas::{Anchor, Base, Canvas, Rgb, Text};
+/// The steps of each category of a waterfall with a breakdown, from which the engine cuts a
+/// window of them (`visual.rows`, #35).
+pub use crate::charts::waterfall_steps;
 use crate::charts::{BarOpts, Bx, LineOpts};
 use crate::data::{
     Ctx, Fmt, PT, arr, auto_title, clampf, cmp_raw, fit_of, get, img_of, key_of, nk, opacity_of, sk,
 };
-/// The date labels of BIcraft's custom visuals (twin of their TypeScript `dateLabel`).
-pub use crate::fmt::{date_label, visual_date_format};
+/// The date labels of BIcraft's custom visuals (twin of their TypeScript `dateLabel`); a value's
+/// text as a cell or a slicer's item shows it.
+pub use crate::fmt::{date_label, value_text, visual_date_format};
 pub use crate::fonts::{
     BUNDLED_FALLBACKS, CARLITO_BOLD, CARLITO_BOLD_ITALIC, CARLITO_ITALIC, CARLITO_REGULAR, Font, FontBook,
     NOTO_EMOJI, NOTO_SANS_BOLD, NOTO_SANS_MATH, NOTO_SANS_MONO, NOTO_SANS_REGULAR, NOTO_SANS_SYMBOLS,
     NOTO_SANS_SYMBOLS2, SELAWIK_BOLD, SELAWIK_LIGHT, SELAWIK_REGULAR, SELAWIK_SEMIBOLD, system_font_dirs,
 };
+/// The points a chart over a continuous axis draws, from which the engine cuts its rows
+/// (`visual.rows`, #35).
+pub use crate::sampling::{MAX_POINTS, continuous_keep};
 pub use crate::state::{DataKind, DataState, data_state, data_state_of};
+/// A matrix's body rows, from which the engine cuts a window of them (`visual.rows`, #35).
+pub use crate::tables::{RowKind, matrix_outline};
 
 /// A conditional-formatting icon (`CircleHigh`, `TrafficLow`, `ColoredArrowUp`…) drawn as the
 /// tables draw it, in a `px`×`px` RGBA image (not premultiplied, rows top to bottom): the
@@ -290,6 +301,9 @@ pub struct PageImage {
     pub texts: Vec<TextRun>,
     /// The hit map, when [`RenderOptions::hits`] is set (back to front).
     pub hits: Vec<hits::Hit>,
+    /// The tables' and matrices' body rows, drawn or scrolled out, when [`RenderOptions::hits`]
+    /// is set ([`hits::GridRows`]).
+    pub grids: Vec<hits::GridRows>,
     /// Premultiplied RGBA pixels (`width` × `height`), when [`RenderOptions::raw`] is set; `png` is
     /// then empty.
     pub rgba: Vec<u8>,
@@ -750,6 +764,7 @@ struct Drawn {
     display_name: String,
     scale: f32,
     notes: Vec<VisualNote>,
+    grids: Vec<hits::GridRows>,
 }
 
 fn render_inner(
@@ -766,6 +781,7 @@ fn render_inner(
         display_name,
         scale,
         notes,
+        grids,
     } = draw_page(snap, index, assets, fonts, opts)?;
     let (png, rgba) = if opts.raw {
         (Vec::new(), cv.pm.data().to_vec())
@@ -790,6 +806,7 @@ fn render_inner(
             Vec::new()
         },
         hits: std::mem::take(&mut cv.hits),
+        grids,
         rgba,
     })
 }
@@ -1047,6 +1064,7 @@ fn draw_page(
         display_name: sk(page, "display_name").to_string(),
         scale,
         notes,
+        grids: ctx.ix.take_grids(),
     })
 }
 
@@ -1663,6 +1681,7 @@ fn background_hit(cv: &mut Canvas, ctx: &Ctx<'_>, v: &Value, w: f32, h: f32) {
         tip_marks: Vec::new(),
         item: None,
         check: None,
+        cell: None,
     }));
 }
 
@@ -1829,6 +1848,42 @@ const SM_FLUENT2_RULE: Rgb = Rgb(0xD1, 0xD1, 0xD1);
 const SM_FLUENT2_RULE_AFTER: f32 = 12.0;
 const SM_FLUENT2_TITLE: (f32, f32) = (12.0, 5.0);
 
+/// Most small-multiple panels a grid shows at once; past them it scrolls (#35).
+const SM_MAX_PANELS: usize = 36;
+
+/// The small multiple of each of `values` (the rows' split values) as the grid orders them: its
+/// rank among the distinct values (`key_of`), in their values' order (`cmp_raw`, then their
+/// keys), and how many distinct values there are. The engine numbers the multiples of its
+/// windows (`visual.rows`, #35) with it too, so a window's multiples take their place in the grid.
+pub fn multiple_ranks<'a>(values: impl IntoIterator<Item = &'a Value>) -> (Vec<usize>, usize) {
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut firsts: Vec<(&Value, String)> = Vec::new();
+    let of: Vec<usize> = values
+        .into_iter()
+        .map(|x| {
+            let key = key_of(x);
+            let n = at.len();
+            *at.entry(key.clone()).or_insert_with(|| {
+                firsts.push((x, key));
+                n
+            })
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..firsts.len()).collect();
+    order.sort_by(|a, b| match (firsts.get(*a), firsts.get(*b)) {
+        (Some(x), Some(y)) => cmp_raw(x.0, y.0).then_with(|| x.1.cmp(&y.1)),
+        _ => std::cmp::Ordering::Equal,
+    });
+    let mut rank = vec![0usize; firsts.len()];
+    for (r, g) in order.iter().enumerate() {
+        if let Some(x) = rank.get_mut(*g) {
+            *x = r;
+        }
+    }
+    let ranks = of.iter().map(|g| rank.get(*g).copied().unwrap_or(0)).collect();
+    (ranks, firsts.len())
+}
+
 /// Small multiples: one panel per value of the split column, each drawn by the chart's renderer.
 fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, k: &str) {
     let Some((ci, sm_rows, sm_cols)) = f.sm else {
@@ -1837,23 +1892,16 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
     if ci >= ds.cols.len() {
         return draw_body(cv, ds, b, f, ctx, &Value::Null, k);
     }
-    let mut groups: Vec<(Value, Vec<Vec<Value>>, Vec<usize>)> = Vec::new();
-    let mut at: HashMap<String, usize> = HashMap::new();
-    for (ri, r) in ds.rows.iter().enumerate() {
-        let x = r.get(ci).cloned().unwrap_or(Value::Null);
-        let key = key_of(&x);
-        let gi = match at.get(&key) {
-            Some(g) => *g,
-            None => {
-                if groups.len() >= 36 {
-                    continue;
-                }
-                groups.push((x, Vec::new(), Vec::new()));
-                at.insert(key, groups.len() - 1);
-                groups.len() - 1
+    // the multiples held, in the grid's order; a window of them (`data.multiples`, #35) lies
+    // from multiple `base` of the `all` the whole result has
+    let (ranks, held) = multiple_ranks(ds.rows.iter().map(|r| r.get(ci).unwrap_or(&Value::Null)));
+    let mut groups: Vec<(Value, Vec<Vec<Value>>, Vec<usize>)> =
+        vec![(Value::Null, Vec::new(), Vec::new()); held];
+    for (ri, (r, g)) in ds.rows.iter().zip(&ranks).enumerate() {
+        if let Some(g) = groups.get_mut(*g) {
+            if g.2.is_empty() {
+                g.0 = r.get(ci).cloned().unwrap_or(Value::Null);
             }
-        };
-        if let Some(g) = groups.get_mut(gi) {
             g.1.push(
                 r.iter()
                     .enumerate()
@@ -1864,8 +1912,13 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
             g.2.push(ri);
         }
     }
-    groups.sort_by(|a, b| cmp_raw(&a.0, &b.0));
-    let n = groups.len().max(1);
+    let base = ds.multiples.as_ref().map_or(0, |w| w.offset);
+    let all = ds
+        .multiples
+        .as_ref()
+        .map_or(held, |w| w.all)
+        .max(base.saturating_add(held));
+    let n = all.clamp(1, SM_MAX_PANELS);
     let mut cols = if sm_cols > 0 {
         sm_cols
     } else {
@@ -1877,12 +1930,50 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
     } else {
         n.div_ceil(cols)
     };
+    // past the panels the grid shows, it scrolls by rows of panels from the reader's (#35): a
+    // scroll bar at its right
+    let shown = cols.saturating_mul(rows_n.max(1));
+    let scrolls = all > shown && b.w > axes::SCROLL * 4.0;
+    let last = all.saturating_sub(shown).div_ceil(cols).saturating_mul(cols);
+    let first = if scrolls {
+        ctx.scrolled_to().min(last) / cols * cols
+    } else {
+        0
+    };
+    let end = all.min(first.saturating_add(shown));
+    let gw = if scrolls { b.w - axes::SCROLL } else { b.w };
     // Fluent 2: Desktop 2.161.732.0's 25 px between two panels, a rule in it (below)
     let fluent2 = charts::fluent2_bars(ctx);
     let gap = if fluent2 { SM_FLUENT2_GAP } else { 6.0 };
     let px = ctx.px;
-    let pw = (b.w - gap * (cols - 1) as f32) / cols as f32;
+    let pw = (gw - gap * (cols - 1) as f32) / cols as f32;
     let ph = (b.h - gap * (rows_n.max(1) - 1) as f32) / rows_n.max(1) as f32;
+    if scrolls {
+        let track = b.h.max(0.0);
+        let len = (shown as f32 / all as f32 * track).clamp(20.0_f32.min(track), track);
+        let at = hits::ScrollView::thumb_at(track, len, first, all, shown);
+        cv.rect(gw, 0.0, axes::SCROLL, track, ctx.scroll_track, 1.0);
+        cv.rect(gw, at, axes::SCROLL, len, ctx.scroll_thumb, 1.0);
+        let v = hits::ScrollView {
+            unit: "multiples",
+            across: false,
+            second: false,
+            first,
+            shown,
+            count: all,
+            all,
+            step: ph + gap,
+            per: cols,
+            bar: (gw, 0.0, axes::SCROLL, track),
+            thumb: (at, len),
+        };
+        hits::scroll_view(cv, ctx, (0.0, 0.0, b.w, b.h), v);
+    }
+    // the panels in view, those of the window held (the others blank until they come)
+    let view: Vec<(usize, &(Value, Vec<Vec<Value>>, Vec<usize>))> = (first..end)
+        .enumerate()
+        .filter_map(|(i, g)| Some((i, groups.get(g.checked_sub(base)?)?)))
+        .collect();
     let th = px * 1.5;
     let cols2: Vec<data::Col> = ds
         .cols
@@ -1937,11 +2028,10 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
     // the panels share one value scale and draw its labels once: beside each row's first panel,
     // or under the last row for bars (Power BI Desktop 2.161.732.0, docs/render.md "Desktop
     // capture of the render test report")
-    let n_shown = groups.len().min(cols * rows_n);
-    sub.y.shared = groups
+    let n_shown = end.saturating_sub(first);
+    sub.y.shared = view
         .iter()
-        .take(n_shown)
-        .filter_map(|(_, rows, _)| {
+        .filter_map(|(_, (_, rows, _))| {
             let pds = data::Dataset {
                 cols: cols2.clone(),
                 rows: rows.clone(),
@@ -1955,7 +2045,7 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
     let one_axis = sub.y.shared.is_some() || matches!(k, "colP" | "barP" | "areaP");
     let horiz = matches!(k, "bar" | "barS" | "barP");
     let ccol = ds.cols.get(ci).map(|c| c.cf());
-    for (i, (value, rows, at_rows)) in groups.iter().take(cols * rows_n).enumerate() {
+    for (i, (value, rows, at_rows)) in view.iter().copied() {
         let (gx, gy) = ((i % cols) as f32 * (pw + gap), (i / cols) as f32 * (ph + gap));
         let label = crate::fmt::fmt_cell(value, ccol.as_ref(), &ctx.loc, false);
         let label = if label.is_empty() { ctx.blank() } else { label };

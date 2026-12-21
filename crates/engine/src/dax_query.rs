@@ -639,13 +639,15 @@ fn run_query(
                 let t = noted(fail_text(f, timeout_ms), blocked);
                 format!("{} {name}: {t}", d.kind().to_uppercase())
             })?;
-            // its columns, for the type of an iterator over it (`SUMX(t, [i])`)
-            let cols = match &b {
-                Bind::T(t) => Some(eng.tab_cols(t)),
-                Bind::L(l) => eng.static_cols(&l.expr, 0),
-                Bind::S(_) | Bind::C(_) => None,
+            // its columns, for the type of an iterator over it (`SUMX(t, [i])`), or its
+            // expression's type, for an expression reading it (`[x] + 1`)
+            let (cols, ty) = match (&b, d) {
+                (Bind::T(t), _) => (Some(eng.tab_cols(t)), None),
+                (Bind::L(l), _) => (eng.static_cols(&l.expr, 0), None),
+                (Bind::S(_) | Bind::C(_), Define::Var { expr, .. }) => (None, eng.static_type(expr, 0)),
+                (Bind::S(_) | Bind::C(_), _) => (None, None),
             };
-            eng.type_tables.push((name.to_string(), cols));
+            eng.type_tables.push((name.to_string(), cols, ty));
             env.push((name.to_lowercase(), b));
         }
     }

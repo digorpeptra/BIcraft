@@ -11,7 +11,7 @@ use crate::block::{Image, MetaReader, VECTOR_SIZE};
 use crate::catalog::TableInfo;
 use crate::compress::{self, Segment};
 use crate::serial::{C, De, K, Node};
-use crate::value::{Phys, Ty, Type, Value};
+use crate::value::{Phys, Ty, Type, Value, string_cell};
 use crate::wal::{Changes, Slot, convert, patched, text_bytes};
 use crate::{MAX_ROW_GROUP_ROWS, Result, corrupt, unsupported};
 
@@ -116,14 +116,14 @@ fn typed_stats(de: &mut De, ty: Option<&Ty>, out: &mut Stats, depth: u32) -> Res
                     }
                 }
             }
-            (Some(Phys::Varchar), 200 | 201) => {
+            (Some(Phys::Varchar | Phys::Geometry), 200 | 201) => {
                 let n = de.varint()?;
                 de.r.bytes(n)?;
             }
-            (Some(Phys::Varchar), 202 | 203) => {
+            (Some(Phys::Varchar | Phys::Geometry), 202 | 203) => {
                 de.r.u8()?;
             }
-            (Some(Phys::Varchar), 204) => {
+            (Some(Phys::Varchar | Phys::Geometry), 204) => {
                 de.varint()?;
             }
             (Some(Phys::List | Phys::Array), 200) => {
@@ -140,6 +140,31 @@ fn typed_stats(de: &mut De, ty: Option<&Ty>, out: &mut Stats, depth: u32) -> Res
                     }
                     stats(de, child, depth + 1)?;
                 }
+            }
+            // GEOMETRY from serialization version 7 (`geometry_stats.cpp`): its extent, eight
+            // doubles, then the kinds of geometry it holds and its flags, as varints
+            (Some(Phys::Geometry), 300) => {
+                while let Some(f) = de.field_id()? {
+                    match f {
+                        101..=108 => {
+                            de.r.u64()?;
+                        }
+                        _ => return Err(unknown(f, "a geometry's extent")),
+                    }
+                }
+            }
+            (Some(Phys::Geometry), 301) => {
+                while let Some(f) = de.field_id()? {
+                    match f {
+                        101..=104 => {
+                            de.varint()?;
+                        }
+                        _ => return Err(unknown(f, "a geometry's kinds")),
+                    }
+                }
+            }
+            (Some(Phys::Geometry), 302) => {
+                de.varint()?;
             }
             (Some(Phys::Other), _) => return Err(unsupported("statistics of this column's type")),
             _ => return Err(unknown(id, "typed column statistics")),
@@ -379,6 +404,9 @@ fn deleted_rows(img: &Image, at: &Node, rows: usize) -> Result<Vec<bool>> {
     Ok(deleted)
 }
 
+/// The largest offset from UTC a TIME WITH TIME ZONE holds, in seconds: 15:59:59.
+const TIME_TZ_MAX_OFFSET: i32 = 16 * 60 * 60 - 1;
+
 fn sign_extend(raw: u128, size: usize) -> i128 {
     let shift = 128 - 8 * size as u32;
     ((raw << shift) as i128) >> shift
@@ -408,6 +436,12 @@ pub(crate) fn cell(ty: &Ty, raw: u128, what: &str) -> Result<Value> {
         },
         Type::Date => Value::Date(signed as i32),
         Type::Time => Value::Time(signed as i64),
+        Type::TimeNs => Value::TimeNs(signed as i64),
+        // the time in its top 40 bits, then 15:59:59 minus the offset (`dtime_tz_t`)
+        Type::TimeTz => Value::TimeTz {
+            micros: (raw as u64 >> 24) as i64,
+            offset: TIME_TZ_MAX_OFFSET - (raw as u64 & 0x00FF_FFFF) as i32,
+        },
         Type::Timestamp => {
             let v = signed as i64;
             // ±infinity stay as written
@@ -437,6 +471,8 @@ pub(crate) fn cell(ty: &Ty, raw: u128, what: &str) -> Result<Value> {
         }
         Type::Varchar
         | Type::Blob
+        | Type::Bit
+        | Type::BigNum
         | Type::List(_)
         | Type::Array(..)
         | Type::Struct(_)
@@ -780,7 +816,6 @@ impl<'a> Rows<'a> {
         let rows = valid.len();
         let mut values: Vec<Value> = Vec::with_capacity(rows);
         if ty.phys == Phys::Varchar {
-            let blob = ty.ty == Type::Blob;
             for p in pointers {
                 let seg = self.segment(p, rows, values.len())?;
                 for s in compress::strings(&seg, what, &mut budget.text)? {
@@ -791,14 +826,7 @@ impl<'a> Rows<'a> {
                             continue;
                         }
                     };
-                    values.push(if blob {
-                        Value::Blob(s)
-                    } else {
-                        Value::Text(
-                            String::from_utf8(s)
-                                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
-                        )
-                    });
+                    values.push(string_cell(&ty.ty, s, what, &mut budget.text)?);
                 }
             }
         } else {

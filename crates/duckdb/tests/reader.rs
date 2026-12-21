@@ -445,16 +445,13 @@ fn nested_and_other_types_read_with_nulls_at_every_level() {
     }
 
     let t = db.table("main", "edge").unwrap();
-    let bits = &t.columns[7];
     assert!(
-        bits.unsupported
-            .as_deref()
-            .is_some_and(|w| w.contains("bits") && w.contains("BIT[]")),
+        t.columns.iter().all(|c| c.unsupported.is_none()),
         "{:?}",
-        bits.unsupported
+        t.columns
     );
     let rows: Vec<Vec<Value>> = db
-        .rows(t, &[0, 1, 2, 3, 4, 5, 6])
+        .rows(t, &[0, 1, 2, 3, 4, 5, 6, 7])
         .unwrap()
         .map(Result::unwrap)
         .collect();
@@ -476,6 +473,7 @@ fn nested_and_other_types_read_with_nulls_at_every_level() {
                     ("y", record(&[("z", text("deep"))])),
                 ]),
                 list([text("p"), Value::Null]),
+                list([Value::Bit("101".into())]),
             ],
             vec![
                 int(2),
@@ -489,6 +487,7 @@ fn nested_and_other_types_read_with_nulls_at_every_level() {
                 list([]),
                 record(&[("x", Value::Null), ("y", Value::Null)]),
                 Value::Null,
+                Value::Null,
             ],
             vec![
                 int(3),
@@ -498,13 +497,10 @@ fn nested_and_other_types_read_with_nulls_at_every_level() {
                 Value::Null,
                 Value::Null,
                 list([Value::Null, Value::Null]),
+                list([]),
             ],
         ]
     );
-    let Err(Error::Unsupported(why)) = read(&db, "main", "edge", &["k", "bits"]) else {
-        panic!("a BIT[] column is refused");
-    };
-    assert!(why.contains("BIT[]"), "{why}");
 }
 
 /// A value's bit pattern (`None` for NULL), so that floats compare bit for bit.
@@ -1458,4 +1454,123 @@ fn an_interrupted_checkpoint_is_recovered_as_duckdb_recovers_it() {
         assert!(e.contains(".wal.checkpoint") && e.contains(why), "{e}");
         assert_eq!(rows(&db)[3], row(3, "row 3"));
     }
+}
+
+/// A cell as the answers DuckDB wrote to `moretypes.csv` spell it: TIME_NS as nanoseconds,
+/// TIME WITH TIME ZONE as microseconds and an offset in seconds, BIT and BIGNUM as DuckDB prints
+/// them; NULL as `None`.
+fn answer_parts(v: &Value) -> Vec<Option<String>> {
+    match v {
+        Value::Null => vec![None],
+        Value::TimeNs(ns) => vec![Some(ns.to_string())],
+        Value::TimeTz { micros, offset } => vec![Some(micros.to_string()), Some(offset.to_string())],
+        Value::Bit(b) => vec![Some(b.clone())],
+        Value::BigNum { negative, magnitude } => {
+            vec![Some(
+                bicraft_duckdb::bignum_decimal(*negative, magnitude).unwrap(),
+            )]
+        }
+        other => panic!("not an answer: {other:?}"),
+    }
+}
+
+#[test]
+fn time_ns_time_tz_bit_and_bignum_read_as_duckdb_prints_them() {
+    let mut db = open("moretypes");
+    db.replay_wal(&gunzip("moretypes.duckdb.wal.gz")).unwrap();
+    let t = db.table("main", "m").unwrap();
+    let names: Vec<String> = t.columns.iter().map(|c| c.ty.name()).collect();
+    assert_eq!(
+        names[1..7],
+        [
+            "TIME_NS",
+            "TIME WITH TIME ZONE",
+            "BIT",
+            "BIGNUM",
+            "BIT[]",
+            "STRUCT(t TIME_NS, z TIME WITH TIME ZONE, n BIGNUM)"
+        ]
+    );
+    let rows = read(&db, "main", "m", &["k", "tn", "tz", "b", "n", "lb", "s"]).unwrap();
+
+    let csv = String::from_utf8(gunzip("moretypes.csv.gz")).unwrap();
+    let answers: Vec<Vec<Option<String>>> = csv
+        .lines()
+        .map(|l| {
+            l.split(',')
+                .map(|f| match f {
+                    "" => None,
+                    "\"\"" => Some(String::new()),
+                    f => Some(f.to_string()),
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(rows.len(), answers.len());
+    assert_eq!(rows.len(), 2104);
+    for (row, want) in rows.iter().zip(&answers) {
+        let Value::Int(k) = row[0] else { panic!("{row:?}") };
+        let mut got = vec![Some(k.to_string())];
+        for v in &row[1..5] {
+            got.extend(answer_parts(v));
+        }
+        // a NULL TIME WITH TIME ZONE leaves both its answers empty
+        if row[2] == Value::Null {
+            got.insert(3, None);
+        }
+        // the list, its elements joined by `|`, then whether it is NULL
+        match &row[5] {
+            Value::List(items) => {
+                let parts: Vec<String> = items
+                    .iter()
+                    .map(|v| answer_parts(v)[0].clone().unwrap_or_else(|| "NULL".into()))
+                    .collect();
+                got.extend([Some(parts.join("|")), Some("false".into())]);
+            }
+            Value::Null => got.extend([None, Some("true".into())]),
+            other => panic!("{other:?}"),
+        }
+        // whether the struct is NULL, then its fields
+        match &row[6] {
+            Value::Struct(fields) => {
+                got.push(Some("false".into()));
+                let names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+                assert_eq!(names, ["t", "z", "n"]);
+                for (_, v) in fields {
+                    got.extend(answer_parts(v));
+                    if *v == Value::Null && got.len() == 11 {
+                        got.push(None);
+                    }
+                }
+            }
+            Value::Null => got.extend([Some("true".into()), None, None, None, None]),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(&got, want, "row {k}");
+    }
+
+    // a GEOMETRY column is refused by name and the table's other columns still read; a table
+    // holding a VARIANT column is refused whole, by name
+    let t = db.table("main", "geo").unwrap();
+    assert!(
+        t.columns[1]
+            .unsupported
+            .as_deref()
+            .is_some_and(|w| w.contains("GEOMETRY"))
+    );
+    assert_eq!(read(&db, "main", "geo", &["k"]).unwrap().len(), 10);
+    let Err(Error::Unsupported(why)) = read(&db, "main", "geo", &["k", "g"]) else {
+        panic!("a GEOMETRY column is refused");
+    };
+    assert!(why.contains("GEOMETRY"), "{why}");
+    let t = db.table("main", "var").unwrap();
+    assert!(
+        t.columns[1]
+            .unsupported
+            .as_deref()
+            .is_some_and(|w| w.contains("VARIANT"))
+    );
+    let Err(Error::Unsupported(_)) = read(&db, "main", "var", &["k"]) else {
+        panic!("a table holding a VARIANT column is refused");
+    };
 }

@@ -631,6 +631,94 @@ highlight of the page); a selection fades the other segments and the bands whose
 both left out. Not compared with Desktop: the band border colour, the label placement of totals
 and the bands' hover (Desktop's tooltip over a band is not documented).
 
+## Highlights in ribbon charts, combo lines and pies
+
+Observed in Power BI Desktop 2.161.851.0 (Store, French UI) on 2026-12-18, on a synthetic report
+built by `bicraft-cli run` (corpus `crates/engine/tests/desktop/highlights_g29.json`,
+[interaction-oracle.md](interaction-oracle.md#matrix-cells-scatter-points-bookmark-options)): a
+click on a matrix cell, a scatter point or a table row highlights the other visuals of the page,
+read from Desktop's drawing (marks, overlays, ribbon paths, line points' accessible names, labels,
+screenshots).
+
+- **Pie.** A highlighted slice is drawn at 40 % and its highlighted share opaque as that share of
+  the slice's **area**, from the centre (Lyon, 2001 of 2201: the whole slice dark but a thin faded
+  ring at its edge; 200 of 2201: a small dark sector at the centre). BIcraft already drew it so.
+  The labels show the **highlighted value** and its share of the **whole pie's** total
+  (`0,2K (6%)` for 200 of 3333), and only `(0%)` on a slice of which nothing is highlighted.
+  BIcraft drew the full values; since 2026-12-18 it writes the highlighted ones
+  (`parts.rs`, `slice_text`). Desktop wrote every label of that pie in one display unit, the
+  thousands of its largest slice (`2K`, `0,2K`, `0,01K` for 2 001, 200 and 10 of a pie whose
+  largest slice is 2 201), where BIcraft picked each label's unit from its own value (`200`,
+  `10`); since 2026-12-19 a pie's labels in auto display units take its largest slice's unit
+  (`fmt::fmt_label_in`, G196).
+- **Ribbon chart.** Each segment is drawn at 40 % and its highlighted part opaque from the
+  segment's axis side (a highlight rectangle over the segment); the full ribbons are not drawn,
+  and a ribbon (at the ribbons' own 70 % opacity) joins only the highlighted parts of one series
+  in two consecutive columns, when both are not blank (FR 200 at month 2 to FR 10 at month 3;
+  nothing from a highlighted part to a column where that series has none). BIcraft drew the
+  segments and ribbons whole; since 2026-12-18 it draws them so (`ribbon.rs`). Its value axis,
+  over a tallest column of 2 020, had its last tick at 2K, where BIcraft's ended at 4K (the
+  hidden axis' round-up to the next nice tick); since 2026-12-19 the drawn axis (Fluent 2) takes a
+  column chart's scale (`axes::scale`), whose last tick is 2K (G196).
+- **Line of a combo chart.** The columns are highlighted as a column chart's. The line is drawn
+  through the **highlighted values only** (its points' accessible names give them), on a
+  secondary axis of those values (ticks 2 and 3 for the values 3 and 2), passing over the
+  categories with no highlighted value (months 1 and 4 joined straight); one value is a lone
+  point. Nothing of the full line is drawn. BIcraft drew the full line; since 2026-12-18 a
+  highlighted combo's lines take the highlighted values, their tooltips and labels too
+  (`charts.rs`, `line_chart`). BIcraft's secondary axis over 2 to 3 has ticks 2,0 / 2,5 / 3,0
+  where Desktop wrote 2 and 3, and over 1 to 4 ticks 2 and 4 where Desktop wrote 0, 2 and 4. On
+  the combos of the next section, highlighted from a column chart, Desktop ticked 2 to 3 by 0,5
+  and 1 to 4 by 2 (by 1 on a taller plot), as BIcraft does since 2026-12-19; this page's readings
+  (a combo on a whole-number month axis, highlighted from a scatter point, its primary domain
+  changing from 0–3 000 to 0–4 000 with the click) stay open (G196).
+
+Test: `highlighted_ribbons_combo_lines_and_pie_labels_draw_as_desktop`
+(`crates/engine/tests/report/interact_g29_highlights_tests.rs`): BIcraft's line points, ribbon
+gaps, segment tops, the ribbon's last value tick and the pie's whole labels against Desktop's for
+the recorded clicks.
+
+## Secondary value axis
+
+Observed in Power BI Desktop 2.161.851.0 (Store, French UI, Fluent 2) on 2026-12-19, on
+synthetic reports built by `bicraft-cli run` and saved as PBIX files: 281 line and clustered
+column combo charts, 300 px wide and 180 to 700 px tall, with columns of 300 000 to 900 000 and
+line values over 98 ranges (decimal and whole numbers, negative, one value, all equal), plus 16
+combos highlighted from a column chart's click (corpus
+`crates/engine/tests/desktop/combo_secondary_g196.json`; the ticks read from Desktop's page DOM
+with `tools/render-oracle/ticks.mjs` and `highlight-ticks.mjs`). Desktop draws the plot 42,
+67–69, 130, 185, 265–267 and 495–555 px tall in visuals 180, 220, 280, 340, 420 and 700 px tall.
+
+- **Independent of the columns.** The same line values gave the same secondary ticks over
+  columns of 120 000 to 340 000 as over 300 000 to 900 000, and whole numbers tick as decimals
+  do (2 to 3: 2 / 2,5 / 3), but for one span (below).
+- **Domain.** The data range made nice twice with d3's step for 3.2 intervals: 2–9 gives 2–10,
+  95–140 gives 80–140, −3–5 gives −5–10, 150–900 gives 0–1 000. One value `v` (or all equal) is
+  first widened by a fifth of itself (7: 5–9, 120: 80–160, 0,5: 0,4–0,6), 0 to −1–1.
+- **Plots under 150 px.** Ticks by d3's step for 2 intervals of the domain, one notch finer (5
+  to 2, 2 to 1, 1 to 0,5) when that leaves a single tick. An end tick that sits on the domain's
+  end half a step or more from the data is dropped, and that end pulled in to the data made
+  nice by half the step, as long as two ticks remain: 95–140 ticks 100, 120, 140 on 90–140;
+  2–7 ticks 2, 4, 6 on 2–7; 20–70 ticks 20, 40, 60.
+- **Plots from 150 to 300 px.** Ticks by d3's step for 3.2 intervals, one notch coarser when
+  an end tick on the domain's end is half a step or more from the data (2–9: 5 and 10; 2–9,5:
+  2 to 10 by 2) or when the domain crosses zero in three steps (−0,4–0,9: 0 and 1; −4–9: 0 and
+  10), and the coarser step still gives two ticks (2–7 keeps 2 to 8 by 2).
+- **Highlights.** A column chart's click redraws the secondary axis by the same rule over the
+  highlighted values only (2–3: 2 / 2,5 / 3; 1–4: 2 and 4, then 1 to 4 by 1 on the taller
+  plot); the primary axis does not change.
+- **BIcraft.** `axes::secondary`, used by `line_chart`'s `right_ticks` (combo charts and lines on
+  a secondary axis); before 2026-12-19 the secondary axis took the primary's `axes::scale`. It
+  gives Desktop's ticks on 256 of the 261 recorded axes under 300 px and on every highlighted
+  one. Not changed: plots of 300 px and more (Desktop ticked 2–9 by 1 and −0,4–0,9 by 0,2 there,
+  where the primary's rule is kept), an axis with a set start, end or log scale.
+- **Left (G196).** Whole numbers 4 to 6 tick by 1 where the same decimals tick by 0,5; one value
+  of −3 gave −3,01 / −3 / −2,99; −0,45–0,95 on a 267 px plot took the domain −1–1 by 0,5.
+- **Test.** `combo_secondary_axes_tick_as_desktop_drew_them`
+  (`crates/engine/tests/report/combo_secondary_axis_tests.rs`) rebuilds the corpus' reports and
+  compares the secondary ticks BIcraft draws on every recorded axis under 300 px, before and
+  after the column chart's click.
+
 ## Continuous date axes (2026-11-24)
 
 `crates/render/src/timeaxis.rs`. Power BI's category axis type (`categoryAxis.axisType`, the
@@ -736,6 +824,124 @@ compared with a Desktop drawing).
 - *Left.* Desktop's numeric tick steps and texts are not measured; the viewer's behaviour is
   checked by its static tests and a Node run of its axis functions, not by `cargo xtask
   webcheck` (its fixture has no continuous axis); the ribbon chart as above.
+
+## Continuous axes past their points (2026-12-20, #35)
+
+`crates/render/src/sampling.rs`, `visual_rows::reduced` (`crates/engine`). A continuous axis
+(dates, or numbers not set `Categorical`) is not scrolled: Power BI draws its whole range with
+fewer points. Before, a line, area, column or combo chart over such an axis drew the first 400
+categories of the snapshot's rows (1,000 at most), so the axis stopped there.
+
+- *What Microsoft Learn states.* "High-density line sampling in Power BI" (read 2026-12-20,
+  updated 2026-11-20): the sampling applies to line and area charts over a continuous x-axis; a
+  visual shows at most 3,500 points whatever the number of series, a series at least 350, and at
+  most 60 series; past the limit the points are binned, series by series, and each bin is shown
+  by two points, its lowest and its highest value, so that the highs and lows (outliers) are kept;
+  how many bins there are is not given ("as many as possible", refined in turn), nor whether the
+  first and last points are kept. Values that are neither numbers nor dates fall back to an older
+  sampling the page does not detail.
+- *What BIcraft does.* The rule above, with its own choices where Learn is silent:
+  `continuous_keep` sorts the categories in the axis' order and cuts them into bins of equal
+  numbers of categories, as many as two points per line (a series of a value field) and bin, and
+  the two ends, allow within 3,500 points (`MAX_POINTS`): with one line, 1,749 bins. In each bin
+  it keeps the categories that hold a line's lowest and highest value, and the first and last
+  categories of the axis, so the axis spans every category. A category kept keeps every row of
+  its (every series, every value), unlike Learn's series-by-series bins: the lines and stacks stay
+  whole at every point drawn. Past 41 lines a line keeps one bin (four points), so the bound is
+  then passed (BIcraft draws 12 series). Columns over a continuous axis are reduced the same way.
+- *Where.* The engine reduces the whole result (up to 1,000,000 rows, kept for windows as a
+  table's): `visual.rows` on such a chart answers its whole range whatever the offset asked
+  (`data.categories`: `all` = `count` the categories kept, `sampled` the whole result's). The app
+  reads it at once when the snapshot's rows are truncated, as for other charts
+  (`crates/ui/src/visual_rows.rs`), and the renderer draws every category of that window
+  (`CatWindow::sampled`, up to 3,500). Without a window (an export, or the snapshot's rows not
+  truncated) the chart draws every category the snapshot gives, up to 1,000, no longer 400.
+  Since 2026-12-21 an export reads the same window ("Exports drawn as on screen" below).
+- *Tests.* `a_line_over_a_continuous_axis_draws_its_whole_range_from_its_reduced_points`
+  (`crates/render/src/tests.rs`: the last point and a spike drawn, at most 3,500 points),
+  `a_line_over_a_continuous_axis_gives_its_whole_range_reduced` (`visual_rows_tests.rs`),
+  `a_line_over_a_date_axis_draws_its_whole_range` (`visual_rows_ui_tests.rs`).
+- *Left.* Desktop's drawing of such a chart is not compared (no Desktop in this lot): its bins,
+  whether it keeps the ends, and its tooltips.
+
+## Small multiples and expanded axes past the snapshot (2026-12-21, #35)
+
+`small_multiples` (`crates/render/src/lib.rs`), `visual_rows::cut_multiples` and `cut_chart`
+(`crates/engine`). Before, a chart split into small multiples drew the first 36 multiples among
+the snapshot's rows (1,000 at most) and nothing past them; a chart whose axis is expanded down
+several levels drew the categories of the snapshot's rows, its scroll bar ending there.
+
+- *Small multiples.* The grid orders the multiples by their values (`multiple_ranks`: blanks
+  first, numbers by value, text by its characters, as before) and shows as many as fit: its
+  rows × columns when set, else up to 36 laid out as before. Past them it scrolls by rows of
+  panels, from the reader's position (`RenderOptions::scroll`, counted in multiples, always the
+  first of a row): a scroll bar at the grid's right, as thick as a chart's category bar
+  (`axes::SCROLL`), its `scroll_view` region in unit `multiples` with `per`, the multiples one
+  step moves (the grid's columns), so the app's arrows move a row, Page Up / Page Down a screen,
+  and the thumb, track and wheel go by rows (`crates/ui/src/visual_scroll.rs`). A panel no longer
+  scrolls its own categories: the grid holds the visual's position. Past the snapshot's rows the
+  engine cuts windows of multiples from the visual's whole result (`visual.rows`,
+  `data.multiples`: `all`, `offset`, `count`; every row of each panel, at most 5,000 rows a
+  window), numbered with the renderer's own `multiple_ranks`; the app reads the window from 12
+  multiples above the first in view (`crates/ui/src/visual_rows.rs`). The value axis the panels
+  share spans the panels in view. Desktop's grid scroll bar, its step and how many panels it
+  lays out by default are not observed (BIcraft's choices).
+- *Axes expanded several levels.* The renderer labels each category with its values at every
+  level joined ("Drilled visuals and matrix expansion" below), so a window keeps every level's
+  label whatever its edge cuts. The engine numbers such a chart's categories by their values at
+  every level shown (up to four, as the renderer), in order of first appearance, and cuts its
+  windows as a one-level chart's; such an axis is categorical. A waterfall expanded several
+  levels keeps the snapshot's categories (the renderer draws no breakdown for it).
+- *Tests.* `small_multiples_scroll_through_500_multiples_to_the_last` (`crates/render/src/tests.rs`),
+  `windows_read_a_charts_small_multiples_past_the_snapshots`,
+  `windows_read_an_axis_expanded_two_levels_past_the_snapshots` (`visual_rows_tests.rs`),
+  `a_charts_500_small_multiples_scroll_to_the_last` (`visual_rows_ui_tests.rs`).
+- *HTML viewer.* Since 2026-12-21 `page.html` (`smallMultiples`) lays its grid the same way:
+  the multiples in their values' order, its rows × columns (else up to 36), a scroll bar at the
+  grid's right moving by rows of panels (`scBar` with `per`, unit `multiples`, the app's label),
+  and past the snapshot's rows the window the view's `rows` interaction gives (`visual.rows`,
+  from 12 multiples above the first in view), the panels not read yet blank until they come.
+  Before, it drew the first 36 multiples among the snapshot's rows in order of appearance.
+- *Left.* A panel too small for its plot
+  draws only its title, as before this lot (seen at 103 × 48 px with value labels up to
+  "1,000"); the scroll bar takes 9 px of the grid's width.
+
+## Exports drawn as on screen (2026-12-21, #35)
+
+`crates/engine/src/export_windows.rs`, `bicraft_render::further`. The rule: **a visual exported
+is drawn as it is shown on screen, from the reader's scroll position**. An export from the app
+(Export to PNG, Export to PDF, Print, on the desktop or as a viewer of a server) sends the
+reader's positions (`scroll`: `{visual name: first item shown}`); an export without them
+(`report.render`, `report.export_pdf`, `bicraft-cli render`, `export-pdf`) draws each visual
+from its first item, as a page opened in the app shows it.
+
+Before, `report.render` and `report.export_pdf` drew only the snapshot's rows of each visual
+(1,000) and no scroll position. Audit, by visual, of what each export showed and shows now:
+
+| Visual (result past the snapshot's rows) | Before | Now |
+|---|---|---|
+| Table, multi-row card, slicer | its first rows; the scroll bar's range the snapshot's 1,000 rows | from the reader's row; past the snapshot's rows the window `visual.rows` reads; the bar's range the whole result |
+| Matrix with row fields | its first body rows of the snapshot's | from the reader's body row, the window of body rows; the range every body row |
+| Column, bar, combo, line or area chart, waterfall with a breakdown (categorical axis) | the snapshot's first categories; the range 1,000 categories | from the reader's category (a waterfall's step); the range every category |
+| Line, area, column or combo chart over a continuous axis | the snapshot's first 1,000 categories, the axis stopping there | the whole range from its points reduced to at most 3,500, as the canvas draws it |
+| Small multiples | the first panels among the snapshot's rows | from the reader's row of panels, the window of multiples; the range every multiple |
+
+One rule decides which visuals read a window and from where, for the app and the exports alike:
+`bicraft_render::further` (moved from `crates/ui/src/visual_rows.rs`: `further`, `window_from`,
+`window_span`, `covers`). The export reads each window through `visual.rows`'s own path
+(`visual_rows::rows_in`, under the export's view state, as-of date and language), so it is cut
+from the same whole result the app's windows are, kept between reads; there is no second
+reducer. A visual whose window is refused keeps the snapshot's rows, as in the app; a visual
+name found on two of the pages exported keeps them too (the renderer takes windows by name).
+`bicraft FILE --render` draws the app's window, which reads its windows as the app does (its
+idle check waits for pending engine calls); no test covers that path end to end yet.
+
+- *Tests.* `a_png_export_of_a_line_over_150000_numbers_draws_its_whole_range`,
+  `a_pdf_export_of_a_line_over_150000_numbers_draws_its_whole_range`,
+  `an_exported_table_keeps_the_readers_scroll_position_past_the_snapshot` (with hostile
+  positions refused) in `visual_rows_tests.rs`; each failed before this change (the axis
+  stopped near 1,000; the `scroll` parameter was refused).
+- *Left.* Whether Desktop's own Export to PDF keeps a visual's scroll position is not observed.
 
 ## Drilled visuals and matrix expansion (2026-11-06)
 
@@ -1391,7 +1597,11 @@ tests read are in `rendertest.json` (`fluent2_layout`: `waterfall_labels`, `kpi_
   label's cut in `charts::waterfall_chart`): the first bars of the 18 shifted waterfalls within
   1.5 px of Desktop's, the first labels cut to that room in BIcraft's own font
   (`a_waterfall_moves_its_plot_for_its_first_turned_label`). Not explained: a 560 × 450
-  waterfall cut its first label shorter ("Central …") than the 250 and 330 px high ones.
+  waterfall cut its first label shorter ("Central …") than the 250 and 330 px high ones. The
+  HTML viewer (`page.html` `waterfallChart`) draws the same 8 px bar under Fluent 2 (`STEP_BAR`)
+  and moves its plot for a first −35° label (`turnedPlotLeft`) since 2026-12-21
+  (`a_waterfalls_breakdown_scrolls_over_the_fluent_2_bar`,
+  `a_waterfalls_first_turned_label_moves_its_plot_right`, `crates/view/tests/page.rs`).
 - **KPI title lines.** Six KPIs with their title at 9, 12, 15, 18 and 24 pt (12 to 32 px): the
   subtitle's line starts 14, 18, 22, 26.66 and 34.66 px under the title's (the title's text box
   and 2 px); the body moves down by half the change. **Drawn** under Fluent 2: a KPI's title

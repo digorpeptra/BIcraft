@@ -137,6 +137,9 @@ pub struct StepRow {
     /// The `{kind, …}` that wrote the step, when its M reads back (`query.steps`): the step
     /// settings gear opens its form.
     pub settings: Option<Value>,
+    /// The step those settings read (`query.steps`' `input`): where the gear's form reads the
+    /// columns or values it offers.
+    pub input: Option<String>,
     /// Whether Move up and Move down take it there (`query.steps`'s `move_up`, `move_down`).
     pub move_up: bool,
     pub move_down: bool,
@@ -181,6 +184,9 @@ pub struct Query {
     pub description: String,
     /// Its description in the model (a new query: none).
     pub model_description: String,
+    /// The sample query a function made by Create function is tied to (`query.list`
+    /// `function_of`; Close & Apply ties a new one, `query.apply` `function_of`).
+    pub function_of: Option<String>,
 }
 
 /// One step's folding indicator.
@@ -547,6 +553,14 @@ pub enum Form {
     Custom {
         name: String,
         formula: String,
+        /// The data type: 0 none, then [`TYPES`] in order.
+        ty: usize,
+    },
+    /// Choose columns (the gear on a `keep_columns` step): the columns of the step it reads,
+    /// ticked or not (none while read), and the columns the step keeps, in its order.
+    Choose {
+        names: Option<Result<Vec<(String, bool)>, String>>,
+        kept: Vec<String>,
     },
     /// A step `{kind, …}` whose remaining values the fields ask (`crate::pq_tabs`).
     Params {
@@ -747,8 +761,11 @@ pub enum Step {
     Apply(u64),
     /// The Advanced editor's text checked for query `n`.
     Advanced(u64, usize),
-    /// A filter menu's values for (query, column).
-    Values(u64, usize, String),
+    /// A filter menu's values for (query, column), ticked as the step settings given (the gear on
+    /// a value-list filter) else all.
+    Values(u64, usize, String, Option<Value>),
+    /// Choose columns' columns of the step it reads, for query `n` (the gear).
+    ChooseNames(u64, usize),
     New(u64),
     /// A new query that is not loaded (Create function).
     NewUnloaded(u64),
@@ -1003,6 +1020,7 @@ fn step_rows(v: &Value) -> Vec<StepRow> {
             expression: s(x, "expression"),
             function: x.get("function").and_then(Value::as_str).map(str::to_string),
             settings: x.get("settings").filter(|v| v.is_object()).cloned(),
+            input: x.get("input").and_then(Value::as_str).map(str::to_string),
             move_up: x.get("move_up").and_then(Value::as_bool).unwrap_or(false),
             move_down: x.get("move_down").and_then(Value::as_bool).unwrap_or(false),
             description: x.get("description").and_then(Value::as_str).map(str::to_string),
@@ -1048,6 +1066,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                                 .unwrap_or(true),
                             description: s(q, "description"),
                             model_description: s(q, "description"),
+                            function_of: q.get("function_of").and_then(Value::as_str).map(str::to_string),
                         })
                         .collect();
                     e.groups = group_names(&v);
@@ -1150,7 +1169,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 Err(err) => e.problem = Some(clip(&err, 800)),
             }
         }
-        Step::Values(g, qi, column) if g == e.generation => {
+        Step::Values(g, qi, column, settings) if g == e.generation => {
             let Some(f) = e.filter.as_mut() else { return };
             if e.selected != Some(qi) || f.column != column {
                 return;
@@ -1163,13 +1182,49 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                     let literal =
                         f.ty != "dateTime" || matches!(f.date_kind.as_deref(), Some("date" | "datetime"));
                     f.values = Some(Ok(if literal {
-                        distinct(&p, &column).into_iter().map(|x| (x, true)).collect()
+                        let read = distinct(&p, &column);
+                        match &settings {
+                            Some(s) => ticked_as(read, s, f.date_kind.as_deref()),
+                            None => read.into_iter().map(|x| (x, true)).collect(),
+                        }
                     } else {
                         // a time or zoned value has no literal here: no value list
                         Vec::new()
                     }));
                 }
                 Err(err) => f.values = Some(Err(clip(&err, 600))),
+            }
+        }
+        Step::ChooseNames(g, qi) if g == e.generation => {
+            if e.selected != Some(qi) {
+                return;
+            }
+            let Some(Form::Choose { names, kept }) = e.form.as_mut() else {
+                return;
+            };
+            match r {
+                Ok(v) => {
+                    let mut list: Vec<(String, bool)> = v
+                        .get("columns")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .map(|c| s(c, "name"))
+                        .take(MAX_QUERIES)
+                        .map(|n| {
+                            let on = kept.contains(&n);
+                            (n, on)
+                        })
+                        .collect();
+                    // a column the step keeps that its input no longer has stays listed
+                    for k in kept.iter() {
+                        if !list.iter().any(|x| x.0 == *k) {
+                            list.push((k.clone(), true));
+                        }
+                    }
+                    *names = Some(Ok(list));
+                }
+                Err(err) => *names = Some(Err(clip(&err, 600))),
             }
         }
         Step::ExpandNames(g, qi, column) if g == e.generation => {
@@ -1221,7 +1276,27 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 Ok(v) => {
                     let mut q = new_query(s(&v, "name"), s(&v, "expression"));
                     q.load = !matches!(step, Step::NewUnloaded(_));
+                    // Create function: tied to its sample, in a group named after it with the
+                    // sample and its parameters, as Desktop makes it
+                    if v.get("m_attributes").is_some() {
+                        q.function_of = v.get("of").and_then(Value::as_str).map(str::to_string);
+                    }
                     e.queries.push(q);
+                    if let Some(group) = v.get("group").and_then(Value::as_str) {
+                        let group = e
+                            .groups
+                            .iter()
+                            .find(|x| x.eq_ignore_ascii_case(group))
+                            .cloned()
+                            .unwrap_or_else(|| group.to_string());
+                        ensure_group(e, &group);
+                        for n in v.get("grouped").and_then(Value::as_array).into_iter().flatten() {
+                            let n = n.as_str().unwrap_or_default();
+                            if let Some(x) = e.queries.iter_mut().find(|x| x.name == n) {
+                                x.group = Some(group.clone());
+                            }
+                        }
+                    }
                     let i = e.queries.len().saturating_sub(1);
                     select_query(app, i);
                 }
@@ -1943,6 +2018,7 @@ fn new_query(name: String, m: String) -> Query {
         model_include: true,
         description: String::new(),
         model_description: String::new(),
+        function_of: None,
     }
 }
 
@@ -2114,6 +2190,36 @@ pub fn lists_values(ty: &str) -> bool {
     matches!(ty, "string" | "int64" | "double" | "decimal" | "boolean")
 }
 
+/// A filter menu's values ticked as a value-list filter's settings keep them: those it lists
+/// (every other with `exclude`); a value it lists that was not read is added, so OK keeps it.
+fn ticked_as(read: Vec<Value>, settings: &Value, date_kind: Option<&str>) -> Vec<(Value, bool)> {
+    let listed: Vec<Value> = settings
+        .get("values")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let exclude = settings.get("exclude").and_then(Value::as_bool).unwrap_or(false);
+    // a number reads back as 2.0 where the preview gives 2
+    let same = |a: &Value, b: &Value| match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    };
+    let mut out: Vec<(Value, bool)> = read
+        .into_iter()
+        .map(|x| {
+            let lit = date_value(&x, date_kind);
+            let on = listed.iter().any(|y| same(&lit, y)) != exclude;
+            (x, on)
+        })
+        .collect();
+    for y in &listed {
+        if !out.iter().any(|(x, _)| same(&date_value(x, date_kind), y)) && out.len() < VALUE_ROWS * 2 {
+            out.push((y.clone(), !exclude));
+        }
+    }
+    out
+}
+
 /// The `filter_values` step of a filter menu, or none when every value is ticked (nothing to
 /// filter) or none is. The shorter list is written: the values left out when the list is
 /// complete and they are fewer, else the values kept.
@@ -2171,8 +2277,17 @@ pub fn date_value(v: &Value, kind: Option<&str>) -> Value {
 
 /// Opens column `column`'s filter menu and reads its values at the step shown.
 pub fn open_filter(app: &mut App, column: &str) {
+    if let Some(e) = app.cmd.pq.as_mut() {
+        e.editing = None;
+    }
+    filter_at(app, column, None, None);
+}
+
+/// Opens column `column`'s filter menu with its values read at step `at` (default the step
+/// shown), ticked as `settings` (a value-list filter's, the gear) else all.
+fn filter_at(app: &mut App, column: &str, at: Option<String>, settings: Option<Value>) {
     let Some(e) = app.cmd.pq.as_mut() else { return };
-    let (Some(qi), Some(step)) = (e.selected, e.step.clone()) else {
+    let (Some(qi), Some(step)) = (e.selected, at.or_else(|| e.step.clone())) else {
         return;
     };
     let Some(q) = e.queries.get(qi) else { return };
@@ -2207,7 +2322,7 @@ pub fn open_filter(app: &mut App, column: &str) {
             id: PREVIEW,
             params: p,
         },
-        Then::Pq(Step::Values(g, qi, column.to_string())),
+        Then::Pq(Step::Values(g, qi, column.to_string(), settings)),
     );
 }
 
@@ -2314,7 +2429,7 @@ fn create_function(app: &mut App) {
         .iter()
         .map(|q| json!({"name": q.name, "expression": q.draft}))
         .collect();
-    let p = json!({"expression": q.draft, "names": names(e), "queries": drafts});
+    let p = json!({"expression": q.draft, "of": q.name, "names": names(e), "queries": drafts});
     e.generation = e.generation.wrapping_add(1);
     e.busy = true;
     e.problem = None;
@@ -2522,18 +2637,41 @@ pub fn select_step(app: &mut App, name: &str) {
 /// writes the step anew (`query.edit_step {settings}`).
 pub fn step_settings(app: &mut App, step: &str, l: Lang) {
     let Some(e) = app.cmd.pq.as_mut() else { return };
-    let settings = e
+    let rows = e
         .selected
         .and_then(|i| e.queries.get(i))
-        .and_then(|q| q.steps.as_ref())
-        .and_then(|rows| rows.iter().find(|r| r.name == step))
-        .and_then(|r| r.settings.clone());
+        .and_then(|q| q.steps.as_ref());
+    let at = rows.and_then(|rows| rows.iter().position(|r| r.name == step));
+    let row = at.and_then(|i| rows?.get(i));
+    let settings = row.and_then(|r| r.settings.clone());
+    // the step its settings read, else the one before it
+    let input = row.and_then(|r| r.input.clone()).or_else(|| {
+        let before = at?.checked_sub(1)?;
+        Some(rows?.get(before)?.name.clone())
+    });
+    // a value-list filter reopens its column's filter menu, its values read where the step reads
+    if let Some(v) = settings
+        .as_ref()
+        .filter(|v| v.get("kind").and_then(Value::as_str) == Some("filter_values"))
+        && let Some(column) = v.get("column").and_then(Value::as_str)
+    {
+        let column = column.to_string();
+        let v = v.clone();
+        e.form = None;
+        e.problem = None;
+        filter_at(app, &column, input, Some(v));
+        if let Some(e) = app.cmd.pq.as_mut() {
+            e.editing = Some(step.to_string());
+        }
+        return;
+    }
     let Some((form, columns)) = settings
         .as_ref()
         .and_then(|v| crate::pq_tabs::settings_form(v, l))
     else {
         return;
     };
+    let choose = matches!(form, Form::Choose { .. });
     e.form = Some(form);
     e.editing = Some(step.to_string());
     if !columns.is_empty() {
@@ -2541,6 +2679,30 @@ pub fn step_settings(app: &mut App, step: &str, l: Lang) {
     }
     e.filter = None;
     e.problem = None;
+    if choose {
+        read_choose(app, input);
+    }
+}
+
+/// Reads Choose columns' columns at step `at` (the step a `keep_columns` step reads).
+fn read_choose(app: &mut App, at: Option<String>) {
+    let Some(e) = app.cmd.pq.as_ref() else { return };
+    let Some(qi) = e.selected else { return };
+    let Some(q) = e.queries.get(qi) else { return };
+    let Some(at) = at else { return };
+    let p = with_drafts(
+        e,
+        qi,
+        eval_params(e, q, json!({"expression": q.draft, "step": at, "limit": 1})),
+    );
+    let g = e.generation;
+    app.run(
+        Call {
+            id: PREVIEW,
+            params: p,
+        },
+        Then::Pq(Step::ChooseNames(g, qi)),
+    );
 }
 
 /// Runs one of the step commands on the selected query's draft.
@@ -2577,7 +2739,11 @@ pub fn apply_call(app: &App) -> Option<Call> {
         .queries
         .iter()
         .filter(|q| q.changed())
-        .map(|q| json!({"name": q.name, "expression": q.draft}))
+        .map(|q| match (&q.function_of, &q.original) {
+            // a new function made by Create function is tied to its sample
+            (Some(of), None) => json!({"name": q.name, "expression": q.draft, "function_of": of}),
+            _ => json!({"name": q.name, "expression": q.draft}),
+        })
         .collect();
     let renamed: Vec<Value> = e
         .queries
@@ -2902,7 +3068,26 @@ fn form_step(e: &Editor, f: &Form) -> Result<Value, String> {
             };
             json!({"kind": "pivot", "column": first, "values": values, "aggregate": agg})
         }
-        Form::Custom { name, formula } => json!({"kind": "add_column", "name": name, "formula": formula}),
+        Form::Custom { name, formula, ty } => {
+            let mut v = json!({"kind": "add_column", "name": name, "formula": formula});
+            if let Some(t) = ty.checked_sub(1).and_then(|i| TYPES.get(i)) {
+                v["type"] = json!(t.0);
+            }
+            v
+        }
+        Form::Choose { names, kept } => {
+            let Some(Ok(list)) = names else {
+                return Err("columns".into());
+            };
+            let on = |n: &String| list.iter().any(|x| x.0 == *n && x.1);
+            // the columns kept stay in their order; a column ticked anew follows, in the list's
+            let mut columns: Vec<&String> = kept.iter().filter(|n| on(n)).collect();
+            columns.extend(list.iter().filter(|x| x.1 && !kept.contains(&x.0)).map(|x| &x.0));
+            if columns.is_empty() {
+                return Err("columns".into());
+            }
+            json!({"kind": "keep_columns", "columns": columns})
+        }
         Form::Params { step, fields, .. } => {
             let mut step = step.clone();
             let ty = column_type(e, &first);
@@ -3172,11 +3357,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     .as_ref()
                     .and_then(|e| e.filter.as_ref())
                     .and_then(filter_step);
-                match step {
-                    Some(step) => transform(app, step),
-                    None => {
+                let editing = app.cmd.pq.as_ref().and_then(|e| e.editing.clone());
+                match (step, editing) {
+                    // the gear: the value-list filter written anew over its step
+                    (Some(settings), Some(at)) => {
+                        edit(app, EDIT_STEP, json!({"step": at, "settings": settings}));
+                    }
+                    (Some(step), None) => transform(app, step),
+                    (None, _) => {
                         if let Some(e) = app.cmd.pq.as_mut() {
                             e.filter = None;
+                            e.editing = None;
                         }
                     }
                 }
@@ -4058,6 +4249,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                 acts.push(Act::Form(Form::Custom {
                     name: l.t("Custom", "Personnalisée").into(),
                     formula: String::new(),
+                    ty: 0,
                 }));
             }
         });
@@ -4352,6 +4544,43 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, width: f32) {
 
 /// Expand's list of the nested columns read from the data, each with its check box, "(Select all
 /// columns)" first; "Load more" reads further values when the list may be incomplete.
+/// Choose columns' list: the columns of the step it reads, each with its check box.
+fn choose_list(ui: &mut Ui, names: &mut Option<Result<Vec<(String, bool)>, String>>, l: Lang, t: &Tokens) {
+    ui.vertical(|ui| match names {
+        None => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(l.t("Reading the columns…", "Lecture des colonnes…"));
+            });
+        }
+        Some(Err(err)) => {
+            ui.label(RichText::new(format!("✕ {}", clip(err, 400))).color(t.err));
+        }
+        Some(Ok(list)) => {
+            let mut all = list.iter().all(|x| x.1);
+            if ui
+                .checkbox(
+                    &mut all,
+                    l.t("(Select all columns)", "(Sélectionner toutes les colonnes)"),
+                )
+                .changed()
+            {
+                for x in list.iter_mut() {
+                    x.1 = all;
+                }
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("bicraft-pq-choose")
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    for (name, on) in list.iter_mut() {
+                        ui.checkbox(on, clip(name, 60));
+                    }
+                });
+        }
+    });
+}
+
 fn expand_list(
     ui: &mut Ui,
     column: &str,
@@ -4598,7 +4827,7 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                         aggs.extend(AGGS.iter().filter(|a| a.0 != "all_rows").map(|x| pick(l, *x)));
                         combo(ui, "pq-pivot-agg", l.t("Aggregate", "Agréger"), &aggs, agg);
                     }
-                    Form::Custom { name, formula } => {
+                    Form::Custom { name, formula, ty } => {
                         ui.label(
                             RichText::new(l.t("Custom column", "Colonne personnalisée"))
                                 .font(theme::bold(13.0)),
@@ -4618,6 +4847,22 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                                 .hint_text("[Qty] * 2"),
                         )
                         .labelled_by(r.id);
+                        let mut types: Vec<&str> = vec![l.t("Not set", "Non défini")];
+                        types.extend(TYPES.iter().map(|x| pick(l, *x)));
+                        combo(
+                            ui,
+                            "pq-custom-type",
+                            l.t("Data type", "Type de données"),
+                            &types,
+                            ty,
+                        );
+                    }
+                    Form::Choose { names, .. } => {
+                        ui.label(
+                            RichText::new(l.t("Choose columns", "Choisir les colonnes"))
+                                .font(theme::bold(13.0)),
+                        );
+                        choose_list(ui, names, l, t);
                     }
                     Form::Params { title, fields, .. } => {
                         ui.label(RichText::new(clip(title, 60)).font(theme::bold(13.0)));
@@ -5542,7 +5787,7 @@ fn steps_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
                 .iter()
                 .find(|r| r.name == step)
                 .and_then(|r| r.settings.as_ref())
-                .is_some_and(|v| crate::pq_tabs::settings_form(v, l).is_some());
+                .is_some_and(|v| crate::pq_tabs::has_settings(v, l));
         if widgets::small_button(
             ui,
             Icon::Settings,
@@ -5666,7 +5911,7 @@ fn step_edit_menu(
     let gear = r
         .settings
         .as_ref()
-        .is_some_and(|v| crate::pq_tabs::settings_form(v, l).is_some());
+        .is_some_and(|v| crate::pq_tabs::has_settings(v, l));
     let mut item = |ui: &mut Ui, label: &str, ok: bool, why: &str, act: Act| {
         if menu_item(ui, label, ok, why) && ok {
             if !on {

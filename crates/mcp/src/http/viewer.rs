@@ -16,7 +16,7 @@
 //! | `GET …/api/asset/<hash>?v=<view>` | an image of the view's snapshot, or its page drawn in high contrast |
 //! | `GET …/api/contrast/<page>?v=<view>[&s=<scroll>]` | page `<page>` (0-based) of the view's snapshot drawn in high contrast by the renderer from the reader's scroll positions `s` (#35), with its hit map (`bicraft_view::draw_page`) |
 //! | `GET …/api/drawn/<page>?v=<view>` | the same in the page's own colours (report-page tooltips) |
-//! | `POST …/api/interact?v=<view>` | a slicer click, a selection, a page change on this view only; an export (`export_data`, `export_pdf`) of this view |
+//! | `POST …/api/interact?v=<view>` | a slicer click, a selection, a page change on this view only; a read under its state (`records`, `rows`: See records, a window of a visual's rows) that changes nothing; an export (`export_data`, `export_pdf`) of this view |
 //! | `GET …/api/download/<id>?v=<view>` | the file an export of this view made (the view's token) |
 //! | `POST /w/<id>/view/login` | with a bearer credential: a one-time login URL for a browser |
 //! | `GET /w/<id>/view/login/<code>` | sets the viewer's login cookie, then 303 to the page |
@@ -1988,7 +1988,15 @@ fn interact(
     .map_err(|e| view_error(state, e))?;
     let (result, ix) = result;
     state.metrics.viewer_interactions.fetch_add(1, Ordering::Relaxed);
+    // a read under the view's state (See records, a window of a visual's rows) changes nothing
+    // the view shows: its state is not written back (another interaction may have changed it
+    // meanwhile) and no stream refetches
+    let read = matches!(
+        action.get("action").and_then(Value::as_str),
+        Some("records" | "rows")
+    );
     match result {
+        Ok(v) if read => reply(stream, Status::Ok, json!({"ok": true, "result": v})),
         Ok(v) => {
             if let Some(view) = views
                 .viewers

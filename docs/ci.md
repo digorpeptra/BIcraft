@@ -208,6 +208,21 @@ The long runs share the gate's build (`--workspace` with a package filter), so a
 gate only the runs themselves take time: about four minutes on Linux (205 s of tests plus a few
 seconds per run).
 
+3. **The desktop app's screenshot tests** (`gpu-tests`, gap G202 in
+   [history/gaps-done.md](history/gaps-done.md)): about 130 tests of `bicraft-desktop` that draw
+   the window with wgpu and save PNGs (`BICRAFT_DESKTOP_SHOTS=DIR`). They need a wgpu adapter (a
+   GPU, or a software one such as WARP or lavapipe), so the step builds them first (a build
+   failure fails the run), then runs `tests::gpu_adapter_probe` alone: when it fails, the step
+   prints `gpu-shots: skipped, no GPU adapter` and the closing line says the step was skipped,
+   not passed. Otherwise it runs them all, eight at a time (the `wgpu` test group of
+   `.config/nextest.toml`, which a run by hand gets too): on 2026-12-19 (Windows) twenty at once
+   made the same two tests time out waiting for wgpu's frame in three runs out of three (they
+   passed alone), and eight at a time ran all 134 in 236 s; the whole step took 4 min 12 s once built
+   (measured). That is more than the gate's budget allows, so they run here and not in
+   `cargo xtask ci`. The build is the heavy run's but for `egui_kittest`'s `wgpu` feature and
+   the crates that use it. Before G202 nothing ran them: 16 of 133 had gone stale over a month
+   of UI changes without anyone seeing it.
+
 First run (2026-11-04, Linux): every long run passes except `bicraft-tmdl`'s `tmdl_read` at
 `BICRAFT_FUZZ_SMOKE_ITERS=100000`: input #42697 (deterministic: the generator is seeded by the
 target name) gives a model whose TMDL, once written, does not read back (`expected an object

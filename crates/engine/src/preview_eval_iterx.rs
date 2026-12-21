@@ -301,7 +301,7 @@ impl Engine<'_, '_> {
             return Ok(None);
         };
         let mut deps = Vec::new();
-        if !self.row_deps(body, t, s.env, &mut deps, 0)? {
+        if !self.row_deps(s.fc, body, t, s.env, &mut deps, 0)? {
             return Ok(None);
         }
         let n = self.rows(t)?;
@@ -335,7 +335,7 @@ impl Engine<'_, '_> {
             None => None,
             Some(pe) => {
                 let mut pdeps = Vec::new();
-                if !self.row_deps(pe, t, s.env, &mut pdeps, 0)? {
+                if !self.row_deps(s.fc, pe, t, s.env, &mut pdeps, 0)? {
                     return Ok(None);
                 }
                 let [pc] = pdeps.as_slice() else {
@@ -530,7 +530,7 @@ impl Engine<'_, '_> {
             }
             // the foreign key `RELATED` follows, and the lookup from it to the column's codes
             let mut fk = Vec::new();
-            if !self.row_deps(e, t, s.env, &mut fk, 0)? {
+            if !self.row_deps(s.fc, e, t, s.env, &mut fk, 0)? {
                 return Ok(false);
             }
             let [fk] = fk.as_slice() else {
@@ -741,7 +741,7 @@ impl Engine<'_, '_> {
     ) -> Result<Option<Vec<V>>, Fail> {
         let t = st.t;
         let mut deps = Vec::new();
-        if !self.row_deps(body, t, s.env, &mut deps, 0)? {
+        if !self.row_deps(s.fc, body, t, s.env, &mut deps, 0)? {
             return Ok(None);
         }
         let body_parts = self.body_parts(fc, t, body, s.env, &deps)?;

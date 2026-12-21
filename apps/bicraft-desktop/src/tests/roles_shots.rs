@@ -58,9 +58,9 @@ fn manage_security_roles_screenshots() {
         ("en-US", "dark", true),
     ] {
         let (model, row, item, check) = if lang == "fr-FR" {
-            ("Modèle", "Rôles (2)", "Gérer les rôles", "Vérifier")
+            ("Modélisation", "Rôles (2)", "Gérer les rôles", "Vérifier")
         } else {
-            ("Model", "Roles (2)", "Manage roles", "Check")
+            ("Modeling", "Roles (2)", "Manage roles", "Check")
         };
         let mut h = open(&path, lang, dark, model);
         explorer_menu(&mut h, row, item);

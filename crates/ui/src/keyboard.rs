@@ -325,14 +325,20 @@ fn context_key(app: &mut App, ctx: &Context) {
 }
 
 /// Where Shift+F10 opens the selected visual's menu: at its data point focused from the keyboard
-/// ([`crate::point_keys`]; a table's or matrix's value gets its copy items there), else at its
-/// centre.
+/// ([`crate::point_keys`]; a table's or matrix's value gets its copy items there, on the cell
+/// its cell selection starts from, [`crate::cell_select::focused_centre`]), else at its centre.
 fn menu_at(app: &App, ctx: &Context, sel: Option<&crate::ribbon::VisualSel>) -> Option<egui::Pos2> {
     let point = sel.and_then(|s| {
         let (visual, i) = crate::point_keys::focus(ctx).filter(|(v, _)| *v == s.visual)?;
-        let (x, y, w, h) = crate::point_keys::targets(app, &visual).get(i)?.bounds;
+        let (cx, cy) = match crate::cell_select::focused_centre(app, &visual, i) {
+            Some(c) => c,
+            None => {
+                let (x, y, w, h) = crate::point_keys::targets(app, &visual).get(i)?.bounds;
+                (x + w / 2.0, y + h / 2.0)
+            }
+        };
         let placed = app.placed?;
-        Some(placed.rect.min + egui::vec2(x + w / 2.0, y + h / 2.0) * placed.zoom)
+        Some(placed.rect.min + egui::vec2(cx, cy) * placed.zoom)
     });
     point.or_else(|| visual_center(app, sel))
 }

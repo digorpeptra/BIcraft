@@ -21,7 +21,10 @@ digits, the order of a sum's additions), the rule below is the one the engines' 
 answers the real engines give are the tests' reference: SQLite itself (the `rusqlite` dev
 dependency, its bundled SQLite) answers every SQLite test query at test time; DuckDB v1.5.6's
 command-line shell answered the DuckDB test queries once, recorded as our own data next to the
-fixture (`crates/duckdb/tests/fixtures/localsql-answers.json`, *Tests* below).
+fixture (`crates/duckdb/tests/fixtures/localsql-answers.json`, *Tests* below). For `INTERVAL`
+arithmetic, DuckDB's own source (MIT licence, release v1.5.6, `src/common/types/interval.cpp`,
+`Interval::Add`) was read as documentation of the order in which an interval's parts apply, as
+[duckdb.md](duckdb.md) reads it for the file format; no code is ported.
 
 ## Syntax
 
@@ -54,8 +57,9 @@ result and `ORDER BY` of a query without aggregates, named windows (`WINDOW`, `O
 other than those below (`RANGE` with offsets, `GROUPS`, `EXCLUDE`), `IGNORE NULLS`,
 `FILTER`, `DISTINCT` inside an aggregate, `GROUP BY ALL`,
 `QUALIFY`, `COLLATE`, `ESCAPE`, `GLOB`, `REGEXP`, `IS` other than `IS [NOT] NULL`, parameters,
-table functions, other functions and casts, blob and escaped string literals, `INTERVAL` values and
-typed literals (`DATE '2024-01-31'`), `LIMIT a, b`, and,
+table functions, other functions and casts, blob and escaped string literals, `INTERVAL` values
+other than those of [INTERVAL arithmetic](#interval-arithmetic), typed literals
+(`DATE '2024-01-31'`), `LIMIT a, b`, and,
 in an aggregate query, a column neither grouped nor aggregated (SQLite would take it from an
 arbitrary row). A DuckDB `Odbc.Query` result column without `AS` that holds a window function, a
 subquery, a number with an exponent or another construct whose printing is not listed in
@@ -160,6 +164,7 @@ and in DuckDB by the expression printed back as DuckDB v1.5.6 prints it (its ans
 | `x [NOT] BETWEEN a AND b` | `(x BETWEEN a AND b)`, `(NOT (x BETWEEN a AND b))` |
 | `CASE WHEN c THEN v … [ELSE e] END` | `CASE  WHEN (c) THEN (v) … ELSE e END` (two spaces, `ELSE NULL` when left out); `CASE x WHEN y` as `WHEN ((x = y))` |
 | `CAST(x AS t)`, `x::t` | `CAST(x AS t)` with `t` as DuckDB prints it: `INTEGER`, `BIGINT`, `SMALLINT`, `"TINYINT"`, `"HUGEINT"`, `"DOUBLE"`, `VARCHAR`, `BOOLEAN`, `"DATE"`, `DECIMAL`, `DECIMAL(p)`, `DECIMAL(p, s)` (synonyms by their canonical name) |
+| `INTERVAL n unit` | the function DuckDB makes of it: `to_days(CAST(trunc(CAST(n AS DOUBLE)) AS INTEGER))` (`to_millennia`, `to_centuries`, `to_decades`, `to_years`, `to_quarters`, `to_months`, `to_weeks` alike), `AS BIGINT` for `to_hours`, `to_minutes` and `to_microseconds`, `to_seconds(CAST(n AS DOUBLE))` and `to_milliseconds` alike; `INTERVAL 'text'` as `CAST('text' AS INTERVAL)` |
 | functions | `name(arg, …)`, the name lower-cased, except `COALESCE` (also for `IFNULL`), `"nullif"`, `"replace"`, `"year"`, `"month"`, `"day"`, `main."substring"`, `main."trim"` and `count_star()` for `COUNT(*)` |
 
 A window function or a subquery without `AS` is refused naming it. A SQLite view's column list
@@ -183,7 +188,7 @@ NULL unless the row says otherwise.
 | `SIGN(x)` | INTEGER -1, 0 or 1; NULL for text that is not a number throughout | TINYINT |
 | `FLOOR(x)`, `CEIL(x)`, `CEILING(x)` | refused: SQLite builds include its math functions only on request, and the build the tests use has none | an integer or a DOUBLE gives a DOUBLE; a `DECIMAL(p,s)` gives a `DECIMAL(p,0)` |
 | `MAX(a, b, …)`, `MIN(…)` (SQLite) | the largest or smallest by SQLite's order (NULL < numbers < text < blobs); NULL when an argument is NULL; of equal values, `MAX` keeps the first and `MIN` takes the last (`min(1.0, 1)` is the integer 1) | — (`GREATEST`, `LEAST`) |
-| `GREATEST(a, …)`, `LEAST(…)` (DuckDB) | — | the arguments in their common type (as `COALESCE`), NULLs skipped, NULL when all are; an integer literal takes the other arguments' integer type when it fits (`greatest(tiny, 1)` is TINYINT); on a row where the column is NULL the literal keeps its own type, while DuckDB types the whole column (not compared yet) |
+| `GREATEST(a, …)`, `LEAST(…)` (DuckDB) | — | the arguments in their common type (as `COALESCE`), NULLs skipped, NULL when all are; an integer literal takes the other arguments' integer type when it fits (`greatest(tiny, 1)` is TINYINT); a column's declared integer type counts on the rows where it is NULL too, as DuckDB types the whole result column (`greatest(tiny, 1)` is TINYINT 1 where `tiny` is NULL; checked against DuckDB's answers, `localsql-answers4.json`) |
 | `TYPEOF(x)` (SQLite) | `'null'`, `'integer'`, `'real'`, `'text'` or `'blob'` | refused |
 
 Dates in SQLite (`date`, `time`, `datetime`, `strftime(format, …)`): the time value is text
@@ -205,6 +210,25 @@ Dates in DuckDB: `year(x)`, `month(x)`, `day(x)` of a DATE or TIMESTAMP as BIGIN
 `%a %A %b %h %B %d %-d %m %-m %y %-y %Y %H %-H %I %-I %M %-M %S %-S %p %f %g %j %-j %u %w %U
 %W %%` (names in English). A text first argument (`year('2024-01-02')`) is an error in DuckDB
 and refused.
+
+### INTERVAL arithmetic
+
+DuckDB only: a DATE or TIMESTAMP plus or minus an interval, and an interval plus one, give a
+TIMESTAMP (a DATE at midnight). The interval is `INTERVAL n unit` (`n` a whole number: an integer
+literal, a string of one, or a parenthesized expression of an integer type; the unit `MILLENNIUM`,
+`CENTURY`, `DECADE`, `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, `HOUR`, `MINUTE`, `SECOND`,
+`MILLISECOND` or `MICROSECOND`, singular or plural, `MILLENNIA` and `CENTURIES` included) or
+`INTERVAL 'text'` with text of whole amounts each followed by its unit (`'1 month 2 days 3
+hours'`, `'-90 minutes'`). As DuckDB adds one, the months apply first, the day clipped to the
+new month's last (`2017-12-31` minus a quarter is `2017-09-30`, `2000-02-29` plus a millennium
+`3000-02-28`); then the days; then the microseconds, carrying past midnight into the date.
+Subtracting adds the interval negated. Months and days are held to 32 bits and microseconds to
+64, as DuckDB holds them; past that, or past the TIMESTAMP range, the statement is an error. An
+infinite date stays infinite. DATE minus DATE is the days between them, as BIGINT.
+
+Refused by name: an interval anywhere else (on its own, `TIMESTAMP - TIMESTAMP`, whose result is
+an INTERVAL), with a TIMESTAMPTZ, an interval minus a date, a fractional amount (`INTERVAL '1.5'
+DAY`, `INTERVAL (score) SECOND`) and other interval text (`'1:30:00'`, ISO 8601 forms).
 
 Refused by name: `now` and the functions and modifiers that read the clock or the machine's time
 zone (`CURRENT_DATE`, `now()`, `localtime`, `utc`), Julian day numbers, time zones in time
@@ -296,3 +320,7 @@ carries and the rows' order without `ORDER BY` included. Their DuckDB statements
 took from DuckDB's documentation: a scalar subquery of several rows is an error, ranks, row
 numbers, `NTILE` and `COUNT` are BIGINT, an integer `SUM` over a window is HUGEINT and a DECIMAL
 one `DECIMAL(38,s)`.
+
+`localsql-queries4.sql` (2026-12-21) adds `INTERVAL` arithmetic, with its names without `AS`, and
+`GREATEST`/`LEAST` over integer columns where they are NULL; DuckDB v1.5.6's answers, recorded the
+same way, are in `localsql-answers4.json`, which the answer test reads too.

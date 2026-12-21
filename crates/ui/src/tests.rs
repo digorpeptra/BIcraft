@@ -707,6 +707,7 @@ fn open_errors_name_the_file_once() {
     );
 }
 
+mod aggs_ui_tests;
 mod analytics_ui_tests;
 mod analyze_ui_tests;
 mod answer_ui_tests;
@@ -765,6 +766,7 @@ mod pq_folding_ui_tests;
 mod pq_header_menu_ui_tests;
 mod pq_tabs_ui_tests;
 mod privacy_options_ui_tests;
+mod problems_ui_tests;
 mod quick_ui_tests;
 mod reader_filters_ui_tests;
 mod reading_ui_tests;

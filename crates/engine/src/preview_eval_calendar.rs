@@ -1026,7 +1026,7 @@ impl Engine<'_, '_> {
             return Ok(false);
         };
         let (tab, fixed) = self.calendar_table(&up, &cal, args, s)?;
-        let filters = self.tab_filters(&tab)?;
+        let filters = self.tab_filters(s.fc, &tab)?;
         out.push(ArgEff::Remove(if fixed { cal.categorized } else { cal.tagged }));
         out.push(ArgEff::Set {
             filters,

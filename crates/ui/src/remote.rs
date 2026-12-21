@@ -164,6 +164,22 @@ pub fn workspace_base(url: &str, workspace: &str) -> String {
     format!("{}/w/{}", url.trim().trim_end_matches('/'), workspace.trim())
 }
 
+/// The view action that runs engine command `id` with `params` under the client's own view state
+/// (`view.interact {action: "rows" | "records"}`), with the key of its answer that holds the
+/// command's own answer: on a server a reader's `visual.rows` and `visual.records` read that
+/// reader's slicers, selections and filters, not the workspace session's (#35). `None` for any
+/// other command (it runs on the session, `command_body`).
+pub fn view_read(id: &str, params: &Value) -> Option<(Value, &'static str)> {
+    let action = match id {
+        "visual.rows" => "rows",
+        "visual.records" => "records",
+        _ => return None,
+    };
+    let mut body = params.as_object().cloned().unwrap_or_default();
+    body.insert("action".into(), Value::String(action.into()));
+    Some((Value::Object(body), action))
+}
+
 /// The body of a `tools/call` of `run_command {command: id, params}` on the workspace's MCP
 /// endpoint (docs/mcp.md), with the revision's `_meta`.
 pub fn command_body(id: &str, params: &Value) -> String {

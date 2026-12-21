@@ -12,11 +12,20 @@
 //! `filterExpressionMetadata` lists the columns (`expressions`) and, per point, its scopes and
 //! values (`cachedValueItems`).
 //!
+//! A matrix's value cell and a scatter chart's point (Desktop 2.161.851.0, 2026-12-18,
+//! docs/interaction-oracle.md "Matrix cells, scatter points, bookmark options", corpus
+//! `tests/desktop/highlights_g29.json`) take the chart's shape: one key per grouping column (a
+//! cell's row and column members, a point's details and legend). A matrix cell's `metadata` names
+//! only the measure of the cell clicked; a scatter point's every measure (X and Y). `valueMap`
+//! holds each value as text: a number as its digits (`"1"`), a date in the general date pattern
+//! (`"20/01/2024 00:00:00"` under Desktop's French UI; BIcraft writes the model's culture's).
+//!
 //! `bookmark.capture` writes the selection the session shows (the source visual's container);
 //! applying a bookmark (`bookmark.apply`, a reader's bookmark) selects those points again in
 //! that visual, from either form of scope. A selection BIcraft cannot read back (another
 //! selector form, a column the visual no longer has) is left out.
 
+use bicraft_locale::Locale;
 use bicraft_model::DataType;
 use bicraft_report::{FieldRef, Page, Visual};
 use serde_json::{Map, Value, json};
@@ -32,22 +41,53 @@ fn comparison(x: &Pv) -> Value {
     }})
 }
 
+/// A grouping value as `valueMap` shows it: text, a number as its digits, a date in the general
+/// date pattern of `loc` (Desktop wrote `1` as `"1"` and 2024-01-20 as `"20/01/2024 00:00:00"`
+/// under its French UI).
+fn value_text(x: &Pv, loc: &Locale) -> Value {
+    match &x.value {
+        Value::Number(n) => {
+            let t = match n.as_i64() {
+                Some(i) => i.to_string(),
+                None => bicraft_locale::number::general(n.as_f64().unwrap_or(0.0), loc.decimal),
+            };
+            json!(t)
+        }
+        Value::String(s) if x.ty == DataType::DateTime => {
+            match crate::preview::filters::parse_as_of(s)
+                .ok()
+                .and_then(bicraft_locale::datefmt::DateParts::from_serial)
+            {
+                Some(d) => json!(bicraft_locale::datefmt::format(&d, "G", loc)),
+                None => json!(s),
+            }
+        }
+        other => other.clone(),
+    }
+}
+
 /// The `highlight` of visual `v` on page `page`: the session's data-point selection there,
-/// `None` when the visual is not its source.
-pub(crate) fn capture(view: &Interactions, page: &str, v: &Visual) -> Option<Value> {
+/// `None` when the visual is not its source. `loc` formats the cached values.
+pub(crate) fn capture(view: &Interactions, page: &str, v: &Visual, loc: &Locale) -> Option<Value> {
     let sel = view.selections.get(page).filter(|s| s.visual == v.name)?;
+    let is = |t: &str| {
+        v.visual_type
+            .as_deref()
+            .is_some_and(|x| x.eq_ignore_ascii_case(t))
+    };
     // a table's row is one scope over all its columns (Desktop's table rows)
-    let one_scope = v
-        .visual_type
-        .as_deref()
-        .is_some_and(|t| t.eq_ignore_ascii_case("tableEx"));
-    let metadata: Vec<Value> = v
-        .fields
-        .iter()
-        .filter(|b| matches!(b.field, FieldRef::Measure { .. } | FieldRef::Aggregation { .. }))
-        .filter_map(|b| bicraft_report::query::default_query_ref(&b.field))
-        .map(Value::String)
-        .collect();
+    let one_scope = is("tableEx");
+    // a matrix cell names the measure clicked, other points every measure of the visual
+    let metadata: Vec<Value> = match sel.measure.as_ref().filter(|_| is("pivotTable")) {
+        Some(m) => vec![json!(m)],
+        None => v
+            .fields
+            .iter()
+            .filter(|b| matches!(b.field, FieldRef::Measure { .. } | FieldRef::Aggregation { .. }))
+            .filter_map(|b| bicraft_report::query::default_query_ref(&b.field))
+            .map(Value::String)
+            .collect(),
+    };
     let mut expressions: Vec<Value> = Vec::new();
     let mut seen: Vec<usize> = Vec::new();
     let mut selection = Vec::new();
@@ -89,8 +129,7 @@ pub(crate) fn capture(view: &Interactions, page: &str, v: &Visual) -> Option<Val
         let values: Map<String, Value> = cols
             .iter()
             .enumerate()
-            // text as Desktop wrote it; how it shows numbers and dates is not observed
-            .map(|(i, x)| (i.to_string(), x.value.clone()))
+            .map(|(i, x)| (i.to_string(), value_text(x, loc)))
             .collect();
         cached.push(json!({"identities": identities, "valueMap": values}));
         selection.push(json!({"dataMap": map, "metadata": metadata}));
@@ -209,6 +248,29 @@ fn points_of(v: &Visual, highlight: &Value) -> Vec<Vec<Pv>> {
     out
 }
 
+/// The measure a matrix cell's selection names: its entries' one `metadata` measure when it is
+/// one of the matrix's (a chart's or a table's `metadata` lists all of them).
+fn cell_measure(v: &Visual, highlight: &Value) -> Option<String> {
+    if !v
+        .visual_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("pivotTable"))
+    {
+        return None;
+    }
+    let m = highlight
+        .pointer("/selection/0/metadata")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() == 1)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)?;
+    v.fields
+        .iter()
+        .filter(|b| matches!(b.field, FieldRef::Measure { .. } | FieldRef::Aggregation { .. }))
+        .filter_map(|b| bicraft_report::query::default_query_ref(&b.field))
+        .find(|q| q.eq_ignore_ascii_case(m))
+}
+
 /// Restores the data-point selection a bookmark's section holds for `page` (the first container
 /// of `visuals` with a readable `highlight`); without one the page has no selection. True when
 /// a selection was restored.
@@ -233,6 +295,7 @@ pub(crate) fn restore<'a>(
                 Selection {
                     visual: v.name.clone(),
                     points,
+                    measure: cell_measure(v, h),
                 },
             );
             return true;

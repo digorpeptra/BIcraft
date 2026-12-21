@@ -113,6 +113,14 @@ steps). They only write `bicraft-cli run` command and layout JSON:
   the page canvas's pixels) or at another view size (another page zoom). Read in docs/render.md,
   "Titles, line width, action buttons and single select", and docs/formats/export-data.md, "DAX
   comparisons of text".
+- Axis ticks: `node ticks.mjs PORT OUT.json PAGE...` (Desktop started as `capture.ps1` starts
+  it) clicks each page tab and writes, per visual container, its box, its accessible name and
+  every SVG text with the classes of its enclosing groups and its box (axis ticks are the texts
+  in an axis group, the side of the plot telling the primary axis from the secondary one).
+  `node highlight-ticks.mjs PORT OUT.json PAGE...` reads the same, clicks the first column of
+  each page's first visual (a column chart), reads again and clicks it again to clear. Read in
+  docs/render.md, "Secondary value axis" (combo reports built from the cases of
+  `crates/engine/tests/desktop/combo_secondary_g196.json`).
 
 They write the same JSON as the Python scripts they replace (LF line ends), so the local sets
 below still match. All image and text comparison is Rust too.

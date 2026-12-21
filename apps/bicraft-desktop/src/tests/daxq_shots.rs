@@ -52,7 +52,11 @@ fn dax_query_view_screenshots() {
         ("fr-FR", "fr", false),
         ("en-US", "dark", true),
     ] {
-        let model = if lang == "fr-FR" { "Modèle" } else { "Model" };
+        let model = if lang == "fr-FR" {
+            "Modélisation"
+        } else {
+            "Modeling"
+        };
         let mut h = open(&path, lang, dark, model);
         h.state_mut().show_tab(View::Query);
         steps(&mut h);

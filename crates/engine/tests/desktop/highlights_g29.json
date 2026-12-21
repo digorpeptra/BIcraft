@@ -1,0 +1,1048 @@
+{
+ "source": "Power BI Desktop 2.161.851.0 (Microsoft Store, French UI), 2026-12-18: what Desktop drew and saved for a synthetic report built by `bicraft-cli run` from `build` (G29) and saved as a PBIX (data computed by BIcraft). Model: Sales (Amount, Units by Product, Region, Month and Day) under Product (Category) and Region (Country). Page Hl: a matrix (rows Category, columns Country, Total and Units Sold), a scatter chart (details Product, legend Category, X Total, Y Units Sold), a pie (Region), a ribbon chart (Month, legend Country), a line and clustered column combo (Month: Total as columns, Units Sold as the line), a table (Month, Day, Total) and a column chart (Category). Desktop was driven through its report view's DevTools protocol (input events) and read from the page DOM (chart marks, highlight overlays, ribbon paths, line points' accessible names, pie labels, axis ticks) and screenshots; bookmarks were added with the Bookmarks pane's Add button (the visual whose point was clicked selected on the canvas), the last one switched to Selected visuals from its menu, then the file was saved with the report view's Save button and its bookmarks read back. `do` is each click as the view.interact action BIcraft plays for it (`measure`: the data column of the matrix cell clicked). Our own observations: no Desktop text or timing is kept.",
+ "desktop": "2.161.851.0",
+ "ui_culture": "fr-FR",
+ "recorded": "2026-12-18",
+ "build": [
+  {
+   "command": "model.new",
+   "params": {
+    "name": "HlShop"
+   }
+  },
+  {
+   "command": "table.add",
+   "params": {
+    "name": "Product",
+    "partition": {
+     "source_type": "m",
+     "expression": "#table({\"Product\", \"Category\"}, {{\"Ball\", \"Toys\"}, {\"Kite\", \"Toys\"}, {\"Bike\", \"Wheels\"}, {\"Car\", \"Wheels\"}})"
+    }
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Product",
+    "name": "Product",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Product",
+    "name": "Category",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "table.add",
+   "params": {
+    "name": "Region",
+    "partition": {
+     "source_type": "m",
+     "expression": "#table({\"Region\", \"Country\"}, {{\"Lyon\", \"FR\"}, {\"Paris\", \"FR\"}, {\"Berlin\", \"DE\"}})"
+    }
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Region",
+    "name": "Region",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Region",
+    "name": "Country",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "table.add",
+   "params": {
+    "name": "Sales",
+    "partition": {
+     "source_type": "m",
+     "expression": "#table({\"Product\", \"Region\", \"Month\", \"Day\", \"Amount\", \"Units\"}, {{\"Ball\", \"Lyon\", 1, #date(2024, 1, 15), 1, 1}, {\"Kite\", \"Berlin\", 2, #date(2024, 2, 15), 2, 1}, {\"Bike\", \"Paris\", 3, #date(2024, 3, 15), 10, 2}, {\"Car\", \"Berlin\", 4, #date(2024, 4, 15), 20, 2}, {\"Ball\", \"Berlin\", 1, #date(2024, 1, 20), 100, 3}, {\"Bike\", \"Lyon\", 2, #date(2024, 2, 20), 200, 3}, {\"Car\", \"Paris\", 3, #date(2024, 3, 20), 1000, 4}, {\"Kite\", \"Lyon\", 4, #date(2024, 4, 20), 2000, 4}})"
+    }
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Sales",
+    "name": "Product",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Sales",
+    "name": "Region",
+    "data_type": "string"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Sales",
+    "name": "Month",
+    "data_type": "int64"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Sales",
+    "name": "Day",
+    "data_type": "datetime"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Sales",
+    "name": "Amount",
+    "data_type": "int64"
+   }
+  },
+  {
+   "command": "column.add",
+   "params": {
+    "table": "Sales",
+    "name": "Units",
+    "data_type": "int64"
+   }
+  },
+  {
+   "command": "measure.add",
+   "params": {
+    "table": "Sales",
+    "name": "Total",
+    "expression": "SUM(Sales[Amount])"
+   }
+  },
+  {
+   "command": "measure.add",
+   "params": {
+    "table": "Sales",
+    "name": "Units Sold",
+    "expression": "SUM(Sales[Units])"
+   }
+  },
+  {
+   "command": "relationship.add",
+   "params": {
+    "from": "Sales[Product]",
+    "to": "Product[Product]"
+   }
+  },
+  {
+   "command": "relationship.add",
+   "params": {
+    "from": "Sales[Region]",
+    "to": "Region[Region]"
+   }
+  },
+  {
+   "command": "report.new",
+   "params": {}
+  },
+  {
+   "command": "report.apply",
+   "params": {
+    "prune": "all",
+    "spec": {
+     "active_page": "Hl",
+     "pages": [
+      {
+       "name": "Hl",
+       "display_name": "Hl",
+       "width": 1280,
+       "height": 720,
+       "visuals": [
+        {
+         "name": "h_mx",
+         "type": "pivotTable",
+         "x": 20,
+         "y": 20,
+         "width": 400,
+         "height": 220,
+         "fields": [
+          {
+           "role": "Rows",
+           "field": "Product[Category]"
+          },
+          {
+           "role": "Columns",
+           "field": "Region[Country]"
+          },
+          {
+           "role": "Values",
+           "field": "[Total]"
+          },
+          {
+           "role": "Values",
+           "field": "[Units Sold]"
+          }
+         ]
+        },
+        {
+         "name": "h_sc",
+         "type": "scatterChart",
+         "x": 440,
+         "y": 20,
+         "width": 400,
+         "height": 220,
+         "fields": [
+          {
+           "role": "Category",
+           "field": "Product[Product]"
+          },
+          {
+           "role": "Series",
+           "field": "Product[Category]"
+          },
+          {
+           "role": "X",
+           "field": "[Total]"
+          },
+          {
+           "role": "Y",
+           "field": "[Units Sold]"
+          }
+         ]
+        },
+        {
+         "name": "h_pie",
+         "type": "pieChart",
+         "x": 860,
+         "y": 20,
+         "width": 400,
+         "height": 220,
+         "fields": [
+          {
+           "role": "Category",
+           "field": "Region[Region]"
+          },
+          {
+           "role": "Y",
+           "field": "[Total]"
+          }
+         ]
+        },
+        {
+         "name": "h_rib",
+         "type": "ribbonChart",
+         "x": 20,
+         "y": 250,
+         "width": 400,
+         "height": 220,
+         "fields": [
+          {
+           "role": "Category",
+           "field": "Sales[Month]"
+          },
+          {
+           "role": "Series",
+           "field": "Region[Country]"
+          },
+          {
+           "role": "Y",
+           "field": "[Total]"
+          }
+         ]
+        },
+        {
+         "name": "h_combo",
+         "type": "lineClusteredColumnComboChart",
+         "x": 440,
+         "y": 250,
+         "width": 400,
+         "height": 220,
+         "fields": [
+          {
+           "role": "Category",
+           "field": "Sales[Month]"
+          },
+          {
+           "role": "Y",
+           "field": "[Total]"
+          },
+          {
+           "role": "Y2",
+           "field": "[Units Sold]"
+          }
+         ]
+        },
+        {
+         "name": "h_tbl",
+         "type": "tableEx",
+         "x": 860,
+         "y": 250,
+         "width": 400,
+         "height": 220,
+         "fields": [
+          {
+           "role": "Values",
+           "field": "Sales[Month]"
+          },
+          {
+           "role": "Values",
+           "field": "Sales[Day]"
+          },
+          {
+           "role": "Values",
+           "field": "[Total]"
+          }
+         ]
+        },
+        {
+         "name": "h_col",
+         "type": "clusteredColumnChart",
+         "x": 20,
+         "y": 480,
+         "width": 400,
+         "height": 220,
+         "fields": [
+          {
+           "role": "Category",
+           "field": "Product[Category]"
+          },
+          {
+           "role": "Y",
+           "field": "[Total]"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "command": "bookmark.capture",
+   "params": {
+    "display_name": "Start"
+   }
+  }
+ ],
+ "steps": [
+  {
+   "id": "matrix_cell",
+   "note": "a click on the matrix cell Toys / FR / Total (2001)",
+   "do": [
+    {
+     "action": "select",
+     "page": "Hl",
+     "visual": "h_mx",
+     "point": [
+      {
+       "c": 0,
+       "v": "Toys"
+      },
+      {
+       "c": 1,
+       "v": "FR"
+      }
+     ],
+     "measure": 2
+    }
+   ],
+   "bookmark": {
+    "visual": "h_mx",
+    "highlight": {
+     "selection": [
+      {
+       "dataMap": {
+        "Product.Category": [
+         {
+          "scopeId": {
+           "Comparison": {
+            "ComparisonKind": 0,
+            "Left": {
+             "Column": {
+              "Expression": {
+               "SourceRef": {
+                "Entity": "Product"
+               }
+              },
+              "Property": "Category"
+             }
+            },
+            "Right": {
+             "Literal": {
+              "Value": "'Toys'"
+             }
+            }
+           }
+          }
+         }
+        ],
+        "Region.Country": [
+         {
+          "scopeId": {
+           "Comparison": {
+            "ComparisonKind": 0,
+            "Left": {
+             "Column": {
+              "Expression": {
+               "SourceRef": {
+                "Entity": "Region"
+               }
+              },
+              "Property": "Country"
+             }
+            },
+            "Right": {
+             "Literal": {
+              "Value": "'FR'"
+             }
+            }
+           }
+          }
+         }
+        ]
+       },
+       "metadata": [
+        "Sales.Total"
+       ]
+      }
+     ],
+     "filterExpressionMetadata": {
+      "expressions": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Entity": "Product"
+          }
+         },
+         "Property": "Category"
+        }
+       },
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Entity": "Region"
+          }
+         },
+         "Property": "Country"
+        }
+       }
+      ],
+      "cachedValueItems": [
+       {
+        "identities": [
+         {
+          "scopeId": {
+           "Comparison": {
+            "ComparisonKind": 0,
+            "Left": {
+             "Column": {
+              "Expression": {
+               "SourceRef": {
+                "Entity": "Product"
+               }
+              },
+              "Property": "Category"
+             }
+            },
+            "Right": {
+             "Literal": {
+              "Value": "'Toys'"
+             }
+            }
+           }
+          }
+         },
+         {
+          "scopeId": {
+           "Comparison": {
+            "ComparisonKind": 0,
+            "Left": {
+             "Column": {
+              "Expression": {
+               "SourceRef": {
+                "Entity": "Region"
+               }
+              },
+              "Property": "Country"
+             }
+            },
+            "Right": {
+             "Literal": {
+              "Value": "'FR'"
+             }
+            }
+           }
+          }
+         }
+        ],
+        "valueMap": {
+         "0": "Toys",
+         "1": "FR"
+        }
+       }
+      ]
+     }
+    },
+    "options": {
+     "targetVisualNames": [
+      "h_mx"
+     ],
+     "preserveNewVisualVisibility": true
+    },
+    "exploration_version": "1.3",
+    "schema": "2.3.0",
+    "visuals": [
+     "h_col",
+     "h_combo",
+     "h_mx",
+     "h_pie",
+     "h_rib",
+     "h_sc",
+     "h_tbl"
+    ]
+   },
+   "drawn": {
+    "h_pie": {
+     "labels": {
+      "Berlin": "(0%)",
+      "Lyon": "2K (60,04%)",
+      "Paris": "(0%)"
+     },
+     "note": "Lyon's slice drawn opaque from the centre over 2001 / 2201 of its area, a thin faded ring outside; Berlin and Paris faded"
+    },
+    "h_rib": {
+     "ribbons": [],
+     "note": "segments faded, FR's highlighted parts at months 1 (1) and 4 (2000) opaque from the segment's base; no ribbon (no two consecutive highlighted parts)"
+    },
+    "h_combo": {
+     "line": [
+      [
+       1,
+       1
+      ],
+      [
+       4,
+       4
+      ]
+     ],
+     "note": "the Units Sold line joins its highlighted values over the blank months 2 and 3; its axis ticks 0, 2, 4"
+    }
+   }
+  },
+  {
+   "id": "scatter_point",
+   "note": "a click on the scatter point Bike (Wheels; Total 210, Units Sold 5)",
+   "do": [
+    {
+     "action": "select",
+     "page": "Hl",
+     "visual": "h_sc",
+     "point": [
+      {
+       "c": 0,
+       "v": "Bike"
+      },
+      {
+       "c": 1,
+       "v": "Wheels"
+      }
+     ]
+    }
+   ],
+   "bookmark": {
+    "visual": "h_sc",
+    "highlight": {
+     "selection": [
+      {
+       "dataMap": {
+        "Product.Product": [
+         {
+          "scopeId": {
+           "Comparison": {
+            "ComparisonKind": 0,
+            "Left": {
+             "Column": {
+              "Expression": {
+               "SourceRef": {
+                "Entity": "Product"
+               }
+              },
+              "Property": "Product"
+             }
+            },
+            "Right": {
+             "Literal": {
+              "Value": "'Bike'"
+             }
+            }
+           }
+          }
+         }
+        ],
+        "Product.Category": [
+         {
+          "scopeId": {
+           "Comparison": {
+            "ComparisonKind": 0,
+            "Left": {
+             "Column": {
+              "Expression": {
+               "SourceRef": {
+                "Entity": "Product"
+               }
+              },
+              "Property": "Category"
+             }
+            },
+            "Right": {
+             "Literal": {
+              "Value": "'Wheels'"
+             }
+            }
+           }
+          }
+         }
+        ]
+       },
+       "metadata": [
+        "Sales.Total",
+        "Sales.Units Sold"
+       ]
+      }
+     ],
+     "filterExpressionMetadata": {
+      "expressions": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Entity": "Product"
+          }
+         },
+         "Property": "Product"
+        }
+       },
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Entity": "Product"
+          }
+         },
+         "Property": "Category"
+        }
+       }
+      ],
+      "cachedValueItems": [
+       {
+        "identities": [
+         {
+          "scopeId": {
+           "Comparison": {
+            "ComparisonKind": 0,
+            "Left": {
+             "Column": {
+              "Expression": {
+               "SourceRef": {
+                "Entity": "Product"
+               }
+              },
+              "Property": "Product"
+             }
+            },
+            "Right": {
+             "Literal": {
+              "Value": "'Bike'"
+             }
+            }
+           }
+          }
+         },
+         {
+          "scopeId": {
+           "Comparison": {
+            "ComparisonKind": 0,
+            "Left": {
+             "Column": {
+              "Expression": {
+               "SourceRef": {
+                "Entity": "Product"
+               }
+              },
+              "Property": "Category"
+             }
+            },
+            "Right": {
+             "Literal": {
+              "Value": "'Wheels'"
+             }
+            }
+           }
+          }
+         }
+        ],
+        "valueMap": {
+         "0": "Bike",
+         "1": "Wheels"
+        }
+       }
+      ]
+     }
+    },
+    "options": {
+     "targetVisualNames": [
+      "h_sc"
+     ],
+     "preserveNewVisualVisibility": true
+    },
+    "exploration_version": "1.3",
+    "schema": "2.3.0",
+    "visuals": [
+     "h_col",
+     "h_combo",
+     "h_mx",
+     "h_pie",
+     "h_rib",
+     "h_sc",
+     "h_tbl"
+    ]
+   },
+   "drawn": {
+    "h_pie": {
+     "labels": {
+      "Berlin": "(0%)",
+      "Lyon": "0,2K (6%)",
+      "Paris": "0,01K (0,3%)"
+     },
+     "note": "Lyon's slice opaque from the centre over 200 / 2201 of its area, Paris's over 10 / 1010, the rest faded"
+    },
+    "h_rib": {
+     "segments": {
+      "1|DE": [
+       100,
+       null
+      ],
+      "1|FR": [
+       1,
+       null
+      ],
+      "2|DE": [
+       2,
+       null
+      ],
+      "2|FR": [
+       200,
+       200
+      ],
+      "3|FR": [
+       1010,
+       10
+      ],
+      "4|DE": [
+       20,
+       null
+      ],
+      "4|FR": [
+       2000,
+       null
+      ]
+     },
+     "ribbons": [
+      [
+       "FR",
+       2,
+       3
+      ]
+     ],
+     "ribbon_opacity": 0.7,
+     "segment_opacity": 0.4,
+     "note": "each segment faded (fill opacity 0.4) with its highlighted part opaque from its base; one ribbon (fill opacity 0.7, as unhighlighted ribbons) joins FR's highlighted parts of months 2 and 3; unhighlighted, the chart drew four ribbons (DE 1-2, FR 1-2, 2-3, 3-4)"
+    },
+    "h_combo": {
+     "line": [
+      [
+       2,
+       3
+      ],
+      [
+       3,
+       2
+      ]
+     ],
+     "right_ticks": [
+      2,
+      3
+     ],
+     "note": "one line segment from month 2 (3) to month 3 (2): the highlighted values; nothing drawn at months 1 and 4"
+    }
+   }
+  },
+  {
+   "id": "table_row",
+   "note": "a click on the table row 1 / 20/01/2024 / 100 (a number and a date column)",
+   "do": [
+    {
+     "action": "select",
+     "page": "Hl",
+     "visual": "h_tbl",
+     "point": [
+      {
+       "c": 0,
+       "v": 1
+      },
+      {
+       "c": 1,
+       "v": "2024-01-20T00:00:00"
+      }
+     ]
+    }
+   ],
+   "bookmark": {
+    "visual": "h_tbl",
+    "highlight": {
+     "selection": [
+      {
+       "dataMap": {
+        "Sales.Month": [
+         {
+          "scopeId": {
+           "And": {
+            "Left": {
+             "Comparison": {
+              "ComparisonKind": 0,
+              "Left": {
+               "Column": {
+                "Expression": {
+                 "SourceRef": {
+                  "Entity": "Sales"
+                 }
+                },
+                "Property": "Month"
+               }
+              },
+              "Right": {
+               "Literal": {
+                "Value": "1L"
+               }
+              }
+             }
+            },
+            "Right": {
+             "Comparison": {
+              "ComparisonKind": 0,
+              "Left": {
+               "Column": {
+                "Expression": {
+                 "SourceRef": {
+                  "Entity": "Sales"
+                 }
+                },
+                "Property": "Day"
+               }
+              },
+              "Right": {
+               "Literal": {
+                "Value": "datetime'2024-01-20T00:00:00'"
+               }
+              }
+             }
+            }
+           }
+          }
+         }
+        ]
+       },
+       "metadata": [
+        "Sales.Total"
+       ]
+      }
+     ],
+     "filterExpressionMetadata": {
+      "expressions": [
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Entity": "Sales"
+          }
+         },
+         "Property": "Month"
+        }
+       },
+       {
+        "Column": {
+         "Expression": {
+          "SourceRef": {
+           "Entity": "Sales"
+          }
+         },
+         "Property": "Day"
+        }
+       }
+      ],
+      "cachedValueItems": [
+       {
+        "identities": [
+         {
+          "scopeId": {
+           "And": {
+            "Left": {
+             "Comparison": {
+              "ComparisonKind": 0,
+              "Left": {
+               "Column": {
+                "Expression": {
+                 "SourceRef": {
+                  "Entity": "Sales"
+                 }
+                },
+                "Property": "Month"
+               }
+              },
+              "Right": {
+               "Literal": {
+                "Value": "1L"
+               }
+              }
+             }
+            },
+            "Right": {
+             "Comparison": {
+              "ComparisonKind": 0,
+              "Left": {
+               "Column": {
+                "Expression": {
+                 "SourceRef": {
+                  "Entity": "Sales"
+                 }
+                },
+                "Property": "Day"
+               }
+              },
+              "Right": {
+               "Literal": {
+                "Value": "datetime'2024-01-20T00:00:00'"
+               }
+              }
+             }
+            }
+           }
+          }
+         }
+        ],
+        "valueMap": {
+         "0": "1",
+         "1": "20/01/2024 00:00:00"
+        }
+       }
+      ]
+     }
+    },
+    "options": {
+     "targetVisualNames": [
+      "h_tbl"
+     ],
+     "preserveNewVisualVisibility": true
+    },
+    "exploration_version": "1.3",
+    "schema": "2.3.0",
+    "visuals": [
+     "h_col",
+     "h_combo",
+     "h_mx",
+     "h_pie",
+     "h_rib",
+     "h_sc",
+     "h_tbl"
+    ]
+   },
+   "drawn": {
+    "h_combo": {
+     "line": [
+      [
+       1,
+       3
+      ]
+     ],
+     "note": "one highlighted value: a lone point at month 1"
+    }
+   }
+  },
+  {
+   "id": "no_selection",
+   "note": "the selection cleared and no visual selected on the canvas",
+   "do": [
+    {
+     "action": "reset"
+    }
+   ],
+   "bookmark": {
+    "options": {
+     "targetVisualNames": [],
+     "preserveNewVisualVisibility": true
+    },
+    "exploration_version": "1.0",
+    "schema": "2.3.0",
+    "visuals": [
+     "h_col",
+     "h_combo",
+     "h_mx",
+     "h_pie",
+     "h_rib",
+     "h_sc",
+     "h_tbl"
+    ]
+   }
+  },
+  {
+   "id": "selected_visuals",
+   "note": "the pie and the column chart selected on the canvas (click, Ctrl+click on their titles), a bookmark added, then switched to Selected visuals in its menu",
+   "do": [],
+   "canvas": [
+    "h_pie",
+    "h_col"
+   ],
+   "bookmark": {
+    "options": {
+     "applyOnlyToTargetVisuals": true,
+     "targetVisualNames": [
+      "h_pie",
+      "h_col"
+     ],
+     "preserveNewVisualVisibility": true
+    },
+    "exploration_version": "1.0",
+    "schema": "2.3.0",
+    "visuals": [
+     "h_col",
+     "h_combo",
+     "h_mx",
+     "h_pie",
+     "h_rib",
+     "h_sc",
+     "h_tbl"
+    ]
+   }
+  }
+ ],
+ "rewritten": {
+  "note": "the bookmark `build` captured (BIcraft: suppressData and suppressDisplay false, suppressActiveSection true, explorationState.version 1.0.0, schema 2.1.0) as Desktop saved it back unchanged otherwise",
+  "options": {
+   "suppressActiveSection": true
+  },
+  "exploration_version": "1.0",
+  "schema": "2.3.0"
+ }
+}

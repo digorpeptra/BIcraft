@@ -648,6 +648,10 @@ fn table_json(
             if let Some(g) = crate::groups::column_definition(c) {
                 v["group"] = g;
             }
+            // Manage aggregations: the detail column (or table) the column summarizes
+            if let Some(x) = c.extra.get("alternateOf").and_then(crate::user_aggs::mapping_of) {
+                v["aggregation"] = crate::user_aggs::mapping_json(&x);
+            }
             v
         })
         .collect();
@@ -689,6 +693,10 @@ fn table_json(
         "range_filtered".into(),
         json!(crate::refresh_policy::range_filtered(m, t)),
     );
+    // Manage aggregations: the aggregation table's precedence
+    if let Some(n) = t.extra.get("alternateSourcePrecedence").and_then(Value::as_i64) {
+        o.insert("aggregation_precedence".into(), json!(n));
+    }
     o.insert("columns".into(), Value::Array(columns));
     o.insert("measures".into(), Value::Array(measures));
     // the forms' pickers (names only)
@@ -1806,6 +1814,7 @@ fn report_validation_json(v: Result<Value, String>, limits: &SnapshotLimits) -> 
 
 #[path = "snapshot_visual.rs"]
 mod details;
+pub(crate) use details::small_multiples;
 
 #[cfg(test)]
 #[path = "snapshot_tests.rs"]

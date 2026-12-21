@@ -141,18 +141,19 @@ fn m_type(t: &Type) -> MType {
         Type::Integer | Type::USmallInt => num(Facet::Int32),
         Type::BigInt | Type::UInteger => num(Facet::Int64),
         Type::UTinyInt => num(Facet::Byte),
-        Type::HugeInt | Type::UBigInt | Type::UHugeInt => MType::prim(Kind::Number),
+        Type::HugeInt | Type::UBigInt | Type::UHugeInt | Type::BigNum => MType::prim(Kind::Number),
         Type::Float => num(Facet::Single),
         Type::Double => num(Facet::Double),
         Type::Decimal { .. } => num(Facet::Decimal),
         Type::Varchar => MType::prim(Kind::Text),
         Type::Blob => MType::prim(Kind::Binary),
         Type::Date => MType::prim(Kind::Date),
-        Type::Time => MType::prim(Kind::Time),
+        // TIME WITH TIME ZONE as the time written, without its offset (M times have none)
+        Type::Time | Type::TimeNs | Type::TimeTz => MType::prim(Kind::Time),
         Type::Timestamp | Type::TimestampNs => MType::prim(Kind::DateTime),
         Type::TimestampTz => MType::prim(Kind::DateTimeZone),
         Type::Interval => MType::prim(Kind::Duration),
-        Type::Uuid | Type::Enum(_) => MType::prim(Kind::Text),
+        Type::Uuid | Type::Enum(_) | Type::Bit => MType::prim(Kind::Text),
         Type::List(_) | Type::Array(..) | Type::Map(..) => MType::prim(Kind::List),
         Type::Struct(_) => MType::prim(Kind::Record),
         // a UNION's members may each have their own type
@@ -185,6 +186,27 @@ fn interval_millis(months: i32, days: i32, micros: i64) -> Option<i64> {
 /// A DuckDB timestamp (microseconds since 1970) as M milliseconds since 1899-12-30, floored.
 fn m_millis(us: i64) -> Option<i64> {
     us.div_euclid(1000).checked_add(UNIX_DAY * MS_PER_DAY)
+}
+
+/// A BIGNUM as an M number: exact while it fits 128 bits, as HUGEINT is, else the nearest double;
+/// past a double's range, an error cell.
+fn bignum_value(negative: bool, magnitude: &[u8]) -> Value {
+    let significant = magnitude.iter().skip_while(|&&b| b == 0).count();
+    let start = magnitude.len().saturating_sub(significant);
+    let small = magnitude
+        .get(start..)
+        .filter(|m| m.len() <= 16)
+        .map(|m| m.iter().fold(0u128, |acc, &b| (acc << 8) | u128::from(b)));
+    let exact = small
+        .and_then(|u| i128::try_from(u).ok())
+        .map(|i| if negative { -i } else { i });
+    if let Some(i) = exact {
+        return Value::Number(Num::int(i));
+    }
+    match bicraft_duckdb::bignum_decimal(negative, magnitude).and_then(|d| d.parse::<f64>().ok()) {
+        Some(x) if x.is_finite() => Value::num(x),
+        _ => cell_error("A DuckDB BIGNUM is outside the range of M numbers.".into()),
+    }
 }
 
 fn cell_error(message: String) -> Value {
@@ -220,6 +242,12 @@ fn m_value(v: bicraft_duckdb::Value) -> Res<Value> {
         D::Date(d) => ranged(Value::Date(i64::from(d) + UNIX_DAY))?,
         D::Time(us) if (0..MS_PER_DAY * 1000).contains(&us) => Value::Time(us / 1000),
         D::Time(_) => out_of_range(),
+        D::TimeNs(ns) if (0..MS_PER_DAY * 1_000_000).contains(&ns) => Value::Time(ns / 1_000_000),
+        D::TimeNs(_) => out_of_range(),
+        D::TimeTz { micros, .. } if (0..MS_PER_DAY * 1000).contains(&micros) => Value::Time(micros / 1000),
+        D::TimeTz { .. } => out_of_range(),
+        D::Bit(bits) => Value::text(bits),
+        D::BigNum { negative, magnitude } => bignum_value(negative, &magnitude),
         D::Timestamp(us) => match m_millis(us) {
             Some(ms) => ranged(Value::DateTime(ms))?,
             None => out_of_range(),
@@ -427,6 +455,10 @@ fn sql_value(v: bicraft_duckdb::Value, t: &Type) -> Res<Val> {
         (D::Timestamp(us), _) => Val::Ts(us),
         (D::TimestampTz(us), _) => Val::TsTz(us),
         (v @ D::TimestampNs(_), _) => other(v, "TIMESTAMP_NS")?,
+        (v @ D::TimeNs(_), _) => other(v, "TIME_NS")?,
+        (v @ D::TimeTz { .. }, _) => other(v, "TIME WITH TIME ZONE")?,
+        (v @ D::Bit(_), _) => other(v, "BIT")?,
+        (v @ D::BigNum { .. }, _) => other(v, "BIGNUM")?,
         (v @ D::Interval { .. }, _) => other(v, "INTERVAL")?,
         (v @ D::Uuid(_), _) => other(v, "UUID")?,
         (v, _) => other(v, "nested")?,
@@ -479,6 +511,7 @@ fn read_rel(interp: &mut Interp, db: &Database, t: &TableInfo) -> Res<Rel> {
             } else {
                 fam(&c.ty)
             },
+            int: (c.unsupported.is_none() && fam(&c.ty) == Fam::Int).then(|| int_ty(&c.ty)),
             unnamed: None,
         })
         .collect();

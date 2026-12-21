@@ -86,6 +86,9 @@ pub(crate) mod rows;
 #[path = "preview_dq.rs"]
 mod dq;
 
+#[path = "preview_user_aggs.rs"]
+mod user_aggs;
+
 pub(crate) use general::query::{DATA_UNAVAILABLE, dax_evaluate};
 pub(crate) use general::structural::StructEval;
 
@@ -428,6 +431,9 @@ struct State {
     /// Hash of the model, computed on first use after each synchronization ([`State::model_hash`]).
     model_hash: Option<u64>,
     results: HashMap<u64, Value>,
+    /// The whole results of the visuals last read in windows (`visual.rows`), cut into windows
+    /// without evaluating them again ([`crate::visual_rows::Wholes`]).
+    wholes: crate::visual_rows::Wholes,
     /// The storage engine's caches kept between evaluations ([`general::storage::Store`]).
     storage: Option<general::storage::Store>,
     /// Relationship code maps and blank-key flags (`preview_eval_rels.rs`), kept by
@@ -816,6 +822,7 @@ pub(crate) fn inject_table(s: &Session, table: &str, rows: usize, columns: Vec<(
     // new data: what was computed from the old one is not reused
     st.generation = st.generation.wrapping_add(1);
     st.results.clear();
+    st.wholes.clear();
 }
 
 /// `dax.clear_cache`: drops what queries keep between them (the per-code tables derived from
@@ -840,6 +847,7 @@ pub(crate) fn clear_cache(s: &mut Session, p: &Value) -> Result<Value, String> {
     }
     let results = st.results.len();
     st.results.clear();
+    st.wholes.clear();
     st.storage = None;
     Ok(json!({"columns": n, "results": results}))
 }
@@ -1087,6 +1095,7 @@ impl State {
             self.literal.clear();
             self.columns.clear();
             self.results.clear();
+            self.wholes.clear();
             self.rows_kept.clear();
         }
         #[cfg(test)]
@@ -1106,6 +1115,7 @@ impl State {
             self.generation = self.generation.wrapping_add(1);
             self.rel_indexes.clear();
             self.results.clear();
+            self.wholes.clear();
         }
         self.revision = Some(s.revision);
         if self.results.len() > MAX_CACHED_RESULTS {
@@ -1715,6 +1725,16 @@ pub(crate) fn report_data(
                 }
                 None => continue,
             };
+            // a matrix read in windows: its first body rows from its whole result, once kept
+            let data = if v.visual_type.as_deref() == Some("pivotTable")
+                && data.get("truncated").and_then(Value::as_bool) == Some(true)
+            {
+                let drilled = at_drill_level(v);
+                let vd = drilled.as_ref().unwrap_or(v);
+                kept_matrix_rows(s, &mut st, report, vd, &applied, clock, rows).unwrap_or(data)
+            } else {
+                data
+            };
             if pause.main {
                 kept.insert((page.name.clone(), v.name.clone()), (data_key(), data.clone()));
             }
@@ -1903,10 +1923,20 @@ pub(crate) fn visual_data(s: &Session, page: &str, v: &Visual) -> Value {
 }
 
 /// Rows `offset` to `offset + rows` of visual `v` of page `page` of `report`, in the visual's
-/// order, as the snapshot gives a visual's `data` (`visual.rows`, #35): the whole result is read
-/// and sorted and the rows before `offset` are left out, so `total_rows`, `truncated` and a
-/// table's `totals` are the whole result's. Evaluated under the snapshot's limits; cached like a
-/// visual's data.
+/// order, as the snapshot gives a visual's `data` (`visual.rows`, #35), so `total_rows`,
+/// `truncated` and a table's `totals` are the whole result's. The window is cut from the
+/// visual's whole result, evaluated once and kept between window reads
+/// ([`crate::visual_rows::Wholes`], keyed by everything the result depends on): a table's, a
+/// multi-row card's or a one-field slicer's is a range of its rows (`visual_rows::cut_rows`, at
+/// most [`crate::visual_rows::TABLE_SOURCE_ROWS`] rows read whole; a window past them, or of a
+/// result larger than [`crate::visual_rows::MAX_WHOLE_BYTES`], is
+/// evaluated on its own, the rows before it left out once sorted), narrowed to `search` when
+/// given; a matrix's a range of its body rows (`visual_rows::cut_matrix`, at most
+/// [`crate::visual_rows::MATRIX_SOURCE_ROWS`] rows); a chart's a range of its categories and a
+/// hierarchy slicer's of its top-level items (`visual_rows::cut_chart`). Visual calculations and
+/// "Show value as" are computed over the whole result, then cut. Evaluated under the snapshot's
+/// limits; each window cached like a visual's data.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn visual_window(
     s: &Session,
     report: &Report,
@@ -1914,41 +1944,248 @@ pub(crate) fn visual_window(
     v: &Visual,
     offset: usize,
     rows: usize,
+    search: Option<&str>,
 ) -> Value {
     let now = filters::clock(s);
     let defaults = crate::SnapshotLimits::default();
-    let limits = PreviewLimits {
-        rows_per_visual: rows,
+    let applied = filters::collect(report, page, v, now);
+    let drilled = at_drill_level(v);
+    let v = drilled.as_ref().unwrap_or(v);
+    // a matrix: its body rows, built from every row of its result (its subtotal switches and
+    // position in its format, as the renderer reads them)
+    let matrix = matrix_table(report, v);
+    // a hierarchy slicer (a slicer of several fields): a range of its top-level items, cut from
+    // every row of its result as a chart's categories are
+    let hierarchy = matches!(
+        v.visual_type.as_deref(),
+        Some("slicer" | "listSlicer" | "advancedSlicerVisual")
+    ) && v.fields.len() > 1;
+    // a column, bar, combo, line, area or waterfall chart: a range of its categories, or of its
+    // small multiples, cut from every row of its result (its axis type, small multiples and
+    // waterfall format as the renderer reads them)
+    let chart = crate::visual_rows::category_chart(v.visual_type.as_deref().unwrap_or("")).then(|| {
+        let theme = crate::theme::resolve(report);
+        let format = crate::theme::visual_format(v, theme.as_ref());
+        let axis = format
+            .pointer("/x_axis/axis_type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let waterfall = v
+            .visual_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("waterfallChart"));
+        crate::visual_rows::ChartCut {
+            waterfall: waterfall.then(|| format.get("waterfall").cloned().unwrap_or(Value::Null)),
+            categorical: axis.trim_matches('\'').eq_ignore_ascii_case("categorical"),
+            // small multiples: a range of the multiples, each with every row of its panel
+            multiples: crate::snapshot::small_multiples(
+                v,
+                &crate::visual_props::extract_props(v),
+                s.model.as_ref(),
+            )
+            .and_then(|sm| sm.get("column").and_then(Value::as_u64))
+            .and_then(|c| usize::try_from(c).ok()),
+            items: false,
+        }
+    });
+    let chart = chart.or_else(|| {
+        hierarchy.then(|| crate::visual_rows::ChartCut {
+            items: true,
+            ..Default::default()
+        })
+    });
+    // a table, a multi-row card or a slicer of one field: a range of its rows
+    let by_rows = matrix.is_none() && chart.is_none() && crate::visual_rows::by_rows(v);
+    // visual calculations and "Show value as" read every row: never from a part of the result
+    let exact = viscalc::split(v).is_some_and(|sp| sp.has_calculations())
+        || v.fields.iter().any(|b| b.show_as.is_some());
+    let whole_limits = PreviewLimits {
+        rows_per_visual: if matrix.is_some() {
+            crate::visual_rows::MATRIX_SOURCE_ROWS
+        } else if chart.is_some() {
+            crate::visual_rows::CHART_SOURCE_ROWS
+        } else {
+            crate::visual_rows::TABLE_SOURCE_ROWS
+        },
         top_rows: false,
-        offset,
+        offset: 0,
         table_rows: STORAGE_TABLE_ROWS,
         fallback_rows: defaults.data_table_rows,
         budget: Duration::from_millis(defaults.data_budget_ms),
         now,
         utc_offset: filters::utc_offset(s),
     };
-    let applied = filters::collect(report, page, v, now);
-    let drilled = at_drill_level(v);
-    let v = drilled.as_ref().unwrap_or(v);
+    // a window evaluated on its own: the rows before it left out once the result is sorted
+    let window_limits = PreviewLimits {
+        rows_per_visual: rows,
+        offset,
+        ..whole_limits
+    };
     let mut st = s.preview.acquire(s);
-    let key = hash_of(&[
-        b"visual-window",
-        &st.generation.to_le_bytes(),
-        &st.model_hash(s).to_le_bytes(),
-        &visual_hash(v).to_le_bytes(),
-        &offset.to_le_bytes(),
-        &rows.to_le_bytes(),
-        &applied.hash.to_le_bytes(),
-        &clock_key(s, &limits).to_le_bytes(),
-        &[evaluator_key()],
-    ]);
+    let table_key = matrix
+        .as_ref()
+        .map(Value::to_string)
+        .or_else(|| chart.as_ref().map(|c| format!("{c:?}")))
+        .unwrap_or_default();
+    // what the whole result depends on: the data, the model, the visual, the filters under the
+    // reader's state (selections, cross-filters, the effective report), the clock; the state
+    // `st` is the reader's own under View as or a server's roles
+    let whole_key = whole_key(s, &mut st, v, &table_key, &applied, clock_key(s, &whole_limits));
+    let key = window_key(whole_key, offset, rows, search);
     if let Some(d) = st.results.get(&key) {
         return d.clone();
     }
-    let d = catch_unwind(AssertUnwindSafe(|| compute(s, &mut st, v, &applied, &limits)))
-        .unwrap_or_else(|_| status("error", "internal error while computing the preview"));
+    let d = catch_unwind(AssertUnwindSafe(|| {
+        if !(by_rows || matrix.is_some() || chart.is_some()) {
+            return compute(s, &mut st, v, &applied, &window_limits);
+        }
+        // a table's result too large to keep: each window on its own, as past its source rows
+        if by_rows && st.wholes.too_large(whole_key) {
+            if search.is_some() {
+                return status(
+                    "unsupported",
+                    "the visual's result is larger than the memory kept for its windows: a search reads the values shown first only",
+                );
+            }
+            st.wholes.evaluated = st.wholes.evaluated.saturating_add(1);
+            return compute(s, &mut st, v, &applied, &window_limits);
+        }
+        let (whole, outline) = match st.wholes.get(whole_key) {
+            Some(kept) => kept,
+            None => {
+                let d = Arc::new(compute(s, &mut st, v, &applied, &whole_limits));
+                st.wholes.evaluated = st.wholes.evaluated.saturating_add(1);
+                // only a result read to its end is cut again: an error, or a result stopped at
+                // its time budget, is evaluated again at the next window
+                if d.get("status").and_then(Value::as_str) == Some("ok")
+                    && d.get("stopped_after_s").is_none()
+                    && !st.wholes.insert(whole_key, Arc::clone(&d))
+                    && matrix.is_some()
+                {
+                    // a matrix's body rows are laid out from its whole result only: past the
+                    // memory its windows may keep, they stay the snapshot's
+                    return status(
+                        "unsupported",
+                        "the matrix's result is larger than the memory kept for its windows: its rows past the first are not read",
+                    );
+                }
+                (d, None)
+            }
+        };
+        match (&matrix, &chart) {
+            (Some(table), _) => {
+                // its body rows, laid out once per result kept
+                let outline = match outline {
+                    Some(o) => o,
+                    None => {
+                        let o = Arc::new(crate::visual_rows::matrix_outline(&whole, table));
+                        st.wholes.set_outline(whole_key, Arc::clone(&o));
+                        o
+                    }
+                };
+                crate::visual_rows::cut_matrix((*whole).clone(), offset, rows, &outline)
+            }
+            (None, Some(cut)) => crate::visual_rows::cut_chart((*whole).clone(), cut, offset, rows),
+            (None, None) => {
+                // a search matches each first value's label, as the reader sees it
+                let labels = search.map(|_| crate::visual_rows::Labels::of(s, v, &whole));
+                match crate::visual_rows::cut_rows(&whole, offset, rows, exact, search.zip(labels.as_ref())) {
+                    Some(d) => d,
+                    None => {
+                        st.wholes.evaluated = st.wholes.evaluated.saturating_add(1);
+                        compute(s, &mut st, v, &applied, &window_limits)
+                    }
+                }
+            }
+        }
+    }))
+    .unwrap_or_else(|_| status("error", "internal error while computing the preview"));
     st.results.insert(key, d.clone());
     d
+}
+
+/// A matrix's `format.table` (its subtotal switches and their place, as the renderer reads them);
+/// `None` for another visual.
+fn matrix_table(report: &Report, v: &Visual) -> Option<Value> {
+    (v.visual_type.as_deref() == Some("pivotTable")).then(|| {
+        let theme = crate::theme::resolve(report);
+        crate::theme::visual_format(v, theme.as_ref())
+            .get("table")
+            .cloned()
+            .unwrap_or(Value::Null)
+    })
+}
+
+/// The key of visual `v`'s whole result read for its windows ([`visual_window`]): what it depends
+/// on, the data, the model, the visual (`v` at its drill level), how it is cut (`table_key`), the
+/// filters under the reader's state (selections, cross-filters, the effective report), the clock
+/// (`clock`, [`clock_key`]); the state `st` is the reader's own under View as or a server's roles.
+fn whole_key(s: &Session, st: &mut State, v: &Visual, table_key: &str, applied: &Applied, clock: u64) -> u64 {
+    hash_of(&[
+        b"visual-whole",
+        &st.generation.to_le_bytes(),
+        &st.model_hash(s).to_le_bytes(),
+        &visual_hash(v).to_le_bytes(),
+        table_key.as_bytes(),
+        &applied.hash.to_le_bytes(),
+        &clock.to_le_bytes(),
+        &[evaluator_key()],
+    ])
+}
+
+/// The key of a window cut from the whole result under `whole_key`: its first row, its size and
+/// its search.
+fn window_key(whole_key: u64, offset: usize, rows: usize, search: Option<&str>) -> u64 {
+    hash_of(&[
+        b"visual-window",
+        &whole_key.to_le_bytes(),
+        &offset.to_le_bytes(),
+        &rows.to_le_bytes(),
+        search.unwrap_or("").as_bytes(),
+        &[u8::from(search.is_some())],
+    ])
+}
+
+/// The snapshot's data of matrix `v` (`v` at its drill level, under `applied`) when its result has
+/// more rows than the snapshot gives and its whole result is kept for its windows (#35): its body
+/// rows from the first, cut from that result as `visual.rows` cuts them ([`visual_window`]), so
+/// the first screen shows the matrix's own rows and subtotals before any scroll. Cached under the
+/// key of `visual.rows`'s first window of `rows` rows.
+fn kept_matrix_rows(
+    s: &Session,
+    st: &mut State,
+    report: &Report,
+    v: &Visual,
+    applied: &Applied,
+    clock: u64,
+    rows: usize,
+) -> Option<Value> {
+    let table = matrix_table(report, v)?;
+    let whole = whole_key(s, st, v, &table.to_string(), applied, clock);
+    let key = window_key(whole, 0, rows, None);
+    if let Some(d) = st.results.get(&key) {
+        return (d.get("status").and_then(Value::as_str) == Some("ok")).then(|| d.clone());
+    }
+    let (data, outline) = st.wholes.get(whole)?;
+    let outline = match outline {
+        Some(o) => o,
+        None => {
+            let o = Arc::new(crate::visual_rows::matrix_outline(&data, &table));
+            st.wholes.set_outline(whole, Arc::clone(&o));
+            o
+        }
+    };
+    let d = crate::visual_rows::cut_matrix((*data).clone(), 0, rows, &outline);
+    st.results.insert(key, d.clone());
+    (d.get("status").and_then(Value::as_str) == Some("ok")).then_some(d)
+}
+
+/// Tests: (whole results evaluated for windows, results kept, bytes they hold together), in the
+/// session's own evaluation state.
+#[cfg(test)]
+pub(crate) fn window_counters(s: &Session) -> (u64, usize, usize) {
+    let st = s.preview.lock();
+    (st.wholes.evaluated, st.wholes.len(), st.wholes.bytes())
 }
 
 /// The first item slicer `v` of page `page` of `report` shows, in its own order, under its
@@ -2420,8 +2657,12 @@ fn add_extra(v: &Visual, extra: &mut Vec<FieldRef>, f: FieldRef) {
 }
 
 /// The data of visual `v` under `applied`: [`compute_visual`], with what DirectQuery tables
-/// it read from their sources (`preview_dq.rs`).
+/// it read from their sources (`preview_dq.rs`), from the aggregation tables that answer it
+/// (`preview_user_aggs.rs`).
 fn compute(s: &Session, st: &mut State, v: &Visual, applied: &Applied, limits: &PreviewLimits) -> Value {
+    if let Some(d) = user_aggs::compute(s, st, v, applied, limits) {
+        return d;
+    }
     dq::compute(s, st, v, applied, limits)
 }
 

@@ -102,6 +102,9 @@ pub(super) struct Cache {
     /// Whether a dimension's key column holds each non-null value once at the source
     /// (`preview_dq_agg.rs`), by the key of its distinct-keys query.
     unique: HashMap<Key, bool>,
+    /// Whether the source's upper-cased join of a text relationship meets the keys the model
+    /// relates (`preview_dq_agg.rs`, `upper_agrees`), by the key of its query.
+    upper: HashMap<Key, bool>,
     cells: usize,
     next: u64,
 }
@@ -990,8 +993,8 @@ fn pushable<'m>(
 }
 
 /// A state of its own for one evaluation over filtered source rows: the session's opened data
-/// shared, nothing it computes kept.
-fn isolated(st: &State) -> State {
+/// shared, nothing it computes kept; the model it evaluates against kept (`State::dq_model`).
+pub(super) fn isolated(st: &State) -> State {
     let mut mem = memory::Memory::background(st.memory.setting, st.memory.pool());
     mem.background = false;
     mem.query_setting = st.memory.query_setting;
@@ -1015,13 +1018,14 @@ fn isolated(st: &State) -> State {
         activity: Arc::clone(&st.activity),
         user: st.user.clone(),
         memory: mem,
+        dq_model: st.dq_model.clone(),
         ..State::default()
     }
 }
 
 /// The data of visual `v` under `applied` (`super::compute`): with its sendable filters sent to
 /// the DirectQuery sources and only the columns it may need read, on a state of its own, else on
-/// `st`; then the `direct_query` note.
+/// `st`; then the `direct_query` note. The model is `st`'s own when it has one.
 pub(super) fn compute(
     s: &Session,
     st: &mut State,
@@ -1029,7 +1033,9 @@ pub(super) fn compute(
     applied: &Applied,
     limits: &PreviewLimits,
 ) -> Value {
-    let Some(model) = s.model.as_ref() else {
+    // the model of `st` when it has one (an aggregation hit, `preview_user_aggs.rs`)
+    let over = st.dq_model.clone();
+    let Some(model) = over.as_deref().or(s.model.as_ref()) else {
         return compute_visual(s, st, v, applied, limits);
     };
     let mut why = None;

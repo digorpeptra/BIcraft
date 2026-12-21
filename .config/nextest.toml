@@ -84,3 +84,17 @@ threads-required = "num-cpus"
 [[profile.ci.overrides]]
 filter = '(package(bicraft-engine) & test(/^export_data::tests::.*beside_time_intelligence/)) | (package(bicraft-http) & test(=tests::sequential_connections_do_not_wait_for_an_accept_poll))'
 threads-required = "num-cpus"
+
+# The desktop app's screenshot tests (`--features gpu-tests`, run by `cargo xtask heavy`): each
+# test opens its own wgpu device; twenty at once on one GPU made two of them time out waiting for
+# a frame (2026-12-19, Windows), eight at a time passed. docs/ci.md, "The nightly path".
+[test-groups]
+wgpu = { max-threads = 8 }
+
+[[profile.default.overrides]]
+filter = 'package(bicraft-desktop) & test(/shots::/)'
+test-group = "wgpu"
+
+[[profile.heavy.overrides]]
+filter = 'package(bicraft-desktop) & test(/shots::/)'
+test-group = "wgpu"

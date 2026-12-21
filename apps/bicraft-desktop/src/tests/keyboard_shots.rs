@@ -58,9 +58,9 @@ fn focus_ring_screenshots() {
         ("en-US", "dark", true),
     ] {
         let (model, button) = if lang == "fr-FR" {
-            ("Modèle", "Gérer les relations")
+            ("Modélisation", "Gérer les relations")
         } else {
-            ("Model", "Manage relationships")
+            ("Modeling", "Manage relationships")
         };
         let mut h = open(&path, lang, dark, model);
         let target = h

@@ -1,0 +1,43 @@
+# Where BIcraft stands, by area
+
+One score per area against what Power BI Desktop does there, with one line on what is missing
+and the open gaps the score rests on. The gaps themselves are in [gaps.md](gaps.md), what works in
+[FEATURES.md](FEATURES.md), the feature-by-feature checklist in
+[target-app-parity.md](target-app-parity.md). Where Desktop has nothing of the kind (the server, agents),
+the area is scored against the Power BI service's embedding and Desktop's external tools. Scores are the maintainers' judgement, reviewed
+whenever a gap they rest on opens or closes; they say nothing about speed (BIcraft's own numbers
+are in [benchmarks.md](benchmarks.md)).
+
+## Scoring rule
+
+Each area is scored on what changes files and results first (as [gaps.md](gaps.md) ranks:
+interoperability first), then on the common workflows:
+
+| Score | Meaning |
+|:-:|---|
+| 5 | Everything Desktop does in the area that changes files or results is done and checked against Desktop or its engine; only look and workflow differences are left. |
+| 4 | The common workflows work and are checked against Desktop; the open gaps are less common cases, or corners not checked yet. |
+| 3 | The common workflows work, but some open gaps change files or results, or large parts are checked only against BIcraft's own tests or test servers. |
+| 2 | Partial: several common workflows are missing. |
+| 1 | A start: files are read or shown, little can be done with them. |
+| 0 | Nothing yet. |
+
+`cargo xtask plan-check` keeps the table in step with the gaps: it fails when a row cites a gap
+that is no longer open, and when an open gap names a crate a row lists (the last column) without
+that row citing it. `engine` and `ui` serve every area, so no row lists them; a gap naming only
+them is cited where it belongs, by hand.
+
+## Scores by area
+
+| Area | Score | What is missing | Gaps | Crates |
+|---|:-:|---|---|---|
+| File formats | 4 | Other Desktop releases' files and a few opaque `metadata.sqlitedb` objects not checked; branches of a project not merged by object; thin reports against a published model and Power Pivot not pursued | G10, G12, G16, G17, G50, G72, G98, G100, G150, G220 | `pbix`, `pbip`, `pbixwriter`, `pbir`, `tmdl`, `tmsl`, `metadata`, `abf`, `vertipaq`, `xpress9`, `opc`, `layout`, `powerpivot`, `rdl` |
+| Modeling | 4 | A few roles' blank rows, group shapes and quick measures not compared with Desktop | G61, G65, G75, G76, G145 | `model` |
+| DAX | 4 | A few arity deviations, INFO functions and visual calculations' rarer forms not measured against the engine; the largest volumes measured once | G19, G31, G32, G42, G71, G97, G154 | `dax` |
+| Power Query | 3 | 342 library functions missing; folding, the Navigator of several sources and the privacy firewall not compared with Desktop; the editor's responsiveness on long queries not measured | G21, G46, G58, G67, G68, G69, G108, G130, G141, G161, G164, G221 | `data`, `M` |
+| Report authoring | 4 | Some stored shapes (groups, list keys, button states) not seen in Desktop files; Desktop's look of a few panes; formatting several visuals at once and other authoring frictions | G47, G48, G52, G72, G102, G106, G129, G146, G153, G222 | `report` |
+| Visuals | 3 | Drawing differences from Desktop (labels, axes, legends, highlight), CJK fonts and maps beyond the bundled places; BIcraft's own visuals not all seen in Desktop | G33, G34, G43, G46, G51, G52, G53, G56, G64, G73, G92, G99, G101, G105, G109, G110, G113, G114, G115, G116, G117, G118, G119, G146, G151, G154, G155, G156, G165, G196, G212, G222 | `render`, `visuals` |
+| Interactions | 3 | Drill mode, header icons and a matrix's drill not all checked in Desktop; highlight drawing; persistent filters and personalized visuals not acted on | G29, G41, G51, G55, G62, G63, G66, G165 | |
+| Connectors and DirectQuery | 3 | Most connectors tested against test servers only, no real tenant; DirectQuery's rarer layouts and large volumes | G10, G21, G68, G69, G141, G161, G164 | `sqlserver`, `postgres`, `mysql`, `snowflake`, `databricks`, `bigquery`, `oracle`, `db2`, `hana`, `hive`, `clickhouse`, `exasol`, `netezza`, `salesforce`, `trino`, `kusto`, `xmla`, `azstorage`, `cosmosdb`, `resourcegraph`, `amazons3`, `sigv4`, `athena`, `deltasharing`, `fhir`, `opensearch`, `ldap`, `webdata`, `sqlite`, `duckdb` |
+| Server and embedding | 3 | The embed page and its renewal not checked in a browser; the viewer's rarer drawings; the browser test outside CI | G29, G39, G55, G73, G74, G92, G162, G165 | `auth`, `web`, `controller`, `view` |
+| Automation and agents | 4 | The language server does not check the M inside TMDL files and has no rename or references; no merge of branches by object; the browser test outside CI | G39, G162, G214, G220 | `mcp`, `cli`, `lsp` |

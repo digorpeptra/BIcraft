@@ -17,8 +17,10 @@
 //!   click on a column or a measure (Enter from the keyboard) inserts its reference at the
 //!   editor's cursor; the right-click menu (Shift+F10) of a table, a column or a measure writes
 //!   a quick query into a new tab and runs it: the table's first 100 rows, the column's distinct
-//!   values, the measure's value, and through `dax.define_query` a table's measures (Define all
-//!   measures) or a measure with the measures it references (Define with references). The pane
+//!   values and statistics, the measure's value, a table's measures (Define all measures) or a
+//!   measure with the measures it references (Define with references), each written by an engine
+//!   command (`daxq.quick_query`, `daxq.column_statistics`, G190), so the CLI and MCP write the
+//!   same queries. The pane
 //!   also lists hierarchies (their levels insert their column) and calculation items; every
 //!   field row drags into the editor, inserted where it is dropped. Its **Model** tab shows the
 //!   model's objects grouped by kind (calculation groups, cultures, data sources, functions,
@@ -192,26 +194,6 @@ pub fn find_matches(text: &str, needle: &str, case: bool, whole: bool) -> Vec<Ra
 /// `'Sales'[Amount]`.
 pub fn column_ref(table: &str, column: &str) -> String {
     format!("{}{}", dax_text::quote_table(table), dax_text::bracket(column))
-}
-
-/// The quick query of a table: its first 100 rows.
-pub fn top_rows(table: &str) -> String {
-    format!("EVALUATE\n    TOPN(100, {})\n", dax_text::quote_table(table))
-}
-
-/// The quick query of a column: its distinct values, in order.
-pub fn distinct_values(table: &str, column: &str) -> String {
-    let c = column_ref(table, column);
-    format!("EVALUATE\n    DISTINCT({c})\nORDER BY {c}\n")
-}
-
-/// The quick query of a measure: its value.
-pub fn evaluate_measure(name: &str) -> String {
-    format!(
-        "EVALUATE\n    ROW(\"{}\", {})\n",
-        name.replace('"', "\"\""),
-        dax_text::bracket(name)
-    )
 }
 
 /// What a calculation item inserts: the filter that picks it, `'Time'[Name] = "YTD"` (the group's
@@ -585,17 +567,49 @@ pub fn quick(app: &mut App, text: String) {
 /// A Define quick query: `dax.define_query` writes it from the model, and its answer goes to a
 /// new tab, run ([`quick`]).
 pub fn define(app: &mut App, params: Value) {
-    if let Err(why) = crate::ribbon::state(app, crate::dax_query::DEFINE) {
+    query_command(app, crate::dax_query::DEFINE, params);
+}
+
+/// A quick query of the Data pane's menus (G190): command `id` (`daxq.quick_query`,
+/// `daxq.column_statistics`, `dax.define_query`) writes it from the model, and its answer goes to
+/// a new tab, run ([`quick`]).
+pub fn query_command(app: &mut App, id: &'static str, params: Value) {
+    if let Err(why) = crate::ribbon::state(app, id) {
         app.status = why;
         return;
     }
     app.run(
-        crate::actions::Call {
-            id: crate::dax_query::DEFINE,
-            params,
-        },
+        crate::actions::Call { id, params },
         crate::app::Then::DaxQuery(crate::dax_query::Step::Define),
     );
+}
+
+/// The command of the Data pane's quick queries (G190).
+pub const QUICK: &str = "daxq.quick_query";
+/// The command of a column's Column statistics (G190).
+pub const STATISTICS: &str = "daxq.column_statistics";
+
+/// The Data pane's quick query of `kind` ([`QUICK`]) on `params`.
+fn quick_act(kind: &str, mut params: Value) -> Act {
+    if let Some(o) = params.as_object_mut() {
+        o.insert("kind".into(), Value::from(kind));
+    }
+    Act::Command(QUICK, params)
+}
+
+/// A column's menu: Show distinct values and Column statistics.
+fn column_menu(l: Lang, table: &str, column: &str) -> Vec<(&'static str, Act)> {
+    let p = serde_json::json!({"table": table, "column": column});
+    vec![
+        (
+            l.t("Show distinct values", "Afficher les valeurs distinctes"),
+            quick_act("distinct_values", p.clone()),
+        ),
+        (
+            l.t("Column statistics", "Statistiques de colonne"),
+            Act::Command(STATISTICS, p),
+        ),
+    ]
 }
 
 /// Opens `pad`'s find row (`replace`: its replace field takes the keyboard), the selected text
@@ -924,8 +938,8 @@ enum Act {
     Toggle(String),
     ToggleHierarchy(String, String),
     Insert(String),
-    Quick(String),
-    Define(Value),
+    /// A quick query written by an engine command ([`query_command`]).
+    Command(&'static str, Value),
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -1031,7 +1045,6 @@ pub fn data_pane(app: &mut App, ui: &mut Ui, snap: Option<&Value>) {
         );
         return;
     }
-    let distinct = l.t("Show distinct values", "Afficher les valeurs distinctes");
     egui::ScrollArea::vertical()
         .id_salt("bicraft-dax-query-data")
         .auto_shrink([false, false])
@@ -1082,7 +1095,7 @@ pub fn data_pane(app: &mut App, ui: &mut Ui, snap: Option<&Value>) {
                         .button(l.t("Evaluate top 100 rows", "Évaluer les 100 premières lignes"))
                         .clicked()
                     {
-                        acts.push(Act::Quick(top_rows(table)));
+                        acts.push(quick_act("top_rows", serde_json::json!({"table": table})));
                         ui.close();
                     }
                     if has_measures
@@ -1090,7 +1103,7 @@ pub fn data_pane(app: &mut App, ui: &mut Ui, snap: Option<&Value>) {
                             .button(l.t("Define all measures", "Définir toutes les mesures"))
                             .clicked()
                     {
-                        acts.push(Act::Define(serde_json::json!({"table": table})));
+                        acts.push(quick_act("define_measures", serde_json::json!({"table": table})));
                         ui.close();
                     }
                     if ui
@@ -1123,11 +1136,14 @@ pub fn data_pane(app: &mut App, ui: &mut Ui, snap: Option<&Value>) {
                             menu: vec![
                                 (
                                     l.t("Evaluate measure", "Évaluer la mesure"),
-                                    Act::Quick(evaluate_measure(field)),
+                                    quick_act("evaluate_measure", serde_json::json!({"measure": field})),
                                 ),
                                 (
                                     l.t("Define with references", "Définir avec les références"),
-                                    Act::Define(serde_json::json!({"measure": field, "references": true})),
+                                    quick_act(
+                                        "define_with_references",
+                                        serde_json::json!({"measure": field}),
+                                    ),
                                 ),
                             ],
                         }
@@ -1138,7 +1154,7 @@ pub fn data_pane(app: &mut App, ui: &mut Ui, snap: Option<&Value>) {
                             name: field,
                             dim: hidden(x),
                             reference: column_ref(table, field),
-                            menu: vec![(distinct, Act::Quick(distinct_values(table, field)))],
+                            menu: column_menu(l, table, field),
                         }
                     };
                     field_row(ui, l, f, &mut acts);
@@ -1190,7 +1206,7 @@ pub fn data_pane(app: &mut App, ui: &mut Ui, snap: Option<&Value>) {
                             name: level,
                             dim: hidden(h),
                             reference: column_ref(table, column),
-                            menu: vec![(distinct, Act::Quick(distinct_values(table, column)))],
+                            menu: column_menu(l, table, column),
                         };
                         field_row(ui, l, f, &mut acts);
                     }
@@ -1233,8 +1249,7 @@ pub fn data_pane(app: &mut App, ui: &mut Ui, snap: Option<&Value>) {
                 }
             }
             Act::Insert(text) => insert(app, &text),
-            Act::Quick(text) => quick(app, text),
-            Act::Define(p) => define(app, p),
+            Act::Command(id, p) => query_command(app, id, p),
         }
     }
 }

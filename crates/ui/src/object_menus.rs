@@ -1,10 +1,10 @@
 //! The model objects' right-click items shared by the Data view and the Model view (docs/gaps.md
-//! G166): a table's Refresh data, Edit query, New measure, New column, Hide, Mark as date table
-//! and Unhide all; a column's Hide, New group, New quick measure, Rename and Delete; a measure's
-//! Hide; a relationship's Properties; a table's, column's or measure's Properties (the Model
-//! view's Properties pane on it, [`Extra`]). Each
-//! item runs an engine command by id ([`run`]), as the Report view's Data pane does, greyed with
-//! the reason when the session cannot run it.
+//! G166): a table's Refresh data, Edit query, New measure, New column, Hide, Mark as date table,
+//! Manage aggregations (G190) and Unhide all; a column's Hide, New group, New quick measure,
+//! Rename and Delete; a measure's Hide; a relationship's Properties; a table's, column's or
+//! measure's Properties (the Model view's Properties pane on it, [`Extra`]). Each item runs an
+//! engine command by id ([`run`]), as the Report view's Data pane does, greyed with the reason
+//! when the session cannot run it.
 //! Role: edit table column (ui)
 
 use std::collections::HashMap;
@@ -37,6 +37,8 @@ pub const IDS: &[&str] = &[
     "column.rename",
     "column.remove",
     "relationship.set",
+    crate::aggs_dialog::COMMAND,
+    crate::panes::UNHIDE,
 ];
 
 fn item(id: &'static str, params: Value, text: &'static str) -> Item {
@@ -67,7 +69,8 @@ pub fn table_query_items(table: &str, l: Lang) -> Vec<Item> {
     ]
 }
 
-/// A table's New measure, New column, Hide (or Unhide) and Mark as date table.
+/// A table's New measure, New column, Hide (or Unhide), Mark as date table and Manage
+/// aggregations.
 pub fn table_model_items(table: &str, hidden: bool, l: Lang) -> Vec<Item> {
     vec![
         item(
@@ -90,6 +93,12 @@ pub fn table_model_items(table: &str, hidden: bool, l: Lang) -> Vec<Item> {
             "table.set",
             json!({"name": table, "data_category": "Time"}),
             l.t("Mark as date table", "Marquer comme table de dates"),
+        ),
+        // the Manage aggregations dialog
+        item(
+            crate::aggs_dialog::COMMAND,
+            json!({"table": table}),
+            l.t("Manage aggregations", "Gérer les agrégations"),
         ),
     ]
 }
@@ -262,7 +271,7 @@ pub fn run(app: &mut App, id: &'static str, params: Value) {
         "query.list" => crate::pq_editor::open_on(app, text("query")),
         "relationship.set" => crate::relationships_dialog::edit(app, &params),
         "column.add" => crate::formula::new_column(app, text("table")),
-        _ if params.get("hidden").is_some() => {
+        _ if id == crate::panes::UNHIDE || params.get("hidden").is_some() => {
             app.run(crate::actions::Call { id, params }, crate::app::Then::Nothing);
         }
         _ if params.get("data_category").is_some() => crate::form::open(app, id, params),
@@ -270,17 +279,21 @@ pub fn run(app: &mut App, id: &'static str, params: Value) {
     }
 }
 
-/// A pick that is not one command: a table's Unhide all (one `column.set` or `measure.set` for
-/// each hidden column and measure, as the Report view's Data pane sends them), or an object's
-/// Properties (the Model view, with the object selected alone and its Properties pane shown).
+/// A pick that is not one of [`Item`]: a table's Unhide all (one `model.set_properties` over its
+/// hidden columns, measures and hierarchies, as the Report view's Data pane sends it, so one
+/// undo step), or an object's Properties (the Model view, with the object selected alone and its
+/// Properties pane shown).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Extra {
-    UnhideAll(Vec<(&'static str, Value)>),
+    /// `model.set_properties`'s params.
+    UnhideAll(Value),
     Properties(Sel),
+    /// A display folder's item ([`crate::folder_menu`]).
+    Folder(crate::folder_menu::FolderAct),
 }
 
-/// A table's Unhide all, when it has hidden columns or measures; greyed with the reason when
-/// the session cannot run their commands. Returns it when clicked (the menu closes).
+/// A table's Unhide all, when it has hidden columns, measures or hierarchies; greyed with the
+/// reason when the session cannot run its command. Returns it when clicked (the menu closes).
 pub fn unhide_all_item(
     ui: &mut egui::Ui,
     model: &Value,
@@ -288,20 +301,11 @@ pub fn unhide_all_item(
     state: impl Fn(&str) -> Result<(), String>,
     l: Lang,
 ) -> Option<Extra> {
-    let calls = named(model.get("tables"), table)
-        .map(crate::panes::unhide_all)
-        .unwrap_or_default();
-    if calls.is_empty() {
-        return None;
-    }
-    let st = calls
-        .iter()
-        .map(|(id, _)| state(id))
-        .find(Result::is_err)
-        .unwrap_or(Ok(()));
+    let params = named(model.get("tables"), table).and_then(crate::panes::unhide_all)?;
+    let st = state(crate::panes::UNHIDE);
     if crate::menus::item(ui, l.t("Unhide all", "Tout afficher"), &st, l) {
         ui.close();
-        return Some(Extra::UnhideAll(calls));
+        return Some(Extra::UnhideAll(params));
     }
     None
 }
@@ -332,19 +336,16 @@ pub fn model_extras(
     properties_item(ui, sel.clone(), l).or(picked)
 }
 
-/// Runs an [`Extra`]: Unhide all's commands at once, each as Hide's ([`run`]); Properties shows
-/// the Model view with the object selected alone, its Properties pane on it.
+/// Runs an [`Extra`]: Unhide all's command at once, as Hide's ([`run`]); Properties shows the
+/// Model view with the object selected alone, its Properties pane on it.
 pub fn run_extra(app: &mut App, x: Extra) {
     match x {
-        Extra::UnhideAll(calls) => {
-            for (id, p) in calls {
-                run(app, id, p);
-            }
-        }
+        Extra::UnhideAll(p) => run(app, crate::panes::UNHIDE, p),
         Extra::Properties(sel) => {
             app.model_view.select(Some(sel));
             app.backstage = None;
             app.show_tab(crate::app::Tab::Model);
         }
+        Extra::Folder(act) => crate::folder_menu::run(app, act),
     }
 }

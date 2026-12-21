@@ -243,6 +243,56 @@ fn run_reports_partial_results() {
 }
 
 #[test]
+fn run_steps_use_earlier_results() {
+    let dir = temp_dir("run-refs");
+    let file = dir.join("steps.json");
+    let file = file.to_str().unwrap();
+    let steps = |last: Value| {
+        json!([
+            {"command": "model.new", "params": {"name": "Shop"}},
+            {"command": "table.add", "params": {"name": "Sales"}},
+            {"command": "column.add", "params": {"table": "Sales", "name": "Region", "data_type": "string"}},
+            {"command": "report.new"},
+            {"command": "page.add", "params": {"display_name": "Overview"}},
+            {"command": "visual.add", "name": "chart", "params": {"page": "Overview", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200}},
+            {"command": "visual.bind", "params": {"page": "Overview", "visual": last, "role": "Values", "field": "Sales[Region]"}},
+            {"command": "report.summary", "params": {"page": "Overview"}},
+        ])
+    };
+    std::fs::write(file, steps(json!({"$ref": "chart.visual"})).to_string()).unwrap();
+    let (code, v) = exit_code(&["run", "--file", file]);
+    assert_eq!(code, 0, "{v}");
+    let fields = &v["results"][7]["pages"][0]["visuals"][0]["fields"];
+    assert_eq!(fields.as_array().map_or(0, Vec::len), 1, "{v}");
+
+    // a reference to a later step refuses the batch before anything runs
+    std::fs::write(file, steps(json!({"$ref": "7.visual"})).to_string()).unwrap();
+    let (code, v) = exit_code(&["run", "--file", file]);
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v["failed_index"], 6, "{v}");
+    assert_eq!(v["results"], json!([]), "{v}");
+}
+
+#[test]
+fn rdl_outlines_a_paginated_report() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../crates/rdl/tests/fixtures/sales-2016.rdl"
+    );
+    let (code, v) = exit_code(&["rdl", fixture]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["datasets"][0]["name"], "Sales");
+    assert!(
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["kind"] == "tablix")
+    );
+    assert_eq!(exit_code(&["rdl", "does/not/exist.rdl"]).0, 2);
+}
+
+#[test]
 fn commands_describe_version() {
     let (code, v) = exit_code(&["commands", "dax"]);
     assert_eq!(code, 0);
@@ -666,7 +716,7 @@ fn analyze_runs_default_and_extra_rules() {
     .unwrap();
     let (bim, rules) = (bim.to_str().unwrap(), rules.to_str().unwrap());
     // The default rules include errors on this model (a measure without format string).
-    let (code, v) = exit_code(&["analyze", bim]);
+    let (code, v) = exit_code(&["analyze", bim, "--no-model-rules"]);
     assert_eq!(code, 1, "{v}");
     assert_eq!(v["summary"]["evaluated"], 71);
     let (code, v) = exit_code(&["analyze", bim, "--rules", rules, "--no-default-rules"]);

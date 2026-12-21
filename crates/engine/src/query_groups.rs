@@ -303,6 +303,7 @@ pub(crate) fn query_group_add(s: &mut Session, p: &Value) -> Result<Value, Strin
     }
     apply(s, &Value::Null, |m| {
         ensure_group(m, folder)?;
+        number_groups(m)?;
         if let Some(d) = &description
             && let Some(g) = group_list(m)?
                 .iter_mut()
@@ -407,32 +408,78 @@ pub(crate) fn query_group_order(s: &mut Session, p: &Value) -> Result<Value, Str
     siblings.insert(at, actual.clone());
     apply(s, &Value::Null, |m| {
         for (i, f) in siblings.iter().enumerate() {
-            ensure_group(m, f)?;
-            let g = group_list(m)?
-                .iter_mut()
-                .find(|g| folder_of(g).is_some_and(|x| same(x, f)))
-                .and_then(Value::as_object_mut)
-                .ok_or("internal: query group not listed")?;
-            let list = g.entry("annotations").or_insert_with(|| Value::Array(Vec::new()));
-            if !list.is_array() {
-                *list = Value::Array(Vec::new());
-            }
-            let list = list.as_array_mut().ok_or("internal: annotations is not a list")?;
-            let value = json!(i.to_string());
-            match list
-                .iter_mut()
-                .find(|a| a.get("name").and_then(Value::as_str) == Some(GROUP_ORDER))
-            {
-                Some(a) => {
-                    if let Some(o) = a.as_object_mut() {
-                        o.insert("value".into(), value);
-                    }
-                }
-                None => list.push(json!({"name": GROUP_ORDER, "value": value})),
-            }
+            set_group_order(m, f, u64::try_from(i).unwrap_or(u64::MAX))?;
         }
         Ok(Edit::new(json!({"group": actual, "position": at})))
     })
+}
+
+/// Writes group `folder`'s place among its siblings in its `PBI_QueryGroupOrder` annotation.
+fn set_group_order(m: &mut SemanticModel, folder: &str, place: u64) -> Result<(), String> {
+    ensure_group(m, folder)?;
+    let g = group_list(m)?
+        .iter_mut()
+        .find(|g| folder_of(g).is_some_and(|x| same(x, folder)))
+        .and_then(Value::as_object_mut)
+        .ok_or("internal: query group not listed")?;
+    let list = g.entry("annotations").or_insert_with(|| Value::Array(Vec::new()));
+    if !list.is_array() {
+        *list = Value::Array(Vec::new());
+    }
+    let list = list.as_array_mut().ok_or("internal: annotations is not a list")?;
+    let value = json!(place.to_string());
+    match list
+        .iter_mut()
+        .find(|a| a.get("name").and_then(Value::as_str) == Some(GROUP_ORDER))
+    {
+        Some(a) => {
+            if let Some(o) = a.as_object_mut() {
+                o.insert("value".into(), value);
+            }
+        }
+        None => list.push(json!({"name": GROUP_ORDER, "value": value})),
+    }
+    Ok(())
+}
+
+/// Gives each group without a `PBI_QueryGroupOrder` its place among its sibling groups, after
+/// those that have one, in the queries list's order: Power BI Desktop 2.161.851.0 numbers every
+/// group so when it saves (`Sources` 0, `Shaped` 1 and its subgroup `Shaped\More` 0,
+/// `crates/engine/tests/desktop/pq_g67.json`).
+fn number_groups(m: &mut SemanticModel) -> Result<(), String> {
+    use std::collections::HashMap;
+    let listed: HashMap<String, u64> = m
+        .extra
+        .get("queryGroups")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(MAX_GROUPS)
+        .filter_map(|g| Some((folder_of(g)?.to_ascii_lowercase(), order_of(g)?)))
+        .collect();
+    let folders: Vec<String> = groups(m)
+        .iter()
+        .filter_map(folder_of)
+        .map(str::to_string)
+        .collect();
+    let parent = |f: &str| parent_of(f).map(str::to_ascii_lowercase);
+    let mut next: HashMap<Option<String>, u64> = HashMap::new();
+    for f in &folders {
+        if let Some(o) = listed.get(&f.to_ascii_lowercase()) {
+            let n = next.entry(parent(f)).or_insert(0);
+            *n = (*n).max(o.saturating_add(1));
+        }
+    }
+    for f in &folders {
+        if listed.contains_key(&f.to_ascii_lowercase()) {
+            continue;
+        }
+        let n = next.entry(parent(f)).or_insert(0);
+        let place = *n;
+        *n = n.saturating_add(1);
+        set_group_order(m, f, place)?;
+    }
+    Ok(())
 }
 
 /// `query.set_group {name, group}`: a query (shared expression or table loaded by M) moved into
@@ -480,7 +527,11 @@ pub(crate) fn query_set_group(s: &mut Session, p: &Value) -> Result<Value, Strin
     });
     apply(s, &Value::Null, |m| {
         if let Some(g) = &group {
+            let new = !has_group(m, g);
             ensure_group(m, g)?;
+            if new {
+                number_groups(m)?;
+            }
         }
         let set = |x: &mut Map<String, Value>| match &group {
             Some(g) => {

@@ -47,6 +47,9 @@ pub const TABLE: &[(&str, Class)] = &[
     // M language services: the catalogue of the functions the evaluator runs, completion, hover
     // and signature help (the engine's m.* commands and the UI's Power Query editor share it)
     ("bicraft-mlang", Class::Layer(0)),
+    // DAX text services: the lexer of the syntax colours, completion at a cursor and the call the
+    // cursor is in (the formula bar and the language server share them)
+    ("bicraft-daxlang", Class::Layer(0)),
     // a custom visual's TypeScript compiled and bundled with swc (native only: the engine
     // uses it, and the browser app never builds the engine)
     ("bicraft-tsbuild", Class::Layer(0)),
@@ -95,6 +98,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("bicraft-metadata", Class::Layer(3)),
     // Excel Power Pivot workbooks: the backup in xl/model/item.data, its XML metadata and data
     ("bicraft-powerpivot", Class::Layer(3)),
+    // paginated report files (.rdl): a read-only outline
+    ("bicraft-rdl", Class::Layer(3)),
     ("bicraft-pbir", Class::Layer(3)),
     ("bicraft-layout", Class::Layer(3)),
     ("bicraft-pbix", Class::Layer(4)),
@@ -104,6 +109,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("bicraft-render", Class::Layer(4)),
     ("bicraft-engine", Class::Layer(5)),
     ("bicraft-mcp", Class::Layer(6)),
+    // the language server over stdio for a project's DAX, M and TMDL files (`bicraft-cli lsp`)
+    ("bicraft-lsp", Class::Layer(6)),
     // the viewer page and its loopback server: no engine dependency, so the MCP HTTP endpoint (L6)
     // serves the same page in server mode
     ("bicraft-view", Class::Layer(5)),

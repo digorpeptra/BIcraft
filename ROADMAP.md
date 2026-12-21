@@ -2,7 +2,7 @@
 
 Goal: an open-source, pure-Rust tool, with a CLI and an MCP server, that reads, writes, validates and compiles Power BI files (PBIX, PBIT, PBIP, PBIR) and validates DAX on Windows, Linux and macOS.
 
-**Stage: pre-1.0**, v0.10.0 released on 2026-12-18 ([CHANGELOG.md](CHANGELOG.md)) · next: the next
+**Stage: pre-1.0**, v0.11.0 released on 2026-12-21 ([CHANGELOG.md](CHANGELOG.md)) · next: the next
 release, which closes every open P1 gap, about 160–460 agent hours of planned lots away
 (**estimated**, [docs/roadmap.md](docs/roadmap.md#plan-to-the-next-release)).
 
@@ -28,7 +28,7 @@ as in [target-app-parity.md](docs/target-app-parity.md#top-20-missing-features-a
 | **Viewer** | BIcraft app (desktop and browser) **47 of 56**, weighted 93%; HTML viewer of `bicraft-cli view` 30 of 56, weighted 68%; `bicraft-cli render` 25 of 33, weighted 90% | measured: `cargo xtask parity` |
 | **Desktop UI controls covered** | **64%** of 1488 in-scope controls of Desktop 2.160 (73% without Get data's connector list) | measured: `cargo xtask parity` over the 2.160 inventory (controls counted in Desktop as a black box) |
 | Engine commands | **323**, each with its button | measured: `cargo xtask parity` counts `COMMANDS` in `crates/engine/src/commands.rs` |
-| Open gaps | <!-- OPEN-GAPS -->**100**: P0 0, P1 7, P2 50, P3 43<!-- /OPEN-GAPS --> | measured: rows of [docs/gaps.md](docs/gaps.md) by priority, written by `cargo xtask plan-check --write` |
+| Open gaps | <!-- OPEN-GAPS -->**106**: P0 0, P1 7, P2 54, P3 45<!-- /OPEN-GAPS --> | measured: rows of [docs/gaps.md](docs/gaps.md) by priority, written by `cargo xtask plan-check --write` |
 | Connectors that run | **82** of about 211 in Desktop 2.160's Get data | measured: the 2.160 inventory ([gaps.md](docs/gaps.md) G21) |
 | **Ready for real work, agent** (CLI, MCP) | **~80%** (was ~70% on 2026-11-18) | estimated: the written formula of [target-app-parity.md](docs/target-app-parity.md#readiness) on today's measured inputs |
 | **Ready for real work, person in the app** | **~75%** (was ~70% on 2026-11-18) | estimated: same section, discounted by the 2.160 inventory |
@@ -46,9 +46,9 @@ All **estimated**. "Hours to ~95%" counts BIcraft's own work; several items also
 
 | Audience | Ready | Agent hours to ~95% | Work that dominates |
 |---|---:|---|---|
-| An agent authoring through MCP or the CLI | ~80% | 120–250 | Connectors on real servers and more of them (G21, G68, G69); refresh beyond 16.7 M rows and other sources streamed (G50); visual calculations (G71); options that change results applied (G106); the generated M opened in Desktop (G67) |
+| An agent authoring through MCP or the CLI | ~80% | 120–250 | Connectors on real servers and more of them (G21, G68, G69); refresh beyond 16.7 M rows and other sources streamed (G50); visual calculations (G71); options that change results applied (G106); what Desktop's editor writes when it changes a step (G67) |
 | A report author in the app | ~75% | 150–300 | Dialogs (34% of Desktop's dialog controls covered) and the Model view (57%, G61); Power Query interoperability and refresh scope (G67, G130); maps and the mobile layout (G92, G72); ribbon placement (G127). Look-only differences are not counted ("Interoperability first") |
-| A reader in the browser | ~80% | 40–90 | The app in the browser scores 93% weighted, the HTML viewer 68%; maps (G92), key influencers (G33), cross-report drillthrough observed in the service (G51), highlight compared (G29), high contrast compared (G73) |
+| A reader in the browser | ~80% | 40–90 | The app in the browser scores 93% weighted, the HTML viewer 68%; maps (G92), key influencers (G33), cross-report drillthrough observed in the service (G51), Q&A visuals' highlight compared (G29), high contrast compared (G73) |
 | A data engineer refreshing from sources | ~45% | 200–400 | 82 connectors run, the others are named and refused (G21); every database connector tested only against fake, test or trial servers (G68, G69); non-CSV sources loaded whole (G50); no schema-only or per-query refresh (G130); DirectQuery not compared (G10) |
 
 How each was estimated: the agent and the person are the readiness figures above. The reader is
@@ -104,7 +104,8 @@ the section below, not among them), above all:
   domain, no Kerberos); Snowflake (2026-11-30) against one trial account, PostgreSQL and MySQL (2026-12-02)
   against one local test server each, Databricks, IBM Db2 (2026-12-11), SAP HANA, IBM Informix, Spark, Impala, Hive LLAP, Azure HDInsight Interactive Query, MariaDB, Vertica, ClickHouse and Exasol (2026-12-13), Azure Data Explorer (2026-12-14) and Google BigQuery (2026-12-14) and Starburst (2026-12-14), Azure Blob Storage and Azure Data Lake Storage Gen2 (2026-12-14), Azure Table Storage and Azure HDInsight (HDFS) (2026-12-15), SQL Server Analysis Services (2026-12-15, a statement over HTTP), Azure Cosmos DB (2026-12-15), Azure Resource Graph (2026-12-15), Active Directory (2026-12-15), IBM Netezza (2026-12-15), Oracle Database (2026-12-15), Amazon S3 (2026-12-15), Amazon Athena (2026-12-16), Delta Sharing (2026-12-16) against no real server; the privacy firewall enforced
   (2026-12-01) but not compared with Desktop; the Power Query editor's tools landed (2026-12-02),
-  its generated M and the group order annotation not opened in Desktop (G67).
+  its generated M and the group order opened and saved in Desktop 2.161.851.0 (2026-12-18), the
+  step settings gear read back on every step Desktop opens one on (2026-12-19, G67).
 - **Engine** (G10, G31, G32): DirectQuery read live from allowed sources (filters and, for
   visuals of simple aggregates, grouping sent to the source; not compared with Desktop); the
   100 M tier rebuilt by BIcraft and measured once, not against reference results;
@@ -113,10 +114,10 @@ the section below, not among them), above all:
   synthetic report; drill mode, header icons, matrix expansion, Keep all filters and the saved
   drill state agree with Desktop 2.161.851.0 (2026-12-17); cross-report drillthrough is BIcraft's
   own reading.
-- **Distribution**: v0.1.0 (2026-11-28), v0.2.0 and v0.3.0 (2026-12-02), v0.4.0 (2026-12-04), v0.5.0 (2026-12-09), v0.6.0 (2026-12-12), v0.7.0 (2026-12-14), v0.8.0 (2026-12-15), v0.9.0 (2026-12-16), v0.10.0 (2026-12-18) published on
+- **Distribution**: v0.1.0 (2026-11-28), v0.2.0 and v0.3.0 (2026-12-02), v0.4.0 (2026-12-04), v0.5.0 (2026-12-09), v0.6.0 (2026-12-12), v0.7.0 (2026-12-14), v0.8.0 (2026-12-15), v0.9.0 (2026-12-16), v0.10.0 (2026-12-18), v0.11.0 (2026-12-21) published on
   github.com/digorpeptra/BIcraft with Windows, Linux and (since v0.3.0) macOS archives built by `release.yml`
   ([CHANGELOG.md](CHANGELOG.md)); `bicraft-cli` and its library crates packaged for crates.io
-  at 0.10.0 (`bicraft-templates` not yet, it reads `assets/`), not yet published; the binaries are not code-signed.
+  at 0.11.0 (`bicraft-templates` not yet, it reads `assets/`), not yet published; the binaries are not code-signed.
 - **Server and sign-in**: `bicraft-cli serve`'s OIDC is tested only against a local test provider
   with generated keys, never against a real identity provider (the Entra ID, Google, Keycloak and
   Okta setups in docs/auth.md are documentation, not tested); token introspection is tested only

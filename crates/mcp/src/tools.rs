@@ -2,7 +2,7 @@
 //! the engine. Generic tools (`list_commands`, `run_command`, `batch`) reach every command; the
 //! convenience tools map 1:1 to one command each.
 
-use bicraft_engine::Session;
+use bicraft_engine::{Session, batch_refs};
 use serde_json::{Map, Value, json};
 
 /// The result of `tools/call`: MCP content blocks, structured content and the `isError` flag.
@@ -369,12 +369,16 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "batch",
             "title": "Run several commands",
-            "description": "Run commands in order on the same session; stops at the first error and reports its index and the results so far. Atomic by default: a failure puts the session back as it was before the batch (files written by save steps stay written), and a committed batch is one edit.undo step.",
+            "description": "Run commands in order on the same session; stops at the first error and reports its index and the results so far. Atomic by default: a failure puts the session back as it was before the batch (files written by save steps stay written), and a committed batch is one edit.undo step. A parameter value {\"$ref\": \"STEP.PATH\"} is replaced by a value an earlier step answered (STEP: its index from 0 or its name; PATH: dotted keys into its result), e.g. {\"$ref\": \"0.visual\"}.",
             "inputSchema": schema(json!({
                 "commands": {
                     "type": "array",
                     "description": "The commands to run, in order",
-                    "items": schema(json!({"command": string("Command id"), "params": params}), &["command"]),
+                    "items": schema(json!({
+                        "command": string("Command id"),
+                        "params": params,
+                        "name": string("Optional name later steps refer to this step by"),
+                    }), &["command"]),
                 },
                 "atomic": boolean("All or nothing (default true); false keeps the steps before a failure applied"),
                 "expected_revision": integer(EXPECTED_REVISION_DOC),
@@ -1019,13 +1023,17 @@ fn batch(session: &mut Session, args: &Map<String, Value>) -> ToolResult {
         Some(_) => return ToolResult::error("`atomic` must be true or false"),
     };
     let mut steps = Vec::with_capacity(commands.len());
+    let mut names = Vec::with_capacity(commands.len());
     for (i, c) in commands.iter().enumerate() {
         let parsed = c
             .as_object()
-            .ok_or_else(|| "each entry must be an object {command, params?}".to_string())
-            .and_then(step);
+            .ok_or_else(|| "each entry must be an object {command, params?, name?}".to_string())
+            .and_then(|o| Ok((step(o)?, batch_refs::step_name(o)?)));
         match parsed {
-            Ok(s) => steps.push(s),
+            Ok((s, name)) => {
+                steps.push(s);
+                names.push(name);
+            }
             Err(e) => {
                 return ToolResult::error_with(json!({
                     "error": format!("commands[{i}]: {e}"),
@@ -1035,11 +1043,19 @@ fn batch(session: &mut Session, args: &Map<String, Value>) -> ToolResult {
             }
         }
     }
-    let outcome = if atomic {
-        session.batch_atomic(&steps)
-    } else {
-        session.batch(&steps)
-    };
+    // references to earlier results are checked before anything runs
+    if let Err((i, e)) = batch_refs::check(&steps, &names) {
+        let command = steps.get(i).map_or("?", |s| s.0.as_str());
+        return ToolResult::error_with(json!({
+            "error": format!("commands[{i}] (`{command}`): {e}; no command ran"),
+            "failed_index": i,
+            "failed_command": command,
+            "rolled_back": false,
+            "results": [],
+        }));
+    }
+    let ids: Vec<String> = steps.iter().map(|s| s.0.clone()).collect();
+    let outcome = session.batch_with_refs(steps, &names, atomic);
     match outcome {
         // moved in: `json!` would copy the results
         Ok(results) => ToolResult::ok(Value::Object(Map::from_iter([(
@@ -1047,7 +1063,7 @@ fn batch(session: &mut Session, args: &Map<String, Value>) -> ToolResult {
             Value::Array(results),
         )]))),
         Err((i, e, results)) => {
-            let command = steps.get(i).map_or("?", |s| s.0.as_str());
+            let command = ids.get(i).map_or("?", String::as_str);
             let undone = if atomic { "; the batch was rolled back" } else { "" };
             ToolResult::error_with(json!({
                 "error": format!("commands[{i}] (`{command}`) failed: {e}{undone}"),

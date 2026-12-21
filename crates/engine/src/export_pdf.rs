@@ -175,8 +175,10 @@ pub(crate) fn pdf_on(
             "pdf_ua",
             "pdf_a",
             "high_contrast",
+            "scroll",
         ],
     )?;
+    let scroll = crate::export_windows::scroll_param(p)?;
     let conf = bicraft_render::PdfConformance {
         ua: opt_bool(p, "pdf_ua")?.unwrap_or(true),
         archive: opt_bool(p, "pdf_a")?.unwrap_or(false),
@@ -247,10 +249,9 @@ pub(crate) fn pdf_on(
         ..SnapshotLimits::default()
     };
     // the view's own state (snapshot_view also applies its View as)
-    let snap = {
-        let _view = crate::call_scope::view(ui_language, None, as_of);
-        s.snapshot_view_with(view, &limits)
-    };
+    // the windows below are read under the same overrides as the snapshot
+    let _view = crate::call_scope::view(ui_language, None, as_of);
+    let snap = s.snapshot_view_with(view, &limits);
     let pages = snapshot_pages(&snap);
     let picked = pick(&pages, p.get("pages"), hidden, active.as_deref())?;
     if picked.is_empty() {
@@ -263,11 +264,17 @@ pub(crate) fn pdf_on(
     let assets: HashMap<String, Arc<[u8]>> =
         s.snapshot_assets().into_iter().map(|a| (a.id, a.bytes)).collect();
     let fonts = FontBook::with(dirs, system);
+    // each visual drawn as on screen: from the reader's scroll position, its rows past the
+    // snapshot's read as the app reads them (#35)
+    let drawn = crate::export_windows::windows(s, view, &snap, &picked, &scroll);
     let opts = RenderOptions {
         scale,
         system_fonts: system,
         culture: format_culture,
         high_contrast,
+        scroll,
+        read_further: drawn.read_further,
+        windows: drawn.windows,
         ..RenderOptions::default()
     };
     let doc = bicraft_render::render_pdf_as(&snap, &picked, &assets, &fonts, &opts, &title, conf)
@@ -373,11 +380,22 @@ fn print_path(title: &str) -> Result<PathBuf, String> {
 /// writes them, to a PDF handed to the operating system's default application for printing
 /// (on a server, written only: the browser prints it).
 pub(crate) fn report_print(s: &Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["pages", "hidden", "title", "out", "dry_run", "ui_language"])?;
+    allow(
+        p,
+        &[
+            "pages",
+            "hidden",
+            "title",
+            "out",
+            "dry_run",
+            "ui_language",
+            "scroll",
+        ],
+    )?;
     let dry_run = opt_bool(p, "dry_run")?.unwrap_or(false);
     let server = s.server_config().is_some();
     let mut q = serde_json::Map::new();
-    for k in ["pages", "hidden", "title", "ui_language"] {
+    for k in ["pages", "hidden", "title", "ui_language", "scroll"] {
         if let Some(v) = p.get(k) {
             q.insert(k.into(), v.clone());
         }

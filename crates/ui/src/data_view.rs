@@ -857,6 +857,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 }
 
 /// The Data pane: tables (and the selected table's columns), then queries.
+/// A row of the Data pane's field list: a display folder (its path and depth) or a
+/// column (its name, whether it is calculated, and its indent).
+type PaneRow<'a> = (Option<(String, usize)>, Option<(&'a String, bool, f32)>);
+
 fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
@@ -932,16 +936,77 @@ fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                     }
                 });
                 if on {
-                    for (c, calc) in cols {
-                        if !q.is_empty()
-                            && !c.to_lowercase().contains(&q)
-                            && !name.to_lowercase().contains(&q)
-                        {
+                    // the columns grouped by display folder, as the Report view's pane (G190):
+                    // each folder with its menu, then the columns at the table's root
+                    let tv = model
+                        .and_then(|m| m.get("tables"))
+                        .and_then(Value::as_array)
+                        .and_then(|ts| {
+                            ts.iter()
+                                .find(|x| x.get("name").and_then(Value::as_str) == Some(name))
+                        });
+                    let folder_of = |c: &str| {
+                        tv.and_then(|tv| tv.get("columns"))
+                            .and_then(Value::as_array)
+                            .and_then(|cs| {
+                                cs.iter()
+                                    .find(|x| x.get("name").and_then(Value::as_str) == Some(c))
+                            })
+                            .map(|x| {
+                                crate::panes::folder_parts(x.get("display_folder").and_then(Value::as_str))
+                                    .join("\\")
+                            })
+                            .unwrap_or_default()
+                    };
+                    let shows = |c: &str| {
+                        q.is_empty() || c.to_lowercase().contains(&q) || name.to_lowercase().contains(&q)
+                    };
+                    let mut order: Vec<PaneRow> = Vec::new();
+                    for (path, depth) in tv
+                        .map(|tv| crate::folder_menu::folders(tv, true))
+                        .unwrap_or_default()
+                    {
+                        let inside = |f: &str| f == path || f.starts_with(&format!("{path}\\"));
+                        if !cols.iter().any(|(c, _)| inside(&folder_of(c)) && shows(c)) {
+                            continue;
+                        }
+                        order.push((Some((path.clone(), depth)), None));
+                        for (c, calc) in cols.iter().filter(|(c, _)| folder_of(c) == path) {
+                            order.push((None, Some((c, *calc, 16.0 + 14.0 * (depth as f32 + 1.0)))));
+                        }
+                    }
+                    for (c, calc) in cols.iter().filter(|(c, _)| folder_of(c).is_empty()) {
+                        order.push((None, Some((c, *calc, 16.0))));
+                    }
+                    for (folder, col) in order {
+                        if let (Some((path, depth)), Some(tv)) = (folder, tv) {
+                            let leaf = path.rsplit('\\').next().unwrap_or_default().to_string();
+                            let r = row(
+                                ui,
+                                Icon::Folder,
+                                &leaf,
+                                false,
+                                false,
+                                16.0 + 14.0 * depth as f32,
+                                &t,
+                            );
+                            let label = format!("{} {leaf}", l.t("Display folder", "Dossier d'affichage"));
+                            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+                            crate::keyboard::context_menu(&r, |ui| {
+                                let st = |id: &str| crate::object_menus::state_in(&states, id);
+                                if let Some(x) = crate::folder_menu::items(ui, tv, &path, st, l) {
+                                    extra = Some(crate::object_menus::Extra::Folder(x));
+                                }
+                            });
+                            continue;
+                        }
+                        let Some((c, calc, indent)) = col else { continue };
+                        if !shows(c) {
                             continue;
                         }
                         let con = shown_col.as_deref() == Some(c.as_str());
-                        let icon = if *calc { Icon::Calculator } else { Icon::Column };
-                        let r = row(ui, icon, c, con, false, 16.0, &t);
+                        let icon = if calc { Icon::Calculator } else { Icon::Column };
+                        let r = row(ui, icon, c, con, false, indent, &t);
                         let label = format!("{} {name}[{c}]", l.t("Column", "Colonne"));
                         r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, con, &label));
                         if r.clicked() {

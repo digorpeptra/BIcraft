@@ -1349,19 +1349,24 @@ Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, c
 eval(fs.readFileSync(process.argv[2], 'utf8'));
 const out = [];
 for (const c of JSON.parse(fs.readFileSync(process.argv[3], 'utf8'))) {
-  P.S.snap = { revision: 1, model: { culture: 'en-US', tables: [] }, report: { theme: null, pages: [{ name: 'p1', visuals: [c.visual] }] } };
+  P.S.snap = { revision: 1, model: { culture: 'en-US', tables: [] }, report: { theme: c.theme || null, pages: [{ name: 'p1', visuals: [c.visual] }] } };
   P.SCROLLED.clear();
   if (c.scroll) P.SCROLLED.set('p1/' + c.visual.name, c.scroll);
+  // a window of small multiples read past the snapshot's (the view's `rows` answer)
+  P.SM_WIN.clear();
+  if (c.window) P.SM_WIN.set('p1/' + c.visual.name, { data: c.window, asked: c.asked || 0, of: c.visual.data });
   const el = P.buildRendered(c.visual, c.kind, P.renderCtx(), 'p1').el, all = el.all();
   out.push({ texts: all.filter(e => e.tagName === 'span').map(e => e.textContent),
     bars: all.filter(e => e.attrs.role === 'scrollbar').map(e => e.attrs),
     thumbs: all.filter(e => e.tagName === 'rect' && e.attrs.fill === '#c4c4c4').map(e => e.attrs),
-    tracks: all.filter(e => e.tagName === 'rect' && e.attrs.fill === '#f4f4f4').map(e => e.attrs) });
+    tracks: all.filter(e => e.tagName === 'rect' && e.attrs.fill === '#f4f4f4').map(e => e.attrs),
+    rects: all.filter(e => e.tagName === 'rect').map(e => e.attrs),
+    titles: all.filter(e => e.attrs.class === 'smt').map(e => e.textContent) });
 }
 fs.writeFileSync(process.argv[4], JSON.stringify(out));
 "#;
 
-/// Draws each case (`{kind, visual, scroll}`) with the page's own code under node; `None` (and a
+/// Draws each case (`{kind, visual, scroll, theme?, window?, asked?}`) with the page's own code under node; `None` (and a
 /// note) when node is not on the PATH.
 fn draw_with_node(cases: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
     let node = std::process::Command::new("node").arg("--version").output();
@@ -1377,7 +1382,7 @@ fn draw_with_node(cases: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
     );
     let js = script().replace(
         anchor,
-        "globalThis.P = { S, buildRendered, renderCtx, SCROLLED };",
+        "globalThis.P = { S, buildRendered, renderCtx, SCROLLED, SM_WIN };",
     );
     let dir = std::env::temp_dir().join(format!(
         "bicraft-view-page-{}-{:?}",
@@ -1582,4 +1587,164 @@ fn a_charts_thumb_follows_the_category_range() {
         x(2) + w,
         start + track
     );
+}
+
+/// A waterfall over months `M00`… with a breakdown by region, `months` × 3 rows, named `names`.
+fn waterfall(months: usize, names: &dyn Fn(usize) -> String, regions: [&str; 3]) -> serde_json::Value {
+    let mut rows = Vec::new();
+    for m in 0..months {
+        for (k, region) in regions.iter().enumerate() {
+            rows.push(serde_json::json!([names(m), region, (m * 7 + k * 5) % 17 + m]));
+        }
+    }
+    serde_json::json!({"name": "w", "type": "waterfallChart", "title": "Bridge", "x": 0, "y": 0, "width": 500, "height": 300,
+        "data": {"status": "ok", "columns": [
+            {"name": "Month", "role": "Category", "kind": "column", "data_type": "string"},
+            {"name": "Region", "role": "Breakdown", "kind": "column", "data_type": "string"},
+            {"name": "Amount", "role": "Y", "kind": "measure", "data_type": "double"}], "rows": rows}, "fields": []})
+}
+
+#[test]
+fn a_waterfalls_breakdown_scrolls_over_the_fluent_2_bar() {
+    // under Fluent 2 the breakdown's scroll bar is the renderer's thinner, translucent one
+    // (axes.rs `stepped_scroll_bar`): 8 px, its track #e1e1e1 at 0.5 and its thumb black at 0.24;
+    // the classic look keeps the opaque 9 px bar
+    let visual = waterfall(30, &|m| format!("M{m:02}"), ["North", "South", "East"]);
+    let cases = serde_json::json!([
+        {"kind": "waterfall", "visual": visual, "scroll": 0, "theme": {"fluent2": true}},
+        {"kind": "waterfall", "visual": visual, "scroll": 0}]);
+    let Some(out) = draw_with_node(&cases) else { return };
+    let (fluent, classic) = (&out[0], &out[1]);
+    let rect = |d: &serde_json::Value, fill: &str| -> Option<serde_json::Value> {
+        d["rects"].as_array()?.iter().find(|r| r["fill"] == fill).cloned()
+    };
+    let (track, thumb) = (rect(fluent, "#e1e1e1"), rect(fluent, "#000000"));
+    let (track, thumb) = (track.unwrap_or_default(), thumb.unwrap_or_default());
+    assert_eq!(track["height"], "8", "{track}");
+    assert_eq!(track["fill-opacity"], "0.5", "{track}");
+    assert_eq!(thumb["height"], "8", "{thumb}");
+    assert_eq!(thumb["fill-opacity"], "0.24", "{thumb}");
+    assert!(
+        fluent["thumbs"].as_array().is_some_and(Vec::is_empty),
+        "{}",
+        fluent["thumbs"]
+    );
+    // the scroll bar control lies over the thinner bar, and still scrolls the steps
+    assert_eq!(
+        fluent["bars"].as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        fluent["bars"]
+    );
+    assert_eq!(attr(classic, "thumbs", "height"), 9.0);
+    assert!(rect(classic, "#000000").is_none());
+}
+
+#[test]
+fn a_waterfalls_first_turned_label_moves_its_plot_right() {
+    // a breakdown that fits turns its labels 35°; a first label too long to fit left of its bar
+    // moves the plot right, as the renderer does (charts.rs `turned_plot_left`): 53.23 px from
+    // the body's left instead of the value axis' width
+    let long = waterfall(4, &|m| format!("Central metropolitan area {m}"), ["N", "S", "E"]);
+    let short = waterfall(4, &|m| format!("A{m}"), ["N", "S", "E"]);
+    let cases = serde_json::json!([{"kind": "waterfall", "visual": long, "scroll": 0},
+        {"kind": "waterfall", "visual": short, "scroll": 0}]);
+    let Some(out) = draw_with_node(&cases) else { return };
+    let left = |d: &serde_json::Value| -> f64 {
+        d["rects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["x"].as_str()?.parse::<f64>().ok())
+            .fold(f64::INFINITY, f64::min)
+    };
+    assert!(
+        out[0]["bars"].as_array().is_some_and(Vec::is_empty),
+        "the steps fit"
+    );
+    let (moved, kept) = (left(&out[0]), left(&out[1]));
+    assert!(moved >= 53.23 && moved > kept + 15.0, "{moved} vs {kept}");
+}
+
+/// A column chart split into small multiples `M0000`… over the rows of multiples `from..to` (3
+/// categories each, listed from the last multiple, so the grid orders them itself), the snapshot
+/// saying whether more rows follow.
+fn multiples(from: usize, to: usize, truncated: bool) -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = (from..to)
+        .rev()
+        .flat_map(|m| (0..3).map(move |c| serde_json::json!([format!("M{m:04}"), format!("C{c}"), m + c])))
+        .collect();
+    serde_json::json!({"name": "m", "type": "clusteredColumnChart", "title": "Split", "x": 0, "y": 0, "width": 600, "height": 400,
+        "format": {"small_multiples": {"column": 0}},
+        "data": {"status": "ok", "truncated": truncated, "columns": [
+            {"name": "Region", "role": "Rows", "kind": "column", "data_type": "string"},
+            {"name": "Category", "role": "Category", "kind": "column", "data_type": "string"},
+            {"name": "Amount", "role": "Y", "kind": "measure", "data_type": "double"}], "rows": rows}, "fields": []})
+}
+
+#[test]
+fn small_multiples_scroll_through_every_multiple() {
+    // 100 multiples: the grid shows 36 in their values' order and scrolls by rows of panels to the
+    // last, as the renderer's grid does
+    let v = multiples(0, 100, false);
+    let cases = serde_json::json!([{"kind": "col", "visual": v, "scroll": 0},
+        {"kind": "col", "visual": v, "scroll": 1_000_000}]);
+    let Some(out) = draw_with_node(&cases) else { return };
+    let titles = |d: &serde_json::Value| -> Vec<String> {
+        d["titles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str().map(str::to_string))
+            .collect()
+    };
+    let (top, end) = (titles(&out[0]), titles(&out[1]));
+    assert_eq!(top.first().map(String::as_str), Some("M0000"), "{top:?}");
+    assert!(top.len() >= 36 && top.len() < 100, "{top:?}");
+    assert_eq!(end.last().map(String::as_str), Some("M0099"), "{end:?}");
+    assert!(!end.contains(&"M0000".to_string()), "{end:?}");
+    let bar = &out[1]["bars"][0];
+    assert!(
+        bar["aria-label"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("small multiples"),
+        "{bar}"
+    );
+    assert_eq!(bar["aria-valuenow"], bar["aria-valuemax"], "{bar}");
+}
+
+#[test]
+fn small_multiples_read_their_window_past_the_snapshot() {
+    // the snapshot holds the first 334 of 3,000 multiples; the window the view's `rows` gave
+    // (`data.multiples`) puts its multiples at their place: scrolled to the end, the last one
+    let snap = multiples(0, 334, true);
+    let mut window = multiples(2964, 3000, false)["data"].clone();
+    window["multiples"] = serde_json::json!({"all": 3000, "offset": 2964, "count": 36});
+    let cases = serde_json::json!([
+        {"kind": "col", "visual": snap, "scroll": 1_000_000, "window": window, "asked": 2964},
+        {"kind": "col", "visual": snap, "scroll": 1_000_000}]);
+    let Some(out) = draw_with_node(&cases) else { return };
+    let titles: Vec<String> = out[0]["titles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(titles.last().map(String::as_str), Some("M2999"), "{titles:?}");
+    let bar = &out[0]["bars"][0];
+    let max: usize = bar["aria-valuemax"]
+        .as_str()
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(0);
+    assert!(max > 2900, "the range spans every multiple: {bar}");
+    assert_eq!(bar["aria-valuenow"], bar["aria-valuemax"], "{bar}");
+    // without the window, the panels past the snapshot's are blank, the range already the snapshot's
+    let blank: Vec<String> = out[1]["titles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str().map(str::to_string))
+        .collect();
+    assert!(!blank.contains(&"M2999".to_string()), "{blank:?}");
 }

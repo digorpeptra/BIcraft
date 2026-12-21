@@ -528,6 +528,33 @@ pub fn fmt_label(
     }
 }
 
+/// [`fmt_label`] for one of a visual's labels whose auto display unit is chosen once, from the
+/// visual's largest value `most`: a smaller value is written in that unit too. Power BI Desktop
+/// 2.161.851.0 wrote a pie's labels 2 001, 200 and 10 as `2K`, `0,2K` and `0,01K` (docs/render.md
+/// "Highlights in ribbon charts, combo lines and pies").
+pub fn fmt_label_in(
+    n: f64,
+    col: Option<&ColFmt>,
+    loc: &Locale,
+    units: Option<f64>,
+    precision: Option<usize>,
+    most: f64,
+) -> String {
+    let u = unit_of(most.abs());
+    let p = fmt_parts(col.map_or("", |c| c.fmt.as_str()));
+    let auto = units.is_none_or(|x| x < 1.0);
+    let keep = p.pct || vb_number_format(col.map_or("", |c| c.fmt.as_str())).is_some();
+    if !auto || keep || u == 0 || !n.is_finite() || unit_of(n.abs()) >= u {
+        return fmt_label(n, col, loc, units, precision);
+    }
+    let d = DIV.get(u).copied().unwrap_or(1.0);
+    match precision {
+        Some(_) => fmt_label(n, col, loc, Some(d), precision),
+        // the decimals of an auto unit ([`fmt_val`])
+        None => scaled(n, d, 0, p.max.unwrap_or(2), &p, loc),
+    }
+}
+
 /// Format string `f` with `d` decimals in each section: its decimal placeholders replaced by
 /// `d` zeros (none: no decimal point), or added after the last digit placeholder of a section
 /// without them. Quoted and escaped text is kept.
@@ -837,6 +864,54 @@ pub fn iso_days(s: &str) -> Option<f64> {
     let m: i64 = s.get(5..7)?.parse().ok()?;
     let d: i64 = s.get(8..10)?.parse().ok()?;
     Some(bicraft_locale::calendar::days_from_civil(y, m, d) as f64)
+}
+
+/// A data cell's value without its formatting, for a table's or matrix's Copy value (G190,
+/// docs/desktop.md "Right-click menus"): a number as its shortest decimal with the culture's
+/// decimal separator and no grouping, units, currency or percent sign; a date or date/time as
+/// ISO 8601 (`2024-01-31`, with ` 13:45:00` when it has a time of day); text as it is; True or
+/// False; a blank as nothing.
+pub fn plain_cell(x: &Value, loc: &Locale) -> String {
+    match x {
+        Value::Null => String::new(),
+        Value::Number(n) => match n.as_f64().filter(|f| f.is_finite()) {
+            Some(f) => {
+                let s = f.to_string();
+                if loc.decimal == '.' {
+                    s
+                } else {
+                    s.replace('.', &loc.decimal.to_string())
+                }
+            }
+            None => n.to_string(),
+        },
+        Value::Bool(b) => if *b { "True" } else { "False" }.into(),
+        Value::String(s) if is_iso_date(s) => {
+            let day = s.get(0..10).unwrap_or(s);
+            match s
+                .get(11..19)
+                .filter(|t| matches!(s.as_bytes().get(10), Some(b'T' | b' ')) && *t != "00:00:00")
+            {
+                Some(t) => format!("{day} {t}"),
+                None => day.to_string(),
+            }
+        }
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// The text value `x` of a field shows (a blank: empty), as a table's cell or a slicer's item
+/// draws it: under format string `format`, of kind `kind` (`column`, `measure`, `aggregation`)
+/// and data type `data_type` (TMSL's name), in culture `culture`. What the engine's search of a
+/// slicer's values matches past those the snapshot gives (#35).
+pub fn value_text(x: &Value, format: &str, kind: &str, data_type: &str, culture: &str) -> String {
+    let cf = ColFmt {
+        fmt: format.to_string(),
+        kind: kind.to_string(),
+        data_type: data_type.to_string(),
+    };
+    fmt_cell(x, Some(&cf), &Locale::new(culture), false)
 }
 
 /// A data cell as text.

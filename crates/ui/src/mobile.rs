@@ -415,6 +415,10 @@ pub fn on_phone(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) 
 
 /// The selected visual's menu on the phone canvas.
 fn menu(app: &mut App, ui: &mut Ui) {
+    // a table's or matrix's Copy value and Copy selection, as on the report canvas (G190)
+    if let Some(v) = app.cmd.visual.as_ref().map(|s| s.visual.clone()) {
+        crate::menus::copy_items(app, ui, &v);
+    }
     let l = app.lang;
     let has = app.cmd.visual.is_some();
     if ui

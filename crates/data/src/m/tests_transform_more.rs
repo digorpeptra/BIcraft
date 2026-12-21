@@ -575,3 +575,151 @@ fn text_between_delimiters_and_its_settings() {
         "{m}"
     );
 }
+
+/// The step settings gear (`transform_parse::settings`): Choose columns, a filter menu's value
+/// list, a column operation that takes no value added as a new column (Year, Is even) and Custom
+/// column read back as the settings that wrote them, from BIcraft's M and from the shapes
+/// Power BI Desktop 2.161.851.0 opened a gear on (docs/formats/data-sources.md).
+#[test]
+fn choose_columns_value_lists_plain_new_columns_and_custom_columns_read_back() {
+    use super::transform::ColumnType;
+    use super::transform_parse::settings;
+    use serde_json::json;
+    let read = |m: &str| settings(m, &lim());
+    let no_value = |name: &str| op(name, OpArgs::default());
+    let added = |o: ColumnOp, c: &str, name: &str| {
+        Transform::More(More::ColumnOp {
+            op: o,
+            columns: vec![c.into()],
+            add: true,
+            name: Some(name.into()),
+        })
+    };
+    // params → M → params, each as BIcraft writes it reading step `Prev`
+    let cases = [
+        (
+            Transform::KeepColumns(vec!["Region".into(), "Product".into(), "Qty".into()]),
+            json!({"kind": "keep_columns", "columns": ["Region", "Product", "Qty"]}),
+        ),
+        (
+            Transform::FilterValues {
+                column: "Region".into(),
+                values: vec![
+                    Literal::Text("North".into()),
+                    Literal::Text("South".into()),
+                    Literal::Null,
+                ],
+                exclude: false,
+            },
+            json!({"kind": "filter_values", "column": "Region", "values": ["North", "South", null], "exclude": false}),
+        ),
+        (
+            Transform::FilterValues {
+                column: "Day".into(),
+                values: vec![Literal::Date(2026, 2, 1), Literal::Date(2026, 3, 1)],
+                exclude: true,
+            },
+            json!({"kind": "filter_values", "column": "Day",
+                "values": [{"date": "2026-02-01"}, {"date": "2026-03-01"}], "exclude": true}),
+        ),
+        (
+            added(no_value("year"), "Day", "Year"),
+            json!({"kind": "column_op", "op": "year", "columns": ["Day"], "add": true, "name": "Year"}),
+        ),
+        (
+            added(no_value("month_name"), "Day", "Month"),
+            json!({"kind": "column_op", "op": "month_name", "columns": ["Day"], "add": true, "name": "Month"}),
+        ),
+        (
+            added(no_value("start_of_quarter"), "Day", "Q"),
+            json!({"kind": "column_op", "op": "start_of_quarter", "columns": ["Day"], "add": true, "name": "Q"}),
+        ),
+        (
+            added(no_value("is_even"), "Qty", "Even"),
+            json!({"kind": "column_op", "op": "is_even", "columns": ["Qty"], "add": true, "name": "Even"}),
+        ),
+        (
+            added(no_value("is_odd"), "Qty", "Odd"),
+            json!({"kind": "column_op", "op": "is_odd", "columns": ["Qty"], "add": true, "name": "Odd"}),
+        ),
+        (
+            Transform::AddColumn {
+                name: "Amount".into(),
+                formula: "[Qty] * [Price]".into(),
+                ty: None,
+            },
+            json!({"kind": "add_column", "name": "Amount", "formula": "[Qty] * [Price]"}),
+        ),
+        (
+            Transform::AddColumn {
+                name: "Label, \"quoted\"".into(),
+                formula: "Text.Combine({[A], \"(x, y)\"}, \", \") & \"]\"".into(),
+                ty: Some(ColumnType::Text),
+            },
+            json!({"kind": "add_column", "name": "Label, \"quoted\"",
+                "formula": "Text.Combine({[A], \"(x, y)\"}, \", \") & \"]\"", "type": "text"}),
+        ),
+    ];
+    for (t, want) in cases {
+        let m = t.m("Prev").unwrap();
+        assert_eq!(read(&m), Some(("Prev".to_string(), want)), "{m}");
+    }
+    // the shapes Desktop wrote and opened a gear on (corpus pq_g67.json), and its other forms
+    for (m, want) in [
+        (
+            "Table.SelectColumns(Source,{\"Region\", \"Product\", \"Qty\"})",
+            json!({"kind": "keep_columns", "columns": ["Region", "Product", "Qty"]}),
+        ),
+        (
+            "Table.SelectRows(#\"Filtered Rows\", each ([Region] = \"North\" or [Region] = \"South\"))",
+            json!({"kind": "filter_values", "column": "Region", "values": ["North", "South"], "exclude": false}),
+        ),
+        (
+            "Table.SelectRows(Source, each List.Contains({\"North\", \"South\"}, [Region]))",
+            json!({"kind": "filter_values", "column": "Region", "values": ["North", "South"], "exclude": false}),
+        ),
+        (
+            "Table.SelectRows(Source, each not List.Contains({1, 2}, [Qty]))",
+            json!({"kind": "filter_values", "column": "Qty", "values": [1.0, 2.0], "exclude": true}),
+        ),
+        (
+            "Table.AddColumn(Source, \"Year\", each Date.Year([Day]), Int64.Type)",
+            json!({"kind": "column_op", "op": "year", "columns": ["Day"], "add": true, "name": "Year"}),
+        ),
+        (
+            "Table.AddColumn(#\"Rounded Off\", \"Even\", each Number.IsEven([Qty]), type logical)",
+            json!({"kind": "column_op", "op": "is_even", "columns": ["Qty"], "add": true, "name": "Even"}),
+        ),
+        (
+            "Table.AddColumn(Source, \"Amount\", each [Qty] * [Price])",
+            json!({"kind": "add_column", "name": "Amount", "formula": "[Qty] * [Price]"}),
+        ),
+        (
+            "Table.AddColumn(Source, \"Amount\", each [Qty] * [Price], type number)",
+            json!({"kind": "add_column", "name": "Amount", "formula": "[Qty] * [Price]", "type": "decimal"}),
+        ),
+        // Year typed otherwise is a custom column of that type, not Add column › Year
+        (
+            "Table.AddColumn(Source, \"Y\", each Date.Year([Day]), type text)",
+            json!({"kind": "add_column", "name": "Y", "formula": "Date.Year([Day])", "type": "text"}),
+        ),
+    ] {
+        let (_, v) = read(m).unwrap_or_else(|| panic!("no settings: {m}"));
+        assert_eq!(v, want, "{m}");
+    }
+    // shapes no form asks: edited as M
+    for m in [
+        "Table.SelectColumns(Source, {\"A\"}, MissingField.Ignore)",
+        "Table.SelectColumns(Source, {})",
+        "Table.SelectRows(Source, each [A] = 1 or [B] = 2)",
+        "Table.SelectRows(Source, each [A] = 1 or [A] > 2)",
+        "Table.SelectRows(Source, each [A] <> 1 or [A] <> 2)",
+        "Table.SelectRows(Source, each List.Contains(Other, [A]))",
+        "Table.AddColumn(Source, \"Y\", each Date.Year([Day]), type foo)",
+        "Table.AddColumn(Source, \"Y\", each [A], Int64.Type, 1)",
+        "Table.AddColumn(Source, \"Y\", (r) => r[A])",
+        "Table.AddColumn(Source, \"Y\", each [A]) & x",
+    ] {
+        assert_eq!(read(m), None, "{m}");
+    }
+}

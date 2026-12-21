@@ -1,0 +1,531 @@
+{
+ "source": "Power BI Desktop 2.161.851.0 (Microsoft Store, French UI), 2026-12-18: our synthetic model PqCheck built by bicraft-cli with the Power Query editor's commands (query.apply_step, query.convert_parameter, query.create_function, query_group.add, query.set_group, query.move, query.edit_step {description}, query.set_refresh, query.apply), saved as a PBIP and a PBIX and opened in Desktop. `transforms`: the M BIcraft wrote for each tool. `opened`: Desktop's editor's queries pane, top to bottom (the subgroup More inside Shaped; `load: false` a query not loaded), each query's applied steps (Desktop's step kind, whether its settings gear is offered, the description it read), and whether the tables Desktop loaded (a refresh of the PBIP, the stored rows of the PBIX) hold the rows of BIcraft's preview. `saved`: the project Desktop saved after its own edits in its editor (T_Cond's Properties: a description, Include in report refresh cleared; T_Cond's Move up; T_Split's Include in report refresh cleared from its menu; a step's Properties: a description of two lines), read back. `create_function`: Desktop's Create function on BigSales (named fnDesk), saved, then the step Big of BigSales deleted and saved again.",
+ "transforms": {
+  "T_Split": "let\n    Source = Sales,\n    #\"Split Column by Delimiter\" = Table.SplitColumn(Source, \"Code\", Splitter.SplitTextByDelimiter(\"-\", QuoteStyle.Csv), {\"Code.1\", \"Code.2\"})\nin\n    #\"Split Column by Delimiter\"",
+  "T_Merge": "let\n    Source = Sales,\n    #\"Merged Queries\" = Table.NestedJoin(Source, {\"Product\"}, Items, {\"Product\"}, \"Items\", JoinKind.LeftOuter),\n    #\"Expanded Items\" = Table.ExpandTableColumn(#\"Merged Queries\", \"Items\", {\"Color\"}, {\"Items.Color\"})\nin\n    #\"Expanded Items\"",
+  "T_Pivot": "let\n    Source = Sales,\n    #\"Removed Other Columns\" = Table.SelectColumns(Source,{\"Region\", \"Product\", \"Qty\"}),\n    #\"Pivoted Column\" = Table.Pivot(#\"Removed Other Columns\", List.Distinct(#\"Removed Other Columns\"[Region]), \"Region\", \"Qty\", List.Sum)\nin\n    #\"Pivoted Column\"",
+  "T_Group": "let\n    Source = Sales,\n    #\"Grouped Rows\" = Table.Group(Source, {\"Region\"}, {{\"Total\", each List.Sum([Qty]), type nullable number}, {\"Rows\", each Table.RowCount(_), Int64.Type}})\nin\n    #\"Grouped Rows\"",
+  "T_Cond": "let\n    Source = Sales,\n    #\"Added Conditional Column\" = Table.AddColumn(Source, \"Size\", each if [Qty] > 2 then \"Big\" else \"Small\")\nin\n    #\"Added Conditional Column\"",
+  "T_Unpivot": "let\n    Source = Sales,\n    #\"Removed Other Columns\" = Table.SelectColumns(Source,{\"Product\", \"Region\", \"Qty\"}),\n    #\"Unpivoted Other Columns\" = Table.UnpivotOtherColumns(#\"Removed Other Columns\", {\"Product\", \"Region\"}, \"Attribute\", \"Value\")\nin\n    #\"Unpivoted Other Columns\"",
+  "T_MergeCols": "let\n    Source = Sales,\n    #\"Merged Columns\" = Table.CombineColumns(Table.TransformColumnTypes(Source, {{\"Region\", type text}, {\"Product\", type text}}),{\"Region\", \"Product\"},Combiner.CombineTextByDelimiter(\" \", QuoteStyle.None),\"Label\")\nin\n    #\"Merged Columns\"",
+  "T_Index": "let\n    Source = Sales,\n    #\"Added Index\" = Table.AddIndexColumn(Source, \"Index\", 1, 1, Int64.Type)\nin\n    #\"Added Index\"",
+  "T_Text": "let\n    Source = Sales,\n    #\"Uppercased Text\" = Table.TransformColumns(Source,{{\"Product\", Text.Upper, type text}}),\n    #\"Inserted Year\" = Table.AddColumn(#\"Uppercased Text\", \"Year\", each Date.Year([Day]), Int64.Type),\n    #\"Calculated Start of Month\" = Table.TransformColumns(#\"Inserted Year\",{{\"Day\", Date.StartOfMonth, type date}})\nin\n    #\"Calculated Start of Month\"",
+  "T_Filter": "let\n    Source = Sales,\n    #\"Filtered Rows\" = Table.SelectRows(Source, each [Qty] >= 2),\n    #\"Filtered Rows1\" = Table.SelectRows(#\"Filtered Rows\", each ([Region] = \"North\" or [Region] = \"South\")),\n    #\"Sorted Rows\" = Table.Sort(#\"Filtered Rows1\",{{\"Qty\", Order.Descending}})\nin\n    #\"Sorted Rows\"",
+  "T_Replace": "let\n    Source = Sales,\n    #\"Replaced Value\" = Table.ReplaceValue(Source,\"North\",\"N\",Replacer.ReplaceText,{\"Region\"}),\n    #\"Changed Type\" = Table.TransformColumnTypes(#\"Replaced Value\",{{\"Price\", Currency.Type}})\nin\n    #\"Changed Type\"",
+  "T_Custom": "let\n    Source = Sales,\n    #\"Added Custom\" = Table.AddColumn(Source, \"Amount\", each [Qty] * [Price]),\n    #\"Duplicated Column\" = Table.DuplicateColumn(#\"Added Custom\", \"Qty\", \"Qty - Copy\"),\n    #\"Removed Columns\" = Table.RemoveColumns(#\"Duplicated Column\",{\"Code\"})\nin\n    #\"Removed Columns\"",
+  "T_Rows": "let\n    Source = Sales,\n    #\"Removed Top Rows\" = Table.Skip(Source,1),\n    #\"Removed Alternate Rows\" = Table.AlternateRows(#\"Removed Top Rows\",0,1,1)\nin\n    #\"Removed Alternate Rows\"",
+  "T_Append": "let\n    Source = Sales,\n    #\"Appended Query\" = Table.Combine({Source, Items})\nin\n    #\"Appended Query\"",
+  "T_Round": "let\n    Source = Sales,\n    #\"Rounded Off\" = Table.TransformColumns(Source,{{\"Price\", each Number.Round(_, 0), type number}}),\n    #\"Inserted Calculated Is Even\" = Table.AddColumn(#\"Rounded Off\", \"Even\", each Number.IsEven([Qty]), type logical)\nin\n    #\"Inserted Calculated Is Even\"",
+  "T_Date": "let\n    Source = Sales,\n    #\"Filtered Rows\" = Table.SelectRows(Source, each [Day] > #date(2026, 2, 1)),\n    #\"Inserted Month Name\" = Table.AddColumn(#\"Filtered Rows\", \"Month\", each Date.MonthName([Day]), type text)\nin\n    #\"Inserted Month Name\""
+ },
+ "opened": {
+  "queries_pane": [
+   {
+    "group": "Sources",
+    "level": 1
+   },
+   {
+    "query": "Sales"
+   },
+   {
+    "query": "Items"
+   },
+   {
+    "query": "Threshold",
+    "load": false,
+    "parameter": true
+   },
+   {
+    "query": "Helper",
+    "load": false
+   },
+   {
+    "group": "Shaped",
+    "level": 1
+   },
+   {
+    "group": "More",
+    "level": 2
+   },
+   {
+    "query": "T_Round"
+   },
+   {
+    "query": "T_Date"
+   },
+   {
+    "query": "T_Group"
+   },
+   {
+    "query": "T_Split"
+   },
+   {
+    "query": "T_Merge"
+   },
+   {
+    "query": "T_Pivot"
+   },
+   {
+    "query": "T_Cond"
+   },
+   {
+    "query": "T_Unpivot"
+   },
+   {
+    "query": "T_MergeCols"
+   },
+   {
+    "query": "T_Index"
+   },
+   {
+    "query": "T_Text"
+   },
+   {
+    "query": "T_Filter"
+   },
+   {
+    "query": "T_Replace"
+   },
+   {
+    "query": "T_Custom"
+   },
+   {
+    "query": "T_Rows"
+   },
+   {
+    "query": "T_Append"
+   },
+   {
+    "query": "fnBig",
+    "load": false
+   },
+   {
+    "group": null,
+    "level": 1
+   },
+   {
+    "query": "BigSales"
+   }
+  ],
+  "steps": {
+   "BigSales": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Big",
+     "kind": "SimpleFilterRows",
+     "gear": true
+    }
+   ],
+   "fnBig": [
+    {
+     "name": "fnBig",
+     "kind": "Unknown",
+     "gear": false
+    }
+   ],
+   "Helper": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    }
+   ],
+   "Items": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    }
+   ],
+   "Sales": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    }
+   ],
+   "Threshold": [
+    {
+     "name": "Threshold",
+     "kind": "Unknown",
+     "gear": false
+    }
+   ],
+   "T_Append": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Appended Query",
+     "kind": "AppendTables",
+     "gear": true
+    }
+   ],
+   "T_Cond": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Added Conditional Column",
+     "kind": "AddConditionalColumn",
+     "gear": true
+    }
+   ],
+   "T_Custom": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Added Custom",
+     "kind": "AddColumn",
+     "gear": true
+    },
+    {
+     "name": "Duplicated Column",
+     "kind": "DuplicateColumn",
+     "gear": false
+    },
+    {
+     "name": "Removed Columns",
+     "kind": "ExcludeColumns",
+     "gear": false
+    }
+   ],
+   "T_Date": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Filtered Rows",
+     "kind": "SimpleFilterRows",
+     "gear": true
+    },
+    {
+     "name": "Inserted Month Name",
+     "kind": "InsertDateExtractName",
+     "gear": true
+    }
+   ],
+   "T_Filter": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Filtered Rows",
+     "kind": "SimpleFilterRows",
+     "gear": true,
+     "description": "Keep two or more\nSecond line"
+    },
+    {
+     "name": "Filtered Rows1",
+     "kind": "SimpleFilterRows",
+     "gear": true
+    },
+    {
+     "name": "Sorted Rows",
+     "kind": "SortRows",
+     "gear": false
+    }
+   ],
+   "T_Group": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Grouped Rows",
+     "kind": "AggregateRows",
+     "gear": true
+    }
+   ],
+   "T_Index": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Added Index",
+     "kind": "AddIndexColumn",
+     "gear": true
+    }
+   ],
+   "T_Merge": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Merged Queries",
+     "kind": "AddJoinColumn",
+     "gear": true
+    },
+    {
+     "name": "Expanded Items",
+     "kind": "ExpandTableColumn",
+     "gear": true
+    }
+   ],
+   "T_MergeCols": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Merged Columns",
+     "kind": "CombineColumnsWithTypeCoercion",
+     "gear": true
+    }
+   ],
+   "T_Pivot": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Removed Other Columns",
+     "kind": "SelectColumns",
+     "gear": true
+    },
+    {
+     "name": "Pivoted Column",
+     "kind": "PivotColumnWithTypeCoercion",
+     "gear": true
+    }
+   ],
+   "T_Replace": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Replaced Value",
+     "kind": "ReplaceRows",
+     "gear": true
+    },
+    {
+     "name": "Changed Type",
+     "kind": "ChangeType",
+     "gear": false
+    }
+   ],
+   "T_Round": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Rounded Off",
+     "kind": "NumberRound",
+     "gear": true
+    },
+    {
+     "name": "Inserted Calculated Is Even",
+     "kind": "AddColumn",
+     "gear": true
+    }
+   ],
+   "T_Rows": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Removed Top Rows",
+     "kind": "SkipRows",
+     "gear": true
+    },
+    {
+     "name": "Removed Alternate Rows",
+     "kind": "AlternateRows",
+     "gear": true
+    }
+   ],
+   "T_Split": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Split Column by Delimiter",
+     "kind": "SplitColumnByDelimiterWithTypeCoercion",
+     "gear": true
+    }
+   ],
+   "T_Text": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Uppercased Text",
+     "kind": "ConvertWithTypeCoercion",
+     "gear": false
+    },
+    {
+     "name": "Inserted Year",
+     "kind": "AddColumn",
+     "gear": true
+    },
+    {
+     "name": "Calculated Start of Month",
+     "kind": "ConvertWithTypeCoercion",
+     "gear": false
+    }
+   ],
+   "T_Unpivot": [
+    {
+     "name": "Source",
+     "kind": "Unknown",
+     "gear": false
+    },
+    {
+     "name": "Removed Other Columns",
+     "kind": "SelectColumns",
+     "gear": true
+    },
+    {
+     "name": "Unpivoted Other Columns",
+     "kind": "UnpivotOtherColumns",
+     "gear": false
+    }
+   ]
+  },
+  "errors": 0,
+  "rows_equal_bicraft_preview": {
+   "pbip_after_refresh": true,
+   "pbix_stored": true
+  }
+ },
+ "saved": {
+  "group_order": {
+   "Sources": "0",
+   "Shaped": "1",
+   "Shaped\\More": "0"
+  },
+  "query_order_bicraft": [
+   "Sales",
+   "Items",
+   "T_Group",
+   "T_Split",
+   "T_Merge",
+   "T_Pivot",
+   "T_Cond",
+   "T_Unpivot",
+   "T_MergeCols",
+   "T_Index",
+   "T_Text",
+   "T_Filter",
+   "T_Replace",
+   "T_Custom",
+   "T_Rows",
+   "T_Append",
+   "T_Round",
+   "T_Date",
+   "BigSales",
+   "Threshold",
+   "fnBig",
+   "Helper"
+  ],
+  "move_up": "T_Cond",
+  "query_order_desktop": [
+   "Sales",
+   "Items",
+   "T_Group",
+   "T_Split",
+   "T_Merge",
+   "T_Cond",
+   "T_Pivot",
+   "T_Unpivot",
+   "T_MergeCols",
+   "T_Index",
+   "T_Text",
+   "T_Filter",
+   "T_Replace",
+   "T_Custom",
+   "T_Rows",
+   "T_Append",
+   "T_Round",
+   "T_Date",
+   "BigSales",
+   "Threshold",
+   "fnBig",
+   "Helper"
+  ],
+  "exclude_from_model_refresh": [
+   "T_Cond",
+   "T_Split",
+   "T_Index"
+  ],
+  "table_description": {
+   "T_Cond": "Query described in Desktop"
+  },
+  "step_description": {
+   "query": "T_Group",
+   "step": "Grouped Rows",
+   "typed": "Desktop step note\nSecond desktop line",
+   "m": "let\n    Source = Sales,\n    // Desktop step note\n    // Second desktop line\n    #\"Grouped Rows\" = Table.Group(Source, {\"Region\"}, {{\"Total\", each List.Sum([Qty]), type nullable number}, {\"Rows\", each Table.RowCount(_), Int64.Type}})\nin\n    #\"Grouped Rows\""
+  },
+  "navigation_step_annotation": [
+   "T_Cond",
+   "T_Split",
+   "T_Group",
+   "BigSales",
+   "fnDesk"
+  ]
+ },
+ "create_function": {
+  "of": "BigSales",
+  "name": "fnDesk",
+  "dialog_parameters": [
+   "Threshold"
+  ],
+  "of_m": "let\n    Source = Sales,\n    Big = Table.SelectRows(Source, each [Qty] > Threshold)\nin\n    Big",
+  "parameters": {
+   "Threshold": "2 meta [IsParameterQuery=true, Type=\"Number\", IsParameterQueryRequired=true]"
+  },
+  "function_m": "let\n    Source = (Threshold as number) => let\n    Source = Sales,\n    Big = Table.SelectRows(Source, each [Qty] > Threshold)\nin\n    Big\nin\n    Source",
+  "m_attributes": "[ FunctionQueryBinding = \"{\"\"exemplarFormulaName\"\":\"\"BigSales\"\"}\" ]",
+  "group": "fnDesk",
+  "group_order": "3",
+  "grouped": [
+   "BigSales",
+   "Threshold",
+   "fnDesk"
+  ],
+  "query_order_appended": "fnDesk",
+  "annotations": {
+   "PBI_ResultType": "Function",
+   "PBI_NavigationStepName": "Navigation"
+  },
+  "after_sample_edit": {
+   "deleted_step": "Big",
+   "of_m": "let\n    Source = Sales\nin\n    Source",
+   "function_m": "let\n    Source = () => let\n    Source = Sales\n    in\n        Source\nin\n    Source"
+  }
+ },
+ "clipboard": "not observed: the session could not open the clipboard (Desktop answered Copy with its copy-failed dialog)"
+}

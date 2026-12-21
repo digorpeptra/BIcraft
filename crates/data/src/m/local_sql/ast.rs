@@ -194,6 +194,94 @@ pub enum Expr {
     },
     /// `EXISTS (query)`.
     Exists(std::rc::Rc<Query>),
+    /// DuckDB's `INTERVAL amount unit` (the amount a number, a string or `(expression)`), or
+    /// `INTERVAL 'text'` without a unit.
+    Interval {
+        amount: Box<Expr>,
+        unit: Option<IntervalUnit>,
+    },
+}
+
+/// The unit of a DuckDB `INTERVAL amount unit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntervalUnit {
+    Millennium,
+    Century,
+    Decade,
+    Year,
+    Quarter,
+    Month,
+    Week,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    Millisecond,
+    Microsecond,
+}
+
+impl IntervalUnit {
+    /// The unit a word names, singular or plural, in any case, as DuckDB v1.5.6 accepts it.
+    pub fn from_word(w: &str) -> Option<IntervalUnit> {
+        use IntervalUnit::*;
+        Some(match w.to_ascii_lowercase().as_str() {
+            "millennium" | "millennia" => Millennium,
+            "century" | "centuries" => Century,
+            "decade" | "decades" => Decade,
+            "year" | "years" => Year,
+            "quarter" | "quarters" => Quarter,
+            "month" | "months" => Month,
+            "week" | "weeks" => Week,
+            "day" | "days" => Day,
+            "hour" | "hours" => Hour,
+            "minute" | "minutes" => Minute,
+            "second" | "seconds" => Second,
+            "millisecond" | "milliseconds" => Millisecond,
+            "microsecond" | "microseconds" => Microsecond,
+            _ => return None,
+        })
+    }
+
+    /// The months, days and microseconds one unit is.
+    pub fn span(self) -> [i64; 3] {
+        use IntervalUnit::*;
+        match self {
+            Millennium => [12_000, 0, 0],
+            Century => [1_200, 0, 0],
+            Decade => [120, 0, 0],
+            Year => [12, 0, 0],
+            Quarter => [3, 0, 0],
+            Month => [1, 0, 0],
+            Week => [0, 7, 0],
+            Day => [0, 1, 0],
+            Hour => [0, 0, 3_600_000_000],
+            Minute => [0, 0, 60_000_000],
+            Second => [0, 0, 1_000_000],
+            Millisecond => [0, 0, 1_000],
+            Microsecond => [0, 0, 1],
+        }
+    }
+
+    /// The function DuckDB turns `INTERVAL amount unit` into, and the type it casts the amount
+    /// to (truncated first, but for seconds and milliseconds).
+    pub fn duck_function(self) -> (&'static str, &'static str) {
+        use IntervalUnit::*;
+        match self {
+            Millennium => ("to_millennia", "INTEGER"),
+            Century => ("to_centuries", "INTEGER"),
+            Decade => ("to_decades", "INTEGER"),
+            Year => ("to_years", "INTEGER"),
+            Quarter => ("to_quarters", "INTEGER"),
+            Month => ("to_months", "INTEGER"),
+            Week => ("to_weeks", "INTEGER"),
+            Day => ("to_days", "INTEGER"),
+            Hour => ("to_hours", "BIGINT"),
+            Minute => ("to_minutes", "BIGINT"),
+            Second => ("to_seconds", "DOUBLE"),
+            Millisecond => ("to_milliseconds", "DOUBLE"),
+            Microsecond => ("to_microseconds", "BIGINT"),
+        }
+    }
 }
 
 /// `OVER (…)` of a window function.

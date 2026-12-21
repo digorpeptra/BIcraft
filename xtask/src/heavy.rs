@@ -3,7 +3,9 @@
 //! - [`HEAVY`]: tests left out of `cargo xtask ci` because they are big-volume variants of a
 //!   behaviour a gate test already covers at a smaller size;
 //! - [`LONG_RUNS`]: gate tests whose loops (fuzz inputs, random cases) take a size from the
-//!   environment, run again with many more iterations.
+//!   environment, run again with many more iterations;
+//! - then the desktop app's screenshot tests (`--features gpu-tests`) when wgpu finds an adapter
+//!   (`crate::ci`, `gpu_shots`).
 //!
 //! docs/ci.md lists both; a unit test below checks that the lists and the doc agree. A test goes
 //! into [`HEAVY`] only when the gate keeps failing on any regression it would catch.

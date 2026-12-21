@@ -124,6 +124,12 @@ impl Interactions {
         self.spotlight.as_ref().map(|(p, v)| (p.as_str(), v.as_str()))
     }
 
+    /// The visual whose data points are selected on page `page` (selected on the canvas, as
+    /// Desktop's bookmarks name it in `targetVisualNames`).
+    pub(crate) fn selected_visual(&self, page: &str) -> Option<String> {
+        self.selections.get(page).map(|s| s.visual.clone())
+    }
+
     /// The reader's sort of a visual.
     pub(crate) fn reader_sort(&self, page: &str, visual: &str) -> Option<&[(FieldRef, bool)]> {
         self.sorts

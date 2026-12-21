@@ -47,6 +47,7 @@ other.
 | `dax_query` | dax | `parse_query`, `validate_query` with and without a model | text (lossy UTF-8) |
 | `mcp_handle` | mcp | `handle` on a fresh `Server`, one JSON-RPC message per line (≤ 64); every reply must be JSON | lines |
 | `http_request` | mcp | `bicraft_http::parse_head` with the server's head limits and unique headers, then on a parsed head: the route (`/w/<id>/…`, viewer, files), the files path decoding and normalization, the login cookie, `Accept`, the MCP header checks, `authenticate` (API token, trusted header from a trusted and an untrusted peer, HS256 JWT) and the ACL | a request head (bytes) |
+| `lsp_session` | lsp | `serve` over the bytes as a stream: `read_message` (headers, `Content-Length`, bodies), then each body through the server: lifecycle, document sync (whole and ranged changes), diagnostics, completion, hover, signature help, definition and formatting of DAX, M and TMDL documents (`untitled:` URIs in the seeds) | a framed message stream |
 | `zip_extract` | engine | `bicraft_opc::for_each_zip_entry` under small caps (1000 entries, 4 MiB per entry, 8 MiB in all), every entry read to its end; every name must be plain and relative and the workspace sandbox must keep it inside the root | ZIP bytes |
 | `tds_tokens` | sqlserver | `Tokens::next_token` until the end or an error (rows decoded against their `COLMETADATA`) | a TDS token stream |
 | `pg_messages` | postgres | `proto::read_message` and `Backend::parse` over the stream, each `DataRow` value decoded by `types::decode` in text and binary form against the last row description, SASL continue messages through a SCRAM exchange | a PostgreSQL backend message stream |
@@ -120,6 +121,7 @@ takes longer than **3 s** in a debug build (`-slow.bin`), or makes no progress f
 | layout | layout_read | 10 000 | 6–8 s |
 | dax | dax_expression, dax_query | 40 000 + 30 000 | 1.7 s |
 | mcp | mcp_handle (+ filter check), http_request | 2 000 + 20 000 | 4–9 s (http_request: not timed on Windows) |
+| lsp | lsp_session | 2 000 | 12 s (debug build, other builds loading the machine, 2026-12-21) |
 | pbix | pbix_package, pbix_parts, pbiviz_read | 3 000 + 3 000 + 3 000 | 3 s (pbiviz_read: 0.05 s) |
 | engine | import_readers, zip_extract | 3 000 + 3 000 | 0.3 s (zip_extract: not timed on Windows) |
 | sqlserver | tds_tokens, fabric_answers (smoke only: the Fabric REST API's listing pages, workspaces, items and error bodies, 2026-12-15), synapse_answers (smoke only: Azure Resource Manager's listing pages, subscriptions, Synapse workspaces, SQL pools and error bodies, 2026-12-17) | 20 000 + 20 000 + 20 000 | 0.1 s + not timed |

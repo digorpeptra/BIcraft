@@ -1041,11 +1041,11 @@ pub fn is_view_export(action: &Value) -> bool {
 
 /// The command and parameters of a viewer page's export (docs/view-snapshot.md, "Exports"):
 /// `{action: "export_data", page?, visual, kind?, format?: "csv"|"xlsx"}` is
-/// `visual.export_data`, `{action: "export_pdf", page?, pages?, hidden?, pdf_a?, high_contrast?}`
+/// `visual.export_data`, `{action: "export_pdf", page?, pages?, hidden?, pdf_a?, high_contrast?, scroll?}`
 /// is `report.export_pdf` of the page given (or the active one) for `pages` `"current"` or none,
 /// of every page that is not hidden for `"all"`, of a 1-based range (`"1-3, 5"`) or of a list of
 /// page names, with the options of the browser app's Export to PDF; `{action: "print", …}` is the
-/// same PDF, which the browser prints. `{action: "export_png", page, high_contrast?}` is
+/// same PDF, which the browser prints. `{action: "export_png", page, high_contrast?, scroll?}` is
 /// `report.render` of that page; `{action: "document", format?: "markdown"|"html"|"xlsx",
 /// include_usage?, include_hidden?, m_source?}` is `model.document` as one file;
 /// `{action: "convert", format?: "pbix"|"pbit"|"pbip-tmdl"|"pbip-tmsl"}` is [`VIEW_CONVERT`] of
@@ -1083,6 +1083,10 @@ pub fn view_export_request(a: &Value) -> Result<(&'static str, Value), String> {
                 None | Some(Value::Null) => {}
                 Some(Value::Bool(b)) => p["high_contrast"] = json!(b),
                 Some(_) => return Err("`high_contrast` must be true or false".into()),
+            }
+            // the viewer's scroll positions, checked by report.render
+            if let Some(sc) = a.get("scroll").filter(|v| !v.is_null()) {
+                p["scroll"] = sc.clone();
             }
             Ok(("report.render", p))
         }
@@ -1164,6 +1168,10 @@ pub fn view_export_request(a: &Value) -> Result<(&'static str, Value), String> {
                     Some(Value::Bool(b)) => p[k] = json!(b),
                     Some(_) => return Err(format!("`{k}` must be true or false")),
                 }
+            }
+            // the viewer's scroll positions, checked by report.export_pdf
+            if let Some(sc) = a.get("scroll").filter(|v| !v.is_null()) {
+                p["scroll"] = sc.clone();
             }
             Ok(("report.export_pdf", p))
         }

@@ -32,7 +32,11 @@ fn data_view_grid_and_banner_screenshots() {
         ("fr-FR", "fr", false),
         ("en-US", "dark", true),
     ] {
-        let model = if lang == "fr-FR" { "Modèle" } else { "Model" };
+        let model = if lang == "fr-FR" {
+            "Modélisation"
+        } else {
+            "Modeling"
+        };
         let mut h = open(&path, lang, dark, model);
         h.state_mut().show_tab(View::Data);
         wait(&mut h, "the first rows", |a| a.cmd.data.row_count.is_some());

@@ -247,7 +247,7 @@ impl<'a> Names<'a> {
 
 /// The candidate nearest `word`: by edit distance ([`bicraft_visuals::suggest`]), else one that
 /// starts or ends with it, or that it starts or ends with (`Category` → `Category Name`).
-fn near<'b>(word: &str, candidates: impl Iterator<Item = &'b str> + Clone) -> Option<&'b str> {
+pub(crate) fn near<'b>(word: &str, candidates: impl Iterator<Item = &'b str> + Clone) -> Option<&'b str> {
     if let Some(c) = bicraft_visuals::suggest(word, candidates.clone()) {
         return Some(c);
     }
@@ -554,7 +554,7 @@ fn missing_refs(m: &SemanticModel, r: &Report, out: &mut Vec<Value>) {
 }
 
 /// A visual's location (page display name and name, visual, type).
-fn visual_loc(page: &bicraft_report::Page, v: &Visual) -> Map<String, Value> {
+pub(crate) fn visual_loc(page: &bicraft_report::Page, v: &Visual) -> Map<String, Value> {
     let mut loc = Map::new();
     let display = if page.display_name.is_empty() {
         &page.name

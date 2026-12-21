@@ -1724,7 +1724,9 @@ fn export(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
                                     "Draws the page as you see it and downloads the PNG",
                                     "Dessine la page telle que vous la voyez et télécharge le PNG",
                                 )) {
-                                    app.export_view("report.render", actions::view_export_png(&name), Task::Render.id());
+                                    let mut a = actions::view_export_png(&name);
+                                    actions::put_scroll(&mut a, &app.scroll);
+                                    app.export_view("report.render", a, Task::Render.id());
                                 }
                             } else {
                                 let safe: String = label
@@ -1735,7 +1737,9 @@ fn export(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
                                 let def = format!("{}.png", if safe.trim().is_empty() { "page" } else { safe.trim() });
                                 if let Some(to) = target(app, bs, ui, &def, &["png"]) {
                                     let then = exported(app, Task::Render, &to);
-                                    app.run(actions::report_render(&name, &to), then);
+                                    let mut c = actions::report_render(&name, &to);
+                                    actions::put_scroll(&mut c.params, &app.scroll);
+                                    app.run(c, then);
                                 }
                             }
                         }
@@ -2014,7 +2018,8 @@ fn export_pdf(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
         )
         .clicked()
         {
-            let action = actions::view_export_pdf(pages, bs.pdf_hidden, bs.pdf_archive, contrast);
+            let mut action = actions::view_export_pdf(pages, bs.pdf_hidden, bs.pdf_archive, contrast);
+            actions::put_scroll(&mut action, &app.scroll);
             app.export_view("report.export_pdf", action, Task::Pdf.id());
         }
         return;
@@ -2022,10 +2027,9 @@ fn export_pdf(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
     let ext = "pdf";
     if let Some(to) = target(app, bs, ui, &default_name(path, ext, ""), &[ext]) {
         let then = exported(app, Task::Pdf, &to);
-        app.run(
-            actions::report_export_pdf(&to, pages, bs.pdf_hidden, bs.pdf_archive, contrast),
-            then,
-        );
+        let mut c = actions::report_export_pdf(&to, pages, bs.pdf_hidden, bs.pdf_archive, contrast);
+        actions::put_scroll(&mut c.params, &app.scroll);
+        app.run(c, then);
     }
 }
 
@@ -2057,17 +2061,19 @@ fn print(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
     if widgets::primary(ui, l.t("Print…", "Imprimer…"), true, "").clicked() {
         if app.shell.view_exports {
             // the server exports this view's PDF; the browser prints it
-            let action = actions::view_print(pages, bs.pdf_hidden);
+            let mut action = actions::view_print(pages, bs.pdf_hidden);
+            actions::put_scroll(&mut action, &app.scroll);
             app.export_view("report.export_pdf", action, Task::Print.id());
         } else if browser {
             let to = default_name(path, "pdf", "-print");
             let then = Then::Print(Task::Print.id(), to.clone());
-            app.run(actions::report_print(pages, bs.pdf_hidden, Some(&to)), then);
+            let mut c = actions::report_print(pages, bs.pdf_hidden, Some(&to));
+            actions::put_scroll(&mut c.params, &app.scroll);
+            app.run(c, then);
         } else {
-            app.run(
-                actions::report_print(pages, bs.pdf_hidden, None),
-                Then::Output(Task::Print.id()),
-            );
+            let mut c = actions::report_print(pages, bs.pdf_hidden, None);
+            actions::put_scroll(&mut c.params, &app.scroll);
+            app.run(c, Then::Output(Task::Print.id()));
         }
     }
 }

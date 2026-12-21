@@ -681,6 +681,11 @@ impl Engine<'_, '_> {
                     p.blank &= m.get(n).copied().unwrap_or(false);
                     p.masks.push(m);
                 }
+                FKind::Link(l) => {
+                    if let Some(m) = self.link_rows(fc, t, l, n)? {
+                        p.masks.push(Arc::new(m));
+                    }
+                }
             }
         }
         let mut visited = vec![false; self.tabs.len()];
@@ -1367,11 +1372,11 @@ impl Engine<'_, '_> {
         env: &Env,
         deps: &[ColId],
     ) -> Result<Vec<BodyPart>, Fail> {
-        let mut direct = Vec::new();
-        let mut related = Vec::new();
+        let mut reads = (Vec::new(), Vec::new());
         if fc.rels.is_empty() {
-            self.body_reads(body, t, env, &mut direct, &mut related, 0)?;
+            self.body_reads(fc, body, t, env, &mut reads, 0)?;
         }
+        let (direct, related) = reads;
         let mut out = Vec::with_capacity(deps.len());
         for c in deps {
             let targets: Vec<ColId> = related
@@ -1406,14 +1411,14 @@ impl Engine<'_, '_> {
     }
 
     /// The columns of `t` an expression reads directly, and the (foreign key, column) of each
-    /// `RELATED` it reads (for [`Engine::body_parts`]).
+    /// `RELATED` it reads, in `reads` (for [`Engine::body_parts`]).
     fn body_reads(
         &mut self,
+        fc: &FCtx,
         e: &Expr,
         t: TabId,
         env: &Env,
-        direct: &mut Vec<ColId>,
-        related: &mut Vec<(ColId, ColId)>,
+        reads: &mut (Vec<ColId>, Vec<(ColId, ColId)>),
         depth: usize,
     ) -> Result<(), Fail> {
         if depth > 64 {
@@ -1423,7 +1428,7 @@ impl Engine<'_, '_> {
         match e {
             Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("RELATED") => {
                 let mut fk = Vec::new();
-                if self.row_deps(e, t, env, &mut fk, 0)?
+                if self.row_deps(fc, e, t, env, &mut fk, 0)?
                     && let (
                         [fk],
                         [
@@ -1436,23 +1441,23 @@ impl Engine<'_, '_> {
                     ) = (fk.as_slice(), args.as_slice())
                     && let Some(g) = self.col_id(tn, name)
                 {
-                    related.push((*fk, g));
+                    reads.1.push((*fk, g));
                 }
             }
             Expr::Column { .. } => {
                 let mut cols = Vec::new();
-                if self.row_deps(e, t, env, &mut cols, 0)? {
-                    direct.extend(cols);
+                if self.row_deps(fc, e, t, env, &mut cols, 0)? {
+                    reads.0.extend(cols);
                 }
             }
-            Expr::Unary { operand, .. } => self.body_reads(operand, t, env, direct, related, d)?,
+            Expr::Unary { operand, .. } => self.body_reads(fc, operand, t, env, reads, d)?,
             Expr::Binary { lhs, rhs, .. } => {
-                self.body_reads(lhs, t, env, direct, related, d)?;
-                self.body_reads(rhs, t, env, direct, related, d)?;
+                self.body_reads(fc, lhs, t, env, reads, d)?;
+                self.body_reads(fc, rhs, t, env, reads, d)?;
             }
             Expr::Call { args, .. } => {
                 for a in args.iter().flatten() {
-                    self.body_reads(a, t, env, direct, related, d)?;
+                    self.body_reads(fc, a, t, env, reads, d)?;
                 }
             }
             _ => {}
@@ -1574,6 +1579,14 @@ impl Engine<'_, '_> {
             FKind::Rows(m) => {
                 2u8.hash(&mut h);
                 Some(m)
+            }
+            FKind::Link(l) => {
+                3u8.hash(&mut h);
+                l.to.hash(&mut h);
+                l.hops.hash(&mut h);
+                l.rows.hash(&mut h);
+                l.cols.hash(&mut h);
+                None
             }
         };
         if let Some(b) = bits {
@@ -3002,6 +3015,7 @@ impl Engine<'_, '_> {
     /// something else (a measure, an aggregation, a table…).
     pub(super) fn row_deps(
         &mut self,
+        fc: &FCtx,
         e: &Expr,
         t: TabId,
         env: &Env,
@@ -3052,11 +3066,11 @@ impl Engine<'_, '_> {
                     _ => false,
                 }
             }
-            Expr::Unary { operand, .. } => self.row_deps(operand, t, env, out, d)?,
+            Expr::Unary { operand, .. } => self.row_deps(fc, operand, t, env, out, d)?,
             Expr::Binary { op, lhs, rhs, .. } => {
                 !op.eq_ignore_ascii_case("IN")
-                    && self.row_deps(lhs, t, env, out, d)?
-                    && self.row_deps(rhs, t, env, out, d)?
+                    && self.row_deps(fc, lhs, t, env, out, d)?
+                    && self.row_deps(fc, rhs, t, env, out, d)?
             }
             Expr::Call { name, args, .. } => {
                 let up = name.to_ascii_uppercase();
@@ -3076,7 +3090,7 @@ impl Engine<'_, '_> {
                         return Ok(false);
                     };
                     // the first hop of the many-to-one path from `t` to the column's table
-                    let path = self.expanded(t);
+                    let path = self.expanded_in(fc, t);
                     let Some(mut at) = path.iter().position(|(x, _)| *x == target) else {
                         return Ok(false);
                     };
@@ -3129,7 +3143,7 @@ impl Engine<'_, '_> {
                     return Ok(false);
                 }
                 for a in args.iter().flatten() {
-                    if !self.row_deps(a, t, env, out, d)? {
+                    if !self.row_deps(fc, a, t, env, out, d)? {
                         return Ok(false);
                     }
                 }
@@ -3161,7 +3175,7 @@ impl Engine<'_, '_> {
             return Ok(None);
         }
         let mut deps = Vec::new();
-        if !self.row_deps(body, *table, s.env, &mut deps, 0)? {
+        if !self.row_deps(s.fc, body, *table, s.env, &mut deps, 0)? {
             return Ok(None);
         }
         let n = self.rows(*table)?;
@@ -3677,12 +3691,12 @@ impl Engine<'_, '_> {
             return Ok(None);
         };
         let mut body_deps = Vec::new();
-        if !self.row_deps(body, t, s.env, &mut body_deps, 0)? {
+        if !self.row_deps(s.fc, body, t, s.env, &mut body_deps, 0)? {
             return Ok(None);
         }
         let mut pred_deps = Vec::new();
         if let Some(p) = pred
-            && (!self.row_deps(p, t, s.env, &mut pred_deps, 0)? || pred_deps.len() > 1)
+            && (!self.row_deps(s.fc, p, t, s.env, &mut pred_deps, 0)? || pred_deps.len() > 1)
         {
             return Ok(None);
         }
@@ -4067,7 +4081,7 @@ impl Engine<'_, '_> {
             return Ok(None);
         };
         let mut deps = Vec::new();
-        if !self.row_deps(cond, t, s.env, &mut deps, 0)? || deps.is_empty() {
+        if !self.row_deps(s.fc, cond, t, s.env, &mut deps, 0)? || deps.is_empty() {
             return Ok(None);
         }
         let da = self.col(a)?;
@@ -4250,7 +4264,7 @@ impl Engine<'_, '_> {
             return Ok(None);
         }
         let mut deps = Vec::new();
-        if !self.row_deps(pred, *table, s.env, &mut deps, 0)? {
+        if !self.row_deps(s.fc, pred, *table, s.env, &mut deps, 0)? {
             return Ok(None);
         }
         let n = self.rows(*table)?;
@@ -4346,7 +4360,7 @@ impl Engine<'_, '_> {
             return Ok(None);
         }
         let mut deps = Vec::new();
-        if !self.row_deps(body, *table, s.env, &mut deps, 0)? {
+        if !self.row_deps(s.fc, body, *table, s.env, &mut deps, 0)? {
             return Ok(None);
         }
         let n = self.rows(*table)?;

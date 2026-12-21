@@ -105,10 +105,10 @@ fn view_as_screenshots() {
     let shots = bicraft_env::var_os("BICRAFT_DESKTOP_SHOTS").map(PathBuf::from);
     let dir = Temp::new("view-as-shots");
     let path = rls_shop(dir.path());
-    for (lang, suffix, dark, model, button) in [
-        ("en-US", "en", false, "Model", "View as"),
-        ("fr-FR", "fr", false, "Modèle", "Afficher en tant que"),
-        ("en-US", "dark", true, "Model", "View as"),
+    for (lang, suffix, dark, modeling, button) in [
+        ("en-US", "en", false, "Modeling", "View as"),
+        ("fr-FR", "fr", false, "Modélisation", "Afficher en tant que"),
+        ("en-US", "dark", true, "Modeling", "View as"),
     ] {
         let mut app = crate::app(lang, None).with_sync_render();
         app.prefs.panes.data = false;
@@ -129,21 +129,29 @@ fn view_as_screenshots() {
             h.state_mut().set_theme(bicraft_ui::theme::Brightness::Dark);
         }
         wait(&mut h, "the first snapshot", ready);
-        // the Model ribbon tab (the tab row's, not the view switcher's)
+        // the Modeling ribbon tab (the tab row's), then the Model view from the view rail, which
+        // keeps it (a second click on the tab would collapse the ribbon)
         let tab = h
-            .get_all_by_label(model)
+            .get_all_by_label(modeling)
             .map(|n| n.rect())
             .min_by(|a, b| a.center().y.total_cmp(&b.center().y))
             .unwrap();
         super::click(&mut h, tab.center(), false);
+        h.step();
+        h.get_by_label(bicraft_ui::view_rail::name(Tab::Model, h.state().lang))
+            .click();
         h.step();
         let steps = |h: &mut Harness<'_, App>| {
             for _ in 0..4 {
                 h.step();
             }
         };
+        // the ribbon scrolls sideways when its groups are wider than the window (View as is last)
+        h.get_by_label(button).scroll_to_me();
+        steps(&mut h);
         h.get_by_label(button).click();
         steps(&mut h);
+        assert!(h.state().cmd.view_as.is_some(), "the dialog did not open");
         h.get_by_label("East").click();
         steps(&mut h);
         let fr = lang == "fr-FR";

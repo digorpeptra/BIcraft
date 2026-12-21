@@ -2210,16 +2210,25 @@ fn merge_axes(f: &Fmt, l: (f64, f64), r: (f64, f64)) -> bool {
     union.is_finite() && union > 0.0 && overlap >= union * 0.1
 }
 
+/// Most categories a line or area chart lays out at once over a categorical axis: those in
+/// view, the rest reached by its scroll bar (#35). Over a continuous axis it lays out every
+/// category it reads.
+const LINE_CATEGORIES: usize = 400;
+
+/// A line, area or combo chart's categories × series. It reads up to
+/// [`MAX_SCROLLED_CATEGORIES`] categories, which it scrolls over a categorical axis and lays out
+/// whole over a continuous one; a window of points reduced over a continuous axis
+/// (`data.categories.sampled`, `bicraft_render::continuous_keep`) up to
+/// [`crate::sampling::MAX_POINTS`], the whole axis' range.
+fn line_data(ds: &Dataset, f: &Fmt, ctx: &Ctx<'_>) -> ChartData {
+    let mut cd = chart_data(ds, ctx, Some(f), false, MAX_SCROLLED_CATEGORIES);
+    crate::timeaxis::clip_to_range(&mut cd, &ds.cols, f);
+    cd
+}
+
 pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: LineOpts) {
     use crate::axes::{self, Bands, Label, LabelPos, line_h};
-    let mut cd = chart_data(
-        ds,
-        ctx,
-        Some(f),
-        false,
-        if o.combo { MAX_SCROLLED_CATEGORIES } else { 400 },
-    );
-    crate::timeaxis::clip_to_range(&mut cd, &ds.cols, f);
+    let mut cd = line_data(ds, f, ctx);
     let n = cd.cats.len();
     if cd.series.is_empty() || n == 0 {
         return blank_visual(cv, ctx, b, ICON_LINE);
@@ -2257,6 +2266,23 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
             && let Some(c) = is_col.get_mut(last)
         {
             *c = false;
+        }
+    }
+    // A combo highlighted by another visual draws its lines through the highlighted values only,
+    // on an axis of those values, passing over the blank ones; the full lines are not drawn
+    // (Power BI Desktop 2.161.851.0, 2026-12-18, docs/render.md "Highlights in ribbon charts,
+    // combo lines and pies").
+    let mut joined = vec![false; cd.series.len()];
+    if o.combo {
+        for (j, se) in cd.series.iter_mut().enumerate() {
+            if is_col.get(j) == Some(&false)
+                && let Some(h) = se.hvals.take()
+            {
+                se.vals = h;
+                if let Some(x) = joined.get_mut(j) {
+                    *x = true;
+                }
+            }
         }
     }
     // stacked areas: each series between the running totals (100 %: shares)
@@ -2428,7 +2454,7 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
     let pctf = pct_fmt(ctx);
     let left_ticks =
         |len: f32| -> Ticks { axes::scale(l0, h0, len, true, vpx, if o.pct { None } else { Some(&f.y) }) };
-    let right_ticks = |len: f32| -> Ticks { axes::scale(r0, r1, len, true, rpx, Some(&f.y2)) };
+    let right_ticks = |len: f32| -> Ticks { axes::secondary(r0, r1, len, rpx, Some(&f.y2)) };
     let left_labels = |tk: &Ticks| -> Vec<String> {
         let tf: Box<dyn Fn(f64) -> String> = if o.pct {
             Box::new(pct_fmt(ctx))
@@ -2540,10 +2566,12 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
             } else {
                 0.0
             } - if end_left { 0.0 } else { end_w };
-        // the categories from the reader's first one (#35)
+        // the categories from the reader's first one (#35); lines and areas fit theirs up to
+        // `LINE_CATEGORIES`
         bands = match &ta {
             Some(_) if cont => Bands::new(n, 1.0, ip, 0.0),
             Some(ta) => Bands::time(ta, r - l, ip),
+            None if col_s.is_empty() => Bands::at_most(n, r - l, ip, LINE_CATEGORIES, fluent2_bars(ctx)),
             None => Bands::laid(n, r - l, ip, minw, fluent2_bars(ctx)),
         }
         .scroll_to(ctx.scrolled_to());
@@ -2773,9 +2801,11 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
             };
             let mut segs: Vec<Vec<(f32, f32, usize)>> = Vec::new();
             let mut cur = Vec::new();
+            let join = joined.get(*j).copied().unwrap_or(false);
             for &i in &order {
                 match se.vals.get(i).copied().flatten() {
                     Some(x) => cur.push((xi(i), y(x), i)),
+                    None if join => {}
                     None => {
                         if !cur.is_empty() {
                             segs.push(std::mem::take(&mut cur));
@@ -3065,6 +3095,127 @@ const WATERFALL_OTHER: Rgb = Rgb(0xFD, 0xCF, 0xB4);
 /// One step of a breakdown: its item's name, its change and whether it is the "Other" step.
 type BreakdownStep = (String, f64, bool);
 
+/// Each breakdown item's value per category: by the item's index (the items in order of first
+/// appearance, at most [`MAX_BREAKDOWN_ITEMS`]), and the value of the items past the cap.
+type ItemSums = (std::collections::HashMap<usize, f64>, f64);
+
+/// The breakdown's items (their values, in order of first appearance) and their sums per
+/// category: rows `rows`, each category's index from its value in column `ci` by `cat`, item in
+/// column `bi`, value in column `vi`; `n` categories.
+fn item_sums<'a>(
+    rows: impl Iterator<Item = &'a Vec<Value>>,
+    cat: impl Fn(&Value) -> Option<usize>,
+    (ci, bi, vi): (usize, usize, usize),
+    n: usize,
+) -> (Vec<Value>, Vec<ItemSums>) {
+    let mut keys: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut items: Vec<Value> = Vec::new();
+    let mut per: Vec<ItemSums> = vec![(std::collections::HashMap::new(), 0.0); n];
+    for r in rows {
+        let Some(i) = r.get(ci).and_then(&cat) else {
+            continue;
+        };
+        let Some(x) = r.get(vi).and_then(fin).map(|x| x.clamp(-1e15, 1e15)) else {
+            continue;
+        };
+        let Some((sums, over)) = per.get_mut(i) else {
+            continue;
+        };
+        let item = r.get(bi).cloned().unwrap_or(Value::Null);
+        let k = key_of(&item);
+        let at = match keys.get(&k) {
+            Some(at) => *at,
+            None if items.len() < MAX_BREAKDOWN_ITEMS => {
+                keys.insert(k, items.len());
+                items.push(item);
+                items.len() - 1
+            }
+            None => {
+                *over += x;
+                continue;
+            }
+        };
+        *sums.entry(at).or_insert(0.0) += x;
+    }
+    (items, per)
+}
+
+/// The changes from category `was` to category `now` of each of `n` items (by index), largest
+/// first by size, items without a change left out; the change of the items past the cap; and
+/// whether the `max` largest leave an "Other" step.
+fn item_changes(was: &ItemSums, now: &ItemSums, n: usize, max: usize) -> (Vec<(usize, f64)>, f64, bool) {
+    let v = |m: &std::collections::HashMap<usize, f64>, k: usize| m.get(&k).copied().unwrap_or(0.0);
+    // only the items of either category change, taken in their order
+    let mut held: Vec<usize> = was
+        .0
+        .keys()
+        .chain(now.0.keys())
+        .copied()
+        .filter(|k| *k < n)
+        .collect();
+    held.sort_unstable();
+    held.dedup();
+    let mut changes: Vec<(usize, f64)> = held
+        .into_iter()
+        .map(|k| (k, v(&now.0, k) - v(&was.0, k)))
+        .filter(|e| e.1 != 0.0)
+        .collect();
+    changes.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+    let over = now.1 - was.1;
+    let many = changes.len() > max || over != 0.0;
+    (changes, over, many)
+}
+
+/// The breakdown's largest items a waterfall steps by (`waterfall.max_breakdowns`, the format's
+/// `waterfall` object): 5 by default, 1 to [`MAX_BREAKDOWN_ITEMS`].
+fn max_breakdowns(waterfall: &Value) -> usize {
+    fin(crate::data::get(waterfall, "max_breakdowns")).map_or(WATERFALL_BREAKDOWNS, |m| {
+        m.clamp(1.0, MAX_BREAKDOWN_ITEMS as f64) as usize
+    })
+}
+
+/// The steps each category of a waterfall takes, as [`waterfall_chart`] draws them with a
+/// breakdown: its items' changes from the previous category (the largest `max_breakdowns`, and an
+/// "Other" step for the rest) and its own column; the categories in order of first appearance in
+/// `data` (a visual's `data`: its `Category`, `Breakdown` and first value column), `waterfall`
+/// the visual's `format.waterfall`. `None` without those columns. `visual.rows` cuts a
+/// waterfall's windows of steps with it (#35).
+pub fn waterfall_steps(data: &Value, waterfall: &Value) -> Option<Vec<usize>> {
+    let cols = crate::data::arr(crate::data::get(data, "columns"));
+    let role = |c: &Value| crate::data::role_class(crate::data::sk(c, "role"));
+    let ci = cols.iter().position(|c| role(c) == crate::data::Rc::Cat)?;
+    let bi = cols
+        .iter()
+        .position(|c| crate::data::sk(c, "role").eq_ignore_ascii_case("breakdown"))?;
+    let vi = cols.iter().position(|c| role(c) == crate::data::Rc::Val)?;
+    let rows: Vec<&Vec<Value>> = crate::data::arr(crate::data::get(data, "rows"))
+        .iter()
+        .filter_map(Value::as_array)
+        .collect();
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for r in &rows {
+        let k = key_of(r.get(ci).unwrap_or(&Value::Null));
+        let n = at.len();
+        at.entry(k).or_insert(n);
+    }
+    let n = at.len();
+    let (items, per) = item_sums(
+        rows.iter().copied(),
+        |x| at.get(&key_of(x)).copied(),
+        (ci, bi, vi),
+        n,
+    );
+    let max = max_breakdowns(waterfall);
+    let mut out = vec![1];
+    for w in per.windows(2) {
+        let [was, now] = w else { continue };
+        let (changes, _, many) = item_changes(was, now, items.len(), max);
+        out.push(changes.len().min(max) + usize::from(many) + 1);
+    }
+    out.truncate(n);
+    Some(out)
+}
+
 /// A waterfall's breakdown (its `Breakdown` well), as Desktop 2.161.732.0 draws it: for each
 /// category after the first, the change of each breakdown item (the value column `vcol` summed
 /// over the category's rows of that item) from the previous category, items without a change
@@ -3091,61 +3242,32 @@ fn waterfall_breakdown(
     let bcf = ds.cols.get(bi).map(|c| c.cf());
     let at: std::collections::HashMap<String, usize> =
         cd.raw.iter().enumerate().map(|(i, x)| (key_of(x), i)).collect();
-    // every item's label, by key, in order of first appearance
-    let mut names: Vec<(String, String)> = Vec::new();
-    // per category: each item's value (by its index in `names`) and the value of the items past
-    // the cap
-    let mut per: Vec<(std::collections::HashMap<usize, f64>, f64)> =
-        vec![(std::collections::HashMap::new(), 0.0); cd.cats.len()];
-    for r in &ds.rows {
-        let Some(i) = r.get(ci).and_then(|x| at.get(&key_of(x))) else {
-            continue;
-        };
-        let Some(x) = r.get(vi).and_then(fin).map(|x| x.clamp(-1e15, 1e15)) else {
-            continue;
-        };
-        let Some((items, over)) = per.get_mut(*i) else {
-            continue;
-        };
-        let item = r.get(bi).cloned().unwrap_or(Value::Null);
-        let k = key_of(&item);
-        let n = match names.iter().position(|e| e.0 == k) {
-            Some(n) => n,
-            None if names.len() < MAX_BREAKDOWN_ITEMS => {
-                let t = fmt_cell(&item, bcf.as_ref(), &ctx.loc, false);
-                names.push((k, if t.is_empty() { ctx.blank() } else { t }));
-                names.len() - 1
-            }
-            None => {
-                *over += x;
-                continue;
-            }
-        };
-        *items.entry(n).or_insert(0.0) += x;
-    }
+    let (items, per) = item_sums(
+        ds.rows.iter(),
+        |x| at.get(&key_of(x)).copied(),
+        (ci, bi, vi),
+        cd.cats.len(),
+    );
+    // every item's label, in order of first appearance
+    let names: Vec<String> = items
+        .iter()
+        .map(|item| {
+            let t = fmt_cell(item, bcf.as_ref(), &ctx.loc, false);
+            if t.is_empty() { ctx.blank() } else { t }
+        })
+        .collect();
     let other = ctx.t("other", "Other");
     let mut out = vec![Vec::new()];
     for w in per.windows(2) {
-        let [(was, was_over), (now, now_over)] = w else {
+        let [was, now] = w else {
             continue;
         };
-        let mut changes: Vec<(String, f64)> = names
-            .iter()
-            .enumerate()
-            .map(|(n, (_, name))| {
-                let v = |m: &std::collections::HashMap<usize, f64>| m.get(&n).copied().unwrap_or(0.0);
-                (name.clone(), v(now) - v(was))
-            })
-            .filter(|e| e.1 != 0.0)
-            .collect();
-        changes.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
-        let over = now_over - was_over;
-        let many = changes.len() > max || over != 0.0;
+        let (changes, over, many) = item_changes(was, now, names.len(), max);
         let rest: f64 = changes.iter().skip(max).map(|e| e.1).sum::<f64>() + over;
         let mut steps: Vec<BreakdownStep> = changes
             .into_iter()
             .take(max)
-            .map(|(name, d)| (name, d, false))
+            .map(|(k, d)| (names.get(k).cloned().unwrap_or_default(), d, false))
             .collect();
         if many {
             steps.push((other.clone(), rest, true));
@@ -3202,25 +3324,34 @@ fn turned_plot_left(
 pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     // a breakdown's steps scroll; without one the steps share the plot's width
     let scrolls = ds.cols.iter().any(|c| c.role.eq_ignore_ascii_case("breakdown"));
-    let cd = chart_data(
+    // a window of the steps read past the snapshot's (#35): its categories, after the one its
+    // first steps change from, and where its steps lie among every step
+    let window = ds.cats.as_ref().filter(|_| scrolls);
+    let held = window.and_then(|w| w.steps.map(|(all, before)| (all, before, w.lead)));
+    let cd = crate::data::chart_data_of(
         ds,
         ctx,
         Some(f),
         false,
-        if scrolls { MAX_SCROLLED_CATEGORIES } else { 60 },
+        match window {
+            Some(w) => w.lead.saturating_add(w.count),
+            None if scrolls => MAX_SCROLLED_CATEGORIES,
+            None => 60,
+        },
+        None,
     );
     let Some(se) = cd.series.first().filter(|_| !cd.cats.is_empty()) else {
         return blank_visual(cv, ctx, b, ICON_BAR);
     };
-    let max = fin(crate::data::get(
-        crate::data::get(&f.raw, "waterfall"),
-        "max_breakdowns",
-    ))
-    .map_or(WATERFALL_BREAKDOWNS, |m| {
-        m.clamp(1.0, MAX_BREAKDOWN_ITEMS as f64) as usize
-    });
+    let max = max_breakdowns(crate::data::get(&f.raw, "waterfall"));
     let parts = waterfall_breakdown(ds, &cd, se.src, ctx, max);
     let broken = parts.is_some();
+    // the steps before the window's (none drawn), and the categories above it (its first steps'
+    // previous category, not drawn)
+    let (before, lead) = match held.filter(|_| broken) {
+        Some((_, before, lead)) => (before, lead),
+        None => (0, 0),
+    };
     // the steps (label, start, end, change, kind, category), and the axis groups: a category's
     // label under its steps, (label, first, last step)
     let mut steps: Vec<(String, f64, f64, f64, WaterfallStep, usize)> = Vec::new();
@@ -3236,6 +3367,11 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         match &parts {
             // with a breakdown, Desktop 2.161.732.0 steps from the previous category by the items'
             // changes, then draws the category's own column; no total at the end
+            // the category above a window: where its first steps start from
+            Some(_) if i < lead => {
+                run = x;
+                continue;
+            }
             Some(parts) => {
                 for (name, d, other) in parts.get(i).into_iter().flatten() {
                     let kind = if *other {
@@ -3274,7 +3410,11 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         groups.push((total, last, last));
     }
     let px = ctx.chart_px;
-    let n = steps.len();
+    // a window's steps at their place among every step
+    let n = match held.filter(|_| broken) {
+        Some((all, ..)) => all.max(before.saturating_add(steps.len())),
+        None => steps.len(),
+    };
     // Desktop's waterfall legend: increase, decrease, total
     let (lt, lb) = if f.legend_show != Some(false) {
         let mut items = vec![
@@ -3296,7 +3436,9 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
     // with a breakdown every step has its label: its item, or its category under its column
     // (Desktop 2.161.732.0); without one, each category's label sits under its step
     let names: Vec<String> = if broken {
-        steps.iter().map(|s| s.0.clone()).collect()
+        std::iter::repeat_n(String::new(), before)
+            .chain(steps.iter().map(|s| s.0.clone()))
+            .collect()
     } else {
         groups.iter().map(|g| g.0.clone()).collect()
     };
@@ -3417,7 +3559,12 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
     // under the axis' start is cut at the plot's bottom
     let shown = bands.shown();
     let clip = |v: f32| v.clamp(t0, bb);
-    for (i, (name, a, e, x, kind, cat)) in steps.iter().enumerate().skip(shown.start).take(shown.len()) {
+    let drawn = steps
+        .iter()
+        .enumerate()
+        .map(|(k, s)| (k.saturating_add(before), s))
+        .filter(|(i, _)| shown.contains(i));
+    for (i, (name, a, e, x, kind, cat)) in drawn {
         let (ya, yb) = (clip(y(*a)), clip(y(*e)));
         let total = *kind == WaterfallStep::Total;
         let c = match kind {

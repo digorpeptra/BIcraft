@@ -33,6 +33,7 @@ const READ: &[&str] = &[
     "file.inspect",
     "file.diff",
     "file.textconv",
+    "rdl.outline",
     "model.summary",
     "model.validate",
     "model.analyze",
@@ -61,6 +62,8 @@ const READ: &[&str] = &[
     "dax.evaluate",
     "dax.format",
     "dax.define_query",
+    "daxq.quick_query",
+    "daxq.column_statistics",
     "dax.cancel",
     "dax.queries",
     "tmdl.script",
@@ -130,7 +133,7 @@ const MUTATING: &[&str] = &[
     "project.new", "model.new", "template.new", "model.set", "model.set_annotation", "table.set_annotation",
     "column.set_annotation", "measure.set_annotation", "column.remove_variation", "model.remove_unused",
     "model.export_vpax", "table.add", "table.import", "table.add_refresh_info", "parameter.what_if", "parameter.fields", "table.set_data", "table.remove",
-    "table.rename", "table.set", "table.set_storage_mode", "table.set_refresh_policy", "table.remove_refresh_policy", "partition.set", "table.set_partition", "partition.add",
+    "table.rename", "table.set", "table.set_storage_mode", "table.set_refresh_policy", "table.remove_refresh_policy", "table.set_aggregations", "partition.set", "table.set_partition", "partition.add",
     "partition.remove", "sources.rebase", "env.apply", "parameter.set", "expression.add", "expression.set", "expression.rename",
     "expression.remove", "function.add", "function.set", "function.rename", "function.remove", "tmdl.apply", "tmdl.set_scripts",
     "column.add", "column.group", "column.set", "column.rename", "column.remove",
@@ -209,8 +212,34 @@ fn every_command_has_a_deliberate_classification() {
 /// and the caller's session is untouched (`project_test_path_is_only_read` checks both);
 /// `source.navigate {path}` lists a file or folder under the workspace and evaluates M over it
 /// without touching the session, as `query.preview {data_root}` already lets a reader do
-/// (`source_navigate_path_is_only_read`).
-const UNGATED_READ_PATHS: &[(&str, &str)] = &[("project.test", "path"), ("source.navigate", "path")];
+/// (`source_navigate_path_is_only_read`); `rdl.outline {path}` reads a paginated report file
+/// under the workspace and returns its outline (`rdl_outline_path_is_only_read`).
+const UNGATED_READ_PATHS: &[(&str, &str)] = &[
+    ("project.test", "path"),
+    ("source.navigate", "path"),
+    ("rdl.outline", "path"),
+];
+
+#[test]
+fn rdl_outline_path_is_only_read() {
+    let c = find_command("rdl.outline").unwrap();
+    assert!(matches!(c.server.effect, Effect::ReadOnly { unless: [] }));
+    // a reader runs it on a server session: the file and the session stay as they were
+    let dir = TempDir::new("engine-roles-rdl-outline");
+    let rdl = r#"<Report xmlns="http://schemas.microsoft.com/sqlserver/reporting/2016/01/reportdefinition"><DataSets><DataSet Name="D"/></DataSets></Report>"#;
+    std::fs::write(dir.path().join("r.rdl"), rdl).unwrap();
+    let mut s = server_session(&dir);
+    let params = json!({"path": "r.rdl"});
+    s.reader_check("rdl.outline", &params).unwrap();
+    let revision = s.revision;
+    let v = s.execute("rdl.outline", &params).unwrap();
+    assert_eq!(v["datasets"][0]["name"], "D");
+    assert_eq!(s.revision, revision);
+    assert_eq!(std::fs::read_to_string(dir.path().join("r.rdl")).unwrap(), rdl);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    // outside the workspace: refused
+    assert!(s.execute("rdl.outline", &json!({"path": "../r.rdl"})).is_err());
+}
 
 #[test]
 fn source_navigate_path_is_only_read() {

@@ -179,19 +179,31 @@ pub fn column(c: &Column, o: ReadOptions) -> RemoteColumn {
     }
 }
 
+/// The [`RemoteColumn::binary_collation`] of a text column in another character set than
+/// utf8mb4: not a collation of its own, but the column converted to utf8mb4 and compared under
+/// `utf8mb4_bin` (`CONVERT(c USING utf8mb4) COLLATE utf8mb4_bin`, the dialect's `collate`).
+pub const CONVERTED_BIN: &str = "utf8mb4_bin (converted)";
+
 /// The text column `c` as MySQL compares it under its character set `charset` and collation
-/// `collation` (from `information_schema.COLUMNS`), utf8mb4 only (every value BIcraft sends is
-/// a utf8mb4 literal, which converts to the column's character set without loss only there):
-/// `utf8mb4_0900_bin` (MariaDB's `utf8mb4_nopad_bin`), `NO PAD`, compares the bytes, so
-/// exactly; `utf8mb4_bin`, `PAD SPACE`,
-/// the bytes up to trailing spaces ([`RemoteColumn::padded_text`]); any other utf8mb4
-/// collation, whose comparison may ignore case, accents or trailing spaces, exactly up to
-/// trailing spaces under an explicit `COLLATE utf8mb4_bin` ([`RemoteColumn::binary_collation`])
-/// (MySQL Reference Manual, *The binary Collation Compared to _bin Collations*, *Trailing
-/// Space Handling in Comparisons*, *Collation Coercibility in Expressions*). Other character
-/// sets leave the column as it is.
+/// `collation` (from `information_schema.COLUMNS`). In utf8mb4, the character set every value
+/// BIcraft sends and receives is in: `utf8mb4_0900_bin` (MariaDB's `utf8mb4_nopad_bin`), `NO
+/// PAD`, compares the bytes, so exactly; `utf8mb4_bin`, `PAD SPACE`, the bytes up to trailing
+/// spaces ([`RemoteColumn::padded_text`]); any other utf8mb4 collation, whose comparison may
+/// ignore case, accents or trailing spaces, exactly up to trailing spaces under an explicit
+/// `COLLATE utf8mb4_bin` ([`RemoteColumn::binary_collation`]) (MySQL Reference Manual, *The
+/// binary Collation Compared to _bin Collations*, *Trailing Space Handling in Comparisons*,
+/// *Collation Coercibility in Expressions*). In another character set (latin1, utf8mb3, …),
+/// whatever its collation, a comparison with a utf8mb4 literal would follow the column's
+/// collation, the literal converted to the column's character set (a character it lacks
+/// becoming `?`): such a column is compared converted to utf8mb4, the text the connection
+/// receives, under `utf8mb4_bin` ([`CONVERTED_BIN`]), exactly up to trailing spaces too (MySQL
+/// Reference Manual, *CONVERT*). The binary character set (bytes) leaves the column as it is.
 pub fn collated(c: &mut RemoteColumn, charset: &str, collation: &str) {
-    if c.ty != RemoteType::Text || !charset.eq_ignore_ascii_case("utf8mb4") {
+    if c.ty != RemoteType::Text || charset.eq_ignore_ascii_case("binary") {
+        return;
+    }
+    if !charset.eq_ignore_ascii_case("utf8mb4") {
+        c.binary_collation = Some(CONVERTED_BIN);
         return;
     }
     let collation = collation.to_ascii_lowercase();
@@ -752,7 +764,8 @@ mod tests {
 
     /// The collations `information_schema.COLUMNS` gives a utf8mb4 text column: `NO PAD`
     /// binary ones compare exactly, `PAD SPACE` binary ones up to trailing spaces, others under
-    /// an explicit `utf8mb4_bin`; other character sets and other types stay as they are.
+    /// an explicit `utf8mb4_bin`; other character sets converted to utf8mb4 under it, whatever
+    /// their collation; the binary character set and other types stay as they are.
     #[test]
     fn utf8mb4_collations_say_how_text_compares() {
         let text = || RemoteColumn {
@@ -776,10 +789,15 @@ mod tests {
         for other in [
             ("utf8mb3", "utf8mb3_bin"),
             ("latin1", "latin1_bin"),
-            ("latin1", "latin1_swedish_ci"),
+            ("LATIN1", "latin1_swedish_ci"),
         ] {
-            assert_eq!(of(other.0, other.1), (false, false, None), "{other:?}");
+            assert_eq!(
+                of(other.0, other.1),
+                (false, false, Some(CONVERTED_BIN)),
+                "{other:?}"
+            );
         }
+        assert_eq!(of("binary", "binary"), (false, false, None));
         let mut number = RemoteColumn {
             ty: RemoteType::Int64,
             ..text()

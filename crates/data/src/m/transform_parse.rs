@@ -1,8 +1,10 @@
 //! A step's settings, read back from its M (the editor's step settings gear): the `{kind, …}`
 //! that `query.apply_step` takes and that wrote the step, for the shapes `transform.rs` and
-//! `transform_more.rs` write and that ask for values (Filter rows, Replace values, Group by,
-//! Merge queries, Split column, Custom column, Keep and Remove rows, Replace errors, Index
-//! column, Merge columns, Conditional column, and the column operations that take a value).
+//! `transform_more.rs` write and that ask for values (Filter rows, a filter menu's value list,
+//! Choose columns, Replace values, Group by, Merge queries, Append queries, Pivot column, Split
+//! column, Custom column, Keep and Remove rows, Replace errors, Index column, Merge columns,
+//! Conditional column, the column operations that take a value, and those that take none added
+//! as a new column: Year, Is even…).
 //!
 //! The step's text is parsed, never evaluated. A step whose M does not have one of these shapes
 //! (typed in, or edited in the formula bar) has no settings: it is edited as M.
@@ -11,7 +13,10 @@ use serde_json::{Value as Json, json};
 
 use super::ast::{BinOp, Expr, ListItem, UnOp};
 use super::eval::MS_PER_DAY;
+use super::lexer::{Tok, tokenize};
 use super::parser::parse;
+use super::transform::ColumnType;
+use super::transform_more::{COLUMN_OPS, ColumnOp, OpArgs};
 use super::value::Value;
 use crate::Limits;
 
@@ -36,6 +41,8 @@ pub fn settings(step: &str, limits: &Limits) -> Option<(String, Json)> {
             ("Table.TransformColumnTypes", [p, _]) => ident(p)?.to_string(),
             _ => return None,
         },
+        // Append queries reads the step as the first table of its list
+        None if f == "Table.Combine" => return append(first, args.len()),
         None => return None,
     };
     let rest = args.get(1..)?;
@@ -45,7 +52,16 @@ pub fn settings(step: &str, limits: &Limits) -> Option<(String, Json)> {
         "Table.Group" => group(rest)?,
         "Table.NestedJoin" => nested_join(rest)?,
         "Table.SplitColumn" => split(rest)?,
-        "Table.AddColumn" => add_column(rest)?,
+        "Table.Pivot" => pivot(rest)?,
+        "Table.AddColumn" => add_column(rest, step, limits)?,
+        "Table.SelectColumns" => {
+            let [columns] = rest else { return None };
+            let columns = texts(columns)?;
+            if columns.is_empty() {
+                return None;
+            }
+            json!({"kind": "keep_columns", "columns": columns})
+        }
         "Table.Skip" => json!({"kind": "remove_top_rows", "count": count(rest.first()?)?}),
         "Table.RemoveLastN" => json!({"kind": "remove_bottom_rows", "count": count(rest.first()?)?}),
         "Table.FirstN" => json!({"kind": "keep_top_rows", "count": count(rest.first()?)?}),
@@ -254,12 +270,112 @@ fn condition(e: &Expr) -> Option<(String, &'static str, Json)> {
 
 fn select_rows(rest: &[Expr]) -> Option<Json> {
     let [f] = rest else { return None };
-    let (column, op, value) = condition(each(f)?)?;
+    let body = each(f)?;
+    let Some((column, op, value)) = condition(body) else {
+        return filter_values(body);
+    };
     let mut v = json!({"kind": "filter_rows", "column": column, "op": op});
     if !op.starts_with("is_") {
         v["value"] = value;
     }
     Some(v)
+}
+
+/// A filter menu's value list: `[C] = a or [C] = b …` (`<>` joined by `and`: every value but
+/// these), or `List.Contains({a, b}, [C])` and its `not`. One value is a [`condition`].
+fn filter_values(body: &Expr) -> Option<Json> {
+    let (column, values, exclude) = match body {
+        Expr::Binary(BinOp::Or, ..) => values_of(body, BinOp::Or, BinOp::Eq).map(|(c, v)| (c, v, false))?,
+        Expr::Binary(BinOp::And, ..) => values_of(body, BinOp::And, BinOp::Ne).map(|(c, v)| (c, v, true))?,
+        Expr::Unary(UnOp::Not, x) => list_contains(x).map(|(c, v)| (c, v, true))?,
+        other => list_contains(other).map(|(c, v)| (c, v, false))?,
+    };
+    Some(json!({"kind": "filter_values", "column": column, "values": values, "exclude": exclude}))
+}
+
+/// The values of `[C] cmp a join [C] cmp b …`, all on one column.
+fn values_of(e: &Expr, join: BinOp, cmp: BinOp) -> Option<(String, Vec<Json>)> {
+    let mut column: Option<String> = None;
+    let mut values = Vec::new();
+    // the operands in order, without recursion (a long list nests deeply)
+    let mut stack = vec![e];
+    while let Some(x) = stack.pop() {
+        match x {
+            Expr::Binary(op, a, b) if *op == join => {
+                stack.push(b);
+                stack.push(a);
+            }
+            Expr::Binary(op, a, b) if *op == cmp => {
+                let c = field(a)?;
+                if column.as_ref().is_some_and(|x| *x != c) {
+                    return None;
+                }
+                column = Some(c);
+                values.push(literal(b)?);
+            }
+            _ => return None,
+        }
+        if values.len().checked_add(stack.len())? > MAX_ITEMS {
+            return None;
+        }
+    }
+    Some((column?, values))
+}
+
+/// `List.Contains({a, b}, [C])`.
+fn list_contains(e: &Expr) -> Option<(String, Vec<Json>)> {
+    let (f, args) = call(e)?;
+    let [items, c] = args else { return None };
+    if f != "List.Contains" {
+        return None;
+    }
+    let values: Vec<Json> = list(items)?.into_iter().map(literal).collect::<Option<_>>()?;
+    if values.is_empty() {
+        return None;
+    }
+    Some((field(c)?, values))
+}
+
+/// `Table.Combine({prev, Other…})` (Append queries; `n`: the call's argument count).
+fn append(tables: &Expr, n: usize) -> Option<(String, Json)> {
+    if n != 1 {
+        return None;
+    }
+    let items = list(tables)?;
+    let (prev, others) = items.split_first()?;
+    let others: Vec<String> = others
+        .iter()
+        .map(|o| ident(o).map(str::to_string))
+        .collect::<Option<_>>()?;
+    if others.is_empty() {
+        return None;
+    }
+    Some((
+        ident(prev)?.to_string(),
+        json!({"kind": "append", "others": others}),
+    ))
+}
+
+/// `Table.Pivot(prev, List.Distinct(prev[Column]), "Column", "Values"[, List.Sum])`.
+fn pivot(rest: &[Expr]) -> Option<Json> {
+    let (column, values, agg) = match rest {
+        [_, c, v] => (text(c)?, text(v)?, "none"),
+        [_, c, v, a] => (
+            text(c)?,
+            text(v)?,
+            match ident(a)? {
+                "List.Sum" => "sum",
+                "List.Average" => "average",
+                "List.Median" => "median",
+                "List.Min" => "min",
+                "List.Max" => "max",
+                "List.Count" => "count",
+                _ => return None,
+            },
+        ),
+        _ => return None,
+    };
+    Some(json!({"kind": "pivot", "column": column, "values": values, "aggregate": agg}))
 }
 
 fn replace_value(rest: &[Expr]) -> Option<Json> {
@@ -363,7 +479,7 @@ fn concat<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
-fn add_column(rest: &[Expr]) -> Option<Json> {
+fn add_column(rest: &[Expr], step: &str, limits: &Limits) -> Option<Json> {
     let name = text(rest.first()?)?;
     let body = each(rest.get(1)?)?;
     if let Some(v) = conditional(&name, body) {
@@ -382,8 +498,92 @@ fn add_column(rest: &[Expr]) -> Option<Json> {
         v["name"] = json!(name);
         return Some(v);
     }
-    // a custom column: its formula is the M text, which settings do not keep
-    None
+    let args = arg_texts(step, limits)?;
+    if rest.len() == 3
+        && let Some((op, column)) = plain_op(body, args.get(3)?)
+    {
+        return Some(json!({"kind": "column_op", "op": op, "columns": [column], "add": true, "name": name}));
+    }
+    custom_column(&name, &args)
+}
+
+/// A column operation that takes no value, added as a new column as BIcraft writes it:
+/// `F([Column])` typed as the operation's values are. (op, column read).
+fn plain_op(body: &Expr, ty: &str) -> Option<(&'static str, String)> {
+    let (f, args) = call(body)?;
+    let [a] = args else { return None };
+    let column = field(a)?;
+    let want = format!("{f}(_)");
+    let (name, op) = COLUMN_OPS
+        .iter()
+        .filter(|x| x.1.is_empty())
+        .find_map(|(name, _)| {
+            let op = ColumnOp::from_name(name, &OpArgs::default()).ok()?;
+            (op.apply("_") == want).then_some((*name, op))
+        })?;
+    (ty.trim() == op.ty()).then_some((name, column))
+}
+
+/// Custom column: `Table.AddColumn(prev, "Name", each <formula>[, type])`, its formula the M
+/// text as written (`args`: each argument's text) and its type one of Change type's.
+fn custom_column(name: &str, args: &[&str]) -> Option<Json> {
+    let (formula, ty) = match args {
+        [_, _, f] => (f, None),
+        [_, _, f, t] => (f, Some(ColumnType::ALL.into_iter().find(|x| x.m() == t.trim())?)),
+        _ => return None,
+    };
+    let formula = formula.trim().strip_prefix("each")?;
+    // `each` as a word, not the start of a longer name
+    if formula.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.') {
+        return None;
+    }
+    let formula = formula.trim();
+    if formula.is_empty() {
+        return None;
+    }
+    let mut v = json!({"kind": "add_column", "name": name, "formula": formula});
+    if let Some(t) = ty {
+        v["type"] = json!(t.name());
+    }
+    Some(v)
+}
+
+/// The text of each argument of the call that is the whole of `step` (`F(a, b, …)`), as
+/// written; none when `step` is not one call.
+fn arg_texts<'a>(step: &'a str, limits: &Limits) -> Option<Vec<&'a str>> {
+    let toks = tokenize(step, limits).ok()?;
+    let mut it = toks.iter();
+    if !matches!(it.next()?.tok, Tok::Ident(_)) {
+        return None;
+    }
+    let open = it.next()?;
+    if open.tok != Tok::Punct("(") {
+        return None;
+    }
+    let (mut depth, mut start, mut out, mut closed) = (1usize, open.end, Vec::new(), false);
+    for t in it {
+        match &t.tok {
+            Tok::Eof => break,
+            _ if closed => return None,
+            Tok::Punct("(" | "[" | "{") => depth = depth.checked_add(1)?,
+            Tok::Punct(")" | "]" | "}") => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    out.push(step.get(start..t.start)?);
+                    closed = true;
+                }
+            }
+            Tok::Punct(",") if depth == 1 => {
+                out.push(step.get(start..t.start)?);
+                start = t.end;
+            }
+            _ => {}
+        }
+        if out.len() > MAX_ITEMS {
+            return None;
+        }
+    }
+    closed.then_some(out)
 }
 
 fn conditional(name: &str, body: &Expr) -> Option<Json> {

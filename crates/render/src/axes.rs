@@ -192,6 +192,120 @@ pub(crate) fn scale(lo: f64, hi: f64, len: f32, vertical: bool, _px: f32, ax: Op
     }
 }
 
+/// The tick steps one notch finer and one notch coarser than `s` on the 1, 2, 5 × 10ⁿ ladder.
+fn ladder(s: f64) -> (f64, f64) {
+    let p = 10f64.powf((s.log10() + 1e-9).floor());
+    let u = (s / p).round();
+    if u <= 1.0 {
+        (p / 2.0, p * 2.0)
+    } else if u <= 2.0 {
+        (p, p * 5.0)
+    } else {
+        (p * 2.0, p * 10.0)
+    }
+}
+
+/// The multiples of `s` from `a` to `b`, both included.
+fn multiples(a: f64, b: f64, s: f64) -> Vec<f64> {
+    let mut out = Vec::new();
+    if !(s.is_finite() && s > 0.0 && a.is_finite() && b.is_finite()) {
+        return out;
+    }
+    let first = (a / s - 1e-9).ceil() * s;
+    for i in 0..=60 {
+        let t = first + f64::from(i) * s;
+        if t > b + s * 1e-6 {
+            break;
+        }
+        out.push(if t.abs() < s * 1e-9 { 0.0 } else { t });
+    }
+    out
+}
+
+/// Whether `t` is the domain end `d` (within a millionth of the step `s`).
+fn at(t: Option<&f64>, d: f64, s: f64) -> bool {
+    t.is_some_and(|t| (t - d).abs() < s * 1e-6)
+}
+
+/// Desktop's secondary value axis (a combo chart's line values) over the data range `lo..hi`
+/// drawn on `len` pixels: BIcraft's fit to the ticks Power BI Desktop 2.161.851.0 drew on 281
+/// combo axes of our synthetic reports (2026-12-19, docs/render.md "Secondary value axis";
+/// corpus `crates/engine/tests/desktop/combo_secondary_g196.json`).
+///
+/// The axis does not depend on the columns' axis. Its domain is the data range made nice twice
+/// with [`d3_step`] for 3.2 intervals; one value `v` is first widened to `v ± 20 %` (0 to
+/// `-1..1`). A plot under 150 px ticks the step for 2 intervals (one notch finer when that
+/// leaves a single tick), then drops an end tick that sits on the domain's end half a step or
+/// more from the data and pulls that end in to the data made nice by half a step, while two
+/// ticks remain. A plot from 150 to 300 px ticks the step for 3.2 intervals, one notch coarser
+/// when an end tick on the domain's end is half a step or more from the data, or when the
+/// domain crosses zero in three steps, and the coarser step still gives two ticks. Longer
+/// plots, set starts or ends and log axes keep [`scale`]'s rule (not refitted on this axis).
+pub(crate) fn secondary(lo: f64, hi: f64, len: f32, px: f32, ax: Option<&Axis>) -> Ticks {
+    let set = ax.is_some_and(|a| a.log || a.min.is_some() || a.max.is_some());
+    if set || len >= 300.0 || !(lo.is_finite() && hi.is_finite()) {
+        return scale(lo, hi, len, true, px, ax);
+    }
+    let (lo, hi) = (lo.min(hi), hi.max(lo));
+    // the data the domain is built around: one value widened by a fifth of itself
+    let (dl, dh) = if hi > lo {
+        (lo, hi)
+    } else if lo == 0.0 {
+        (-1.0, 1.0)
+    } else {
+        let d = lo.abs() * 0.2;
+        (lo - d, hi + d)
+    };
+    let (mut a, mut b) = (dl, dh);
+    for _ in 0..2 {
+        let s = d3_step(b - a, 3.2);
+        a = (a / s + 1e-9).floor() * s;
+        b = (b / s - 1e-9).ceil() * s;
+    }
+    if b <= a {
+        return scale(lo, hi, len, true, px, ax);
+    }
+    let (st, ticks) = if len < 150.0 {
+        let mut s = d3_step(b - a, 2.0);
+        if multiples(a, b, s).len() < 2 {
+            s = ladder(s).0;
+        }
+        let mut t = multiples(a, b, s);
+        let half = s / 2.0;
+        if t.len() > 2 && at(t.first(), a, s) && dl - a >= half - 1e-9 {
+            t.remove(0);
+            a = (dl / half + 1e-9).floor() * half;
+        }
+        if t.len() > 2 && at(t.last(), b, s) && b - dh >= half - 1e-9 {
+            t.pop();
+            b = (dh / half - 1e-9).ceil() * half;
+        }
+        (s, t)
+    } else {
+        let s = d3_step(b - a, 3.2);
+        let fine = multiples(a, b, s);
+        let half = s / 2.0;
+        let loose = (at(fine.first(), a, s) && dl - a >= half - 1e-9)
+            || (at(fine.last(), b, s) && b - dh >= half - 1e-9)
+            || (a < 0.0 && b > 0.0 && fine.len() == 4);
+        let c = ladder(s).1;
+        let coarse = multiples(a, b, c);
+        if loose && coarse.len() >= 2 {
+            (c, coarse)
+        } else {
+            (s, fine)
+        }
+    };
+    Ticks {
+        lo: a,
+        hi: b,
+        step: st,
+        ticks,
+        base: 0f64.clamp(a, b),
+        log: None,
+    }
+}
+
 /// The display unit an axis writes its ticks in (`axis_fmt_units`'s rule): 1, 1e3, 1e6…
 pub(crate) fn axis_unit(tk: &Ticks, units: Option<f64>) -> f64 {
     let m = tk.lo.abs().max(tk.hi.abs());
@@ -288,6 +402,15 @@ impl Bands {
             half: step * (1.0 - inner) / 2.0,
             at: Vec::new(),
         }
+    }
+    /// [`Bands::laid`] without a least category width, showing at most `most` categories: a line
+    /// or area chart over a categorical axis fits its categories up to `most`, and scrolls past
+    /// them (#35).
+    pub(crate) fn at_most(total: usize, len: f32, inner: f32, most: usize, fluent2: bool) -> Bands {
+        let total = total.max(1);
+        let mut b = Bands::laid(total.min(most.max(1)), len, inner, 0.0, fluent2);
+        b.total = total;
+        b
     }
     /// A waterfall breakdown's steps, as Power BI Desktop 2.161.732.0 laid them (thirteen
     /// waterfalls of 10 to 45 steps on 179 to 1,203 px plots, docs/render.md *Waterfall breakdown
@@ -478,6 +601,7 @@ fn scroll_region(
         count: b.total,
         all: b.total,
         step: b.step,
+        per: 1,
         bar: strip,
         thumb,
     };

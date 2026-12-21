@@ -256,7 +256,8 @@ fn drill_screenshots() {
         .find(|v| v["interaction"]["button"]["kind"] == "Back")
         .and_then(|v| v["name"].as_str().map(str::to_string))
         .unwrap();
-    click_hit(&mut h, &back, false, |a| a["action"] == "button");
+    // while editing a button acts on Ctrl+click (M11.20, as Desktop's editing view)
+    click_hit(&mut h, &back, true, |a| a["action"] == "button");
     wait(&mut h, "the main page", |a| ready(a) && a.active_page() == 0);
     let p = hit_pos(h.state(), "bars", |a| {
         a["action"] == "select" && a["point"][0]["v"] == "Toys"

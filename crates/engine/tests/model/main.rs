@@ -10,6 +10,7 @@
 mod tempdir;
 
 mod activedirectory_tests;
+mod aggregations_tests;
 mod amazons3_tests;
 mod analyze_tests;
 mod apply_define_tests;
@@ -44,6 +45,7 @@ mod m92_tests;
 mod manage_relationships_tests;
 mod manage_roles_tests;
 mod model_doc_tests;
+mod model_lint_tests;
 mod mysql_tests;
 mod netezza_tests;
 mod opensearch_tests;

@@ -96,9 +96,10 @@ BIcraft is pre-1.0 and under active development (see the [roadmap](ROADMAP.md)).
 - **Read every Power BI file format**: PBIX and PBIT packages (including the XPress9-compressed
   `DataModel`, its ABF backup, `metadata.sqlitedb` and VertiPaq column data), PBIP projects with
   TMDL or TMSL (`model.bim`) models, PBIR reports and legacy `Report/Layout` / `report.json`
-  reports.
+  reports; paginated report files (`.rdl`) are outlined, read only (`bicraft-cli rdl`).
 - **Author semantic models**: tables, columns, measures, relationships, hierarchies, calculation
-  groups, roles, perspectives and translations, with byte-stable TMDL and TMSL writers. Renames
+  groups, roles, perspectives, translations and aggregation tables, with byte-stable TMDL and
+  TMSL writers. Renames
   rewrite the DAX that uses them; undo/redo and all-or-nothing batches.
 - **Author reports**: pages and visuals with every formatting option checked against a catalog,
   themes, filters, conditional formatting, and declarative, idempotent report building
@@ -109,6 +110,8 @@ BIcraft is pre-1.0 and under active development (see the [roadmap](ROADMAP.md)).
 - **Validate DAX**: measures, calculated columns and tables, row filters and DAX queries
   (`DEFINE` / `EVALUATE`), with a typed catalog of 472 functions, type and context checks and
   circular-reference detection. Its verdicts are calibrated against the Analysis Services engine.
+  The same checks, completion and go to definition work in any editor through a language server
+  (`bicraft-cli lsp`, [docs/lsp.md](docs/lsp.md)).
 - **Write full PBIX files**: edits of an existing PBIX (metadata, structure and data), and new
   PBIX files built from a model, a PBIT or a PBIP project, with data encoded by a pure-Rust
   VertiPaq encoder and compressed with XPress9. Tables go up to the format's 1,999,999,997 rows;
@@ -176,11 +179,12 @@ validated edits, each one undo step:
 - **Renames that follow through**: renaming a table, column or measure rewrites the DAX that uses
   it, and with `update_report` the report too.
 - **Atomic batches** (`batch` over MCP and `bicraft-cli`): any list of commands, all or nothing,
-  one undo step.
+  one undo step; a step can use a value an earlier step answered (`{"$ref": "0.visual"}`).
 - **Model-wide structures**: calculation groups, perspectives and translations, each edited as a
   whole (`calculation_group.*`, `perspective.set`, `translation.set`).
-- **Rules and clean-up**: best-practice rules over the whole model (`model.analyze`), and what
-  nothing uses listed and removed in one edit (`model.unused`, `model.remove_unused`).
+- **Rules and clean-up**: best-practice rules and model and report checks over the whole file
+  (`model.analyze`), re-run after each edit in the app's Problems pane, and what nothing uses
+  listed and removed in one edit (`model.unused`, `model.remove_unused`).
 - **Model documentation**: a data dictionary of tables, columns, measures, relationships, roles,
   calculation groups, perspectives and translations, with where each object is used, as Markdown,
   one searchable HTML file or an Excel workbook (`model.document`).
@@ -230,8 +234,9 @@ validated edits, each one undo step:
   first run; the macOS programs are not notarized, see [Downloads](#downloads)), and the Linux
   desktop app has not been run in a full desktop session.
 
-Every known shortfall is listed in [docs/gaps.md](docs/gaps.md); the plan is in
-[ROADMAP.md](ROADMAP.md).
+Every known shortfall is listed in [docs/gaps.md](docs/gaps.md), and
+[docs/standing.md](docs/standing.md) scores each area from 0 to 5 against Power BI Desktop; the
+plan is in [ROADMAP.md](ROADMAP.md).
 
 ## Getting started
 
@@ -335,6 +340,7 @@ bicraft-cli run --open out/Sales.pbip \
   --save                                               # DAX is validated before it is applied
 bicraft-cli mcp                                        # MCP server over stdio
 bicraft-cli setup                                      # register `bicraft-cli mcp` with your agents
+bicraft-cli lsp                                        # language server for .tmdl, .dax and .m files (docs/lsp.md)
 ```
 
 Register the MCP server with any MCP client:
@@ -396,17 +402,19 @@ ranked; [CHANGELOG.md](CHANGELOG.md) has the changes by release and
 
 ## Downloads
 
-The current release is **v0.10.0** (2026-12-18), with visuals that scroll through all their
-content (#35), right-click menus where Power BI Desktop has one (#36), ten more connectors (82 of
-about 211 in Desktop's Get data run), SQL over local SQLite and DuckDB files and more DirectQuery
-visuals answered at the source (v0.1.0 came out on 2026-11-28,
+The current release is **v0.11.0** (2026-12-21), with matrices, charts, cards and slicers that
+scroll through all their content and exported pages that show them as on screen (#35), a
+language server for a project's DAX, M and TMDL files, model and report checks in a live
+Problems pane, user-defined aggregation tables and more DuckDB types (#30) (v0.1.0 came out on 2026-11-28,
 v0.2.0 and v0.3.0, the first with macOS archives, on 2026-12-02, v0.4.0, with the report
 templates, on 2026-12-04, v0.5.0, with faster loads and a portable mode, on 2026-12-09, v0.6.0,
 with server access levels and an IBM Db2 connector, on 2026-12-12, v0.7.0, with fourteen more
 database connectors, Access databases and PDF tables, on 2026-12-14, v0.8.0, with nine more
 connectors and SQLite database files, on 2026-12-15, v0.9.0, with 32 more connectors, DuckDB
 database files, embedding, a viewer for the server's readers and a Linux AppImage, on
-2026-12-16). Its archives are
+2026-12-16, v0.10.0, with tables that scroll through all their rows, right-click menus where
+Power BI Desktop has one, ten more connectors and SQL over local SQLite and DuckDB files, on
+2026-12-18). Its archives are
 on the [releases page](https://github.com/digorpeptra/BIcraft/releases), with `SHA256SUMS`, one
 checksum per archive, and, since v0.6.0, a CycloneDX bill of materials of both programs
 (`bicraft-<version>.cdx.json`). Each archive holds both programs: `bicraft`, the desktop app, and
@@ -414,10 +422,10 @@ checksum per archive, and, since v0.6.0, a CycloneDX bill of materials of both p
 
 | Platform | Archive | Holds |
 |---|---|---|
-| Windows x64 (Windows 10 or later) | `bicraft-0.10.0-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
-| Linux x64 (glibc) | `bicraft-0.10.0-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
-| Linux x64 (glibc), no install | `bicraft-0.10.0-x86_64.AppImage` | the Linux archive's two programs, menu entry and icons in one file that runs as it is (see below) |
-| macOS, Apple silicon or Intel | `bicraft-0.10.0-macos-arm64.tar.gz`, `bicraft-0.10.0-macos-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| Windows x64 (Windows 10 or later) | `bicraft-0.11.0-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
+| Linux x64 (glibc) | `bicraft-0.11.0-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| Linux x64 (glibc), no install | `bicraft-0.11.0-x86_64.AppImage` | the Linux archive's two programs, menu entry and icons in one file that runs as it is (see below) |
+| macOS, Apple silicon or Intel | `bicraft-0.11.0-macos-arm64.tar.gz`, `bicraft-0.11.0-macos-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
 
 Both run from the extracted folder. `install.ps1` copies the two programs to
 `%LOCALAPPDATA%\bicraft\bin`; `install.sh` copies `bin/` and `share/` under `~/.local` (or a
@@ -443,9 +451,9 @@ render of a project, `bicraft FILE --render`), but not yet run in a full Linux d
 archive, is the same two programs and desktop files in one file that runs without installing:
 
 ```sh
-chmod +x bicraft-0.10.0-x86_64.AppImage
-./bicraft-0.10.0-x86_64.AppImage Sales.pbix        # the desktop app
-./bicraft-0.10.0-x86_64.AppImage cli --version     # the CLI: `cli` first, or a link named bicraft-cli
+chmod +x bicraft-0.11.0-x86_64.AppImage
+./bicraft-0.11.0-x86_64.AppImage Sales.pbix        # the desktop app
+./bicraft-0.11.0-x86_64.AppImage cli --version     # the CLI: `cli` first, or a link named bicraft-cli
 ```
 
 It mounts itself with FUSE (`fusermount3` or `fusermount`, from the `fuse3` or `fuse` package).

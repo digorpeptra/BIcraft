@@ -607,6 +607,7 @@ fn custom_column_split_unpivot_pivot() {
         &Transform::AddColumn {
             name: "Double".into(),
             formula: "= [Qty] * 2".into(),
+            ty: None,
         },
     );
     assert_eq!(col(&t, "Double")[1], Int(10));

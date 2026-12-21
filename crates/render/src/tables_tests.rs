@@ -1165,6 +1165,49 @@ fn a_tables_value_cell_names_its_measure() {
     assert_eq!(at("1.00"), json!(2));
 }
 
+/// Every cell of a table and of a matrix records its row, its column, its header and the text it
+/// shows, a table's grouping cells and a matrix's row and column headers too: Copy value and the
+/// app's cell selection read them (G190).
+#[test]
+fn table_and_matrix_cells_record_their_place_and_text() {
+    use crate::hits::hit_at;
+    let v = json!({"name": "t", "type": "tableEx", "x": 0, "y": 0, "width": 600, "height": 300, "title": "",
+        "format": {"title": {"show": false}},
+        "data": {"status": "ok", "rows": [["Bike", 425.0], ["Car", 10.0]],
+            "columns": [
+                {"name": "Product", "role": "Values", "kind": "column", "data_type": "string"},
+                {"name": "Total", "role": "Values", "kind": "measure", "data_type": "double"}]}});
+    let cell = |img: &crate::PageImage, text: &str| {
+        let r = img.texts.iter().find(|r| r.text == text).unwrap_or_else(|| {
+            panic!(
+                "{text}: {:?}",
+                img.texts.iter().map(|r| &r.text).collect::<Vec<_>>()
+            )
+        });
+        hit_at(&img.hits, r.x + 1.0, r.y)
+            .and_then(|h| h.cell.clone())
+            .unwrap_or_else(|| panic!("{text} has no cell"))
+    };
+    let img = page_hits(v);
+    // a grouping cell: its row's select action, and its own place and text
+    let car = cell(&img, "Car");
+    assert_eq!((car.row, car.col, car.text.as_str()), (Some(1), 0, "Car"));
+    assert_eq!((car.head.as_str(), car.rows), ("Product", 2));
+    let bike = cell(&img, "Bike");
+    assert!(bike.row < car.row && bike.col == car.col);
+    let ten = cell(&img, "10");
+    assert_eq!((ten.row, ten.col, ten.head.as_str()), (Some(1), 1, "Total"));
+    // a matrix: a row header, a value cell and a column header
+    let m = page_hits(plus_minus_matrix(false));
+    let east = cell(&m, "East");
+    assert_eq!((east.row, east.col, east.text.as_str()), (Some(0), 0, "East"));
+    let head = cell(&m, "Amount");
+    assert_eq!((head.row, head.text.as_str()), (None, "Amount"));
+    assert!(head.col > 0);
+    let value = cell(&m, "15");
+    assert_eq!((value.row, value.col), (Some(0), head.col));
+}
+
 /// A table of names, a text measure and an amount; `table` is its `format.table`.
 fn styled_table(table: Value, styles: Value) -> Value {
     json!({"name": "t", "type": "tableEx", "x": 0, "y": 0, "width": 600, "height": 300, "title": "",
@@ -1962,4 +2005,214 @@ fn a_windowed_tables_thumb_follows_the_whole_row_count() {
     // row 2,500 of 5,000: half way along the track
     let half = (m - a) / (z - a);
     assert!((0.45..0.55).contains(&half), "{half}: {top} {mid} {end}");
+}
+
+/// A matrix `m` of 50 regions ("R00" …) × 99 items ("R00.00" …), every level shown, its amount
+/// `1000 r + i`, with the engine's region subtotals and grand total: 100 body rows a region with
+/// subtotals on top (5,000), 101 at the bottom (a "Total" row after each region's items). Its
+/// whole result: `visual.rows` cuts windows of its body rows from it (#35).
+fn regions_matrix(bottom: bool) -> Value {
+    let mut rows = Vec::new();
+    let mut subs = Vec::new();
+    for r in 0..50u32 {
+        for i in 0..99u32 {
+            rows.push(json!([
+                format!("R{r:02}"),
+                format!("R{r:02}.{i:02}"),
+                f64::from(1000 * r + i)
+            ]));
+        }
+        subs.push(json!([format!("R{r:02}"), null, f64::from(99_000 * r + 4851)]));
+    }
+    let table = if bottom {
+        json!({"row_padding": 3, "row_subtotals_position": "bottom"})
+    } else {
+        json!({"row_padding": 3})
+    };
+    json!({"name": "m", "type": "pivotTable", "x": 0, "y": 0, "width": 600, "height": 500, "title": "",
+        "format": {"title": {"show": false}, "table": table},
+        "data": {"status": "ok", "rows": rows, "total_rows": 4950, "truncated": false, "columns": [
+            {"name": "Region", "role": "Rows", "kind": "column", "data_type": "string"},
+            {"name": "Item", "role": "Rows", "kind": "column", "data_type": "string"},
+            {"name": "Amount", "role": "Values", "kind": "measure", "data_type": "double", "format_string": "#,0"}],
+            "subtotals": [
+                {"rows": 0, "columns": 0, "data": [[null, null, 121_517_550.0]]},
+                {"rows": 1, "columns": 0, "data": subs}]}})
+}
+
+/// Body rows `from` to `from + count` of matrix `m` as `visual.rows` gives them: the rows of the
+/// members in the window or above one there, `body` saying where it is (the engine's
+/// `visual_rows::cut_matrix`, here over the renderer's [`crate::matrix_outline`]).
+fn body_window(m: &Value, from: usize, count: usize) -> Value {
+    let r_i = [0usize, 1];
+    let items = crate::matrix_outline(&m["data"], &r_i, &m["format"]["table"]);
+    let win = &items[from..(from + count).min(items.len())];
+    let lead = match win.first() {
+        Some((p, crate::RowKind::Closing)) => p.len(),
+        Some((p, _)) => p.len() - 1,
+        None => 0,
+    };
+    let keep: Vec<Vec<Value>> = win
+        .iter()
+        .flat_map(|(p, _)| (1..=p.len()).map(|k| p[..k].to_vec()))
+        .collect();
+    let kept = |row: &Value, d: usize| {
+        let p: Vec<Value> = (0..d).map(|i| row[i].clone()).collect();
+        keep.contains(&p)
+    };
+    let mut d = m["data"].clone();
+    let rows: Vec<Value> = d["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| kept(r, 2))
+        .cloned()
+        .collect();
+    d["rows"] = Value::Array(rows);
+    for l in d["subtotals"].as_array_mut().unwrap() {
+        let depth = l["rows"].as_u64().unwrap() as usize;
+        if depth > 0 {
+            let data: Vec<Value> = l["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| kept(r, depth))
+                .cloned()
+                .collect();
+            l["data"] = Value::Array(data);
+        }
+    }
+    d["offset"] = json!(from);
+    d["body"] = json!({"rows": items.len(), "lead": lead, "count": win.len(), "depth": 2});
+    d
+}
+
+/// Matrix `m` scrolled to body row `first`, the app reading its rows further, drawn from `window`
+/// (else from its own data): its `scroll_view` region (down) and its body rows' header texts
+/// ("R…" and "Total"), top to bottom.
+fn windowed_matrix(m: &Value, first: usize, window: Option<Value>) -> (Value, Vec<crate::canvas::TextRun>) {
+    let s = json!({
+        "version": 1,
+        "model": {"culture": "en-US", "tables": []},
+        "report": {"theme": theme(), "pages": [{"name": "p1", "display_name": "Page 1", "width": 1200, "height": 600,
+                   "visuals": [m.clone()]}]}
+    });
+    let o = RenderOptions {
+        system_fonts: false,
+        text_dump: true,
+        hits: true,
+        scroll: HashMap::from([("m".to_string(), first)]),
+        read_further: std::collections::HashSet::from(["m".to_string()]),
+        windows: window
+            .map(|w| HashMap::from([("m".to_string(), std::sync::Arc::new(w))]))
+            .unwrap_or_default(),
+        ..RenderOptions::default()
+    };
+    let p = render_page(
+        &s,
+        0,
+        &HashMap::<String, Vec<u8>>::new(),
+        &FontBook::bundled_only(),
+        &o,
+    )
+    .unwrap();
+    let view = p
+        .hits
+        .iter()
+        .find_map(|h| match &h.action {
+            crate::hits::HitAction::Menu(m) if m["kind"] == "scroll_view" && m["across"] == false => {
+                Some(m.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or(Value::Null);
+    (view, p.texts)
+}
+
+/// The body rows' header texts drawn ("R…", "Total"; not the column header), top to bottom.
+fn heads_drawn(t: &[crate::canvas::TextRun]) -> Vec<String> {
+    let mut r: Vec<&crate::canvas::TextRun> = t
+        .iter()
+        .filter(|r| r.text.starts_with('R') && r.text != "Region" || r.text == "Total")
+        .collect();
+    r.sort_by(|a, b| a.y.total_cmp(&b.y));
+    r.into_iter().map(|r| r.text.clone()).collect()
+}
+
+#[test]
+fn a_matrix_of_5000_body_rows_scrolls_to_its_last_row_through_a_window() {
+    // #35: a window of a matrix's body rows (members with their subtotals, then their items)
+    // is drawn at its place among the 5,000 body rows, which make the scroll range
+    let m = regions_matrix(false);
+    let w = body_window(&m, 4050, 950);
+    assert_eq!(w["body"]["lead"], 1, "{}", w["body"]);
+    let (view, t) = windowed_matrix(&m, 1_000_000, Some(w));
+    assert_eq!(view["count"], 5000, "{view}");
+    assert_eq!(view["all"], 5000, "{view}");
+    let shown = view["shown"].as_u64().unwrap_or(0) as usize;
+    assert_eq!(view["first"], 5000 - shown as u64, "{view}");
+    // the last body rows: the last region's items, the last one at the end
+    let heads = heads_drawn(&t);
+    let last = 5000 - shown;
+    assert_eq!(
+        heads.first(),
+        Some(&format!("R49.{:02}", last % 100 - 1)),
+        "{heads:?}"
+    );
+    assert_eq!(
+        heads.iter().rev().nth(1),
+        Some(&"R49.98".to_string()),
+        "{heads:?}"
+    );
+    // the whole matrix's grand total, last
+    assert_eq!(heads.last().map(String::as_str), Some("Total"), "{heads:?}");
+    assert!(t.iter().any(|r| r.text == "121,517,550"), "no grand total");
+    // a window starting on a member's row: its subtotal on its row, its items under it
+    let w = body_window(&m, 4900, 100);
+    assert_eq!(w["body"]["lead"], 0, "{}", w["body"]);
+    let (view, t) = windowed_matrix(&m, 4900, Some(w));
+    assert_eq!(view["first"], 4900, "{view}");
+    let heads = heads_drawn(&t);
+    assert_eq!(
+        heads.get(..2),
+        Some(&["R49".to_string(), "R49.00".to_string()][..]),
+        "{heads:?}"
+    );
+    let y = |s: &str| t.iter().find(|r| r.text == s).map(|r| r.y);
+    assert!(
+        y("4,855,851").is_some() && y("4,855,851") < y("R49.00"),
+        "R49's subtotal"
+    );
+    // scrolled past the window held, not read yet: no body row drawn, the range every body row
+    let (view, t) = windowed_matrix(&m, 3000, Some(body_window(&m, 0, 1000)));
+    assert_eq!(view["count"], 5000, "{view}");
+    assert!(
+        heads_drawn(&t).iter().all(|h| h == "Total"),
+        "{:?}",
+        heads_drawn(&t)
+    );
+}
+
+#[test]
+fn a_matrix_windows_subtotal_rows_at_the_bottom_start_on_their_total() {
+    // #35: subtotals at the bottom: 101 body rows a region; a window starting on a region's
+    // "Total" row draws that row first, with the region's subtotal
+    let m = regions_matrix(true);
+    let w = body_window(&m, 40 * 101 + 100, 500);
+    assert_eq!(w["body"]["lead"], 1, "{}", w["body"]);
+    assert_eq!(w["body"]["rows"], 5050, "{}", w["body"]);
+    let (view, t) = windowed_matrix(&m, 40 * 101 + 100, Some(w));
+    assert_eq!(view["first"], 40 * 101 + 100, "{view}");
+    let heads = heads_drawn(&t);
+    assert_eq!(
+        heads.get(..2),
+        Some(&["Total".to_string(), "R41".to_string()][..]),
+        "{heads:?}"
+    );
+    // R40's subtotal (99,000 × 40 + 4,851) on that first row, above R41
+    let y = |s: &str| t.iter().find(|r| r.text == s).map(|r| r.y);
+    assert!(
+        y("3,964,851").is_some() && y("3,964,851") < y("R41"),
+        "R40's subtotal"
+    );
 }

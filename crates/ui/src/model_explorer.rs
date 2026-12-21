@@ -987,7 +987,64 @@ impl Explorer {
         if !open {
             return;
         }
-        for (_, c) in objects(t, "columns") {
+        // the display folders, each with its menu and, open, its fields (G190), then the fields
+        // at the table's root
+        for (path, d) in crate::folder_menu::folders(t, false) {
+            let parts: Vec<&str> = path.split('\\').collect();
+            let above_open = (1..parts.len()).all(|n| {
+                parts
+                    .get(..n)
+                    .is_some_and(|p| self.is_open(&format!("f:{name}:{}", p.join("\\"))))
+            });
+            if !above_open {
+                continue;
+            }
+            let key = format!("f:{name}:{path}");
+            let fopen = self.is_open(&key);
+            let leaf = parts.last().copied().unwrap_or_default();
+            let r = row(
+                ui,
+                cx.l,
+                depth + 1 + d,
+                Icon::Folder,
+                leaf,
+                Some(fopen),
+                false,
+                false,
+                false,
+            );
+            if r.clicked() || crate::keyboard::tree_toggle(ui, &r, fopen) {
+                self.toggle(&key);
+            }
+            crate::keyboard::context_menu(&r, |ui| {
+                if let Some(x) = crate::folder_menu::items(ui, t, &path, |id| state(cx, id), cx.l) {
+                    out.extra = Some(crate::object_menus::Extra::Folder(x));
+                }
+            });
+            if fopen {
+                self.fields_ui(ui, cx, out, t, all, depth + 1 + d, &path);
+            }
+        }
+        self.fields_ui(ui, cx, out, t, all, depth, "");
+    }
+
+    /// The columns, hierarchies and measures of table `t` directly in display folder `folder`
+    /// (empty: the table's root), one level under `depth`.
+    #[allow(clippy::too_many_arguments)]
+    fn fields_ui(
+        &mut self,
+        ui: &mut Ui,
+        cx: &Cx<'_>,
+        out: &mut Out,
+        t: &Value,
+        all: bool,
+        depth: usize,
+        folder: &str,
+    ) {
+        let name = s(t, "name").to_string();
+        let here = |x: &&(usize, &Value)| crate::folder_menu::in_folder(x.1, folder);
+        for (_, c) in objects(t, "columns").iter().filter(here) {
+            let c = *c;
             let cname = s(c, "name");
             if !all && !self.hit(cname) {
                 continue;
@@ -1060,7 +1117,8 @@ impl Explorer {
             });
         }
         // hierarchies, each with its levels
-        for (_, h) in objects(t, "hierarchy_levels") {
+        for (_, h) in objects(t, "hierarchy_levels").iter().filter(here) {
+            let h = *h;
             let hname = s(h, "name");
             if !all && !self.hit(hname) {
                 continue;
@@ -1116,7 +1174,8 @@ impl Explorer {
                 }
             }
         }
-        for (_, x) in objects(t, "measures") {
+        for (_, x) in objects(t, "measures").iter().filter(here) {
+            let x = *x;
             if !all && !self.hit(s(x, "name")) {
                 continue;
             }

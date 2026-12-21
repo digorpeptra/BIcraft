@@ -364,7 +364,7 @@ impl Engine<'_, '_> {
     /// not one, or its evaluation fails (left to the reference).
     fn constant(&mut self, e: &Expr, t: TabId, s: &Scope) -> Result<Option<V>, Fail> {
         let mut deps = Vec::new();
-        if !self.row_deps(e, t, s.env, &mut deps, 0)? || !deps.is_empty() {
+        if !self.row_deps(s.fc, e, t, s.env, &mut deps, 0)? || !deps.is_empty() {
             return Ok(None);
         }
         Ok(self.scalar(e, s).ok())

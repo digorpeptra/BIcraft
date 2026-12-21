@@ -300,8 +300,9 @@ fn drive(gpu: bool) {
     let shot = &log[2];
     // the same command reached the engine as a click would
     assert!(h.state().sent.iter().any(|c| c.id == "measure.add"));
-    if !gpu {
-        // kittest without wgpu draws no frame: the screenshot says so
+    // kittest draws a frame only with its wgpu feature (`gpu-tests`), which also makes wgpu the
+    // default renderer, `.wgpu()` or not: without it the screenshot says there is no frame
+    if !cfg!(feature = "gpu-tests") {
         assert!(shot["error"].as_str().unwrap().contains("no frame"), "{shot}");
         return;
     }

@@ -1,0 +1,5 @@
+SELECT id, greatest(tiny, 1) AS a, greatest(tiny, 300) AS b, least(big, 1) AS c, least(tiny, 1, id) AS d, greatest(tiny, NULL) AS e, least(age, tiny) AS f FROM people ORDER BY id
+SELECT id, born + INTERVAL 1 MONTH AS a, born - INTERVAL '1 year' AS b, seen + INTERVAL 3 HOUR AS c, seen - INTERVAL '90 minutes' AS d, born + INTERVAL (age) DAY AS e, INTERVAL 2 WEEK + seen AS f, born - born AS g, seen + INTERVAL '1 month 2 days 3 hours' AS h FROM people ORDER BY id
+SELECT id, born + INTERVAL 13 MONTH AS a, born - INTERVAL 1 QUARTER AS b, seen + INTERVAL 1 DECADE AS c, seen - INTERVAL 1 CENTURY AS d, born + INTERVAL 1 MILLENNIUM AS e, seen + INTERVAL 1 MICROSECOND AS f, seen - INTERVAL 25 HOURS AS g, born + INTERVAL '-1 month -1 day' AS h, seen - INTERVAL 1 DAY - INTERVAL 1 MINUTE AS i FROM people ORDER BY id
+SELECT id, born + INTERVAL 1 MONTH, seen - INTERVAL '-1 day', born - born, born + INTERVAL (id) DAYS, seen + INTERVAL '2' HOUR, seen + INTERVAL 1 SECOND, seen - INTERVAL 1 MILLISECOND FROM people ORDER BY id
+SELECT id FROM people WHERE seen > born + INTERVAL 30 YEAR ORDER BY id

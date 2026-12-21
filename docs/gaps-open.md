@@ -167,6 +167,116 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     another table, in a snowflake, beside another pass or for a dimension only `RELATED` reads;
     keys spelt several ways with values outside ASCII or joined through another dimension; a
     reason in the note for every visual that reads the rows.
+  - **DirectQuery, many-to-many relationships, both-direction filters elsewhere and reasons
+    (2026-12-18, later lot).** A many-to-many relationship (`toCardinality` many) from the fact to
+    a dimension the visual reads directly, in a visual of one pass, is answered from groups
+    without a join (`relation_many`, `Dim::many`): the fact's column of the relationship is a
+    group key of its `GROUP BY` and the copy holds the dimension read whole (`whole`), so DAX
+    relates each group to every dimension row of its key, none to a key the dimension lacks (no
+    blank group) and counts each in the total once, as over the rows; `DISTINCTCOUNT` and
+    averages stay exact (the counted column is a key too), so they fold rather than read the rows.
+    A both-direction relationship is now joined also when a filter sits on a dimension joined to
+    the fact directly that filters it one way (the copy narrows the fact's groups as the rows, and
+    the both-direction dimension sees those groups); a filter on that dimension itself, on a table
+    reached through another one, or a second pass keeps the rows. Every visual that reads the rows
+    once groups were tried now names why in `direct_query.rows_because` (the stage `grouped` or
+    `compute` stopped at: security, features, measures, filters, the fact, passes, tables, columns,
+    row expressions, a key held twice, the grouped query). Tested on the five fakes against the
+    rows (`many_to_many`, `both_ways`, `hostile` in `direct_query_fold_tests.rs`), each seen failing
+    without its change. Left: many-to-many relationships read by `RELATED`, in a snowflake or
+    beside another pass; both-direction ones under a filter on the dimension itself or a table
+    reached through another one, in a snowflake, beside another pass or for a dimension only
+    `RELATED` reads; keys spelt several ways with values outside ASCII or joined through another
+    dimension; a fact column both joined to one dimension and grouped for a many-to-many one.
+  - **DirectQuery, many-to-many and both-direction relationships everywhere, keys beyond ASCII
+    (2026-12-19).** A many-to-many step of a snowflake, and every table reached through one, is
+    read whole like a many-to-many dimension, the table before it holding the relationship's
+    column (a group key of the fact, or a column of the joined dimension before it); a
+    many-to-many dimension is answered beside another pass too (`Dim::apart`, formerly
+    `Dim::many`; `chain`, `grouped`).
+    A dimension whose relationship's column the groups also hold as it is (the column of a
+    many-to-many dimension, or one the visual shows or counts) is read whole rather than joined,
+    with every table joined after it. Every active many-to-one relationship filtering both ways is
+    joined as one filtering one way, whatever the filters, in snowflakes, beside other passes and
+    for dimensions only `RELATED` reads: the copy keeps the relationship, the groups hold every
+    column a filter reads, and a dimension row no group names has no fact row a filter could keep
+    (`relation`; the reason `BOTH_WAYS` is gone). Keys spelt several ways with a value outside
+    ASCII, or joined on a column of a dimension joined before it, are joined upper-cased when the
+    source's own upper-casing, read back as the distinct pairs (value, key met) of the same folded
+    join, meets each value with exactly the dimension key the model relates it to, and no two
+    dimension keys share a Unicode upper-casing (`upper_agrees`); else the rows, the note naming
+    non-ASCII keys. `RELATED` across a many-to-many relationship is an error in DAX over the rows
+    as over groups: nothing to fold. Tested on the five fakes against the rows
+    (`many_to_many_chained`, `joined_and_many`, `both_ways`, `text_beyond_ascii`, and `hostile`,
+    `hostile_hops`, `hostile_hops3`, `snowflaked` and `text_keyed`, whose both-direction and
+    non-ASCII cases now fold), each seen failing without its change; PostgreSQL's fake now
+    upper-cases ASCII letters only under `COLLATE "C"`, as PostgreSQL does. Left: a snowflake
+    beside another pass, a relationship filtering both ways or many-to-many activated by
+    `USERELATIONSHIP`, text keys the source's upper-casing meets otherwise than the model (`é`
+    beside `É` on a source that upper-cases `é`), a MySQL key without a known collation and SQL
+    Server text in other code pages read the rows; nothing compared with Desktop.
+  - **DirectQuery, snowflakes beside other passes, activated both-direction and many-to-many
+    relationships, keys the source upper-cases otherwise (2026-12-20).** A snowflake is joined in
+    every pass of a visual that mixes measures activating a relationship (`USERELATIONSHIP`) with
+    others, its first step on the relationship the pass activates when that one links the fact
+    to the step's table (`chain`'s `over`, `many_step`). An activated relationship filtering both
+    ways is joined as one filtering one way, the copy keeping it (`activated_relation`); an
+    activated many-to-many one has its dimension read whole, the pass's groups keyed by the
+    fact's column (`activated_many`). Text keys no join of the source matches as the model does
+    (a source upper-casing `ß`, `é` or the Turkish `i` otherwise than the model) no longer read
+    the rows: the fact is grouped by its key as stored, under the explicit binary collation, the
+    dimension is read whole, and DAX relates the two in the copy (`text_join` gives
+    `KeyJoin::Whole`, `Grouped::apart`); a dimension only `RELATED` reads keeps the rows. A key
+    the source cannot compare exactly keeps the rows and the note now names the collation (`COLLATION`, formerly reported
+    as a key not unique): a MySQL column of an unknown collation or outside utf8mb4, a SQL Server
+    `char` or `varchar` in a code page without a known binary collation. SQL Server `char` and
+    `varchar` in Windows code pages 1250, 1251, 1253, 1255 to 1258 and 874 are compared under
+    the `_100_BIN2` collation of the same code page (`TypeInfo::binary_twin`, `code_page`);
+    Turkish (1254) is left out, its `UPPER('i')` being `İ`. Tested on the five fakes against the
+    rows, over a key in two groups, fact keys missing from the dimension, a blank key, mixed
+    case, `é` beside `É`, `ß` beside `SS` and the Turkish dotted and dotless `i`
+    (`snowflake_beside_pass`, `activated_both_and_many`, `text_whole`, `text_unknown`, and
+    `text_beyond_ascii`, whose dimension holding `É` beside `é` now folds on MySQL, SQL Server,
+    Snowflake and Databricks), each seen failing without its change; on PostgreSQL, which
+    upper-cases ASCII letters only, `text_whole` is answered by the upper-cased join as before.
+    Since 2026-12-20 a `RELATED` through middle tables in a pass activating a relationship is
+    joined too, its first step on the activated relationship, as `RELATED` follows it there
+    (G204, `related_through_middle_in_pass` over the five fake servers, seen failing without the
+    change). Left then: MySQL latin1 keys (a `latin1_bin` join would change how literals compare)
+    and SQL Server keys in the Turkish or a double-byte code page kept the rows (done on
+    2026-12-21, next block); nothing compared with Desktop.
+  - **DirectQuery, keys in other character sets and code pages (2026-12-21).** A MySQL text
+    column in another character set than utf8mb4 (latin1, utf8mb3, …), whatever its collation,
+    is compared converted to utf8mb4, the text the connection receives, under `utf8mb4_bin`
+    (`CONVERT(c USING utf8mb4) COLLATE utf8mb4_bin`, `types::CONVERTED_BIN` and the dialect's
+    `collate`): exact up to trailing spaces, literals included, where `COLLATE latin1_bin` would
+    compare a utf8mb4 literal converted to latin1 (a character latin1 lacks becoming `?`). Its
+    keys are joined as stored, joined upper-cased, or answered from the fact's groups beside the
+    dimension read whole, as utf8mb4 ones are, and its text conditions are sent (G141). SQL
+    Server `char` and `varchar` in a code page BIcraft uses no binary collation of (Turkish 1254,
+    whose `UPPER('i')` is `İ`; the double-byte code pages 932, 936, 949 and 950, where a
+    `_BIN2` collation compares bytes and two byte sequences may decode to one character; a code
+    page BIcraft does not know) are compared as the Unicode text BIcraft reads them as,
+    `CAST(c AS nvarchar(max)) COLLATE Latin1_General_100_BIN2` (`types::UNICODE_BIN2`), so no
+    join meets the Turkish upper-casing and no comparison separates two spellings the client
+    reads as one; the single-byte code pages keep the `_100_BIN2` collation of their own code
+    page, which an index can serve. Tested against the rows on the fakes, which now refuse an
+    explicit `COLLATE` of another character set on such a column and upper-case `i` to `İ`
+    under a Turkish collation: MySQL latin1 keys joined, joined upper-cased and with `é` in the
+    fact beside `É` among the keys and keys the dimension lacks
+    (`mysql_text_keys_in_latin1_are_answered_from_groups`), latin1 text conditions
+    (`mysql_text_conditions_in_latin1_are_sent_converted_to_utf8mb4`); SQL Server Turkish keys,
+    `izmir` beside `Izmir` and the dotted and dotless `i`
+    (`sql_server_turkish_varchar_text_keys_are_compared_as_unicode`), Japanese and Chinese keys
+    (`sql_server_double_byte_varchar_text_keys_are_answered_from_groups`); each seen failing
+    without its change. Left: a MySQL key whose collation could not be read keeps the rows, the
+    note naming the collation; a SQL Server key under a binary Turkish or Azeri collation
+    (`Turkish_BIN2`, compared as it is) is still joined upper-cased under its own collation when
+    its values are ASCII spelt several ways, where `UPPER('i')` is `İ` (found reading the code,
+    not tested: its binary twin could be the Unicode comparison too); SQL Server text in code
+    pages other than 1252 or UTF-8 is decoded
+    only through the `nvarchar` cast the folded queries write (a native query's `varchar` in
+    such a code page is an error asking for the cast); nothing compared with Desktop.
   - One DirectQuery source group: limited relationships between two DirectQuery sources are not
     detected; Desktop's "minimum set" of Dual tables is approximated by every DirectQuery table
     on the one side; an Import table a PBIX stores cannot change mode (edit a PBIP).
@@ -2188,13 +2298,24 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   and an embed token once it has checked it, and names owners to the pods as owners. (8) Docs:
   embedding.md ("Revoking a token", "Renewal in the frame" with an example page),
   server-mode.md, kubernetes.md.
-- **Left.** The embed page and its renewal messages were not exercised in a browser: the glue is
-  built for wasm32, the message parsing and checks unit-tested, the server's and the gateway's
-  sides tested over sockets. Revocation is per server process (a `--read-only` server takes none;
-  read replicas rotate the secret). Behind the controller, asking for a workspace's embed page wakes
-  it without credentials. Tokens are issued and revoked over HTTP and the command line only (the
-  app has no owner screen for them). The embed page offers no export or print.
-- **Effort.** S (a browser check of the embed page and its renewal).
+- **Checked in a browser (2026-12-21, release 0.10.0 on Windows, Chromium through a test host
+  page on another local origin).** The embed page draws the report in the host's frame and its
+  `Content-Security-Policy` names only the allowed origin in `frame-ancestors`; clicking a bar
+  cross-highlights the other visuals; a token posted by the host for the same file is accepted
+  (`accepted: true`) and keeps the frame working after the first token's expiry and leeway; one
+  for another file is refused with its reason; an expired token, and an embed token on the MCP
+  endpoint or the file routes, get 401; revoking the token in use closes the frame's event stream
+  at once and its next requests get 401, the frame retrying with growing delays (1, 2, 4, 8,
+  15 s).
+- **Left.** After a revocation or an expiry without renewal the frame keeps the last drawing under
+  a technical line ("authentication failed (401): check the token") instead of saying in plain
+  words that access to the report has ended, and keeps retrying; the frame gives the browser no
+  accessibility tree (a screen reader finds only an empty text box). Revocation is per server
+  process (a `--read-only` server takes none; read replicas rotate the secret). Behind the
+  controller, asking for a workspace's embed page wakes it without credentials. Tokens are issued
+  and revoked over HTTP and the command line only (the app has no owner screen for them). The
+  embed page offers no export or print.
+- **Effort.** S (the ended-access message), M (the frame's accessibility tree).
 
 ### G164. DuckDB database files as a data source (2026-12-16, issue #30)
 
@@ -2340,14 +2461,40 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   `localsql-answers3.json`; `now()` and the other clock functions, other `date_trunc` parts and
   `strftime` formats (`%n`, which v1.5.6 prints with stray bytes) are refused by name
   ([formats/local-sql.md](formats/local-sql.md#functions)).
-- **Left (stage 2).** TIME_NS, TIME WITH TIME ZONE, BIT, BIGNUM,
-  GEOMETRY and VARIANT columns (and nested types holding them) load as error cells; a `.wal`
+- **Done, more column types (2026-12-21).** TIME_NS and TIME WITH TIME ZONE columns load as M
+  times (to the millisecond; the offset of a TIME WITH TIME ZONE, packed with the time in one
+  word, is dropped), BIT as its bits in text and BIGNUM (any size) as a number, exact within 128
+  bits, else the nearest double, an error cell past a double's range; alone, in LISTs and
+  STRUCTs, in the file and in the rows its `.wal` adds; BIcraft's choice of M types, since what
+  DuckDB's ODBC driver hands Desktop was not observed. A malformed BIT or BIGNUM makes the file
+  damaged. GEOMETRY statistics are skipped, so that a table holding a GEOMETRY column reads its
+  other columns, the GEOMETRY cells being error cells naming the type. A new fixture,
+  `moretypes.duckdb` with its `.wal`, written by DuckDB's v1.5.6 shell, reads as DuckDB answers
+  for every row (`moretypes.csv`) and joins the fuzz seeds
+  ([formats/duckdb.md](formats/duckdb.md#types)).
+- **Done, INTERVAL arithmetic and GREATEST's type (2026-12-21).** A DATE or TIMESTAMP plus or
+  minus `INTERVAL n unit` (every unit DuckDB names, `n` a whole number, a string of one or an
+  integer expression) or `INTERVAL 'text'` (whole amounts with their units) is a TIMESTAMP, the
+  months applied first with the day clipped to the month's end, then the days, then the time, as
+  DuckDB's `Interval::Add` does; DATE minus DATE is BIGINT days; such columns without `AS` take
+  DuckDB's names (`(born + to_months(CAST(trunc(CAST(1 AS DOUBLE)) AS INTEGER)))`,
+  `CAST('1 year' AS INTERVAL)`). `GREATEST` and `LEAST` type their result from the declared types
+  of their integer columns on rows where those are NULL too. All checked against DuckDB v1.5.6's
+  answers (`localsql-queries4.sql`, `localsql-answers4.json`)
+  ([formats/local-sql.md](formats/local-sql.md#interval-arithmetic)).
+- **Left (stage 2).** GEOMETRY values (as well-known text: DuckDB 1.5 stores them as WKB or in
+  shredded layouts, and prints their numbers with its own shortest form) load as error cells; a
+  table holding a VARIANT column is refused whole (its statistics follow the shredded type DuckDB
+  chose for it); a `.wal` inserting into a table with a GEOMETRY or VARIANT column, and one
   holding an ALTER change listed as refused, an encrypted log, and one
   written before DuckDB 1.1 are refused (checkpoint first);
-  encrypted files are refused. SQL outside BIcraft's subset (other functions, `INTERVAL`
-  arithmetic) is refused by name, and so is an `Odbc.Query` result column without `AS` that holds
-  a window function or a subquery. The integer type of `GREATEST` or `LEAST` on a row where a
-  column argument is NULL was not compared with DuckDB. The Navigator's shape and the M were not
+  encrypted files are refused. SQL outside BIcraft's subset (other functions, an INTERVAL result
+  such as `TIMESTAMP - TIMESTAMP`, fractional interval amounts, typed literals) is refused by name,
+  and so is an `Odbc.Query` result column without `AS` that holds a window function or a subquery:
+  DuckDB prints a window's whole `OVER` clause (an `ASC` only when written, `count()` for
+  `COUNT(*)`, a `RANGE` frame over everything as `ROWS`) and a subquery's whole statement in its
+  own spelling (`INNER JOIN … ON ((…))`, `x = ANY(SELECT …)` for `IN`), checked with the v1.5.6
+  shell but not yet reproduced. The Navigator's shape and the M were not
   compared with Desktop: that needs DuckDB's ODBC driver installed on the
   maintainers' machine (the maintainer's OK).
 - **Effort.** S (the Desktop check).
@@ -2499,28 +2646,360 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   | Visual | Stops at | Past the cap since this lot |
   |---|---|:-:|
   | Table: rows | the snapshot's 1,000 rows | yes (`visual.rows` windows) |
-  | Matrix: rows | the body rows built from the snapshot's 1,000 data rows | no |
-  | Matrix: column groups | the groups among the same 1,000 data rows (then `MAX_MATRIX_COLUMNS`) | no |
-  | Multi-row card: cards | the snapshot's 1,000 rows | no |
-  | Column, bar and combo charts: categories | the snapshot's 1,000 rows (`charts::MAX_SCROLLED_CATEGORIES`; fewer categories with a legend) | no |
-  | Waterfall with a breakdown: categories | the same 1,000 (`MAX_SCROLLED_CATEGORIES`) | no |
-  | Line and area charts: categories | 400 drawn (no scroll bar: they fit) | no |
-  | Slicers (list, new list, buttons, tiles): items | the snapshot's 1,000 rows (`slicers::MAX_ITEMS`) | no |
+  | Matrix: rows | the body rows built from the snapshot's 1,000 data rows | yes since the matrix lot (body-row windows, up to 100,000 data rows) |
+  | Matrix: column groups | the groups among the same 1,000 data rows (then `MAX_MATRIX_COLUMNS`) | yes since the matrix lot (the grand total's levels list every group) |
+  | Multi-row card: cards | 200 drawn of the snapshot's 1,000 rows | yes since the matrix lot |
+  | Column, bar and combo charts: categories | the snapshot's 1,000 rows (`charts::MAX_SCROLLED_CATEGORIES`; fewer categories with a legend) | yes since the chart lot (category windows, up to 100,000 rows) |
+  | Waterfall with a breakdown: categories | the same 1,000 (`MAX_SCROLLED_CATEGORIES`) | yes since the chart lot (windows of steps) |
+  | Line and area charts: categories | 400 drawn (no scroll bar: they fit) | yes since the line lot, over a categorical axis (category windows) |
+  | Slicers (list, new list, buttons, tiles): items | the snapshot's 1,000 rows (`slicers::MAX_ITEMS`) | yes since the matrix lot, a slicer of one field; a hierarchy slicer's top-level items since the line lot |
   | Gantt: tasks | the engine's 1,000 rows (`GANTT_MAX_ROWS`) | no |
   | HTML viewer (`page.html`): every visual above | the snapshot's rows | no |
-- **Left.** A matrix scrolls through the rows and column groups of the snapshot's 1,000 data rows,
-  charts through their 1,000 categories, slicers through 1,000 items, multi-row cards through
-  1,000 cards; Desktop reads further rows as it scrolls. They need a window of their own: a
-  matrix's rows are built from flat rows with subtotals (its window must start on a body row, not
-  a data row), a chart's categories from category × series rows with the value axis over every
-  category; `visual.rows` returns the flat rows of any visual already. A table with visual
-  calculations or "Show value as" stops at the snapshot's rows (their values read the rows before
-  a window). Under a server's own views (`bicraft-cli serve`, a reader's view state of its own),
-  `visual.rows` reads under the session's state, as `visual.records` does. The HTML viewer's
-  waterfall breakdown keeps the classic look's bar under its steps (Fluent 2's is thinner and
-  translucent) and does not move its plot right for a first 35° label, as the renderer does.
+- **Done (2026-12-18, matrices, multi-row cards and slicers past the snapshot's rows).** The
+  `visual.rows` windows (one mechanism) now serve a matrix with row fields, a multi-row card and a
+  slicer of one field (classic list, horizontal tiles, new list, buttons). A matrix's window is a
+  range of its body rows: `visual_window` (`crates/engine/src/preview.rs`) reads a matrix's whole
+  result (at most `visual_rows::MATRIX_SOURCE_ROWS`, 100,000 data rows, else `unsupported`) and
+  `visual_rows::cut_matrix` builds its body rows with the renderer's own
+  `bicraft_render::matrix_outline` (the members in the matrix's order, an expanded member's
+  subtotal row on top or at the bottom, its children; `tables::outline`, which `matrix_body` uses
+  too), then keeps the leaves and subtotal rows of the window's members and of the members above
+  its first row, the grand total's levels whole, and says where it is (`data.body`: `rows`,
+  `lead`, `count`, `depth`). The renderer drops the `lead` rows, draws the window at its place
+  among every body row (`Layout::offset`, `rows`, `further`, as a table's), takes the deepest
+  level from the whole matrix (bold levels alike in every window) and its column groups from the
+  grand total's levels too (the same columns in every window). The app reads a matrix's body rows
+  in windows from its first one when its result has more rows than the snapshot gives
+  (`crates/ui/src/visual_rows.rs` `windowed`), a multi-row card's and a slicer's as a table's; the
+  status bar says why when a window is refused. A matrix lays out up to 2,000 body rows and 1,008
+  members a level (300 and 500 before), a multi-row card 1,000 cards (200 before); a slicer's
+  items not read yet and a card not read yet are blank until they come (`slicers::Items`,
+  `bodies::Cards`). Tests:
+  `a_matrix_of_5000_body_rows_scrolls_to_its_last_row_through_a_window`,
+  `a_matrix_windows_subtotal_rows_at_the_bottom_start_on_their_total` (`tables_tests.rs`),
+  `a_multi_row_card_of_3000_cards_scrolls_to_its_last_through_a_window`,
+  `list_slicers_of_3000_items_scroll_to_their_last_through_a_window`
+  (`crates/render/src/tests.rs`), `windows_read_a_matrixs_body_rows_past_the_snapshots`
+  (`visual_rows_tests.rs`), `a_matrix_of_5000_body_rows_scrolls_to_its_last_row`,
+  `a_multi_row_card_and_a_list_slicer_of_3000_items_scroll_to_their_last`,
+  `the_app_holds_one_window_per_visual_however_far_the_reader_scrolls`
+  (`visual_rows_ui_tests.rs`).
+- **Done (2026-12-18, charts' categories past the snapshot's).** The `visual.rows` windows serve
+  column, bar and combo charts and a waterfall with a breakdown. A chart's rows are category ×
+  series, so its window is a range of its categories, every series of each: `visual_window`
+  reads a chart's whole result (at most `visual_rows::CHART_SOURCE_ROWS`, 100,000 rows, else
+  `unsupported`) and `visual_rows::cut_chart` numbers its categories in order of first appearance
+  (the renderer's order), keeps the rows of the window's (at most 1,000 categories and 5,000
+  rows, the rows the renderer reads), and says where it is (`data.categories`: `all`, `offset`,
+  `lead`, `count`, and `series`, the legend's values over the whole result). A waterfall scrolls
+  by steps: `offset` and `limit` count its steps, counted per category by the renderer's own
+  `bicraft_render::waterfall_steps` (`charts::item_sums`, `item_changes`, shared with
+  `waterfall_breakdown`); its window starts on the category that holds step `offset`, gives the
+  category before it (its first steps change from it, `lead`) and says where its steps lie
+  (`categories.steps`). The renderer places a window's categories at their index among all of
+  them (`data::chart_data_of`, `CatWindow`: those not held blank, without values), so the scroll
+  bar's range, thumb and accessible value span every category, and takes the legend's series
+  from `categories.series`, so the legend, the series' order and their colours are the same in
+  every window; a waterfall draws the window's steps after the steps before it
+  (`waterfall_chart`, `held`). The value axis spans the categories held (the window's, as it
+  spanned the snapshot's before): Microsoft Learn's "Data point limits and strategies by visual
+  type" does not say what Desktop's does, and it is not observed. The app reads a chart's
+  categories in windows from its first one when its data in the snapshot is truncated
+  (`crates/ui/src/visual_rows.rs` `windowed`; a chart sorted by its values counts no rows past
+  those given, `total_rows` null), one window per visual of the page shown, a waterfall's
+  window held in steps. Charts whose categories are not one to one with the scroll bar's stay on
+  the snapshot's categories and the status bar says why: an axis expanded several levels, small
+  multiples, a continuous axis (a date or number category whose axis is not set categorical; it
+  lays out every category it reads), a waterfall without a breakdown (it fits its categories).
+  Learn gives Desktop's windows as 500 categories for column and bar charts and 30 for a
+  waterfall with a breakdown, and its series as the top 60; BIcraft reads 1,000 categories (or
+  steps) a window and draws 12 series, unchanged by this lot. Tests:
+  `a_column_chart_of_5000_categories_scrolls_to_its_last_through_a_window`,
+  `a_clustered_bar_chart_of_3000_categories_and_3_series_keeps_its_legend_and_colours_across_windows`,
+  `a_waterfalls_breakdown_scrolls_past_1000_categories_through_a_window`
+  (`crates/render/src/tests.rs`), `windows_read_a_charts_categories_past_the_snapshots`,
+  `windows_read_a_waterfalls_steps_past_the_snapshots`,
+  `charts_whose_categories_are_not_one_to_one_are_refused` (`visual_rows_tests.rs`),
+  `a_column_chart_of_5000_categories_scrolls_to_its_last_category`,
+  `the_app_holds_one_window_per_chart_however_far_the_reader_scrolls`,
+  `a_chart_over_a_continuous_axis_says_it_keeps_its_first_categories`
+  (`visual_rows_ui_tests.rs`).
+- **Done (2026-12-18, line and area charts, hierarchy slicers).** Microsoft Learn's "Data point
+  limits and strategies by visual type" (read 2026-12-18, updated 2026-11-27) gives no numbers for
+  line and area charts: it refers them to "High-density line sampling in Power BI" (read
+  2026-12-18, updated 2026-11-20), whose sampling is for a continuous x-axis only (at most 3,500
+  points shown, 60 series; other axes fall back to an older sampling it does not detail), and
+  gives a combo chart the column chart's windows of 500 categories; slicers get windows of 200
+  values. Neither page says what Desktop does with a line over a categorical axis of many
+  categories (not observed: no Desktop in this lot). BIcraft scrolls it as a column chart (its
+  choice): line, area, stacked area and 100 % stacked area charts over a categorical axis fit up
+  to 400 categories as before (`charts::LINE_CATEGORIES`, `axes::Bands::at_most`, no least
+  width), draw more 400 at a time from the reader's first one with the category scroll bar
+  (thumb, track, wheel, keys, accessibility tree), read up to 1,000 categories from the snapshot
+  (`charts::line_data`; 400 before) and past them the `visual.rows` category windows
+  (`visual_rows::category_chart` now lists them), the legend's series and colours the whole
+  result's. Over a continuous axis (dates, numbers not set categorical) they keep today's drawing,
+  the first 400 categories without a bar, and the engine refuses their windows with the reason,
+  said in the status bar. A hierarchy slicer (a slicer of several fields: BIcraft lists its top
+  level, its chevrons do not expand, so no expanded level has to stay on the snapshot) reads its
+  top-level items through the same windows: `visual_window` cuts its whole result (at most
+  100,000 rows) by its first field's values with `cut_chart` (`ChartCut::items`), every row under
+  each, and the renderer lists the window's items at their place among all of them
+  (`slicers::Items` from `data.categories`); the app reads them from the first one when its data
+  in the snapshot is truncated (`visual_rows::by_item`), one window per visual. Tests:
+  `a_line_chart_of_5000_categories_scrolls_to_its_last_through_a_window`,
+  `a_stacked_area_keeps_its_legend_and_colours_across_windows`,
+  `a_line_over_a_date_axis_keeps_its_first_400_categories`,
+  `a_hierarchy_slicers_top_level_items_scroll_past_1000_through_a_window`
+  (`crates/render/src/tests.rs`), `windows_read_a_line_and_an_areas_categories_past_the_snapshots`,
+  `windows_read_a_hierarchy_slicers_top_level_items_past_the_snapshots` (`visual_rows_tests.rs`),
+  `a_line_chart_of_5000_categories_scrolls_to_its_last_category`,
+  `a_line_over_a_date_axis_keeps_its_drawing_and_says_so`,
+  `a_hierarchy_slicer_of_3000_top_level_items_scrolls_to_its_last` (`visual_rows_ui_tests.rs`).
+- **Done (2026-12-19, one evaluation per scroll, dropdowns, visual calculations).** Scrolling a
+  visual evaluates its result once, not once per window: `visual_window`
+  (`crates/engine/src/preview.rs`) cuts every window from the visual's whole result, kept between
+  window reads in the evaluation state (`visual_rows::Wholes`: at most 4 results and 400,000 rows
+  together, the least recently used going first; a result larger than that alone is not kept).
+  Its key is everything the result depends on, from the counters the session's caches already
+  use: the data's generation (a refresh), the model's hash (a measure or any model edit), the
+  visual's hash (its fields, query, formatting rules, expansion), the filters under the reader's
+  state (`filters::collect` on the effective report: report, page and visual filters, slicer
+  selections, cross-filters, bookmarks applied), the clock's day; View as and a server's model
+  roles evaluate in a state of their own (`preview_rls.rs`), whose kept results are its own. A
+  table's, a multi-row card's and a one-field slicer's window is now cut too
+  (`visual_rows::cut_rows`, from a result of at most 100,000 rows, `TABLE_SOURCE_ROWS`; a window
+  past those of a larger table is evaluated on its own, as before), so their visual calculations
+  and "Show value as" are computed over the whole result, then cut: a running sum or a percent of
+  the grand total on row 4,000 is the whole table's (a table of more than 100,000 rows with them
+  still stops at the snapshot's rows). As a side effect a window's gradient and rule colours are
+  scaled over the whole result, as the snapshot's are (they were scaled over the rows from the
+  window's on). A dropdown slicer's open list scrolls through every value
+  (`crates/ui/src/slicer_dropdown.rs`): it draws only the rows in view, those past the snapshot's
+  read through the same windows as a list slicer's (the list's first row in view is the slicer's
+  scroll position; the renderer gives the popup the items held with their place, `offset` and
+  `all`), and its new search box searches every value: in place, by label, when the snapshot holds
+  them all, else through the engine, `visual.rows {search}` (the rows whose first value holds the
+  text, case ignored, as the engine writes the value: a date as an ISO date, a number without its
+  format; BIcraft's choice), the list then scrolling through the matches. Range, before, after,
+  single-value and relative-date modes need no list: range modes and the single-value slider
+  already take their ends from the column's whole stored data (`slicer.domain`, `add_domain`,
+  `crates/engine/src/snapshot_visual.rs`, not the snapshot's rows), and relative dates read no
+  value. A matrix's body rows are laid out once with its result too (`visual_rows::matrix_outline`, kept
+  beside it), not once per window. BIcraft's own numbers, measured on one Windows machine (AMD
+  Ryzen AI 9 365, test profile without debug information, other builds running; `visual.rows`
+  called 20 times at evenly spaced offsets, three runs each, the old code built from the same
+  tree): a table of 45,000 rows (N and its sum) took 695 to 801 ms for its 20 windows before and
+  45 to 69 ms now (the first window evaluates, the next 19 take under 1 ms each); a matrix of
+  45,000 data rows (45 members of 1,000 leaves, with subtotals) 3.6 to 3.7 s before and 0.75 to
+  0.79 s now (about 30 ms a window, the cut). 100,000 rows were not measured: BIcraft's
+  evaluator refuses more than 50,000 groups of a table loaded from M, before and after this
+  change alike. Tests (`visual_rows_tests.rs`):
+  `scrolling_through_a_visual_evaluates_its_result_once`,
+  `the_results_kept_for_windows_stay_within_their_cap`,
+  `a_window_follows_every_change_of_what_its_result_depends_on` (a measure edit, a page filter, a
+  slicer selection and its clearing, View as and back), `a_window_follows_a_refresh_of_the_data`,
+  `running_sums_and_percents_of_the_total_past_the_snapshot_are_the_whole_tables`,
+  `a_slicers_search_reads_every_value`; (`visual_rows_ui_tests.rs`)
+  `a_dropdown_slicers_list_scrolls_past_the_snapshots_values`,
+  `a_dropdown_slicers_search_reads_every_value`.
+- **Done (2026-12-20, past 100,000 rows, the snapshot's matrix, slicers, server readers).** The
+  whole results kept for windows are bounded by their memory, not their rows
+  (`visual_rows::Wholes`: at most 4 results and 256 MiB together, estimated from their values,
+  a matrix's row layout counted with it, the least recently used going first; 400,000 rows
+  before), and a table's, a multi-row card's, a slicer's and a matrix's result is evaluated whole
+  up to 1,000,000 rows (`TABLE_SOURCE_ROWS`, `MATRIX_SOURCE_ROWS`, the cap of visual calculations'
+  rows; 100,000 before). BIcraft's choice, the simplest bound: one result per visual and reader
+  state under the same key and eviction as before, so visual calculations and "Show value as"
+  are computed over the whole table and cut, and a scroll never evaluates twice; a result larger
+  than 256 MiB alone is not kept, its key is remembered (16 at most), and then a table's windows
+  are evaluated on their own each (as past 100,000 rows before; a search there is refused as
+  unsupported, it would read the first values only) and a matrix's rows past the snapshot's are
+  refused as unsupported. A matrix of 150,000 data rows now scrolls to its last row and its
+  subtotals; a window past the last row is empty, not an error. The snapshot's own matrix rows
+  come from the kept whole result when there is one (`preview::kept_matrix_rows`: the rows of
+  `visual.rows`'s first window, cached under its key), so the first screen and the windows agree
+  without waiting for a scroll. A list slicer's "Select all" check box is computed over every
+  value when a window of them is held (`slicers.rs` `select_all_state`: the selection's own count
+  among all the values, inverted or not), no longer over the window's. A dropdown's search past
+  the snapshot matches each value's label as the reader sees it (`visual_rows::Labels`: the
+  field's format string, the model's culture, a blank as the UI's word, through
+  `bicraft_render::value_text`, the renderer's own formatting): "4,999" finds 4999 under `#,0`.
+  Under `bicraft-cli serve` a reader's `visual.rows` and `visual.records` read its own view: the
+  browser app and the desktop app's remote mode send them as `view.interact {action: "rows" |
+  "records"}` to the view's `api/interact` (`bicraft_ui::remote::view_read`), which answers
+  without changing or rebroadcasting the view's state; `records_in` now also reads under the
+  view's View as, as its snapshot and exports do. The kept results are already per reader state:
+  their key holds the filters under the reader's slicers and selections, and View as or a
+  server's model roles evaluate in a state of their own. BIcraft's own numbers, measured on one
+  Windows machine (AMD Ryzen AI 9 365, test profile without debug information, other builds
+  running; three runs; the old code built from the same tree): 20 windows at evenly spaced
+  offsets past row 100,000 of a 300,000-row table (N and its sum) took 6.5 to 8.5 s before (each
+  window evaluated on its own) and 0.37 to 0.40 s now (the first window evaluates, 0.36 to
+  0.39 s, the next 19 are cut). Tests (`visual_rows_tests.rs`):
+  `windows_past_100000_rows_are_cut_from_one_evaluation`,
+  `running_sums_and_percents_of_the_total_past_100000_rows_are_the_whole_tables`,
+  `a_matrix_of_150000_data_rows_scrolls_to_its_last_row`,
+  `the_snapshots_matrix_rows_come_from_its_kept_result`,
+  `a_slicers_search_matches_its_values_as_the_reader_sees_them`,
+  `the_results_kept_for_windows_stay_within_their_cap` (now by bytes);
+  `select_all_is_over_every_value_not_the_windows` (`crates/render/src/tests.rs`);
+  `a_views_rows_and_records_follow_its_view_as` (`export_data_tests.rs`);
+  `readers_read_the_rows_of_their_own_view` (`crates/mcp/tests/http_viewer.rs`).
+- **Done (2026-12-20, charts past 100,000 rows and over a continuous axis).** A chart's
+  categories are cut from results of up to 1,000,000 rows (`visual_rows::CHART_SOURCE_ROWS`,
+  100,000 before), kept for windows under the same 256 MiB as a table's, and the renderer places
+  a window among up to 1,000,000 categories (`data::MAX_WINDOWED_CATEGORIES`): a column chart of
+  150,000 categories scrolls to its last; a window past the last category is empty. A continuous
+  axis (dates, numbers not set categorical) is not scrolled, as in Power BI: a line, area,
+  column or combo chart over one draws its whole range from its points reduced for drawing.
+  Microsoft Learn's "High-density line sampling in Power BI" (read 2026-12-20, updated
+  2026-11-20) gives 3,500 points a visual and the low and high of each bin, series by series;
+  where it is silent (how many bins, the ends) BIcraft chose bins of equal numbers of categories
+  in the axis' order, as many as 3,500 points allow for every line, the categories holding a
+  line's low or high kept with all their rows, and the first and last categories kept
+  ([render.md](render.md#continuous-axes-past-their-points-2026-12-20-35)). The engine reduces the
+  whole result (`bicraft_render::continuous_keep`, `visual_rows::reduced`): `visual.rows` on
+  such a chart answers its whole range (`data.categories.sampled`, every category of the result)
+  instead of refusing it, the app reads it at once when the snapshot's rows are truncated, and
+  the renderer draws every category of that window (`CatWindow::sampled`, up to 3,500); without
+  one it draws every category the snapshot gives (1,000 at most; 400 before). BIcraft's own
+  numbers (one Windows machine, AMD Ryzen AI 9 365, test profile without debug information,
+  other builds running; three runs) for a line of 1,000,000 points (one
+  series, numbers 0 to 999,999): the first draw is the snapshot's, as before (the snapshot 10.0 to
+  12.9 s, most of it loading the table from M; drawing its points 10.8 to 13.6 ms for the 400
+  drawn before, 11.5 to 16.4 ms for the 1,000 drawn now); the whole range follows, read in 3.0
+  to 4.0 s (`visual.rows`: the whole result evaluated and reduced to 3,499 points) and drawn in
+  10.5 to 16.4 ms. Before, the whole range was never drawn. Tests:
+  `a_chart_of_150000_categories_scrolls_to_its_last_through_a_window`,
+  `a_line_over_a_continuous_axis_gives_its_whole_range_reduced` (`visual_rows_tests.rs`),
+  `a_line_over_a_continuous_axis_draws_its_whole_range_from_its_reduced_points`
+  (`crates/render/src/tests.rs`), `a_line_over_a_date_axis_draws_its_whole_range` (50,000 days),
+  `a_column_chart_over_a_number_axis_draws_its_whole_range` (`visual_rows_ui_tests.rs`).
+- **Done (2026-12-21, small multiples and expanded axes).** A chart split into small multiples
+  scrolls through every multiple: the grid orders them by value (`bicraft_render::multiple_ranks`,
+  shared with the engine) and, past the panels it shows (its rows × columns, else up to 36 laid
+  out as before), scrolls by rows of panels from the reader's position with a scroll bar at its
+  right (`scroll_view` unit `multiples`, `per` the grid's columns: the app's arrows, pages,
+  thumb, track and wheel go by rows, `crates/ui/src/visual_scroll.rs`); a panel no longer scrolls
+  its own categories. Past the snapshot's rows `visual.rows` cuts windows of multiples from the
+  kept whole result (`visual_rows::cut_multiples`, `data.multiples`, every row of each panel, at
+  most 5,000 rows a window), which the app reads from 12 multiples above the first in view; the
+  app no longer asks again for a window it already read from the same offset (a window cut short
+  by its row cap would have been asked for in a loop). Before, the grid drew the first 36
+  multiples the snapshot's rows held. A chart whose axis is expanded several levels now reads
+  windows of its categories, numbered by their values at every level shown (up to four, as the
+  renderer), each with its labels at every level, so a group cut by a window's edge keeps its
+  label (the renderer joins the levels' labels); a waterfall expanded several levels is still
+  refused. Desktop's grid scroll bar, its step and its default number of panels are not observed
+  ([render.md](render.md#small-multiples-and-expanded-axes-past-the-snapshot-2026-12-21-35)).
+  Tests: `small_multiples_scroll_through_500_multiples_to_the_last` (`crates/render/src/tests.rs`),
+  `windows_read_a_charts_small_multiples_past_the_snapshots` (3,000 multiples),
+  `windows_read_an_axis_expanded_two_levels_past_the_snapshots` (`visual_rows_tests.rs`),
+  `a_charts_500_small_multiples_scroll_to_the_last` (`visual_rows_ui_tests.rs`).
+- **Done (2026-12-21, exports and the HTML viewer).** A visual exported is drawn as on screen,
+  from the reader's scroll position ([render.md](render.md#exports-drawn-as-on-screen-2026-12-21-35)):
+  `report.render`, `report.export_pdf` and `report.print` take the reader's positions (`scroll`,
+  `{visual name: first item}`; the app's Export to PNG, Export to PDF and Print send them, on the
+  desktop and as a viewer of a server) and read, for each visual whose result has more rows than
+  the snapshot gives, the window the app reads, through `visual.rows`'s own path under the
+  export's view (`crates/engine/src/export_windows.rs`), so a chart over a continuous axis draws
+  its whole range reduced to at most 3,500 points, a table's, a matrix's and a chart's scroll
+  range spans the whole result, and small multiples, tables, matrices and charts scrolled past
+  the snapshot's rows show the rows in view. The rule of which visual reads a window and from
+  where is one function for the app and the exports (`bicraft_render::further`, moved from
+  `crates/ui/src/visual_rows.rs`). `bicraft FILE --render` draws the app's window, which reads
+  its windows as the app does (not covered end to end by a test). The HTML viewer (`page.html`): a waterfall breakdown's scroll bar
+  takes the renderer's thinner, translucent look under Fluent 2 (`STEP_BAR`) and the plot moves
+  right for a first 35° label (`turnedPlotLeft`); small multiples are ordered by value and scroll
+  by rows of panels through every multiple (`smallMultiples`, `scBar`'s `per`), reading windows
+  past the snapshot's rows through the view's `rows` interaction as the app does. Tests:
+  `a_png_export_of_a_line_over_150000_numbers_draws_its_whole_range`,
+  `a_pdf_export_of_a_line_over_150000_numbers_draws_its_whole_range`,
+  `an_exported_table_keeps_the_readers_scroll_position_past_the_snapshot`
+  (`visual_rows_tests.rs`), `a_waterfalls_breakdown_scrolls_over_the_fluent_2_bar`,
+  `a_waterfalls_first_turned_label_moves_its_plot_right`,
+  `small_multiples_scroll_through_every_multiple`,
+  `small_multiples_read_their_window_past_the_snapshot` (`crates/view/tests/page.rs`).
+- **Left.** Desktop's drawing of a continuous axis past 3,500 points (its bins, its ends) and
+  of a line over a categorical axis of many categories (its least category width, or a sample)
+  is not observed. A chart's result past 1,000,000 rows is refused past the snapshot's
+  categories. A table or matrix past 1,000,000 rows, or
+  whose result exceeds 256 MiB: a table's windows are then evaluated one by one (its visual
+  calculations and "Show value as" stop at the snapshot's rows), a matrix's rows past the
+  snapshot's are refused; Desktop reads further rows as it scrolls. Desktop's search box
+  in a dropdown is not compared.
   Not compared with Desktop: the thumb's place once scrolled, the wheel's step, how Desktop sizes
-  the columns of a wide matrix, and whether a chart's value axis follows the categories shown.
+  the columns of a wide matrix, whether a chart's value axis follows the categories shown
+  (BIcraft's spans the window's categories), and whether Desktop's Export to PDF keeps a
+  visual's scroll position.
+- **Effort.** M.
+
+### G212. Continuous axes reduced while evaluated (2026-12-21)
+
+Since 2026-12-20 (G165) a line, area or column chart over a continuous (number or date) axis
+draws its whole range, reduced to at most 3,500 points (`docs/render.md`, "Continuous axes past
+their points"). The reduction runs after the whole result is evaluated: on 1,000,000 categories
+that costs 3.9–4.3 s before the drawing (measured 2026-12-21: release build, one core of a small
+Linux machine, a line of Sum(Y) by a 1,000,000-value number column, three runs; the same range
+read again from the kept result takes 1.7 ms). The first display of that chart took 10.6–10.9 s
+in the same run, most of it the test's own table being generated by Power Query, which is not
+separated from the snapshot's share.
+
+- **Want.** The range reduced while it is evaluated: the axis cut into the intervals the drawing
+  keeps, each series' lowest and highest point (and the first and last category) computed per
+  interval in one pass over the column store, without making one group per category; the
+  points drawn stay the same as today's (a test comparing both on the same data). Then measure
+  again on the same case and on a model whose data is already loaded (a PBIX), separating the
+  snapshot's evaluation from the data load. Target, estimated: under 0.5 s for 1,000,000
+  categories on one core.
+- **Where.** `crates/engine/src/visual_rows.rs` (`reduced`), `crates/render/src/sampling.rs`
+  (`continuous_keep`), the evaluator's grouping over storage (`crates/engine/src/preview_eval_storage.rs`).
+- **Effort.** M.
+
+### G220. Merging PBIP branches by object (2026-12-21)
+
+Teams that keep a PBIP project in git report merge conflicts when two branches change different
+objects of the same file (two measures added to one table, a visual moved on one branch and
+retitled on the other), and when a save only changes the order of objects (raised in public user
+forums, 2026-12-21). `bicraft-cli diff` and `file.textconv` compare by object; nothing merges by
+object.
+
+- **Want.** A three-way merge by object for `.tmdl` files, `model.bim` and PBIR JSON files: a
+  command, `bicraft-cli merge`, and a git merge-driver form; a property changed on one side takes
+  that side; both sides to different values is a conflict, reported by object and property; a
+  rename recognised by `lineageTag` follows the object; order changes alone are not changes;
+  ours' order and text kept for everything unchanged. The setup lines for git in `docs/diff.md`.
+- **Where.** `crates/diff`, `crates/tmdl`, `crates/tmsl`, `crates/pbir`, `crates/engine`,
+  `apps/bicraft-cli`.
+- **Effort.** M.
+
+### G221. Power Query editor responsiveness (2026-12-21)
+
+Users of other tools report that renaming one applied step re-runs the preview for minutes and
+that long queries make the editor sluggish (public user forums, 2026-12-21). BIcraft's editor was
+not measured on such queries.
+
+- **Want.** Measured on a 30-step query over a 1,000,000-row file (BIcraft's own numbers): no
+  evaluation for renaming a step or the query; the cached preview for a step already evaluated;
+  an edit of step k re-evaluating from k only; previews in the background, cancelled by a newer
+  edit, reading only the rows shown where the steps allow; every column action working on many
+  selected columns at once.
+- **Where.** `crates/ui` (the editor), `crates/engine` (`query.*`), `crates/data`.
+- **Effort.** M.
+
+### G222. Report authoring frictions (2026-12-21)
+
+Points users of other tools raise when building reports (public user forums, 2026-12-21), not
+checked in BIcraft.
+
+- **Want.** An audit table in `docs/desktop.md`, then: the Format pane shows the clicked visual's
+  cards wherever it is clicked (its empty space, inside a group); several selected visuals
+  formatted at once (shared cards, mixed values, one undo step, through a command); the Data
+  pane's search staying immediate on a model of 10,000 columns and measures; a list slicer's
+  whole row as its click target, long labels cut with a tooltip, its box at 3:1 contrast in every
+  theme.
+- **Where.** `crates/ui`, `crates/render`, `crates/engine`.
 - **Effort.** M.
 
 ## P3
@@ -2552,8 +3031,17 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     at each click). Assessed 2026-12-02 and left: one evaluation would mean carrying two filter
     contexts per group through the visual evaluator's storage-engine paths and its caches, for
     no answer that differs.
-  - Drawing not compared with Desktop's: the pie highlight (share of the slice's area), ribbon
-    charts, line series of combos and Q&A visuals (decomposition trees: G34).
+  - Drawing of highlights **checked against Power BI Desktop 2.161.851.0 (Store) on
+    2026-12-18** ([render.md](render.md#highlights-in-ribbon-charts-combo-lines-and-pies)): the
+    pie's highlighted share of the slice's area was already Desktop's; its labels now show the
+    highlighted value and its share of the whole pie, `(0%)` alone on a slice with nothing
+    highlighted; a ribbon chart's segments fade with their highlighted part opaque from the axis
+    side, its ribbons joining only highlighted parts of consecutive columns; a combo's lines are
+    drawn through the highlighted values only, over the blanks
+    (`highlighted_ribbons_combo_lines_and_pie_labels_draw_as_desktop`). Left: Q&A visuals
+    (decomposition trees: G34); the combo's secondary ticks under a highlight differ
+    ([G196](#g196-highlight-drawing-label-units-and-axes-2026-12-18); the pie labels' display
+    unit and the ribbon chart's value axis are Desktop's since 2026-12-19).
   - A selection of several points over columns of several tables (2026-12-01): besides one `In`
     per table, the filter holds one `In` over the points' whole tuples, which the evaluator
     applies on each table whose many-to-one relationships reach all those tables
@@ -2620,11 +3108,23 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     2026-11-24 See records on a mark of several points lists the rows of every point (the hit's
     `points` reach `visual.records`, a `UNION` of one `CALCULATETABLE` per point), and the org
     chart's collapse buttons are hit regions (`view.interact` `tree_toggle`: the app saves it
-    with `visual.toggle_node`, a reader keeps it in the view state). Left: a matrix cell's and a
-    scatter point's `highlight` are not observed (written per column), nor how `valueMap` shows
-    numbers and dates; the bookmark's `explorationState.version` (Desktop writes `1.3` with a
-    selection) and `options.targetVisualNames` (the visuals selected on the canvas) are not
-    written; a mark selects at most 1,000 points; the viewer's
+    with `visual.toggle_node`, a reader keeps it in the view state). Since 2026-12-18, checked
+    against Desktop 2.161.851.0 ([interaction-oracle.md](interaction-oracle.md#matrix-cells-scatter-points-bookmark-options)):
+    a matrix cell's `highlight` names only the clicked cell's measure in `metadata` (the click
+    sends it, `view.interact select` `measure`), a scatter point's one key per grouping column,
+    `valueMap` holds numbers and dates as text (the model culture's general date pattern), the
+    bookmark's `explorationState.version` is `1.3` with a selection or drill and `1.0` without,
+    `options` holds `targetVisualNames` (the selection's visual, or the visuals given) and only
+    the suppress flags set (not Desktop's `preserveNewVisualVisibility`, which bookmark schema
+    2.1.0 does not define; Desktop wrote it with schema 2.3.0, which Microsoft has not published:
+    on 2026-12-18 the json-schemas repository's `main` and `live` branches held bookmark schemas
+    up to 2.1.0 and the 2.2.0 and 2.3.0 schema URLs answered 404, so BIcraft keeps writing 2.1.0,
+    the latest it can validate, reads Desktop's 2.3.0 bookmarks and validates them against 2.1.0,
+    the newest vendored minor), and a bookmark of some visuals
+    keeps every visual's state (`matrix_cells_scatter_points_and_table_rows_bookmark_as_desktop_writes_them`,
+    `desktops_bookmarks_of_cells_points_and_rows_select_them_again`). Left: Ctrl+click on cells of
+    two measures and a matrix row header's `metadata` not observed; a mark selects at most 1,000
+    points; the viewer's
     image is redrawn by the publisher at each snapshot (64 visuals at most) and its hover is
     not drawn there.
 - **Where.** `crates/engine/src/interact.rs`, `crates/view` (`POST /api/interact`, page),
@@ -5284,6 +5784,21 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   Desktop's French step names (BIcraft's own French is used), Cancel confirmation, group drag and
   drop as Desktop does it, the look of the folding indicators, the profile and the dependency view.
   BIcraft's own improvements are not gaps: the open ones are in [own-ideas.md](own-ideas.md).
+- **French step names (2026-12-19).** At the maintainers' request, Desktop 2.161.851.0's French
+  step names were read after all (they had been set aside on 2026-12-02): 99 actions of the
+  editor's Home, Transform and Add column tabs that need no dialog, done on a synthetic query
+  (corpus `crates/engine/tests/desktop/pq_step_names_fr.json`,
+  [locales.md](formats/locales.md#power-query-step-names)). BIcraft's French names
+  (`crates/data/src/m/step_names.rs`) now follow Desktop's for the 94 actions BIcraft writes
+  (`Conserver les erreurs`, `Colonnes permutées`, `Majuscule à chaque mot`, `Total calculé`,
+  `Élément sélectionné est pair`, `Total calculé des jours`…); English is unchanged. Test
+  `a_french_editor_names_each_step_as_desktops_french_editor_does` (seen failing on 46 of 94 names
+  first). Left: the steps whose action asks values in a dialog (filter, rename, replace values,
+  group by, merge and expand, append, custom and conditional columns, split, pivot, prefix and
+  suffix, characters and delimiters, Standard, Round, Power, row ranges, replace errors, merge
+  columns), promoted headers, and the added-column forms but Uppercase: Desktop's editor was
+  driven through its page while the session was locked, and after an internal error it stopped
+  loading its preview, so those were not read; they keep BIcraft's own French.
 - **Done.** Home › Transform data and the Navigator's Transform data open the editor
   (`crates/ui/src/pq_editor.rs`): the queries list, the applied steps from the `let` chain
   (select, rename with references rewired, delete, insert after), a 100-row preview per step
@@ -5347,8 +5862,8 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   Detect data type, Count rows and Group by's advanced form with several aggregations are not
   offered (Advanced editor or Custom column); a conditional column's output is a value (not
   another column); the gear covers the transforms that ask values (not Merge queries' column
-  name, Group by with several aggregations, a filter on a date value, Custom column, which
-  stays M); a deleted query's name is still read from the model by a preview.
+  name, Group by with several aggregations, a filter on a date value; Custom column since
+  2026-12-19); a deleted query's name is still read from the model by a preview.
 - **Number, date, time and duration menus; Export results (2026-11-23, G106).** `column_op`
   gains 41 operations: Standard (integer-divide, modulo, percentage, percent of), Scientific
   (power, square and cube as powers, square root, exponent, base-10 and natural logarithms,
@@ -5427,9 +5942,36 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   (`queries_drag_into_groups_and_groups_take_their_order`,
   `cancel_in_the_advanced_editor_asks_before_dropping_its_changes`, the merge and expand test
   ticking the names read).
-- **Left.** Desktop's French step names were not observed, BIcraft's may differ; the meaning of
-  `PBI_QueryGroupOrder` (the place among the siblings) is BIcraft's reading, not observed in
-  Desktop, nor are Desktop's drag and drop rules (a group dragged into another group is not
+- **Opened in Desktop (2026-12-18).** Power BI Desktop 2.161.851.0 (Store) opened a PBIP and a
+  PBIX of 19 queries BIcraft's `query.apply_step` wrote, in groups and a subgroup: no error,
+  every table's rows equal BIcraft's preview, no step error; its save keeps a nested group as
+  `queryGroup Parent\Child`, a query not loaded as a shared expression, and writes
+  `PBI_QueryGroupOrder` on every group as the place among the siblings, which BIcraft now writes
+  on a new group at once (`query_groups::number_groups`). The step settings gear now reads Pivot
+  column and Append back, which Desktop's gear opens
+  ([formats/data-sources.md](formats/data-sources.md), *The editor's M in Desktop's editor*;
+  [formats/model-objects.md](formats/model-objects.md); corpus
+  `crates/engine/tests/desktop/pq_g67.json`; tests in `crates/engine/src/query_function_tests.rs`).
+- **The gear on every step Desktop opens one on (2026-12-19).** `transform_parse` reads back
+  Choose columns (`Table.SelectColumns`: `keep_columns`), a filter's value list (`each ([C] = a
+  or [C] = b)`, its `<>`/`and` form and `List.Contains`: `filter_values`), the column
+  operations that take no value added as a new column (`Table.AddColumn(…, each
+  Date.Year([Day]), Int64.Type)`, Month name, Start of…, Is even, Is odd…: `column_op {add,
+  name}`, the type the operation's) and Custom column (`add_column`, its formula the M text as
+  written, with or without a type; `add_column` takes `type`, a Change type name). `query.steps`
+  names the step the settings read (`input`). In the editor the gear reopens Choose columns
+  with the columns of the step it reads, ticked as kept; the column's filter menu with the
+  values read where the step reads, ticked as the step keeps them; the operation's form with
+  the new column's name; Custom column with its name, formula and data type (a new Data type
+  list). Desktop lists Year and Is even added as a column as plain Add column steps (its kinds
+  in the corpus) and Month name as its own kind; BIcraft reopens the operation's form for all
+  three. Tests: data `choose_columns_value_lists_plain_new_columns_and_custom_columns_read_back`,
+  engine `steps_desktop_opens_a_gear_on_offer_their_settings` (every step of the corpus Desktop
+  opened a gear on) and `step_settings_read_back_and_rewrite_the_step`, kittest
+  `the_gear_reopens_choose_columns_value_lists_new_columns_and_custom_columns`.
+- **Left.** Desktop's French step names were not observed, BIcraft's may
+  differ; what Desktop's own Choose columns and Custom column dialogs write when they change a
+  step (the column order, the type) was not observed; nor are Desktop's drag and drop rules (a group dragged into another group is not
   offered: rename it to a path); Expand's list reads the first 1000 values (Load more 100000),
   and a column mixing tables and records expands as tables; turning load off is refused (not
   cascaded) when the table
@@ -5438,9 +5980,7 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   BIcraft's evaluation of the query over its dates, not compared with a service refresh; a table
   mixing M with a DAX or an entity partition is not reloaded (refused with the reason: Power BI
   keeps a calculated table to its one DAX partition, and an entity partition's rows live in a
-  source BIcraft does not read). Not compared with Desktop: how it
-  stores a nested group's folder and a query that is not loaded (BIcraft keeps a shared M
-  expression, as the model's TMSL and TMDL do).
+  source BIcraft does not read).
   Folding indicators: BIcraft's own (the query up to each step: folded, partially folded, not
   folded, unknown; [formats/data-sources.md](formats/data-sources.md), *Folding indicators*),
   not compared with Desktop's per-step indicators; each step is probed anew (navigation listings
@@ -7412,10 +7952,14 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   documented TMSL/TMDL property, round-tripped through a PBIX's metadata and a PBIP's TMDL;
   a refresh without `tables` skips such a table, naming it refreshes it
   ([formats/data-sources.md](formats/data-sources.md), *Refresh scope*).
-- **Left.** Not observed: what a file Desktop 2.160 saves with Include in report refresh cleared
-  holds (whether it writes `excludeFromModelRefresh`, and whether the query's mashup metadata
-  keeps a flag of its own, which BIcraft neither writes nor reads); a Desktop session. Desktop's
-  schema-only behaviour on an untyped column (BIcraft keeps the model's type) not compared.
+- **Observed (2026-12-18).** Power BI Desktop 2.161.851.0 (Store) saved a project of BIcraft's
+  with Include in report refresh cleared (from a query's Properties and from the queries list's
+  menu) as the table's `excludeFromModelRefresh: true`, as BIcraft writes it, and kept the flag
+  BIcraft had written (corpus `crates/engine/tests/desktop/pq_g67.json`,
+  `saved.exclude_from_model_refresh`).
+- **Left.** Whether a PBIX Desktop saves keeps a flag of the mashup's own besides the metadata's
+  `ExcludeFromModelRefresh` (BIcraft neither writes nor reads one); Desktop's schema-only
+  behaviour on an untyped column (BIcraft keeps the model's type) not compared.
 - **Effort.** S (a Desktop session).
 
 ### G132. File view and app chrome (2026-12-02)
@@ -7937,9 +8481,10 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     Against the fake servers only; not measured.
 - **Left.**
   - Iterators the fold does not take still read the rows: text conditions on a MySQL column
-    outside utf8mb4 or whose `information_schema.COLUMNS` query fails, on a SQL Server
-    `char` / `varchar` in a code page other than 1252 or UTF-8 (`COLLATE` could convert its
-    characters), and on a MySQL native query's columns (no collation is read for them); two text
+    whose `information_schema.COLUMNS` query fails and on a MySQL native query's columns (no
+    collation is read for them; since 2026-12-21 a MySQL column outside utf8mb4 is compared
+    converted to utf8mb4, and a SQL Server `char` / `varchar` in a code page without a binary
+    collation of its own BIcraft uses as Unicode, G10); two text
     columns compared with each other whose ranks pass the 32 parts of a row expression (about 15
     distinct values in all: a binary comparison of the two columns, exact where no two of their
     values are equal for DAX but apart at the source and both sides stand under one collation,
@@ -9078,24 +9623,169 @@ left; the inventory is the table in
 [desktop.md](desktop.md#right-click-menus-inventory-2026-12-17). Every item below runs an
 existing engine command unless said otherwise.
 
+- **Done (2026-12-18).**
+  - Unhide all is one undo step: a table's (the Report view's Data pane, the Data view's header
+    and Data pane, the Model view's diagram and Data pane) and a display folder's send one
+    `model.set_properties` over the hidden columns, measures and hierarchies (`panes::unhide_call`),
+    which now takes hierarchies too (`{table, hierarchy}`: hidden, description, display folder,
+    through `hierarchy.set`), so one Undo hides them all again. A table's Unhide all now shows
+    its hidden hierarchies too.
+  - A display folder's New measure: the formula bar opens on a new measure and its ✓ sends
+    `measure.add` with the folder (`formula::new_measure_in`, the bar's `folder`).
+  - The Bookmarks pane's menu on a bookmark: Data, Display and Current page (check boxes,
+    checked as the bookmark applies them) and All visuals / Selected visuals (radio buttons;
+    Selected visuals targets the visuals selected on the canvas, greyed with the reason when
+    none is), each one `bookmark.set`. `bookmark.set` with `visuals: null` now drops the target
+    list (before, it wrote `applyOnlyToTargetVisuals` with an empty list).
+  - Canvas, a table's or matrix's cells (branch `feat/g190-cell-copy`): the hit map records
+    every cell it draws (`Hit::cell`: its row in the whole grid, its grid column, its text and
+    its column's header), a table's grouping cells and a matrix's row and column headers too,
+    so Copy value copies the text the cell shows wherever the right click lands. A cell
+    selection (`cell_select.rs`, view state): a click selects a cell, Shift+click the cells
+    from the first one to it (without sending a selection to the engine), Ctrl+click adds or
+    removes one; with a cell focused from the keyboard (Ctrl+Right), Shift and the arrows extend
+    it. The selected cells are outlined in the theme's `selection` token and named as selected
+    cells in the accessibility tree; Ctrl+C and the menu's Copy selection (when several cells are
+    selected; else it still copies the row right-clicked) copy them as tab-separated text, one
+    line per row, an empty field for a cell a Ctrl selection leaves out, under the columns'
+    headers when every row of the columns is selected (BIcraft's choice); the selection clears
+    when the visual's data changes, on Escape or on a click outside the cells. Microsoft Learn
+    (the table visual's page) documents Copy value as the cell's value without its formatting
+    and Copy selection as the selected cells with their formatting, Ctrl+click selecting cells
+    that do not touch; it does not say whether headers are copied.
+  - Create function is tied to its query, as Power BI Desktop 2.161.851.0 (Store) writes it
+    (2026-12-18, synthetic model; [formats/model-objects.md](formats/model-objects.md), *Create
+    function*): `let Source = (…) => … in Source` with the `FunctionQueryBinding` mAttributes, a
+    group named after the function holding it, its query and the parameters, and a Close &
+    Apply that changes the query writes the function anew (`query.apply` `function_of`,
+    `functions`; `crates/engine/src/query_function.rs`). The queries' order after a move, a
+    step's description as `//` lines and a query's description were compared with Desktop's
+    save and match.
+- **Done (2026-12-19, branch `feat/g190-menus-left`).**
+  - Copy value copies the cell's value without its formatting (`hits::GridCell::value`, from
+    `fmt::plain_cell`: a number's shortest decimal with the model culture's separator, no
+    grouping, currency, percent or unit; a date in ISO 8601; the rule in
+    [desktop.md](desktop.md#right-click-menus-inventory-2026-12-17)); Copy selection keeps the
+    text the cells show. A selection over rows scrolled past is copied whole: the renderer
+    exports every body row it built from the data it drew (`PageImage::grids`,
+    `hits::GridRows`), and Ctrl+C or Copy selection first reads the rows still missing
+    (`visual.rows`, drawn off screen; `cell_select::answer`), at most 25 windows.
+  - Display folders in the Data view's and the Model view's Data panes, with the Report view's
+    menu (`crates/ui/src/folder_menu.rs`, through `object_menus::Extra::Folder`); a folder's New
+    folder: a dialog asks for the name and the fields to put in it (those selected in the pane
+    ticked), Create greyed with the reason until one is ticked, one `model.set_properties` (one
+    undo step); Rename is a dialog in the Data and Model views. Move to folder is not in the
+    inventory.
+  - DAX query view's Data pane: every quick query is written by an engine command,
+    `daxq.quick_query {kind}` (top rows, distinct values, evaluate measure, define measures,
+    define with references) and `daxq.column_statistics` (a column's Column statistics, new),
+    so the CLI and MCP write the same queries; the menu runs them and the query goes to a new
+    tab and runs.
+- **Done (2026-12-19, branch `feat/g190-manage-aggregations`).**
+  - Manage aggregations: `table.set_aggregations {table, columns: [{column, summarization,
+    base_table?, base_column?}], precedence?}` (`crates/engine/src/user_aggs.rs`) writes each
+    column's `alternateOf` as TMSL and TMDL hold it (`baseColumn` `{table, column}`, or
+    `baseTable` with `count` for Count table rows) and the table's `alternateSourcePrecedence`,
+    hides the aggregation table as Desktop's Apply all does, raises the compatibility level to
+    1460; one undo step. It refuses what Learn's "User-defined aggregations" lists as the
+    dialog's validations: data types (Count and Count table rows on whole numbers only),
+    chained aggregations both ways, duplicate entries, an Import detail table, and the
+    aggregation table as its own detail table. Learn's combined example maps one aggregation
+    table to two detail tables, so BIcraft does not limit it to one. Saving into an opened PBIX
+    now writes `AlternateSourcePrecedence` (`crates/metadata/src/apply.rs`). The dialog
+    (`crates/ui/src/aggs_dialog.rs`), on a table's menu in the Report, Data and Model views' Data
+    panes and on the diagram: one row per column with Summarization, Detail table and Detail
+    column, filled from the snapshot's `aggregation`, the precedence, Clear, Apply all (one
+    command); a refusal stays in the dialog under the rows. Facts in
+    [formats/model-objects.md](formats/model-objects.md#user-defined-aggregations-2026-12-19).
+- **Done (2026-12-20, branch `feat/g190-aggregation-hits`).**
+  - Visuals are answered from the aggregation tables
+    ([formats/model-objects.md](formats/model-objects.md#aggregation-hits-2026-12-20), the rules
+    from Learn's "User-defined aggregations" in our words; `crates/engine/src/preview_user_aggs.rs`,
+    called before the DirectQuery path): each value of a visual (a measure that is one `SUM`,
+    `MIN`, `MAX`, `COUNT`, `COUNTA`, `AVERAGE`, `DISTINCTCOUNT` or `COUNTROWS`, an implicit
+    aggregation, the measures and aggregations its filters test) is read from the aggregation
+    table of highest precedence that answers at the visual's grain: the columns it groups, sorts
+    or filters by reached through regular many-to-one relationships (relationship-based) or
+    mapped by Group by columns (GroupBy-based, read from the aggregation table, taken only when
+    that table answers every value). AVERAGE is Sum over Count, DISTINCTCOUNT needs a Group by
+    entry; a filter on another column misses. Learn decides each subquery alone, so values that
+    hit and values that miss mix in a visual (the misses still go to the DirectQuery source).
+    The visual's data and the Performance analyzer's query detail carry an `aggregations` note
+    (tables that answered, each value's table or why it missed). Under View as roles the visual
+    reads the detail table. Tests on the fake Snowflake source with an aggregation table built
+    to hold the detail's sums (`preview_user_aggs_tests.rs`).
+  - The phone layout's tables and matrices select cells as the canvas's do (the same
+    `cell_select.rs`): click, Shift and Ctrl clicks, Ctrl+C; Copy value and Copy selection on the
+    phone canvas's menu while it is edited, and on a menu of their own on a cell when a narrow
+    window reads the phone layout; Shift and the arrows from the cell focused with Ctrl+Right on
+    the edited phone canvas (before its arrows nudge the visual).
 - **Left.**
-  - Canvas, a table's or matrix's value: Copy selection of several cells (the canvas has no
-    cell selection; it copies the cell right-clicked); Copy value on a table's grouping column
-    (the hit map records the row, not the cell, there).
-  - Bookmarks pane's menu: Desktop's Data, Display, Current page and All or selected visuals
-    (the pane's options for the bookmark selected).
-  - Data pane: a display folder's New folder (a display folder exists only through the
-    objects in it, so an empty one cannot be kept in the model; an object's Display folder
-    property makes one) and New measure in it (`measure.add` opens the formula bar, which
-    takes no folder); Manage aggregations; Unhide all as one undo step (the UI sends one command
-    per object, in the Data and Model views and on a display folder too). The Data view's and
-    Model view's Data panes list no display folders, so their folders have no menu.
-  - DAX query view's Data pane: column statistics, and the quick queries on a table or column
-    (BIcraft's quick queries are text the tab inserts, not commands).
-  - Power Query: Create function links nothing (Desktop's function stays tied to the query it
-    came from, BIcraft's is a separate copy); Paste reads the query's M only (BIcraft's Copy
-    copies the M, not Desktop's copy of the query with its name), so the query pasted is named
-    `Query1`, `Query2`…; the queries' order, a step's description as `//` lines and the order
-    `PBI_QueryOrder` keeps within a group are BIcraft's reading, not compared with a file Desktop
-    saved after a move or a description.
+  - Aggregations: `dax.evaluate` queries (the DAX query view) still read the detail table; View as
+    roles read it too (Learn: roles filtering both tables keep the hits; not checked); a
+    measure of several aggregations (`[Sales] - [Cost]`, Learn's subqueries) is not split.
+    Whether Desktop accepts a Dual detail table, and Desktop's answers on these models, were not
+    observed (BIcraft refuses Import only).
+  - Phone layout read on a narrow window: no visual is selected there, so Shift and the arrows
+    have no focused cell to start from (clicks, Ctrl+C and the menu work).
+  - Power Query: Paste reads the query's M only (BIcraft's Copy copies the M, not Desktop's
+    copy of the query with its name), so the query pasted is named `Query1`, `Query2`…; what
+    Desktop's Copy puts on the clipboard was not observed (the clipboard was not reachable in
+    the 2026-12-18 session).
 - **Effort.** S–M.
+
+### G196. Highlight drawing: label units and axes (2026-12-18)
+
+What G29's check of highlight drawing against Power BI Desktop 2.161.851.0 (Store, French UI) on
+2026-12-18 left ([render.md](render.md#highlights-in-ribbon-charts-combo-lines-and-pies), corpus
+`crates/engine/tests/desktop/highlights_g29.json`). Only the look differs; the values drawn are
+Desktop's.
+
+- **Done (2026-12-19).**
+  - Pie labels: in auto display units, every label of a pie takes the unit of its largest slice
+    (`fmt::fmt_label_in`, `parts::slice_text`), so a highlighted 200 and 10 of a pie whose
+    largest slice is 2 201 read `0,2K` and `0,01K` as Desktop wrote them (BIcraft wrote `200` and
+    `10`). A set display unit or precision, a percentage or scientific format keep their rules.
+  - Ribbon chart value axis: under a Fluent 2 base theme, where the axis is drawn, its scale is a
+    column chart's (`axes::scale`: the domain made nice with a fine step, the ticks with a coarser
+    one), so the tallest column of 2 020 gets a last tick of 2K as Desktop drew it (BIcraft ended
+    at 4K). The hidden axis of the classic look keeps its round-up (156K to 200K).
+  - Test: `highlighted_ribbons_combo_lines_and_pie_labels_draw_as_desktop` compares the pie's
+    whole labels and the ribbon's last tick (it compared the labels' shares only).
+- **Secondary value axis (2026-12-19).** Desktop 2.161.851.0's secondary ticks read on 281
+  combo axes of synthetic reports (98 line ranges, visuals 180 to 700 px tall) and 16 combos
+  highlighted from a column chart (corpus `crates/engine/tests/desktop/combo_secondary_g196.json`,
+  [render.md](render.md#secondary-value-axis)). `axes::secondary`, used by `line_chart`'s
+  `right_ticks`: the data range made nice twice for 3.2 intervals (one value widened by a
+  fifth), plots under 150 px ticked for 2 intervals with an end tick far from the data dropped,
+  plots from 150 to 300 px ticked for 3.2 intervals, one notch coarser when an end tick is half
+  a step from the data or the domain crosses zero in three steps. It matches 256 of the 261
+  axes under 300 px and every highlighted one; the highlighted 2 to 3 and 1 to 4 now tick
+  2 / 2,5 / 3 and 2 / 4 as Desktop drew them there. Test
+  `combo_secondary_axes_tick_as_desktop_drew_them` (seen failing on the primary's rule first).
+- **Left.**
+  - G29's own combo (a whole-number month axis, highlighted from a scatter point): Desktop wrote
+    ticks 2 and 3 for 2 to 3 and 0, 2 and 4 for 1 to 4, and its primary domain went from 0–3 000
+    to 0–4 000 with the click; BIcraft writes 2 / 2,5 / 3 and 2 / 4 there. Settle: a combo on a
+    continuous axis highlighted from a scatter chart, its plot height and primary ticks.
+  - Plots of 300 px and more keep the primary's rule: Desktop ticked 2 to 9 by 1, 1 to 4 by 0,5
+    and -0,4 to 0,9 by 0,2 on plots of 495 to 555 px, and its primary changed step there too.
+  - Whole numbers 4 to 6 tick 4, 5, 6 where the same decimals tick by 0,5; one value of -3 gave
+    -3,01 / -3 / -2,99; -0,45 to 0,95 on a 267 px plot took the domain -1 to 1 by 0,5.
+- **Where.** `crates/render/src/charts.rs` (`line_chart`'s `right_ticks`), `crates/render/src/axes.rs`
+  (`secondary`, `scale`).
+- **Effort.** S.
+
+### G214. Language server, what G207 left (2026-12-21)
+
+`bicraft-cli lsp` (G207, [lsp.md](lsp.md)) checks, completes and explains the DAX of TMDL files
+and the `.dax` and `.m` files of a project. Not yet:
+
+- **Want.** The M of a TMDL file's partitions and shared expressions checked, completed and
+  explained in place (`m.validate`, `m.complete`, `m.hover` over the expression's lines, mapped
+  back to the file); DAX completion in a TMDL file reading the whole expression, not only the
+  cursor's line; TMDL formatting of a definition file; rename, references, document symbols and
+  code actions (the fixes `model.analyze` offers); a `model.bim` model following unsaved edits;
+  the saved files re-read when they change outside the editor, not only at the next save.
+- **Where.** `crates/lsp` (`features.rs`, `project.rs`).
+- **Effort.** M.

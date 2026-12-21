@@ -1228,7 +1228,7 @@ fn reference_lines(v: &Visual, props: &Value, model: Option<&SemanticModel>) -> 
 }
 
 /// `{column, rows?, columns?}`: the data column whose values split the chart.
-fn small_multiples(v: &Visual, props: &Value, model: Option<&SemanticModel>) -> Option<Value> {
+pub(crate) fn small_multiples(v: &Visual, props: &Value, model: Option<&SemanticModel>) -> Option<Value> {
     let sm = props.get("small_multiples")?.as_object()?;
     let column = column_of_text(v, sm.get("field")?.as_str()?, model)?;
     let mut o = Map::new();

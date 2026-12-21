@@ -10,6 +10,246 @@ files.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-21
+
+Eleventh public release: matrices, charts, multi-row cards and slicers scroll through all their
+content as tables do, up to 1,000,000 rows, a chart over a date or number axis is drawn over its
+whole range, small multiples scroll, and exported pages show each visual as it is on screen
+(#35); a language server for a project's DAX, M and TMDL files (`bicraft-cli lsp`); model and
+report checks in a live Problems pane; user-defined aggregation tables; `RELATED` under the
+relationships a `CALCULATE` activates or cuts, as Microsoft's engine answers it; more DirectQuery
+visuals answered at the source; more DuckDB types and interval arithmetic (#30); cells selected
+and copied in tables and matrices; outlines of paginated report files; and batch steps that use
+earlier steps' results. Archives for Windows x64 (installed and portable), Linux x64 (archive and
+AppImage) and macOS (Apple silicon and Intel, unsigned and not notarized), with `SHA256SUMS` and
+a CycloneDX bill of materials.
+
+### Added
+
+- DuckDB files: TIME_NS and TIME WITH TIME ZONE columns load as times, BIT columns as their bits
+  in text and BIGNUM columns as numbers, alone and inside lists and structs, in the file and in
+  its `.wal`; a table holding a GEOMETRY column loads its other columns, the GEOMETRY cells being
+  errors that name the type (issue #30).
+- DuckDB views and `Odbc.Query` statements add and subtract intervals (`born + INTERVAL 1 MONTH`,
+  `seen - INTERVAL '90 minutes'`) as DuckDB does, subtract dates, and name such columns without
+  `AS` as DuckDB names them; `GREATEST` and `LEAST` keep an integer column's type on rows where it
+  is NULL, as DuckDB does (issue #30).
+- `docs/standing.md` scores each area from 0 to 5 against Power BI Desktop, with what is missing
+  and the open gaps each score rests on; `cargo xtask plan-check` fails when the table cites a
+  closed gap or misses an open gap of an area's crates.
+- Paginated report files (`.rdl`) are outlined, read only: their data sources (connection
+  strings with passwords, keys and tokens masked), datasets with their query text and fields,
+  report parameters with their types, defaults and allowed values, and report items (tables,
+  charts, text boxes, images, subreports) with the dataset and fields each uses
+  (`rdl.outline`, `bicraft-cli rdl PATH`, the palette's Paginated report outline).
+- A step of an MCP `batch` or of `bicraft-cli run --file` can use a value an earlier step of
+  the same batch answered: `{"$ref": "0.visual"}` or, with a step `name`, `{"$ref":
+  "chart.visual"}`. References to a missing or later step refuse the batch before anything runs;
+  a path the earlier result lacks fails its step and an atomic batch rolls back as one.
+- `bicraft-cli lsp`, a language server on stdio for the `.tmdl`, `.dax` and `.m` files of a
+  Power BI project: diagnostics at their exact ranges as the files change, completion, hover,
+  signature help, go to definition of a table, column or measure to its TMDL line, and
+  formatting of DAX and M, from the checks the formula bar, the Advanced editor and the TMDL view
+  run, against the model with the editor's unsaved TMDL buffers in place (`docs/lsp.md`).
+- `tmdl.check` gives where each DAX problem ends (`end_line`, `end_column`) beside where it
+  starts.
+- `model.analyze` checks what an opened model or report can hold although the editing commands
+  refuse it: two active relationships between the same tables, ambiguous filter paths, key
+  columns of different types, sort-by cycles, sort columns with more than one value per value
+  in the data, a measure with both a static and a dynamic format string, visible measures in
+  hidden tables, Power Query names that do not exist, duplicate page or visual names, visuals
+  off their page or of no size; each finding with its place and, when one command repairs it,
+  that command (`model_rules`, CLI `--no-model-rules`).
+- A Problems pane in the app, opened from the status bar, runs those checks in the background
+  after each edit, lists the findings errors first, and selects a finding's visual, page, table,
+  column, measure, relationship or query on a click; the status bar shows the counts.
+- Manage aggregations on a table's menu in every Data pane and on the model diagram: a dialog
+  maps each column of an aggregation table to the detail column (or table) it summarizes, with
+  the checks Power BI Desktop's dialog makes, and writes the columns' `alternateOf` to TMDL,
+  TMSL and PBIX (`table.set_aggregations`, also for the CLI and MCP).
+- Visuals are answered from user-defined aggregation tables: a value an aggregation table
+  summarizes at the visual's grain (Sum, Min, Max, Count, Count table rows, Average as Sum over
+  Count, Distinct count of a Group by column; groups reached through relationships or mapped by
+  Group by columns) is read from it, the highest precedence first, instead of the detail table,
+  whose DirectQuery source is then not queried for it. The visual's data and the Performance
+  analyzer's query detail name the aggregation table that answered, or why none did.
+- The phone layout's tables and matrices select and copy cells as the report canvas's do:
+  click, Shift and Ctrl clicks, Shift and the arrows from a focused cell, Ctrl+C, and Copy value
+  and Copy selection on the right-click menu.
+- Copy value on a table's or matrix's cell copies the value without its formatting (a plain
+  number, an ISO date), while Copy selection keeps what the cells show; a selection of cells
+  over rows scrolled past is now copied whole.
+- The Data view's and the Model view's Data panes list display folders, with the same menu as
+  the Report view's; a display folder's New folder asks for a name and the fields to move into
+  it, in one undo step.
+- The DAX query view's Data pane has Column statistics on a column, and its quick queries are
+  commands (`daxq.quick_query`, `daxq.column_statistics`) that the CLI and MCP can run too.
+- Create function in the Power Query editor makes the function as Power BI Desktop does: tied
+  to the query it came from, in a new group named after it with that query and its parameters;
+  when the query changes, Close & Apply writes the function anew from it.
+- The Power Query editor's step settings open on Pivot column and Append steps.
+- The Power Query editor's step settings also open on Choose columns, a filter that keeps a list
+  of values (its filter menu, ticked as the step keeps them), Year, Month name, Is even and the
+  other operations added as a new column, and Custom column, whose form gains a Data type list;
+  every step Power BI Desktop opens its settings on now opens them in BIcraft too.
+- More right-click items: a bookmark's menu in the Bookmarks pane has Data, Display and Current
+  page, checked as the bookmark applies them, and All visuals or Selected visuals (the visuals
+  selected on the canvas); a display folder's New measure in the Data pane puts the new measure
+  in that folder. Unhide all, on a table or a display folder (Report, Data and Model views), is
+  now one step: one Undo hides everything it showed again, and it shows hidden hierarchies too.
+  `model.set_properties` takes hierarchies (`{table, hierarchy}`: hidden, description, display
+  folder).
+- Copying cells of a table or matrix on the canvas: Copy value works on every cell, a table's
+  grouping columns and a matrix's row and column headers included. Cells can be selected (click,
+  Shift+click for a range, Ctrl+click to add, or Shift and the arrows from a cell focused with
+  the keyboard), outlined and named as selected for screen readers; Ctrl+C or Copy selection
+  copies them as tab-separated text, with the column headers when whole columns are selected.
+- A dropdown slicer's open list scrolls through every value of the slicer, not only its first
+  1,000, and has a search box that searches every value (#35).
+- A table with visual calculations or "Show value as" scrolls past its first 1,000 rows: a
+  running sum or a percent of the grand total on any row is computed over the whole table, up to
+  100,000 rows (#35).
+
+### Changed
+
+- Scrolling a long table, matrix, multi-row card, slicer or chart evaluates the visual once
+  instead of once per window of rows read: 20 windows of a 45,000-row table took 45 to 69 ms
+  instead of 695 to 801 ms, those of a 45,000-row matrix 0.75 to 0.79 s instead of 3.6 to 3.7 s
+  (BIcraft's own numbers, one Windows machine) (#35).
+- Scrolling past the first 100,000 rows of a table cuts each window from one evaluation too:
+  20 windows past row 100,000 of a 300,000-row table took 0.37 to 0.40 s instead of 6.5 to 8.5 s
+  (BIcraft's own numbers, one Windows machine). The results kept for scrolling are bounded by
+  their memory (256 MiB) instead of their rows (#35).
+
+- A new query group gets its place among its siblings when it is made, as Power BI Desktop
+  writes it on every group when it saves. Power BI Desktop 2.161.851.0 opened the queries the
+  editor writes, with the same rows, and saved query order, step descriptions and Include in
+  report refresh as BIcraft writes them.
+- **More DirectQuery visuals answered by one query at the source** (G10): a visual over a
+  many-to-many relationship gets the fact's groups by its key, with no join, and the dimension
+  read as its source holds it, so each group counts every fact row of its keys, no blank group
+  appears and the total counts each row once, distinct counts and averages included; a
+  both-direction relationship is joined also under a filter on a second dimension that filters
+  the fact one way. Every DirectQuery visual that still reads the rows says why in its note
+  (`direct_query.rows_because`).
+- **DirectQuery: many-to-many and both-direction relationships in more visuals, keys beyond
+  ASCII** (G10): a snowflake with a many-to-many step, a many-to-many dimension beside measures
+  activating another relationship, and a fact column both related to a dimension and grouped for
+  a many-to-many one are answered from the fact's groups, those dimensions read as their source
+  holds them; a relationship filtering both ways is joined whatever the visual's filters, in
+  snowflakes, beside other passes and for `RELATED`; text keys spelt several ways with values
+  outside ASCII, or joined through another dimension, are joined upper-cased where the source's
+  own upper-casing, read back, meets each value with the key the model relates it to (PostgreSQL
+  keeps `é` and `É` apart as an English model does; MySQL, SQL Server, Snowflake and Databricks
+  upper-case `é` to `É`, so a dimension holding `É` beside a fact holding `é` reads the rows
+  there).
+- **DirectQuery: snowflakes beside other passes, activated both-direction and many-to-many
+  relationships, keys the source upper-cases otherwise** (G10): a visual mixing measures that
+  activate a relationship (`USERELATIONSHIP`) with others is answered from the fact's groups
+  through snowflakes too; an activated relationship filtering both ways is joined, and an
+  activated many-to-many one has its dimension read as its source holds it; text keys the source
+  upper-cases otherwise than the model (`é` beside `É`, `ß`, the Turkish `i`) are answered from
+  the fact's groups by its keys as stored, the dimension read whole, instead of the rows; SQL
+  Server `char` and `varchar` keys in the Central European, Cyrillic, Greek, Hebrew, Arabic,
+  Baltic, Vietnamese and Thai code pages are joined under the binary collation of their code
+  page. A key whose collation BIcraft does not know still reads the rows, and the note now names
+  the collation as the reason.
+
+### Fixed
+
+- Exported pages draw each visual as it is shown on screen: Export to PNG, Export to PDF and
+  Print keep each visual's scroll position, rows past the first 1,000 included, and a line, area,
+  column or combo chart over a date or number axis is exported over its whole range (reduced to
+  at most 3,500 points, as on the canvas) instead of its first 1,000 points. The scroll bars of
+  exported tables, matrices and charts span their whole result (`report.render` and
+  `report.export_pdf` take the positions as `scroll`). In the HTML viewer a waterfall's breakdown
+  scrolls over Fluent 2's thinner bar and moves its plot for a long first label, and small
+  multiples scroll through every multiple, in their values' order (#35).
+- DirectQuery visuals over MySQL text keys in latin1 or another character set than utf8mb4, and
+  over SQL Server `varchar` keys in the Turkish or a double-byte code page (Japanese, Chinese,
+  Korean), are answered from the source's groups instead of reading every row: MySQL compares
+  such a column converted to utf8mb4 under `utf8mb4_bin`, SQL Server as the Unicode text BIcraft
+  reads (`CAST(… AS nvarchar(max)) COLLATE Latin1_General_100_BIN2`), so keys such as `izmir`
+  and `Izmir` meet as the model relates them. Text conditions on those columns are sent to the
+  source too.
+- A variable gives a query's result column the type of its expression: `VAR x = 1 RETURN x` and
+  `CALCULATE(VAR x = 1 RETURN x + COUNTROWS(Dim))` are whole numbers, as in Microsoft's engine
+  (they were decimal numbers; the values were right), and so are a logical variable in
+  arithmetic and a user-defined function's result over whole-number arguments.
+- `RELATED` follows the relationship `USERELATIONSHIP` activates in its context, and no
+  relationship `CROSSFILTER(…, NONE)` cuts, as Microsoft's engine does (Power BI Desktop
+  2.161.851.0, 161 queries recorded): `CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])),
+  USERELATIONSHIP(Sales[B], Dim[K]))` reads `Dim` through `Sales[B]`, in snowflakes too. A table
+  filter or a context transition (a measure activating another relationship inside an iterator)
+  keeps the rows it was made with; `CROSSFILTER(…, NONE)` nested in such a `CALCULATE` cancels
+  the activation; the combinations the engine refuses in one `CALCULATE` are refused; a
+  snowflake's blank row reaches the next table. DirectQuery visuals with such a `RELATED`
+  through middle tables are now answered from the source's groups (G204).
+- Tables and matrices scroll through all their rows up to 1,000,000, not 100,000: a matrix of
+  150,000 data rows scrolls to its last row and subtotals, and a running sum or a percent of the
+  grand total past row 100,000 is the whole table's. The first screen of a long matrix shows
+  the same rows and subtotals as its scrolled windows. A list slicer's "Select all" box is
+  checked, cleared or mixed over every value, not over the values on screen, and a dropdown
+  slicer's search finds values by the label the reader sees (`4,999`, not `4999`). Under
+  `bicraft-cli serve` a reader's scrolling and See records read that reader's own slicers,
+  selections and View as, not the shared session's (#35).
+- A line, area, column or combo chart over a date or number axis draws its whole range, not its
+  first 400 categories: as in Power BI the axis does not scroll, and the chart is drawn from at
+  most 3,500 points, each stretch's lowest and highest values and the first and last kept, so a
+  spike survives. The first screen is drawn from the snapshot as before; the whole range of a
+  1,000,000-point line follows 3.0 to 4.0 s later (BIcraft's own numbers, one Windows machine). Column, bar, combo, line and area charts scroll through up
+  to 1,000,000 rows of categories, not 100,000 (#35).
+- A chart split into small multiples scrolls through all of them: past the panels its grid
+  shows (36 at most, or its rows × columns), a scroll bar at its right moves it a row of panels
+  at a time, and the multiples past the snapshot's rows are read from the engine as you scroll,
+  so a chart of 500 multiples reaches its last. Before, the grid showed the first 36 multiples
+  the snapshot's rows held. A chart whose axis is expanded down several levels scrolls through
+  all its categories too, each with its label at every level, instead of stopping at the
+  snapshot's rows (#35).
+- A pie's or donut's data labels in automatic display units are all written in the unit of its
+  largest slice, as Power BI Desktop writes them (`2K`, `0,2K`, `0,01K` rather than `2K`, `200`,
+  `10`), and a ribbon chart's value axis under a Fluent 2 theme is scaled as a column chart's
+  (over a tallest column of 2,020 its last tick is 2K, not 4K) (G196).
+- A combo chart's secondary value axis (and a line's on a secondary axis) ticks as Power BI
+  Desktop draws it on plots under 300 px tall: its own domain, made nice twice, fewer ticks on
+  short plots (2 to 7 ticks 2, 4, 6 on a short combo where BIcraft wrote 5 alone), and the
+  coarser step where Desktop takes it (2 to 9 ticks 5 and 10), also under a highlight (G196).
+- The Power Query editor's French step names are the ones Power BI Desktop's French editor
+  gives the same actions (`Colonnes permutées`, `Majuscule à chaque mot`, `Total calculé`,
+  `Élément sélectionné est pair`…), for the 94 actions observed; the others keep BIcraft's own
+  French (G67).
+- A matrix, a multi-row card and a list, tile or button slicer with more than 1,000 rows scroll
+  through all of them in the app (desktop and browser), as tables do since 0.10.0: their scroll
+  bar spans every row, card or item, and those past the first 1,000 are read from the engine a
+  window at a time as you scroll, the app holding at most one window per visual. A matrix's
+  window is a range of its body rows (members, subtotal rows, items), with its subtotals and
+  grand total the whole matrix's (up to 1,000,000 data rows; past them it scrolls through the first
+  1,000 and the status bar says so). A multi-row card drew 200 cards at most before (#35).
+- Column, bar and combo charts and a waterfall with a breakdown with more than 1,000 rows scroll
+  through every category in the app: their category scroll bar spans all of them, and the
+  categories past those shown first are read from the engine a window at a time as you scroll
+  (every series of each category, a waterfall's steps), the legend and its colours the same in
+  every window, the app holding one window per chart (#35).
+- `bookmark.set` with `visuals: null` makes a bookmark apply to all visuals again; it used to
+  keep an empty list of target visuals.
+- A selection highlights pies, ribbon charts and combo charts as Power BI Desktop draws it: a
+  pie's labels show the highlighted value and its share of the whole pie (`(0%)` alone where
+  nothing is highlighted), a ribbon chart fades its segments, their highlighted part opaque, and
+  joins only the highlighted parts by ribbons, and a combo's line goes through the highlighted
+  values only.
+- Bookmarks of a selection are written as Desktop writes them: a matrix cell names only the
+  clicked value's measure, numbers and dates are kept as text in the model's culture, the
+  bookmark's version is `1.3` with a selection and `1.0` without, its options name the
+  selection's visual and keep only the flags that are set, and a bookmark of selected visuals
+  still holds every visual's state. Desktop's own bookmarks of matrix cells, scatter points and
+  table rows select the same points again.
+- Line, area, stacked area and 100 % stacked area charts over a categorical axis no longer stop at
+  400 categories: past 400 they scroll as column charts do (thumb, track, wheel, keys), and past
+  the first 1,000 rows they read their categories a window at a time, the legend and its colours
+  the same in every window. A hierarchy slicer scrolls through
+  all its top-level items, read a window at a time past the first rows, instead of stopping at
+  those the first 1,000 rows hold (#35).
+
 ## [0.10.0] - 2026-12-18
 
 Tenth public release: visuals whose content overflows scroll (#35: a table through every row of
@@ -914,7 +1154,8 @@ Archives for Windows x64 and Linux x64 (glibc 2.35 or newer) with `SHA256SUMS`.
 - Many details still to be compared with Power BI Desktop ([docs/gaps.md](docs/gaps.md)).
 - The binaries are not code-signed.
 
-[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.11.0
 [0.10.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.10.0
 [0.9.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.9.0
 [0.8.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.8.0

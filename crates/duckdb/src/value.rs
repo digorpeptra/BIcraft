@@ -4,6 +4,7 @@
 //! Role: parse duckdb type value
 
 use crate::serial::Node;
+use crate::{Result, corrupt, unsupported};
 
 /// A column's type as the catalog declares it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +32,10 @@ pub enum Type {
     Date,
     /// TIME, microseconds since midnight.
     Time,
+    /// TIME_NS, nanoseconds since midnight.
+    TimeNs,
+    /// TIME WITH TIME ZONE: microseconds since midnight and an offset from UTC.
+    TimeTz,
     /// TIMESTAMP (and TIMESTAMP_S, TIMESTAMP_MS, read as microseconds).
     Timestamp,
     /// TIMESTAMP WITH TIME ZONE, microseconds since 1970 in UTC.
@@ -40,6 +45,10 @@ pub enum Type {
     /// INTERVAL: months, days and microseconds.
     Interval,
     Uuid,
+    /// BIT, a string of bits.
+    Bit,
+    /// BIGNUM, an integer of any size.
+    BigNum,
     /// ENUM, with its values in dictionary order.
     Enum(Vec<String>),
     /// LIST of a type (`T[]`).
@@ -78,11 +87,15 @@ impl Type {
             Type::Blob => "BLOB".into(),
             Type::Date => "DATE".into(),
             Type::Time => "TIME".into(),
+            Type::TimeNs => "TIME_NS".into(),
+            Type::TimeTz => "TIME WITH TIME ZONE".into(),
             Type::Timestamp => "TIMESTAMP".into(),
             Type::TimestampTz => "TIMESTAMP WITH TIME ZONE".into(),
             Type::TimestampNs => "TIMESTAMP_NS".into(),
             Type::Interval => "INTERVAL".into(),
             Type::Uuid => "UUID".into(),
+            Type::Bit => "BIT".into(),
+            Type::BigNum => "BIGNUM".into(),
             Type::Enum(values) => {
                 let quoted: Vec<String> = values
                     .iter()
@@ -141,6 +154,14 @@ pub enum Value {
     Date(i32),
     /// Microseconds since midnight.
     Time(i64),
+    /// Nanoseconds since midnight.
+    TimeNs(i64),
+    /// A TIME WITH TIME ZONE: microseconds since midnight, as written, and the offset from UTC
+    /// in seconds (east positive, at most 15:59:59 either way).
+    TimeTz {
+        micros: i64,
+        offset: i32,
+    },
     /// Microseconds since 1970-01-01 00:00:00 (±infinity as `i64::MAX` and `-i64::MAX`).
     Timestamp(i64),
     /// Microseconds since 1970-01-01 00:00:00 UTC.
@@ -156,6 +177,13 @@ pub enum Value {
     /// A UUID, its 128 bits in the order they are written (`0x0011…ff` for
     /// `00112233-…-ff`).
     Uuid(u128),
+    /// A BIT string, its bits as `0` and `1` in order, as DuckDB prints it.
+    Bit(String),
+    /// A BIGNUM: its sign and its magnitude's bytes, most significant first.
+    BigNum {
+        negative: bool,
+        magnitude: Vec<u8>,
+    },
     /// A LIST or an ARRAY.
     List(Vec<Value>),
     /// A STRUCT: its fields' names and values.
@@ -185,7 +213,9 @@ pub(crate) enum Phys {
     List,
     Struct,
     Array,
-    /// A layout this reader cannot even skip (geometry and variant statistics).
+    /// GEOMETRY, whose values this reader does not decode but whose statistics it skips.
+    Geometry,
+    /// A layout this reader cannot even skip (variant statistics).
     Other,
 }
 
@@ -206,7 +236,13 @@ impl Phys {
     pub(crate) fn is_numeric(self) -> bool {
         !matches!(
             self,
-            Phys::Varchar | Phys::Interval | Phys::List | Phys::Struct | Phys::Array | Phys::Other
+            Phys::Varchar
+                | Phys::Interval
+                | Phys::List
+                | Phys::Struct
+                | Phys::Array
+                | Phys::Geometry
+                | Phys::Other
         )
     }
 }
@@ -225,10 +261,6 @@ pub(crate) struct Ty {
 
 fn unsupported_name(id: u64) -> String {
     match id {
-        34 => "TIME WITH TIME ZONE",
-        35 => "TIME_NS",
-        36 => "BIT",
-        39 => "BIGNUM",
         60 => "GEOMETRY",
         100 => "STRUCT",
         101 => "LIST",
@@ -409,9 +441,144 @@ fn ty_at(node: &Node, depth: u32) -> Ty {
                 _ => other(Phys::Struct, fields.into_iter().map(|(_, t)| t).collect()),
             }
         }
-        34 => other(Phys::U64, Vec::new()),
-        35 => other(Phys::I64, Vec::new()),
-        36 | 39 => other(Phys::Varchar, Vec::new()),
+        34 => plain(Type::TimeTz, Phys::U64),
+        35 => plain(Type::TimeNs, Phys::I64),
+        36 => plain(Type::Bit, Phys::Varchar),
+        39 => plain(Type::BigNum, Phys::Varchar),
+        60 => other(Phys::Geometry, Vec::new()),
         _ => other(Phys::Other, Vec::new()),
+    }
+}
+
+/// A value stored as a string (VARCHAR, BLOB, BIT, BIGNUM) from its bytes. A BIT string's text
+/// takes eight times its bytes, which `text_left` (the bytes of text a column may still decode
+/// to) pays for.
+pub(crate) fn string_cell(ty: &Type, s: Vec<u8>, what: &str, text_left: &mut usize) -> Result<Value> {
+    Ok(match ty {
+        Type::Blob => Value::Blob(s),
+        Type::Bit => {
+            let bits = bit_text(&s).ok_or_else(|| corrupt(format!("a BIT string of {what}")))?;
+            *text_left = text_left.checked_sub(bits.len()).ok_or_else(|| {
+                unsupported(format!(
+                    "{what} holds more text in one row group than BIcraft reads at once"
+                ))
+            })?;
+            Value::Bit(bits)
+        }
+        Type::BigNum => {
+            let (negative, magnitude) =
+                bignum_parts(&s).ok_or_else(|| corrupt(format!("a BIGNUM of {what}")))?;
+            Value::BigNum { negative, magnitude }
+        }
+        _ => Value::Text(
+            String::from_utf8(s).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        ),
+    })
+}
+
+/// A BIT string's bits (`bit.cpp`): a first byte counts the padding bits (fewer than 8) at the
+/// top of the next byte, then the bits, most significant first.
+fn bit_text(s: &[u8]) -> Option<String> {
+    let (&padding, bytes) = s.split_first()?;
+    if padding >= 8 || (bytes.is_empty() && padding != 0) {
+        return None;
+    }
+    let mut out = String::with_capacity(bytes.len().saturating_mul(8));
+    for (i, b) in bytes.iter().enumerate() {
+        let from = if i == 0 { padding } else { 0 };
+        for bit in from..8 {
+            out.push(if b & (0x80 >> bit) != 0 { '1' } else { '0' });
+        }
+    }
+    Some(out)
+}
+
+/// A BIGNUM's sign and magnitude (`bignum.cpp`): a three-byte header holding the magnitude's
+/// length with its top bit set, then the magnitude, most significant byte first; a negative
+/// number has the header and the magnitude bitwise inverted.
+fn bignum_parts(s: &[u8]) -> Option<(bool, Vec<u8>)> {
+    let (header, data) = s.split_first_chunk::<3>()?;
+    let negative = header[0] & 0x80 == 0;
+    let mut h = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+    if negative {
+        h = !h & 0x00FF_FFFF;
+    }
+    let len = usize::try_from(h & 0x007F_FFFF).ok()?;
+    if data.is_empty() || len != data.len() {
+        return None;
+    }
+    let magnitude = if negative {
+        data.iter().map(|b| !b).collect()
+    } else {
+        data.to_vec()
+    };
+    Some((negative, magnitude))
+}
+
+/// The longest BIGNUM magnitude, in bytes, [`bignum_decimal`] writes out: 2,467 digits, far past
+/// any number M holds.
+pub const MAX_DECIMAL_BIGNUM_BYTES: usize = 1024;
+
+/// A BIGNUM in decimal as DuckDB prints it (`-` before a negative one), or `None` past
+/// [`MAX_DECIMAL_BIGNUM_BYTES`] significant bytes.
+pub fn bignum_decimal(negative: bool, magnitude: &[u8]) -> Option<String> {
+    const BASE: u64 = 1_000_000_000;
+    let start = magnitude.iter().position(|&b| b != 0).unwrap_or(magnitude.len());
+    let significant = magnitude.get(start..).unwrap_or_default();
+    if significant.len() > MAX_DECIMAL_BIGNUM_BYTES {
+        return None;
+    }
+    // base-10^9 digits, least significant first
+    let mut digits: Vec<u64> = Vec::new();
+    for &b in significant {
+        let mut carry = u64::from(b);
+        for d in digits.iter_mut() {
+            let t = *d * 256 + carry;
+            *d = t % BASE;
+            carry = t / BASE;
+        }
+        while carry > 0 {
+            digits.push(carry % BASE);
+            carry /= BASE;
+        }
+    }
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    let mut it = digits.iter().rev();
+    out.push_str(&it.next().copied().unwrap_or(0).to_string());
+    for d in it {
+        out.push_str(&format!("{d:09}"));
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damaged_bit_strings_and_bignums_are_refused() {
+        assert_eq!(
+            bit_text(&[3, 0b0001_0110, 0xff]).as_deref(),
+            Some("1011011111111")
+        );
+        // padding of 8 bits or more, padding without bits, no padding byte
+        for bad in [&[8, 0][..], &[1], &[]] {
+            assert_eq!(bit_text(bad), None, "{bad:?}");
+        }
+        // 2^8 + 1 and its negative, then a length that disagrees with the bytes, no magnitude
+        assert_eq!(bignum_parts(&[0x80, 0, 2, 1, 1]), Some((false, vec![1, 1])));
+        assert_eq!(
+            bignum_parts(&[0x7f, 0xff, 0xfd, 0xfe, 0xfe]),
+            Some((true, vec![1, 1]))
+        );
+        for bad in [&[0x80, 0, 3, 1, 1][..], &[0x80, 0, 0], &[0x80, 0]] {
+            assert_eq!(bignum_parts(bad), None, "{bad:?}");
+        }
+        assert_eq!(bignum_decimal(true, &[0, 1, 1]).as_deref(), Some("-257"));
+        assert_eq!(bignum_decimal(false, &[0]).as_deref(), Some("0"));
+        assert_eq!(bignum_decimal(false, &[1; MAX_DECIMAL_BIGNUM_BYTES + 1]), None);
     }
 }

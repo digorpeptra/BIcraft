@@ -1032,6 +1032,37 @@ fn a_views_export_follows_its_own_state_and_view_as() {
     );
 }
 
+#[test]
+fn a_views_rows_and_records_follow_its_view_as() {
+    // G165 (#35): a reader's windows and See records read under its own View as, as its
+    // snapshot and exports do; the session's are not
+    let mut s = shop();
+    run(&mut s, "role.add", json!({"name": "Toys"}));
+    run(
+        &mut s,
+        "role.set_filter",
+        json!({"role": "Toys", "table": "Product", "filter_expression": "Product[Category] = \"Toys\""}),
+    );
+    let v = add_visual(
+        &mut s,
+        "tableEx",
+        json!([{"role": "Values", "field": "Sales[Product]"}, {"role": "Values", "field": "[Total]"}]),
+    );
+    let mut view = crate::Interactions::default();
+    s.interact_view(&mut view, &json!({"action": "view_as", "roles": ["Toys"]}))
+        .unwrap();
+    let read = |s: &mut Session, view: &mut crate::Interactions, action: &str| {
+        s.interact_view(view, &json!({"action": action, "page": "Main", "visual": v}))
+            .unwrap()
+    };
+    let rows = read(&mut s, &mut view, "rows");
+    assert_eq!(rows["rows"]["data"]["rows"], json!([["=Ball", 5]]), "{rows}");
+    let records = read(&mut s, &mut view, "records");
+    let n = |x: &Value| x["rows"].as_array().map_or(0, Vec::len);
+    let all = run(&mut s, "visual.records", json!({"page": "Main", "visual": v}));
+    assert!(n(&records["records"]) == 1 && n(&all) > 1, "{records} {all}");
+}
+
 /// The measures the row-by-row evaluator now streams: iterators over the visual's table (or a
 /// filtered one), `CALCULATE` with a filter on that table's columns, and the arithmetic of them.
 const STREAMED_MEASURES: &[(&str, &str)] = &[

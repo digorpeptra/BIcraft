@@ -31,7 +31,7 @@ the same shell for the ALP and ALPRD reader.
   STRUCT(a INTEGER, b VARCHAR), STRUCT(k VARCHAR, v INTEGER[])[], MAP(VARCHAR, INTEGER),
   INTEGER[3] and UNION(i INTEGER, t VARCHAR), with NULLs at every level; table edge, three
   written rows: the largest and smallest UUIDs, infinite and pre-1970 TIMESTAMP_NS, negative
-  intervals, empty lists, structs of NULL fields, and a BIT[] column the reader refuses.
+  intervals, empty lists, structs of NULL fields, and a BIT[] column (refused until 2026-12-21).
   pragma_storage_info, as make.sql prints it: list ends in RLE, element and field columns in
   Uncompressed, Constant, RLE, BitPacking, Dictionary and FSST.
 - bitpacking128.duckdb (added 2026-12-17 by the same shell, default 256 KiB blocks, which
@@ -124,3 +124,17 @@ the same shell for the ALP and ALPRD reader.
 - localsql-queries3.sql and localsql-answers3.json (written by hand and recorded the same day
   and the same way with the same shell, BIcraft's SQL subset stage 3): result columns without
   AS, whose names are DuckDB's printing of each expression, and the functions stage 3 adds.
+- moretypes.duckdb, moretypes.duckdb.wal and moretypes.csv (added 2026-12-21 by the official
+  v1.5.6 Windows shell, `duckdb_cli-windows-amd64.zip` from DuckDB's GitHub releases, 16 KiB
+  blocks, STORAGE_VERSION 'v1.5.0', ROW_GROUP_SIZE 2048, closed without a checkpoint): table m,
+  2,100 rows in two row groups of TIME_NS, TIME WITH TIME ZONE, BIT and BIGNUM columns, a BIT[]
+  and a STRUCT of the other three, computed from the row number with NULLs, in default
+  compressions (Uncompressed, Constant, RLE, DictFSST), then four edge rows left in the .wal
+  (midnight and 24:00:00, offsets of ±15:59:59, BIGNUMs of 1,000 digits, empty and NULL lists);
+  tables geo (a GEOMETRY column) and var (a VARIANT column), 10 rows each. moretypes.csv holds
+  DuckDB's answer for every row of m (`epoch_ns`, `epoch_us` of the time, `date_part('timezone')`
+  and the text of BIT and BIGNUM), as the COPY in make.sql wrote it.
+- localsql-queries4.sql and localsql-answers4.json (written by hand and recorded on 2026-12-21
+  with the same shell and the same commands as localsql-answers.json, over localsql.duckdb):
+  GREATEST and LEAST over integer columns on rows where they are NULL, and INTERVAL arithmetic
+  on dates and timestamps, with the names DuckDB gives such expressions without AS.

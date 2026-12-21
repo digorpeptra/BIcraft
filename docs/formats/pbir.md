@@ -989,8 +989,16 @@ Desktop draws the drilled chart as the shown level's members labelled with the v
 into under them (a two-level axis filtered to that value). BIcraft writes the same `active`
 flags and `activeProjections` and reads them back as the drill (a `Drill` filter on an active
 level above the last one makes that level drilled into, not expanded), so its evaluator shows
-the same two-level rows. It does not write the `howCreated: 0` entries, `visualType`, the
-`options` Desktop adds or `outspacePane`; it still writes bookmark schema 2.1.0.
+the same two-level rows. It does not write the `howCreated: 0` entries, `visualType` or
+`outspacePane`; it still writes bookmark schema 2.1.0. Since 2026-12-18 it writes `options` and
+`explorationState.version` as Desktop 2.161.851.0 did (`1.3` with a selection or drill, `1.0`
+otherwise; [interaction-oracle.md](../interaction-oracle.md#matrix-cells-scatter-points-bookmark-options)),
+without `preserveNewVisualVisibility`, which schema 2.1.0 does not define. Desktop 2.161.851.0
+wrote its bookmarks with schema 2.3.0, which Microsoft had not published on 2026-12-18 (the
+json-schemas repository held bookmark schemas up to 2.1.0 on its `main` and `live` branches, and
+the 2.2.0 and 2.3.0 schema URLs answered 404): BIcraft keeps writing 2.1.0, the newest bookmark
+schema it vendors, and validates a 2.2.0 or 2.3.0 bookmark against 2.1.0 (a newer minor than the
+vendored ones); it reads Desktop's 2.3.0 bookmarks (the G29 corpus).
 
 **The drill mode** (drill down on click, the ↓ toggle) is not part of a bookmark: Desktop saved
 nothing for it, and applying the bookmark left the mode as it was, whether on or off

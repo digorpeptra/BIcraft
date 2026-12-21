@@ -191,6 +191,15 @@ fn iso(v: &Value) -> &str {
     v.as_str().unwrap_or_else(|| panic!("not a time: {v}"))
 }
 
+/// A time as `iso` gives it, with its milliseconds always written, so that two times compare
+/// in order as text: `filetime_iso` leaves out `.000`, and `…:03Z` sorts after `…:03.250Z`.
+fn in_order(t: &str) -> String {
+    match t.strip_suffix('Z') {
+        Some(head) if !head.contains('.') => format!("{head}.000Z"),
+        _ => t.to_string(),
+    }
+}
+
 #[test]
 fn pbix_saves_report_refresh_state() {
     let dir = TempDir::new("refresh-pbix");
@@ -253,7 +262,7 @@ fn pbix_saves_report_refresh_state() {
     assert_eq!(a["name"], "A");
     assert_eq!(a["partitions"][0]["refresh"]["refreshed_time"], first.as_str());
     let second = iso(&b["partitions"][0]["refresh"]["refreshed_time"]);
-    assert!(second >= first.as_str(), "{second} < {first}");
+    assert!(in_order(second) >= in_order(&first), "{second} < {first}");
     assert_eq!(full["refresh"]["last_refresh"], second);
 
     // A PBIP project keeps the data in .pbi/cache.abf: same values from there.

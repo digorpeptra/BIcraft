@@ -4,7 +4,7 @@
 //! visual ([`query_text`]).
 //!
 //! Each visual evaluated so is traced: its query detail (`preview_eval_trace.rs`) lists the column
-//! store's requests it made.
+//! store's requests it made, and the aggregation tables that answered it (`preview_user_aggs.rs`).
 //!
 //! The times are BIcraft's own, read from a monotonic clock around its evaluator; they are never
 //! compared with another product's. The query text says what BIcraft evaluates as a DAX query
@@ -80,6 +80,7 @@ pub(crate) fn evaluate_page(
         };
         let elapsed = start.elapsed();
         let detail = st.trace.take().map(|t| t.to_json(Some(elapsed)));
+        let detail = super::user_aggs::into_detail(detail, &data);
         out.push(Timed {
             visual: v.name.clone(),
             visual_type: v.visual_type.clone(),
@@ -112,7 +113,7 @@ pub(super) fn viewed(
         elapsed,
         data: data.clone(),
         query: query_text(v, applied),
-        detail,
+        detail: super::user_aggs::into_detail(detail, data),
     };
     s.perf.record(&page.name, crate::perf::Cause::View, t);
 }

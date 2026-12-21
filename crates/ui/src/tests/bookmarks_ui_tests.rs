@@ -7,7 +7,7 @@ use std::path::Path;
 use bicraft_engine::Session;
 use egui::Modifiers;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::{Value, json};
 
 use super::backstage_tests::{engine_shell, steps, wait};
@@ -396,4 +396,100 @@ fn the_bookmarks_pane_rows_have_a_menu() {
     steps(&mut h, 4);
     assert_eq!(list(&h)["groups"], json!([]));
     assert_eq!(listed(&h), vec!["Alpha".to_string()]);
+}
+
+/// A bookmark's menu has Data, Display and Current page, checked as the bookmark applies them
+/// (check boxes in the accessibility tree), and All visuals / Selected visuals (radio buttons,
+/// Selected visuals greyed until visuals are selected on the canvas); each runs `bookmark.set`
+/// (G190).
+#[test]
+fn the_bookmark_menu_toggles_its_options_and_its_visuals() {
+    use egui::accesskit::{Role, Toggled};
+    let mut h = open();
+    crate::panes::exec(
+        h.state_mut(),
+        "bookmark.capture",
+        json!({"display_name": "Alpha"}),
+    );
+    steps(&mut h, 4);
+    // the menu's item of `role` labelled `label` nearest the row (the pane's foot has check
+    // boxes of the same names)
+    let item = |h: &Harness<'_, App>, role: Role, label: &str| {
+        let at = h.get_by_label("Alpha").rect().center();
+        h.query_all_by_label(label)
+            .filter(|n| n.accesskit_node().role() == role)
+            .min_by(|a, b| {
+                a.rect()
+                    .center()
+                    .distance(at)
+                    .total_cmp(&b.rect().center().distance(at))
+            })
+            .map(|n| {
+                let a = n.accesskit_node();
+                (n.rect().center(), a.toggled(), a.is_disabled())
+            })
+            .unwrap_or_else(|| panic!("no `{label}` item"))
+    };
+    let open_menu = |h: &mut Harness<'_, App>| {
+        let at = h.get_by_label("Alpha").rect().center();
+        super::backstage_tests::right_click(h, at);
+        steps(h, 2);
+    };
+    let entry = |h: &Harness<'_, App>| list(h)["bookmarks"][0].clone();
+    for (label, key, was) in [
+        ("Data", "data", true),
+        ("Display", "display", true),
+        ("Current page", "current_page", false),
+    ] {
+        open_menu(&mut h);
+        let (pos, toggled, _) = item(&h, Role::CheckBox, label);
+        let on = if was { Toggled::True } else { Toggled::False };
+        assert_eq!(toggled, Some(on), "{label} shows the bookmark's option");
+        click_with(&mut h, pos, Modifiers::NONE);
+        steps(&mut h, 4);
+        let c = h.state().sent.last().cloned().expect("a command");
+        assert_eq!(
+            (c.id, c.params),
+            ("bookmark.set", json!({"bookmark": entry(&h)["name"], key: !was}))
+        );
+        assert_eq!(entry(&h)[key], json!(!was), "{label} toggled");
+        open_menu(&mut h);
+        let off = if was { Toggled::False } else { Toggled::True };
+        assert_eq!(item(&h, Role::CheckBox, label).1, Some(off), "{label} now");
+        h.key_press(egui::Key::Escape);
+        steps(&mut h, 2);
+    }
+    // All visuals chosen; Selected visuals greyed with nothing selected on the canvas
+    open_menu(&mut h);
+    assert_eq!(item(&h, Role::RadioButton, "All visuals").1, Some(Toggled::True));
+    let (_, chosen, greyed) = item(&h, Role::RadioButton, "Selected visuals");
+    assert_eq!((chosen, greyed), (Some(Toggled::False), true));
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 2);
+    // the card selected: Selected visuals targets it
+    let snap = h.state().loaded.as_ref().unwrap().snap.clone();
+    let page = snap["report"]["pages"][0]["name"].as_str().unwrap().to_string();
+    let card = snap["report"]["pages"][0]["visuals"][0]["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    crate::canvas::select(h.state_mut(), &page, std::slice::from_ref(&card));
+    steps(&mut h, 2);
+    open_menu(&mut h);
+    let (pos, _, greyed) = item(&h, Role::RadioButton, "Selected visuals");
+    assert!(!greyed);
+    click_with(&mut h, pos, Modifiers::NONE);
+    steps(&mut h, 4);
+    assert_eq!(entry(&h)["targets"], json!([card]));
+    open_menu(&mut h);
+    assert_eq!(
+        item(&h, Role::RadioButton, "Selected visuals").1,
+        Some(Toggled::True)
+    );
+    assert_eq!(item(&h, Role::RadioButton, "All visuals").1, Some(Toggled::False));
+    // All visuals: every visual again
+    let (pos, _, _) = item(&h, Role::RadioButton, "All visuals");
+    click_with(&mut h, pos, Modifiers::NONE);
+    steps(&mut h, 4);
+    assert_eq!(entry(&h)["targets"], json!([]));
 }

@@ -122,8 +122,12 @@ pub struct DocUi {
     pub storage: Option<crate::storage_ui::Confirm>,
     /// The Incremental refresh dialog, while it is open ([`crate::refresh_policy_dialog`]).
     pub refresh_policy: Option<crate::refresh_policy_dialog::Dialog>,
+    /// The Manage aggregations dialog, while it is open ([`crate::aggs_dialog`]).
+    pub aggs: Option<crate::aggs_dialog::Dialog>,
     /// The Performance analyzer pane (`crate::perf_pane`).
     pub perf: crate::perf_pane::PerfUi,
+    /// The Problems pane (`crate::problems_pane`).
+    pub problems: crate::problems_pane::ProblemsUi,
     /// Get data's gallery and Navigator, while open (`crate::get_data`).
     pub get_data: Option<crate::get_data::GetData>,
     /// Data source settings, while open (`crate::source_settings`).
@@ -800,6 +804,7 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
         || crate::value_styles_dialog::intercept(app, c.id, &params)
         || crate::custom_visuals::intercept(app, c.id, &params)
         || crate::refresh_policy_dialog::intercept(app, c.id, &params)
+        || crate::aggs_dialog::intercept(app, c.id, &params)
         || crate::source_settings::intercept(app, c.id, &params)
     {
         return;
@@ -866,8 +871,8 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
     // a new measure is written in the formula bar, as in Desktop (the palette's Shift+Enter
     // still opens the form)
     if c.id == "measure.add" && params.get("expression").is_none() {
-        let table = params.get("table").and_then(Value::as_str).map(str::to_string);
-        crate::formula::new_measure(app, table);
+        let text = |k: &str| params.get(k).and_then(Value::as_str).map(str::to_string);
+        crate::formula::new_measure_in(app, text("table"), text("display_folder"));
         return;
     }
     if opens_form(c, &params) {

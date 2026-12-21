@@ -1,0 +1,4829 @@
+{
+ "engine_version": "2.161.851.0",
+ "locale": 1033,
+ "queries": [
+  {
+   "id": "ra-base-related",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", RELATED(Dim[Name]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10,
+       "[n]": "Alpha"
+      },
+      {
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20,
+       "[n]": "Alpha"
+      },
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30,
+       "[n]": "Beta"
+      },
+      {
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40,
+       "[n]": "Gamma"
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50,
+       "[n]": "Delta"
+      },
+      {
+       "Sales[ID]": 6,
+       "Sales[A]": 2,
+       "Sales[B]": 9,
+       "Sales[Amt]": 60,
+       "[n]": "Beta"
+      },
+      {
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70,
+       "[n]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-base-two-steps",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"r\", RELATED(Reg[RName]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      },
+      {
+       "name": "[r]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10,
+       "[r]": "North"
+      },
+      {
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20,
+       "[r]": "North"
+      },
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30,
+       "[r]": "South"
+      },
+      {
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40,
+       "[r]": "East"
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50,
+       "[r]": "North"
+      },
+      {
+       "Sales[ID]": 6,
+       "Sales[A]": 2,
+       "Sales[B]": 9,
+       "Sales[Amt]": 60,
+       "[r]": "South"
+      },
+      {
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70,
+       "[r]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-base-dim-reg",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"r\", RELATED(Reg[RName]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "[r]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "[r]": "North"
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "[r]": "South"
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "[r]": "East"
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "[r]": "North"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-base-weighted",
+   "query": "EVALUATE ROW(\"v\", [Weighted])",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 530
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-base-relatedtable",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"n\", COUNTROWS(RELATEDTABLE(Sales)), \"s\", SUMX(RELATEDTABLE(Sales), Sales[Amt]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "int64"
+      },
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "[n]": 2,
+       "[s]": 30
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "[n]": 2,
+       "[s]": 90
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "[n]": 1,
+       "[s]": 40
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "[n]": 1,
+       "[s]": 50
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-sumx",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 510
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-sumx-reversed",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), USERELATIONSHIP(Dim[K], Sales[B])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 510
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-sumx-measure",
+   "query": "EVALUATE ROW(\"v\", [WeightedB])",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 510
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-sumx-filtered",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(FILTER(Sales, Sales[Amt] > 15), RELATED(Dim[K])), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 13
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-concat",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CONCATENATEX(Sales, Sales[ID] & \":\" & RELATED(Dim[Name]), \",\", Sales[ID]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": "1:Beta,2:Gamma,3:Delta,4:Alpha,5:Delta,6:,7:Alpha"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-countrows-filter",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(FILTER(Sales, RELATED(Dim[Name]) = \"Delta\")), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-countrows-filter-base",
+   "query": "EVALUATE ROW(\"v\", COUNTROWS(FILTER(Sales, RELATED(Dim[Name]) = \"Delta\")))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-calctable-addcols",
+   "query": "EVALUATE CALCULATETABLE(ADDCOLUMNS(Sales, \"n\", RELATED(Dim[Name])), USERELATIONSHIP(Sales[B], Dim[K]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10,
+       "[n]": "Beta"
+      },
+      {
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20,
+       "[n]": "Gamma"
+      },
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30,
+       "[n]": "Delta"
+      },
+      {
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40,
+       "[n]": "Alpha"
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50,
+       "[n]": "Delta"
+      },
+      {
+       "Sales[ID]": 6,
+       "Sales[A]": 2,
+       "Sales[B]": 9,
+       "Sales[Amt]": 60,
+       "[n]": null
+      },
+      {
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70,
+       "[n]": "Alpha"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-addcols-calc",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", CALCULATE(RELATED(Dim[Name]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "error": true
+  },
+  {
+   "id": "ra-addcols-calc-sumx",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"v\", CALCULATE(SUMX(Sales, RELATED(Dim[K]) * 100 + Sales[ID]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "[v]": 211
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "[v]": 201
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "[v]": 302
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "[v]": 808
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-sumx-outside",
+   "query": "EVALUATE ROW(\"v\", SUMX(Sales, CALCULATE(RELATED(Dim[K]), USERELATIONSHIP(Sales[B], Dim[K]))))",
+   "error": true
+  },
+  {
+   "id": "ra-maxx",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(MAXX(Sales, RELATED(Dim[Name])), USERELATIONSHIP(Sales[B], Dim[K])), \"w\", CALCULATE(MINX(Sales, RELATED(Dim[Name])), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "string"
+      },
+      {
+       "name": "[w]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": "Gamma",
+       "[w]": "Alpha"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-blank-key",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(FILTER(Sales, ISBLANK(RELATED(Dim[Name])))), USERELATIONSHIP(Sales[B], Dim[K])), \"w\", COUNTROWS(FILTER(Sales, ISBLANK(RELATED(Dim[Name])))))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      },
+      {
+       "name": "[w]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 1,
+       "[w]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-sc-measure",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Dim[Name], \"m\", [WeightedB], \"t\", [TotalB])",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "[m]",
+       "type": "int64"
+      },
+      {
+       "name": "[t]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[Name]": "Alpha",
+       "[m]": 110,
+       "[t]": 110
+      },
+      {
+       "Dim[Name]": "Beta",
+       "[m]": 20,
+       "[t]": 10
+      },
+      {
+       "Dim[Name]": "Gamma",
+       "[m]": 60,
+       "[t]": 20
+      },
+      {
+       "Dim[Name]": "Delta",
+       "[m]": 320,
+       "[t]": 80
+      },
+      {
+       "Dim[Name]": null,
+       "[m]": null,
+       "[t]": 60
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-sc-measure-base",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Dim[Name], \"m\", [Weighted], \"t\", [Total])",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "[m]",
+       "type": "int64"
+      },
+      {
+       "name": "[t]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[Name]": "Alpha",
+       "[m]": 30,
+       "[t]": 30
+      },
+      {
+       "Dim[Name]": "Beta",
+       "[m]": 180,
+       "[t]": 90
+      },
+      {
+       "Dim[Name]": "Gamma",
+       "[m]": 120,
+       "[t]": 40
+      },
+      {
+       "Dim[Name]": "Delta",
+       "[m]": 200,
+       "[t]": 50
+      },
+      {
+       "Dim[Name]": null,
+       "[m]": null,
+       "[t]": 70
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-sc-region",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Reg[RName], \"m\", [WeightedB], \"r\", [RegionB])",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Reg[RName]",
+       "type": "string"
+      },
+      {
+       "name": "[m]",
+       "type": "int64"
+      },
+      {
+       "name": "[r]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Reg[RName]": "North",
+       "[m]": 430,
+       "[r]": 190
+      },
+      {
+       "Reg[RName]": "South",
+       "[m]": 20,
+       "[r]": 20
+      },
+      {
+       "Reg[RName]": "East",
+       "[m]": 60,
+       "[r]": 60
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-sc-dim-region",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Dim[Name], \"r\", [RegionB])",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "[r]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[Name]": "Alpha",
+       "[r]": 110
+      },
+      {
+       "Dim[Name]": "Beta",
+       "[r]": 20
+      },
+      {
+       "Dim[Name]": "Gamma",
+       "[r]": 60
+      },
+      {
+       "Dim[Name]": "Delta",
+       "[r]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-snow-first",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CONCATENATEX(Sales, Sales[ID] & \":\" & RELATED(Reg[RName]), \",\", Sales[ID]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": "1:South,2:East,3:North,4:North,5:North,6:,7:North"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-snow-second",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CONCATENATEX(Sales, Sales[ID] & \":\" & RELATED(Reg[RName]), \",\", Sales[ID]), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": "1:South,2:South,3:East,4:North,5:East,6:East,7:"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-snow-both",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CONCATENATEX(Sales, Sales[ID] & \":\" & RELATED(Reg[RName]), \",\", Sales[ID]), USERELATIONSHIP(Sales[B], Dim[K]), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "error": true
+  },
+  {
+   "id": "ra-snow-dim",
+   "query": "EVALUATE CALCULATETABLE(ADDCOLUMNS(Dim, \"r\", RELATED(Reg[RName])), USERELATIONSHIP(Dim[RK2], Reg[RK]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "[r]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "[r]": "South"
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "[r]": "East"
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "[r]": "North"
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "[r]": "East"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-snow-dim-calc",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"r\", CALCULATE(RELATED(Reg[RName]), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "error": true
+  },
+  {
+   "id": "ra-snow-sumx",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Reg[RK])), USERELATIONSHIP(Sales[B], Dim[K])), \"w\", CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Reg[RK])), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      },
+      {
+       "name": "[w]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 270,
+       "[w]": 520
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-nest-inner-active",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), USERELATIONSHIP(Sales[A], Dim[K])), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 530
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-nest-inner-b",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), USERELATIONSHIP(Sales[B], Dim[K])), USERELATIONSHIP(Sales[A], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 510
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-nest-crossfilter-none",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), CROSSFILTER(Sales[B], Dim[K], NONE)), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 530
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-crossfilter-none-active",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), CROSSFILTER(Sales[A], Dim[K], NONE)))",
+   "error": true
+  },
+  {
+   "id": "ra-crossfilter-none-count",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), CROSSFILTER(Sales[A], Dim[K], NONE), Dim[Name] = \"Alpha\"))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 7
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-crossfilter-both-inactive",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), CROSSFILTER(Sales[B], Dim[K], BOTH)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 530
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-crossfilter-both-active",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), CROSSFILTER(Sales[A], Dim[K], BOTH)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 530
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-ur-and-crossfilter-both",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), USERELATIONSHIP(Sales[B], Dim[K]), CROSSFILTER(Sales[B], Dim[K], BOTH)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 510
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-ur-already-active",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), USERELATIONSHIP(Sales[A], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 530
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-filter-arg",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUM(Sales[Amt]), FILTER(Sales, RELATED(Dim[Name]) = \"Beta\"), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-filter-arg-base",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUM(Sales[Amt]), FILTER(Sales, RELATED(Dim[Name]) = \"Beta\")))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 90
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-filter-dim",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUM(Sales[Amt]), Dim[Name] = \"Beta\", USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 10
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-filter-dim-related",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, RELATED(Dim[K])), Dim[Name] = \"Delta\", USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 8
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-rt-calc",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"n\", CALCULATE(COUNTROWS(RELATEDTABLE(Sales)), USERELATIONSHIP(Sales[B], Dim[K])), \"s\", CALCULATE(SUMX(RELATEDTABLE(Sales), Sales[Amt]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "int64"
+      },
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "[n]": 2,
+       "[s]": 110
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "[n]": 1,
+       "[s]": 10
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "[n]": 1,
+       "[s]": 20
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "[n]": 2,
+       "[s]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-rt-calctable",
+   "query": "EVALUATE CALCULATETABLE(ADDCOLUMNS(Dim, \"n\", COUNTROWS(RELATEDTABLE(Sales)), \"s\", SUMX(RELATEDTABLE(Sales), Sales[Amt])), USERELATIONSHIP(Sales[B], Dim[K]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "int64"
+      },
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "[n]": 2,
+       "[s]": 110
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "[n]": 1,
+       "[s]": 10
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "[n]": 1,
+       "[s]": 20
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "[n]": 2,
+       "[s]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-rt-two-steps",
+   "query": "EVALUATE ADDCOLUMNS(Reg, \"n\", CALCULATE(COUNTROWS(RELATEDTABLE(Sales)), USERELATIONSHIP(Dim[RK2], Reg[RK])), \"m\", CALCULATE(COUNTROWS(RELATEDTABLE(Sales)), USERELATIONSHIP(Sales[B], Dim[K])), \"b\", CALCULATE(COUNTROWS(RELATEDTABLE(Sales)), USERELATIONSHIP(Sales[B], Dim[K]), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "error": true
+  },
+  {
+   "id": "ra-rt-reg-dim",
+   "query": "EVALUATE CALCULATETABLE(ADDCOLUMNS(Reg, \"n\", COUNTROWS(RELATEDTABLE(Dim))), USERELATIONSHIP(Dim[RK2], Reg[RK]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Reg[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Reg[RName]",
+       "type": "string"
+      },
+      {
+       "name": "[n]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Reg[RK]": 1,
+       "Reg[RName]": "North",
+       "[n]": 1
+      },
+      {
+       "Reg[RK]": 2,
+       "Reg[RName]": "South",
+       "[n]": 1
+      },
+      {
+       "Reg[RK]": 3,
+       "Reg[RName]": "East",
+       "[n]": 2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-rt-crossfilter-none",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"n\", CALCULATE(COUNTROWS(RELATEDTABLE(Sales)), CROSSFILTER(Sales[A], Dim[K], NONE)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "[n]": 7
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "[n]": 7
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "[n]": 7
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "[n]": 7
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-rt-concat",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"ids\", CALCULATE(CONCATENATEX(RELATEDTABLE(Sales), Sales[ID], \",\", Sales[ID]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "[ids]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "[ids]": "4,7"
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "[ids]": "1"
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "[ids]": "2"
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "[ids]": "3,5"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-ship-base",
+   "query": "EVALUATE ADDCOLUMNS(Ship, \"n\", RELATED(Dim[Name]))",
+   "error": true
+  },
+  {
+   "id": "ra-ship-calctable",
+   "query": "EVALUATE CALCULATETABLE(ADDCOLUMNS(Ship, \"n\", RELATED(Dim[Name])), USERELATIONSHIP(Ship[K], Dim[K]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Ship[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Ship[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Ship[Q]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Ship[ID]": 1,
+       "Ship[K]": 1,
+       "Ship[Q]": 5,
+       "[n]": "Alpha"
+      },
+      {
+       "Ship[ID]": 2,
+       "Ship[K]": 2,
+       "Ship[Q]": 6,
+       "[n]": "Beta"
+      },
+      {
+       "Ship[ID]": 3,
+       "Ship[K]": 4,
+       "Ship[Q]": 7,
+       "[n]": "Delta"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-ship-sumx",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Ship, Ship[Q] * RELATED(Dim[K])), USERELATIONSHIP(Ship[K], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 45
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-ship-rt",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"n\", CALCULATE(COUNTROWS(RELATEDTABLE(Ship)), USERELATIONSHIP(Ship[K], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "[n]": 1
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "[n]": 1
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "[n]": null
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "[n]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-ship-rt-base",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"n\", COUNTROWS(RELATEDTABLE(Ship)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "[n]": 3
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "[n]": 3
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "[n]": 3
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "[n]": 3
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-ship-sc",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Dim[Name], \"q\", CALCULATE(SUM(Ship[Q]), USERELATIONSHIP(Ship[K], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "[q]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[Name]": "Alpha",
+       "[q]": 5
+      },
+      {
+       "Dim[Name]": "Beta",
+       "[q]": 6
+      },
+      {
+       "Dim[Name]": "Delta",
+       "[q]": 7
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-summarize",
+   "query": "EVALUATE CALCULATETABLE(SUMMARIZE(Sales, Dim[Name], \"s\", SUM(Sales[Amt])), USERELATIONSHIP(Sales[B], Dim[K]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[Name]": null,
+       "[s]": 60
+      },
+      {
+       "Dim[Name]": "Alpha",
+       "[s]": 110
+      },
+      {
+       "Dim[Name]": "Beta",
+       "[s]": 10
+      },
+      {
+       "Dim[Name]": "Gamma",
+       "[s]": 20
+      },
+      {
+       "Dim[Name]": "Delta",
+       "[s]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-summarize-base",
+   "query": "EVALUATE SUMMARIZE(Sales, Dim[Name], \"s\", SUM(Sales[Amt]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[Name]": null,
+       "[s]": 70
+      },
+      {
+       "Dim[Name]": "Alpha",
+       "[s]": 30
+      },
+      {
+       "Dim[Name]": "Beta",
+       "[s]": 90
+      },
+      {
+       "Dim[Name]": "Gamma",
+       "[s]": 40
+      },
+      {
+       "Dim[Name]": "Delta",
+       "[s]": 50
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-table-filter",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Dim), FILTER(Sales, Sales[Amt] > 25), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 3
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-table-filter-base",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Dim), FILTER(Sales, Sales[Amt] > 25)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 3
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-allexcept",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Dim[Name], \"v\", CALCULATE(SUM(Sales[Amt]), ALLEXCEPT(Sales, Dim[Name]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[Name]": null,
+       "[v]": 60
+      },
+      {
+       "Dim[Name]": "Alpha",
+       "[v]": 110
+      },
+      {
+       "Dim[Name]": "Beta",
+       "[v]": 10
+      },
+      {
+       "Dim[Name]": "Gamma",
+       "[v]": 20
+      },
+      {
+       "Dim[Name]": "Delta",
+       "[v]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-col-plain",
+   "query": "DEFINE COLUMN Sales[NA] = RELATED(Dim[Name]) EVALUATE CALCULATETABLE(SELECTCOLUMNS(Sales, \"ID\", Sales[ID], \"NA\", Sales[NA]), USERELATIONSHIP(Sales[B], Dim[K]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "[NA]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[ID]": 1,
+       "[NA]": "Alpha"
+      },
+      {
+       "[ID]": 2,
+       "[NA]": "Alpha"
+      },
+      {
+       "[ID]": 3,
+       "[NA]": "Beta"
+      },
+      {
+       "[ID]": 4,
+       "[NA]": "Gamma"
+      },
+      {
+       "[ID]": 5,
+       "[NA]": "Delta"
+      },
+      {
+       "[ID]": 6,
+       "[NA]": "Beta"
+      },
+      {
+       "[ID]": 7,
+       "[NA]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-col-calc",
+   "query": "DEFINE COLUMN Sales[NB] = CALCULATE(RELATED(Dim[Name]), USERELATIONSHIP(Sales[B], Dim[K])) EVALUATE SELECTCOLUMNS(Sales, \"ID\", Sales[ID], \"NB\", Sales[NB])",
+   "error": true
+  },
+  {
+   "id": "ra-col-sumx",
+   "query": "DEFINE COLUMN Dim[WB] = CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Reg[RK])), USERELATIONSHIP(Sales[B], Dim[K])) EVALUATE SELECTCOLUMNS(Dim, \"K\", Dim[K], \"WB\", Dim[WB])",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[K]",
+       "type": "int64"
+      },
+      {
+       "name": "[WB]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[K]": 1,
+       "[WB]": 110
+      },
+      {
+       "[K]": 2,
+       "[WB]": 20
+      },
+      {
+       "[K]": 3,
+       "[WB]": 60
+      },
+      {
+       "[K]": 4,
+       "[WB]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-col-rt",
+   "query": "DEFINE COLUMN Dim[NB] = CALCULATE(COUNTROWS(RELATEDTABLE(Sales)), USERELATIONSHIP(Sales[B], Dim[K])) EVALUATE SELECTCOLUMNS(Dim, \"K\", Dim[K], \"NB\", Dim[NB])",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[K]",
+       "type": "int64"
+      },
+      {
+       "name": "[NB]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[K]": 1,
+       "[NB]": 2
+      },
+      {
+       "[K]": 2,
+       "[NB]": 1
+      },
+      {
+       "[K]": 3,
+       "[NB]": 1
+      },
+      {
+       "[K]": 4,
+       "[NB]": 2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ra-err-no-relationship",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, RELATED(Dim[K])), USERELATIONSHIP(Sales[Amt], Dim[K])))",
+   "error": true
+  },
+  {
+   "id": "ra-err-not-related-tables",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUM(Sales[Amt]), USERELATIONSHIP(Sales[B], Reg[RK])))",
+   "error": true
+  },
+  {
+   "id": "ra-err-outside-calculate",
+   "query": "EVALUATE ROW(\"v\", USERELATIONSHIP(Sales[B], Dim[K]))",
+   "error": true
+  },
+  {
+   "id": "ra-err-related-no-row",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(RELATED(Dim[Name]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "error": true
+  },
+  {
+   "id": "ra-err-related-wrong-way",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"v\", CALCULATE(RELATED(Sales[Amt]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "error": true
+  },
+  {
+   "id": "ra-err-ship-rt-none",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Ship), USERELATIONSHIP(Ship[K], Dim[K]), CROSSFILTER(Ship[K], Dim[K], NONE)))",
+   "error": true
+  },
+  {
+   "id": "rb-outer-plain",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", CALCULATE(RELATED(Dim[Name])))",
+   "error": true
+  },
+  {
+   "id": "rb-outer-active",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", CALCULATE(RELATED(Dim[Name]), USERELATIONSHIP(Sales[A], Dim[K])))",
+   "error": true
+  },
+  {
+   "id": "rb-outer-crossfilter-both",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", CALCULATE(RELATED(Dim[Name]), CROSSFILTER(Sales[A], Dim[K], BOTH)))",
+   "error": true
+  },
+  {
+   "id": "rb-outer-crossfilter-none-other",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", CALCULATE(RELATED(Dim[Name]), CROSSFILTER(Sales[B], Dim[K], NONE)))",
+   "error": true
+  },
+  {
+   "id": "rb-outer-crossfilter-none",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", CALCULATE(RELATED(Dim[Name]), CROSSFILTER(Sales[A], Dim[K], NONE)))",
+   "error": true
+  },
+  {
+   "id": "rb-outer-removefilters",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", CALCULATE(RELATED(Dim[Name]), REMOVEFILTERS(Dim)))",
+   "error": true
+  },
+  {
+   "id": "rb-outer-two-steps",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", CALCULATE(RELATED(Reg[RName]), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "error": true
+  },
+  {
+   "id": "rb-outer-two-steps-first",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", CALCULATE(RELATED(Reg[RName]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "error": true
+  },
+  {
+   "id": "rb-outer-dim-ur",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"n\", CALCULATE(RELATED(Reg[RName]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "error": true
+  },
+  {
+   "id": "rb-outer-ship",
+   "query": "EVALUATE ADDCOLUMNS(Ship, \"n\", CALCULATE(RELATED(Dim[Name]), USERELATIONSHIP(Ship[K], Dim[K])))",
+   "error": true
+  },
+  {
+   "id": "rb-same-scope",
+   "query": "EVALUATE CALCULATETABLE(ADDCOLUMNS(Sales, \"n\", CALCULATE(RELATED(Dim[Name]), USERELATIONSHIP(Sales[B], Dim[K]))), USERELATIONSHIP(Sales[B], Dim[K]))",
+   "error": true
+  },
+  {
+   "id": "rb-back-to-a",
+   "query": "EVALUATE CALCULATETABLE(ADDCOLUMNS(Sales, \"n\", CALCULATE(RELATED(Dim[Name]), USERELATIONSHIP(Sales[A], Dim[K]))), USERELATIONSHIP(Sales[B], Dim[K]))",
+   "error": true
+  },
+  {
+   "id": "rb-back-none",
+   "query": "EVALUATE CALCULATETABLE(ADDCOLUMNS(Sales, \"n\", CALCULATE(RELATED(Dim[Name]), CROSSFILTER(Sales[B], Dim[K], NONE))), USERELATIONSHIP(Sales[B], Dim[K]))",
+   "error": true
+  },
+  {
+   "id": "rb-var-before",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", VAR k = RELATED(Dim[Name]) RETURN CALCULATE(k, USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10,
+       "[n]": "Alpha"
+      },
+      {
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20,
+       "[n]": "Alpha"
+      },
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30,
+       "[n]": "Beta"
+      },
+      {
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40,
+       "[n]": "Gamma"
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50,
+       "[n]": "Delta"
+      },
+      {
+       "Sales[ID]": 6,
+       "Sales[A]": 2,
+       "Sales[B]": 9,
+       "Sales[Amt]": 60,
+       "[n]": "Beta"
+      },
+      {
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70,
+       "[n]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-inner-iter",
+   "query": "EVALUATE ROW(\"v\", SUMX(Sales, CALCULATE(SUMX(Sales, RELATED(Dim[K])), USERELATIONSHIP(Sales[B], Dim[K]))))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 4
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-measure-in-row",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"m\", [WeightedB], \"w\", [Weighted])",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      },
+      {
+       "name": "[m]",
+       "type": "int64"
+      },
+      {
+       "name": "[w]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10,
+       "[m]": null,
+       "[w]": 10
+      },
+      {
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20,
+       "[m]": null,
+       "[w]": 20
+      },
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30,
+       "[m]": null,
+       "[w]": 60
+      },
+      {
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40,
+       "[m]": null,
+       "[w]": 120
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50,
+       "[m]": 200,
+       "[w]": 200
+      },
+      {
+       "Sales[ID]": 6,
+       "Sales[A]": 2,
+       "Sales[B]": 9,
+       "Sales[Amt]": 60,
+       "[m]": null,
+       "[w]": 120
+      },
+      {
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70,
+       "[m]": null,
+       "[w]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-nested-iter-outer",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Dim, SUMX(RELATEDTABLE(Sales), Sales[Amt] * RELATED(Reg[RK]))), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 270
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-nested-two-rows",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, SUMX(Dim, RELATED(Reg[RK]))), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 63
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-filter-in-iter",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(FILTER(Sales, RELATED(Dim[Name]) = \"Delta\"), Sales[Amt]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-related-in-filter-arg-of-iter",
+   "query": "EVALUATE CALCULATETABLE(FILTER(Sales, RELATED(Dim[Name]) = \"Delta\"), USERELATIONSHIP(Sales[B], Dim[K]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-two-count",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), USERELATIONSHIP(Sales[B], Dim[K]), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "error": true
+  },
+  {
+   "id": "rb-two-count-swapped",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), USERELATIONSHIP(Dim[RK2], Reg[RK]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "error": true
+  },
+  {
+   "id": "rb-two-region",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Reg[RName], \"v\", CALCULATE(SUM(Sales[Amt]), USERELATIONSHIP(Sales[B], Dim[K]), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "error": true
+  },
+  {
+   "id": "rb-two-nested-region",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Reg[RName], \"v\", CALCULATE(CALCULATE(SUM(Sales[Amt]), USERELATIONSHIP(Dim[RK2], Reg[RK])), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Reg[RName]",
+       "type": "string"
+      },
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Reg[RName]": null,
+       "[v]": 60
+      },
+      {
+       "Reg[RName]": "North",
+       "[v]": 20
+      },
+      {
+       "Reg[RName]": "South",
+       "[v]": 110
+      },
+      {
+       "Reg[RName]": "East",
+       "[v]": 90
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-two-nested-related",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE(CONCATENATEX(Sales, Sales[ID] & \":\" & RELATED(Reg[RName]), \",\", Sales[ID]), USERELATIONSHIP(Dim[RK2], Reg[RK])), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": "1:East,2:North,3:East,4:South,5:East,6:,7:South"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-two-ship",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Ship, Ship[Q] * RELATED(Dim[K])), USERELATIONSHIP(Ship[K], Dim[K]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 45
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-two-ship-sales",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), USERELATIONSHIP(Ship[K], Dim[K]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 510
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-ur-and-crossfilter-none-other",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), USERELATIONSHIP(Sales[B], Dim[K]), CROSSFILTER(Sales[A], Dim[K], NONE)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 510
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-ur-and-crossfilter-none-same",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), USERELATIONSHIP(Sales[B], Dim[K]), CROSSFILTER(Sales[B], Dim[K], NONE)))",
+   "error": true
+  },
+  {
+   "id": "rb-ur-and-crossfilter-oneway",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), USERELATIONSHIP(Sales[B], Dim[K]), CROSSFILTER(Sales[B], Dim[K], ONEWAY)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 510
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-crossfilter-none-region",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, RELATED(Reg[RK])), CROSSFILTER(Dim[RK], Reg[RK], NONE)))",
+   "error": true
+  },
+  {
+   "id": "rb-crossfilter-none-then-ur",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), USERELATIONSHIP(Sales[B], Dim[K])), CROSSFILTER(Sales[A], Dim[K], NONE)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 510
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-crossfilter-none-then-active",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), CROSSFILTER(Sales[A], Dim[K], BOTH)), CROSSFILTER(Sales[A], Dim[K], NONE)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 530
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-crossfilter-none-rt",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"n\", CALCULATE(CALCULATE(COUNTROWS(RELATEDTABLE(Sales)), CROSSFILTER(Sales[B], Dim[K], NONE)), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "[n]": 2
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "[n]": 2
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "[n]": 1
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "[n]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-table-filter-sum",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUM(Sales[Amt]), FILTER(Sales, Sales[Amt] > 25), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 50
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-table-filter-dim-col",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CONCATENATEX(VALUES(Dim[Name]), Dim[Name], \",\", Dim[Name]), FILTER(Sales, Sales[Amt] > 25), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": ",Beta,Delta,Gamma"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-table-filter-inside",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE(CONCATENATEX(VALUES(Dim[Name]), Dim[Name], \",\", Dim[Name]), FILTER(Sales, Sales[Amt] > 25)), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": ",Alpha,Delta"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-table-filter-inside-sum",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE(SUM(Sales[Amt]), FILTER(Sales, RELATED(Dim[Name]) = \"Delta\")), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-calctable-filter",
+   "query": "EVALUATE CALCULATETABLE(VALUES(Dim[Name]), FILTER(Sales, Sales[ID] = 1), USERELATIONSHIP(Sales[B], Dim[K]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[Name]": "Alpha"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-calctable-filter-inside",
+   "query": "EVALUATE CALCULATETABLE(CALCULATETABLE(VALUES(Dim[Name]), FILTER(Sales, Sales[ID] = 1)), USERELATIONSHIP(Sales[B], Dim[K]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[Name]": "Beta"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-calctable-sales",
+   "query": "EVALUATE CALCULATETABLE(VALUES(Dim[Name]), Sales, USERELATIONSHIP(Sales[B], Dim[K]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[Name]": "Alpha"
+      },
+      {
+       "Dim[Name]": "Beta"
+      },
+      {
+       "Dim[Name]": "Gamma"
+      },
+      {
+       "Dim[Name]": "Delta"
+      },
+      {
+       "Dim[Name]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-related-cols-group",
+   "query": "EVALUATE CALCULATETABLE(GROUPBY(Sales, Dim[Name], \"s\", SUMX(CURRENTGROUP(), Sales[Amt])), USERELATIONSHIP(Sales[B], Dim[K]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[Name]": "Beta",
+       "[s]": 10
+      },
+      {
+       "Dim[Name]": "Gamma",
+       "[s]": 20
+      },
+      {
+       "Dim[Name]": "Delta",
+       "[s]": 80
+      },
+      {
+       "Dim[Name]": "Alpha",
+       "[s]": 110
+      },
+      {
+       "Dim[Name]": null,
+       "[s]": 60
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-summarize-reg",
+   "query": "EVALUATE CALCULATETABLE(SUMMARIZE(Sales, Reg[RName], \"s\", SUM(Sales[Amt])), USERELATIONSHIP(Sales[B], Dim[K]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Reg[RName]",
+       "type": "string"
+      },
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Reg[RName]": null,
+       "[s]": 60
+      },
+      {
+       "Reg[RName]": "North",
+       "[s]": 190
+      },
+      {
+       "Reg[RName]": "South",
+       "[s]": 10
+      },
+      {
+       "Reg[RName]": "East",
+       "[s]": 20
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-summarize-reg2",
+   "query": "EVALUATE CALCULATETABLE(SUMMARIZE(Sales, Reg[RName], \"s\", SUM(Sales[Amt])), USERELATIONSHIP(Dim[RK2], Reg[RK]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Reg[RName]",
+       "type": "string"
+      },
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Reg[RName]": null,
+       "[s]": 70
+      },
+      {
+       "Reg[RName]": "North",
+       "[s]": 40
+      },
+      {
+       "Reg[RName]": "South",
+       "[s]": 30
+      },
+      {
+       "Reg[RName]": "East",
+       "[s]": 140
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-allexcept-reg",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Reg[RName], \"v\", CALCULATE(SUM(Sales[Amt]), ALLEXCEPT(Sales, Reg[RName]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Reg[RName]",
+       "type": "string"
+      },
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Reg[RName]": null,
+       "[v]": 60
+      },
+      {
+       "Reg[RName]": "North",
+       "[v]": 190
+      },
+      {
+       "Reg[RName]": "South",
+       "[v]": 10
+      },
+      {
+       "Reg[RName]": "East",
+       "[v]": 20
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-all-sales-dim",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE(COUNTROWS(Sales), ALL(Sales)), Dim[Name] = \"Alpha\", USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 7
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-selectcolumns-related",
+   "query": "EVALUATE CALCULATETABLE(SELECTCOLUMNS(Sales, \"ID\", Sales[ID], \"N\", RELATED(Dim[Name])), USERELATIONSHIP(Sales[B], Dim[K]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "[N]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[ID]": 1,
+       "[N]": "Beta"
+      },
+      {
+       "[ID]": 2,
+       "[N]": "Gamma"
+      },
+      {
+       "[ID]": 3,
+       "[N]": "Delta"
+      },
+      {
+       "[ID]": 4,
+       "[N]": "Alpha"
+      },
+      {
+       "[ID]": 5,
+       "[N]": "Delta"
+      },
+      {
+       "[ID]": 6,
+       "[N]": null
+      },
+      {
+       "[ID]": 7,
+       "[N]": "Alpha"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-lookupvalue",
+   "query": "EVALUATE CALCULATETABLE(ADDCOLUMNS(Sales, \"n\", LOOKUPVALUE(Dim[Name], Dim[K], Sales[A])), USERELATIONSHIP(Sales[B], Dim[K]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10,
+       "[n]": "Alpha"
+      },
+      {
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20,
+       "[n]": "Alpha"
+      },
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30,
+       "[n]": "Beta"
+      },
+      {
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40,
+       "[n]": "Gamma"
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50,
+       "[n]": "Delta"
+      },
+      {
+       "Sales[ID]": 6,
+       "Sales[A]": 2,
+       "Sales[B]": 9,
+       "Sales[Amt]": 60,
+       "[n]": "Beta"
+      },
+      {
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70,
+       "[n]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-related-ship-dim-reg",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CONCATENATEX(Ship, Ship[ID] & \":\" & RELATED(Reg[RName]), \",\", Ship[ID]), USERELATIONSHIP(Ship[K], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": "1:North,2:South,3:North"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rb-generate",
+   "query": "EVALUATE CALCULATETABLE(GENERATE(Dim, FILTER(Sales, RELATED(Dim[K]) = Dim[K])), USERELATIONSHIP(Sales[B], Dim[K]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40
+      },
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-two-ship-reg",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Ship), USERELATIONSHIP(Ship[K], Dim[K]), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 3
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-two-active-reg",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), USERELATIONSHIP(Dim[RK2], Reg[RK]), USERELATIONSHIP(Sales[A], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 7
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-two-ship-sales",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Ship), USERELATIONSHIP(Ship[K], Dim[K]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 3
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-two-dim",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Dim), USERELATIONSHIP(Dim[RK2], Reg[RK]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "error": true
+  },
+  {
+   "id": "rc-two-reg",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Reg), USERELATIONSHIP(Sales[B], Dim[K]), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "error": true
+  },
+  {
+   "id": "rc-two-same",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), USERELATIONSHIP(Sales[B], Dim[K]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 7
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-two-a-b",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), USERELATIONSHIP(Sales[B], Dim[K]), USERELATIONSHIP(Sales[A], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 7
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-ur-crossfilter-both-reg2",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, RELATED(Reg[RK])), USERELATIONSHIP(Sales[B], Dim[K]), CROSSFILTER(Dim[RK2], Reg[RK], BOTH)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 9
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-ur-crossfilter-none-reg",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), USERELATIONSHIP(Sales[B], Dim[K]), CROSSFILTER(Dim[RK], Reg[RK], NONE)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 7
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-ur2-crossfilter-none-a",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), USERELATIONSHIP(Dim[RK2], Reg[RK]), CROSSFILTER(Sales[A], Dim[K], NONE)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 7
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-ur-calctable-ur2",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), USERELATIONSHIP(Sales[B], Dim[K]), CALCULATETABLE(VALUES(Reg[RK]), USERELATIONSHIP(Dim[RK2], Reg[RK]))))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 7
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-transition-count",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"m\", CALCULATE(COUNTROWS(Sales), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      },
+      {
+       "name": "[m]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10,
+       "[m]": null
+      },
+      {
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20,
+       "[m]": null
+      },
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30,
+       "[m]": null
+      },
+      {
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40,
+       "[m]": null
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50,
+       "[m]": 1
+      },
+      {
+       "Sales[ID]": 6,
+       "Sales[A]": 2,
+       "Sales[B]": 9,
+       "Sales[Amt]": 60,
+       "[m]": null
+      },
+      {
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70,
+       "[m]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-transition-all-dim",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"m\", CALCULATE(COUNTROWS(Sales), USERELATIONSHIP(Sales[B], Dim[K]), ALL(Dim)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      },
+      {
+       "name": "[m]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10,
+       "[m]": 1
+      },
+      {
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20,
+       "[m]": 1
+      },
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30,
+       "[m]": 1
+      },
+      {
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40,
+       "[m]": 1
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50,
+       "[m]": 1
+      },
+      {
+       "Sales[ID]": 6,
+       "Sales[A]": 2,
+       "Sales[B]": 9,
+       "Sales[Amt]": 60,
+       "[m]": 1
+      },
+      {
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70,
+       "[m]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-transition-dim",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"m\", CALCULATE(COUNTROWS(Sales), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "[m]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "[m]": 2
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "[m]": 1
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "[m]": 1
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "[m]": 2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-transition-crossfilter-none",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"m\", CALCULATE(COUNTROWS(Sales), CROSSFILTER(Sales[A], Dim[K], NONE)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      },
+      {
+       "name": "[m]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10,
+       "[m]": 1
+      },
+      {
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20,
+       "[m]": 1
+      },
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30,
+       "[m]": 1
+      },
+      {
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40,
+       "[m]": 1
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50,
+       "[m]": 1
+      },
+      {
+       "Sales[ID]": 6,
+       "Sales[A]": 2,
+       "Sales[B]": 9,
+       "Sales[Amt]": 60,
+       "[m]": 1
+      },
+      {
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70,
+       "[m]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-transition-dim-ur2",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"m\", CALCULATE(COUNTROWS(Dim), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "[m]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "[m]": null
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "[m]": null
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "[m]": null
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "[m]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-transition-dim-ur2-reg",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"m\", CALCULATE(CONCATENATEX(VALUES(Reg[RName]), Reg[RName], \",\"), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "[m]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "[m]": "North"
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "[m]": "South"
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "[m]": "East"
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "[m]": "North"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-transition-sales-ur2",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"m\", CALCULATE(COUNTROWS(Sales), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      },
+      {
+       "name": "[m]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10,
+       "[m]": null
+      },
+      {
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20,
+       "[m]": null
+      },
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30,
+       "[m]": null
+      },
+      {
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40,
+       "[m]": null
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50,
+       "[m]": null
+      },
+      {
+       "Sales[ID]": 6,
+       "Sales[A]": 2,
+       "Sales[B]": 9,
+       "Sales[Amt]": 60,
+       "[m]": null
+      },
+      {
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70,
+       "[m]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-transition-ship",
+   "query": "EVALUATE ADDCOLUMNS(Ship, \"m\", CALCULATE(COUNTROWS(Ship), USERELATIONSHIP(Ship[K], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Ship[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Ship[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Ship[Q]",
+       "type": "int64"
+      },
+      {
+       "name": "[m]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Ship[ID]": 1,
+       "Ship[K]": 1,
+       "Ship[Q]": 5,
+       "[m]": 1
+      },
+      {
+       "Ship[ID]": 2,
+       "Ship[K]": 2,
+       "Ship[Q]": 6,
+       "[m]": 1
+      },
+      {
+       "Ship[ID]": 3,
+       "Ship[K]": 4,
+       "Ship[Q]": 7,
+       "[m]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-column-filter",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), Sales[ID] > 2, USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 5
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-columns-table-filter",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), FILTER(ALL(Sales[ID], Sales[A]), Sales[ID] > 2), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 5
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-keepfilters-table",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), KEEPFILTERS(FILTER(Sales, Sales[ID] > 2)), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-calctable-arg",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), CALCULATETABLE(Sales, Sales[ID] > 2), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-table-crossfilter-none",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), FILTER(Sales, Sales[ID] > 2), CROSSFILTER(Sales[A], Dim[K], NONE)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 5
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-table-removefilters",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), FILTER(Sales, Sales[ID] > 2), REMOVEFILTERS(Dim), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-table-nested-all-dim",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE(COUNTROWS(Sales), ALL(Dim)), FILTER(Sales, Sales[ID] > 2), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 5
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-table-nested-ua",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE(COUNTROWS(Sales), USERELATIONSHIP(Sales[A], Dim[K])), FILTER(Sales, Sales[ID] > 2), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 5
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-table-var",
+   "query": "EVALUATE VAR t = FILTER(Sales, Sales[ID] > 2) RETURN ROW(\"v\", CALCULATE(COUNTROWS(Sales), t, USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-table-ur2",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), FILTER(Sales, Sales[ID] > 2), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-table-dim-ur2",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Dim), FILTER(Dim, Dim[K] > 1), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-table-dim-ur2-sales",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Sales), FILTER(Dim, Dim[K] > 1), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-table-sales-values",
+   "query": "EVALUATE ROW(\"v\", CALCULATE(CONCATENATEX(VALUES(Sales[ID]), Sales[ID], \",\", Sales[ID]), FILTER(Sales, Sales[ID] > 2), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": "5"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-sc-transition",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Dim[Name], \"m\", SUMX(Sales, CALCULATE(SUM(Sales[Amt]), USERELATIONSHIP(Sales[B], Dim[K]))))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "[m]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[Name]": "Delta",
+       "[m]": 50
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rc-sumx-measure",
+   "query": "EVALUATE ROW(\"v\", SUMX(Sales, [TotalB]), \"w\", SUMX(Dim, [TotalB]))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[v]",
+       "type": "int64"
+      },
+      {
+       "name": "[w]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[v]": 50,
+       "[w]": 220
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rd-filter-arg-row",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", CALCULATE(COUNTROWS(Dim), Dim[Name] = RELATED(Dim[Name])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10,
+       "[n]": 1
+      },
+      {
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20,
+       "[n]": 1
+      },
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30,
+       "[n]": 1
+      },
+      {
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40,
+       "[n]": 1
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50,
+       "[n]": 1
+      },
+      {
+       "Sales[ID]": 6,
+       "Sales[A]": 2,
+       "Sales[B]": 9,
+       "Sales[Amt]": 60,
+       "[n]": 1
+      },
+      {
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70,
+       "[n]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rd-filter-arg-row-ur",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", CALCULATE(SUM(Sales[Amt]), Dim[Name] = RELATED(Dim[Name]), USERELATIONSHIP(Sales[B], Dim[K])))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10,
+       "[n]": null
+      },
+      {
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20,
+       "[n]": null
+      },
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30,
+       "[n]": null
+      },
+      {
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40,
+       "[n]": null
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50,
+       "[n]": 50
+      },
+      {
+       "Sales[ID]": 6,
+       "Sales[A]": 2,
+       "Sales[B]": 9,
+       "Sales[Amt]": 60,
+       "[n]": null
+      },
+      {
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70,
+       "[n]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rd-filter-iter-row",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", CALCULATE(COUNTROWS(Dim), FILTER(ALL(Dim), Dim[K] >= RELATED(Dim[K]))))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10,
+       "[n]": 4
+      },
+      {
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20,
+       "[n]": 4
+      },
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30,
+       "[n]": 3
+      },
+      {
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40,
+       "[n]": 2
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50,
+       "[n]": 1
+      },
+      {
+       "Sales[ID]": 6,
+       "Sales[A]": 2,
+       "Sales[B]": 9,
+       "Sales[Amt]": 60,
+       "[n]": 3
+      },
+      {
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70,
+       "[n]": 4
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rd-calctable-row",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", COUNTROWS(CALCULATETABLE(Dim, Dim[K] >= RELATED(Dim[K]))))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10,
+       "[n]": 1
+      },
+      {
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20,
+       "[n]": 1
+      },
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30,
+       "[n]": 1
+      },
+      {
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40,
+       "[n]": 1
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50,
+       "[n]": 1
+      },
+      {
+       "Sales[ID]": 6,
+       "Sales[A]": 2,
+       "Sales[B]": 9,
+       "Sales[Amt]": 60,
+       "[n]": 1
+      },
+      {
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70,
+       "[n]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rd-calc-inner-iter-outer-col",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", CALCULATE(SUMX(Dim, Dim[K]) + 0))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10,
+       "[n]": 1
+      },
+      {
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20,
+       "[n]": 1
+      },
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30,
+       "[n]": 2
+      },
+      {
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40,
+       "[n]": 3
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50,
+       "[n]": 4
+      },
+      {
+       "Sales[ID]": 6,
+       "Sales[A]": 2,
+       "Sales[B]": 9,
+       "Sales[Amt]": 60,
+       "[n]": 2
+      },
+      {
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70,
+       "[n]": 0
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rd-related-in-var-in-calc",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", CALCULATE(VAR x = 1 RETURN x + COUNTROWS(Dim)))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[ID]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[A]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[B]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Amt]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[ID]": 1,
+       "Sales[A]": 1,
+       "Sales[B]": 2,
+       "Sales[Amt]": 10,
+       "[n]": 2
+      },
+      {
+       "Sales[ID]": 2,
+       "Sales[A]": 1,
+       "Sales[B]": 3,
+       "Sales[Amt]": 20,
+       "[n]": 2
+      },
+      {
+       "Sales[ID]": 3,
+       "Sales[A]": 2,
+       "Sales[B]": 4,
+       "Sales[Amt]": 30,
+       "[n]": 2
+      },
+      {
+       "Sales[ID]": 4,
+       "Sales[A]": 3,
+       "Sales[B]": 1,
+       "Sales[Amt]": 40,
+       "[n]": 2
+      },
+      {
+       "Sales[ID]": 5,
+       "Sales[A]": 4,
+       "Sales[B]": 4,
+       "Sales[Amt]": 50,
+       "[n]": 2
+      },
+      {
+       "Sales[ID]": 6,
+       "Sales[A]": 2,
+       "Sales[B]": 9,
+       "Sales[Amt]": 60,
+       "[n]": 2
+      },
+      {
+       "Sales[ID]": 7,
+       "Sales[A]": 5,
+       "Sales[B]": 1,
+       "Sales[Amt]": 70,
+       "[n]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rd-iter-in-calc-related-outer",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"n\", CALCULATE(SUMX(Sales, RELATED(Reg[RK]))))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "[n]": 2
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "[n]": 4
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "[n]": 3
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "[n]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rd-calc-relatedtable-outer",
+   "query": "EVALUATE ADDCOLUMNS(Dim, \"n\", CALCULATE(COUNTROWS(RELATEDTABLE(Sales))))",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Dim[K]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[Name]",
+       "type": "string"
+      },
+      {
+       "name": "Dim[RK]",
+       "type": "int64"
+      },
+      {
+       "name": "Dim[RK2]",
+       "type": "int64"
+      },
+      {
+       "name": "[n]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Dim[K]": 1,
+       "Dim[Name]": "Alpha",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 2,
+       "[n]": 2
+      },
+      {
+       "Dim[K]": 2,
+       "Dim[Name]": "Beta",
+       "Dim[RK]": 2,
+       "Dim[RK2]": 3,
+       "[n]": 2
+      },
+      {
+       "Dim[K]": 3,
+       "Dim[Name]": "Gamma",
+       "Dim[RK]": 3,
+       "Dim[RK2]": 1,
+       "[n]": 1
+      },
+      {
+       "Dim[K]": 4,
+       "Dim[Name]": "Delta",
+       "Dim[RK]": 1,
+       "Dim[RK2]": 3,
+       "[n]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rd-calculatetable-related",
+   "query": "EVALUATE ADDCOLUMNS(Sales, \"n\", COUNTROWS(CALCULATETABLE(FILTER(Dim, Dim[Name] = RELATED(Dim[Name])))))",
+   "error": true
+  }
+ ]
+}

@@ -939,6 +939,35 @@ Values:
   the value (text without regard to case, numbers by value); a name that is not a column is an
   error. `INFO.VIEW.*` take no argument.
 
+## RELATED, RELATEDTABLE and the relationships a CALCULATE changes (G204)
+
+Observed 2026-12-20 in Power BI Desktop 2.161.851.0 (Store, locale 1033), on the engine of a PBIX
+BIcraft wrote from `crates/engine/tests/dax_related_active/model.bim` (a `Sales` fact related to
+`Dim` on `A`, active, and on `B`, inactive; `Dim` to `Reg` on `RK`, active, and `RK2`, inactive;
+`Ship` to `Dim` on an inactive relationship only), 161 queries run through
+`xtask/interaction-oracle/replay.ps1`. Answers in `expected.json` of that folder.
+
+| Case | What the engine does |
+|---|---|
+| `RELATED` in an iterator under `CALCULATE(…, USERELATIONSHIP(…))` | follows the activated relationship (and the active ones elsewhere on the path); either order of the two columns |
+| a snowflake with one step activated | that step only changes; activating both steps of one path in **one** `CALCULATE` is refused (two paths between tables), nested `CALCULATE`s activating one each are not |
+| two `USERELATIONSHIP` in one `CALCULATE` | refused when the two relationships follow each other (one's one side the other's many side) and each replaces an active one; accepted otherwise (two facts to one dimension, or one replacing nothing) |
+| `CROSSFILTER(…, NONE)` | `RELATED` through that relationship is an error; nested inside a `CALCULATE` activating that relationship with `USERELATIONSHIP`, it cancels the activation (the replaced relationship is back, for `RELATED` and for filters); with `USERELATIONSHIP` of the same relationship in one `CALCULATE`, refused |
+| `CROSSFILTER(…, BOTH)` of an inactive relationship | does not activate it |
+| `RELATED` inside `CALCULATE`, its row context outside | refused, with or without relationship arguments: `CALCULATE` hides the outer row contexts from `RELATED` (a variable read before, or `RELATED` in the filter arguments, sees them) |
+| `RELATED` in a row context of the column's own table | that row context is skipped: an outer row context of a related table is used |
+| a fact whose only relationship is inactive | `RELATED` is refused without `USERELATIONSHIP`, follows it with; `RELATEDTABLE` without it returns every row |
+| `RELATEDTABLE` | as `CALCULATETABLE` of the table: follows the relationships of its context, inside or outside the `CALCULATE` |
+| a table filter (`FILTER(Sales, …)`, a table, `CALCULATETABLE(Sales, …)`, a variable) or a context transition, used under other relationships | keeps the rows of the expanded table as they were made (under the outer relationships): a row of `Sales` stays only while it reaches the same row of `Dim` (and `Reg`) through the relationships now active; `ALL(Dim)`, or a context where `Dim` is not reached (`CROSSFILTER(…, NONE)`), drops that condition |
+| `SUMMARIZE`, `GROUPBY`, `ALLEXCEPT` of a related column | group and keep through the relationships of their context |
+| the blank row | a table's blank row also reaches the next table of a snowflake: `Reg` has a blank row as soon as `Dim` has one, and filters through it |
+| `USERELATIONSHIP` of columns no relationship links, or outside `CALCULATE` | refused |
+
+BIcraft follows every row (`preview_eval.rs`: `expanded_in`, `related_value`, `FKind::Link`,
+`check_rel_args`, `propagate_codes`, `own_blank_row`; `preview_eval_storage.rs`: `row_deps`);
+`related_active_oracle_matches_the_engine` replays the 161 answers. One answer differed for
+another reason until a variable got its expression's type (G205, 2026-12-21): all 161 agree.
+
 ## Sources
 
 - Public DAX function reference (learn.microsoft.com/dax), table of contents and syntax sections

@@ -15,6 +15,7 @@ mod builtin_visuals_tests;
 mod bvis_tests;
 mod canvas_edit_tests;
 mod chart_pack_tests;
+mod combo_secondary_axis_tests;
 mod custom_visual_tests;
 mod filter_order_tests;
 mod filter_pane_format_tests;
@@ -47,6 +48,8 @@ mod interact {
     mod drill_tests;
     #[path = "interact_g29_desktop_tests.rs"]
     mod g29_desktop_tests;
+    #[path = "interact_g29_highlights_tests.rs"]
+    mod g29_highlights_tests;
     #[path = "interact_tests.rs"]
     mod tests;
     #[path = "interact_view_as_tests.rs"]

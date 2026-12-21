@@ -3,7 +3,9 @@
 //! The default rule set (Microsoft's `BPARules.json`, embedded) runs unless `default_rules` is
 //! false; `rules` adds rule files (paths) or inline rules in the same JSON format. The report
 //! rules (`crate::report_lint`: references to the model that no longer resolve) run too unless
-//! `report_rules` is false.
+//! `report_rules` is false, and so do BIcraft's model, Power Query and report-layout rules
+//! (`crate::model_lint`) unless `model_rules` (the model and query ones) or `report_rules` (the
+//! layout ones) is false.
 
 use bicraft_bpa::{Options, Rule, RuleSet};
 use serde_json::{Value, json};
@@ -48,6 +50,7 @@ pub(crate) fn model_analyze(s: &Session, p: &Value) -> Result<Value, String> {
             "severity_min",
             "max_findings",
             "report_rules",
+            "model_rules",
         ],
     )?;
     let m = model(s)?;
@@ -102,6 +105,7 @@ pub(crate) fn model_analyze(s: &Session, p: &Value) -> Result<Value, String> {
         max_findings,
     };
     let report_rules = opt_bool(p, "report_rules")?.unwrap_or(true);
+    let model_rules = opt_bool(p, "model_rules")?.unwrap_or(true);
     let wanted = |id: &str| {
         opts.rule_ids
             .as_ref()
@@ -144,6 +148,73 @@ pub(crate) fn model_analyze(s: &Session, p: &Value) -> Result<Value, String> {
                 } else {
                     a.findings_omitted = a.findings_omitted.saturating_add(1);
                 }
+            }
+        }
+    }
+    // BIcraft's model and query rules (with a model), and its layout rules (with a report)
+    let mut lint = crate::model_lint::Lint::default();
+    let wants = |category: &str| {
+        crate::model_lint::RULES
+            .iter()
+            .any(|r| r.category == category && wanted(r.id))
+    };
+    let model_side =
+        model_rules && (wants(crate::model_lint::MODEL) || wants(crate::model_lint::POWER_QUERY));
+    if model_side {
+        lint = crate::model_lint::model_findings(s, m);
+    }
+    let layout_side = report_rules && s.report.is_some() && wants(crate::model_lint::LAYOUT);
+    if layout_side && let Some(report) = s.report.as_ref() {
+        let more = crate::model_lint::report_findings(report);
+        lint.findings.extend(more.findings);
+        lint.partial.extend(more.partial);
+    }
+    // the best-practice rule on relationship key types finds what MODEL_RELATIONSHIP_KEY_TYPES
+    // finds: only one of them runs
+    let key_types_done = outcomes.iter().any(|o| {
+        o.get("rule_id").and_then(Value::as_str) == Some("RELATIONSHIP_COLUMNS_SAME_DATA_TYPE")
+            && o.get("status").and_then(Value::as_str) == Some("evaluated")
+    });
+    for r in crate::model_lint::RULES {
+        if key_types_done && r.id == crate::model_lint::KEY_TYPES {
+            continue;
+        }
+        let runs = if r.category == crate::model_lint::LAYOUT {
+            layout_side
+        } else {
+            model_side
+        };
+        if !runs || !wanted(r.id) || r.severity < opts.severity_min.clamp(1, 5) {
+            continue;
+        }
+        let mine: Vec<&Value> = lint
+            .findings
+            .iter()
+            .filter(|f| f.get("rule_id").and_then(Value::as_str) == Some(r.id))
+            .collect();
+        let partial = lint
+            .partial
+            .iter()
+            .find(|(id, _)| *id == r.id)
+            .map(|(_, why)| why);
+        let mut outcome = json!({
+            "rule_id": r.id,
+            "rule_name": r.name,
+            "category": r.category,
+            "severity": bicraft_bpa::severity_name(r.severity),
+            "source": crate::model_lint::SOURCE,
+            "status": if partial.is_some() { "partial" } else { "evaluated" },
+            "findings": mine.len(),
+        });
+        if let Some(why) = partial {
+            outcome["reason"] = json!(why);
+        }
+        outcomes.push(outcome);
+        for f in mine {
+            if findings.len() < opts.max_findings {
+                findings.push(f.clone());
+            } else {
+                a.findings_omitted = a.findings_omitted.saturating_add(1);
             }
         }
     }

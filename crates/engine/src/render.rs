@@ -108,8 +108,10 @@ fn render_on(
             "as_of",
             "fail_on_empty",
             "key_influencers",
+            "scroll",
         ],
     )?;
+    let scroll = crate::export_windows::scroll_param(p)?;
     let fail_on_empty = opt_bool(p, "fail_on_empty")?.unwrap_or(false);
     let key_influencers = match opt_str(p, "key_influencers")? {
         None => None,
@@ -209,13 +211,12 @@ fn render_on(
     // returns) apply to this render only: overrides on this thread, the session is not changed
     // (`call_scope.rs`), so a render can run on a shared session.
     let display = (culture.is_some() || !warnings.is_empty()).then_some(culture);
-    let snap = {
-        let _view = crate::call_scope::view(ui_language, display, as_of);
-        let _ki = crate::call_scope::key_influencers(key_influencers);
-        match view {
-            Some(v) => s.snapshot_view_with(v, &limits),
-            None => s.snapshot_with(&limits),
-        }
+    // the windows below are read under the same overrides as the snapshot
+    let _view = crate::call_scope::view(ui_language, display, as_of);
+    let _ki = crate::call_scope::key_influencers(key_influencers);
+    let snap = match view {
+        Some(v) => s.snapshot_view_with(v, &limits),
+        None => s.snapshot_with(&limits),
     };
     let pages: Vec<usize> = match &page_sel {
         Some(sel) => vec![
@@ -224,6 +225,9 @@ fn render_on(
         ],
         None => (0..bicraft_render::page_count(&snap)).collect(),
     };
+    // each visual drawn as on screen: from the reader's scroll position, its rows past the
+    // snapshot's read as the app reads them (#35)
+    let drawn = crate::export_windows::windows(s, view.unwrap_or(&s.interactions), &snap, &pages, &scroll);
     let assets: HashMap<String, Arc<[u8]>> =
         s.snapshot_assets().into_iter().map(|a| (a.id, a.bytes)).collect();
     let fonts = FontBook::with(dirs, system);
@@ -236,6 +240,9 @@ fn render_on(
         lcd_text,
         high_contrast,
         culture: format_culture,
+        scroll,
+        read_further: drawn.read_further,
+        windows: drawn.windows,
         ..RenderOptions::default()
     };
 

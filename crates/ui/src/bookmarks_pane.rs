@@ -2,7 +2,8 @@
 //! saved order, groups foldable, with the Add, View, Update, Rename, Delete, Group, Ungroup and
 //! move buttons at the foot and Desktop's Data / Display / Current page options for the bookmark
 //! selected, and a right-click menu on a row (`row_menu`: Update, Rename, Delete, Group,
-//! Ungroup). Every edit is an engine command (one undo step, [`crate::panes::exec`]); the pane is
+//! Ungroup; on a bookmark also Data, Display, Current page and All visuals / Selected visuals,
+//! checked as the bookmark is, each one `bookmark.set`). Every edit is an engine command (one undo step, [`crate::panes::exec`]); the pane is
 //! pure view state otherwise (folded groups, the selection, the name being typed).
 
 use std::collections::BTreeSet;
@@ -46,6 +47,8 @@ struct Row {
     data: bool,
     display: bool,
     current_page: bool,
+    /// The visuals the bookmark applies to (empty: all of them).
+    targets: Vec<String>,
     selected: bool,
     page: Option<String>,
 }
@@ -69,6 +72,14 @@ impl Row {
             data: e.get("data").and_then(Value::as_bool).unwrap_or(true),
             display: e.get("display").and_then(Value::as_bool).unwrap_or(true),
             current_page: e.get("current_page").and_then(Value::as_bool).unwrap_or(false),
+            targets: e
+                .get("targets")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
             selected: selected.iter().any(|s| s == name),
             page: e.get("page").and_then(Value::as_str).map(str::to_string),
         })
@@ -109,6 +120,7 @@ fn rows(app: &App) -> Option<Vec<Row>> {
                 data: true,
                 display: true,
                 current_page: false,
+                targets: Vec::new(),
                 selected: selected.iter().any(|s| s == &key),
                 page: None,
             });
@@ -386,6 +398,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         states: ROW_MENU.iter().map(|id| (*id, ribbon::state(app, id))).collect(),
         group_name: default_name(app, l.t("Bookmark group", "Groupe de signets")),
         selection: selection.clone(),
+        visuals: crate::canvas::selection(app),
     });
     let mut renaming = app.bookmarks.renaming.take();
     let focus = app.bookmarks.focus;
@@ -550,6 +563,8 @@ struct MenuCtx {
     /// The name a new group takes.
     group_name: String,
     selection: Vec<String>,
+    /// The visuals selected on the canvas (Selected visuals targets them).
+    visuals: Vec<String>,
 }
 
 /// The item picked in a row's menu.
@@ -560,8 +575,8 @@ enum Pick {
 }
 
 /// A row's right-click menu, as Desktop's Bookmarks pane has: Update, Rename, Delete, Group (the
-/// selected bookmarks when the row is among them, else the row) and, on a group, Ungroup. Each
-/// item is greyed with the reason when it cannot run.
+/// selected bookmarks when the row is among them, else the row) and, on a group, Ungroup; on a
+/// bookmark, [`option_items`]. Each item is greyed with the reason when it cannot run.
 fn row_menu(ui: &mut Ui, l: crate::i18n::Lang, m: &MenuCtx, row: &Row, rows: &[Row]) -> Option<Pick> {
     ui.set_min_width(160.0);
     let state = |id: &str, why: Option<&str>| -> Result<(), String> {
@@ -627,8 +642,81 @@ fn row_menu(ui: &mut Ui, l: crate::i18n::Lang, m: &MenuCtx, row: &Row, rows: &[R
     ) {
         picked = Some(Pick::Run("bookmark.ungroup", json!({"group": row.name})));
     }
+    if !row.group
+        && let Some(p) = option_items(ui, l, m, row, state("bookmark.set", None))
+    {
+        picked = Some(p);
+    }
     if picked.is_some() {
         ui.close();
+    }
+    picked
+}
+
+/// A bookmark's options in its menu (G190): Data, Display and Current page checked as the
+/// bookmark applies them, then All visuals or Selected visuals (the visuals selected on the
+/// canvas), the one the bookmark uses chosen; each a `bookmark.set`, greyed with the reason
+/// when it cannot run. The accessibility tree reads them as check boxes and radio buttons.
+fn option_items(
+    ui: &mut Ui,
+    l: crate::i18n::Lang,
+    m: &MenuCtx,
+    row: &Row,
+    st: Result<(), String>,
+) -> Option<Pick> {
+    let mut picked = None;
+    ui.separator();
+    for (key, on, text) in [
+        ("data", row.data, l.t("Data", "Données")),
+        ("display", row.display, l.t("Display", "Affichage")),
+        (
+            "current_page",
+            row.current_page,
+            l.t("Current page", "Page active"),
+        ),
+    ] {
+        let mut now = on;
+        let r = ui.add_enabled(st.is_ok(), egui::Checkbox::new(&mut now, text));
+        if let Err(why) = &st {
+            r.on_disabled_hover_text(format!("{} {why}", l.t("Unavailable:", "Indisponible :")));
+        } else if r.clicked() {
+            picked = Some(Pick::Run("bookmark.set", json!({"bookmark": row.name, key: !on})));
+        }
+    }
+    ui.separator();
+    let all = row.targets.is_empty();
+    let r = ui.add_enabled(
+        st.is_ok(),
+        egui::RadioButton::new(all, l.t("All visuals", "Tous les visuels")),
+    );
+    if let Err(why) = &st {
+        r.on_disabled_hover_text(format!("{} {why}", l.t("Unavailable:", "Indisponible :")));
+    } else if r.clicked() && !all {
+        picked = Some(Pick::Run(
+            "bookmark.set",
+            json!({"bookmark": row.name, "visuals": null}),
+        ));
+    }
+    let some = match &st {
+        Ok(()) if m.visuals.is_empty() => Err(l
+            .t(
+                "select the visuals on the canvas first.",
+                "sélectionnez d'abord les visuels sur le canevas.",
+            )
+            .to_string()),
+        st => st.clone(),
+    };
+    let r = ui.add_enabled(
+        some.is_ok(),
+        egui::RadioButton::new(!all, l.t("Selected visuals", "Visuels sélectionnés")),
+    );
+    if let Err(why) = &some {
+        r.on_disabled_hover_text(format!("{} {why}", l.t("Unavailable:", "Indisponible :")));
+    } else if r.clicked() && row.targets != m.visuals {
+        picked = Some(Pick::Run(
+            "bookmark.set",
+            json!({"bookmark": row.name, "visuals": m.visuals}),
+        ));
     }
     picked
 }

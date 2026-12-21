@@ -71,7 +71,11 @@ fn tmdl_view_screenshots() {
         ("fr-FR", "fr", false),
         ("en-US", "dark", true),
     ] {
-        let model = if lang == "fr-FR" { "Modèle" } else { "Model" };
+        let model = if lang == "fr-FR" {
+            "Modélisation"
+        } else {
+            "Modeling"
+        };
         let mut h = open(&path, lang, dark, model);
         // the Model explorer's Functions, open, with a function's menu
         h.state_mut().model_view.explorer.tab = bicraft_ui::model_explorer::Tab::Model;

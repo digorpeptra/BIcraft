@@ -340,6 +340,7 @@ impl Engine<'_, '_> {
         for f in filters.iter().take(MAX_FILTERS) {
             let bits = match &f.kind {
                 FKind::Codes(b) | FKind::Rows(b) => Some(b),
+                FKind::Link(_) => None,
                 FKind::Code(x) => {
                     let Some(c) = f.cols.first().copied() else {
                         labels.push(clip(self.filter_label(f)));
@@ -551,6 +552,10 @@ impl Engine<'_, '_> {
                 let all = rows.len().saturating_sub(1);
                 let kept = rows.iter().take(all).filter(|b| **b).count();
                 format!("'{table}': {kept} of {all} rows")
+            }
+            FKind::Link(l) => {
+                let name = |t: usize| self.tabs.get(t).map(|i| i.name.as_str()).unwrap_or_default();
+                format!("'{}' rows reaching the same '{}' rows", name(f.table), name(l.to))
             }
         }
     }

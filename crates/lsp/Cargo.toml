@@ -1,0 +1,30 @@
+[package]
+name = "bicraft-lsp"
+description = "Language server over stdio for the DAX, M and TMDL files of a Power BI project: diagnostics, completion, hover, signature help, go to definition and formatting from BIcraft's checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["lsp", "power-bi", "dax", "tmdl", "power-query"]
+categories = ["development-tools"]
+
+[dependencies]
+bicraft-engine.workspace = true
+# DAX completion and signature help: the formula bar's text services
+bicraft-daxlang.workspace = true
+bicraft-model.workspace = true
+# the project around an opened file (`.pbip`, `*.SemanticModel`) and its `model.bim`
+bicraft-pbip.workspace = true
+# the `definition/` folder's files, read with the editor's unsaved buffers in place
+bicraft-tmdl.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# the fuzz smoke test's replay and iteration settings (tests/fuzz_smoke.rs)
+bicraft-env.workspace = true
+
+[lints]
+workspace = true

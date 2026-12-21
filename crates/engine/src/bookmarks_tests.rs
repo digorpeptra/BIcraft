@@ -146,7 +146,8 @@ fn bookmarks_capture_apply_and_rename() {
         containers[&card]["singleVisual"]["display"]["mode"],
         json!("hidden")
     );
-    assert_eq!(doc["options"]["suppressActiveSection"], json!(false));
+    // a flag not set is left out, as Desktop 2.161.851.0 saves it (highlights_g29.json)
+    assert_eq!(doc["options"].get("suppressActiveSection"), None);
 
     let l = list(&mut s);
     assert_eq!(l["count"], json!(1));
@@ -306,6 +307,38 @@ fn bookmarks_apply_what_their_options_say() {
         Some(second),
         "Current page off left the page alone"
     );
+}
+
+/// All visuals and Selected visuals (the Bookmarks pane's menu, G190): `visuals` lists the
+/// visuals the bookmark applies to; `null` makes it apply to every visual again, with no target
+/// list left in its options, and the other options are kept.
+#[test]
+fn bookmarks_switch_between_selected_and_all_visuals() {
+    let mut s = session();
+    let card = visuals(&s, 0)[0].0.clone();
+    let name = run(
+        &mut s,
+        "bookmark.capture",
+        json!({"display_name": "Some", "data": false}),
+    )["bookmark"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let options = |s: &Session| s.report.as_ref().unwrap().bookmarks[0].document["options"].clone();
+    run(
+        &mut s,
+        "bookmark.set",
+        json!({"bookmark": name, "visuals": [card]}),
+    );
+    assert_eq!(options(&s)["applyOnlyToTargetVisuals"], json!(true));
+    assert_eq!(options(&s)["targetVisualNames"], json!([card]));
+    assert_eq!(list(&mut s)["bookmarks"][0]["targets"], json!([card]));
+    run(&mut s, "bookmark.set", json!({"bookmark": name, "visuals": null}));
+    let o = options(&s);
+    assert!(o.get("applyOnlyToTargetVisuals").is_none(), "{o}");
+    assert!(o.get("targetVisualNames").is_none(), "{o}");
+    assert_eq!(o["suppressData"], json!(true), "Data stays off");
+    assert_eq!(list(&mut s)["bookmarks"][0]["targets"], json!([]));
 }
 
 /// The order, a group and its bookmarks, and removal.

@@ -73,6 +73,16 @@ impl Dialect for MySql {
     fn literal(&mut self, v: &Literal) -> Result<String, String> {
         literal(v)
     }
+
+    /// `operand COLLATE collation`; a column of another character set than utf8mb4
+    /// ([`crate::types::CONVERTED_BIN`]) as `CONVERT(operand USING utf8mb4) COLLATE utf8mb4_bin`.
+    fn collate(&self, operand: &str, collation: &str) -> String {
+        if collation == crate::types::CONVERTED_BIN {
+            format!("CONVERT({operand} USING utf8mb4) COLLATE utf8mb4_bin")
+        } else {
+            format!("{operand} COLLATE {collation}")
+        }
+    }
 }
 
 /// The `FROM` text of a [`RemoteQuery::union`]: `(SELECT … FROM t1 … UNION ALL SELECT … FROM t2

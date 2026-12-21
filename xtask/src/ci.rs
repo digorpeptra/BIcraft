@@ -202,9 +202,10 @@ fn doctests(no_nextest: bool) -> Result<(), String> {
     crate::run_cargo(&["test", "--workspace", "--doc", "--", "--quiet"])
 }
 
-/// `cargo xtask heavy [--list | --filter-out]`: the heavy tests only (docs/ci.md, nightly
-/// workflow). `--list` prints them; `--filter-out` prints the nextest filter of every other
-/// test (the MSRV job of ci.yml runs nextest itself).
+/// `cargo xtask heavy [--list | --filter-out]`: the heavy tests only, then the desktop's
+/// screenshot tests when a GPU adapter is there (docs/ci.md, nightly workflow). `--list` prints
+/// them; `--filter-out` prints the nextest filter of every other test (the MSRV job of ci.yml
+/// runs nextest itself).
 pub fn cmd_heavy(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "--filter-out") {
         println!("{}", heavy::exclude_filter());
@@ -263,9 +264,17 @@ pub fn cmd_heavy(args: &[String]) -> Result<(), String> {
             failed.push(e);
         }
     }
+    let gpu = match gpu_shots() {
+        Ok(GpuShots::Passed) => "the desktop's screenshot tests passed",
+        Ok(GpuShots::Skipped) => "gpu-shots skipped (no GPU adapter)",
+        Err(e) => {
+            failed.push(e);
+            "the desktop's screenshot tests failed"
+        }
+    };
     if failed.is_empty() {
         println!(
-            "heavy: {} heavy test(s) and {} long run(s) passed",
+            "heavy: {} heavy test(s) and {} long run(s) passed; {gpu}",
             heavy::HEAVY.len(),
             heavy::LONG_RUNS.len()
         );
@@ -277,6 +286,53 @@ pub fn cmd_heavy(args: &[String]) -> Result<(), String> {
             failed.join("\n  ")
         ))
     }
+}
+
+/// What `gpu-shots` did.
+enum GpuShots {
+    Passed,
+    Skipped,
+}
+
+/// The desktop app's screenshot tests (`bicraft-desktop --features gpu-tests`, about 130 tests
+/// drawn with wgpu), when wgpu finds an adapter here. They build first (a build failure is a
+/// failure); then `tests::gpu_adapter_probe` runs alone, and when it fails the step is skipped
+/// with a note instead of failing on a machine without a GPU or a software adapter. Eight tests
+/// at a time (`.config/nextest.toml`, test group `wgpu`). `--workspace` with a package filter,
+/// as the long runs: the build is mostly the heavy run's.
+fn gpu_shots() -> Result<GpuShots, String> {
+    const ARGS: [&str; 8] = [
+        "nextest",
+        "run",
+        "--workspace",
+        "--features",
+        "bicraft-desktop/gpu-tests",
+        "--profile",
+        "heavy",
+        "-E",
+    ];
+    let mut c = cargo();
+    c.args(ARGS).arg("package(bicraft-desktop)").arg("--no-run");
+    run(
+        c,
+        "cargo nextest run --workspace --features bicraft-desktop/gpu-tests --no-run",
+    )?;
+    let probe = cargo()
+        .args(ARGS)
+        .arg("package(bicraft-desktop) & test(=tests::gpu_adapter_probe)")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !probe {
+        println!("gpu-shots: skipped, no GPU adapter");
+        return Ok(GpuShots::Skipped);
+    }
+    let mut c = cargo();
+    c.args(ARGS).arg("package(bicraft-desktop)");
+    run(
+        c,
+        "cargo nextest run --workspace --features bicraft-desktop/gpu-tests --profile heavy -E 'package(bicraft-desktop)'",
+    )?;
+    Ok(GpuShots::Passed)
 }
 
 #[cfg(test)]

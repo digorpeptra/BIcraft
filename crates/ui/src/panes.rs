@@ -6,9 +6,10 @@
 //!   visual's default role (or removes it); its right-click menu has New measure, Rename,
 //!   Delete from model and Hide / Unhide, Add to filters and (a column) Add to drillthrough, a
 //!   table's also New column, Mark as date table, Unhide all, Expand all, Collapse all and (not
-//!   on a calculated table) Incremental refresh and Edit query; a display folder's Rename (a
-//!   name field in the tree), Delete folder and Unhide all, one `column.set`, `measure.set` or
-//!   `hierarchy.set` per object inside.
+//!   on a calculated table) Incremental refresh and Edit query; a display folder's New measure
+//!   (into the folder), Rename (a name field in the tree), Delete folder (one `column.set`,
+//!   `measure.set` or `hierarchy.set` per object inside) and Unhide all. Unhide all is one
+//!   `model.set_properties`, so one undo step.
 //! - **Build** (Desktop's Visualizations pane) for the visual selected on the canvas, with
 //!   Desktop's two sub-tabs at its top: **Build visual**, its type (a picker over the snapshot's
 //!   `report.visual_types`) and one well per data role of the type (the snapshot's `roles`), each
@@ -76,6 +77,7 @@ pub const COMMANDS: &[&str] = &[
     "hierarchy.set",
     "table.set",
     "table.set_refresh_policy",
+    "table.set_aggregations",
     "column.set",
     "measure.set",
     "tmdl.script",
@@ -90,7 +92,13 @@ pub const COMMANDS: &[&str] = &[
     "report.filter",
     "page.set_type",
     "query.list",
+    // Unhide all, one command (G190)
+    UNHIDE,
 ];
+
+/// The command Unhide all runs: one `model.set_properties` over the hidden objects, so one undo
+/// step (G190).
+pub(crate) const UNHIDE: &str = "model.set_properties";
 
 /// The panes' view state (pure UI: never sent anywhere).
 #[derive(Debug, Default)]
@@ -105,6 +113,8 @@ pub struct PanesUi {
     pub renaming: Option<Rename>,
     /// The Data pane's display folder being renamed (its name field in the tree).
     pub folder_edit: Option<FolderEdit>,
+    /// A display folder's New folder or Rename dialog ([`crate::folder_menu`]).
+    pub folder_dialog: Option<crate::folder_menu::Dialog>,
     /// The Build pane's sub-tab and its Format visual tab (`crate::format_pane`).
     pub format: crate::format_pane::FormatUi,
 }
@@ -732,6 +742,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     // the Performance analyzer, when it is open (left of the others; not in the reading views)
     if !app.chrome.reading() {
         crate::perf_pane::show(app, ui, frame);
+        // the Problems pane, when it is open (left of the Performance analyzer)
+        crate::problems_pane::show(app, ui, frame);
     }
 }
 
@@ -880,7 +892,7 @@ impl Node {
 }
 
 /// The levels of display folder `folder` (`\` or `/` separated), as the tree nests them.
-fn folder_parts(folder: Option<&str>) -> Vec<&str> {
+pub(crate) fn folder_parts(folder: Option<&str>) -> Vec<&str> {
     folder
         .unwrap_or("")
         .split(['\\', '/'])
@@ -1437,7 +1449,7 @@ fn nodes_ui(
 /// snapshot table `tv` inside folder `path` (its subfolders too): `to` gives an object's new
 /// folder from the levels after `path`'s. One `column.set`, `measure.set` or `hierarchy.set`
 /// each (an empty folder: none, the table's root).
-fn refolder(tv: &Value, path: &str, to: impl Fn(&[&str]) -> String) -> Vec<(&'static str, Value)> {
+pub(crate) fn refolder(tv: &Value, path: &str, to: impl Fn(&[&str]) -> String) -> Vec<(&'static str, Value)> {
     let table = s(tv, "name").unwrap_or_default();
     let want = folder_parts(Some(path));
     let mut out = Vec::new();
@@ -1468,26 +1480,30 @@ fn refolder(tv: &Value, path: &str, to: impl Fn(&[&str]) -> String) -> Vec<(&'st
     out
 }
 
-/// The hidden columns, measures and hierarchies inside display folder `path` of snapshot
-/// table `tv`, unhidden (`hidden: false`, one command each).
-fn unhide_folder(tv: &Value, path: &str) -> Vec<(&'static str, Value)> {
+/// The command that unhides the hidden columns, measures and hierarchies of snapshot table `tv`
+/// (inside display folder `path` when given): one `model.set_properties`, so one undo step
+/// (G190). `None` when nothing there is hidden.
+pub(crate) fn unhide_call(tv: &Value, path: Option<&str>) -> Option<Value> {
     let table = s(tv, "name").unwrap_or_default();
-    let want = folder_parts(Some(path));
-    let mut out = Vec::new();
-    for (key, id) in [
-        ("columns", "column.set"),
-        ("measures", "measure.set"),
-        ("hierarchy_levels", "hierarchy.set"),
+    let want = folder_parts(path);
+    if path.is_some() && want.is_empty() {
+        return None;
+    }
+    let mut objects = Vec::new();
+    for (key, kind) in [
+        ("columns", "column"),
+        ("measures", "measure"),
+        ("hierarchy_levels", "hierarchy"),
     ] {
         for o in arr(tv.get(key)).iter().take(MAX_ITEMS) {
             let Some(name) = s(o, "name") else { continue };
             let inside = folder_parts(o.get("display_folder").and_then(Value::as_str)).starts_with(&want);
-            if inside && !want.is_empty() && o.get("hidden").and_then(Value::as_bool) == Some(true) {
-                out.push((id, json!({"table": table, "name": name, "hidden": false})));
+            if inside && o.get("hidden").and_then(Value::as_bool) == Some(true) {
+                objects.push(json!({"table": table, kind: name}));
             }
         }
     }
-    out
+    (!objects.is_empty()).then(|| json!({"objects": objects, "props": {"hidden": false}}))
 }
 
 /// The state of a menu item that sends `calls` (the first refused command's reason).
@@ -1507,39 +1523,25 @@ fn calls_state(
         .unwrap_or(Ok(()))
 }
 
-/// A display folder's menu (G166): Rename (a name field in the tree), Delete (its objects and
-/// subfolders move up to where it was, none deleted) and Unhide all (its hidden objects), each
-/// one `column.set`, `measure.set` or `hierarchy.set` per object.
+/// A display folder's menu ([`crate::folder_menu::items`], the same in the Data and Model
+/// views' panes): New measure (in the formula bar; `measure.add` puts it in the folder), New
+/// folder (its dialog), Rename (a name field in the tree), Delete (its objects and subfolders
+/// move up to where it was, none deleted; one `column.set`, `measure.set` or `hierarchy.set` per
+/// object) and Unhide all (its hidden objects, one `model.set_properties`).
 fn folder_menu(ui: &mut Ui, tcx: &TreeCx<'_>, path: &str, acts: &mut Vec<Act>) {
-    let l = tcx.cx.lang;
-    let table = s(tcx.tv, "name").unwrap_or_default();
-    let parent: Vec<&str> = folder_parts(Some(path))
-        .split_last()
-        .map(|(_, p)| p.to_vec())
-        .unwrap_or_default();
-    let moved = refolder(tcx.tv, path, |rest| {
-        parent.iter().chain(rest).copied().collect::<Vec<_>>().join("\\")
-    });
-    let st = calls_state(&moved, tcx.states);
-    if crate::menus::item(ui, l.t("Rename", "Renommer"), &st, l) {
-        acts.push(Act::RenameFolder(table, path.to_string()));
-        ui.close();
-    }
-    if crate::menus::item(ui, l.t("Delete folder", "Supprimer le dossier"), &st, l) {
-        acts.extend(moved.into_iter().map(|(id, p)| Act::Menu(id, p)));
-        ui.close();
-    }
-    let unhide = unhide_folder(tcx.tv, path);
-    let st = if unhide.is_empty() {
-        Err(l
-            .t("nothing in it is hidden.", "rien n'y est masqué.")
-            .to_string())
-    } else {
-        calls_state(&unhide, tcx.states)
+    let state = |id: &str| {
+        tcx.states
+            .iter()
+            .find(|(x, _)| *x == id)
+            .map_or_else(|| Err("not available".to_string()), |(_, s)| s.clone())
     };
-    if crate::menus::item(ui, l.t("Unhide all", "Tout afficher"), &st, l) {
-        acts.extend(unhide.into_iter().map(|(id, p)| Act::Menu(id, p)));
-        ui.close();
+    use crate::folder_menu::FolderAct;
+    match crate::folder_menu::items(ui, tcx.tv, path, state, tcx.cx.lang) {
+        Some(FolderAct::Rename(table, path)) => acts.push(Act::RenameFolder(table, path)),
+        Some(FolderAct::NewMeasure(p)) => acts.push(Act::Menu("measure.add", p)),
+        Some(FolderAct::Calls(calls)) => acts.extend(calls.into_iter().map(|(id, p)| Act::Menu(id, p))),
+        Some(x @ FolderAct::NewFolder(..)) => acts.push(Act::Extra(crate::object_menus::Extra::Folder(x))),
+        None => {}
     }
 }
 
@@ -1778,7 +1780,8 @@ struct TableKind {
 
 /// A table's right-click menu: Edit formula of a calculated table, Edit data of an entered one,
 /// Refresh, New measure, New column, New quick measure, Rename, Delete from model, Hide, Mark as
-/// date table, Incremental refresh (not on a calculated table: it filters a query), Script TMDL.
+/// date table, Manage aggregations, Incremental refresh (not on a calculated table: it filters a
+/// query), Script TMDL.
 fn table_menu(
     ui: &mut Ui,
     table: &str,
@@ -1838,6 +1841,12 @@ fn table_menu(
                 json!({"name": table, "data_category": "Time"}),
                 Some(l.t("Mark as date table", "Marquer comme table de dates")),
             ),
+            // the Manage aggregations dialog
+            (
+                crate::aggs_dialog::COMMAND,
+                json!({"table": table}),
+                Some(l.t("Manage aggregations", "Gérer les agrégations")),
+            ),
         ],
     );
     if !calculated {
@@ -1866,29 +1875,10 @@ fn table_menu(
     );
 }
 
-/// The hidden columns' and measures' unhide commands of snapshot table `tv` (`column.set`,
-/// `measure.set` with `hidden: false`).
-pub(crate) fn unhide_all(tv: &Value) -> Vec<(&'static str, Value)> {
-    let table = s(tv, "name").unwrap_or_default();
-    let hidden = |v: &&Value| v.get("hidden").and_then(Value::as_bool) == Some(true);
-    let mut out = Vec::new();
-    for c in arr(tv.get("columns")).iter().take(MAX_ITEMS).filter(hidden) {
-        if let Some(name) = s(c, "name") {
-            out.push((
-                "column.set",
-                json!({"table": table, "name": name, "hidden": false}),
-            ));
-        }
-    }
-    for m in arr(tv.get("measures")).iter().take(MAX_ITEMS).filter(hidden) {
-        if let Some(name) = s(m, "name") {
-            out.push((
-                "measure.set",
-                json!({"table": table, "name": name, "hidden": false}),
-            ));
-        }
-    }
-    out
+/// The command that unhides every hidden column, measure and hierarchy of snapshot table `tv`
+/// ([`UNHIDE`]'s params; one undo step), `None` when none is hidden.
+pub(crate) fn unhide_all(tv: &Value) -> Option<Value> {
+    unhide_call(tv, None)
 }
 
 /// A table's menu, after [`table_menu`] (G166): Edit query (the Power Query editor on the
@@ -1916,21 +1906,10 @@ fn table_more(
             )],
         );
     }
-    let unhide = unhide_all(tv);
-    if !unhide.is_empty() {
-        let state = |id: &str| {
-            states
-                .iter()
-                .find(|(x, _)| *x == id)
-                .map_or_else(|| Err("not available".to_string()), |(_, s)| s.clone())
-        };
-        let st = unhide
-            .iter()
-            .map(|(id, _)| state(id))
-            .find(Result::is_err)
-            .unwrap_or(Ok(()));
+    if let Some(p) = unhide_all(tv) {
+        let st = calls_state(&[(UNHIDE, Value::Null)], states);
         if crate::menus::item(ui, l.t("Unhide all", "Tout afficher"), &st, l) {
-            acts.extend(unhide.into_iter().map(|(id, p)| Act::Menu(id, p)));
+            acts.push(Act::Menu(UNHIDE, p));
             ui.close();
         }
     }
@@ -2067,7 +2046,10 @@ fn menu_rows(
 /// A Data pane menu's action: Hide / Unhide run at once, the others as their buttons do (the
 /// form asks for the new name or the measure's expression).
 fn menu_act(app: &mut App, id: &'static str, params: Value) {
-    if params.get("hidden").is_some() || params.get("display_folder").is_some() {
+    if id == "measure.add" {
+        // New measure, in the formula bar (a display folder's goes into that folder)
+        ribbon::invoke(app, id, params);
+    } else if id == UNHIDE || params.get("hidden").is_some() || params.get("display_folder").is_some() {
         exec(app, id, params);
     } else if params.get("data_category").is_some() {
         // Mark as date table: the form, for the date column

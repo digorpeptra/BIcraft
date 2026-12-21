@@ -1,0 +1,13 @@
+model.bim: synthetic model, ours (G204, 2026-12-20). Tables Reg, Dim, Sales and Ship as DAX
+DATATABLE calculated tables; Sales related to Dim on A (active) and B (inactive), Dim to Reg on
+RK (active) and RK2 (inactive), Ship to Dim on K (inactive only); five measures.
+
+expected.json: 161 DAX queries, ours, and the columns and rows Microsoft's Analysis Services
+engine returned for each, or `error` (no engine message kept). Recorded on 2026-12-20 with the
+engine of Power BI Desktop 2.161.851.0 (Store), locale 1033: model.bim converted to a PBIX with
+`bicraft-cli convert model.bim related.pbix --format pbix`, opened in Desktop with
+`xtask/interaction-oracle/launch.ps1`, the queries run with
+`xtask/interaction-oracle/replay.ps1 -Queries`. Black box only: our file in, the engine's answers
+out. What the answers show: docs/formats/dax-functions.md, "RELATED, RELATEDTABLE and the
+relationships a CALCULATE changes (G204)". Replayed by `related_active_oracle_matches_the_engine`
+in crates/engine/tests/model/dax_query_tests.rs.

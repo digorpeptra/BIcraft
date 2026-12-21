@@ -115,6 +115,8 @@ pub struct FormulaBar {
     pub completion: Option<Completion>,
     /// The measure's format string and display folder (from its `measure.get`).
     pub format: Option<String>,
+    /// The display folder a new measure goes into (a display folder's New measure, G190).
+    pub folder: Option<String>,
     generation: u64,
     /// The snapshot revision the text was loaded at (`None`: to load).
     loaded_rev: Option<Option<u64>>,
@@ -389,6 +391,12 @@ fn edit_command(t: &Target) -> &'static str {
 /// A new measure on the bar, `Measure = ` focused, in `table` (else the selected or first
 /// table): Home > New measure and the Data pane's New measure come here; ✓ runs `measure.add`.
 pub fn new_measure(app: &mut App, table: Option<String>) {
+    new_measure_in(app, table, None);
+}
+
+/// [`new_measure`] into display folder `folder` (a display folder's New measure): ✓ runs
+/// `measure.add` with that `display_folder`.
+pub fn new_measure_in(app: &mut App, table: Option<String>, folder: Option<String>) {
     let Some(snap) = app.loaded.as_ref().map(|l| l.snap.clone()) else {
         return;
     };
@@ -439,6 +447,7 @@ pub fn new_measure(app: &mut App, table: Option<String>) {
     );
     bar.text = format!("{name} = ");
     bar.original = String::new();
+    bar.folder = folder.filter(|f| !f.is_empty());
     bar.loaded_rev = Some(revision(&snap));
     bar.cursor_to = Some(bar.text.chars().count());
     bar.edits = bar.edits.wrapping_add(1);
@@ -833,10 +842,16 @@ pub fn commit(app: &mut App) -> bool {
     let changed = old_expression.as_deref() != Some(expression.as_str());
     let mut calls: Vec<Call> = Vec::new();
     match (t.kind, t.new) {
-        (Kind::Measure, true) => calls.push(Call {
-            id: "measure.add",
-            params: json!({"table": t.table, "name": name, "expression": expression, "force": true}),
-        }),
+        (Kind::Measure, true) => {
+            let mut p = json!({"table": t.table, "name": name, "expression": expression, "force": true});
+            if let Some(f) = &app.formula.folder {
+                p["display_folder"] = json!(f);
+            }
+            calls.push(Call {
+                id: "measure.add",
+                params: p,
+            });
+        }
         (Kind::Measure, false) => {
             let mut p = json!({"name": t.name, "table": t.table, "expression": expression, "force": true});
             if renamed {

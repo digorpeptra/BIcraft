@@ -12,6 +12,9 @@
 //!   priorities between `<!-- OPEN-GAPS -->` markers (`--write` rewrites it, the default checks
 //!   it); the ranked table of `gaps.md` has as many rows as its "top N" heading says and as many
 //!   "yes" rows as its text says.
+//! - **Standing.** Each row of `docs/standing.md`'s "Scores by area" table scores 0 to 5 and
+//!   cites only open gaps; an open gap whose area names a crate a row lists (its last column) is
+//!   cited by such a row, so a score is reviewed when a gap it rests on opens or closes (G211).
 //! - **Progress log.** When `docs/gaps.md` differs from the merge base with `main` (or `--base
 //!   REF`), `docs/history/roadmap-log.md` has a new top line, dated no earlier than today (or
 //!   than the last commit's day, when that is earlier: a rerun of an old commit's check).
@@ -25,6 +28,7 @@ const GAPS_OPEN: &str = "docs/gaps-open.md";
 const GAPS_DONE: &str = "docs/history/gaps-done.md";
 const ROADMAP: &str = "ROADMAP.md";
 const LOG: &str = "docs/history/roadmap-log.md";
+const STANDING: &str = "docs/standing.md";
 const OPEN_GAPS: (&str, &str) = ("<!-- OPEN-GAPS -->", "<!-- /OPEN-GAPS -->");
 const PRIORITIES: [&str; 4] = ["P0", "P1", "P2", "P3"];
 /// Markdown never checked: `plan/` (the maintainers' local notes) and the engine's byte copies of
@@ -73,6 +77,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
 
     let mut problems = check_gaps(gaps, open, done);
     problems.extend(check_ranked(gaps));
+    problems.extend(check_standing(gaps, doc(STANDING)?));
     problems.extend(check_links(&docs, &tracked));
 
     let roadmap = std::fs::read_to_string(root.join(ROADMAP)).map_err(|e| format!("{ROADMAP}: {e}"))?;
@@ -461,6 +466,85 @@ fn gap_id(s: &str) -> Option<&str> {
         .take_while(char::is_ascii_digit)
         .count();
     (digits > 0).then(|| s.get(..1 + digits)).flatten()
+}
+
+/// Every gap id (`G12`) in `s` that starts a word.
+fn gap_ids(s: &str) -> Vec<&str> {
+    s.char_indices()
+        .filter(|(i, c)| {
+            *c == 'G'
+                && s.get(..*i)
+                    .and_then(|b| b.chars().next_back())
+                    .is_none_or(|p| !p.is_alphanumeric())
+        })
+        .filter_map(|(i, _)| s.get(i..).and_then(gap_id))
+        .collect()
+}
+
+/// The standing table against the open gaps (module docs, "Standing").
+fn check_standing(gaps: &str, standing: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    // open gap → the crates its area names (`opensearch (and Elasticsearch)` → `opensearch`)
+    let open: BTreeMap<&str, Vec<&str>> = section_rows(gaps, "Open gaps")
+        .into_iter()
+        .filter_map(|(_, l)| {
+            let c = cells(l);
+            let id = c.first().and_then(|s| gap_id(s))?;
+            let area = c.get(2).copied().unwrap_or("");
+            let crates = area
+                .split(',')
+                .map(|a| a.split(" (").next().unwrap_or("").trim())
+                .filter(|a| !a.is_empty())
+                .collect();
+            Some((id, crates))
+        })
+        .collect();
+    // area → (line, cited gaps, crates)
+    let mut rows = Vec::new();
+    for (line, l) in section_rows(standing, "Scores by area") {
+        let c = cells(l);
+        let area = c.first().copied().unwrap_or("");
+        if !c
+            .get(1)
+            .and_then(|s| s.parse::<u8>().ok())
+            .is_some_and(|s| s <= 5)
+        {
+            problems.push(format!("{STANDING}:{line}: `{area}` needs a score from 0 to 5"));
+        }
+        let cited = c.get(3).map(|s| gap_ids(s)).unwrap_or_default();
+        for id in &cited {
+            if !open.contains_key(id) {
+                problems.push(format!(
+                    "{STANDING}:{line}: `{area}` cites {id}, which is not an open gap of {GAPS}: \
+                     review the score and drop it"
+                ));
+            }
+        }
+        let crates: BTreeSet<&str> = c
+            .get(4)
+            .map(|s| {
+                s.split(',')
+                    .map(|x| x.trim().trim_matches('`'))
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        rows.push((area, cited, crates));
+    }
+    for (id, crates) in &open {
+        for krate in crates {
+            let claiming: Vec<_> = rows.iter().filter(|r| r.2.contains(krate)).collect();
+            if !claiming.is_empty() && !claiming.iter().any(|r| r.1.contains(id)) {
+                let areas: Vec<_> = claiming.iter().map(|r| format!("`{}`", r.0)).collect();
+                problems.push(format!(
+                    "{STANDING}: {id} is open and names `{krate}`, but {} does not cite it: review \
+                     the score and add it",
+                    areas.join(" or ")
+                ));
+            }
+        }
+    }
+    problems
 }
 
 /// The cells of a table row (`| a | b |`), trimmed.
@@ -977,6 +1061,37 @@ text
             Some("ROADMAP.md")
         );
         assert_eq!(resolve("a.md", "../x.md"), None);
+    }
+
+    fn standing(rows: &str) -> String {
+        format!(
+            "# Standing\n\n## Scores by area\n\n| Area | Score | Missing | Gaps | Crates |\n|---|:-:|---|---|---|\n{rows}"
+        )
+    }
+
+    #[test]
+    fn the_standing_table_follows_the_open_gaps() {
+        // G1 names `a`, G2 `b`, G3 `c` (GAPS_SAMPLE)
+        let good = standing("| Files | 4 | x | [G1](gaps-open.md), G2 | `a`, `b` |\n| Other | 3 | x | | |\n");
+        assert_eq!(check_standing(GAPS_SAMPLE, &good), Vec::<String>::new());
+        // a cited gap that closed (G9 is not open), and a score out of range
+        let closed = standing("| Files | 6 | x | G1, G2, G9 | `a`, `b` |\n");
+        let p = check_standing(GAPS_SAMPLE, &closed);
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(
+            p.iter().any(|m| m.contains("G9")) && p.iter().any(|m| m.contains("0 to 5")),
+            "{p:?}"
+        );
+        // a new open gap naming a listed crate that no row listing it cites
+        let missing = standing("| Files | 4 | x | G1 | `a` |\n| Model | 4 | x | | `c` |\n");
+        let p = check_standing(GAPS_SAMPLE, &missing);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p.iter().all(|m| m.contains("G3") && m.contains("`Model`")),
+            "{p:?}"
+        );
+        // ids are read as words only
+        assert_eq!(gap_ids("G1, [G22](x), XG3, G"), ["G1", "G22"]);
     }
 
     #[test]

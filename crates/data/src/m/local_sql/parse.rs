@@ -7,8 +7,8 @@
 use std::rc::Rc;
 
 use super::ast::{
-    BinOp, Cte, Expr, Frame, FrameBound, From, Item, Join, OrderItem, Query, Select, TableRef, TypeName,
-    Window,
+    BinOp, Cte, Expr, Frame, FrameBound, From, IntervalUnit, Item, Join, OrderItem, Query, Select, TableRef,
+    TypeName, Window,
 };
 use super::lex::{Tok, Token, tokens};
 use super::{Dialect, SqlError, refused};
@@ -822,6 +822,46 @@ impl<'a> Parser<'a> {
         self.primary()
     }
 
+    /// DuckDB's `INTERVAL` after its keyword: `'text'`, or an amount (a number, a string or a
+    /// parenthesized expression) then its unit.
+    fn interval(&mut self) -> Result<Expr, SqlError> {
+        let amount = match self.peek().cloned() {
+            Some(Tok::Num(n)) => {
+                self.pos += 1;
+                Expr::Number(n)
+            }
+            Some(Tok::Str(s)) => {
+                self.pos += 1;
+                Expr::Str(s)
+            }
+            Some(Tok::Op("(")) => {
+                self.pos += 1;
+                let e = self.expr(0)?;
+                self.expect_op(")")?;
+                e
+            }
+            _ => return Err(refused(format!("INTERVAL followed by {}", self.shown()))),
+        };
+        let unit = match self.peek() {
+            Some(Tok::Word(w)) => IntervalUnit::from_word(w),
+            _ => None,
+        };
+        match unit {
+            Some(_) => self.pos += 1,
+            None if !matches!(amount, Expr::Str(_)) => {
+                return Err(refused(format!(
+                    "an INTERVAL amount followed by {}",
+                    self.shown()
+                )));
+            }
+            None => {}
+        }
+        Ok(Expr::Interval {
+            amount: Box::new(amount),
+            unit,
+        })
+    }
+
     fn primary(&mut self) -> Result<Expr, SqlError> {
         let Some(tok) = self.peek().cloned() else {
             return self.unexpected();
@@ -880,6 +920,10 @@ impl<'a> Parser<'a> {
                         Ok(Expr::Exists(self.subquery()?))
                     }
                     "TRY_CAST" => Err(refused("TRY_CAST")),
+                    "INTERVAL" if self.dialect == Dialect::Duckdb => {
+                        self.pos += 1;
+                        self.interval()
+                    }
                     "INTERVAL" => Err(refused("INTERVAL values")),
                     // a typed literal (`DATE '2024-01-31'`); the bare word stays a column name
                     "DATE" | "TIME" | "TIMESTAMP" | "TIMESTAMPTZ"
@@ -1178,7 +1222,7 @@ fn tree_depth(e: &Expr) -> usize {
         match e {
             Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::Str(_) | Expr::Column { .. } => {}
             Expr::Neg(x) | Expr::Pos(x) | Expr::Not(x) | Expr::Cast(x, _) => stack.push((x, d)),
-            Expr::IsNull { expr, .. } => stack.push((expr, d)),
+            Expr::IsNull { expr, .. } | Expr::Interval { amount: expr, .. } => stack.push((expr, d)),
             Expr::Binary(_, a, b)
             | Expr::Like {
                 expr: a, pattern: b, ..
