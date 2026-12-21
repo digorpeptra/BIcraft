@@ -117,7 +117,8 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # A build without a cache takes 30 to 40 minutes on Windows (2026-12-21), the tests about 13.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
