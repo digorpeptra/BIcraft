@@ -105,6 +105,9 @@ struct Selection {
     visual: String,
     /// Each point: its grouping values.
     points: Vec<Vec<Pv>>,
+    /// The measure of the value cell clicked last (its `Table.Measure` query name), when the
+    /// click named one (a matrix's value cell): a matrix bookmark's `metadata` lists only it.
+    measure: Option<String>,
 }
 
 /// One grouping value of a selected point.
@@ -741,6 +744,11 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                         } else {
                             select_point(&mut next, &page.name, &v.name, point, ctrl);
                         }
+                        let measure = clicked_measure(&shown_full, p)?;
+                        if let Some(sel) = next.selections.get_mut(&page.name).filter(|x| x.visual == v.name)
+                        {
+                            sel.measure = measure;
+                        }
                     }
                 }
             }
@@ -976,6 +984,15 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                 o.remove("action");
             }
             result.insert("records".into(), crate::see_records::records_in(s, &next, &q)?);
+        }
+        "rows" => {
+            // a window of a visual's rows under this view's state, as visual.rows answers it
+            // (#35); the state does not change
+            let mut q = p.clone();
+            if let Some(o) = q.as_object_mut() {
+                o.remove("action");
+            }
+            result.insert("rows".into(), crate::visual_rows::rows_in(s, &next, &q)?);
         }
         "show_table" => {
             crate::params::allow(p, &["action", "page", "visual", "on"])?;
@@ -2468,6 +2485,22 @@ pub(crate) fn data_field(v: &Visual, c: usize, model: Option<&SemanticModel>) ->
     fv.fields.get(c).map(|b| b.field.clone())
 }
 
+/// The measure a click names (`measure`: the visual's data column of the value cell clicked):
+/// its `Table.Measure` query name, `None` without one or when that column is no measure.
+fn clicked_measure(v: &Visual, p: &Value) -> Result<Option<String>, String> {
+    let Some(m) = p.get("measure").filter(|x| !x.is_null()) else {
+        return Ok(None);
+    };
+    let m = m
+        .as_u64()
+        .and_then(|m| usize::try_from(m).ok())
+        .ok_or("`measure` must be a data column index")?;
+    Ok(v.fields
+        .get(m)
+        .filter(|b| matches!(b.field, FieldRef::Measure { .. } | FieldRef::Aggregation { .. }))
+        .and_then(|b| bicraft_report::query::default_query_ref(&b.field)))
+}
+
 /// The grouping values of a clicked point: `[{c, v}]` with `c` a data column of the visual (at
 /// its displayed drill level) bound to a model column; other entries are refused.
 pub(crate) fn resolve_point(
@@ -2678,6 +2711,7 @@ fn select_point(st: &mut Interactions, page: &str, visual: &str, point: Vec<Pv>,
             Selection {
                 visual: visual.to_string(),
                 points,
+                measure: None,
             },
         );
     }
@@ -2716,6 +2750,7 @@ fn select_points(st: &mut Interactions, page: &str, visual: &str, group: Vec<Vec
             Selection {
                 visual: visual.to_string(),
                 points,
+                measure: None,
             },
         );
     }

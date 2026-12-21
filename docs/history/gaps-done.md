@@ -2273,3 +2273,263 @@ item against `ROADMAP.md` before you start on it.
   [interaction-oracle.md](../interaction-oracle.md#selections-over-several-tables-points-without-data-bookmarks-groups).
 - **Where.** `crates/report/src/groups.rs`, `crates/pbir/src/`, `crates/layout-bb/src/`.
 - **Effort.** S.
+
+### G202. The desktop app's screenshot tests had gone stale (2026-12-19, closed 2026-12-19)
+
+- **Status.** The desktop app's screenshot tests compile only with `--features gpu-tests`
+  (`egui_kittest/wgpu`), which neither `cargo xtask ci` nor `cargo xtask heavy` ran, so nobody
+  had run them for weeks. On private main (2026-12-18, Windows, a wgpu adapter present)
+  `cargo nextest run -p bicraft-desktop --features gpu-tests --no-fail-fast` ran 133 tests:
+  117 passed, 16 failed. Each failure was a test left behind by an intended change of the app;
+  none was a regression of the app:
+
+  | Tests | Cause | Changed by | Fix |
+  |---|---|---|---|
+  | 11 that open the Model view (`modelsec_shots::open` for the dataview, daxq, keyboard, rels, roles, storage (2), tmdl and modelsec (autodetect, perspectives) screenshots; `view_as_shots`) | they clicked the ribbon's "Model" tab, renamed Modeling (Modélisation), which no longer switches to the Model view | b967a980 (2026-12-02, the view rail) | click the Modeling tab, then the view rail's Model view, which keeps it; `open` clicks the rail only after the Modeling tab, so `visual_project_shots` keeps its Insert tab in the Report view |
+  | `view_as_shots` (once the tab was found) | View as, the Modeling ribbon's last group, lies past the 1400-point window's right edge, so the click missed and the dialog did not open | the Modeling tab's groups (b967a980 and later) | scroll the button into view first, as `view_as_ui_tests` does, and check that the dialog opened |
+  | `optimize_shots` | the test opened the Analyze tab; Pause visuals is on the Optimize tab | 12d4fc42 (2026-11-27, G60) | open the Optimize tab |
+  | `control::tests::an_agent_drives_the_desktop_app_through_the_socket` | without `.wgpu()` the test expected no frame; with egui_kittest's `wgpu` feature its default renderer is wgpu too, so the screenshot succeeds | 8bbc9615 (2026-11-05, written so) | the expectation follows the build: no frame without `gpu-tests`, the PNG checked with it |
+  | `shots::data_view_screenshots` ("the records") | `data_view::point_at` returns the point, the points of a mark and the measure; the test sent the whole tuple as `point`, which `visual.records` refused | 19ae853f (2026-11-24, G109) | send them as the visual's right-click menu does |
+  | `drill_shots::drill_screenshots` ("the interaction's answer") | a plain click on the drillthrough page's Back button does nothing while editing: buttons act on Ctrl+click there | 42f8214b (2026-11-06, M11.20) | Ctrl+click, as `drill_ui_tests` does |
+  | `pq_shots::power_query_editor_screenshots` ("the merge") | the French window names the merge step "Requêtes fusionnées"; the test waited for "Merged Queries" | 3bf832f2 (2026-12-02, G67) | wait for the step name of the window's language |
+
+- **Now.** All 134 tests pass (the 133 and the adapter probe), and `cargo xtask heavy` runs them
+  after its heavy tests and long runs ([ci.md](../ci.md#the-nightly-path)): it builds them, runs
+  `tests::gpu_adapter_probe` alone, and when wgpu finds no adapter prints `gpu-shots: skipped,
+  no GPU adapter` and says the step was skipped in its closing line. They run eight at a time
+  (the `wgpu` test group of `.config/nextest.toml`, for runs by hand too): at nextest's default
+  twenty, `bookmark_slicer_screenshots` and `synced_slicer_screenshots` timed out waiting for
+  wgpu's frame (10 s, egui_kittest's limit) in three runs out of three, and passed alone. Eight at a
+  time took 236 s for the 134 tests, and the whole step 4 min 12 s once built (measured, Windows,
+  2026-12-19), more than the gate's budget allows, so the step is in `heavy`, not `ci`. With
+  `WGPU_BACKEND=metal` (no adapter on Windows) the step printed its note and was reported
+  skipped.
+- **Where.** `apps/bicraft-desktop/src/tests/` (the tests above, `tests.rs`
+  `gpu_adapter_probe`), `xtask/src/ci.rs` (`gpu_shots`), `.config/nextest.toml`.
+- **Effort.** S.
+
+### G204. RELATED does not follow a relationship USERELATIONSHIP activates (2026-12-20, closed 2026-12-20)
+
+Found while folding G10's DirectQuery passes. Over the rows, BIcraft's `RELATED` walks the
+model's active relationships only (`preview_eval.rs`, `related_value` over `expanded`), so in
+`CALCULATE(SUMX(Sales, Sales[AMOUNT] * RELATED(Code[SEG])), USERELATIONSHIP(Sales[QTY],
+Code[CAT]))` it reads Code through the active `Sales[GRP]` relationship. DAX's `RELATED` follows
+the relationship active in its evaluation context, the one `USERELATIONSHIP` activates there
+(not yet checked against Microsoft's engine).
+
+- **Effect.** Import and DirectQuery rows give such measures the values of the active
+  relationship. DirectQuery groups (G10) join a dimension `RELATED` reads directly on the
+  activated relationship, as DAX does, so the two paths of BIcraft can disagree; a `RELATED`
+  through middle tables in such a pass keeps the rows for that reason.
+- **Fix.** Let `RELATED` (and `RELATEDTABLE`) take the relationships the filter context
+  activates, check the values against the engine oracle, then fold the middle-table case in
+  `preview_dq_agg.rs` (`grouped`, the `RELATED` chain's guard).
+- **Checked against the engine and closed on 2026-12-20** (branch
+  `fix/g204-related-userelationship`). 161 queries on a synthetic model
+  (`crates/engine/tests/dax_related_active`), answered by the engine of Power BI Desktop
+  2.161.851.0 (Store), showed more than `RELATED` alone: `RELATED` and the iterators' fast paths
+  follow the relationships `USERELATIONSHIP` activates and `CROSSFILTER(…, NONE)` cuts (now
+  `expanded_in`, `related_value`, `row_deps`); a row context of the column's own table is
+  skipped; a table filter or a context transition keeps the expanded table's rows it was made
+  with, so under another relationship a row stays only while it reaches the same related row
+  (`FKind::Link`); `CROSSFILTER(…, NONE)` nested in a `CALCULATE` that activated the
+  relationship cancels the activation; `USERELATIONSHIP` beside `CROSSFILTER(…, NONE)` of the
+  same relationship, and two `USERELATIONSHIP` of relationships following each other that each
+  replace an active one, are refused in one `CALCULATE` (`check_rel_args`); a snowflake's blank
+  row reaches the next table (`propagate_codes`, `own_blank_row`). `RELATEDTABLE` already
+  followed its context. 87 of the 161 agreed before, 160 now; the one left is G205 (a
+  variable's type). The middle-table case of G10 is folded: a `RELATED` through middle tables in
+  a pass activating a relationship joins its first step on that relationship
+  (`preview_dq_agg.rs`, `related_through_middle_in_pass` over the five fake servers). Rules in
+  [formats/dax-functions.md](../formats/dax-functions.md#related-relatedtable-and-the-relationships-a-calculate-changes-g204),
+  figures in [dax-oracle.md](../dax-oracle.md#relationships-a-calculate-changes-testsdax_related_active-g204-2026-12-20).
+- **Where.** `crates/engine/src/preview_eval.rs`, `crates/engine/src/preview_eval_storage.rs`,
+  `crates/engine/src/preview_dq_agg.rs`.
+- **Effort.** S.
+
+### G205. A variable holding a whole number is typed as a decimal number (2026-12-20, closed 2026-12-21)
+
+Found while recording G204's corpus (`crates/engine/tests/dax_related_active`, query
+`rd-related-in-var-in-calc`). In a DAX query, `CALCULATE(VAR x = 1 RETURN x + COUNTROWS(Dim))` is
+a whole number for Microsoft's engine (Power BI Desktop 2.161.851.0: the result column is
+`int64`); BIcraft types it as a decimal number (`double`), as it does `VAR x = 1 RETURN x`, while
+it gives `1 + COUNTROWS(Dim)` without the variable as `int64`. The values agree.
+
+- **Effect.** A query's result column, and what a client reads of its type, differs from the
+  engine's when a whole number goes through a variable.
+- **Fix.** Give a variable the type of its expression where the result's type is inferred,
+  check against the engine oracle (the G204 corpus lists the query as a known difference).
+- **Where.** `crates/engine/src/dax_query.rs`, `crates/engine/src/preview_eval.rs` (result types).
+- **Effort.** S.
+- **Done (2026-12-21).** Where a result's type is told without evaluating it
+  (`Engine::static_type`), a variable now has the type of its expression: `VAR … RETURN` binds
+  each variable's scalar type beside the columns of the table it holds (`bind_types`, the
+  scope `type_tables`), a query's `DEFINE VAR` too (`dax_query.rs`), and a variable read in the
+  body (`Expr::Name`) gives that type. So `VAR x = 1 RETURN x` and the G204 query are `int64`,
+  as the engine gave, and a logical variable in arithmetic (`VAR b = TRUE() RETURN b + 1`) is
+  `int64` as `TRUE() + 1` is (it was `double`); a Currency or a date read through a variable
+  kept their types already, from the values. A user-defined function's `val` arguments, bound
+  as variables, keep their types too (`user_defined_functions_are_evaluated` now gives `6` for
+  `Twice(3)`, BIcraft's own expectation before; type hints are not compared with Desktop). Tests: the G204 corpus replay with no known
+  difference left (`related_active_oracle_matches_the_engine`), and
+  `variables_keep_their_expressions_type` (a whole number, a logical, a Currency, a date, through
+  `VAR`, a chain of `VAR`s and `DEFINE VAR`, each against the same expression written in place),
+  both seen failing without the change.
+### G209. Model and report checks left (2026-12-21, closed 2026-12-21)
+
+`model.analyze` runs the best-practice rules and BIcraft's report rules (broken fields, stale
+`queryRef`s and selectors, dangling interactions), `relationship.add` refuses an ambiguous or
+duplicate path, and `validate-*` check DAX, models and reports. What a model or report opened
+from a file can still hold without a finding:
+
+- **Want.**
+  - Model: an ambiguous filter path made by active relationships; two active relationships
+    between the same tables; a sort-by-column cycle or self reference; a sort column with more
+    than one value for a value of the column it sorts, in loaded data (the refresh error Desktop
+    gives); relationship key columns of different data types; a measure with both a static and a
+    dynamic format string; a visible measure in a hidden table.
+  - Report: duplicate page or visual names; a visual outside its page or of zero size.
+  - Power Query: a query naming a step, parameter or query that does not exist.
+  - Audit first which of these the existing checks already find, and list the result as a table
+    in `docs/mcp.md`; add the others as rules with their severity, location and, where one
+    command repairs it, a `fix`.
+  - The app: a Problems pane that re-runs the checks after each edit (debounced, in the
+    background), each finding selecting its object on a click, its count in the status bar.
+- **Where.** `crates/engine/src/analyze.rs`, `report_lint.rs`, `report_checks.rs`, `crates/ui`.
+- **Effort.** M.
+- **Status.** Closed 2026-12-21 on branch `feat/g209-model-checks`. The audit is the table in
+  [mcp.md](../mcp.md#best-practice-analysis) ("Model, Power Query and layout rules"): of the
+  checks wanted, `report.validate` found duplicate page names (not display names), duplicate
+  visual names and visuals off their page or of no size, `model.validate` the M names that do not
+  exist, the default best-practice rule `RELATIONSHIP_COLUMNS_SAME_DATA_TYPE` key columns of
+  different types; the editing commands refused the rest, which nothing found on an opened model.
+  `crates/engine/src/model_lint.rs` adds them to `model.analyze` as twelve rules (`MODEL_*`,
+  `M_UNDEFINED_NAME`, `REPORT_DUPLICATE_*`, `REPORT_VISUAL_*`) in the report rules' finding shape,
+  with a `fix` where one command repairs it (`relationship.set`, `column.set`, `measure.set`,
+  `page.rename`, `visual.set_position`); `model_rules: false` (CLI `--no-model-rules`) leaves the
+  model ones out. The sort-by check reads the session's data (columns up to 1,000,000 rows) and
+  describes BIcraft's rule, the refusal `column.set` makes, not Desktop's refresh. The app's
+  Problems pane (`crates/ui/src/problems_pane.rs`, [desktop.md](../desktop.md#problems-pane-g209-2026-12-21))
+  runs `model.analyze` on the document's source 0.8 s after the last edit while it is open,
+  lists the findings errors first, selects a finding's object on a click, and puts the counts in
+  the status bar. Tests: `crates/engine/tests/model/model_lint_tests.rs` (10),
+  `crates/ui/src/tests/problems_ui_tests.rs` (3).
+
+### G207. A language server for DAX, M and TMDL files (2026-12-21, closed 2026-12-21)
+
+People and coding agents who edit a PBIP project's files as text (TMDL, DAX in measures, M in
+partitions and expressions) get no check until the project is opened, while BIcraft already
+checks the same text in its formula bar, its Advanced editor and its TMDL view.
+
+- **Want.** `bicraft-cli lsp`: a Language Server Protocol server over stdio for `.tmdl`, `.dax`
+  and `.m`/`.pq` files, the model read from the PBIP project around the file (or a `--model`
+  path): diagnostics with their ranges as the files change, completion (tables, columns,
+  measures, functions, M library names and steps), hover and signature help, go to definition
+  across the project's files, and formatting where BIcraft formats. It reuses the checks that
+  exist (the DAX binder, `m.complete`, `m.hover`, `m.signature`, `tmdl.check`), so the editor
+  and the app say the same things. Confined to the files the editor opens and the project
+  folder; hostile input never panics.
+- **Why.** An agent that edits the text learns of an unknown measure or a broken reference at
+  the next turn instead of when Desktop refuses the project.
+- **Where.** `apps/bicraft-cli`, a protocol module or crate at L6 beside `mcp`
+  (`xtask/src/layers.rs`); `docs/lsp.md` for setup in common editors.
+- **Effort.** M.
+- **Done (2026-12-21).** `bicraft-cli lsp [--model PATH]` runs the new crate `crates/lsp`
+  (`bicraft-lsp`, L6): the protocol over stdio with `Content-Length` framing (`frame.rs`: header
+  lines capped at 8 KiB, bodies at 64 MiB, a message without a usable length skipped), the
+  lifecycle, full and incremental document sync, and for `.tmdl`, `.dax` and `.m`/`.pq` files:
+  diagnostics with exact ranges in UTF-16 units (`tmdl.check` on a TMDL file read as a script of
+  its objects, which now also gives where each DAX diagnostic ends, `end_line`/`end_column`;
+  `dax.validate_query` or `dax.validate`; `m.validate`), completion (the formula bar's DAX
+  suggestions, `m.complete`), hover (a DAX function's signature and description, a table, a
+  column's type, a measure's expression; `m.hover`), signature help (`m.signature` and the
+  formula bar's), go to definition of a table, column or measure to its TMDL line across files,
+  and formatting by `dax.format` and `m.format` (TMDL: an error saying there is none). The
+  model is the `*.SemanticModel` folder around the file (or `--model`, or the project found
+  walking up inside the workspace folders), read from its `definition/` files with the open TMDL
+  buffers in place (`bicraft_tmdl::read_folder_documents`), so an unsaved measure is seen by the
+  `.dax` files at once. To share the formula bar's completion and signature help, its DAX text
+  services moved unchanged from `crates/ui/src/dax_text.rs` to the new L0 crate `bicraft-daxlang`
+  (the UI re-exports it as `dax_text`). Tests: `crates/lsp/tests/it/main.rs` (a session over
+  in-memory streams: an unknown column's range in a TMDL measure, cleared by the fix; an
+  unsaved TMDL measure seen by a `.dax` file; definition, completion after `Sales[`, hover,
+  signature help, formatting; `model.tmdl` and `database.tmdl` reported clean; UTF-16
+  positions; malformed headers and bodies answered or dropped), each seen failing without its
+  change, and `crates/lsp/tests/fuzz_smoke.rs` (mutated sessions). What is left is G214.
+
+### G208. `batch` steps reading earlier results (2026-12-21, closed 2026-12-21)
+
+`batch` (MCP, and the CLI's batch input) runs its steps in order, but a step cannot use what an
+earlier step answered: a visual added by step 1 cannot be bound by step 2 in the same batch
+without its name being known in advance.
+
+- **Want.** A parameter value that refers to an earlier step's result (by index or by a step
+  name, then a path into its answer) is replaced before that step runs; a reference to a
+  missing step or field refuses the batch before anything runs, naming the step and the path.
+  Documented in `docs/mcp.md` with an example.
+- **Where.** `crates/mcp/src/tools.rs` (`batch`), `Session::batch_atomic`, the CLI's batch.
+- **Effort.** S.
+- **Done (2026-12-21).** A parameter value that is an object whose only key is `$ref`, with
+  `STEP.PATH` (the step's index from 0 or its `name`, then a dotted path into its result), is
+  replaced by that value just before the step runs (`crates/engine/src/batch_refs.rs`:
+  `check`, `Session::batch_with_refs`, over `batch_atomic_with`). References to a missing step,
+  to the step itself or a later one, a name no step has, or a bad step name refuse the batch
+  before anything runs, naming the step and the reference; a path the earlier result lacks fails
+  that step, so an atomic batch rolls back as one. MCP `batch` and `bicraft-cli run` (`--file`
+  steps take `name`) both use it; why an object and not a string is in
+  [mcp.md](../mcp.md#steps-that-use-earlier-results). Tests: `batch_steps_use_earlier_results`
+  (bicraft-mcp: a visual added then bound and moved by index and by name; a forward reference,
+  an unknown name and a missing step refuse with the session unchanged; a missing path rolls
+  back) and `run_steps_use_earlier_results` (bicraft-cli).
+
+### G210. Paginated report outline (2026-12-21, closed 2026-12-21)
+
+Paginated report files (`.rdl`, Report Definition Language, an XML format with a public
+specification, [MS-RDL]) are not read: a user asking whether BIcraft handles them gets "no".
+
+- **Want.** Open an `.rdl` file read-only and give its outline through a command, the CLI and
+  the app: data sources (kind and connection without secrets), datasets with their query text
+  and fields, report parameters with their types and defaults, and the report items (tablix,
+  charts, text boxes) with the fields they use. No rendering. The XML is hostile input: bounded
+  size and depth, a fuzz smoke test.
+- **Where.** A reader module or crate at the formats' layer, a command in `engine`.
+- **Effort.** S–M.
+- **Done (2026-12-21).** A new crate at the formats' layer, `bicraft-rdl` (L3,
+  `crates/rdl`), reads an `.rdl` file of any namespace from 2005 to 2016 (`outline`): data
+  sources (embedded or shared, data extension, connection string with password, key, token and
+  secret values masked by `mask_secrets`, integrated security), datasets (data source, command
+  type and text, query parameters, fields with their data field, calculated value and recorded
+  type), report parameters (type, prompt, flags, defaults and allowed values written in the file
+  or read from a dataset) and report items (tablix, chart, text box, image, subreport, rectangle,
+  map, gauge, the 2005 data regions; body, page header or footer; their container, dataset and
+  the `Fields!` names their expressions use). Input is capped at 32 MiB, 2,000,000 nodes and
+  256 levels; DTDs are refused, so no entity is expanded. The command `rdl.outline {path}`
+  (read only, its path confined in server mode, shared runs, a palette entry), the CLI
+  `bicraft-cli rdl PATH`; the format note is [formats/rdl.md](../formats/rdl.md), the fixtures are
+  hand-written from [MS-RDL] (`crates/rdl/tests/fixtures/SOURCE.txt`). Tests: the outline of both
+  fixtures, secret masking, hostile input (a DTD with an external entity, nesting past the cap,
+  another root, bytes that are not text, UTF-16), a fuzz smoke test (`crates/rdl/tests/fuzz_smoke.rs`),
+  the CLI's `rdl_outlines_a_paginated_report`, and the command in the roles, sandbox and hostile
+  parameter tests.
+
+### G211. A scored summary by area (2026-12-21, closed 2026-12-21)
+
+`docs/gaps.md` lists every shortfall one line at a time; a reader cannot see at a glance how far
+BIcraft goes against Power BI Desktop in each area (files, modeling, DAX, Power Query, report
+authoring, visuals, connectors, server).
+
+- **Want.** A table by area with a score from 0 to 5 and one line on what is missing, each score
+  tied to the gaps and parity checklist rows it rests on, linked from the README; `cargo xtask
+  plan-check` fails when a gap of an area opens or closes without the table being reviewed. No
+  Desktop performance figures (§1).
+- **Where.** `docs/`, `xtask/src` (plan-check).
+- **Effort.** S.
+- **Done (2026-12-21).** [standing.md](../standing.md) scores ten areas (file formats, modeling,
+  DAX, Power Query, report authoring, visuals, interactions, connectors and DirectQuery, server
+  and embedding, automation and agents) from 0 to 5 under a scoring rule written above the
+  table, with one line on what is missing, the open gaps each score rests on and the crates each
+  area covers; linked from the README. `cargo xtask plan-check` (`check_standing`) fails when a
+  row cites a gap that is not open, when a score is outside 0 to 5, and when an open gap names a
+  crate a row lists without that row citing it (`engine` and `ui` serve every area and are listed
+  by no row). Test: `the_standing_table_follows_the_open_gaps`. No performance comparison.
+

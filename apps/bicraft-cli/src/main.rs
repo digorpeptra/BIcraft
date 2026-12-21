@@ -16,6 +16,7 @@
 //! bicraft-cli new-project DIR NAME [--format tmdl|tmsl] [--open PATH]
 //!                                                           # project.new (from PATH's model)
 //! bicraft-cli inspect PATH                                 # file.open + file.inspect
+//! bicraft-cli rdl PATH                                     # rdl.outline (a paginated report, .rdl)
 //! bicraft-cli convert IN OUT [--format F] [--report-format keep|pbir] [--no-cache] [--empty-tables]
 //!                  [--data-root DIR] [--overwrite] [--strict]
 //!                                                           # file.convert (PBIX/PBIT/PBIP/bim)
@@ -94,7 +95,7 @@
 
 use std::process::ExitCode;
 
-use bicraft_engine::Session;
+use bicraft_engine::{Session, batch_refs};
 use serde_json::{Value, json};
 
 /// Writes a line to stdout; a closed pipe ends the process quietly.
@@ -140,6 +141,7 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
                             else a masked prompt, never an argument)
        bicraft-cli new-project DIR NAME [--format tmdl|tmsl] [--open PATH]
        bicraft-cli inspect PATH
+       bicraft-cli rdl PATH     (the outline of a paginated report file, .rdl; read only)
        bicraft-cli convert IN OUT [--format pbix|pbit|pbip-tmdl|pbip-tmsl|bim]
                             [--report-format keep|pbir] [--no-cache] [--empty-tables]
                             [--data-root DIR] [--overwrite] [--strict]
@@ -162,7 +164,8 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
        bicraft-cli validate-dax-query (QUERY | --file PATH) [--model PATH]
        bicraft-cli validate-m (EXPRESSION | --file PATH) [--model PATH]
        bicraft-cli validate-model PATH
-       bicraft-cli analyze PATH [--rules FILE]... [--no-default-rules] [--no-report-rules] [--rule-id ID]...
+       bicraft-cli analyze PATH [--rules FILE]... [--no-default-rules] [--no-report-rules] [--no-model-rules]
+                            [--rule-id ID]...
                             [--severity-min 1-5|info|warning|error] [--max-findings N]
        bicraft-cli usage PATH [OBJECT] [--kind table|column|measure|expression] [--report PATH]... [--no-graph]
                             (where OBJECT is used: DAX, RLS, relationships, the report; every object without it)
@@ -184,6 +187,7 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
        bicraft-cli env check PATH PROFILE [--env-file FILE]
                         (profiles of bicraft.env.yaml; check exits 1 when the profile leaves gaps)
        bicraft-cli mcp [--view [--view-port N] [--open] [--lang TAG] [--no-open-button] [--read-only]]
+       bicraft-cli lsp [--model PATH]   (language server on stdio for .tmdl, .dax and .m files: docs/lsp.md)
        bicraft-cli serve --root DIR [--listen 127.0.0.1:7878] [--allow-network] [--allow-origin ORIGIN]...
                          [--max-body-bytes N] [--queue N] [--max-connections N] [--max-connections-per-address N]
                          [--auth-config FILE] [--public-url URL] [--allow-host HOST]...
@@ -399,6 +403,7 @@ fn dispatch(args: &[String]) -> u8 {
         Some("run") => run(rest),
         Some("new-project") => new_project(rest),
         Some("inspect") => inspect(rest),
+        Some("rdl") => rdl(rest),
         Some("convert") => convert(rest),
         Some("diff") => diff_cmd::diff(rest),
         Some("import") => import_cmd::import(rest),
@@ -416,6 +421,7 @@ fn dispatch(args: &[String]) -> u8 {
         Some("dax-query") => dax_query(rest),
         Some("refresh") => refresh_cmd::refresh(rest),
         Some("mcp") => mcp(rest),
+        Some("lsp") => lsp(rest),
         Some("view") => view_cmd::view(rest),
         Some("ui") => ui_cmd::ui(rest),
         Some("serve") => serve_cmd::serve(rest),
@@ -514,12 +520,21 @@ fn run(args: &[String]) -> Result<u8, Failure> {
     let mut save = false;
     let mut atomic = true;
     let mut steps = Vec::new();
+    let mut names = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--open" => open_path = Some(value(&mut it, "--open")?),
-            "--cmd" => steps.push(parse_cmd(value(&mut it, "--cmd")?)?),
-            "--file" | "--cmd-file" => steps.extend(read_steps(value(&mut it, a)?)?),
+            "--cmd" => {
+                steps.push(parse_cmd(value(&mut it, "--cmd")?)?);
+                names.push(None);
+            }
+            "--file" | "--cmd-file" => {
+                for (step, name) in read_steps(value(&mut it, a)?)? {
+                    steps.push(step);
+                    names.push(name);
+                }
+            }
             "--save" => save = true,
             "--no-atomic" => atomic = false,
             other => return Err(usage(format!("run: unexpected argument `{other}`"))),
@@ -530,24 +545,33 @@ fn run(args: &[String]) -> Result<u8, Failure> {
     }
     if save {
         steps.push(("file.save".to_string(), json!({})));
+        names.push(None);
+    }
+    // references to earlier results are checked before anything runs (G208)
+    if let Err((i, e)) = batch_refs::check(&steps, &names) {
+        let id = steps.get(i).map_or("?", |s| s.0.as_str());
+        print_json(&json!({
+            "results": [],
+            "failed_index": i,
+            "failed_command": id,
+            "rolled_back": false,
+            "error": e,
+        }));
+        return Err((INVALID, format!("command {i} (`{id}`): {e}; no command ran")));
     }
     let mut session = Session::new();
     if let Some(path) = open_path {
         open(&mut session, path)?;
     }
+    let ids: Vec<String> = steps.iter().map(|s| s.0.clone()).collect();
     // Atomic: a failed step rolls the session back (files written by earlier save steps stay).
-    let outcome = if atomic {
-        session.batch_atomic(&steps)
-    } else {
-        session.batch(&steps)
-    };
-    match outcome {
+    match session.batch_with_refs(steps, &names, atomic) {
         Ok(results) => {
             print_json(&json!({"results": results}));
             Ok(OK)
         }
         Err((i, e, results)) => {
-            let id = steps.get(i).map_or("?", |s| s.0.as_str());
+            let id = ids.get(i).map_or("?", String::as_str);
             print_json(&json!({
                 "results": results,
                 "failed_index": i,
@@ -563,10 +587,13 @@ fn run(args: &[String]) -> Result<u8, Failure> {
 /// Most bytes read from a `run --file` commands file.
 const MAX_COMMANDS_FILE: u64 = 256 << 20;
 
-/// The steps of a commands file: a JSON array of `{command, params?}` (or `{commands: [...]}`,
-/// the MCP `batch` tool's arguments); `-` reads stdin. Keeps long command lines out of argv
-/// (Windows caps a command line at 32,767 characters).
-fn read_steps(path: &str) -> Result<Vec<(String, Value)>, Failure> {
+/// A step of a commands file and the name later steps may refer to it by.
+type NamedStep = ((String, Value), Option<String>);
+
+/// The steps of a commands file: a JSON array of `{command, params?, name?}` (or `{commands:
+/// [...]}`, the MCP `batch` tool's arguments), each with its optional name; `-` reads stdin.
+/// Keeps long command lines out of argv (Windows caps a command line at 32,767 characters).
+fn read_steps(path: &str) -> Result<Vec<NamedStep>, Failure> {
     use std::io::Read as _;
     let mut text = String::new();
     let read = if path == "-" {
@@ -608,12 +635,16 @@ fn read_steps(path: &str) -> Result<Vec<(String, Value)>, Failure> {
                 )));
             }
         };
-        if let Some(extra) = o.keys().find(|k| *k != "command" && *k != "params") {
+        if let Some(extra) = o
+            .keys()
+            .find(|k| !matches!(k.as_str(), "command" | "params" | "name"))
+        {
             return Err(usage(format!(
                 "{path}: entry {i} (`{id}`): unknown key `{extra}`"
             )));
         }
-        steps.push((id.to_string(), params));
+        let name = batch_refs::step_name(o).map_err(|e| usage(format!("{path}: entry {i} (`{id}`): {e}")))?;
+        steps.push(((id.to_string(), params), name));
     }
     Ok(steps)
 }
@@ -769,6 +800,17 @@ fn inspect(args: &[String]) -> Result<u8, Failure> {
     open(&mut session, path)?;
     let v = session
         .execute("file.inspect", &json!({}))
+        .map_err(|e| (USAGE_ERROR, e))?;
+    print_json(&v);
+    Ok(OK)
+}
+
+/// `rdl PATH`: the outline of a paginated report file (`rdl.outline`).
+fn rdl(args: &[String]) -> Result<u8, Failure> {
+    let path = args.first().ok_or_else(|| usage("rdl needs a PATH"))?;
+    no_more(args.get(1..).unwrap_or(&[]))?;
+    let v = Session::new()
+        .execute("rdl.outline", &json!({"path": path}))
         .map_err(|e| (USAGE_ERROR, e))?;
     print_json(&v);
     Ok(OK)
@@ -1167,6 +1209,9 @@ fn analyze(args: &[String]) -> Result<u8, Failure> {
             "--no-report-rules" => {
                 params.insert("report_rules".into(), json!(false));
             }
+            "--no-model-rules" => {
+                params.insert("model_rules".into(), json!(false));
+            }
             "--severity-min" => {
                 let v = value("--severity-min")?;
                 let v = v.parse::<u64>().map_or_else(|_| json!(v), |n| json!(n));
@@ -1249,6 +1294,29 @@ fn mcp(args: &[String]) -> Result<u8, Failure> {
     let stdout = std::io::stdout();
     bicraft_mcp::serve(stdin.lock(), stdout.lock()).map_err(|e| (USAGE_ERROR, format!("mcp: {e}")))?;
     Ok(OK)
+}
+
+/// `bicraft-cli lsp [--model PATH]`: the language server on stdio (docs/lsp.md).
+fn lsp(args: &[String]) -> Result<u8, Failure> {
+    let mut options = bicraft_lsp::Options::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--model" => {
+                let path = std::path::PathBuf::from(value(&mut it, "--model")?);
+                bicraft_lsp::model_arg(&path).map_err(usage)?;
+                options.model = Some(path);
+            }
+            other => return Err(usage(format!("unknown option `{other}`"))),
+        }
+    }
+    eprintln!("bicraft {}: language server on stdio", env!("CARGO_PKG_VERSION"));
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let clean = bicraft_lsp::serve(stdin.lock(), stdout.lock(), options, &mut std::io::stderr())
+        .map_err(|e| (USAGE_ERROR, format!("lsp: {e}")))?;
+    // the protocol's exit code: 0 after shutdown, 1 when the client exits without it
+    Ok(if clean { OK } else { 1 })
 }
 
 fn validate_dax_query(args: &[String]) -> Result<u8, Failure> {

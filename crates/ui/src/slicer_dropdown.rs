@@ -1,0 +1,179 @@
+//! A dropdown slicer's open list (the app's popup under the slicer's box, #35). The list draws
+//! only the rows in view, so it scrolls through every value of the slicer: those past the
+//! snapshot's are read in windows as a list slicer's are (`crate::visual_rows`, the list's first
+//! row in view being the slicer's scroll position; a value not read yet is blank until it
+//! comes). Its search box filters the values: in place, by their labels, when the snapshot holds
+//! every value; through the engine otherwise (`visual.rows {search}`), so the search reaches
+//! every value of the slicer and the list then scrolls through the values that match.
+//! Role: interact slicer (ui)
+
+use egui::Response;
+use serde_json::{Value, json};
+
+use crate::app::{Popup, clip};
+use crate::i18n::Lang;
+
+/// What the reader did in the list this frame.
+#[derive(Default)]
+pub struct Done {
+    /// The slicer action to send (an item toggled, "Select all").
+    pub send: Option<Value>,
+    /// The first row drawn: the focus goes there when the list was opened from the keyboard.
+    pub first: Option<Response>,
+    /// The first value in view, among all of the slicer's (or the search's matches), when the
+    /// slicer reads its values past the snapshot's: the slicer's scroll position.
+    pub scrolled: Option<usize>,
+}
+
+/// What the app knows of the slicer beside its popup: whether it reads values past the
+/// snapshot's, the search the values it holds match (`None`: it holds no window), and why the
+/// values that match the search typed could not be read.
+pub struct Reads<'a> {
+    pub further: bool,
+    pub held_search: Option<&'a str>,
+    pub refused: Option<&'a str>,
+}
+
+/// One row of the list: an item of the popup's spec, or a value not read yet.
+enum Row<'a> {
+    Item(&'a Value),
+    Blank,
+}
+
+/// The list of dropdown slicer popup `p`, inside a group named `group` (a radio group for a
+/// single-select slicer).
+pub fn list(
+    ui: &mut egui::Ui,
+    p: &mut Popup,
+    group: egui::UiBuilder,
+    reads: &Reads<'_>,
+    ctrl: bool,
+    l: Lang,
+) -> Done {
+    let mut done = Done::default();
+    let single = p.spec.get("single").and_then(Value::as_bool).unwrap_or(false);
+    let edit = egui::TextEdit::singleline(&mut p.search)
+        .char_limit(200)
+        .hint_text(l.t("Search", "Rechercher"))
+        .desired_width(240.0);
+    let r = ui.add(edit);
+    let name = l.t("Search the values", "Rechercher les valeurs");
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
+    let query = p.search.trim().to_string();
+    let items: Vec<Value> = p
+        .spec
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let n_of = |k: &str| {
+        p.spec
+            .get(k)
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+    };
+    let offset = n_of("offset").unwrap_or(0);
+    let all = n_of("all")
+        .unwrap_or(items.len())
+        .max(offset.saturating_add(items.len()));
+    // the rows: every item, those held at their place; a search over the values held filters
+    // them by label, one over every value lists the engine's matches
+    let label = |it: &Value| {
+        it.get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase()
+    };
+    let engine = reads.further && !query.is_empty();
+    let local: Option<Vec<&Value>> = (!reads.further && !query.is_empty()).then(|| {
+        let q = query.to_lowercase();
+        items.iter().filter(|it| label(it).contains(&q)).collect()
+    });
+    if engine && reads.held_search != Some(query.as_str()) {
+        match reads.refused {
+            Some(why) => ui.label(format!(
+                "{} {why}",
+                l.t(
+                    "The values could not be searched:",
+                    "Les valeurs n'ont pas pu être recherchées :"
+                )
+            )),
+            None => ui.label(l.t("Searching every value…", "Recherche parmi toutes les valeurs…")),
+        };
+        return done;
+    }
+    let count = match &local {
+        Some(found) => found.len(),
+        None => all,
+    };
+    let row_at = |i: usize| match &local {
+        Some(found) => found.get(i).map_or(Row::Blank, |it| Row::Item(it)),
+        None => i
+            .checked_sub(offset)
+            .and_then(|k| items.get(k))
+            .map_or(Row::Blank, Row::Item),
+    };
+    if count == 0 && !query.is_empty() {
+        ui.label(l.t(
+            "No value matches the search.",
+            "Aucune valeur ne correspond à la recherche.",
+        ));
+        return done;
+    }
+    // "Select all" first (not while searching: it selects every value, not the matches)
+    let select_all = p
+        .spec
+        .get("select_all")
+        .filter(|s| s.is_object() && query.is_empty())
+        .cloned();
+    let lead = usize::from(select_all.is_some());
+    let height = ui.spacing().interact_size.y;
+    egui::ScrollArea::vertical()
+        .id_salt((
+            "bicraft-dropdown",
+            p.spec.get("visual").map(Value::to_string),
+            &query,
+        ))
+        .max_height(320.0)
+        .show_rows(ui, height, count.saturating_add(lead), |ui, range| {
+            if reads.further && local.is_none() {
+                done.scrolled = Some(range.start.saturating_sub(lead));
+            }
+            ui.scope_builder(group, |ui| {
+                for i in range {
+                    if i < lead {
+                        let Some(sa) = &select_all else { continue };
+                        let mut on = sa.get("on").and_then(Value::as_bool).unwrap_or(false);
+                        let text = sa.get("label").and_then(Value::as_str).unwrap_or("Select all");
+                        let r = ui.checkbox(&mut on, clip(text, 120));
+                        if r.clicked() {
+                            done.send = Some(p.action("slicer_select_all", json!({})));
+                        }
+                        done.first.get_or_insert(r);
+                        continue;
+                    }
+                    let it = match row_at(i - lead) {
+                        Row::Item(it) => it,
+                        // not read yet: a blank row at its place
+                        Row::Blank => {
+                            ui.add_enabled(false, egui::Checkbox::without_text(&mut false));
+                            continue;
+                        }
+                    };
+                    let mut on = it.get("on").and_then(Value::as_bool).unwrap_or(false);
+                    let text = it.get("label").and_then(Value::as_str).unwrap_or("");
+                    let r = if single {
+                        ui.radio(on, clip(text, 120))
+                    } else {
+                        ui.checkbox(&mut on, clip(text, 120))
+                    };
+                    if r.clicked() {
+                        let v = it.get("value").cloned().unwrap_or(Value::Null);
+                        done.send = Some(p.action("slicer_toggle", json!({"value": v, "ctrl": ctrl})));
+                    }
+                    done.first.get_or_insert(r);
+                }
+            });
+        });
+    done
+}

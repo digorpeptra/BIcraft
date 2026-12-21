@@ -320,6 +320,24 @@ Not there: Desktop's per-visual switch that turns Export data off is not documen
 public PBIR schemas or `docs/formats/`, so it is neither read nor written (the report-level
 `exportDataMode` is).
 
+## Reads under a reader's own view (2026-12-20)
+
+A reader's view keeps its own slicers, selections, filters and View as. The reads that answer
+from that state, a window of a visual's rows past the snapshot's (`visual.rows`: scrolling, a
+dropdown slicer's search) and See records (`visual.records`), go through the view too: the
+browser app and the desktop app's remote mode send them as `{action: "rows" | "records", …}` to
+`POST …/api/interact?v=<view>` (`bicraft_ui::remote::view_read`), never as `run_command` on the
+workspace's session, whose state is the editor's. The server runs them under the view's state
+(`Session::interact_view`, `crates/engine/src/visual_rows.rs` `rows_in`,
+`crates/engine/src/see_records.rs` `records_in`, both under the view's View as) and answers
+`{ok, result}` without writing the state back, bumping its sequence or waking the view's event
+stream: they change nothing. The whole results kept for the windows (`visual_rows::Wholes`) are
+keyed by the filters under the reader's state, and View as and a server's model roles evaluate in
+a state of their own, so two readers never share a window. Test
+`readers_read_the_rows_of_their_own_view` (`crates/mcp/tests/http_viewer.rs`): two readers with
+different slicer selections read different windows of the same table, the editor's state
+unchanged.
+
 ## Caps (2026-12-11)
 
 `bicraft-cli serve` refuses work over three limits, each with an error that names the cap and the

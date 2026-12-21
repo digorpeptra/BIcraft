@@ -1,0 +1,23 @@
+[package]
+name = "bicraft-rdl"
+description = "Read-only outline of paginated report files (.rdl, Report Definition Language); part of BIcraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["rdl", "paginated-report", "power-bi"]
+categories = ["parser-implementations"]
+
+[dependencies]
+roxmltree = "0.21"
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

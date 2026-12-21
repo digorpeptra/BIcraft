@@ -6638,3 +6638,719 @@ fn a_gradient_coloured_column_chart_draws_its_gradient_legend() {
         );
     }
 }
+
+/// `name` on `page` scrolled to item `first`, the app reading its rows further (#35) and drawing
+/// `window` (rows read past the snapshot's) when given: its `scroll_view` region and its texts.
+fn further_view(page: &Value, name: &str, first: usize, window: Option<Value>) -> (Value, Vec<String>) {
+    let o = RenderOptions {
+        text_dump: true,
+        hits: true,
+        scroll: HashMap::from([(name.to_string(), first)]),
+        read_further: std::collections::HashSet::from([name.to_string()]),
+        windows: window
+            .map(|w| HashMap::from([(name.to_string(), std::sync::Arc::new(w))]))
+            .unwrap_or_default(),
+        ..opts()
+    };
+    let img = render_page(
+        page,
+        0,
+        &HashMap::<String, Vec<u8>>::new(),
+        &FontBook::bundled_only(),
+        &o,
+    )
+    .unwrap();
+    let view = img.hits.iter().find_map(|h| match &h.action {
+        hits::HitAction::Menu(m) if m["kind"] == "scroll_view" && h.visual == name => Some(m.clone()),
+        _ => None,
+    });
+    let text: Vec<String> = img.texts.into_iter().map(|r| r.text).collect();
+    (view.unwrap_or(Value::Null), text)
+}
+
+/// Rows `from` to `to` (0-based, end excluded) of 3,000 named `{prefix}0000` …, with `extra`
+/// after each name, as the snapshot (`from` 0) or `visual.rows` (a window) gives them.
+fn rows_window(cols: Value, prefix: &str, extra: &[Value], from: usize, to: usize) -> Value {
+    let rows: Vec<Value> = (from..to)
+        .map(|i| {
+            let mut r = vec![json!(format!("{prefix}{i:04}"))];
+            r.extend(extra.iter().cloned());
+            Value::Array(r)
+        })
+        .collect();
+    let mut d = data(cols, Value::Array(rows));
+    d["total_rows"] = json!(3000);
+    d["truncated"] = json!(to < 3000);
+    if from > 0 {
+        d["offset"] = json!(from);
+    }
+    d
+}
+
+#[test]
+fn a_multi_row_card_of_3000_cards_scrolls_to_its_last_through_a_window() {
+    // #35: classic and Fluent 2: the snapshot gives the first 1,000 of 3,000 cards; the app
+    // reads further: the scroll range is every card, and a window read past the snapshot's
+    // draws its cards at their place
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Values", "kind": "measure"}]);
+    for theme in [Value::Null, json!({"name": "F", "fluent2": true})] {
+        let page = |d: Value| {
+            let mut p = snap(json!([vis("mr", "multiRowCard", 10.0, 300.0, d)]));
+            p["report"]["theme"] = theme.clone();
+            p
+        };
+        let snapshot = page(rows_window(cols.clone(), "C", &[json!(1)], 0, 1000));
+        let (view, text) = further_view(&snapshot, "mr", 1_000_000, None);
+        assert_eq!(view["count"], 3000, "{theme}: {view}");
+        let shown = view["shown"].as_u64().unwrap_or(0) as usize;
+        assert_eq!(view["first"], 3000 - shown as u64, "{theme}: {view}");
+        // not read yet: no card of the snapshot's drawn there
+        assert!(!text.iter().any(|t| t.starts_with("C0")), "{theme}: {text:?}");
+        let w = rows_window(cols.clone(), "C", &[json!(1)], 2000, 3000);
+        let (_, text) = further_view(&snapshot, "mr", 1_000_000, Some(w));
+        assert!(text.contains(&"C2999".into()), "{theme}: {text:?}");
+        assert!(
+            text.contains(&format!("C{:04}", 3000 - shown)),
+            "{theme}: {text:?}"
+        );
+        // without reading further, the snapshot's cards end the range
+        let (view, _) = scrolled_view(&snapshot, "mr", Some(1_000_000));
+        assert_eq!(view["count"], 1000, "{theme}: {view}");
+    }
+}
+
+#[test]
+fn list_slicers_of_3000_items_scroll_to_their_last_through_a_window() {
+    // #35: a classic list slicer, a new list slicer and a button slicer of 3,000 values, the
+    // snapshot giving the first 1,000: every item is in the scroll range, and a window read past
+    // the snapshot's draws its items at their place
+    let cols = json!([{"name": "Region", "role": "Values", "kind": "column", "data_type": "string"}]);
+    for ty in ["slicer", "listSlicer", "advancedSlicerVisual"] {
+        let page = |d: Value| snap(json!([vis("s", ty, 10.0, 300.0, d)]));
+        let snapshot = page(rows_window(cols.clone(), "S", &[], 0, 1000));
+        let (view, text) = further_view(&snapshot, "s", 1_000_000, None);
+        assert_eq!(view["unit"], "items", "{ty}: {view}");
+        // without reading further, the snapshot's items end the range (a button slicer's
+        // range counts rows of tiles)
+        let (given, _) = scrolled_view(&snapshot, "s", Some(1_000_000));
+        let n = |v: &Value| v["count"].as_u64().unwrap_or(0);
+        if ty == "advancedSlicerVisual" {
+            assert!(
+                n(&view) > 2 * n(&given) && n(&view) <= 3 * n(&given),
+                "{view} {given}"
+            );
+        } else {
+            assert_eq!((n(&view), n(&given)), (3000, 1000), "{ty}: {view} {given}");
+        }
+        assert!(!text.iter().any(|t| t.starts_with("S0")), "{ty}: {text:?}");
+        let w = rows_window(cols.clone(), "S", &[], 2000, 3000);
+        let (_, text) = further_view(&snapshot, "s", 1_000_000, Some(w));
+        assert!(text.contains(&"S2999".into()), "{ty}: {text:?}");
+        assert!(!text.contains(&"S0000".into()), "{ty}: {text:?}");
+    }
+}
+
+#[test]
+fn select_all_is_over_every_value_not_the_windows() {
+    // #35: a classic list slicer of 3,000 values whose app holds a window of 1,000 of them,
+    // scrolled back to its top: "Select all" says what the selection is among all 3,000 values
+    let cols = json!([{"name": "Region", "role": "Values", "kind": "column", "data_type": "string"}]);
+    let state = |slicer: Value| -> Option<u8> {
+        let mut v = vis(
+            "s",
+            "slicer",
+            10.0,
+            300.0,
+            rows_window(cols.clone(), "S", &[], 0, 1000),
+        );
+        v["slicer"] = slicer;
+        let page = snap(json!([v]));
+        let o = RenderOptions {
+            hits: true,
+            scroll: HashMap::from([("s".to_string(), 0)]),
+            read_further: std::collections::HashSet::from(["s".to_string()]),
+            windows: HashMap::from([(
+                "s".to_string(),
+                std::sync::Arc::new(rows_window(cols.clone(), "S", &[], 1000, 2000)),
+            )]),
+            ..opts()
+        };
+        let img = render_page(
+            &page,
+            0,
+            &HashMap::<String, Vec<u8>>::new(),
+            &FontBook::bundled_only(),
+            &o,
+        )
+        .unwrap();
+        img.hits
+            .iter()
+            .filter_map(|h| h.check.as_ref())
+            .find(|c| c.label == "Select all")
+            .map(|c| c.state)
+    };
+    let held: Vec<Value> = (1000..2000).map(|i| json!(format!("S{i:04}"))).collect();
+    // every value held selected: 1,000 of 3,000, mixed
+    let picked = state(json!({"mode": "list", "select_all": true, "selected": held}));
+    assert_eq!(picked, Some(2));
+    // every value but one not held: mixed too
+    let all_but = state(json!({"mode": "list", "select_all": true, "selected": ["S2500"], "inverted": true}));
+    assert_eq!(all_but, Some(2));
+    // nothing selected: clear
+    assert_eq!(state(json!({"mode": "list", "select_all": true})), Some(0));
+}
+
+/// Chart data of `rows`, each `[category, series or item, value]`, under columns `cols`; when
+/// `window` = (offset, lead, count, every category, series, steps), the window `visual.rows`
+/// gives of categories `offset - lead` to `offset + count` (`data.categories`), else the
+/// snapshot's first `given` rows of `rows.len()` (#35).
+fn chart_window(
+    cols: &Value,
+    rows: &[Value],
+    cats: &[usize],
+    window: Option<(usize, usize, usize, usize, Value, Value)>,
+    given: usize,
+) -> Value {
+    match window {
+        Some((offset, lead, count, all, series, steps)) => {
+            let kept: Vec<Value> = rows
+                .iter()
+                .zip(cats)
+                .filter(|(_, c)| (offset - lead..offset + count).contains(*c))
+                .map(|(r, _)| r.clone())
+                .collect();
+            let mut d = data(cols.clone(), Value::Array(kept));
+            d["total_rows"] = json!(rows.len());
+            d["truncated"] = json!(offset + count < all);
+            d["offset"] = json!(offset);
+            d["categories"] =
+                json!({"all": all, "offset": offset, "lead": lead, "count": count, "series": series});
+            if !steps.is_null() {
+                d["categories"]["steps"] = steps;
+            }
+            d
+        }
+        None => {
+            let mut d = data(
+                cols.clone(),
+                Value::Array(rows.iter().take(given).cloned().collect()),
+            );
+            d["total_rows"] = json!(rows.len());
+            d["truncated"] = json!(given < rows.len());
+            d
+        }
+    }
+}
+
+/// The texts of `texts` that name a category (`K…`) or a breakdown item (`P…`).
+fn named(texts: &[String]) -> Vec<String> {
+    texts
+        .iter()
+        .filter(|t| t.starts_with('K') || t.starts_with('P'))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_column_chart_of_5000_categories_scrolls_to_its_last_through_a_window() {
+    // #35: the snapshot gives the first 1,000 of 5,000 categories; a window of categories read
+    // past them (`data.categories`) puts the scroll range over every category and draws its
+    // categories at their place, as the whole data would
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"}]);
+    let rows: Vec<Value> = (0..5000)
+        .map(|i| json!([format!("K{i:04}"), 10 + i % 7]))
+        .collect();
+    let cats: Vec<usize> = (0..5000).collect();
+    let page = |d: Value| snap(json!([vis("c", "clusteredColumnChart", 10.0, 400.0, d)]));
+    let snapshot = page(chart_window(&cols, &rows, &cats, None, 1000));
+    let (given, _) = further_view(&snapshot, "c", 1_000_000, None);
+    assert_eq!(given["count"], 1000, "{given}");
+    let w = chart_window(
+        &cols,
+        &rows,
+        &cats,
+        Some((4000, 0, 1000, 5000, Value::Null, Value::Null)),
+        0,
+    );
+    let (view, text) = further_view(&snapshot, "c", 1_000_000, Some(w.clone()));
+    assert_eq!(view["count"], 5000, "{view}");
+    let shown = view["shown"].as_u64().unwrap_or(0);
+    assert!(shown > 0, "{view}");
+    assert_eq!(view["first"], 5000 - shown, "{view}");
+    assert!(text.contains(&"K4999".into()), "{text:?}");
+    let (at, text) = further_view(&snapshot, "c", 4321, Some(w));
+    assert_eq!(at["first"], 4321, "{at}");
+    assert!(text.contains(&"K4321".into()), "{text:?}");
+    // a window's categories are drawn where the whole data draws them: the first 1,000 drawn
+    // whole against a window of categories 600 to 999
+    let head: Vec<Value> = rows.iter().take(1000).cloned().collect();
+    let (_, whole) = further_view(&page(data(cols.clone(), Value::Array(head))), "c", 700, None);
+    let w = chart_window(
+        &cols,
+        &rows,
+        &cats,
+        Some((600, 0, 400, 1000, Value::Null, Value::Null)),
+        0,
+    );
+    let (_, text) = further_view(&snapshot, "c", 700, Some(w));
+    assert!(text.contains(&"K0700".into()), "{text:?}");
+    assert_eq!(named(&text), named(&whole));
+}
+
+#[test]
+fn a_clustered_bar_chart_of_3000_categories_and_3_series_keeps_its_legend_and_colours_across_windows() {
+    // #35: series A, B and C; past category 2,000 A has no value, so a window there gives B and
+    // C only: its legend, series and colours are still the whole result's (`categories.series`)
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Kind", "role": "Series", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"}]);
+    let (mut rows, mut cats) = (Vec::new(), Vec::new());
+    for i in 0..3000usize {
+        for s in ["A", "B", "C"] {
+            if s == "A" && i >= 2000 {
+                continue;
+            }
+            rows.push(json!([format!("K{i:04}"), s, 5 + i % 9]));
+            cats.push(i);
+        }
+    }
+    let series = json!(["A", "B", "C"]);
+    let page = |d: Value| {
+        let mut v = vis("b", "clusteredBarChart", 10.0, 400.0, d);
+        v["height"] = json!(300);
+        snap(json!([v]))
+    };
+    let first = page(chart_window(
+        &cols,
+        &rows,
+        &cats,
+        Some((0, 0, 1000, 3000, series.clone(), Value::Null)),
+        0,
+    ));
+    let last = page(chart_window(
+        &cols,
+        &rows,
+        &cats,
+        Some((2000, 0, 1000, 3000, series.clone(), Value::Null)),
+        0,
+    ));
+    let legend = |t: &[String]| -> Vec<String> {
+        t.iter()
+            .filter(|x| ["A", "B", "C"].contains(&x.as_str()))
+            .cloned()
+            .collect()
+    };
+    let (v0, t0) = further_view(&first, "b", 0, None);
+    let (v1, t1) = further_view(&last, "b", 1_000_000, None);
+    assert_eq!(
+        (v0["count"].clone(), v1["count"].clone()),
+        (json!(3000), json!(3000))
+    );
+    assert_eq!(v1["across"], false, "{v1}");
+    assert_eq!(legend(&t0), vec!["A", "B", "C"], "{t0:?}");
+    assert_eq!(legend(&t1), legend(&t0), "{t1:?}");
+    // scrolled to the last category
+    let shown = v1["shown"].as_u64().unwrap_or(0);
+    assert!(shown > 0, "{v1}");
+    assert_eq!(v1["first"], 3000 - shown, "{v1}");
+    // the series and their colours, window by window
+    let fonts = FontBook::bundled_only();
+    let ctx = data::Ctx::new(&first, &fonts, None);
+    let colours = |p: &Value| -> Vec<(String, canvas::Rgb)> {
+        let v = &p["report"]["pages"][0]["visuals"][0];
+        let ds = data::dataset(v, "bar", &ctx);
+        data::chart_data(&ds, &ctx, None, true, 1000)
+            .series
+            .iter()
+            .map(|s| (s.name.clone(), s.color))
+            .collect()
+    };
+    assert_eq!(colours(&first).len(), 3);
+    assert_eq!(colours(&last), colours(&first));
+}
+
+#[test]
+fn a_waterfalls_breakdown_scrolls_past_1000_categories_through_a_window() {
+    // #35: a waterfall of 1,500 categories, each with items P0 to P2; a window of steps read past
+    // the snapshot's starts on a category, after the one its first steps change from
+    // (`categories.lead`), and says where its steps lie (`categories.steps`): the scroll range
+    // spans every step and the steps are those the whole data draws there
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Product", "role": "Breakdown", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"}]);
+    let (mut rows, mut cats) = (Vec::new(), Vec::new());
+    for i in 0..1500usize {
+        for k in 0..3usize {
+            rows.push(json!([
+                format!("K{i:04}"),
+                format!("P{k}"),
+                1 + (i * 7 + k * 3) % 11
+            ]));
+            cats.push(i);
+        }
+    }
+    let whole = data(cols.clone(), Value::Array(rows.clone()));
+    let steps = waterfall_steps(&whole, &Value::Null).unwrap_or_default();
+    assert_eq!(steps.len(), 1500);
+    let all: usize = steps.iter().sum();
+    let page = |d: Value| {
+        let mut v = vis("wf", "waterfallChart", 0.0, 400.0, d);
+        v["height"] = json!(330);
+        v["fields"] = json!([{"role": "Category", "kind": "column", "table": "Sales", "name": "Region"},
+                             {"role": "Breakdown", "kind": "column", "table": "Sales", "name": "Product"},
+                             {"role": "Y", "kind": "measure", "table": "Sales", "name": "Total"}]);
+        snap(json!([v]))
+    };
+    let window = |offset: usize, count: usize| {
+        let before: usize = steps.iter().take(offset).sum();
+        let held: usize = steps.iter().skip(offset).take(count).sum();
+        chart_window(
+            &cols,
+            &rows,
+            &cats,
+            Some((
+                offset,
+                usize::from(offset > 0),
+                count,
+                1500,
+                Value::Null,
+                json!({"all": all, "offset": before, "count": held}),
+            )),
+            0,
+        )
+    };
+    // the renderer lays out the steps the engine counts: 300 categories drawn whole
+    let small: Vec<Value> = rows.iter().take(900).cloned().collect();
+    let small_steps: usize = waterfall_steps(&data(cols.clone(), Value::Array(small.clone())), &Value::Null)
+        .unwrap_or_default()
+        .iter()
+        .sum();
+    let (v, _) = further_view(&page(data(cols.clone(), Value::Array(small))), "wf", 0, None);
+    assert_eq!(v["count"], small_steps, "{v}");
+    // the end of the whole waterfall
+    let snapshot = page(chart_window(&cols, &rows, &cats, None, 1000));
+    let (view, text) = further_view(&snapshot, "wf", 1_000_000, Some(window(1200, 300)));
+    assert_eq!(view["count"], all, "{view}");
+    let shown = view["shown"].as_u64().unwrap_or(0) as usize;
+    assert_eq!(view["first"], all - shown, "{view}");
+    assert!(text.contains(&"K1499".into()), "{text:?}");
+    // a window's steps are those the whole data draws there: the first 600 categories drawn
+    // whole against a window of categories 400 to 599 (after category 399)
+    let head: Vec<Value> = rows.iter().take(1800).cloned().collect();
+    let head_steps: usize = steps.iter().take(600).sum();
+    let at: usize = steps.iter().take(450).sum();
+    let (_, drawn) = further_view(&page(data(cols.clone(), Value::Array(head))), "wf", at, None);
+    let mut w = window(400, 200);
+    w["categories"]["all"] = json!(600);
+    w["categories"]["steps"]["all"] = json!(head_steps);
+    let (wv, windowed) = further_view(&snapshot, "wf", at, Some(w));
+    assert_eq!(wv["first"], at, "{wv}");
+    assert!(named(&windowed).contains(&"K0450".into()), "{windowed:?}");
+    assert_eq!(named(&windowed), named(&drawn));
+}
+
+#[test]
+fn a_line_chart_of_5000_categories_scrolls_to_its_last_through_a_window() {
+    // #35: a line over a categorical axis fits up to 400 categories, then scrolls them as a
+    // column chart does; a window read past the snapshot's 1,000 puts every category in the
+    // scroll range and draws its categories where the whole data draws them
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"}]);
+    let rows: Vec<Value> = (0..5000)
+        .map(|i| json!([format!("K{i:04}"), 10 + i % 7]))
+        .collect();
+    let cats: Vec<usize> = (0..5000).collect();
+    let page = |d: Value| snap(json!([vis("l", "lineChart", 10.0, 400.0, d)]));
+    let snapshot = page(chart_window(&cols, &rows, &cats, None, 1000));
+    let (given, _) = further_view(&snapshot, "l", 0, None);
+    assert_eq!(given["count"], 1000, "{given}");
+    let w = chart_window(
+        &cols,
+        &rows,
+        &cats,
+        Some((4000, 0, 1000, 5000, Value::Null, Value::Null)),
+        0,
+    );
+    let (view, text) = further_view(&snapshot, "l", 1_000_000, Some(w));
+    assert_eq!(view["count"], 5000, "{view}");
+    let shown = view["shown"].as_u64().unwrap_or(0) as usize;
+    assert!(shown > 0 && shown < 5000, "{view}");
+    assert_eq!(view["first"], 5000 - shown, "{view}");
+    // the labels drawn are the last categories'
+    let last = named(&text);
+    assert!(!last.is_empty(), "{text:?}");
+    assert!(
+        last.iter().all(|k| *k >= format!("K{:04}", 5000 - shown)),
+        "{last:?}"
+    );
+    // a window's categories are drawn where the whole data draws them
+    let head: Vec<Value> = rows.iter().take(1000).cloned().collect();
+    let (_, whole) = further_view(&page(data(cols.clone(), Value::Array(head))), "l", 500, None);
+    let w = chart_window(
+        &cols,
+        &rows,
+        &cats,
+        Some((400, 0, 600, 1000, Value::Null, Value::Null)),
+        0,
+    );
+    let (_, text) = further_view(&snapshot, "l", 500, Some(w));
+    assert!(!named(&text).is_empty(), "{text:?}");
+    assert_eq!(named(&text), named(&whole));
+    // 400 categories or fewer still fit without a scroll bar
+    let fit: Vec<Value> = rows.iter().take(400).cloned().collect();
+    let (view, _) = further_view(&page(data(cols.clone(), Value::Array(fit))), "l", 0, None);
+    assert!(view.is_null(), "{view}");
+}
+
+#[test]
+fn a_stacked_area_keeps_its_legend_and_colours_across_windows() {
+    // #35: series A, B and C, A without values past category 2,000: a window there keeps the
+    // whole result's legend, series and colours (`categories.series`) and scrolls to the last
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Kind", "role": "Series", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"}]);
+    let (mut rows, mut cats) = (Vec::new(), Vec::new());
+    for i in 0..3000usize {
+        for s in ["A", "B", "C"] {
+            if s == "A" && i >= 2000 {
+                continue;
+            }
+            rows.push(json!([format!("K{i:04}"), s, 5 + i % 9]));
+            cats.push(i);
+        }
+    }
+    let series = json!(["A", "B", "C"]);
+    let page = |d: Value| snap(json!([vis("a", "stackedAreaChart", 10.0, 400.0, d)]));
+    let first = page(chart_window(
+        &cols,
+        &rows,
+        &cats,
+        Some((0, 0, 1000, 3000, series.clone(), Value::Null)),
+        0,
+    ));
+    let last = page(chart_window(
+        &cols,
+        &rows,
+        &cats,
+        Some((2000, 0, 1000, 3000, series.clone(), Value::Null)),
+        0,
+    ));
+    let legend = |t: &[String]| -> Vec<String> {
+        t.iter()
+            .filter(|x| ["A", "B", "C"].contains(&x.as_str()))
+            .cloned()
+            .collect()
+    };
+    let (v0, t0) = further_view(&first, "a", 0, None);
+    let (v1, t1) = further_view(&last, "a", 1_000_000, None);
+    assert_eq!(
+        (v0["count"].clone(), v1["count"].clone()),
+        (json!(3000), json!(3000))
+    );
+    assert_eq!(legend(&t0), vec!["A", "B", "C"], "{t0:?}");
+    assert_eq!(legend(&t1), legend(&t0), "{t1:?}");
+    let shown = v1["shown"].as_u64().unwrap_or(0);
+    assert!(shown > 0, "{v1}");
+    assert_eq!(v1["first"], 3000 - shown, "{v1}");
+    // the series and their colours, window by window
+    let fonts = FontBook::bundled_only();
+    let ctx = data::Ctx::new(&first, &fonts, None);
+    let colours = |p: &Value| -> Vec<(String, canvas::Rgb)> {
+        let v = &p["report"]["pages"][0]["visuals"][0];
+        let ds = data::dataset(v, "areaS", &ctx);
+        data::chart_data(&ds, &ctx, None, false, 1000)
+            .series
+            .iter()
+            .map(|s| (s.name.clone(), s.color))
+            .collect()
+    };
+    assert_eq!(colours(&first).len(), 3);
+    assert_eq!(colours(&last), colours(&first));
+}
+
+/// The category of each point visual `name` of `page` draws (its selection regions), the app
+/// holding window `window` of its data, if any.
+fn points_drawn(page: &Value, name: &str, window: Option<Value>) -> Vec<f64> {
+    let o = RenderOptions {
+        hits: true,
+        read_further: std::collections::HashSet::from([name.to_string()]),
+        windows: window
+            .map(|w| HashMap::from([(name.to_string(), std::sync::Arc::new(w))]))
+            .unwrap_or_default(),
+        ..opts()
+    };
+    let img = render_page(
+        page,
+        0,
+        &HashMap::<String, Vec<u8>>::new(),
+        &FontBook::bundled_only(),
+        &o,
+    )
+    .unwrap();
+    img.hits
+        .iter()
+        .filter(|h| h.visual == name)
+        .filter_map(|h| match &h.action {
+            hits::HitAction::Send { action, .. } if action["action"] == "select" => {
+                action["point"].as_array()?.first()?["v"].as_f64()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_line_over_a_continuous_axis_draws_its_whole_range_from_its_reduced_points() {
+    // #35: a continuous axis is not scrolled. The snapshot's first 1,000 points of a 50,000-point
+    // series are drawn whole (400 before); the window of the whole series reduced for drawing
+    // (`data.categories.sampled`) is drawn whole: its last point, the spike in its middle, at
+    // most 3,500 points
+    let cols = json!([{"name": "N", "role": "Category", "kind": "column", "data_type": "int64"},
+                      {"name": "Total", "role": "Y", "kind": "measure"}]);
+    let rows: Vec<Value> = (0..50_000i64)
+        .map(|i| json!([i, if i == 31_337 { 1_000_000 } else { i % 100 }]))
+        .collect();
+    let keep = crate::continuous_keep(&data(cols.clone(), Value::Array(rows.clone()))).unwrap_or_default();
+    let kept: Vec<Value> = rows
+        .iter()
+        .zip(&keep)
+        .filter(|(_, k)| **k)
+        .map(|(r, _)| r.clone())
+        .collect();
+    assert!(
+        kept.len() > 1000 && kept.len() <= crate::MAX_POINTS,
+        "{}",
+        kept.len()
+    );
+    let mut snapshot = data(
+        cols.clone(),
+        Value::Array(rows.iter().take(1000).cloned().collect()),
+    );
+    snapshot["total_rows"] = json!(50_000);
+    snapshot["truncated"] = json!(true);
+    let page = snap(json!([vis("l", "lineChart", 10.0, 400.0, snapshot)]));
+    let first = points_drawn(&page, "l", None);
+    assert_eq!(first.len(), 1000);
+    let (view, _) = further_view(&page, "l", 0, None);
+    assert!(view.is_null(), "no scroll bar: {view}");
+    let mut w = data(cols, Value::Array(kept.clone()));
+    w["total_rows"] = json!(kept.len());
+    w["truncated"] = json!(false);
+    w["categories"] = json!({"all": kept.len(), "offset": 0, "lead": 0, "count": kept.len(),
+                             "sampled": 50_000});
+    let all = points_drawn(&page, "l", Some(w));
+    assert_eq!(all.len(), kept.len());
+    assert!(
+        all.contains(&0.0) && all.contains(&49_999.0),
+        "the axis spans every point"
+    );
+    assert!(all.contains(&31_337.0), "the spike is drawn");
+}
+
+#[test]
+fn a_hierarchy_slicers_top_level_items_scroll_past_1000_through_a_window() {
+    // #35: a slicer of Region and Kind under it lists its 3,000 top-level items; windows of them
+    // (`data.categories`, every row under each) take their place among all of them
+    let cols = json!([{"name": "Region", "role": "Values", "kind": "column", "data_type": "string"},
+                      {"name": "Kind", "role": "Values", "kind": "column", "data_type": "string"}]);
+    let (mut rows, mut cats) = (Vec::new(), Vec::new());
+    for i in 0..3000usize {
+        for s in ["x", "y"] {
+            rows.push(json!([format!("S{i:04}"), s]));
+            cats.push(i);
+        }
+    }
+    let page = |d: Value| snap(json!([vis("s", "slicer", 10.0, 300.0, d)]));
+    let snapshot = page(chart_window(&cols, &rows, &cats, None, 1000));
+    let w = |offset: usize| {
+        chart_window(
+            &cols,
+            &rows,
+            &cats,
+            Some((offset, 0, 1000, 3000, Value::Null, Value::Null)),
+            0,
+        )
+    };
+    let (view, text) = further_view(&snapshot, "s", 1500, Some(w(1000)));
+    assert_eq!(view["unit"], "items", "{view}");
+    assert_eq!(view["count"], 3000, "{view}");
+    assert_eq!(view["first"], 1500, "{view}");
+    assert!(text.contains(&"S1500".into()), "{text:?}");
+    assert!(!text.contains(&"S0000".into()), "{text:?}");
+    let (view, text) = further_view(&snapshot, "s", 1_000_000, Some(w(2000)));
+    let shown = view["shown"].as_u64().unwrap_or(0);
+    assert_eq!(view["first"], 3000 - shown, "{view}");
+    assert!(text.contains(&"S2999".into()), "{text:?}");
+}
+
+#[test]
+fn small_multiples_scroll_through_500_multiples_to_the_last() {
+    // #35: 500 multiples (2 categories each) in a grid of 2 rows of 3: the grid scrolls by rows
+    // of panels from the reader's multiple, its range every multiple, and the last is drawn at
+    // the end; through a window of multiples read past the snapshot's (`data.multiples`) too
+    let cols = json!([{"name": "Year", "role": "Rows", "kind": "column", "data_type": "string"},
+                      {"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"}]);
+    let rows = |from: usize, to: usize| -> Value {
+        Value::Array(
+            (from..to)
+                .flat_map(|i| {
+                    [
+                        json!([format!("M{i:03}"), "a", 10 + i]),
+                        json!([format!("M{i:03}"), "b", 3]),
+                    ]
+                })
+                .collect(),
+        )
+    };
+    let mut v = vis(
+        "s",
+        "clusteredColumnChart",
+        0.0,
+        600.0,
+        data(cols.clone(), rows(0, 500)),
+    );
+    v["height"] = json!(330);
+    v["format"] =
+        json!({"small_multiples": {"column": 0, "rows": 2, "columns": 3}, "legend": {"show": false}});
+    let page = snap(json!([v.clone()]));
+    let (view, text) = scrolled_view(&page, "s", None);
+    assert_eq!(view["unit"], "multiples", "{view}");
+    assert_eq!(view["count"], 500, "{view}");
+    assert_eq!(view["shown"], 6, "{view}");
+    assert_eq!(view["per"], 3, "{view}");
+    assert!(
+        text.contains(&"M000".into()) && !text.contains(&"M499".into()),
+        "{text:?}"
+    );
+    // a position inside a row starts the grid on that row
+    let (mid, text) = scrolled_view(&page, "s", Some(250));
+    assert_eq!(mid["first"], 249, "{mid}");
+    assert!(
+        text.contains(&"M249".into()) && !text.contains(&"M248".into()),
+        "{text:?}"
+    );
+    let (end, text) = scrolled_view(&page, "s", Some(10_000));
+    assert_eq!(end["first"], 495, "{end}");
+    assert!(text.contains(&"M499".into()), "{text:?}");
+    assert!(
+        end["thumb_at"].as_f64() > view["thumb_at"].as_f64(),
+        "{end} {view}"
+    );
+    // the snapshot gives the first 100 multiples; a window of multiples 480 to 499 draws the
+    // last at the end of the whole grid
+    v["data"] = data(cols.clone(), rows(0, 100));
+    v["data"]["truncated"] = json!(true);
+    let snapshot = snap(json!([v]));
+    let mut w = data(cols, rows(480, 500));
+    w["multiples"] = json!({"all": 500, "offset": 480, "count": 20});
+    let (view, text) = further_view(&snapshot, "s", 10_000, Some(w));
+    assert_eq!(view["count"], 500, "{view}");
+    assert_eq!(view["first"], 495, "{view}");
+    assert!(
+        text.contains(&"M499".into()) && text.contains(&"M498".into()),
+        "{text:?}"
+    );
+}

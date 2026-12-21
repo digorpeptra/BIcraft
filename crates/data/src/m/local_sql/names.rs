@@ -806,6 +806,28 @@ fn print(e: &Expr, out: &mut String) -> Result<(), String> {
             out.push(')');
         }
         Expr::Subquery(_) | Expr::InQuery { .. } | Expr::Exists(_) => return Err("a subquery".into()),
+        // `INTERVAL n unit` as the function DuckDB makes of it; `INTERVAL 'text'` as a cast
+        Expr::Interval { amount, unit: None } => {
+            out.push_str("CAST(");
+            print(amount, out)?;
+            out.push_str(" AS INTERVAL)");
+        }
+        Expr::Interval {
+            amount,
+            unit: Some(u),
+        } => {
+            let (f, ty) = u.duck_function();
+            out.push_str(f);
+            if ty == "DOUBLE" {
+                out.push_str("(CAST(");
+                print(amount, out)?;
+                out.push_str(" AS DOUBLE))");
+            } else {
+                out.push_str("(CAST(trunc(CAST(");
+                print(amount, out)?;
+                out.push_str(&format!(" AS DOUBLE)) AS {ty}))"));
+            }
+        }
     }
     Ok(())
 }

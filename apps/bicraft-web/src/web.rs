@@ -859,6 +859,31 @@ impl Browser {
     /// An engine command on the workspace's session through its MCP endpoint (`run_command`), with
     /// the browser's own credentials (the auth proxy's); `bicraft-cli view` has none.
     async fn command(self: Rc<Self>, tag: u64, id: String, params: Value) {
+        // a read under this tab's own view (a window of a visual's rows, See records): through
+        // the view, under the reader's own slicers and selections, not the session's (#35); it
+        // changes nothing, so nothing is fetched again
+        let token = self.cfg.borrow().interact_token.clone();
+        if !self.doc
+            && self.workspace().is_some()
+            && let Some(token) = token
+            && let Some((action, key)) = bicraft_ui::remote::view_read(&id, &params)
+        {
+            let route = Route::Interact;
+            let body = action.to_string();
+            let result = match fetch(
+                &self.url(&route),
+                Some((&token, &body)),
+                bicraft_ui::remote::MAX_ANSWER_BYTES,
+            )
+            .await
+            {
+                Ok((status, bytes)) => protocol::read_interaction(status, &bytes)
+                    .map(|r| r.get(key).cloned().unwrap_or(Value::Null)),
+                Err(e) => Err(protocol::wording(&e)),
+            };
+            self.link.send(Update::Ran { tag, result });
+            return;
+        }
         let result = match self.workspace() {
             None => Err(
                 "this page runs no commands (bicraft-cli view): use the desktop app, the CLI or bicraft-cli serve"

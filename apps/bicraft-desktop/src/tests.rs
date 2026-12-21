@@ -604,6 +604,21 @@ fn decode_base64(s: &str) -> Vec<u8> {
     out
 }
 
+/// wgpu finds an adapter and draws a frame: `cargo xtask heavy` runs this test alone first and
+/// skips the screenshot tests when it fails (docs/ci.md, "The nightly path").
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn gpu_adapter_probe() {
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(64.0, 64.0))
+        .wgpu()
+        .build_ui(|ui| {
+            ui.label("probe");
+        });
+    let img = h.render().unwrap();
+    assert!(img.width() > 0 && img.height() > 0);
+}
+
 #[cfg(feature = "gpu-tests")]
 mod analyze_shots;
 #[cfg(feature = "gpu-tests")]

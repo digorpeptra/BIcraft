@@ -512,8 +512,9 @@ fn with_hidden() -> Session {
 }
 
 /// Unhide all and Properties in the Model view (G166): the diagram's table menu unhides its
-/// hidden column and measure (one `column.set` and one `measure.set`), and the explorer's
-/// table menu has it too; Properties selects the object alone, its Properties pane on it.
+/// hidden column and measure in one `model.set_properties` (one undo step, G190), and the
+/// explorer's table menu has it too; Properties selects the object alone, its Properties pane on
+/// it.
 #[test]
 fn the_model_views_menus_unhide_all_and_show_the_properties() {
     let mut h = app_with("en-US", with_hidden);
@@ -538,12 +539,11 @@ fn the_model_views_menus_unhide_all_and_show_the_properties() {
     }
     assert!(shown(&h), "Region and Total are shown");
     assert_eq!(
-        last_sent(&h, "column.set"),
-        Some(json!({"table": "Sales", "name": "Region", "hidden": false}))
-    );
-    assert_eq!(
-        last_sent(&h, "measure.set"),
-        Some(json!({"table": "Sales", "name": "Total", "hidden": false}))
+        last_sent(&h, "model.set_properties"),
+        Some(json!({
+            "objects": [{"table": "Sales", "column": "Region"}, {"table": "Sales", "measure": "Total"}],
+            "props": {"hidden": false}
+        }))
     );
     // the explorer's Product row: Properties selects it alone
     h.state_mut().model_view.select(Some(Sel::Table("Sales".into())));

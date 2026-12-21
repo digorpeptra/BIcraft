@@ -41,7 +41,7 @@ const MEASURE_KEYS: &[&str] = &["format_string_definition", "data_category"];
 const DATA_CATEGORY: &str = "dataCategory";
 const COLUMN_KEYS: &[&str] = &["sort_by_column", "is_available_in_mdx", "is_key", "data_category"];
 /// TMSL property of a measure's dynamic format string.
-const FORMAT_STRING_DEFINITION: &str = "formatStringDefinition";
+pub(crate) const FORMAT_STRING_DEFINITION: &str = "formatStringDefinition";
 const AVAILABLE_IN_MDX: &str = "isAvailableInMdx";
 const AVAILABLE_IN_MDX_LEGACY: &str = "isAvailableInMDX";
 /// Most rows read for the data checks of `sort_by_column` and `is_key`.
@@ -584,7 +584,7 @@ fn values(s: &Session, table: &str, column: &str) -> Result<Vec<CellValue>, Stri
 }
 
 /// Values of `column` that have more than one value of `sort_by` (at most [`MAX_LISTED`]).
-fn sort_conflicts(a: &[CellValue], b: &[CellValue]) -> Vec<String> {
+pub(crate) fn sort_conflicts(a: &[CellValue], b: &[CellValue]) -> Vec<String> {
     let mut seen: std::collections::HashMap<String, (usize, &CellValue)> = std::collections::HashMap::new();
     let mut out: Vec<String> = Vec::new();
     let mut reported: std::collections::HashSet<String> = std::collections::HashSet::new();

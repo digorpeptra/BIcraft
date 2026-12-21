@@ -1,9 +1,10 @@
-//! `model.set_properties`: the Properties pane's edit of one or several selected tables, columns
-//! and measures (docs/gaps.md G61). The same properties are set on every object, as one command
-//! and so one undo step: description, display folder, is hidden, format, data category,
-//! summarize by, sort by column, synonyms and a table's storage mode. Each object's change goes
-//! through its own setter (`table.set`, `column.set`, `measure.set`, `table.set_storage_mode`),
-//! so every refusal of those applies; synonyms are written by [`crate::synonyms`]. The first
+//! `model.set_properties`: the Properties pane's edit of one or several selected tables, columns,
+//! measures and hierarchies (docs/gaps.md G61; the Data pane's Unhide all, G190). The same
+//! properties are set on every object, as one command and so one undo step: description,
+//! display folder, is hidden, format, data category, summarize by, sort by column, synonyms and a
+//! table's storage mode. Each object's change goes through its own setter (`table.set`,
+//! `column.set`, `measure.set`, `hierarchy.set`, `table.set_storage_mode`), so every refusal of
+//! those applies; synonyms are written by [`crate::synonyms`]. The first
 //! refusal puts the session back as it was: nothing is changed.
 
 use serde_json::{Map, Value, json};
@@ -19,10 +20,16 @@ const MAX_OBJECTS: usize = 10_000;
 
 /// The properties, with the kinds of object each applies to.
 const PROPS: &[(&str, &[Kind])] = &[
-    ("description", &[Kind::Table, Kind::Column, Kind::Measure]),
-    ("hidden", &[Kind::Table, Kind::Column, Kind::Measure]),
+    (
+        "description",
+        &[Kind::Table, Kind::Column, Kind::Measure, Kind::Hierarchy],
+    ),
+    (
+        "hidden",
+        &[Kind::Table, Kind::Column, Kind::Measure, Kind::Hierarchy],
+    ),
     ("synonyms", &[Kind::Table, Kind::Column, Kind::Measure]),
-    ("display_folder", &[Kind::Column, Kind::Measure]),
+    ("display_folder", &[Kind::Column, Kind::Measure, Kind::Hierarchy]),
     ("format_string", &[Kind::Column, Kind::Measure]),
     ("data_category", &[Kind::Column]),
     ("summarize_by", &[Kind::Column]),
@@ -35,6 +42,7 @@ enum Kind {
     Table,
     Column,
     Measure,
+    Hierarchy,
 }
 
 impl Kind {
@@ -43,11 +51,12 @@ impl Kind {
             Kind::Table => "table",
             Kind::Column => "column",
             Kind::Measure => "measure",
+            Kind::Hierarchy => "hierarchy",
         }
     }
 }
 
-/// One object of `objects`: its kind, its table, its column or measure (as written).
+/// One object of `objects`: its kind, its table, its column, measure or hierarchy (as written).
 #[derive(Debug, Clone)]
 struct Obj {
     kind: Kind,
@@ -75,10 +84,10 @@ impl Obj {
 }
 
 fn parse_object(v: &Value) -> Result<Obj, String> {
-    let o = v
-        .as_object()
-        .ok_or("each of `objects` must be {table}, {table, column} or {table, measure}")?;
-    allow(v, &["table", "column", "measure"]).map_err(|e| format!("objects: {e}"))?;
+    let o = v.as_object().ok_or(
+        "each of `objects` must be {table}, {table, column}, {table, measure} or {table, hierarchy}",
+    )?;
+    allow(v, &["table", "column", "measure", "hierarchy"]).map_err(|e| format!("objects: {e}"))?;
     let text = |k: &str| -> Result<Option<String>, String> {
         match o.get(k) {
             None => Ok(None),
@@ -87,23 +96,28 @@ fn parse_object(v: &Value) -> Result<Obj, String> {
         }
     };
     let table = text("table")?.ok_or("objects: each object needs `table`")?;
-    match (text("column")?, text("measure")?) {
-        (Some(_), Some(_)) => Err("objects: an object has `column` or `measure`, not both".into()),
-        (Some(c), None) => Ok(Obj {
+    match (text("column")?, text("measure")?, text("hierarchy")?) {
+        (Some(c), None, None) => Ok(Obj {
             kind: Kind::Column,
             table,
             name: Some(c),
         }),
-        (None, Some(m)) => Ok(Obj {
+        (None, Some(m), None) => Ok(Obj {
             kind: Kind::Measure,
             table,
             name: Some(m),
         }),
-        (None, None) => Ok(Obj {
+        (None, None, Some(h)) => Ok(Obj {
+            kind: Kind::Hierarchy,
+            table,
+            name: Some(h),
+        }),
+        (None, None, None) => Ok(Obj {
             kind: Kind::Table,
             table,
             name: None,
         }),
+        _ => Err("objects: an object has one of `column`, `measure` and `hierarchy`".into()),
     }
 }
 
@@ -142,6 +156,17 @@ fn objects(s: &Session, p: &Value) -> Result<Vec<Obj>, String> {
                     .find(|x| x.name.eq_ignore_ascii_case(n))
                     .map(|x| x.name.clone())
                     .ok_or_else(|| format!("no measure `{n}` in table `{}`", t.name))?,
+            ),
+            (Kind::Hierarchy, Some(n)) => Some(
+                t.extra
+                    .get("hierarchies")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|h| h.get("name").and_then(Value::as_str))
+                    .find(|x| x.eq_ignore_ascii_case(n))
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("no hierarchy `{n}` in table `{}`", t.name))?,
             ),
             _ => None,
         };
@@ -265,6 +290,15 @@ fn set_all(
                     Some(crate::model_props::measure_set(s, &Value::Object(own)))
                 }
             }
+            (Kind::Hierarchy, Some(n)) => {
+                if own.is_empty() {
+                    None
+                } else {
+                    own.insert("table".into(), json!(o.table));
+                    own.insert("name".into(), json!(n));
+                    Some(crate::hierarchy_set::hierarchy_set(s, &Value::Object(own)))
+                }
+            }
             _ => None,
         };
         if let Some(r) = r {
@@ -292,6 +326,7 @@ fn set_all(
         .map(|o| match (o.kind, &o.name) {
             (Kind::Column, Some(n)) => json!({"table": o.table, "column": n}),
             (Kind::Measure, Some(n)) => json!({"table": o.table, "measure": n}),
+            (Kind::Hierarchy, Some(n)) => json!({"table": o.table, "hierarchy": n}),
             _ => json!({"table": o.table}),
         })
         .collect();

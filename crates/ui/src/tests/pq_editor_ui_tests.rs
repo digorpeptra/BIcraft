@@ -1659,7 +1659,8 @@ fn the_menus_extract_previous_convert_to_parameter_and_create_function() {
     idle(&mut h);
     let q = editor(&h).queries[3].clone();
     assert_eq!((q.parameter, q.draft.as_str()), (false, "\"\""));
-    // Create function on Cities: a function query of no parameter, not loaded
+    // Create function on Cities: a function query of no parameter, not loaded, tied to Cities,
+    // and a group named after it holding both, as Desktop makes it
     h.get_by_label("Cities").click_secondary();
     steps(&mut h, 3);
     click_lowest(&mut h, "Create function");
@@ -1668,8 +1669,33 @@ fn the_menus_extract_previous_convert_to_parameter_and_create_function() {
     let f = e.queries.last().expect("the function");
     assert_eq!(f.name, "Query3");
     assert!(!f.load);
-    assert!(f.draft.starts_with("() => #table("), "{}", f.draft);
+    assert!(
+        f.draft.starts_with("let\n    Source = () => #table("),
+        "{}",
+        f.draft
+    );
+    assert_eq!(f.function_of.as_deref(), Some("Cities"));
+    assert_eq!(f.group.as_deref(), Some("Query3"));
+    let cities = e.queries.iter().find(|q| q.name == "Cities").unwrap();
+    assert_eq!(cities.group.as_deref(), Some("Query3"));
     assert_eq!(e.selected, Some(e.queries.len() - 1));
+    // Close & Apply ties the function to its sample and moves both to the group
+    let call = crate::pq_editor::apply_call(h.state()).expect("a call");
+    let fq = call.params["queries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["name"] == "Query3")
+        .unwrap();
+    assert_eq!(fq["function_of"], "Cities");
+    assert!(
+        call.params["moves"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name": "Cities", "group": "Query3"})),
+        "{}",
+        call.params
+    );
 }
 
 /// The queries list's menu (G166): Move up and Move down among a group's queries, greyed at its

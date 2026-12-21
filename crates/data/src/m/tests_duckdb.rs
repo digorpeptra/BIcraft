@@ -245,9 +245,59 @@ fn duckdb_nested_and_other_types_load_as_m_lists_records_durations_and_text() {
         &format!("{e}{{0}}[s]"),
         "[x = {1, null}, y = [z = \"deep\"]]",
     );
+    eq(&opts, &format!("{e}[bits]"), "{{\"101\"}, null, {}}");
+}
+
+#[test]
+fn duckdb_time_ns_time_tz_bit_and_bignum_load_as_m_times_text_and_numbers() {
+    let (dir, opts, path) = setup("mq-duckdb-moretypes", "moretypes");
+    std::fs::write(
+        dir.join("moretypes.duckdb.wal"),
+        gunzip("moretypes.duckdb.wal.gz"),
+    )
+    .unwrap();
+    let item = |name: &str| {
+        format!(
+            "Odbc.DataSource({}){{[Schema = \"main\", Item = \"{name}\"]}}[Data]",
+            conn(&path)
+        )
+    };
+    let t = item("m");
     eq(
         &opts,
-        &format!("Text.Contains((try {e}{{0}}[bits])[Error][Message], \"BIT[]\")"),
+        &format!("Table.Schema({t})[TypeName]"),
+        "{\"Int32.Type\", \"Time.Type\", \"Time.Type\", \"Text.Type\", \"Number.Type\", \
+         \"List.Type\", \"Record.Type\"}",
+    );
+    eq(&opts, &format!("Table.RowCount({t})"), "2104");
+    // row 1 as DuckDB answers it (moretypes.csv): times to the millisecond, a TIME WITH TIME ZONE
+    // as written (its offset, -01:03:07, dropped), BIT as its bits, BIGNUM as a number
+    eq(
+        &opts,
+        &format!("{t}{{1}}"),
+        "[k = 1, tn = #time(1, 7, 13.123), tz = #time(5, 11, 17.004), b = \"110\", n = 21, \
+         lb = {\"1\"}, s = [t = #time(1, 7, 13.123), z = #time(5, 11, 17.004), n = 21]]",
+    );
+    // past 128 bits a BIGNUM is the nearest double; past a double's range, an error cell
+    eq(&opts, &format!("{t}{{69}}[n]"), "7.1e70");
+    eq(&opts, &format!("{t}{{2100}}[n]"), "0");
+    eq(&opts, &format!("{t}{{2100}}[s][n]"), "-1");
+    eq(&opts, &format!("(try {t}{{2101}}[n])[HasError]"), "true");
+    eq(&opts, &format!("{t}{{2101}}[tn]"), "#time(23, 59, 59.999)");
+    eq(&opts, &format!("{t}{{2101}}[b]"), "\"0101010101010101\"");
+    // 24:00:00, which DuckDB allows, is past M's times
+    eq(&opts, &format!("(try {t}{{2102}}[tn])[HasError]"), "true");
+    // a GEOMETRY column's cells are errors naming it; a VARIANT column's table is refused
+    let g = item("geo");
+    eq(&opts, &format!("List.Sum({g}[k])"), "45");
+    eq(
+        &opts,
+        &format!("Text.Contains((try {g}{{1}}[g])[Error][Message], \"GEOMETRY\")"),
+        "true",
+    );
+    eq(
+        &opts,
+        &format!("(try Table.RowCount({}))[HasError]", item("var")),
         "true",
     );
 }

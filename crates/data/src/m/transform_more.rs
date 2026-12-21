@@ -452,7 +452,7 @@ impl ColumnOp {
     }
 
     /// The M applied to value `x` (`_` in place, `[Column]` in a new column).
-    fn apply(&self, x: &str) -> String {
+    pub(crate) fn apply(&self, x: &str) -> String {
         let call = |f: &str| format!("{f}({x})");
         match self {
             ColumnOp::Lower => call("Text.Lower"),
@@ -552,7 +552,7 @@ impl ColumnOp {
     }
 
     /// The type of the values it gives.
-    fn ty(&self) -> &'static str {
+    pub(crate) fn ty(&self) -> &'static str {
         match self {
             ColumnOp::Lower
             | ColumnOp::Upper

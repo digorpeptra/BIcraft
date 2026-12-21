@@ -129,6 +129,7 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("file.diff", "a", PathKind::Clearable),
     ("file.diff", "b", PathKind::Clearable),
     ("file.textconv", "file", PathKind::One),
+    ("rdl.outline", "path", PathKind::One),
     ("objects.import", "source", PathKind::Delegated),
     ("dax.evaluate", "cache_abf", PathKind::Clearable),
     ("model.refresh", "data_root", PathKind::Clearable),

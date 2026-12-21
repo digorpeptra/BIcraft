@@ -1,0 +1,231 @@
+{
+ "name": "BicraftRelatedActive",
+ "compatibilityLevel": 1567,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Reg",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "RK",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[RK]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "RName",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[RName]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Reg",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"RK\", INTEGER, \"RName\", STRING, {{1, \"North\"}, {2, \"South\"}, {3, \"East\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Dim",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "K",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[K]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Name",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Name]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "RK",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[RK]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "RK2",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[RK2]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Dim",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"K\", INTEGER, \"Name\", STRING, \"RK\", INTEGER, \"RK2\", INTEGER, {{1, \"Alpha\", 1, 2}, {2, \"Beta\", 2, 3}, {3, \"Gamma\", 3, 1}, {4, \"Delta\", 1, 3}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Sales",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "ID",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[ID]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "A",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[A]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "B",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[B]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Amt",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Amt]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Sales",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"ID\", INTEGER, \"A\", INTEGER, \"B\", INTEGER, \"Amt\", INTEGER, {{1, 1, 2, 10}, {2, 1, 3, 20}, {3, 2, 4, 30}, {4, 3, 1, 40}, {5, 4, 4, 50}, {6, 2, 9, 60}, {7, 5, 1, 70}})"
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Total",
+      "expression": "SUM(Sales[Amt])"
+     },
+     {
+      "name": "TotalB",
+      "expression": "CALCULATE(SUM(Sales[Amt]), USERELATIONSHIP(Sales[B], Dim[K]))"
+     },
+     {
+      "name": "WeightedB",
+      "expression": "CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), USERELATIONSHIP(Sales[B], Dim[K]))"
+     },
+     {
+      "name": "Weighted",
+      "expression": "SUMX(Sales, Sales[Amt] * RELATED(Dim[K]))"
+     },
+     {
+      "name": "RegionB",
+      "expression": "CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Reg[RK])), USERELATIONSHIP(Sales[B], Dim[K]))"
+     }
+    ]
+   },
+   {
+    "name": "Ship",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "ID",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[ID]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "K",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[K]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Q",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Q]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Ship",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"ID\", INTEGER, \"K\", INTEGER, \"Q\", INTEGER, {{1, 1, 5}, {2, 2, 6}, {3, 4, 7}})"
+      }
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "Sales_A",
+    "fromTable": "Sales",
+    "fromColumn": "A",
+    "toTable": "Dim",
+    "toColumn": "K"
+   },
+   {
+    "name": "Sales_B",
+    "fromTable": "Sales",
+    "fromColumn": "B",
+    "toTable": "Dim",
+    "toColumn": "K",
+    "isActive": false
+   },
+   {
+    "name": "Dim_RK",
+    "fromTable": "Dim",
+    "fromColumn": "RK",
+    "toTable": "Reg",
+    "toColumn": "RK"
+   },
+   {
+    "name": "Dim_RK2",
+    "fromTable": "Dim",
+    "fromColumn": "RK2",
+    "toTable": "Reg",
+    "toColumn": "RK",
+    "isActive": false
+   },
+   {
+    "name": "Ship_K",
+    "fromTable": "Ship",
+    "fromColumn": "K",
+    "toTable": "Dim",
+    "toColumn": "K",
+    "isActive": false
+   }
+  ]
+ }
+}

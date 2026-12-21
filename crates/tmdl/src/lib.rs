@@ -74,6 +74,13 @@ pub enum Error {
 
 /// Reads a TMDL `definition/` folder: every `*.tmdl` file below it, in sorted path order.
 pub fn read_folder(definition_dir: &Path) -> Result<SemanticModel, Error> {
+    read_documents(&read_folder_documents(definition_dir)?)
+}
+
+/// The `*.tmdl` files below a `definition/` folder as `(relative path with '/' separators, text)`
+/// pairs in sorted path order, under the same limits as [`read_folder`]: what [`read_documents`]
+/// reads, for a caller that replaces some texts first (an editor's unsaved buffers).
+pub fn read_folder_documents(definition_dir: &Path) -> Result<Vec<(String, String)>, Error> {
     let mut files = Vec::new();
     collect_files(definition_dir, definition_dir, 0, &mut files)?;
     files.sort();
@@ -88,10 +95,9 @@ pub fn read_folder(definition_dir: &Path) -> Result<SemanticModel, Error> {
             return Err(Error::TooMuch(definition_dir.to_path_buf()));
         }
     }
-    let docs = par::parallel_map(&files, |(relative, path, len)| read_text(relative, path, *len))
+    par::parallel_map(&files, |(relative, path, len)| read_text(relative, path, *len))
         .into_iter()
-        .collect::<Result<Vec<_>, _>>()?;
-    read_documents(&docs)
+        .collect()
 }
 
 /// One `.tmdl` file as text: one open, at most [`MAX_FILE_BYTES`] read (the file may have grown

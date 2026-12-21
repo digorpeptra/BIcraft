@@ -23,6 +23,7 @@ the public tests need neither Windows nor the engine.
 | `crates/engine/tests/dax_leftovers/` | The engine's results for the 2026-11-25 evaluator cases: calendars, `ADDMISSINGITEMS` subtotals, `TOPNSKIP`, `FORMAT` letters (G30; see *Leftovers and calendars* below) |
 | `crates/engine/tests/dax_rls/` | The engine's results under row-level security roles (G65; see *Row-level security* below) |
 | `crates/engine/tests/visual_calculations/` | The engine's results for visual calculations (G71; see *Visual calculations* below) |
+| `crates/engine/tests/dax_related_active/` | The engine's results for `RELATED`, `RELATEDTABLE` and table filters under the relationships `USERELATIONSHIP` and `CROSSFILTER` change (G204; see *Relationships a CALCULATE changes* below) |
 
 `cargo test -p bicraft-dax --test oracle -- --nocapture` prints the figures and the
 disagreements. With `BICRAFT_ORACLE_REPORT=<file>` it also writes them as a Markdown table (the one
@@ -614,6 +615,23 @@ probes of role combinations on `rls_sr.bim` with three roles of ours added (the 
 twice, a `none` role) are checked by `rls_several_roles_keep_a_blank_row_only_for_a_blank_key`
 with the engine's values. What the recording changed is in
 [view-snapshot.md](view-snapshot.md) ("View as").
+
+## Relationships a CALCULATE changes: `tests/dax_related_active` (G204, 2026-12-20)
+
+| File | What it is |
+|---|---|
+| `crates/engine/tests/dax_related_active/model.bim` | Synthetic model, ours: `Sales` related to `Dim` on two keys (one inactive), `Dim` to `Reg` on two keys (one inactive), `Ship` related to `Dim` by an inactive relationship only, and five measures |
+| `crates/engine/tests/dax_related_active/expected.json` | 161 queries, ours, and the engine's columns and rows, or `error` (Power BI Desktop 2.161.851.0, locale 1033): `RELATED` and `RELATEDTABLE` under `USERELATIONSHIP` in iterators, `FILTER`, `SUMMARIZECOLUMNS`, calculated columns (`DEFINE COLUMN`) and nested `CALCULATE`s, `CROSSFILTER` both ways and `NONE`, snowflakes with one or both steps activated, table filters and context transitions under another relationship, and the refused forms |
+| `crates/engine/tests/dax_related_active/SOURCE.txt` | How the model and the answers were made |
+| `related_active_oracle_matches_the_engine` in `crates/engine/tests/model/dax_query_tests.rs` | Opens the model with `file.open`, runs each query with `dax.evaluate` and compares as above (runs on Linux) |
+
+Result on 2026-12-20: before the recording changed BIcraft, **87 / 161 agreed**: `RELATED` and
+the iterators' fast paths read the model's active relationships, table filters and context
+transitions did not keep the rows they were made with, `CROSSFILTER(…, NONE)` did not cancel an
+outer `USERELATIONSHIP`, the refused combinations of relationship arguments were evaluated, and
+a snowflake's blank row did not reach the next table. Then **160 / 161 agreed**, 1 known
+difference (`rd-related-in-var-in-calc`: a variable holding a whole number was typed as a decimal
+number, G205); since 2026-12-21, when a variable got its expression's type, **161 / 161 agree**. The rules are in [formats/dax-functions.md](formats/dax-functions.md#related-relatedtable-and-the-relationships-a-calculate-changes-g204).
 
 ## Visual calculations: `tests/visual_calculations` (G71, 2026-12-02, 2026-12-10 and 2026-12-13)
 

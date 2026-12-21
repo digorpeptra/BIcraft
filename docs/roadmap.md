@@ -36,7 +36,8 @@ Every core workflow passes or passes in part; none is blocked.
    real servers (G68, G69), DirectQuery compared (G10), the reader's drill states observed (G51).
    Lots 1–5 below.
 2. **Results before looks**: options that change results applied (G106), the Power Query
-   editor's M opened in Desktop (G67), refresh scope (G130).
+   editor's M as Desktop's dialogs write it (G67; its M opened in Desktop 2026-12-18, every step
+   gear read back 2026-12-19), refresh scope (G130).
 3. **More connectors by weight** (G21): the databases and open formats people use most, each run
    only when allowed.
 
@@ -53,7 +54,7 @@ proposal for the maintainers, who decide what a release holds. Ranked:
 | 4 | DirectQuery compared with Desktop; more visual shapes grouped at the source | G10 (P1) | 3–10 | DAX and M engine; Data sources | a Desktop session |
 | 5 | Reader states observed in Desktop: summarized and cross-report drillthrough (drill mode, header icons, matrix expansion and saved drill state done 2026-12-17); highlights compared | G51 (P1), G29 | 15–45 | Features (viewer) | a Desktop session |
 | 6 | Options that change results: relationships on load, import from sources and update on refresh applied, a PBIX's place observed (auto date/time, privacy levels and autodetect after load are) | G106 | 3–10 | DAX and M engine; File formats | |
-| 7 | Power Query interoperability: the generated M and the group order opened in Desktop's editor; schema-only, data-only and per-query refresh | G67, G130 | 20–60 | Data sources; File formats | a Desktop session |
+| 7 | Power Query interoperability: the generated M and the group order opened in Desktop's editor (2026-12-18), every step gear read back (2026-12-19); a PBIX's refresh flag and schema only on an untyped column | G67, G130 | 20–60 | Data sources; File formats | a Desktop session |
 | 8 | More connectors by weight: MySQL, Oracle, ODBC, Parquet and PDF files first | G21 | 30–60 | Data sources and refresh | test servers |
 | 9 | DAX leftovers: visual calculations compared with Desktop's drawing, several roles' blank rows | G71, G65 | 20–55 | DAX and M engine | |
 | 10 | Model and page authoring left: field parameter and group forms Desktop writes, page duplicate compared | G64, G75, G129 | 10–40 | Features | a Desktop session |

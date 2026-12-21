@@ -1,13 +1,31 @@
-//! A table's rows past those the snapshot gives (#35). The snapshot carries a visual's first
-//! rows (1,000); a table whose result has more scrolls through all of them: its scroll bar spans
-//! the whole result (`data.total_rows`), and when the reader scrolls past the rows the app
-//! holds, the app reads the rows around the scroll position from the engine (`visual.rows`, a
-//! window of [`WINDOW`] rows from a little above the first row in view), which the renderer
-//! draws instead of the snapshot's (`bicraft_render::RenderOptions::windows`); the rows not
-//! there yet are blank until they come. The app keeps one window per table of the page shown,
+//! A visual's rows past those the snapshot gives (#35). The snapshot carries a visual's first
+//! rows (1,000); a table, a multi-row card or a one-field list or tile slicer whose result has
+//! more scrolls through all of them: its scroll bar spans the whole result (`data.total_rows`),
+//! and when the reader scrolls past the rows the app holds, the app reads the rows around the
+//! scroll position from the engine (`visual.rows`, a window of [`WINDOW`] rows from a little
+//! above the first row in view), which the renderer draws instead of the snapshot's
+//! (`bicraft_render::RenderOptions::windows`); the rows not there yet are blank until they come.
+//! A matrix with row fields whose result has more rows than the snapshot gives reads its body
+//! rows (members, subtotal rows, leaves) in windows from its first one, so its scroll range
+//! counts every body row (`data.body`). The app keeps one window per visual of the page shown,
 //! so the rows it holds stay bounded however far the reader scrolls; a window is dropped when
 //! the visual's data in the snapshot changes (a filter, a sort, an edit) or its page is left.
-//! The table's total row is the whole result's (the engine evaluates it in every window).
+//! A column, bar, combo, line or area chart, or a waterfall with a breakdown, whose result has
+//! more rows than the snapshot gives reads its categories in windows from its first one too
+//! (every series of each category, a waterfall's steps), so its category scroll bar spans every
+//! category (`data.categories`); over a continuous axis its one window is its whole range, its
+//! points reduced for drawing (`data.categories.sampled`), read at once. A chart split into
+//! small multiples reads its multiples in windows instead (`data.multiples`, every row of each
+//! panel), so its grid scrolls through every multiple; an axis expanded several levels reads
+//! windows of its categories at every level. A chart whose categories the engine cannot window
+//! (a waterfall expanded several levels) keeps the snapshot's, and the status bar says why. A
+//! hierarchy slicer (a slicer of several fields) reads its top-level items in windows from its
+//! first one the same way, each with the rows of the levels under it.
+//! A table's total row and a matrix's subtotals and grand total are the whole result's (the
+//! engine evaluates them in every window). A dropdown slicer whose list is open reads its values
+//! past the snapshot's as a list slicer does (its list's first row in view is its scroll
+//! position), and a search typed in that list reads the windows of the values that match it,
+//! among all of them ([`search_of`]).
 //! Role: load row visual (ui)
 
 use std::collections::{HashMap, HashSet};
@@ -23,52 +41,53 @@ use crate::app::Then;
 /// The command that reads a window of a visual's rows.
 pub const COMMAND: &str = "visual.rows";
 /// Rows one window holds (the engine's cap, the snapshot's rows of a visual).
-pub const WINDOW: usize = 1_000;
-/// Rows read above the first row in view, so a scroll back up stays within the window.
-const ABOVE: usize = 200;
-/// Most rows a table shows at once (`grid_table`'s cap), the rows a window must hold from the
-/// first one in view.
-const IN_VIEW: usize = 201;
+pub use bicraft_render::further::WINDOW;
 
-/// A window of a table's rows: where it starts in the whole result, its `data` as `visual.rows`
-/// gives it, and the visual's snapshot data it was read for ([`stamp`]).
+/// A window of a visual's rows: where it starts in the whole result, its rows (a matrix's body
+/// rows), its `data` as `visual.rows` gives it, the visual's snapshot data it was read for
+/// ([`stamp`]) and the search its rows match (empty: every row).
 #[derive(Debug, Clone)]
 struct Held {
     offset: usize,
     rows: usize,
+    /// The offset asked for: a window that cannot hold the rows in view (a row cap) is not
+    /// asked for again from the same offset.
+    asked: usize,
     data: Arc<Value>,
     stamp: u64,
+    search: String,
 }
 
-/// What an answer of `visual.rows` is for ([`Then::Rows`]): the visual, the window's offset and
-/// the visual's snapshot data it was asked for.
+/// What an answer of `visual.rows` is for ([`Then::Rows`]): the visual, the window's offset, the
+/// visual's snapshot data and the search it was asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
     pub visual: String,
     pub offset: usize,
     pub stamp: u64,
+    pub search: String,
 }
 
-/// The rows read past the snapshot's, per table of the page shown (the app's view state).
+/// The rows read past the snapshot's, per visual of the page shown (the app's view state).
 #[derive(Debug, Default)]
 pub struct Rows {
     /// The page these windows are of.
     page: usize,
-    /// The snapshot (its `seq`) and page whose tables [`Rows::tables`] lists, the page's name
-    /// and its tables with rows past the snapshot's: read once per snapshot.
+    /// The snapshot (its `seq`) and page whose visuals [`Rows::tables`] lists, the page's name
+    /// and its visuals with rows past the snapshot's: read once per snapshot.
     seen: Option<(u64, usize)>,
     page_name: String,
     tables: Vec<Table>,
     held: HashMap<String, Held>,
     /// The window asked for, per visual: one request in flight per visual.
     pending: HashMap<String, Step>,
-    /// The visuals whose rows past the snapshot's could not be read (why): not asked again until
-    /// their data changes.
-    refused: HashMap<String, (u64, String)>,
+    /// The visuals whose rows past the snapshot's could not be read (their data's stamp, the
+    /// search asked, why): not asked again until their data or the search changes.
+    refused: HashMap<String, (u64, String, String)>,
 }
 
-/// The renderer's view of the rows read further: the tables whose scroll range spans their whole
-/// result, their windows, and a key of both for the page cache.
+/// The renderer's view of the rows read further: the visuals whose scroll range spans their
+/// whole result, their windows, and a key of both for the page cache.
 #[derive(Debug, Clone, Default)]
 pub struct Further {
     pub visuals: HashSet<String>,
@@ -77,7 +96,7 @@ pub struct Further {
 }
 
 impl Rows {
-    /// Rows held in windows, every table together.
+    /// Rows held in windows, every visual together.
     pub fn held_rows(&self) -> usize {
         self.held.values().map(|h| h.rows).sum()
     }
@@ -89,16 +108,48 @@ impl Rows {
 
     /// The visuals whose rows could not be read further, with why.
     pub fn refused(&self, visual: &str) -> Option<&str> {
-        self.refused.get(visual).map(|(_, why)| why.as_str())
+        self.refused.get(visual).map(|(_, _, why)| why.as_str())
+    }
+
+    /// Why visual `visual`'s rows that match `search` (empty: every row) could not be read.
+    pub fn refused_for(&self, visual: &str, search: &str) -> Option<&str> {
+        self.refused
+            .get(visual)
+            .filter(|(_, s, _)| s == search)
+            .map(|(_, _, why)| why.as_str())
+    }
+
+    /// The search the window held for visual `visual` matches (empty: every row), if it has one.
+    pub fn held_search(&self, visual: &str) -> Option<&str> {
+        self.held.get(visual).map(|h| h.search.as_str())
+    }
+
+    /// Whether visual `visual` of the page shown has rows past those the snapshot gives.
+    pub fn reads_further(&self, visual: &str) -> bool {
+        self.tables.iter().any(|t| t.name == visual)
     }
 }
 
-/// A table of the page that has rows past those the snapshot gives: its name, its rows in the
-/// snapshot and its data's stamp.
+/// The search typed in the open list of dropdown slicer `visual` (empty: none): the windows of
+/// that slicer hold the values that match it.
+pub fn search_of<'a>(app: &'a App, visual: &str) -> &'a str {
+    app.popup
+        .as_ref()
+        .filter(|p| {
+            p.spec.get("kind").and_then(Value::as_str) == Some("dropdown")
+                && p.spec.get("visual").and_then(Value::as_str) == Some(visual)
+        })
+        .map_or("", |p| p.search.trim())
+}
+
+/// A visual of the page that has rows past those the snapshot gives: its name, what it reads in
+/// windows (`bicraft_render::further`: its rows in the snapshot, none for a matrix whose body
+/// rows are read in windows from the first; whether it reads small multiples) and its data's
+/// stamp.
 #[derive(Debug, Clone)]
 struct Table {
     name: String,
-    given: usize,
+    reads: bicraft_render::further::Further,
     stamp: u64,
 }
 
@@ -109,7 +160,7 @@ fn stamp(d: &Value) -> u64 {
     h.finish()
 }
 
-/// The tables of page `page` of `snap` whose results have more rows than the snapshot gives.
+/// The visuals of page `page` of `snap` whose results have more rows than the snapshot gives.
 fn tables(snap: &Value, page: usize) -> (String, Vec<Table>) {
     let Some(p) = snap
         .pointer("/report/pages")
@@ -124,21 +175,12 @@ fn tables(snap: &Value, page: usize) -> (String, Vec<Table>) {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|v| v.get("type").and_then(Value::as_str) == Some("tableEx"))
         .filter_map(|v| {
-            let d = v.get("data")?;
-            if d.get("status").and_then(Value::as_str) != Some("ok") {
-                return None;
-            }
-            let given = d.get("rows").and_then(Value::as_array).map_or(0, Vec::len);
-            let all = d
-                .get("total_rows")
-                .and_then(Value::as_u64)
-                .and_then(|n| usize::try_from(n).ok())?;
-            (all > given).then(|| Table {
+            let reads = bicraft_render::further::further(v)?;
+            Some(Table {
                 name: v.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
-                given,
-                stamp: stamp(d),
+                reads,
+                stamp: stamp(v.get("data")?),
             })
         })
         .filter(|t| !t.name.is_empty())
@@ -147,7 +189,7 @@ fn tables(snap: &Value, page: usize) -> (String, Vec<Table>) {
 }
 
 /// Before page `page` is drawn: drops the windows of other pages and of data that changed, and
-/// asks for the window of each table scrolled past the rows held. Returns what the renderer
+/// asks for the window of each visual scrolled past the rows held. Returns what the renderer
 /// takes.
 pub fn update(app: &mut App, page: usize) -> Further {
     let Some((seq, snap)) = app.loaded.as_ref().map(|l| (l.seq, Arc::clone(&l.snap))) else {
@@ -167,22 +209,33 @@ pub fn update(app: &mut App, page: usize) -> Further {
     }
     let page_name = app.rows.page_name.clone();
     let list = app.rows.tables.clone();
-    // windows of tables gone or whose data changed go
+    // windows of tables gone, whose data changed or of another search go
     let stamps: HashMap<&str, u64> = list.iter().map(|t| (t.name.as_str(), t.stamp)).collect();
+    let searches: HashMap<&str, String> = list
+        .iter()
+        .map(|t| (t.name.as_str(), search_of(app, &t.name).to_string()))
+        .collect();
+    let search = |name: &str| searches.get(name).map_or("", String::as_str);
     let current = |name: &str, stamp: u64| stamps.get(name) == Some(&stamp);
-    app.rows.held.retain(|name, h| current(name, h.stamp));
-    app.rows.pending.retain(|name, s| current(name, s.stamp));
-    app.rows.refused.retain(|name, (s, _)| current(name, *s));
+    app.rows
+        .held
+        .retain(|name, h| current(name, h.stamp) && h.search == search(name));
+    app.rows
+        .pending
+        .retain(|name, s| current(name, s.stamp) && s.search == search(name));
+    app.rows.refused.retain(|name, (s, _, _)| current(name, *s));
     let mut out = Further::default();
     for t in &list {
-        if app.rows.refused.contains_key(&t.name) {
+        let q = search(&t.name);
+        if app.rows.refused.get(&t.name).is_some_and(|(_, s, _)| s == q) {
             continue;
         }
         out.visuals.insert(t.name.clone());
         let first = app.scroll.get(&t.name).copied().unwrap_or(0);
-        let want_end = first.saturating_add(IN_VIEW);
-        // in the snapshot's rows: no window
-        if want_end <= t.given {
+        let (above, in_view) = t.reads.reach();
+        let want_end = first.saturating_add(in_view);
+        // in the snapshot's rows: no window (a search reads its matches from the engine)
+        if q.is_empty() && t.reads.window_from(first).is_none() {
             app.rows.held.remove(&t.name);
             continue;
         }
@@ -202,26 +255,36 @@ pub fn update(app: &mut App, page: usize) -> Further {
         if covered || at_end || app.rows.pending.contains_key(&t.name) {
             continue;
         }
-        let offset = first.saturating_sub(ABOVE);
+        // from a little above the first in view; from the first itself when that window was
+        // already read and could not hold the rows in view; else no further read
+        let asked = app.rows.held.get(&t.name).map(|h| h.asked);
+        let Some(offset) = [first.saturating_sub(above), first]
+            .into_iter()
+            .find(|o| Some(*o) != asked)
+        else {
+            continue;
+        };
         let step = Step {
             visual: t.name.clone(),
             offset,
             stamp: t.stamp,
+            search: q.to_string(),
         };
-        let call = Call {
-            id: COMMAND,
-            params: json!({"page": page_name, "visual": t.name, "offset": offset, "limit": WINDOW}),
-        };
+        let mut params = json!({"page": page_name, "visual": t.name, "offset": offset, "limit": WINDOW});
+        if !q.is_empty() {
+            params["search"] = json!(q);
+        }
+        let call = Call { id: COMMAND, params };
         if app.run(call, Then::Rows(step.clone())) {
             app.rows.pending.insert(t.name.clone(), step);
         }
     }
-    let mut keys: Vec<(&String, usize, u64)> = app
+    let mut keys: Vec<(&String, usize, u64, &String)> = app
         .rows
         .held
         .iter()
         .filter(|(n, _)| out.visuals.contains(*n))
-        .map(|(n, h)| (n, h.offset, h.stamp))
+        .map(|(n, h)| (n, h.offset, h.stamp, &h.search))
         .collect();
     keys.sort();
     let mut names: Vec<&String> = out.visuals.iter().collect();
@@ -241,7 +304,7 @@ pub fn update(app: &mut App, page: usize) -> Further {
 }
 
 /// The answer of `visual.rows` for `step`: the visual's window, or why its rows past the
-/// snapshot's cannot be read (said in the status bar, and the table scrolls through the rows
+/// snapshot's cannot be read (said in the status bar, and the visual scrolls through the rows
 /// given only).
 pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
     if app.rows.pending.get(&step.visual) == Some(&step) {
@@ -253,14 +316,18 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
     let refused = match r {
         Ok(v) => match v.get("data") {
             Some(d) if d.get("status").and_then(Value::as_str) == Some("ok") => {
-                let rows = d.get("rows").and_then(Value::as_array).map_or(0, Vec::len);
+                // a matrix's window: its body rows; a chart's: its categories, a waterfall's
+                // steps (from its first category's first step), its small multiples
+                let (offset, rows) = bicraft_render::further::window_span(d, step.offset);
                 app.rows.held.insert(
                     step.visual.clone(),
                     Held {
-                        offset: step.offset,
+                        offset,
                         rows,
+                        asked: step.offset,
                         data: Arc::new(d.clone()),
                         stamp: step.stamp,
+                        search: step.search.clone(),
                     },
                 );
                 None
@@ -280,10 +347,12 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
         app.status = format!(
             "{} {why}",
             l.t(
-                "The table's rows past those shown first could not be read:",
-                "Les lignes de la table au-delà des premières n'ont pas pu être lues :"
+                "The visual's rows past those shown first could not be read:",
+                "Les lignes du visuel au-delà des premières n'ont pas pu être lues :"
             )
         );
-        app.rows.refused.insert(step.visual, (step.stamp, why));
+        app.rows
+            .refused
+            .insert(step.visual, (step.stamp, step.search, why));
     }
 }

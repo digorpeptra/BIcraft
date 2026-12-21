@@ -554,12 +554,18 @@ fn quick_query(h: &mut Harness<'_, App>, label: &str, item: &str) {
     wait_run(h);
 }
 
+/// Each Data pane menu's quick query is written by an engine command (G190: `daxq.quick_query`
+/// with its kind, `daxq.column_statistics`), and goes to a new tab, run.
 #[test]
 fn quick_queries_open_a_tab_each_and_run() {
     let mut h = view("en-US");
     quick_query(&mut h, "Sales", "Evaluate top 100 rows");
+    assert_eq!(
+        last_sent(&h, "daxq.quick_query"),
+        Some(serde_json::json!({"kind": "top_rows", "table": "Sales"}))
+    );
     assert_eq!(names(&h), ["Query 1", "Query 2"]);
-    assert_eq!(text(&h), crate::dax_query_tools::top_rows("Sales"));
+    assert_eq!(text(&h), "EVALUATE\n    TOPN(100, 'Sales')\n");
     assert_eq!(last_sent(&h, "dax.evaluate").unwrap()["query"], text(&h));
     h.get_by_label("3 rows");
     click(&mut h, "Product");
@@ -567,13 +573,26 @@ fn quick_queries_open_a_tab_each_and_run() {
     assert_eq!(names(&h).len(), 3);
     assert_eq!(
         text(&h),
-        crate::dax_query_tools::distinct_values("Product", "Name")
+        "EVALUATE\n    DISTINCT('Product'[Name])\nORDER BY 'Product'[Name]\n"
     );
     h.get_by_label("2 rows");
     h.get_by_label("Bike");
+    // a column's statistics: one row of figures
+    quick_query(&mut h, "Name", "Column statistics");
+    assert_eq!(
+        last_sent(&h, "daxq.column_statistics"),
+        Some(serde_json::json!({"table": "Product", "column": "Name"}))
+    );
+    assert_eq!(names(&h).len(), 4);
+    assert!(
+        text(&h).contains("\"Distinct values\", DISTINCTCOUNT('Product'[Name])"),
+        "{}",
+        text(&h)
+    );
+    h.get_by_label("1 row");
     click(&mut h, "Sales");
     quick_query(&mut h, "Total", "Evaluate measure");
-    assert_eq!(text(&h), crate::dax_query_tools::evaluate_measure("Total"));
+    assert_eq!(text(&h), "EVALUATE\n    ROW(\"Total\", [Total])\n");
     h.get_by_label("1 row");
     h.get_by_label("22.0");
     // Shift+F10 opens a row's menu from the keyboard
@@ -621,8 +640,11 @@ fn define_quick_queries_write_the_measures_with_their_references_and_run() {
     h.state_mut().show_tab(View::Query);
     steps(&mut h, 4);
     quick_query(&mut h, "Sales", "Define all measures");
-    let p = last_sent(&h, "dax.define_query").expect("the menu runs dax.define_query");
-    assert_eq!(p, serde_json::json!({"table": "Sales"}));
+    let p = last_sent(&h, "daxq.quick_query").expect("the menu runs daxq.quick_query");
+    assert_eq!(
+        p,
+        serde_json::json!({"kind": "define_measures", "table": "Sales"})
+    );
     assert_eq!(names(&h), ["Query 1", "Query 2"]);
     let q = text(&h);
     for m in ["Total", "Count", "Average"] {
@@ -636,8 +658,8 @@ fn define_quick_queries_write_the_measures_with_their_references_and_run() {
     click(&mut h, "Sales");
     quick_query(&mut h, "Average", "Define with references");
     assert_eq!(
-        last_sent(&h, "dax.define_query").unwrap(),
-        serde_json::json!({"measure": "Average", "references": true})
+        last_sent(&h, "daxq.quick_query").unwrap(),
+        serde_json::json!({"kind": "define_with_references", "measure": "Average"})
     );
     assert_eq!(names(&h).len(), 3);
     let q = text(&h);

@@ -12,7 +12,7 @@ use crate::block::{Image, MetaReader, le_u64};
 use crate::catalog::{Database, TableInfo, ViewInfo, column, table_info, view_info};
 use crate::serial::{C, De, K, Node};
 use crate::table::{cell, column_data, decode_column, map_entry};
-use crate::value::{Phys, Ty, Type, Value, ty_of};
+use crate::value::{Phys, Ty, Type, Value, string_cell, ty_of};
 use crate::{Result, corrupt, unsupported};
 
 /// The WAL version DuckDB 1.1 to 1.5 write (3 is an encrypted log).
@@ -427,13 +427,10 @@ fn flat(
             for ok in &valid {
                 let s = blob(de)?;
                 budget.text(s.len())?;
-                out.push(match (ok, &ty.ty) {
-                    (false, _) => Value::Null,
-                    (true, Type::Blob) => Value::Blob(s),
-                    (true, _) => Value::Text(
-                        String::from_utf8(s)
-                            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
-                    ),
+                out.push(if *ok {
+                    string_cell(&ty.ty, s, what, &mut budget.text)?
+                } else {
+                    Value::Null
                 });
             }
             out

@@ -12,7 +12,7 @@ use crate::data::{
     CellStyle, Col, Ctx, Dataset, Fmt, LevelTotal, Rc, SparkStyle, clampf, cmp_col, fin, is_num_col, key_of,
     spark_points, spark_x,
 };
-use crate::fmt::{fmt_cell, fmt_parts, fmt_val};
+use crate::fmt::{fmt_cell, fmt_parts, fmt_val, plain_cell};
 
 /// One cell of the grid.
 #[derive(Debug, Clone, Default)]
@@ -40,6 +40,9 @@ pub struct Cell {
     pub spark: Option<(Vec<Option<f64>>, Option<Vec<f32>>, SparkStyle)>,
     /// A sparkline's tooltip per point: its X and its value, as text.
     pub spark_tips: Vec<(String, String)>,
+    /// The value the cell shows, without its formatting (`fmt::plain_cell`), for Copy value
+    /// (G190); `None`: a cell that shows no data value (a header, a label such as Total).
+    pub value: Option<String>,
 }
 
 /// A cell's decoded image.
@@ -1030,6 +1033,25 @@ pub fn grid_table(
     // the body's rows in the whole grid: from `offset` (a window of a table's rows, #35)
     let held = lay.offset.saturating_add(body.len());
     let n_rows = lay.rows.unwrap_or(held).max(held);
+    // every body row built, for a copy of cells over rows not drawn (G190)
+    if ctx.ix.on() {
+        ctx.ix.grid(crate::hits::GridRows {
+            visual: String::new(),
+            offset: lay.offset,
+            total: n_rows,
+            heads: heads.iter().map(|h| h.t.clone()).collect(),
+            rows: body
+                .iter()
+                .map(|r| {
+                    drawn
+                        .iter()
+                        .zip(r)
+                        .map(|(i, c)| (*i, c.t.clone(), c.value.clone()))
+                        .collect()
+                })
+                .collect(),
+        });
+    }
     // Desktop's way: the rows that start inside the body (the last one cut), then a scrollbar
     let scrolls = n_rows > fit_n && (classic || fluent || lay.row_padding.is_some());
     let shown_n = if scrolls {
@@ -1083,6 +1105,7 @@ pub fn grid_table(
             count: range,
             all: n_rows,
             step: row_h,
+            per: 1,
             bar: (view_w, 0.0, full_w - view_w, grid_h),
             thumb,
         };
@@ -1155,6 +1178,16 @@ pub fn grid_table(
         .collect();
     // a column shows when part of it lies in the grid
     let in_view = |x: f32, w: f32| x <= view_w && x + w > 0.0;
+    // a cell as its hit records it (G190): its row in the whole grid (`None`: a header), its
+    // grid column, its text and its column's header
+    let grid_cell = |row: Option<usize>, i: usize, text: &str| crate::hits::GridCell {
+        row,
+        col: i,
+        text: text.to_string(),
+        value: None,
+        head: heads.get(i).map(|h| h.t.clone()).unwrap_or_default(),
+        rows: n_rows,
+    };
     // the horizontal thumb: its length the visible share of the columns, its place the columns
     // left of the grid (the frozen columns apart)
     let scrolling = n_cols.saturating_sub(lead);
@@ -1183,6 +1216,7 @@ pub fn grid_table(
             count: scrolling,
             all: scrolling,
             step: (table_w - freeze_w) / scrolling.max(1) as f32,
+            per: 1,
             bar: (0.0, grid_h, b.w, b.h - grid_h),
             thumb,
         };
@@ -1406,6 +1440,17 @@ pub fn grid_table(
                         x + pad,
                         y + row_h / 2.0,
                     );
+                    // a column member's header: its right-click menu copies it (G190)
+                    let shape = crate::hits::HitShape::Rect { x, y, w, h: row_h };
+                    let cell = crate::hits::GridCell {
+                        head: t.clone(),
+                        ..grid_cell(None, i, t)
+                    };
+                    g.hit(
+                        ctx.ix
+                            .hit(shape, ctx.ix.menu("grid_head", Value::Null), Vec::new())
+                            .map(|h| h.at_cell(cell)),
+                    );
                 }
                 untag(g);
                 i += span;
@@ -1446,6 +1491,19 @@ pub fn grid_table(
                 head_fg,
                 al,
             );
+            // a matrix's column header: its right-click menu copies it (G190)
+            if matrix
+                && let (Some(x), Some(w)) = (col_x.get(i).copied(), col_w.get(i).copied())
+                && in_view(x, w)
+                && w > 0.0
+            {
+                let shape = crate::hits::HitShape::Rect { x, y, w, h: head_h };
+                g.hit(
+                    ctx.ix
+                        .hit(shape, ctx.ix.menu("grid_head", Value::Null), Vec::new())
+                        .map(|hit| hit.at_cell(grid_cell(None, i, &h.t))),
+                );
+            }
             // the sort arrow under the header text (Desktop 2.158)
             if sorted
                 && let Some((_, desc)) = lay.sort.iter().find(|(c, _)| *c == i)
@@ -1548,19 +1606,29 @@ pub fn grid_table(
                     h: row_h,
                 };
                 target.hit(ctx.ix.hit(shape, ctx.ix.select(pt), tip.clone()));
-                // a value cell: the row, and the value clicked (over the row's hit)
-                for (i, m) in lay.value_cols.iter().enumerate() {
-                    let (Some(m), Some(x), Some(w)) = (m, col_x.get(i), col_w.get(i)) else {
+                // each cell, over the row's hit: the row, and the value clicked on a value cell
+                // (See records follows it); its text for Copy value and the cell selection (G190)
+                for (n, i) in drawn.iter().copied().enumerate() {
+                    let (Some(x), Some(w)) = (col_x.get(i).copied(), col_w.get(i).copied()) else {
                         continue;
                     };
-                    if in_view(*x, *w) && *w > 0.0 {
+                    if in_view(x, w) && w > 0.0 {
                         let shape = crate::hits::HitShape::Rect {
-                            x: *x,
+                            x,
                             y: ry,
-                            w: *w,
+                            w,
                             h: row_h,
                         };
-                        target.hit(ctx.ix.hit(shape, ctx.ix.select_value(pt, Some(*m)), tip.clone()));
+                        let action = match lay.value_cols.get(i).copied().flatten() {
+                            Some(m) => ctx.ix.select_value(pt, Some(m)),
+                            None => ctx.ix.select(pt),
+                        };
+                        let text = r.get(n).map_or("", |c| c.t.as_str());
+                        let cell = crate::hits::GridCell {
+                            value: r.get(n).and_then(|c| c.value.clone()),
+                            ..grid_cell(Some(lay.offset.saturating_add(k)), i, text)
+                        };
+                        target.hit(ctx.ix.hit(shape, action, tip.clone()).map(|h| h.at_cell(cell)));
                     }
                 }
             }
@@ -1596,7 +1664,20 @@ pub fn grid_table(
                     w,
                     h: row_h,
                 };
-                target.hit(ctx.ix.hit(shape, ctx.ix.select_value(pt, *m), tip.clone()));
+                let shown = drawn.iter().position(|d| d == i).and_then(|n| r.get(n));
+                let cell = crate::hits::GridCell {
+                    value: shown.and_then(|c| c.value.clone()),
+                    ..grid_cell(
+                        Some(lay.offset.saturating_add(k)),
+                        *i,
+                        shown.map_or("", |c| c.t.as_str()),
+                    )
+                };
+                target.hit(
+                    ctx.ix
+                        .hit(shape, ctx.ix.select_value(pt, *m), tip.clone())
+                        .map(|h| h.at_cell(cell)),
+                );
             }
             if let Some(Some((path, btn))) = lay.row_menu.get(k)
                 && in_view(
@@ -1628,7 +1709,16 @@ pub fn grid_table(
                     }
                     tip = t.clone();
                 }
-                target.hit(ctx.ix.hit(shape, ctx.ix.menu("matrix_row", info), tip));
+                let text = r.first().map_or("", |c| c.t.as_str());
+                let cell = crate::hits::GridCell {
+                    value: r.first().and_then(|c| c.value.clone()),
+                    ..grid_cell(Some(lay.offset.saturating_add(k)), 0, text)
+                };
+                target.hit(
+                    ctx.ix
+                        .hit(shape, ctx.ix.menu("matrix_row", info), tip)
+                        .map(|h| h.at_cell(cell)),
+                );
                 if let Some(open) = btn {
                     let ind = r.first().map_or(0, |c| c.ind) as f32;
                     let bx = x0 + pad + ind * STEP_INDENT - px * 0.2;
@@ -1799,8 +1889,10 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
                     if c.image {
                         return image_cell(r.get(i).unwrap_or(&Value::Null));
                     }
-                    let t = fmt_cell(r.get(i).unwrap_or(&Value::Null), Some(&c.cf()), &ctx.loc, false);
+                    let x = r.get(i).unwrap_or(&Value::Null);
+                    let t = fmt_cell(x, Some(&c.cf()), &ctx.loc, false);
                     let mut cell = Cell::styled(t, ds.styles.get(&(k, i)), f.col_styles.get(&i));
+                    cell.value = Some(plain_cell(x, &ctx.loc));
                     // an image URL icon goes before a text column's text only
                     if is_n.get(i).copied().unwrap_or(false) && url_icon(&cell.icon) {
                         cell.icon = None;
@@ -2044,7 +2136,11 @@ struct TotalsOpt {
 
 impl TotalsOpt {
     fn of(f: &Fmt) -> TotalsOpt {
-        let t = f.raw.get("table").unwrap_or(&Value::Null);
+        TotalsOpt::of_table(f.raw.get("table").unwrap_or(&Value::Null))
+    }
+
+    /// The options of a visual's `format.table`.
+    fn of_table(t: &Value) -> TotalsOpt {
         let label = |t: &Value, k: &str| {
             t.get(k)
                 .and_then(Value::as_str)
@@ -2063,8 +2159,146 @@ impl TotalsOpt {
     }
 }
 
-/// Most row members of one level (and leaves) a matrix lays out.
-const MAX_MATRIX_ROWS: usize = 500;
+/// Most row members of one level (and leaves) a matrix lays out: a window's (#35) and the
+/// members above it.
+const MAX_MATRIX_ROWS: usize = MAX_GRID_ROWS + MAX_MATRIX_LEVELS;
+/// Most body rows a matrix lays out: the members, subtotals and leaves of the snapshot's 1,000
+/// data rows, or of a window of its body rows read further (#35).
+const MAX_BODY_ROWS: usize = 2 * MAX_GRID_ROWS;
+
+/// Whether a matrix's row member at path `p` shows its children: the engine's expansion
+/// (Desktop's `expansionStates`), else a uniform depth (`row_levels`).
+fn row_open(exp: Option<&crate::data::Expansion>, row_levels: Option<usize>, nr: usize, p: &[Value]) -> bool {
+    match exp {
+        Some(e) => e.expanded(p, nr),
+        None => !p.is_empty() && p.len() < row_levels.unwrap_or(nr).clamp(usize::from(nr > 0), nr),
+    }
+}
+
+/// Row member paths of each depth 1 to `nr` (the row fields `r_i` of `rows`): the engine's
+/// order for the subtotal levels (`order`, by depth), else the rows', at most `cap` each.
+fn member_levels(
+    rows: &[&[Value]],
+    order: &HashMap<usize, Vec<Vec<Value>>>,
+    r_i: &[usize],
+    cap: usize,
+) -> Vec<Vec<Vec<Value>>> {
+    let nr = r_i.len();
+    (1..=nr)
+        .map(|d| {
+            let mut seen = std::collections::HashSet::new();
+            let src: Vec<Vec<Value>> = match order.get(&d) {
+                Some(o) if d < nr => o.clone(),
+                _ => rows.iter().map(|r| prefix(r, r_i, d)).collect(),
+            };
+            src.into_iter()
+                .filter(|p| seen.insert(path_key(p.iter())))
+                .take(cap)
+                .collect()
+        })
+        .collect()
+}
+
+/// A matrix's body rows, depth-first over its row members `levels`: a member's row (with its
+/// subtotal on top, Desktop's default), its children when `open`, then its subtotal row when
+/// `closing` (subtotals at the bottom); at most `cap` rows.
+fn outline(
+    levels: &[Vec<Vec<Value>>],
+    open: &dyn Fn(&[Value]) -> bool,
+    closing: &dyn Fn(usize) -> bool,
+    cap: usize,
+) -> Vec<(Vec<Value>, RowKind)> {
+    let mut items: Vec<(Vec<Value>, RowKind)> = Vec::new();
+    let mut stack: Vec<(Vec<Value>, bool)> = levels
+        .first()
+        .into_iter()
+        .flatten()
+        .rev()
+        .map(|p| (p.clone(), false))
+        .collect();
+    while let Some((p, is_closing)) = stack.pop() {
+        if items.len() >= cap {
+            break;
+        }
+        if is_closing {
+            items.push((p, RowKind::Closing));
+            continue;
+        }
+        if !open(&p) {
+            items.push((p, RowKind::Shut));
+            continue;
+        }
+        if closing(p.len()) {
+            stack.push((p.clone(), true));
+        }
+        let kids: Vec<&Vec<Value>> = levels
+            .get(p.len())
+            .into_iter()
+            .flatten()
+            .filter(|c| c.starts_with(&p))
+            .collect();
+        for k in kids.into_iter().rev() {
+            stack.push((k.clone(), false));
+        }
+        items.push((p, RowKind::Open));
+    }
+    items
+}
+
+/// The body rows of a matrix's whole data `d` (the engine's `data`: `rows`, `subtotals`,
+/// `row_levels`, `row_expansion`, `row_level_totals`), whose row fields are its columns `r_i`,
+/// under the visual's `format.table` (subtotals on or off, at the bottom or on top): each row's
+/// member path and kind, in the order the matrix draws them. The engine cuts a window of a
+/// matrix's body rows from them (`visual.rows`, #35); the renderer draws the same rows from the
+/// window's data. Without row fields, none.
+pub fn matrix_outline(d: &Value, r_i: &[usize], table: &Value) -> Vec<(Vec<Value>, RowKind)> {
+    let nr = r_i.len();
+    if nr == 0 {
+        return Vec::new();
+    }
+    fn arrays(v: Option<&Value>) -> Vec<&[Value]> {
+        v.and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.as_array().map(Vec::as_slice))
+            .collect()
+    }
+    let rows = arrays(d.get("rows"));
+    let mut order: HashMap<usize, Vec<Vec<Value>>> = HashMap::new();
+    for l in d.get("subtotals").and_then(Value::as_array).into_iter().flatten() {
+        let n = |k: &str| {
+            l.get(k)
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+        };
+        if let (Some(r), Some(0)) = (n("rows"), n("columns"))
+            && (1..nr).contains(&r)
+        {
+            order.insert(
+                r,
+                arrays(l.get("data"))
+                    .iter()
+                    .map(|row| prefix(row, r_i, r))
+                    .collect(),
+            );
+        }
+    }
+    let levels = member_levels(&rows, &order, r_i, usize::MAX);
+    let exp = crate::data::expansion(d.get("row_expansion").unwrap_or(&Value::Null));
+    let row_levels = d
+        .get("row_levels")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
+    let opt = TotalsOpt::of_table(table);
+    let per_level = crate::data::level_totals(d.get("row_level_totals").unwrap_or(&Value::Null));
+    let closing = |l: usize| opt.bottom && opt.rows && per_level.get(l).is_none_or(|x| x.show);
+    outline(
+        &levels,
+        &|p| row_open(exp.as_ref(), row_levels, nr, p),
+        &closing,
+        usize::MAX,
+    )
+}
 
 /// The key of a member path: its values' keys, joined.
 fn path_key<'a>(vals: impl Iterator<Item = &'a Value>) -> String {
@@ -2203,11 +2437,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     let (nr, nc) = (r_i.len(), c_i.len());
     // which members show their children: the engine's expansion (Desktop's `expansionStates`),
     // else a uniform depth (`row_levels`; one level of column groups)
-    let uniform_r = ds.row_levels.unwrap_or(nr).clamp(usize::from(nr > 0), nr);
-    let row_open = |p: &[Value]| match &ds.row_exp {
-        Some(e) => e.expanded(p, nr),
-        None => !p.is_empty() && p.len() < uniform_r,
-    };
+    let row_open = |p: &[Value]| row_open(ds.row_exp.as_ref(), ds.row_levels, nr, p);
     let col_open = |p: &[Value]| ds.col_exp.as_ref().is_some_and(|e| e.expanded(p, nc));
     // per-level subtotal switches and labels: the entry of the field a subtotal totals over
     // (level 0: the grand total), else the visual's label, else "Total"
@@ -2227,11 +2457,18 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     let engine = !ds.subtotals.is_empty() && !ds.fake;
     let n_v = v_i.len().max(1);
     let col_cf = |vi: Option<&usize>| vi.and_then(|i| cols.get(*i)).map(|c| c.cf());
-    // column member paths per depth, ascending
+    // column member paths per depth, ascending; a window of the body rows (#35) holds the leaves
+    // of its rows only: the column members come from the grand total's levels too, so every
+    // window has the same columns
     let col_paths = |d: usize| -> Vec<Vec<Value>> {
         let mut seen = std::collections::HashSet::new();
         let mut out: Vec<Vec<Value>> = Vec::new();
-        for r in rows {
+        let totals = ds
+            .subtotals
+            .iter()
+            .filter(|l| ds.body.is_some() && l.rows == 0 && l.cols >= d)
+            .flat_map(|l| l.data.iter());
+        for r in rows.iter().chain(totals) {
             let p = prefix(r, &c_i, d);
             if seen.insert(path_key(p.iter())) {
                 out.push(p);
@@ -2434,6 +2671,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                 let cs = vi.and_then(|i| f.col_styles.get(i));
                 let mut cell = Cell::styled(t, if leaf { st } else { None }, cs);
                 cell.bold = bold || !leaf;
+                cell.value = Some(x.map(|x| plain_cell(x, &ctx.loc)).unwrap_or_default());
                 // a matrix value takes no image URL icon (Desktop 2.160)
                 if url_icon(&cell.icon) {
                     cell.icon = None;
@@ -2448,56 +2686,21 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         if t.is_empty() { ctx.blank() } else { t }
     };
     // row member paths per depth: the engine's order for subtotal levels, else the data's
-    let paths_at = |d: usize| -> Vec<Vec<Value>> {
-        let mut seen = std::collections::HashSet::new();
-        let src: Vec<Vec<Value>> = match cube.order.get(&d) {
-            Some(o) if d < nr => o.clone(),
-            _ => rows.iter().map(|r| prefix(r, &r_i, d)).collect(),
-        };
-        src.into_iter()
-            .filter(|p| seen.insert(path_key(p.iter())))
-            .take(MAX_MATRIX_ROWS)
-            .collect()
-    };
-    let levels: Vec<Vec<Vec<Value>>> = (1..=nr).map(paths_at).collect();
-    // depth-first: a member's row (with its subtotal on top, Desktop's default), its children,
-    // then its subtotal row when subtotals sit at the bottom
-    let mut items: Vec<(Vec<Value>, RowKind)> = Vec::new();
-    let mut stack: Vec<(Vec<Value>, bool)> = levels
-        .first()
-        .into_iter()
-        .flatten()
-        .rev()
-        .map(|p| (p.clone(), false))
-        .collect();
-    while let Some((p, closing)) = stack.pop() {
-        if items.len() > 300 {
-            break;
-        }
-        if closing {
-            items.push((p, RowKind::Closing));
-            continue;
-        }
-        if !row_open(&p) {
-            items.push((p, RowKind::Shut));
-            continue;
-        }
-        if opt.bottom && row_sub(p.len()) {
-            stack.push((p.clone(), true));
-        }
-        let kids: Vec<&Vec<Value>> = levels
-            .get(p.len())
-            .into_iter()
-            .flatten()
-            .filter(|c| c.starts_with(&p))
-            .collect();
-        for k in kids.into_iter().rev() {
-            stack.push((k.clone(), false));
-        }
-        items.push((p, RowKind::Open));
+    let leaves: Vec<&[Value]> = rows.iter().map(Vec::as_slice).collect();
+    let levels = member_levels(&leaves, &cube.order, &r_i, MAX_MATRIX_ROWS);
+    let mut items = outline(&levels, &row_open, &|d| opt.bottom && row_sub(d), MAX_BODY_ROWS);
+    // a window of the body rows read past the snapshot's (`visual.rows`, #35): its data holds
+    // the members above its first row too, which are not its rows
+    if let Some(w) = ds.body {
+        items.drain(..w.lead.min(items.len()));
+        items.truncate(w.count);
     }
-    // a level above the deepest one shown is bold, expanded or not (Desktop 2.158)
-    let deepest = items.iter().map(|(p, _)| p.len()).max().unwrap_or(0);
+    // a level above the deepest one shown is bold, expanded or not (Desktop 2.158); a window's
+    // deepest level is the whole matrix's
+    let deepest = ds
+        .body
+        .map(|w| w.depth)
+        .unwrap_or_else(|| items.iter().map(|(p, _)| p.len()).max().unwrap_or(0));
     // the row headers' +/- buttons ("+/- icons") and menus: a member with children, or one of
     // the deepest level shown when the hierarchy has more levels (the drill state says so)
     let buttons = f
@@ -2605,6 +2808,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                 let bold = d < deepest;
                 let mut row = vec![Cell {
                     t: label(d.saturating_sub(1), p.last().unwrap_or(&Value::Null)),
+                    value: Some(plain_cell(p.last().unwrap_or(&Value::Null), &ctx.loc)),
                     bold,
                     ind: d.saturating_sub(1),
                     btn: btn_of(d, kind),
@@ -2706,6 +2910,15 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     lay.cell_hits = cell_hits;
     lay.first = ctx.scrolled_to();
     lay.first_col = ctx.scrolled_across();
+    // a window of the body rows: drawn at its place among every body row of the matrix, whose
+    // scroll range they make when the app reads them as the reader scrolls (#35)
+    if let Some(w) = ds.body
+        && !r_i.is_empty()
+    {
+        lay.rows = Some(w.all);
+        lay.offset = ds.offset;
+        lay.further = ctx.reads_further() && !ds.fake;
+    }
     // Fluent 2: the grid under the visual's Filter button (Desktop 2.161.732.0)
     if ctx.fluent2 && !ctx.classic {
         let top = action_band(cv, ctx, b, f, false);
@@ -2741,7 +2954,8 @@ enum ColSlot {
 
 /// A matrix row: an expanded member, a collapsed one (or a leaf), or the subtotal row of an
 /// expanded member at the bottom.
-enum RowKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKind {
     Open,
     Shut,
     Closing,

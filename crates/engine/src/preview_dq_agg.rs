@@ -33,12 +33,15 @@
 //!   measure takes the Currency aggregate where every value of the group is a Currency.
 //!
 //! A column of another table (a dimension) is read through a join: the dimension must be a
-//! DirectQuery or Dual table of the same connection, on the one side of an active,
-//! single-direction, many-to-one relationship from the fact on whole-number keys, or on text keys
-//! the source matches as the model does ([`text_join`]: as stored, or both sides upper-cased
-//! without trailing spaces by a `Table.AddColumn` the join folds on). A relationship filtering
-//! both ways is joined too for a dimension the visual reads directly, when the visual's filters
-//! are all on the fact's columns (else the rows, the note saying why: `rows_because`). Its
+//! DirectQuery or Dual table of the same connection, on the one side of an active many-to-one
+//! relationship from the fact, filtering one way or both ([`relation`]), on whole-number keys, or
+//! on text keys the source matches as the model does ([`text_join`]: as stored, or both sides
+//! upper-cased without trailing spaces by a `Table.AddColumn` the join folds on). Text keys no
+//! join of the source matches as the model does (a source upper-casing `ß`, `é` or the Turkish
+//! `i` otherwise) are not joined: the fact is grouped by its key as stored and the dimension read
+//! whole ([`KeyJoin::Whole`], [`Dim::apart`]), so DAX relates them as over the rows; a key the
+//! source cannot compare exactly keeps the rows ([`KeyJoin::Unread`]). Every visual
+//! that could have been grouped and reads the rows says why in its note (`rows_because`). Its
 //! query is joined (`Table.NestedJoin` + `Table.ExpandTableColumn`, a `LEFT JOIN` at the source)
 //! on its rows whose key is not null, and its key and the columns the visual reads become group
 //! keys. The copy of the model then holds, for the dimension, one row per key the groups name, and
@@ -51,7 +54,14 @@
 //! When some group's chain breaks (a fact row reaching no row of a middle table), that row
 //! belongs to the blank row of every later table, and which of the visual's groups take it
 //! depends on every row of those tables, so the copy holds the dimensions the visual reads as
-//! the source holds them, read whole with the visual's filters ([`whole`]). A
+//! the source holds them, read whole with the visual's filters ([`whole`]). A dimension related
+//! many-to-many (a limited relationship, [`relation_many`]) is not joined: the fact's column of
+//! the relationship is a group key and the copy holds the dimension read whole, so DAX relates
+//! each group to every dimension row of its key, no group to a key the dimension lacks, and the
+//! total counts each group once, as over the rows; a table reached through it (or a many-to-many
+//! step of a snowflake, the table before it holding the relationship's column) is read whole too
+//! ([`Dim::apart`]), and so is a dimension whose relationship's column the groups hold as it is
+//! (a many-to-many dimension's, one the visual shows). A
 //! dimension only an iterator's `RELATED` reads is joined the same way for its values, but is not
 //! a group key: the copy holds no row of it. Such a dimension may also be reached through middle
 //! tables (fact → m1 → … → dimension, up to five such relationships, the only path between the
@@ -64,7 +74,11 @@
 //! one for the other measures (a pass each, [`Grouped::pass`]), all over the same keys; the copy
 //! of the fact holds every pass's groups one after the other, each measure's columns blank in
 //! the other passes' groups, and keeps the model's relationships, each such measure activating
-//! its own over the groups.
+//! its own over the groups. A relationship so activated may filter both ways (joined as one way:
+//! the copy keeps it) or be many-to-many (its dimension read whole, [`activated_many`]), and a
+//! snowflake is joined in every pass, its first step on the relationship the pass activates when
+//! that one links the fact to it ([`chain`]); so is a `RELATED` reached through middle tables in
+//! such a pass, as `RELATED` follows the activated relationship (G204).
 //!
 //! The visual runs on a state of its own over a copy of the model whose tables have those
 //! columns (`State::dq_model`), so nothing of the session sees the groups as the tables' rows.
@@ -347,6 +361,9 @@ struct Dim<'m> {
     /// For a dimension reached through a table joined before it: the grouped query's
     /// column holding that table's `fk`, the join's left key (else the fact's `fk`).
     via: Option<String>,
+    /// The dimension of the chain before it, by its index in [`Grouped::dims`] (`None`: related
+    /// to the fact).
+    after: Option<usize>,
     /// Whether the visual reads the dimension: its key and `cols` are group keys, and the copy
     /// holds its rows. Otherwise only iterators' `RELATED` read it (`vals`).
     keyed: bool,
@@ -359,8 +376,11 @@ struct Dim<'m> {
     /// Joined on its text keys upper-cased, trailing spaces dropped ([`text_join`]), each side a
     /// `Table.AddColumn` of `Text.Upper(Text.TrimEnd(key, " "))`.
     upper: bool,
-    /// Its relationship filters both ways (only a dimension the visual reads, joined directly).
-    both: bool,
+    /// Not joined: the table before it (the fact, or the dimension before it in a chain) holds
+    /// the relationship's column as a key, and the dimension is read as its source holds it
+    /// ([`whole`]): related many-to-many ([`relation_many`]), reached through such a dimension,
+    /// or whose relationship's column the groups also hold as it is ([`grouped`]'s end).
+    apart: bool,
 }
 
 impl<'m> Dim<'m> {
@@ -505,6 +525,57 @@ impl<'m> Grouped<'m> {
         alias
     }
 
+    /// A fact column both a group key and a joined dimension's relationship column (the column
+    /// of a many-to-many dimension, one the visual shows or counts): that dimension is read whole
+    /// instead ([`Dim::apart`]), the column holding its own values, which DAX relates as over the
+    /// rows; so is each dimension joined after one read whole. `None` when such a dimension is
+    /// one `RELATED` reads (its values come from the join).
+    fn settle(&mut self) -> Option<()> {
+        while let Some(j) = self.dims.iter().position(|d| {
+            !d.apart
+                && match d.after {
+                    None => d.keyed && self.keys.iter().any(|k| std::ptr::eq(*k, d.fk)),
+                    Some(p) => self.dims.get(p).is_some_and(|x| x.apart),
+                }
+        }) {
+            let d = self.dims.get_mut(j)?;
+            if !d.keyed || !d.vals.is_empty() {
+                return None;
+            }
+            d.apart = true;
+            d.via = None;
+        }
+        Some(())
+    }
+
+    /// Dimension `j` read whole rather than joined ([`Dim::apart`]), the table before it holding
+    /// the relationship's column as it is (a group key of the fact, or a column of the join of the
+    /// dimension before it), so DAX relates the two in the copy as it relates the rows, by the
+    /// model's own comparison of the keys; then [`Grouped::settle`]. `None` for a dimension
+    /// `RELATED` reads (its values come from the join) or whose fact column an implicit
+    /// aggregation reads.
+    fn apart(&mut self, j: usize) -> Option<()> {
+        let d = self.dims.get(j)?;
+        let (fk, after) = (d.fk, d.after);
+        if !d.keyed || !d.vals.is_empty() {
+            return None;
+        }
+        match after {
+            None => {
+                if self.aggs.iter().any(|a| a.target.eq_ignore_ascii_case(&fk.name)) {
+                    return None;
+                }
+                self.key(fk);
+            }
+            Some(p) => self.dims.get_mut(p)?.col(fk),
+        }
+        let d = self.dims.get_mut(j)?;
+        d.apart = true;
+        d.via = None;
+        d.upper = false;
+        self.settle()
+    }
+
     /// `c` read as the groups' `func` of it (an implicit aggregation of the visual).
     fn implicit(&mut self, func: Func, c: &Column) -> Option<()> {
         if let Some(a) = self.aggs.iter().find(|a| a.target == c.name) {
@@ -578,37 +649,65 @@ fn key_kinds(fk: &Column, key: &Column) -> bool {
     )
 }
 
+/// How a dimension on text keys is read ([`text_join`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyJoin {
+    /// Joined on the keys as they are (keys of another kind than text too).
+    Exact,
+    /// Joined on their upper-cased texts without trailing spaces ([`Dim::upper`]).
+    Upper,
+    /// Not joined: the source matches the keys otherwise than the model, so the dimension is read
+    /// whole and the copy relates it to the table before it by the model's own comparison
+    /// ([`Grouped::apart`]).
+    Whole,
+    /// The distinct values of a key are not read under an exact comparison (a collation BIcraft
+    /// does not know, [`COLLATION`]): the rows.
+    Unread,
+}
+
 /// How the source joins dimension `d` so that each row of the table before it meets the
-/// dimension rows the model relates it to: `Some(false)` on the keys as they are (keys of another
-/// kind than text too), `Some(true)` on their upper-cased texts without trailing spaces
-/// ([`Dim::upper`]), `None` when neither does (the visual reads the rows). The source compares
-/// the keys exactly, or up to trailing spaces (a padded collation, or the explicit binary one of
+/// dimension rows the model relates it to ([`KeyJoin`]). The source compares the keys exactly,
+/// or up to trailing spaces (a padded collation, or the explicit binary one of
 /// `bicraft_data::connect::JoinKey::collation`); the model compares the values it stores by its
 /// text identity (`datasrc::relationship_keys`; en-US: ASCII letters without case, trailing
 /// blanks and control characters dropped on import). Both are checked on the distinct values of
 /// both keys at the source ([`super::texts`], read under the comparison the join uses, at most
-/// `MAX_DISTINCT_TEXTS` each, kept for the session):
+/// `MAX_DISTINCT_TEXTS` each, kept for the session; [`KeyJoin::Unread`] when the source does not
+/// read them so):
 ///
 /// - as they are, when each value the model identifies with a dimension key is spelt one way only
 ///   (`East` and `east` in the fact for the dimension's `east`, or `East` and `EAST` in the
 ///   dimension, are not);
 /// - else upper-cased, when every value is ASCII (where each source's `UPPER` agrees with
 ///   `Text.Upper`), two values have the same upper-cased text without trailing spaces exactly when
-///   the model identifies them, and no two dimension keys do (a fact row would meet both).
+///   the model identifies them, and no two dimension keys do (a fact row would meet both);
+/// - else (a value outside ASCII, whose upper-casing differs between sources: `é` to `É` or not,
+///   `ß` to `SS` or not, `ı` to `I`; or a key joined on a column of a dimension joined before it)
+///   upper-cased, when the source's own upper-casing, read back, meets with each value exactly the
+///   dimension key the model relates it to ([`upper_agrees`]);
+/// - else not joined at all ([`KeyJoin::Whole`]): no single join of the source gives the model's
+///   matches, while the fact grouped by its key as stored, beside the dimension read whole, does.
 ///
 /// A case-insensitive collation of the source is never used for the join: its equivalences
 /// (accents, widths, expansions) are not the model's.
-fn text_join(s: &Session, model: &SemanticModel, d: &Dim<'_>) -> Option<bool> {
+fn text_join(s: &Session, model: &SemanticModel, d: &Dim<'_>) -> KeyJoin {
     if d.key.data_type != DataType::String {
-        return Some(false);
+        return KeyJoin::Exact;
     }
-    let from = model
+    let Some(from) = model
         .tables
         .iter()
-        .find(|t| t.columns.iter().any(|c| std::ptr::eq(c, d.fk)))?;
+        .find(|t| t.columns.iter().any(|c| std::ptr::eq(c, d.fk)))
+    else {
+        return KeyJoin::Unread;
+    };
     let source = |c: &Column| c.source_column.clone().unwrap_or_else(|| c.name.clone());
-    let many = super::texts(s, model, from, &source(d.fk))?;
-    let one = super::texts(s, model, d.table, &source(d.key))?;
+    let (Some(many), Some(one)) = (
+        super::texts(s, model, from, &source(d.fk)),
+        super::texts(s, model, d.table, &source(d.key)),
+    ) else {
+        return KeyJoin::Unread;
+    };
     let culture = model.culture.as_deref().unwrap_or("en-US");
     let storage = bicraft_vertipaq::system::TextStorage::for_culture(culture, true);
     let values = || {
@@ -626,11 +725,16 @@ fn text_join(s: &Session, model: &SemanticModel, d: &Dim<'_>) -> Option<bool> {
         e.2 |= key;
     }
     if !seen.values().any(|(_, several, key)| *several && *key) {
-        return Some(false);
+        return KeyJoin::Exact;
     }
-    // a key joined on a column of a dimension joined before it is not upper-cased
+    // values outside ASCII, or a key joined on a column of a dimension joined before it: the
+    // source's own upper-casing, read back
     if d.via.is_some() || !values().all(|(v, _)| v.is_ascii()) {
-        return None;
+        return if upper_agrees(s, model, from, d, (many.as_slice(), one.as_slice()), &storage) {
+            KeyJoin::Upper
+        } else {
+            KeyJoin::Whole
+        };
     }
     let upper = |v: &str| v.trim_end_matches(' ').to_ascii_uppercase();
     // by upper-cased text: the model's value and the dimension key spelt so
@@ -641,40 +745,132 @@ fn text_join(s: &Session, model: &SemanticModel, d: &Dim<'_>) -> Option<bool> {
         let e = storage.equivalence_key(v);
         let u = upper(v);
         if *by_model.entry(e.clone()).or_insert_with(|| u.clone()) != u {
-            return None;
+            return KeyJoin::Whole;
         }
         let at = by_upper.entry(u).or_insert((e.clone(), None));
         if at.0 != e {
-            return None;
+            return KeyJoin::Whole;
         }
         if key {
             match at.1 {
-                Some(k) if k != v.as_str() => return None,
+                Some(k) if k != v.as_str() => return KeyJoin::Whole,
                 _ => at.1 = Some(v.as_str()),
             }
         }
     }
-    Some(true)
+    KeyJoin::Upper
 }
 
-/// The columns of the one active, single-direction, many-to-one relationship from `fact` to
-/// `dim` on whole numbers or texts ([`key_kinds`]): (the fact's column, the dimension's key).
+/// Whether the source, joining the non-null values of `d`'s relationship column (`from`'s) to
+/// `d`'s keys, both upper-cased without trailing spaces as [`Dim::upper`] joins them, meets with
+/// each value exactly the dimension key the model relates it to (none when it relates it to
+/// none). No upper-casing is assumed: the source's own is read back as the distinct pairs (value,
+/// key met) of that join, one folded `GROUP BY` over the `LEFT JOIN` (at most
+/// `MAX_DISTINCT_TEXTS` pairs, the verdict kept for the session). The pairs must name each of the
+/// column's distinct values (`texts.0`, read under the join's comparison) once per key met, and no
+/// two dimension keys (`texts.1`) may be spelt the same once upper-cased by Unicode's case
+/// mapping (`é` and `É`, `ß` and `SS`, `ı` and `i`): a grouping of the pairs under the key's own
+/// collation could merge what each meets. `false` when the source would not answer it whole.
+fn upper_agrees(
+    s: &Session,
+    model: &SemanticModel,
+    from: &Table,
+    d: &Dim<'_>,
+    (many, one): (&[String], &[String]),
+    storage: &bicraft_vertipaq::system::TextStorage,
+) -> bool {
+    let (Some(left), Some(right)) = (
+        crate::direct_query::source_query(from),
+        crate::direct_query::source_query(d.table),
+    ) else {
+        return false;
+    };
+    let source = |c: &Column| m_text(&c.source_column.clone().unwrap_or_else(|| c.name.clone()));
+    let (fk, key) = (source(d.fk), source(d.key));
+    let upper = |c: &str| format!("each Text.Upper(Text.TrimEnd([#{c}], \" \"))");
+    let text = format!(
+        "let\n    bicraft_dq_l0 =\n{left}\n,\n    \
+         bicraft_dq_l1 = Table.SelectColumns(bicraft_dq_l0, {{{fk}}}),\n    \
+         bicraft_dq_l2 = Table.SelectRows(bicraft_dq_l1, each [#{fk}] <> null),\n    \
+         bicraft_dq_l3 = Table.AddColumn(bicraft_dq_l2, \"bicraft_dq_u\", {}),\n    \
+         bicraft_dq_r0 =\n{right}\n,\n    \
+         bicraft_dq_r1 = Table.SelectRows(bicraft_dq_r0, each [#{key}] <> null),\n    \
+         bicraft_dq_r2 = Table.AddColumn(bicraft_dq_r1, \"bicraft_dq_u\", {}),\n    \
+         bicraft_dq_n = Table.NestedJoin(bicraft_dq_l3, {{\"bicraft_dq_u\"}}, bicraft_dq_r2, \
+         {{\"bicraft_dq_u\"}}, \"bicraft_dq_n\", JoinKind.LeftOuter),\n    \
+         bicraft_dq_e = Table.ExpandTableColumn(bicraft_dq_n, \"bicraft_dq_n\", {{{key}}}, \
+         {{\"bicraft_dq_k\"}}),\n    \
+         bicraft_dq_g = Table.Group(bicraft_dq_e, {{{fk}, \"bicraft_dq_k\"}}, {{}})\n\
+         in\n    bicraft_dq_g",
+        upper(&fk),
+        upper(&key),
+    );
+    let cache_key = key_of(s, from, &text);
+    let known = cache(s).upper.get(&cache_key).copied();
+    if let Some(known) = known {
+        return known;
+    }
+    let pairs = || -> Option<Vec<(String, Option<String>)>> {
+        let mut opts = options(s, model, from, &left, &text).ok()?;
+        let folded = bicraft_data::m::folding::probe(&text, &opts)
+            .is_ok_and(|p| p.folding == bicraft_data::m::folding::Folding::Folded);
+        if !folded {
+            return None;
+        }
+        opts.limits.max_rows = opts.limits.max_rows.min(super::MAX_DISTINCT_TEXTS);
+        let data = bicraft_data::m::folding::diagnose(&text, &opts)
+            .ok()?
+            .result
+            .ok()?;
+        let cols = data.columns();
+        let (values, keys) = (cols.first()?, cols.get(1)?);
+        values
+            .values
+            .iter()
+            .zip(&keys.values)
+            .map(|(v, k)| match (v, k) {
+                (CellValue::Text(v), CellValue::Text(k)) => Some((v.clone(), Some(k.clone()))),
+                (CellValue::Text(v), CellValue::Null) => Some((v.clone(), None)),
+                _ => None,
+            })
+            .collect()
+    };
+    let agrees = pairs().is_some_and(|pairs| {
+        // the dimension keys: none spelt like another once upper-cased, by the model's value
+        let mut spelt: HashSet<String> = HashSet::new();
+        let mut keys: HashMap<bicraft_vertipaq::system::EquivalenceKey, &str> = HashMap::new();
+        for k in one {
+            if !spelt.insert(k.trim_end_matches(' ').to_uppercase())
+                || keys.insert(storage.equivalence_key(k), k.as_str()).is_some()
+            {
+                return false;
+            }
+        }
+        let mut met: HashMap<&str, Vec<Option<&str>>> = HashMap::new();
+        for (v, k) in &pairs {
+            met.entry(v.as_str()).or_default().push(k.as_deref());
+        }
+        met.len() == many.len()
+            && many.iter().all(|v| {
+                let want = keys.get(&storage.equivalence_key(v)).copied();
+                met.get(v.as_str()).is_some_and(|got| got.as_slice() == [want])
+            })
+    });
+    cache(s).upper.insert(cache_key, agrees);
+    agrees
+}
+
+/// The columns of the one active many-to-one relationship from `fact` to `dim` on whole numbers
+/// or texts ([`key_kinds`]), filtering one way or both: (the fact's column, the dimension's key).
+/// One filtering both ways is joined as one filtering one way: the copy keeps it, so the filters
+/// reach the dimension through the groups as they reach it through the rows (the groups hold every
+/// column a filter or the visual reads, and a dimension row no group names has no fact row any
+/// filter could keep).
 fn relation<'m>(
     model: &'m SemanticModel,
     fact: &'m Table,
     dim: &'m Table,
 ) -> Option<(&'m Column, &'m Column)> {
-    relation_both(model, fact, dim, false).map(|(fk, key, _)| (fk, key))
-}
-
-/// [`relation`], with `both`, also when it filters both ways (`bothDirections`): the two columns
-/// and whether it does.
-fn relation_both<'m>(
-    model: &'m SemanticModel,
-    fact: &'m Table,
-    dim: &'m Table,
-    both: bool,
-) -> Option<(&'m Column, &'m Column, bool)> {
     let mut found = None;
     for r in &model.relationships {
         let (Some(from), Some(to)) = (model_table(model, &r.from_table), model_table(model, &r.to_table))
@@ -701,7 +897,7 @@ fn relation_both<'m>(
             .cross_filtering_behavior
             .as_deref()
             .is_some_and(|c| c.eq_ignore_ascii_case("bothDirections"));
-        if backward || !many_to_one || !(single || (both && two_ways)) || found.is_some() {
+        if backward || !many_to_one || !(single || two_ways) || found.is_some() {
             return None;
         }
         let fk = data_column(fact, &r.from_column)?;
@@ -709,7 +905,43 @@ fn relation_both<'m>(
         if !key_kinds(fk, key) {
             return None;
         }
-        found = Some((fk, key, !single));
+        found = Some((fk, key));
+    }
+    found
+}
+
+/// The columns of the one active many-to-many relationship from `fact` to `dim` (a limited
+/// relationship: `toCardinality` many, the fact on its many `from` side) on whole numbers or texts
+/// ([`key_kinds`]), filtering one way or both: the fact's column and the dimension's; `None`
+/// when another active relationship links the two tables. A fact row then belongs to every
+/// group of the dimension holding its key, a key no dimension row holds to none (no blank row),
+/// and the total counts it once: the copy holds the fact's groups by its column and the
+/// dimension as its source holds it, and DAX relates them as it relates the rows.
+fn relation_many<'m>(
+    model: &'m SemanticModel,
+    fact: &'m Table,
+    dim: &'m Table,
+) -> Option<(&'m Column, &'m Column)> {
+    let mut found = None;
+    for r in &model.relationships {
+        if !r.is_active || !links(model, r, fact, dim) {
+            continue;
+        }
+        let is = |c: Option<&str>, v: &str| c.is_some_and(|c| c.eq_ignore_ascii_case(v));
+        let from_fact = model_table(model, &r.from_table).is_some_and(|x| std::ptr::eq(x, fact));
+        if found.is_some()
+            || !from_fact
+            || !is(r.to_cardinality.as_deref(), "many")
+            || is(r.from_cardinality.as_deref(), "one")
+        {
+            return None;
+        }
+        let fk = data_column(fact, &r.from_column)?;
+        let key = data_column(dim, &r.to_column)?;
+        if !key_kinds(fk, key) {
+            return None;
+        }
+        found = Some((fk, key));
     }
     found
 }
@@ -747,8 +979,10 @@ fn activatable<'m>(
 }
 
 /// The columns of the inactive relationship `r` an activation follows, when it is one
-/// [`relation`] would follow if it were active: many-to-one, single direction, on whole numbers
-/// or texts (the many side's column, the one side's key).
+/// [`relation`] would follow if it were active: many-to-one, filtering one way or both (joined as
+/// one filtering one way: the copy keeps it and each activating measure activates it over the
+/// groups, so the filters cross it as over the rows, see [`relation`]), on whole numbers or texts
+/// (the many side's column, the one side's key).
 fn activated_relation<'m>(model: &'m SemanticModel, r: &'m Relationship) -> Option<(&'m Column, &'m Column)> {
     let many_to_one = r
         .from_cardinality
@@ -757,16 +991,55 @@ fn activated_relation<'m>(model: &'m SemanticModel, r: &'m Relationship) -> Opti
         && r.to_cardinality
             .as_deref()
             .is_none_or(|c| c.eq_ignore_ascii_case("one"));
-    let single = r
-        .cross_filtering_behavior
-        .as_deref()
-        .is_none_or(|c| c.eq_ignore_ascii_case("oneDirection") || c.eq_ignore_ascii_case("automatic"));
-    if !many_to_one || !single {
+    let direction = r.cross_filtering_behavior.as_deref().is_none_or(|c| {
+        ["oneDirection", "automatic", "bothDirections"]
+            .iter()
+            .any(|x| c.eq_ignore_ascii_case(x))
+    });
+    if !many_to_one || !direction {
         return None;
     }
     let fk = data_column(model_table(model, &r.from_table)?, &r.from_column)?;
     let key = data_column(model_table(model, &r.to_table)?, &r.to_column)?;
     key_kinds(fk, key).then_some((fk, key))
+}
+
+/// The columns of the inactive relationship `r` from fact `t` an activation follows, when it is
+/// many-to-many ([`relation_many`] would read it if it were active: `toCardinality` many, the fact
+/// on its many `from` side, on whole numbers or texts, filtering one way or both): the fact's
+/// column and the dimension's. The dimension is then read whole ([`Dim::apart`]) and the copy keeps
+/// the relationship, each activating measure activating it over the groups keyed by the fact's
+/// column.
+fn activated_many<'m>(
+    model: &'m SemanticModel,
+    r: &'m Relationship,
+    t: &'m Table,
+) -> Option<(&'m Column, &'m Column)> {
+    let is = |c: Option<&str>, v: &str| c.is_some_and(|c| c.eq_ignore_ascii_case(v));
+    if !model_table(model, &r.from_table).is_some_and(|x| std::ptr::eq(x, t))
+        || !is(r.to_cardinality.as_deref(), "many")
+        || is(r.from_cardinality.as_deref(), "one")
+    {
+        return None;
+    }
+    let fk = data_column(t, &r.from_column)?;
+    let key = data_column(model_table(model, &r.to_table)?, &r.to_column)?;
+    key_kinds(fk, key).then_some((fk, key))
+}
+
+/// The columns of the many-to-many relationship pass `over` follows from `from` to `x`
+/// (`from`'s column, `x`'s): the relationship `over` activates when it links the fact `t` to `x`
+/// ([`activated_many`]), else the active one ([`relation_many`]).
+fn many_step<'m>(
+    model: &'m SemanticModel,
+    t: &'m Table,
+    (from, x): (&'m Table, &'m Table),
+    over: Option<&'m Relationship>,
+) -> Option<(&'m Column, &'m Column)> {
+    match over.filter(|r| std::ptr::eq(from, t) && links(model, r, from, x)) {
+        Some(r) => activated_many(model, r, t),
+        None => relation_many(model, from, x),
+    }
 }
 
 /// Whether `d` can be read with the fact: a DirectQuery or Dual table the session runs, not
@@ -793,28 +1066,27 @@ fn joinable<'m>(
         return None;
     }
     // the relationship a measure activates replaces the active one between the two tables
-    let (fk, key, both) = match over.filter(|r| links(model, r, t, d)) {
+    let (fk, key) = match over.filter(|r| links(model, r, t, d)) {
         Some(r) => {
             if !model_table(model, &r.from_table).is_some_and(|x| std::ptr::eq(x, t)) {
                 return None;
             }
-            let (fk, key) = activated_relation(model, r)?;
-            (fk, key, false)
+            activated_relation(model, r)?
         }
-        // a relationship filtering both ways for a dimension the visual reads ([`Grouped::both`])
-        None => relation_both(model, t, d, keyed)?,
+        None => relation(model, t, d)?,
     };
     Some(Dim {
         table: d,
         fk,
         key,
         via: None,
+        after: None,
         keyed,
         cols: Vec::new(),
         vals: Vec::new(),
         pass,
         upper: false,
-        both,
+        apart: false,
     })
 }
 
@@ -825,19 +1097,83 @@ const MAX_HOPS: usize = 5;
 /// Why a visual that could be answered from groups reads the rows, for its note: text keys spelt
 /// several ways that the source cannot match as the model does ([`text_join`]).
 const SPELT: &str = "a text key whose values are spelt several ways (case, trailing spaces) where \
-                     the source cannot match them as the model does (a value outside ASCII, or a key \
-                     joined through another dimension): the rows are read";
+                     the source cannot match them as the model does (non-ASCII keys, or keys joined \
+                     through another dimension, that the source's own upper-casing meets otherwise \
+                     than the model), of a dimension a RELATED reads, which cannot be read whole: \
+                     the rows are read";
 
-/// Why: a relationship filtering both ways, with a filter on another table than the fact.
-const BOTH_WAYS: &str = "a relationship filtering both ways, with a filter on another table than \
-                         the DirectQuery fact: the rows are read";
+/// Why: a text key whose distinct values the source does not read under an exact comparison
+/// ([`KeyJoin::Unread`]).
+const COLLATION: &str = "a text key the source does not compare exactly, even under an explicit binary \
+                         collation (a MySQL column whose collation could not be read), or with more \
+                         distinct values than are read: the rows are read";
 
-/// The tables through which fact `t` reaches `d` in [`relation`]s (`t` → m1 → … → `d`, `d` last),
-/// at most [`MAX_HOPS`] of them, when that chain is the only path between `t` and `d` through
-/// relationships, active or not, in either direction; `None` for no such chain or another path
-/// (an ambiguous one). The path is the only one when no relationship but its own links each step's
-/// two tables through the rest of the model.
-fn chain<'m>(model: &'m SemanticModel, t: &'m Table, d: &'m Table) -> Option<Vec<&'m Table>> {
+/// Why: row-level security applies to the session.
+const SECURED: &str = "row-level security applies: the rows are read";
+
+/// Why: something of the visual reads more than the values of its own cells.
+const FEATURES: &str = "the visual uses what groups cannot answer (a calculation group, a \
+                        decomposition tree, Show value as, sparklines, visual calculations, \
+                        conditional formatting, error bars, field parameters or a filter on values): \
+                        the rows are read";
+
+/// Why: a measure or field that is not one aggregate of the fact the source computes.
+const MEASURES: &str = "a measure or field that is not one aggregate of the DirectQuery table's \
+                        columns the source computes (SUM, MIN, MAX, COUNT, AVERAGE, COUNTROWS, \
+                        DISTINCTCOUNT, an iterator over a row expression), or aggregates of several \
+                        tables: the rows are read";
+
+/// Why: a filter that is not a condition on columns.
+const FILTERS: &str = "a filter the groups cannot test (not a condition on columns): the rows are read";
+
+/// Why: the aggregated table is not a DirectQuery table the session reads from its source.
+const FACT: &str = "the table the visual aggregates is not a DirectQuery table read from its \
+                    source here: the rows are read";
+
+/// Why: `USERELATIONSHIP` measures beside what another pass cannot hold.
+const PASSES: &str = "measures activating a relationship (USERELATIONSHIP) beside implicit \
+                      aggregations or distinct counts, or a relationship of another table: the rows \
+                      are read";
+
+/// Why: a table the visual reads that the fact's query cannot join.
+const TABLES: &str = "a table the visual reads (a column, a filter, a RELATED) that cannot be joined \
+                      to the DirectQuery fact at the source (another connection or storage mode, a \
+                      relationship of another kind, an ambiguous or longer path, a many-to-many one \
+                      beside measures activating another relationship): the rows are read";
+
+/// Why: a column, implicit aggregation or row expression the groups cannot hold.
+const COLUMNS: &str = "a column, an implicit aggregation or a row expression the groups cannot hold: \
+                       the rows are read";
+
+/// Why: an iterator's row expression the source does not compute, or its `RELATED` across a
+/// relationship the join does not follow.
+const ROW: &str = "an iterator whose row expression the source cannot compute as DAX does, or whose \
+                   RELATED follows a relationship the join cannot (many-to-many, inactive, \
+                   ambiguous, longer): the rows are read";
+
+/// Why: a joined dimension's key is not unique at the source.
+const UNIQUE: &str = "a dimension whose key is not unique at the source (the join would repeat the \
+                      fact's rows): the rows are read";
+
+/// Why: the grouped query was not answered as the model's rows would be.
+const SENT: &str = "the grouped query would not run whole at the source, failed, counted rows the \
+                    source does not compute as DAX does, or the visual could not be evaluated over \
+                    its groups: the rows are read";
+
+/// The tables through which fact `t` reaches `d` in [`relation`]s or [`relation_many`]s
+/// (`t` → m1 → … → `d`, `d` last), or from `t` through `over`, the relationship the pass
+/// activates, at most [`MAX_HOPS`] of them, when that chain is the only path between `t` and `d`
+/// through relationships, active or not, in either direction; `None` for no such chain or another
+/// path (an ambiguous one). The path is the only one when no relationship but its own links each
+/// step's two tables through the rest of the model.
+fn chain<'m>(
+    model: &'m SemanticModel,
+    t: &'m Table,
+    d: &'m Table,
+    over: Option<&'m Relationship>,
+) -> Option<Vec<&'m Table>> {
+    // a step from the fact on the relationship the pass activates
+    let activated = |b: &Table| over.is_some_and(|r| links(model, r, t, b));
     // the pairs of tables a relationship links, active or not
     let links: Vec<(&Table, &Table)> = model
         .relationships
@@ -849,7 +1185,8 @@ fn chain<'m>(model: &'m SemanticModel, t: &'m Table, d: &'m Table) -> Option<Vec
             ))
         })
         .collect();
-    // breadth-first over the relationships `relation` follows: (table, the one before, steps)
+    // breadth-first over the relationships `relation` and `relation_many` follow: (table, the one
+    // before, steps)
     let mut seen: Vec<(&Table, usize, usize)> = vec![(t, 0, 0)];
     let mut i = 0;
     let mut end = None;
@@ -861,7 +1198,10 @@ fn chain<'m>(model: &'m SemanticModel, t: &'m Table, d: &'m Table) -> Option<Vec
             if !std::ptr::eq(a, at) || seen.iter().any(|(x, _, _)| std::ptr::eq(*x, b)) {
                 continue;
             }
-            if relation(model, at, b).is_some() {
+            if (std::ptr::eq(at, t) && activated(b))
+                || relation(model, at, b).is_some()
+                || relation_many(model, at, b).is_some()
+            {
                 seen.push((b, i, steps + 1));
                 if std::ptr::eq(b, d) {
                     end = Some(seen.len() - 1);
@@ -925,7 +1265,8 @@ fn linked_around(links: &[(&Table, &Table)], a: &Table, b: &Table) -> bool {
 }
 
 /// The grouping pass `pass` of `v` needs (see [`Grouped::pass`]), when it can be answered from
-/// groups of one DirectQuery table and the dimensions it reaches.
+/// groups of one DirectQuery table and the dimensions it reaches; else `why` says what stopped it
+/// (the reason of the stage it was at), unless groups were not tried at all.
 fn grouped<'m>(
     s: &Session,
     st: &State,
@@ -933,15 +1274,17 @@ fn grouped<'m>(
     v: &Visual,
     applied: &Applied,
     pass: usize,
+    why: &mut Option<&'static str>,
 ) -> Option<Grouped<'m>> {
-    if st.security.is_some()
-        || s.direct_query.allow.is_empty()
-        || s.direct_query.rows_only
-        || v.fields.is_empty()
-    {
+    if s.direct_query.allow.is_empty() || s.direct_query.rows_only || v.fields.is_empty() {
+        return None;
+    }
+    if st.security.is_some() {
+        *why = Some(SECURED);
         return None;
     }
     // what reads more than the values of the visual's own cells
+    *why = Some(FEATURES);
     if model
         .tables
         .iter()
@@ -961,6 +1304,7 @@ fn grouped<'m>(
         return None;
     }
     // the measures the visual may evaluate (named anywhere in it), each a simple aggregate
+    *why = Some(MEASURES);
     let text = serde_json::to_string(v).unwrap_or_default();
     let mut measures: Vec<(&str, Simple)> = Vec::new();
     for m in model.tables.iter().flat_map(|t| t.measures.iter()) {
@@ -1024,6 +1368,7 @@ fn grouped<'m>(
     for (_, m) in &measures {
         add(&m.table)?;
     }
+    *why = Some(FILTERS);
     for it in &p.items {
         let Item::Cond(c) = it else { return None };
         for o in c.operands() {
@@ -1033,17 +1378,20 @@ fn grouped<'m>(
             add(table)?;
         }
     }
+    *why = Some(MEASURES);
     let t = match (fact, read.as_slice()) {
         (Some(t), _) => t,
         (None, [t]) => *t,
         _ => return None,
     };
+    *why = Some(FACT);
     if !crate::storage_mode::is_direct_query(model, t)
         || crate::direct_query::runnable(s, t).is_err()
         || computed_over(model, t)
     {
         return None;
     }
+    *why = Some(PASSES);
     // `USERELATIONSHIP`: the measures go by the relationship of the fact they activate (or none),
     // each set a pass of its own; no implicit aggregation reads the fact beside an activation,
     // and beside another pass no measure counts distinct values (a key of every pass's groups,
@@ -1092,6 +1440,7 @@ fn grouped<'m>(
         pass,
         passes: overs.len(),
     };
+    *why = Some(TABLES);
     for d in read.iter().copied().filter(|x| !std::ptr::eq(*x, t)) {
         if g.dims.iter().any(|x| std::ptr::eq(x.table, d)) {
             continue;
@@ -1100,38 +1449,90 @@ fn grouped<'m>(
             g.dims.push(dim);
             continue;
         }
-        // a dimension of a dimension (a snowflake): each table of the chain joined and read, the
-        // one before it holding the relationship's column (not beside an activated relationship)
-        if over.is_some() {
-            return None;
+        // many-to-many: the fact grouped by its column, the dimension read whole (the
+        // relationship the pass activates when it links the two)
+        if readable(s, model, d)
+            && let Some((fk, key)) = many_step(model, t, (t, d), over)
+        {
+            g.key(fk);
+            g.dims.push(Dim {
+                table: d,
+                fk,
+                key,
+                via: None,
+                after: None,
+                keyed: true,
+                cols: Vec::new(),
+                vals: Vec::new(),
+                pass,
+                upper: false,
+                apart: true,
+            });
+            continue;
         }
+        // a dimension of a dimension (a snowflake): each table of the chain joined and read, the
+        // one before it holding the relationship's column, the first step on the relationship the
+        // pass activates when it links the fact to that table; from a many-to-many step on, each
+        // table is read whole ([`Dim::apart`])
         let mut before: Option<usize> = None;
         let mut from = t;
-        for x in chain(model, t, d)? {
+        for x in chain(model, t, d, over)? {
             let at = match g.dims.iter().position(|y| std::ptr::eq(y.table, x)) {
                 Some(at) => at,
                 None => {
-                    let dim = match before {
-                        None => joinable(s, model, t, x, true, (over, pass))?,
-                        Some(p) => {
-                            if !readable(s, model, x) {
-                                return None;
+                    if !readable(s, model, x) {
+                        return None;
+                    }
+                    let after = before.and_then(|p| g.dims.get(p)).is_some_and(|y| y.apart);
+                    let joined = match (before, after) {
+                        (_, true) => None,
+                        (None, false) => joinable(s, model, t, x, true, (over, pass)),
+                        (Some(p), false) => match relation(model, from, x) {
+                            Some((fk, key)) => {
+                                let prev = g.dims.get_mut(p)?;
+                                prev.col(fk);
+                                let via = prev.joined(p, fk);
+                                Some(Dim {
+                                    table: x,
+                                    fk,
+                                    key,
+                                    via: Some(via),
+                                    after: Some(p),
+                                    keyed: true,
+                                    cols: Vec::new(),
+                                    vals: Vec::new(),
+                                    pass,
+                                    upper: false,
+                                    apart: false,
+                                })
                             }
-                            let (fk, key) = relation(model, from, x)?;
-                            let prev = g.dims.get_mut(p)?;
-                            prev.col(fk);
-                            let via = prev.joined(p, fk);
+                            None => None,
+                        },
+                    };
+                    let dim = match joined {
+                        Some(dim) => dim,
+                        None => {
+                            let (fk, key) = match many_step(model, t, (from, x), over) {
+                                Some(keys) => keys,
+                                None if after => relation(model, from, x)?,
+                                None => return None,
+                            };
+                            match before {
+                                None => g.key(fk),
+                                Some(p) => g.dims.get_mut(p)?.col(fk),
+                            }
                             Dim {
                                 table: x,
                                 fk,
                                 key,
-                                via: Some(via),
+                                via: None,
+                                after: before,
                                 keyed: true,
                                 cols: Vec::new(),
                                 vals: Vec::new(),
                                 pass,
                                 upper: false,
-                                both: false,
+                                apart: true,
                             }
                         }
                     };
@@ -1144,6 +1545,7 @@ fn grouped<'m>(
         }
     }
     // a column of the fact is a key; one of a dimension a column of its join
+    *why = Some(COLUMNS);
     let column = |g: &mut Grouped<'m>, table: &str, name: &str| -> Option<()> {
         let tt = model_table(model, table)?;
         let c = data_column(tt, name)?;
@@ -1203,6 +1605,7 @@ fn grouped<'m>(
             }
         }
     }
+    *why = Some(MEASURES);
     for ((name, m), a) in measures.iter().zip(&activations) {
         if !same(*a, over) {
             continue;
@@ -1222,12 +1625,15 @@ fn grouped<'m>(
             None => None,
         };
         if let Some(it) = &m.row {
+            *why = Some(ROW);
             let (value, filter) = &**it;
             // a `RELATED` column: a joined column of its dimension, which may only be joined; one
             // reached through middle tables is joined after the last of them, each on the column
             // of the one before it
             let mut related = |d: &'m Table, c: &'m Column| -> Option<String> {
                 let j = match g.dims.iter().position(|x| std::ptr::eq(x.table, d)) {
+                    // `RELATED` does not follow a many-to-many relationship
+                    Some(j) if g.dims.get(j).is_some_and(|x| x.apart) => return None,
                     Some(j) => j,
                     None => match joinable(s, model, t, d, false, (over, pass)) {
                         Some(dim) => {
@@ -1235,13 +1641,14 @@ fn grouped<'m>(
                             g.dims.len() - 1
                         }
                         None => {
-                            if over.is_some() {
-                                return None;
-                            }
+                            // in a pass activating a relationship of the fact, its first step is
+                            // that relationship, as `RELATED` follows it (G204)
                             let mut before: Option<usize> = None;
                             let mut from = t;
-                            for x in chain(model, t, d)? {
+                            for x in chain(model, t, d, over)? {
                                 let at = match g.dims.iter().position(|y| std::ptr::eq(y.table, x)) {
+                                    // `RELATED` reads no value of a dimension read whole
+                                    Some(at) if g.dims.get(at).is_some_and(|y| y.apart) => return None,
                                     Some(at) => at,
                                     None => {
                                         let dim = match before {
@@ -1257,12 +1664,13 @@ fn grouped<'m>(
                                                     fk,
                                                     key,
                                                     via: Some(via),
+                                                    after: Some(p),
                                                     keyed: false,
                                                     cols: Vec::new(),
                                                     vals: Vec::new(),
                                                     pass,
                                                     upper: false,
-                                                    both: false,
+                                                    apart: false,
                                                 }
                                             }
                                         };
@@ -1359,6 +1767,7 @@ fn grouped<'m>(
                     .push(c.source_column.clone().unwrap_or_else(|| c.name.clone()));
             }
             g.measures.push(((*name).to_string(), activate(expr)));
+            *why = Some(MEASURES);
             continue;
         }
         let sum_of = |g: &mut Grouped<'m>, func: Func| dax_ref(&t.name, &g.hidden(func, col));
@@ -1387,6 +1796,10 @@ fn grouped<'m>(
         };
         g.measures.push(((*name).to_string(), activate(expr)));
     }
+    if g.settle().is_none() {
+        *why = Some(COLUMNS);
+        return None;
+    }
     // names the copy adds: never one the model has
     let taken = |n: &str| {
         t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(n))
@@ -1402,15 +1815,16 @@ fn grouped<'m>(
             .chain((0..d.vals.len()).map(move |k| dim_val(d.pass, j, k)))
     });
     if g.aggs.iter().any(|a| {
-        g.keys.iter().any(|k| k.name.eq_ignore_ascii_case(&a.target)) || (a.target == a.alias && taken(&a.alias))
+        g.keys.iter().any(|k| k.name.eq_ignore_ascii_case(&a.target))
+            || (a.target == a.alias && taken(&a.alias))
     }) || g.added.iter().any(|(n, _)| taken(n))
         || dim_names.into_iter().any(|n| taken(&n))
-        // the relationship's column holds the dimension's key: not a key of its own too
-        || g.dims.iter().any(|d| d.keyed && g.keys.iter().any(|k| std::ptr::eq(*k, d.fk)))
         || (g.keys.is_empty() && g.aggs.is_empty() && g.dims.is_empty())
     {
+        *why = Some(COLUMNS);
         return None;
     }
+    *why = None;
     Some(g)
 }
 
@@ -1429,7 +1843,8 @@ fn joined_query(
         .iter()
         .find(|(x, _)| std::ptr::eq(*x, g.table))
         .map_or(&[], |(_, c)| c.as_slice());
-    if g.dims.is_empty() {
+    // a many-to-many dimension is not joined ([`Dim::apart`])
+    if g.dims.iter().all(|d| d.apart) {
         return Some(wrap(expr, Some(read), conds, Some(group)));
     }
     let source = |c: &Column| c.source_column.clone().unwrap_or_else(|| c.name.clone());
@@ -1448,7 +1863,7 @@ fn joined_query(
         ));
         last = "bicraft_dq_rows".into();
     }
-    for (j, d) in g.dims.iter().enumerate() {
+    for (j, d) in g.dims.iter().enumerate().filter(|(_, d)| !d.apart) {
         let dexpr = crate::direct_query::source_query(d.table)?;
         let key = source(d.key);
         let mut dconds = vec![format!("[#{}] <> null", m_text(&key))];
@@ -1726,7 +2141,7 @@ fn answer(
             ..Column::default()
         });
     }
-    for (j, d) in g.dims.iter().enumerate() {
+    for (j, d) in g.dims.iter().enumerate().filter(|(_, d)| !d.apart) {
         if d.keyed && d.via.is_some() {
             fetched.push(Column {
                 name: dim_key(d.pass, j),
@@ -1759,7 +2174,12 @@ fn answer(
         .keys
         .iter()
         .map(|c| source(c))
-        .chain(g.dims.iter().filter(|d| d.via.is_none()).map(|d| source(d.fk)))
+        .chain(
+            g.dims
+                .iter()
+                .filter(|d| d.via.is_none() && !d.apart)
+                .map(|d| source(d.fk)),
+        )
         .chain(g.aggs.iter().filter_map(|a| a.source.clone()))
         .chain(g.reads.iter().cloned())
     {
@@ -1768,7 +2188,7 @@ fn answer(
         }
     }
     let mut keys: Vec<String> = g.keys.iter().map(|c| m_text(&source(c))).collect();
-    for (j, d) in g.dims.iter().enumerate().filter(|(_, d)| d.keyed) {
+    for (j, d) in g.dims.iter().enumerate().filter(|(_, d)| d.keyed && !d.apart) {
         keys.push(m_text(&dim_key(d.pass, j)));
         keys.extend((0..d.cols.len()).map(|k| m_text(&dim_col(d.pass, j, k))));
     }
@@ -1909,48 +2329,47 @@ pub(super) fn compute(
     limits: &PreviewLimits,
     why: &mut Option<&'static str>,
 ) -> Option<Value> {
-    let first = grouped(s, st, model, v, applied, 0)?;
+    let first = grouped(s, st, model, v, applied, 0, why)?;
     let mut gs: Vec<Grouped<'_>> = Vec::with_capacity(first.passes);
     let passes = first.passes;
     gs.push(first);
     for pass in 1..passes {
-        gs.push(grouped(s, st, model, v, applied, pass)?);
+        gs.push(grouped(s, st, model, v, applied, pass, why)?);
     }
     let t = gs.first()?.table;
-    // a relationship filtering both ways: one pass, filtered on the fact's own columns only (a
-    // filter on another table also reaches the dimension's rows back through the fact, which is
-    // not checked against the groups)
-    if gs.iter().flat_map(|g| g.dims.iter()).any(|d| d.both) {
-        let mut elsewhere = gs.len() > 1;
-        for it in &plan(applied).items {
-            let Item::Cond(c) = it else {
-                elsewhere = true;
+    for g in &mut gs {
+        // the dimensions in the order they were joined, each before those joined after it
+        for j in 0..g.dims.len() {
+            let d = g.dims.get(j)?;
+            if d.apart {
                 continue;
-            };
-            for o in c.operands() {
-                if let Operand::Col { table, .. } = o {
-                    elsewhere |= !model_table(model, table).is_some_and(|x| std::ptr::eq(x, t));
-                }
             }
-        }
-        if elsewhere {
-            *why = Some(BOTH_WAYS);
-            return None;
-        }
-    }
-    for d in gs.iter_mut().flat_map(|g| g.dims.iter_mut()) {
-        if !unique_key(s, model, d) {
-            return None;
-        }
-        match text_join(s, model, d) {
-            Some(upper) => d.upper = upper,
-            None => {
-                *why = Some(SPELT);
+            let upper = match text_join(s, model, d) {
+                KeyJoin::Exact => false,
+                KeyJoin::Upper => true,
+                // text keys the source cannot match as the model does: the dimension read whole,
+                // DAX relating the keys as stored
+                KeyJoin::Whole => {
+                    if g.apart(j).is_none() {
+                        *why = Some(SPELT);
+                        return None;
+                    }
+                    continue;
+                }
+                KeyJoin::Unread => {
+                    *why = Some(COLLATION);
+                    return None;
+                }
+            };
+            if !unique_key(s, model, d) {
+                *why = Some(UNIQUE);
                 return None;
             }
+            g.dims.get_mut(j)?.upper = upper;
         }
     }
     let pushed = pushable(s, st, model, v, applied);
+    *why = Some(SENT);
     let answers: Vec<Answer> = gs
         .iter()
         .map(|g| answer(s, model, g, &pushed))
@@ -2002,7 +2421,8 @@ pub(super) fn compute(
     for (g, a) in gs.iter().zip(&answers) {
         for (j, d) in g.dims.iter().enumerate() {
             let i = model.tables.iter().position(|x| std::ptr::eq(x, d.table))?;
-            let rows = if broken && d.keyed {
+            // a many-to-many dimension is always read so ([`relation_many`])
+            let rows = if (broken && d.keyed) || d.apart {
                 if dims.iter().any(|(x, _)| *x == i) {
                     continue;
                 }
@@ -2055,6 +2475,7 @@ pub(super) fn compute(
     if d.get("status").and_then(Value::as_str) != Some("ok") {
         return None;
     }
+    *why = None;
     // the swapped fields keep their name, kind and type
     for sw in &swaps {
         let shown = v.fields.get(sw.field).and_then(|b| b.display_name.clone());

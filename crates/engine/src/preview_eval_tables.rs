@@ -832,7 +832,7 @@ impl Engine<'_, '_> {
                             table: *table,
                             row: rows.get(r).copied().unwrap_or(0),
                         }];
-                        self.related_value(c, &rc)?
+                        self.related_value(c, &rc, s.fc, true)?
                     }
                     (None, Tab::Tuples { .. }) => return super::internal(),
                 });
@@ -924,7 +924,7 @@ impl Engine<'_, '_> {
                 let mut row = kv.clone();
                 if !items.is_empty() {
                     let sub = subset(&t, &members);
-                    let filters = self.tab_filters(&sub)?;
+                    let filters = self.tab_filters(s.fc, &sub)?;
                     let mut fc = if s.rc.is_empty() {
                         s.fc.child()
                     } else {
@@ -1754,6 +1754,21 @@ impl Engine<'_, '_> {
             .collect()
     }
 
+    /// Puts the variables of `bindings` in scope for the type of an expression, each with the
+    /// columns of the table it holds and the type of the scalar it holds, as far as they can be
+    /// told without evaluating it (a binding reads the ones before it).
+    fn bind_types(&mut self, bindings: &[bicraft_dax::ast::Binding], depth: usize) {
+        for b in bindings {
+            let c = self.static_cols(&b.value, depth);
+            let t = if c.is_none() {
+                self.static_type(&b.value, depth)
+            } else {
+                None
+            };
+            self.type_tables.push((b.name.clone(), c, t));
+        }
+    }
+
     /// The columns of a table expression, with their types, when they can be told without
     /// evaluating it: what `[Name]` reads in an iterator over it (`SUMX(SELECTCOLUMNS(…, "i",
     /// T[Int]), [i])` is an integer, as in the engine; Desktop 2.160).
@@ -1773,11 +1788,11 @@ impl Engine<'_, '_> {
         };
         match e {
             Expr::Name { name, .. } => {
-                if let Some((_, c)) = self
+                if let Some((_, c, _)) = self
                     .type_tables
                     .iter()
                     .rev()
-                    .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                    .find(|(n, ..)| n.eq_ignore_ascii_case(name))
                 {
                     return c.clone();
                 }
@@ -1786,10 +1801,7 @@ impl Engine<'_, '_> {
             }
             Expr::Var { bindings, body, .. } => {
                 let n = self.type_tables.len();
-                for b in bindings {
-                    let c = self.static_cols(&b.value, d);
-                    self.type_tables.push((b.name.clone(), c));
-                }
+                self.bind_types(bindings, d);
                 let out = self.static_cols(body, d);
                 self.type_tables.truncate(n);
                 out
@@ -2042,16 +2054,22 @@ impl Engine<'_, '_> {
                 }
             },
             Expr::Var { bindings, body, .. } => {
-                // the tables it binds, for an iterator over them in the body
+                // the tables and scalars it binds, for an iterator over them and the variables
+                // the body reads (`VAR x = 1 RETURN x` is an integer, as in the engine; Desktop
+                // 2.161.851.0)
                 let n = self.type_tables.len();
-                for b in bindings {
-                    let c = self.static_cols(&b.value, d);
-                    self.type_tables.push((b.name.clone(), c));
-                }
+                self.bind_types(bindings, d);
                 let t = self.static_type(body, d);
                 self.type_tables.truncate(n);
                 t
             }
+            // a variable: the type of the scalar it holds
+            Expr::Name { name, .. } => self
+                .type_tables
+                .iter()
+                .rev()
+                .find(|(n, ..)| n.eq_ignore_ascii_case(name))
+                .and_then(|(.., t)| *t),
             Expr::Call { name, args, .. } => {
                 let up = name.to_ascii_uppercase();
                 let first = |eng: &mut Self| arg(args, 0).and_then(|a| eng.static_type(a, d));

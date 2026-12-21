@@ -1,16 +1,17 @@
 //! The scalar functions stage 3 adds to the local SQL subset, on values: `TRIM`, `REPLACE`,
 //! `INSTR`/`STRPOS`, `CONCAT`, `SIGN`, DuckDB's `FLOOR` and `CEIL`, `TYPEOF`, and the date functions
 //! (SQLite's `date`, `time`, `datetime` and `strftime` with their modifiers; DuckDB's
-//! `date_trunc`, `year`, `month`, `day` and `strftime`), each with its engine's rules
-//! (docs/formats/local-sql.md, *Functions*).
+//! `date_trunc`, `year`, `month`, `day` and `strftime`, and `INTERVAL` arithmetic), each with its
+//! engine's rules (docs/formats/local-sql.md, *Functions*).
 //!
 //! Role: evaluate value sql
 
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-use bicraft_locale::calendar::{civil_from_days, day_of_year, days_from_civil};
+use bicraft_locale::calendar::{civil_from_days, day_of_year, days_from_civil, days_in_month};
 
+use super::ast::IntervalUnit;
 use super::val::{IntTy, VRes, Val, int64, pow10, sqlite_prefix};
 
 /// The longest text a function builds, in bytes (`REPLACE` and `CONCAT` can multiply their
@@ -502,6 +503,78 @@ fn duck_moment(v: &Val) -> VRes<Option<Moment>> {
             );
         }
     }))
+}
+
+/// A DATE or TIMESTAMP plus (or minus, `sub`) `n` times an interval of `per` months, days and
+/// microseconds, as DuckDB adds one (`Interval::Add`): the months first, the day clipped to the
+/// new month's last; then the days; then the microseconds' whole days, and their rest added to
+/// the time of day, carrying into the date. A TIMESTAMP; an infinite one stays as it is.
+pub(crate) fn duck_shift(base: &Val, n: i128, per: [i64; 3], sub: bool) -> VRes<Val> {
+    let range = || "An INTERVAL is out of range.".to_string();
+    let part = |k: i64| -> VRes<i64> {
+        let x = i128::from(k).checked_mul(n).ok_or_else(range)?;
+        let x = if sub {
+            x.checked_neg().ok_or_else(range)?
+        } else {
+            x
+        };
+        i64::try_from(x).map_err(|_| range())
+    };
+    let (months, days, micros) = (part(per[0])?, part(per[1])?, part(per[2])?);
+    // DuckDB keeps months and days in 32 bits
+    if i32::try_from(months).is_err() || i32::try_from(days).is_err() {
+        return Err(range());
+    }
+    let (mut date, mut time) = match base {
+        Val::Date(d) => (i64::from(*d), 0),
+        Val::Ts(us) => (us.div_euclid(US_PER_DAY), us.rem_euclid(US_PER_DAY)),
+        Val::Other(v, "DATE" | "TIMESTAMP") => return Ok(Val::Other(v.clone(), "TIMESTAMP")),
+        _ => return Err("BIcraft's SQL subset adds an INTERVAL to DATE and TIMESTAMP values only.".into()),
+    };
+    let out = || "A TIMESTAMP is out of range.".to_string();
+    if months != 0 {
+        let (y, m, d) = civil_from_days(date);
+        let total = y
+            .checked_mul(12)
+            .and_then(|t| t.checked_add(m - 1))
+            .and_then(|t| t.checked_add(months))
+            .ok_or_else(out)?;
+        let (y, m) = (total.div_euclid(12), total.rem_euclid(12) + 1);
+        date = days_from_civil(y, m, d.min(days_in_month(y, m)));
+    }
+    date = date
+        .checked_add(days)
+        .and_then(|x| x.checked_add(micros / US_PER_DAY))
+        .ok_or_else(out)?;
+    time += micros % US_PER_DAY;
+    if time >= US_PER_DAY {
+        time -= US_PER_DAY;
+        date = date.checked_add(1).ok_or_else(out)?;
+    } else if time < 0 {
+        time += US_PER_DAY;
+        date = date.checked_sub(1).ok_or_else(out)?;
+    }
+    date.checked_mul(US_PER_DAY)
+        .and_then(|x| x.checked_add(time))
+        .map(Val::Ts)
+        .ok_or_else(out)
+}
+
+/// The months, days and microseconds of DuckDB's `INTERVAL 'text'`, for text of whole amounts
+/// each followed by its unit (`'1 month 2 days'`, `'-90 minutes'`); `None` for other text.
+pub(crate) fn interval_text(text: &str) -> Option<[i64; 3]> {
+    let mut words = text.split_whitespace();
+    let mut total = [0i64; 3];
+    let mut any = false;
+    while let Some(amount) = words.next() {
+        let n: i64 = amount.parse().ok()?;
+        let unit = IntervalUnit::from_word(words.next()?)?;
+        for (t, k) in total.iter_mut().zip(unit.span()) {
+            *t = t.checked_add(n.checked_mul(k)?)?;
+        }
+        any = true;
+    }
+    any.then_some(total)
 }
 
 /// DuckDB's `year`, `month` or `day` (`part` 0, 1 or 2) of a DATE or TIMESTAMP, as BIGINT.

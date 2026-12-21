@@ -35,6 +35,8 @@ pub(crate) struct ColMeta {
     pub typed: bool,
     pub aff: char,
     pub fam: Fam,
+    /// A DuckDB integer column's declared type, which holds even where the column is NULL.
+    pub int: Option<IntTy>,
     /// A DuckDB expression without `AS` whose name BIcraft does not reproduce: the construct
     /// that keeps it from it (`Odbc.Query` refuses it; a view names it).
     pub unnamed: Option<Rc<str>>,
@@ -302,6 +304,11 @@ enum B {
     Key(usize),
     /// A subquery as a value, after `IN` or in `EXISTS`.
     Sub(Rc<SubPlan>),
+    /// DuckDB's DATE or TIMESTAMP plus (or minus, `true`) an amount times an interval of
+    /// months, days and microseconds.
+    Shift(Box<B>, Box<B>, [i64; 3], bool),
+    /// DuckDB's DATE minus DATE, in days.
+    DateDiff(Box<B>, Box<B>),
 }
 
 /// What a subquery gives its expression.
@@ -406,7 +413,8 @@ enum Func {
     FloorCeil(bool),
     /// SQLite's `MAX`/`MIN` of several values, DuckDB's `GREATEST`/`LEAST` (`true` for the
     /// largest).
-    Extreme(bool),
+    /// … with the declared type of its DuckDB integer column arguments.
+    Extreme(bool, Option<IntTy>),
     TypeOf,
     /// SQLite's `date`, `time` and `datetime` (their output format), or `strftime` (`None`: the
     /// format is the first argument).
@@ -438,6 +446,8 @@ struct Bound {
     b: B,
     fam: Fam,
     aff: char,
+    /// A DuckDB integer column's declared type.
+    int: Option<IntTy>,
 }
 
 /// The columns an expression may name: each relation of FROM with its qualifier, at its offset
@@ -581,7 +591,7 @@ fn has_aggregate(e: &Expr) -> bool {
         }
         Expr::InQuery { expr, .. } => has_aggregate(expr),
         Expr::Neg(x) | Expr::Pos(x) | Expr::Not(x) | Expr::Cast(x, _) => has_aggregate(x),
-        Expr::IsNull { expr, .. } => has_aggregate(expr),
+        Expr::IsNull { expr, .. } | Expr::Interval { amount: expr, .. } => has_aggregate(expr),
         Expr::Binary(_, a, b) => has_aggregate(a) || has_aggregate(b),
         Expr::InList { expr, list, .. } => has_aggregate(expr) || list.iter().any(has_aggregate),
         Expr::Between { expr, low, high, .. } => {
@@ -1072,6 +1082,7 @@ impl Cx<'_> {
                             typed: false,
                             aff: ' ',
                             fam: Fam::Any,
+                            int: None,
                             unnamed,
                         },
                         None,
@@ -1658,7 +1669,12 @@ impl Cx<'_> {
 
     fn bound(&self, b: B, fam: Fam, aff: char) -> Bound {
         let fam = if self.d == Dialect::Sqlite { Fam::Any } else { fam };
-        Bound { b, fam, aff }
+        Bound {
+            b,
+            fam,
+            aff,
+            int: None,
+        }
     }
 
     /// SQLite's affinities for a comparison of `a` and `b`; DuckDB's check that the two can be
@@ -1714,6 +1730,7 @@ impl Cx<'_> {
                     b: B::Key(k),
                     fam: g.map_or(Fam::Any, |g| g.fam),
                     aff: g.map_or(' ', |g| g.aff),
+                    int: g.and_then(|g| g.int),
                 });
             }
             if let Expr::Column { qualifier, name } = e
@@ -1724,6 +1741,7 @@ impl Cx<'_> {
                         b: B::Key(k),
                         fam: c.fam,
                         aff: c.aff,
+                        int: c.int,
                     });
                 }
                 return refuse(format!(
@@ -1749,12 +1767,14 @@ impl Cx<'_> {
                     b: B::Col(p),
                     fam: c.fam,
                     aff: c.aff,
+                    int: c.int,
                 },
                 // a column of an enclosing query: its value in the row the subquery runs for
                 Resolved::Outer(x, c) => Bound {
                     b: B::Lit(x),
                     fam: c.fam,
                     aff: c.aff,
+                    int: c.int,
                 },
             },
             Expr::Neg(x) => {
@@ -1772,6 +1792,15 @@ impl Cx<'_> {
                 let x = self.bind(x, sc, specs, mode)?;
                 self.condition_fam(x.fam, "NOT")?;
                 self.bound(B::Not(bx(x.b)), Fam::Bool, ' ')
+            }
+            Expr::Binary(op @ (BinOp::Add | BinOp::Sub), a, b)
+                if d == Dialect::Duckdb
+                    && (matches!(**a, Expr::Interval { .. }) || matches!(**b, Expr::Interval { .. })) =>
+            {
+                self.bind_shift(*op, a, b, sc, specs, mode)?
+            }
+            Expr::Interval { .. } => {
+                return refuse("an INTERVAL value outside `+` or `-` with a DATE or a TIMESTAMP");
             }
             Expr::Binary(op, a, b) => {
                 let mut a = self.bind(a, sc, specs, mode)?;
@@ -1820,6 +1849,10 @@ impl Cx<'_> {
                             BinOp::IntDiv => Op::IntDiv,
                             _ => Op::Mod,
                         };
+                        // DuckDB's DATE minus DATE: the days between them, as BIGINT
+                        if d == Dialect::Duckdb && o == Op::Sub && a.fam == Fam::Date && b.fam == Fam::Date {
+                            return Ok(self.bound(B::DateDiff(bx(a.b), bx(b.b)), Fam::Int, ' '));
+                        }
                         let fam = self.arith_fam(o, a.fam, b.fam)?;
                         self.bound(B::Arith(o, bx(a.b), bx(b.b)), fam, ' ')
                     }
@@ -1926,6 +1959,7 @@ impl Cx<'_> {
                     b: B::Cast(bx(x.b), ty.name.clone(), ty.args.clone()),
                     fam,
                     aff,
+                    int: None,
                 }
             }
             Expr::Func {
@@ -1992,6 +2026,7 @@ impl Cx<'_> {
                     b: B::Lit(Val::Null),
                     fam: c.fam,
                     aff: c.aff,
+                    int: c.int,
                 };
                 let co = self.coerce(&mut x, &mut y, "IN")?;
                 (SubKind::In(x.b, co, not), Fam::Bool, ' ')
@@ -2337,11 +2372,16 @@ impl Cx<'_> {
                 }
             }
             "min" | "max" if scalar_minmax && d == Dialect::Sqlite => {
-                (Func::Extreme(name == "max"), Fam::Any)
+                (Func::Extreme(name == "max", None), Fam::Any)
             }
             "greatest" | "least" if d == Dialect::Duckdb => {
                 arity(!args.is_empty())?;
-                (Func::Extreme(name == "greatest"), self.common(&fams, &upper)?)
+                // DuckDB types the result from its columns' declared types, on every row
+                let declared = bound.iter().filter_map(|b| b.int).reduce(IntTy::combine);
+                (
+                    Func::Extreme(name == "greatest", declared),
+                    self.common(&fams, &upper)?,
+                )
             }
             "typeof" if d == Dialect::Sqlite => {
                 arity(args.len() == 1)?;
@@ -2402,6 +2442,58 @@ impl Cx<'_> {
     }
 
     /// DuckDB's type of `op` on two families.
+    /// DuckDB's `x + INTERVAL …`, `INTERVAL … + x` or `x - INTERVAL …` for a DATE or TIMESTAMP
+    /// `x`: a TIMESTAMP. The amount is a whole number: a column, a literal or a string of one.
+    fn bind_shift(
+        &self,
+        op: BinOp,
+        a: &Expr,
+        b: &Expr,
+        sc: &Scope<'_>,
+        specs: &mut Vec<AggSpec>,
+        mode: &Mode<'_>,
+    ) -> Res<Bound> {
+        let (base, amount, unit) = match (a, b) {
+            (Expr::Interval { .. }, Expr::Interval { .. }) => {
+                return refuse("arithmetic on two INTERVAL values");
+            }
+            (Expr::Interval { amount, unit }, base) if op == BinOp::Add => (base, amount, unit),
+            (Expr::Interval { .. }, _) => return refuse("subtracting a value from an INTERVAL"),
+            (base, Expr::Interval { amount, unit }) => (base, amount, unit),
+            _ => return refuse("an INTERVAL value outside `+` or `-` with a DATE or a TIMESTAMP"),
+        };
+        let x = self.bind(base, sc, specs, mode)?;
+        if !matches!(x.fam, Fam::Date | Fam::Ts | Fam::Null) {
+            return refuse(format!(
+                "INTERVAL arithmetic on {} values in DuckDB",
+                x.fam.name()
+            ));
+        }
+        let (n, per) = match (unit, &**amount) {
+            (None, Expr::Str(text)) => match funcs::interval_text(text) {
+                Some(per) => (B::Lit(int64(1)), per),
+                None => return refuse(format!("the INTERVAL '{text}'")),
+            },
+            (None, _) => return refuse("an INTERVAL without its unit"),
+            (Some(u), Expr::Str(text)) => match text.trim().parse::<i64>() {
+                Ok(n) => (B::Lit(int64(n)), u.span()),
+                Err(_) => return refuse(format!("an INTERVAL amount '{text}' that is not a whole number")),
+            },
+            (Some(u), e) => {
+                let n = self.bind(e, sc, specs, mode)?;
+                if !matches!(n.fam, Fam::Int | Fam::Null) {
+                    return refuse(format!("an INTERVAL amount of {} values", n.fam.name()));
+                }
+                (n.b, u.span())
+            }
+        };
+        Ok(self.bound(
+            B::Shift(Box::new(x.b), Box::new(n), per, op == BinOp::Sub),
+            Fam::Ts,
+            ' ',
+        ))
+    }
+
     fn arith_fam(&self, op: Op, a: Fam, b: Fam) -> Res<Fam> {
         if self.d == Dialect::Sqlite {
             return Ok(Fam::Any);
@@ -2583,6 +2675,16 @@ impl Cx<'_> {
             B::Cast(x, name, args) => v(val::cast(&self.eval(x, row, g)?, name, args, d))?,
             B::Func(f, args, fam) => self.func(*f, args, *fam, row, g)?,
             B::Sub(p) => self.sub(p, row, g)?,
+            B::Shift(x, n, per, sub) => match (self.eval(x, row, g)?, self.eval(n, row, g)?) {
+                (Val::Null, _) | (_, Val::Null) => Val::Null,
+                (x, Val::Int(n, ..)) => v(funcs::duck_shift(&x, n, *per, *sub))?,
+                _ => return refuse("an INTERVAL amount that is not a whole number"),
+            },
+            B::DateDiff(a, b) => match (self.eval(a, row, g)?, self.eval(b, row, g)?) {
+                (Val::Date(a), Val::Date(b)) => Val::Int(i128::from(a) - i128::from(b), IntTy::I64, false),
+                (Val::Null, _) | (_, Val::Null) => Val::Null,
+                _ => return refuse("subtracting an infinite DATE"),
+            },
         })
     }
 
@@ -2801,7 +2903,7 @@ impl Cx<'_> {
             }
             Func::Sign => v(funcs::sign(&arg(0)?, d == Dialect::Duckdb))?,
             Func::FloorCeil(up) => v(funcs::floor_ceil(&arg(0)?, up))?,
-            Func::Extreme(max) => {
+            Func::Extreme(max, declared) => {
                 let mut vals = Vec::with_capacity(args.len());
                 for i in 0..args.len() {
                     let x = arg(i)?;
@@ -2814,7 +2916,7 @@ impl Cx<'_> {
                     }
                     vals.push(x);
                 }
-                let int_ty = extreme_int_type(&vals);
+                let int_ty = extreme_int_type(&vals, declared);
                 let mut best: Option<Val> = None;
                 for x in vals {
                     let x = widen(x, fam);
@@ -3004,11 +3106,12 @@ fn align_decimals(rel: &mut Rel) {
     }
 }
 
-/// DuckDB's integer type of `GREATEST` or `LEAST` over these values: the types of the integers
-/// that are not literals together, an integer literal adding its own only when its value does
-/// not fit them (`greatest(tiny, 1)` is TINYINT, `greatest(tiny, 300)` INTEGER).
-fn extreme_int_type(vals: &[Val]) -> Option<IntTy> {
-    let mut ty: Option<IntTy> = None;
+/// DuckDB's integer type of `GREATEST` or `LEAST` over these values: the declared types of its
+/// integer columns (NULL on this row or not) and the types of the other integers that are not
+/// literals together, an integer literal adding its own only when its value does not fit them
+/// (`greatest(tiny, 1)` is TINYINT, `greatest(tiny, 300)` INTEGER).
+fn extreme_int_type(vals: &[Val], declared: Option<IntTy>) -> Option<IntTy> {
+    let mut ty: Option<IntTy> = declared;
     for v in vals {
         if let Val::Int(_, t, false) = v {
             ty = Some(ty.map_or(*t, |a| IntTy::combine(a, *t)));

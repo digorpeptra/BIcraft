@@ -1,7 +1,18 @@
-//! DAX text for the formula bar ([`crate::formula`]): a small lexer for the syntax colours, the
-//! completion context at the cursor, the suggestions it gets from the model's names and the
-//! engine's function list, and the call the cursor is in (the signature help). Pure functions
-//! over the text, no engine (the browser links none); any text, any cursor, never a panic.
+//! L0 DAX text services for the formula bar and the language server: a small lexer for the syntax
+//! colours, the completion context at the cursor, the suggestions it gets from the model's names
+//! and the engine's function list, and the call the cursor is in (the signature help). Pure
+//! functions over the text, no engine (the browser links none); any text, any cursor, never a panic.
+//! Role: complete dax-expression (ui)
+//!
+//! A foundation crate: no workspace dependency, usable by every layer (`cargo xtask layers`).
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
 
 use std::ops::Range;
 

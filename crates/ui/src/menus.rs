@@ -170,8 +170,30 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
     // the phone canvas has gestures and a menu of its own (crate::mobile); read on a narrow
     // window, it is not edited
     if crate::mobile::drawn(app) {
+        // a table's or matrix's cells keep their selection and Copy items there (G190)
+        let secondary = resp
+            .secondary_clicked()
+            .then(|| resp.interact_pointer_pos())
+            .flatten()
+            .or_else(|| crate::keyboard::menu_key(resp));
+        if let Some(pos) = secondary {
+            let hit = app.hit_at_screen(pos);
+            crate::cell_select::menu_opened(app, hit.as_ref());
+            crate::drill::remember_menu_hit(app, hit);
+        }
         if crate::mobile::editing(app) {
             crate::mobile::on_phone(app, ui, resp, rect, zoom);
+        } else if let Some(v) = app
+            .drill
+            .menu_hit
+            .as_ref()
+            .filter(|h| h.cell.is_some())
+            .map(|h| h.visual.clone())
+        {
+            crate::keyboard::context_menu(resp, |ui| {
+                ui.set_min_width(180.0);
+                copy_items(app, ui, &v);
+            });
         }
         return;
     }
@@ -192,6 +214,7 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
         .or_else(|| crate::keyboard::menu_key(resp));
     if let Some(pos) = secondary {
         let hit = app.hit_at_screen(pos);
+        crate::cell_select::menu_opened(app, hit.as_ref());
         crate::drill::remember_menu_hit(app, hit);
         // the menu's Paste puts the clip at the pointer
         app.canvas.menu_at = (zoom > 0.0)
@@ -273,46 +296,57 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
     crate::export_dialog::show(app, ui.ctx());
 }
 
-/// What a table's or matrix's value right-clicked copies: the cell's text (a value cell, a
-/// matrix's row header; `None` on a table's grouping column, whose cell the hit map does not
-/// tell) and the data point (its fields' names, then their texts, as two tab-separated lines).
-/// `None` on another visual or another region.
-fn copy_texts(vtype: &str, hit: &bicraft_render::hits::Hit) -> Option<(Option<String>, String)> {
+/// The texts of a table's or matrix's cell right-clicked: its value without its formatting
+/// ([`bicraft_render::hits::GridCell::value`]: a value, a table's grouping cell, a matrix's row
+/// header; a cell that shows no data value, such as a column header, gives the text it shows)
+/// and its row under the column names, as the cells show them (the tooltip's rows; none on a
+/// matrix's column header). `None` on other visuals.
+fn copy_texts(vtype: &str, hit: &bicraft_render::hits::Hit) -> Option<(Option<String>, Option<String>)> {
     let matrix = vtype.eq_ignore_ascii_case("pivotTable");
-    if !(matrix || vtype.eq_ignore_ascii_case("tableEx")) || hit.tip.is_empty() {
+    if !(matrix || vtype.eq_ignore_ascii_case("tableEx")) {
         return None;
     }
     let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-    let value = if matrix {
-        hit.tip.last().map(|(_, v)| clean(v))
-    } else {
+    let value = match &hit.cell {
+        Some(c) => Some(clean(c.value.as_deref().unwrap_or(&c.text))),
+        None if matrix => hit.tip.last().map(|(_, v)| clean(v)),
         // a table's value cell: the column of its select action's `measure`
-        hit.action_for(false)
+        None => hit
+            .action_for(false)
             .and_then(|a| a.get("measure").and_then(Value::as_u64))
             .and_then(|m| usize::try_from(m).ok())
             .and_then(|m| hit.tip.get(m))
-            .map(|(_, v)| clean(v))
+            .map(|(_, v)| clean(v)),
     };
     let line = |f: &dyn Fn(&(String, String)) -> String| hit.tip.iter().map(f).collect::<Vec<_>>().join("\t");
-    let selection = format!("{}\n{}", line(&|(k, _)| clean(k)), line(&|(_, v)| clean(v)));
-    Some((value, selection))
+    let row =
+        (!hit.tip.is_empty()).then(|| format!("{}\n{}", line(&|(k, _)| clean(k)), line(&|(_, v)| clean(v))));
+    (value.is_some() || row.is_some()).then_some((value, row))
 }
 
 /// Copy value and Copy selection, first in a table's or matrix's menu when the right click
-/// landed on its values ([`copy_texts`]); the status bar (a live region) says it was copied.
-fn copy_items(app: &mut App, ui: &mut Ui, visual: &str) {
+/// landed on a cell ([`copy_texts`]): Copy selection copies the cells selected
+/// ([`crate::cell_select`]) when there are several, else the row right-clicked; the status bar
+/// (a live region) says it was copied. The phone layout's menus show them too
+/// ([`crate::mobile`]), where the phone read on a narrow window selects no visual.
+pub(crate) fn copy_items(app: &mut App, ui: &mut Ui, visual: &str) {
     let Some(hit) = app.drill.menu_hit.as_ref().filter(|h| h.visual == visual) else {
         return;
     };
-    let Some(sel) = app.cmd.visual.as_ref() else {
-        return;
+    let page = match app.cmd.visual.as_ref() {
+        Some(sel) => sel.page.clone(),
+        None => match app.page_names().get(app.active_page()) {
+            Some((name, ..)) => name.clone(),
+            None => return,
+        },
     };
-    let vtype = crate::rich::snap_visual(app, &sel.page, &sel.visual)
+    let vtype = crate::rich::snap_visual(app, &page, visual)
         .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_default();
-    let Some((value, selection)) = copy_texts(&vtype, hit) else {
+    let Some((value, row)) = copy_texts(&vtype, hit) else {
         return;
     };
+    let cells = crate::cell_select::of(app, visual).is_some_and(|s| s.cells.len() > 1);
     let l = app.lang;
     let mut copied = None;
     if let Some(v) = value
@@ -320,8 +354,13 @@ fn copy_items(app: &mut App, ui: &mut Ui, visual: &str) {
     {
         copied = Some(v);
     }
-    if ui.button(l.t("Copy selection", "Copier la sélection")).clicked() {
-        copied = Some(selection);
+    if (cells || row.is_some()) && ui.button(l.t("Copy selection", "Copier la sélection")).clicked() {
+        if cells {
+            crate::cell_select::copy(app, ui.ctx(), visual);
+            ui.close();
+        } else {
+            copied = row;
+        }
     }
     if let Some(text) = copied {
         ui.ctx().copy_text(text);

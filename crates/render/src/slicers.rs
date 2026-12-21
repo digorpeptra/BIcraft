@@ -231,6 +231,30 @@ fn distinct(rows: &[Vec<Value>], c: usize) -> Vec<Value> {
     out
 }
 
+/// A slicer's items: the values held (`vals`, with their `labels`), from place `offset` among
+/// `all`. The snapshot's values, or a window of them read past those (`data.offset`,
+/// `visual.rows`), among every value of the result when the app reads them as the reader
+/// scrolls (#35): an item not held yet is left blank until it comes.
+struct Items<'a> {
+    vals: &'a [Value],
+    labels: &'a [String],
+    offset: usize,
+    all: usize,
+}
+
+impl<'a> Items<'a> {
+    /// The scroll range: every item.
+    fn len(&self) -> usize {
+        self.all
+    }
+
+    /// The item at place `i`, when held.
+    fn get(&self, i: usize) -> Option<(&'a Value, &'a String)> {
+        let k = i.checked_sub(self.offset)?;
+        Some((self.vals.get(k)?, self.labels.get(k)?))
+    }
+}
+
 /// Draws a slicer body. `default_mode`: `slicer` (the classic slicer, whose snapshot gives the
 /// mode), `list` (`listSlicer`), `tiles` (`advancedSlicerVisual`) or `text` (`textSlicer`).
 pub fn slicer_v2(
@@ -251,6 +275,23 @@ pub fn slicer_v2(
         if t.is_empty() { ctx.blank() } else { t }
     };
     let labels: Vec<String> = vals.iter().map(label).collect();
+    // one field's values: a window of them read further takes its place among all of them; a
+    // hierarchy's top-level items, a window of them (`data.categories`, its items' rows)
+    let window = ds.cats.as_ref().filter(|_| ds.cols.len() > 1);
+    let offset = window.map_or(ds.offset, |w| w.offset);
+    let held = offset.saturating_add(vals.len());
+    let items = Items {
+        vals: &vals,
+        labels: &labels,
+        offset,
+        all: match window {
+            Some(w) => w.all.max(held),
+            None if ctx.reads_further() && !ds.fake && ds.cols.len() == 1 => {
+                ds.total_rows.unwrap_or(0).max(held)
+            }
+            None => held,
+        },
+    };
     if matches!(default_mode, "list" | "tiles" | "text") {
         // Desktop shows these visuals' title (the field name) by default; drawn here when the
         // container did not draw one and the report does not hide it
@@ -276,8 +317,8 @@ pub fn slicer_v2(
             None => return,
         };
         match default_mode {
-            "list" => new_list(&mut sub, ctx, b2, &st, &vals, &labels),
-            "tiles" => buttons(&mut sub, ctx, b2, &st, &vals, &labels),
+            "list" => new_list(&mut sub, ctx, b2, &st, &items),
+            "tiles" => buttons(&mut sub, ctx, b2, &st, &items),
             _ => text_slicer(&mut sub, ctx, b2, &st, name),
         }
         cv.draw(&sub, 0.0, top, 1.0);
@@ -316,8 +357,8 @@ pub fn slicer_v2(
         "list".to_string()
     };
     match mode.as_str() {
-        "dropdown" => dropdown(cv, ctx, b, top, &st, &vals, &labels),
-        "tiles" => tiles(cv, ctx, b, top, &st, &vals, &labels),
+        "dropdown" => dropdown(cv, ctx, b, top, &st, &items),
+        "tiles" => tiles(cv, ctx, b, top, &st, &items),
         "between" | "before" | "after" => {
             // a decimal column without a format string shows two decimals in the inputs
             let mut rcf = cf.clone();
@@ -354,7 +395,7 @@ pub fn slicer_v2(
         }
         _ => {
             let level2 = ds.cols.len() > 1;
-            list(cv, ctx, b, top, &st, &vals, &labels, level2)
+            list(cv, ctx, b, top, &st, &items, level2)
         }
     }
 }
@@ -395,6 +436,7 @@ fn scrolled(
         count: n,
         all: n,
         step,
+        per: 1,
         bar: (b.w - BAR_W, top, BAR_W, track),
         thumb: (thumb_y, len),
     };
@@ -482,16 +524,7 @@ fn chevron_right(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, c: Rgb) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn list(
-    cv: &mut Canvas,
-    ctx: &Ctx<'_>,
-    b: Bx,
-    top: f32,
-    st: &State,
-    vals: &[Value],
-    labels: &[String],
-    hierarchy: bool,
-) {
+fn list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &Items<'_>, hierarchy: bool) {
     let p = pal(ctx, st);
     let w = words(ctx);
     let fnt = Font::new(&ctx.font, p.item_px);
@@ -535,7 +568,7 @@ fn list(
     // the rows: "Select all" first, then the values; those that fit whole are drawn, from the
     // reader's row when they overflow (#35)
     let select_all = st.select_all && st.single != Some(true) && !st.strict;
-    let n = vals.len().saturating_add(usize::from(select_all));
+    let n = items.len().saturating_add(usize::from(select_all));
     let room = b.h - y - bs;
     let whole = if room < 0.0 {
         0
@@ -579,19 +612,12 @@ fn list(
         let t = ctx.fonts.fit(&fnt, s, (w_items - tx - 2.0).max(0.0));
         base_text(cv, ctx, &t, fnt.clone(), p.item, tx, y + base, Anchor::Start);
     };
-    for k in first..n {
+    for k in (first..n).take(MAX_ITEMS) {
         if y + bs > b.h {
             break;
         }
         if select_all && k == 0 {
-            let on = vals.iter().filter(|x| st.is_on(x)).count();
-            let state = if on == 0 {
-                0
-            } else if on >= vals.len() {
-                1
-            } else {
-                2
-            };
+            let state = select_all_state(st, items);
             row(
                 cv,
                 y,
@@ -602,8 +628,10 @@ fn list(
             );
         } else {
             let i = k.saturating_sub(usize::from(select_all));
-            let (Some(x), Some(s)) = (vals.get(i), labels.get(i)) else {
-                break;
+            let Some((x, s)) = items.get(i) else {
+                // not held yet (#35): blank until it comes
+                y += pitch;
+                continue;
             };
             row(
                 cv,
@@ -618,21 +646,49 @@ fn list(
     }
 }
 
+/// "Select all"'s check box over every value of the slicer, not only those held (#35): 0 clear,
+/// 1 checked, 2 mixed. When the items held are all of them, those selected among them; when
+/// values are read further (a window of them held), the selection's own count among all of them:
+/// a selected value the other filters leave out stays listed (the interaction oracle, G29), so
+/// each value it names is one of them.
+fn select_all_state(st: &State, items: &Items<'_>) -> u8 {
+    let all = items.len();
+    let on = if items.offset == 0 && items.vals.len() >= all {
+        items.vals.iter().filter(|x| st.is_on(x)).count()
+    } else if st.sel.is_empty() {
+        0
+    } else {
+        let named = st.sel.len().min(all);
+        if st.inverted {
+            all.saturating_sub(named)
+        } else {
+            named
+        }
+    };
+    if on == 0 {
+        0
+    } else if on >= all {
+        1
+    } else {
+        2
+    }
+}
+
 // --- classic tiles (horizontal list) --------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn tiles(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, vals: &[Value], labels: &[String]) {
+fn tiles(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &Items<'_>) {
     let p = pal(ctx, st);
     let fnt = Font::new(&ctx.font, p.item_px);
     let (x0, x1) = (18.5f32, (b.w - 17.5).max(19.5));
     let y0 = top + 2.0;
     let mut th = (b.h - y0 + 1.0).max(8.0);
     // as many tiles as fit at 60 px or more each
-    let n = vals.len().clamp(1, (((x1 - x0) / 60.0).floor() as usize).max(1));
+    let n = items.len().clamp(1, (((x1 - x0) / 60.0).floor() as usize).max(1));
     let pitch = (x1 - x0) / n as f32;
     // tiles past the visual's width scroll sideways from the reader's tile (#35): a bar under
     // them (BIcraft's choice: Desktop's arrows at the sides were not observed)
-    let total = vals.len();
+    let total = items.len();
     let mut first = 0;
     // the tiles the keyboard walks (`Check`): every one when they scroll, one per scroll step
     let mut count = n.min(total);
@@ -652,6 +708,7 @@ fn tiles(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, vals: &[Va
             count: total,
             all: total,
             step: pitch,
+            per: 1,
             bar: (x0, y0 + th, track, BAR_W),
             thumb: (thumb_x, len),
         };
@@ -665,7 +722,10 @@ fn tiles(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, vals: &[Va
             1.0,
         );
     }
-    for (k, (x, s)) in vals.iter().zip(labels).skip(first).take(n).enumerate() {
+    for k in 0..n {
+        let Some((x, s)) = items.get(first.saturating_add(k)) else {
+            continue;
+        };
         let tx = x0 + k as f32 * pitch;
         let on = st.is_on(x);
         if on {
@@ -709,10 +769,13 @@ fn tiles(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, vals: &[Va
 
 // --- dropdown -----------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-fn dropdown(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, vals: &[Value], labels: &[String]) {
+/// A dropdown slicer's box, and its list for the app's popup: the items held (the snapshot's, or
+/// a window of them read further) with their place among all of them (`offset`, `all`), so the
+/// popup scrolls through every item (#35).
+fn dropdown(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &Items<'_>) {
     let p = pal(ctx, st);
     let w = words(ctx);
+    let (vals, labels) = (items.vals, items.labels);
     let picked: Vec<&String> = vals
         .iter()
         .zip(labels)
@@ -749,7 +812,7 @@ fn dropdown(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, vals: &
     chevron_down(cv, x0 + bw - 18.3, y0 + 11.6, 12.0, 6.0, CHEVRON_C, 1.0);
     // the list of items with their state, "Select all" first (the viewer's `slDropPopup`)
     if ctx.ix.on() {
-        let items: Vec<Value> = vals
+        let list: Vec<Value> = vals
             .iter()
             .zip(labels)
             .take(MAX_ITEMS)
@@ -759,7 +822,8 @@ fn dropdown(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, vals: &
             .then(|| json!({"label": w.select_all, "on": st.sel.is_empty()}));
         let popup = ctx.ix.popup(
             "dropdown",
-            json!({"items": items, "select_all": select_all, "single": st.single == Some(true) || st.strict}),
+            json!({"items": list, "offset": items.offset, "all": items.len(), "select_all": select_all,
+                   "single": st.single == Some(true) || st.strict}),
         );
         cv.hit(ctx.ix.hit(
             HitShape::Rect {
@@ -1183,7 +1247,7 @@ fn relative(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, fmt: &d
 
 // --- new list slicer (listSlicer) ------------------------------------------------------------
 
-fn new_list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, vals: &[Value], labels: &[String]) {
+fn new_list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, items: &Items<'_>) {
     let fnt = Font::new(&ctx.font, 8.0 * PT);
     let text_c = ctx.classic_ink(ctx.classes.fg, NEW_TEXT_C, ctx.fg);
     // single select by default (radio buttons); multi select shows check boxes
@@ -1197,12 +1261,17 @@ fn new_list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, vals: &[Value], l
     } else {
         ((room / pitch).floor() as usize).saturating_add(1)
     };
-    let (first, bar) = scrolled(cv, ctx, b, 0.0, vals.len(), whole, pitch);
+    let (first, bar) = scrolled(cv, ctx, b, 0.0, items.len(), whole, pitch);
     let w_items = b.w - bar;
-    for (k, (x, s)) in vals.iter().zip(labels).enumerate().skip(first) {
+    for k in (first..items.len()).take(MAX_ITEMS) {
         if y + d > b.h {
             break;
         }
+        let Some((x, s)) = items.get(k) else {
+            // not held yet (#35): blank until it comes
+            y += pitch;
+            continue;
+        };
         let shape = HitShape::Rect {
             x: 0.0,
             y: y - 9.0,
@@ -1215,7 +1284,7 @@ fn new_list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, vals: &[Value], l
             state: u8::from(on),
             radio,
             index: k,
-            count: vals.len(),
+            count: items.len(),
             per_row: 1,
         };
         cv.hit(
@@ -1264,10 +1333,10 @@ fn new_list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, vals: &[Value], l
 
 // --- button slicer (advancedSlicerVisual) ----------------------------------------------------
 
-fn buttons(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, vals: &[Value], labels: &[String]) {
+fn buttons(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, items: &Items<'_>) {
     let fnt = Font::new(&ctx.font, 8.0 * PT).weight(600);
     let text_c = ctx.classic_ink(ctx.classes.fg, NEW_TEXT_C, ctx.fg);
-    let n = vals.len().max(1);
+    let n = items.len().max(1);
     let gap = 8.0f32;
     let cols = n.min(((b.w + gap) / 100.0).floor().max(1.0) as usize).max(1);
     let rows = n.div_ceil(cols);
@@ -1279,12 +1348,16 @@ fn buttons(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, vals: &[Value], la
     let (first, bar) = scrolled(cv, ctx, b, 0.0, rows, whole, bh + gap);
     let bw = ((b.w - bar + gap) / cols as f32 - gap).max(4.0);
     let skip = first.saturating_mul(cols);
-    for (index, (x, s)) in vals.iter().zip(labels).enumerate().take(MAX_ITEMS).skip(skip) {
+    for index in (skip..items.len()).take(MAX_ITEMS) {
         let k = index.saturating_sub(skip);
         let (cx, cy) = ((k % cols) as f32 * (bw + gap), (k / cols) as f32 * (bh + gap));
         if cy >= b.h {
             break;
         }
+        let Some((x, s)) = items.get(index) else {
+            // not held yet (#35): blank until it comes
+            continue;
+        };
         let shape = HitShape::Rect {
             x: cx,
             y: cy,
@@ -1297,7 +1370,7 @@ fn buttons(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, vals: &[Value], la
             state: u8::from(on),
             radio: st.single == Some(true) || st.strict,
             index,
-            count: vals.len().min(MAX_ITEMS),
+            count: items.len(),
             per_row: cols,
         };
         cv.hit(

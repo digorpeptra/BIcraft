@@ -24,8 +24,18 @@
 //!   `objects` and drops the reader's own selection of that slicer.
 //!
 //! `options` says what applying the bookmark changes, as Desktop's Data / Display / Current page
-//! checkboxes do: `suppressData`, `suppressDisplay`, `suppressActiveSection`, and
-//! `applyOnlyToTargetVisuals` with `targetVisualNames` for a bookmark of some visuals.
+//! checkboxes do: `suppressData`, `suppressDisplay`, `suppressActiveSection` (written only when
+//! true), and `applyOnlyToTargetVisuals` for a bookmark of some visuals ("Selected visuals").
+//! As Power BI Desktop 2.161.851.0 wrote them on 2026-12-18 (docs/interaction-oracle.md "Matrix
+//! cells, scatter points, bookmark options"), `targetVisualNames` names the visuals selected on
+//! the canvas when the bookmark was added (the visual whose data points are selected; `[]`
+//! without one, the visuals given for a bookmark of some visuals), `explorationState.version`
+//! is `1.3` when a container holds a data-point selection
+//! or a drill state and `1.0` otherwise, and the sections hold every visual of the page, also in
+//! a bookmark of some visuals (applying it changes only those). Desktop also wrote
+//! `preserveNewVisualVisibility: true`, with bookmark schema 2.3.0; BIcraft writes schema 2.1.0,
+//! which has no such option, so a capture leaves it out (an option change keeps it where the
+//! bookmark holds it).
 //!
 //! - the data points selected in a visual, as its container's `highlight`
 //!   (`interact_highlight.rs`); applying the bookmark selects them again in the session.
@@ -48,8 +58,10 @@ const META: &str = "definition/bookmarks/bookmarks.json";
 const BOOKMARK_SCHEMA: &str =
     "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/bookmark/2.1.0/schema.json";
 const META_SCHEMA: &str = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/bookmarksMetadata/1.0.0/schema.json";
-/// `explorationState.version`, the value this module writes.
-const STATE_VERSION: &str = "1.0.0";
+/// `explorationState.version` of a state without data-point selections or drill states, and
+/// with one (Desktop 2.161.851.0 wrote `1.0` and `1.3`).
+const STATE_VERSION: &str = "1.0";
+const STATE_VERSION_POINTS: &str = "1.3";
 /// Most bookmarks (and groups) one report holds.
 const MAX_BOOKMARKS: usize = 1_000;
 /// Longest bookmark display name, in characters.
@@ -131,9 +143,12 @@ fn push_entry(list: &mut Vec<Value>, r: &Report, name: &str, group: Option<(&str
     let doc = &b.document;
     let options = doc.get("options").cloned().unwrap_or(Value::Null);
     let flag = |k: &str| options.get(k).and_then(Value::as_bool) == Some(true);
+    // the visuals it applies to: Desktop also names the canvas's selected visuals without
+    // "Selected visuals", which then apply to all
     let targets: Vec<Value> = options
         .get("targetVisualNames")
         .and_then(Value::as_array)
+        .filter(|_| flag("applyOnlyToTargetVisuals"))
         .map(|a| a.iter().take(MAX_TARGETS).cloned().collect())
         .unwrap_or_default();
     let state = doc.get("explorationState");
@@ -218,6 +233,7 @@ pub(crate) fn bookmark_capture(s: &mut Session, p: &Value) -> Result<Value, Stri
     let targets = targets_param(p)?;
     let view = s.interactions.clone();
     let shown = shown_report(s);
+    let culture = model_locale(s);
     let out = {
         let (_, r) = parts(s)?;
         if r.bookmarks.len() >= MAX_BOOKMARKS {
@@ -247,13 +263,25 @@ pub(crate) fn bookmark_capture(s: &mut Session, p: &Value) -> Result<Value, Stri
         doc.insert("$schema".into(), json!(BOOKMARK_SCHEMA));
         doc.insert("name".into(), json!(name));
         doc.insert("displayName".into(), json!(display_name));
+        // the visuals selected on the canvas: those given, else the selection's source
+        let canvas: Vec<String> = match &targets {
+            Some(list) => list.clone(),
+            None => view.selected_visual(&page).into_iter().collect(),
+        };
         doc.insert(
             "options".into(),
-            options_json(data, display, current_page, targets.as_deref()),
+            options_json(
+                data,
+                display,
+                current_page,
+                targets.is_some(),
+                Some(&canvas),
+                false,
+            ),
         );
         doc.insert(
             "explorationState".into(),
-            state_of(r, &view, shown.as_ref(), &page, targets.as_deref()),
+            state_of(r, &view, shown.as_ref(), &page, culture),
         );
         let mut meta = meta(r)?;
         place_item(&mut meta, &name, group)?;
@@ -280,12 +308,12 @@ pub(crate) fn bookmark_update(s: &mut Session, p: &Value) -> Result<Value, Strin
     let key = str_param(p, "bookmark")?;
     let view = s.interactions.clone();
     let shown = shown_report(s);
+    let culture = model_locale(s);
     let (name, changed, page) = {
         let (_, r) = parts(s)?;
         let i = bookmark_index(r, key)?;
         let page = current_page_name(r)?;
-        let targets = bookmark_targets(r, i);
-        let state = state_of(r, &view, shown.as_ref(), &page, targets.as_deref());
+        let state = state_of(r, &view, shown.as_ref(), &page, culture);
         let Some(b) = r.bookmarks.get_mut(i) else {
             return Err("internal: bookmark index out of range".into());
         };
@@ -392,9 +420,11 @@ pub(crate) fn bookmark_set(s: &mut Session, p: &Value) -> Result<Value, String> 
             let d = flag("suppressData", data);
             let s2 = flag("suppressDisplay", display);
             let c = flag("suppressActiveSection", current_page);
-            let t = targets.as_deref();
-            let next = if let Some(list) = t {
-                options_json(!d, !s2, !c, Some(list))
+            let preserve = opts.get("preserveNewVisualVisibility").and_then(Value::as_bool) == Some(true);
+            let next = if let Some(list) = targets.as_deref() {
+                // `visuals: null` or `[]`: every visual (All visuals), no target list
+                let listed = Some(list).filter(|l| !l.is_empty());
+                options_json(!d, !s2, !c, listed.is_some(), listed, preserve)
             } else {
                 let kept: Vec<String> = opts
                     .get("targetVisualNames")
@@ -402,11 +432,8 @@ pub(crate) fn bookmark_set(s: &mut Session, p: &Value) -> Result<Value, String> 
                     .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                     .unwrap_or_default();
                 let apply_only = opts.get("applyOnlyToTargetVisuals").and_then(Value::as_bool) == Some(true);
-                if apply_only && !kept.is_empty() {
-                    options_json(!d, !s2, !c, Some(&kept))
-                } else {
-                    options_json(!d, !s2, !c, None)
-                }
+                let listed = opts.get("targetVisualNames").is_some().then_some(kept.as_slice());
+                options_json(!d, !s2, !c, apply_only && !kept.is_empty(), listed, preserve)
             };
             if o.get("options") != Some(&next) {
                 o.insert("options".into(), next);
@@ -827,23 +854,23 @@ fn shown_report(s: &Session) -> Option<Report> {
 }
 
 /// The `explorationState` of the report now: its page, its hidden and spotlit visuals, the
-/// reader's sorts, its filters and its slicers' selections as `shown` shows them (only the
-/// visuals of `targets` when given).
+/// reader's sorts, its filters and its slicers' selections as `shown` shows them, every visual
+/// of every page (a bookmark of some visuals applies to those only, as Desktop's). `culture`
+/// formats the cached values of data-point selections.
 fn state_of(
     r: &Report,
     view: &Interactions,
     shown: Option<&Report>,
     page: &str,
-    targets: Option<&[String]>,
+    culture: &bicraft_locale::Locale,
 ) -> Value {
     let mut sections = Map::new();
+    // a data-point selection or a drill state makes it version 1.3
+    let mut points = false;
     for pg in &r.pages {
         let mut containers = Map::new();
         let shown_page = shown.and_then(|s| s.pages.iter().find(|p| p.name == pg.name));
         for v in &pg.visuals {
-            if targets.is_some_and(|t| !t.contains(&v.name)) {
-                continue;
-            }
             let mut st = Map::new();
             let seen = shown_page
                 .and_then(|p| p.visuals.iter().find(|x| x.name == v.name))
@@ -866,6 +893,7 @@ fn state_of(
             }
             // the reader's drill: the levels shown, a matrix's expansion, the values drilled into
             let drill = crate::interact::drill::capture(view, &pg.name, v);
+            points |= drill.is_some();
             if let Some(d) = &drill {
                 single.insert("activeProjections".into(), d.active.clone());
                 if let Some(e) = &d.expansion {
@@ -876,8 +904,9 @@ fn state_of(
                 st.insert("singleVisual".into(), Value::Object(single));
             }
             // the data points selected in it (interact_highlight.rs)
-            if let Some(h) = crate::interact::highlight::capture(view, &pg.name, v) {
+            if let Some(h) = crate::interact::highlight::capture(view, &pg.name, v, culture) {
                 st.insert("highlight".into(), h);
+                points = true;
             }
             if let Some(f) = v
                 .filter_config
@@ -910,7 +939,12 @@ fn state_of(
         sections.insert(pg.name.clone(), Value::Object(sec));
     }
     let mut expl = Map::new();
-    expl.insert("version".into(), json!(STATE_VERSION));
+    let version = if points {
+        STATE_VERSION_POINTS
+    } else {
+        STATE_VERSION
+    };
+    expl.insert("version".into(), json!(version));
     expl.insert("activeSection".into(), json!(page));
     if let Some(f) = r
         .filter_config
@@ -996,41 +1030,49 @@ pub(crate) fn restore_filters(cfg: &mut Option<Value>, state: &Value) -> bool {
     }
 }
 
-/// The `options` object a capture or an option change writes.
-fn options_json(data: bool, display: bool, current_page: bool, targets: Option<&[String]>) -> Value {
+/// A bookmark's `options` as Desktop 2.161.851.0 writes them: the suppress flags that are true,
+/// `applyOnlyToTargetVisuals` for a bookmark of some visuals, the visuals selected on the canvas
+/// (`targets`, when given) and `preserveNewVisualVisibility` when `preserve`.
+fn options_json(
+    data: bool,
+    display: bool,
+    current_page: bool,
+    apply_only: bool,
+    targets: Option<&[String]>,
+    preserve: bool,
+) -> Value {
     let mut o = Map::new();
-    o.insert("suppressData".into(), json!(!data));
-    o.insert("suppressDisplay".into(), json!(!display));
-    o.insert("suppressActiveSection".into(), json!(!current_page));
-    if let Some(list) = targets {
+    for (k, on) in [
+        ("suppressData", !data),
+        ("suppressDisplay", !display),
+        ("suppressActiveSection", !current_page),
+    ] {
+        if on {
+            o.insert(k.into(), json!(true));
+        }
+    }
+    if apply_only {
         o.insert("applyOnlyToTargetVisuals".into(), json!(true));
+    }
+    if let Some(targets) = targets {
         o.insert(
             "targetVisualNames".into(),
-            Value::Array(list.iter().take(MAX_TARGETS).map(|n| json!(n)).collect()),
+            Value::Array(targets.iter().take(MAX_TARGETS).map(|n| json!(n)).collect()),
         );
+    }
+    if preserve {
+        o.insert("preserveNewVisualVisibility".into(), json!(true));
     }
     Value::Object(o)
 }
 
-/// The visuals a bookmark applies to, when it captured some.
-fn bookmark_targets(r: &Report, i: usize) -> Option<Vec<String>> {
-    let doc = r.bookmarks.get(i)?.document.as_object()?;
-    let opts = doc.get("options")?;
-    if opts.get("applyOnlyToTargetVisuals").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-    Some(
-        opts.get("targetVisualNames")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .take(MAX_TARGETS)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
-    )
+/// The model's culture, en-US without a model or a culture BIcraft knows.
+fn model_locale(s: &Session) -> &'static bicraft_locale::Locale {
+    s.model
+        .as_ref()
+        .and_then(|m| m.culture.as_deref())
+        .and_then(bicraft_locale::Locale::find)
+        .unwrap_or_else(bicraft_locale::Locale::en_us)
 }
 
 // ---------------------------------------------------------------------------------------------

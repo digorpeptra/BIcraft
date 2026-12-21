@@ -89,7 +89,10 @@ mutual; no overloading.
 
 BIcraft's evaluator expands calls before it compiles a measure or a query (`dax.evaluate`
 accepts `DEFINE FUNCTION` too). A `val` argument becomes a variable bound once, before the
-body (`VAR __udf1_0 = (arg) RETURN (body)`); an `expr` argument replaces the parameter's name in
+body (`VAR __udf1_0 = (arg) RETURN (body)`), so it has its argument's type (since 2026-12-21,
+G205: `(amount : NUMERIC, rate : NUMERIC) => amount * (1 + rate)` called with 3 and 1 gives a
+whole number; a type hint such as `NUMERIC` does not convert the argument, not compared with
+Desktop); an `expr` argument replaces the parameter's name in
 the body, so it is evaluated in the body's context, as Learn describes the two modes. A
 reference argument is substituted as written, so `CALCULATE`, `ALL`, `VALUES` or
 `SUMMARIZECOLUMNS` in the body act on the real column, measure or table (`'T'[C]` for a

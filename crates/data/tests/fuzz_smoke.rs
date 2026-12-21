@@ -215,6 +215,7 @@ const LOCAL_SQL_SEEDS: &[&str] = &[
     "SELECT \"select\" + 1, -0, -.5, -0.0, 00012, 1e3, 5., - -1, +a, NOT a, a > 1 AND b = 'x' AND c < 2 OR a <> 3, TRUE, b NOT ILIKE 'a', a NOT BETWEEN 1 AND 2, CAST(a AS INT1), CAST(d AS NUMERIC(5)), CASE a WHEN 1 THEN 'i''s' END, count(*) OVER () FROM t",
     "SELECT trim(b), ltrim(b, 'A'), rtrim(b, NULL), replace(b, 'o', 'oo'), instr(b, 'o'), strpos(b, ''), concat(a, b, d, e), sign(c), floor(d), ceil(c), ceiling(a), greatest(a, 1, 300), least(d, 2), max(a, b), min(1, 1.0), typeof(b) FROM t",
     "SELECT date('2024-01-31', '+1 month', 'start of month', 'weekday 0', '-3 days'), time(a, 'unixepoch'), datetime(b, '+9999999999 years'), strftime('%Y %m %d %H %M %S %f %j %w %u %W %U %e %k %l %I %p %P %F %R %T %s %%', '2024-02-29 23:59:59.999'), date_trunc('week', e), year(e), month(e), day(e), strftime(e, '%a %A %b %B %-d %-m %y %-j %g %f %Q') FROM t",
+    "SELECT e + INTERVAL 1 MONTH, e - INTERVAL '1 year -3 days 90 minutes', INTERVAL (a) DAY + e, e + INTERVAL 2147483647 YEARS, e + INTERVAL 'x' HOUR, e - e, e + INTERVAL 1 MILLENNIUM - INTERVAL 1 MICROSECOND, INTERVAL '1 day', greatest(a, NULL, 1) FROM t",
 ];
 
 #[test]
@@ -243,6 +244,7 @@ fn local_sql_statement() {
         b" THEN ",
         b" END",
         b"CAST(",
+        b"INTERVAL ",
         b" AS ",
         b"::",
         b"//",

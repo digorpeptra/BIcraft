@@ -186,9 +186,18 @@ support", *Binary collations*) gives `_BIN2` a comparison by code point for Unic
 bytes for code-page data, so `nchar` / `nvarchar` values compare exactly up to trailing spaces
 whatever their own collation, as do `char` / `varchar` values in Windows-1252 (that collation's
 code page, so `COLLATE` converts no character); UTF-8 `char` / `varchar` take
-`Latin1_General_100_BIN2_UTF8`, and other code pages keep the rows (`TypeInfo::binary_twin`).
+`Latin1_General_100_BIN2_UTF8`, and other code pages kept the rows (`TypeInfo::binary_twin`).
 A filter's `=`, `<>` or `IN` on such a column folds under the same collation in `WHERE`
-(`[c] COLLATE Latin1_General_100_BIN2 IN (N'…')`). Tried against the fake server only.
+(`[c] COLLATE Latin1_General_100_BIN2 IN (N'…')`). Since 2026-12-20 (G10) `char` / `varchar` in
+the other single-byte Windows code pages take the `_100_BIN2` collation of their own code page
+(`Czech_100_BIN2` for 1250, `Cyrillic_General_100_BIN2` 1251, `Greek_100_BIN2` 1253,
+`Hebrew_100_BIN2` 1255, `Arabic_100_BIN2` 1256, `Lithuanian_100_BIN2` 1257,
+`Vietnamese_100_BIN2` 1258, `Thai_100_BIN2` 874: Microsoft Learn, "Windows collation name"), and
+since 2026-12-21 the others (Turkish 1254, whose collations upper-case `i` to `İ`; the double-byte code pages 932,
+936, 949 and 950, where a `_BIN2` collation compares bytes and two byte sequences may decode to
+one character; a code page BIcraft does not know) are compared as the Unicode text BIcraft reads
+them as: `CAST([c] AS nvarchar(max)) COLLATE Latin1_General_100_BIN2` wherever another column
+gets its `COLLATE`. Tried against the fake server only.
 
 `varchar`, `char` and `text` columns are read through `CAST(… AS nvarchar(n))` so that their
 text arrives as UTF-16 whatever the code page; a value of a code page other than 1252 or UTF-8

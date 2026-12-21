@@ -832,6 +832,23 @@ enum FKind {
     Code(u32),
     /// Allowed rows of the table (one more slot: the virtual blank row).
     Rows(Arc<Vec<bool>>),
+    /// The part of a table filter (or a context transition) over a table its expanded table
+    /// reached through a relationship another one could replace: under other relationships a
+    /// row stays only while it reaches the same row of that table (G204).
+    Link(Arc<Link>),
+}
+
+/// [`FKind::Link`]: the rows of `to` the filter's table reached through `hops` when the filter
+/// was made.
+#[derive(Debug)]
+struct Link {
+    to: TabId,
+    /// The relationships followed from the filter's table to `to`.
+    hops: Vec<usize>,
+    /// The row of `to` each row reached, or [`NONE`].
+    rows: Vec<u32>,
+    /// `to`'s columns: removing all of them drops the link.
+    cols: Vec<ColId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -986,9 +1003,10 @@ struct Engine<'c, 'a> {
     rolled: Vec<(Cols, Vec<ColId>)>,
     /// The columns of the table whose rows an expression's type is guessed for (`[Name]`).
     type_scope: Vec<TCol>,
-    /// The tables of the variables in scope where an expression's type is guessed, by name
-    /// (`None`: not a table, or its columns are not known without evaluating it).
-    type_tables: Vec<(String, Option<Vec<TCol>>)>,
+    /// The variables in scope where an expression's type is guessed, by name: the columns of the
+    /// table one holds (`None`: not a table, or its columns are not known without evaluating it)
+    /// and the type of the scalar one holds (`None`: not a scalar, or its type is not known so).
+    type_tables: Vec<(String, Option<Vec<TCol>>, Option<DataType>)>,
     /// The visual's outer filters (report, page, visual filters and slicers): what
     /// `ALLSELECTED` restores.
     outer: FCtx,
@@ -1083,6 +1101,22 @@ impl Drop for Engine<'_, '_> {
             }
         }
     }
+}
+
+/// The relationships an expanded table (`Engine::expanded`) follows from its table to `target`,
+/// in order; `None` when it does not reach `target`.
+fn hops_to(path: &[(TabId, Option<(usize, TabId)>)], target: TabId) -> Option<Vec<usize>> {
+    let mut at = path.iter().position(|(t, _)| *t == target)?;
+    let mut hops = Vec::new();
+    while let Some((_, Some((r, from)))) = path.get(at) {
+        hops.push(*r);
+        match path.iter().position(|(t, _)| t == from) {
+            Some(p) => at = p,
+            None => break,
+        }
+    }
+    hops.reverse();
+    Some(hops)
 }
 
 fn and_into(acc: &mut Option<Vec<bool>>, m: Vec<bool>) {
@@ -1753,7 +1787,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             return Ok(false);
         }
         let mut deps = Vec::new();
-        Ok(self.row_deps(e, t, s.env, &mut deps, 0)? && deps.is_empty())
+        Ok(self.row_deps(s.fc, e, t, s.env, &mut deps, 0)? && deps.is_empty())
     }
 
     /// The binding of a scalar variable: [`Bind::C`] when its expression reads data.
@@ -1960,7 +1994,7 @@ impl<'c, 'a> Engine<'c, 'a> {
         for x in &group {
             any |= match self.tabs.get(*x).and_then(|i| i.blank_row) {
                 Some(b) => b,
-                None => self.own_blank_row(*x)?,
+                None => self.own_blank_row(*x, 0)?,
             };
         }
         for x in group {
@@ -1974,8 +2008,11 @@ impl<'c, 'a> Engine<'c, 'a> {
     }
 
     /// [`Engine::has_blank_row`] from `t`'s own relationships: some active relationship where
-    /// it is the one side has keys on the other side that it does not hold.
-    fn own_blank_row(&mut self, t: TabId) -> Result<bool, Fail> {
+    /// it is the one side has keys on the other side that it does not hold, or a blank row on
+    /// the other side (its key is blank: a snowflake's blank row reaches the next table, Power
+    /// BI Desktop 2.161.851.0, `tests/dax_related_active`), `depth` tables away at most
+    /// [`MAX_HOPS`].
+    fn own_blank_row(&mut self, t: TabId, depth: usize) -> Result<bool, Fail> {
         let mut found = false;
         for r in 0..self.rels.len() {
             let Some(rel) = self.rels.get(r) else {
@@ -1992,12 +2029,27 @@ impl<'c, 'a> Engine<'c, 'a> {
                 continue;
             };
             let other_col = if other_from { rel.from } else { rel.to };
+            let (other_t, other_one) = if other_from {
+                (rel.from_t, rel.from_one)
+            } else {
+                (rel.to_t, rel.to_one)
+            };
             let (_, unmatched_value) = self.rel_entry(r, other_from)?;
             let data = self.col(other_col)?;
             let blank_key = self.blank_code_kept(&data)?;
             if unmatched_value || blank_key {
                 found = true;
                 break;
+            }
+            if !other_one && other_t != t && depth < MAX_HOPS {
+                let other_blank = match self.tabs.get(other_t).and_then(|i| i.blank_row) {
+                    Some(b) => b,
+                    None => self.own_blank_row(other_t, depth.saturating_add(1))?,
+                };
+                if other_blank {
+                    found = true;
+                    break;
+                }
             }
         }
         Ok(found)
@@ -2030,13 +2082,34 @@ impl<'c, 'a> Engine<'c, 'a> {
     /// `t` and the tables it reaches through active many-to-one relationships (its expanded
     /// table).
     fn expanded(&self, t: TabId) -> Vec<(TabId, Option<(usize, TabId)>)> {
+        self.expanded_by(t, &|_, r| r.active)
+    }
+
+    /// [`Self::expanded`] through the relationships `fc` leaves usable: active there
+    /// (`USERELATIONSHIP` activates one) and not cut by `CROSSFILTER(…, NONE)`, what `RELATED`
+    /// follows (Power BI Desktop 2.161.851.0, `tests/dax_related_active`).
+    fn expanded_in(&self, fc: &FCtx, t: TabId) -> Vec<(TabId, Option<(usize, TabId)>)> {
+        if fc.rels.is_empty() {
+            return self.expanded(t);
+        }
+        self.expanded_by(t, &|i, _| {
+            let (active, dir) = self.rel_state(fc, i);
+            active && dir != Dir::None
+        })
+    }
+
+    fn expanded_by(
+        &self,
+        t: TabId,
+        usable: &dyn Fn(usize, &Rel) -> bool,
+    ) -> Vec<(TabId, Option<(usize, TabId)>)> {
         let mut out: Vec<(TabId, Option<(usize, TabId)>)> = vec![(t, None)];
         let mut frontier = vec![t];
         for _ in 0..MAX_HOPS {
             let mut next = Vec::new();
             for x in &frontier {
                 for (ri, r) in self.rels.iter().enumerate() {
-                    if r.active && r.from_t == *x && r.to_one && !out.iter().any(|(y, _)| *y == r.to_t) {
+                    if usable(ri, r) && r.from_t == *x && r.to_one && !out.iter().any(|(y, _)| *y == r.to_t) {
                         out.push((r.to_t, Some((ri, *x))));
                         next.push(r.to_t);
                     }
@@ -2108,7 +2181,7 @@ impl<'c, 'a> Engine<'c, 'a> {
         let n = self.rows(t)?;
         let mut acc: Option<Vec<bool>> = None;
         for f in fc.filters.iter().filter(|f| f.table == t) {
-            let m = self.filter_rows(f, n)?;
+            let m = self.filter_rows(fc, f, n)?;
             and_into(&mut acc, m);
         }
         if depth >= MAX_FILTER_HOPS {
@@ -2225,16 +2298,23 @@ impl<'c, 'a> Engine<'c, 'a> {
             // other side's blank row, never the other way (Desktop 2.160)
             o_blank
         } else if t_one {
+            // a key without a row, or the other side's own blank row (its key is blank: a
+            // snowflake's blank row reaches the next table's, Power BI Desktop 2.161.851.0,
+            // `tests/dax_related_active`)
             let o2t = self.rel_map(r, other_is_from)?;
-            o_ok.iter().zip(o2t.iter()).any(|(ok, m)| *ok && *m == NONE)
+            o_blank || o_ok.iter().zip(o2t.iter()).any(|(ok, m)| *ok && *m == NONE)
         } else {
             t_ok.first().copied().unwrap_or(false)
         };
         Ok((tc, t_ok, t_blank))
     }
 
-    fn filter_rows(&mut self, f: &Filter, n: usize) -> Result<Vec<bool>, Fail> {
+    fn filter_rows(&mut self, fc: &FCtx, f: &Filter, n: usize) -> Result<Vec<bool>, Fail> {
         match &f.kind {
+            FKind::Link(l) => Ok(match self.link_rows(fc, f.table, l, n)? {
+                Some(m) => m,
+                None => vec![true; n.saturating_add(1)],
+            }),
             FKind::Codes(allowed) => {
                 let Some(c) = f.cols.first().copied() else {
                     return internal();
@@ -2352,7 +2432,7 @@ impl<'c, 'a> Engine<'c, 'a> {
     }
 
     /// The filters a table value places when used as a filter.
-    fn tab_filters(&mut self, tab: &Tab) -> Result<Vec<Filter>, Fail> {
+    fn tab_filters(&mut self, fc: &FCtx, tab: &Tab) -> Result<Vec<Filter>, Fail> {
         match tab {
             Tab::Rows { table, rows, .. } => {
                 let n = self.rows(*table)?;
@@ -2362,7 +2442,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                         *s = true;
                     }
                 }
-                self.rows_filters(*table, m)
+                self.rows_filters(fc, *table, m)
             }
             Tab::Tuples { cols, rows, .. } => {
                 // Columns without lineage (computed ones) filter nothing.
@@ -2447,7 +2527,7 @@ impl<'c, 'a> Engine<'c, 'a> {
 
     /// A row filter on `t` covering all its columns, plus the filters it places on the tables of
     /// its expanded table.
-    fn rows_filters(&mut self, t: TabId, m: Vec<bool>) -> Result<Vec<Filter>, Fail> {
+    fn rows_filters(&mut self, fc: &FCtx, t: TabId, m: Vec<bool>) -> Result<Vec<Filter>, Fail> {
         let mut masks: HashMap<TabId, Vec<bool>> = HashMap::new();
         masks.insert(t, m.clone());
         let mut out = vec![Filter {
@@ -2455,7 +2535,8 @@ impl<'c, 'a> Engine<'c, 'a> {
             cols: Arc::new(self.table_cols(t)),
             kind: FKind::Rows(Arc::new(m)),
         }];
-        for (d, how) in self.expanded(t) {
+        let path = self.expanded_in(fc, t);
+        for &(d, how) in &path {
             let Some((r, from)) = how else {
                 continue;
             };
@@ -2471,7 +2552,116 @@ impl<'c, 'a> Engine<'c, 'a> {
                 kind: FKind::Rows(Arc::new(dm)),
             });
         }
+        // what each row reached through a relationship another could replace, for when another
+        // one is active (`USERELATIONSHIP`): the engine keeps the expanded table's rows as they
+        // were made (Power BI Desktop 2.161.851.0, `tests/dax_related_active`)
+        for &(d, how) in &path {
+            if how.is_none() {
+                continue;
+            }
+            let Some(hops) = hops_to(&path, d) else {
+                continue;
+            };
+            if !hops.iter().any(|r| self.has_sibling(*r)) {
+                continue;
+            }
+            let n = self.rows(t)?;
+            let rows = self
+                .rows_via(&hops, n)?
+                .into_iter()
+                .map(|r| r.unwrap_or(NONE))
+                .collect();
+            out.push(Filter {
+                table: t,
+                cols: Arc::new(self.table_cols(t)),
+                kind: FKind::Link(Arc::new(Link {
+                    to: d,
+                    hops,
+                    rows,
+                    cols: self.table_cols(d),
+                })),
+            });
+        }
         Ok(out)
+    }
+
+    /// Whether another relationship links the two tables relationship `r` links.
+    fn has_sibling(&self, r: usize) -> bool {
+        self.same_pair(r).len() > 1
+    }
+
+    /// The relationships linking the two tables relationship `r` links, `r` among them.
+    fn same_pair(&self, r: usize) -> Vec<usize> {
+        let Some(x) = self.rels.get(r) else {
+            return Vec::new();
+        };
+        self.rels
+            .iter()
+            .enumerate()
+            .filter(|(_, y)| {
+                (y.from_t == x.from_t && y.to_t == x.to_t) || (y.from_t == x.to_t && y.to_t == x.from_t)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The relationship arguments of one `CALCULATE` the engine refuses together (Power BI Desktop
+    /// 2.161.851.0, `tests/dax_related_active`): `USERELATIONSHIP` and `CROSSFILTER(…, NONE)` of
+    /// the same relationship, and two `USERELATIONSHIP` of relationships that follow each other
+    /// (one's one side the other's many side), each replacing a relationship active in `fc`.
+    fn check_rel_args(&self, effects: &[ArgEff], fc: &FCtx) -> Result<(), Fail> {
+        let rels: Vec<(&RelOverride, &Vec<RelOverride>)> = effects
+            .iter()
+            .filter_map(|e| match e {
+                ArgEff::Rel(o, others) => Some((o, others)),
+                _ => None,
+            })
+            .collect();
+        let used: Vec<(usize, bool)> = rels
+            .iter()
+            .filter(|(o, _)| o.active == Some(true))
+            .map(|(o, others)| (o.rel, others.iter().any(|x| self.rel_state(fc, x.rel).0)))
+            .collect();
+        for (o, _) in &rels {
+            if o.dir == Some(Dir::None) && used.iter().any(|(r, _)| *r == o.rel) {
+                return dax_error(
+                    "USERELATIONSHIP and CROSSFILTER(…, NONE) of the same relationship in one CALCULATE",
+                );
+            }
+        }
+        let replacing: Vec<&Rel> = used
+            .iter()
+            .filter(|(_, replaces)| *replaces)
+            .filter_map(|(r, _)| self.rels.get(*r))
+            .collect();
+        for a in &replacing {
+            if replacing.iter().any(|b| a.to_t == b.from_t) {
+                return dax_error(
+                    "two USERELATIONSHIP in one CALCULATE over relationships that follow each other leave \
+                     two paths between tables",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// [`FKind::Link`] in `fc`: the rows of `root` reaching the same row of `l.to` as when the
+    /// filter was made; `None` (every row) when `fc` follows the same relationships to it or
+    /// none reaches it.
+    fn link_rows(&mut self, fc: &FCtx, root: TabId, l: &Link, n: usize) -> Result<Option<Vec<bool>>, Fail> {
+        let path = self.expanded_in(fc, root);
+        let Some(hops) = hops_to(&path, l.to) else {
+            return Ok(None);
+        };
+        if hops == l.hops {
+            return Ok(None);
+        }
+        let cur = self.rows_via(&hops, n)?;
+        let mut m: Vec<bool> = (0..n)
+            .map(|i| cur.get(i).copied().flatten().unwrap_or(NONE) == l.rows.get(i).copied().unwrap_or(NONE))
+            .collect();
+        m.push(true);
+        Ok(Some(m))
     }
 
     /// Removes the filters on `cols` (a multi-column filter keeps its other columns).
@@ -2479,6 +2669,14 @@ impl<'c, 'a> Engine<'c, 'a> {
         let mut out = Vec::with_capacity(filters.len());
         for f in filters.drain(..) {
             let hit = f.cols.iter().filter(|c| cols.contains(c)).count();
+            if let FKind::Link(l) = &f.kind {
+                // a link compares rows of its table with rows of the table it reached: it goes
+                // with a filter on either (`ALL(Dim)` drops what a filter on `Sales` reached)
+                if hit == 0 && !l.cols.iter().all(|c| cols.contains(c)) {
+                    out.push(f);
+                }
+                continue;
+            }
             if hit == 0 {
                 out.push(f);
             } else if hit < f.cols.len()
@@ -2525,10 +2723,10 @@ impl<'c, 'a> Engine<'c, 'a> {
     /// Filters equivalent to the row contexts (context transition). An inner row context
     /// overrides the filters an outer one puts on the same columns, as CALCULATE filters do
     /// (`RANKX(ALL(T[c]), [M])` in the row context of `VALUES(T[c])`).
-    fn transition(&mut self, rc: &[RowB]) -> Result<Vec<Filter>, Fail> {
+    fn transition(&mut self, fc: &FCtx, rc: &[RowB]) -> Result<Vec<Filter>, Fail> {
         let mut out: Vec<Filter> = Vec::new();
         for b in rc {
-            let mut one = self.transition_one(b)?;
+            let mut one = self.transition_one(fc, b)?;
             let cols: HashSet<ColId> = one.iter().flat_map(|f| f.cols.iter().copied()).collect();
             if !out.is_empty() && !cols.is_empty() {
                 self.remove_cols(&mut out, &cols)?;
@@ -2539,7 +2737,7 @@ impl<'c, 'a> Engine<'c, 'a> {
     }
 
     /// The filters of one row context.
-    fn transition_one(&mut self, b: &RowB) -> Result<Vec<Filter>, Fail> {
+    fn transition_one(&mut self, fc: &FCtx, b: &RowB) -> Result<Vec<Filter>, Fail> {
         let mut out = Vec::new();
         {
             match b {
@@ -2579,7 +2777,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                             *s = key(r) == target;
                         }
                     }
-                    out.extend(self.rows_filters(*table, m)?);
+                    out.extend(self.rows_filters(fc, *table, m)?);
                 }
                 RowB::Tuple { cols, vals } => {
                     // the columns a `SUMMARIZE` subtotal row rolls up filter nothing (Desktop
@@ -2610,7 +2808,7 @@ impl<'c, 'a> Engine<'c, 'a> {
 
     /// `fc` with the row contexts turned into filters (context transition).
     fn transitioned(&mut self, fc: &FCtx, rc: &[RowB]) -> Result<FCtx, Fail> {
-        let filters = self.transition(rc)?;
+        let filters = self.transition(fc, rc)?;
         let mut out = fc.child();
         let cols: HashSet<ColId> = filters.iter().flat_map(|f| f.cols.iter().copied()).collect();
         self.reset_groups(&mut out, &mut cols.iter().copied());
@@ -2904,7 +3102,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                 if own_row {
                     self.row_value(c, s.rc)
                 } else {
-                    self.related_value(c, s.rc)
+                    self.related_value(c, s.rc, s.fc, true)
                 }
             }
             Expr::Column { table, name, .. } => {
@@ -3548,7 +3746,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                 Tab::Tuples { cols, .. } => cols.iter().any(|c| c.lin.is_some()),
             };
             if lineage {
-                sc.filters.extend(self.tab_filters(t)?);
+                sc.filters.extend(self.tab_filters(s.fc, t)?);
             }
             Some(std::mem::replace(&mut self.outer, sc))
         } else {
@@ -3767,32 +3965,27 @@ impl<'c, 'a> Engine<'c, 'a> {
 
     fn related(&mut self, e: &Expr, s: &Scope) -> Result<V, Fail> {
         let c = self.col_arg(e, s.rc, "RELATED")?;
-        self.related_value(c, s.rc)
+        // not from a row of the column's own table: an outer row context reaching it is taken
+        // (Power BI Desktop 2.161.851.0, `tests/dax_related_active`, `rd-filter-iter-row`)
+        self.related_value(c, s.rc, s.fc, false)
     }
 
     /// The value of column `c` on the row related (many-to-one) to the innermost row context
-    /// that reaches `c`'s table.
-    fn related_value(&mut self, c: ColId, rc: &[RowB]) -> Result<V, Fail> {
+    /// that reaches `c`'s table through the relationships `fc` leaves usable
+    /// ([`Self::expanded_in`]); `own`: a row of `c`'s own table gives its own value.
+    fn related_value(&mut self, c: ColId, rc: &[RowB], fc: &FCtx, own: bool) -> Result<V, Fail> {
         let target = self.col_table(c)?;
         for b in rc.iter().rev() {
             let RowB::Row { table, row } = b else {
                 continue;
             };
-            let path = self.expanded(*table);
-            let Some(pos) = path.iter().position(|(t, _)| *t == target) else {
+            if !own && *table == target {
+                continue;
+            }
+            let path = self.expanded_in(fc, *table);
+            let Some(hops) = hops_to(&path, target) else {
                 continue;
             };
-            // walk back from the target to the row's table
-            let mut hops = Vec::new();
-            let mut at = pos;
-            while let Some((_, Some((r, from)))) = path.get(at) {
-                hops.push(*r);
-                match path.iter().position(|(t, _)| t == from) {
-                    Some(p) => at = p,
-                    None => break,
-                }
-            }
-            hops.reverse();
             let mut cur = Some(*row as usize);
             for r in hops {
                 let Some(rel) = self.rels.get(r) else {
@@ -3995,7 +4188,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             return Err(e);
         }
         for tab in tabs {
-            let filters = self.tab_filters(&tab)?;
+            let filters = self.tab_filters(s.fc, &tab)?;
             effects.push(if calendar {
                 ArgEff::Set {
                     filters,
@@ -4011,6 +4204,7 @@ impl<'c, 'a> Engine<'c, 'a> {
         } else {
             self.transitioned(s.fc, s.rc)?
         };
+        self.check_rel_args(&effects, &fc)?;
         for eff in &effects {
             match eff {
                 ArgEff::RemoveAll => {
@@ -4022,6 +4216,27 @@ impl<'c, 'a> Engine<'c, 'a> {
                     self.remove_cols(&mut fc.filters, cols)?;
                 }
                 ArgEff::Rel(o, others) => {
+                    // `CROSSFILTER(…, NONE)` of a relationship an outer `USERELATIONSHIP`
+                    // activated cancels it: the relationships it replaced are back (Power BI
+                    // Desktop 2.161.851.0, `tests/dax_related_active`, `ra-nest-crossfilter-none`)
+                    let inactive = self.rels.get(o.rel).is_some_and(|r| !r.active);
+                    if o.active.is_none()
+                        && o.dir == Some(Dir::None)
+                        && inactive
+                        && self.rel_state(&fc, o.rel).0
+                    {
+                        let back: Vec<RelOverride> = self
+                            .same_pair(o.rel)
+                            .into_iter()
+                            .map(|i| RelOverride {
+                                rel: i,
+                                active: Some(self.rels.get(i).is_some_and(|r| r.active)),
+                                dir: None,
+                            })
+                            .collect();
+                        fc.rels.extend(back);
+                        continue;
+                    }
                     fc.rels.push(*o);
                     fc.rels.extend(others.iter().copied());
                 }
@@ -4225,7 +4440,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                 } else {
                     self.predicate_table(e, s)?
                 };
-                self.tab_filters(&tab)?
+                self.tab_filters(s.fc, &tab)?
             }
         };
         out.push(self.set_effect(filters, keep));
@@ -5495,21 +5710,26 @@ impl Engine<'_, '_> {
     fn values_from(&mut self, home: TabId, c: ColId, n: usize) -> Result<Vec<V>, Fail> {
         let target = self.col_table(c)?;
         let path = self.expanded(home);
-        let Some(pos) = path.iter().position(|(t, _)| *t == target) else {
+        let Some(hops) = hops_to(&path, target) else {
             return Ok(vec![V::Blank; n]);
         };
-        let mut hops = Vec::new();
-        let mut at = pos;
-        while let Some((_, Some((r, from)))) = path.get(at) {
-            hops.push(*r);
-            match path.iter().position(|(t, _)| t == from) {
-                Some(p) => at = p,
-                None => break,
-            }
-        }
-        hops.reverse();
+        let cur = self.rows_via(&hops, n)?;
+        let d = self.col(c)?;
+        Ok(cur
+            .iter()
+            .map(|rw| {
+                rw.and_then(|rw| d.codes.get(rw as usize))
+                    .and_then(|code| d.values.get(code as usize))
+                    .map_or(V::Blank, V::of_cell)
+            })
+            .collect())
+    }
+
+    /// The row reached from each of the `n` rows of a table through the relationships `hops`
+    /// (many-to-one, in order): `None` where some step finds no row.
+    fn rows_via(&mut self, hops: &[usize], n: usize) -> Result<Vec<Option<u32>>, Fail> {
         let mut cur: Vec<Option<u32>> = (0..n).map(|r| u32::try_from(r).ok()).collect();
-        for r in hops {
+        for &r in hops {
             let Some(rel) = self.rels.get(r) else {
                 return internal();
             };
@@ -5541,15 +5761,7 @@ impl Engine<'_, '_> {
                 });
             }
         }
-        let d = self.col(c)?;
-        Ok(cur
-            .iter()
-            .map(|rw| {
-                rw.and_then(|rw| d.codes.get(rw as usize))
-                    .and_then(|code| d.values.get(code as usize))
-                    .map_or(V::Blank, V::of_cell)
-            })
-            .collect())
+        Ok(cur)
     }
 
     /// The value of a measure or aggregation operand in `fc`.

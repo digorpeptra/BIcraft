@@ -22,6 +22,8 @@ bicraft-engine.workspace = true
 # `clock`: the machine's time zone for M's local clock (jiff's system time zone; docs/formats/data-sources.md)
 bicraft-locale = { workspace = true, features = ["clock"] }
 bicraft-mcp.workspace = true
+# `bicraft-cli lsp`: the language server for a project's DAX, M and TMDL files (docs/lsp.md)
+bicraft-lsp.workspace = true
 bicraft-auth.workspace = true
 bicraft-mem.workspace = true
 bicraft-view.workspace = true

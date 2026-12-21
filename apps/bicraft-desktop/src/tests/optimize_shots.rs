@@ -1,6 +1,6 @@
-//! Screenshots of the Optimize group drawn with wgpu (`--features gpu-tests`), saved into
-//! `BICRAFT_DESKTOP_SHOTS` when set: light, dark and French, with the report paused (Analyze ›
-//! Optimize and the paused banner).
+//! Screenshots of the Optimize tab drawn with wgpu (`--features gpu-tests`), saved into
+//! `BICRAFT_DESKTOP_SHOTS` when set: light, dark and French, with the report paused (the Optimize
+//! tab and the paused banner).
 
 use std::path::{Path, PathBuf};
 
@@ -106,7 +106,7 @@ fn optimize_screenshots() {
                 app,
             );
         wait(&mut h, "the first snapshot", ready);
-        h.state_mut().ribbon_tab = bicraft_ui::registry::Tab::Analyze;
+        h.state_mut().ribbon_tab = bicraft_ui::registry::Tab::Optimize;
         h.step();
         h.step();
         h.get_by_label(pause).click();

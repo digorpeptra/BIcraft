@@ -68,8 +68,18 @@ struct Slice {
     j: Option<usize>,
 }
 
-/// A slice label: its parts (first line, rest) per Desktop's label style.
-fn slice_text(s: &Slice, share: f64, style: &str, f: &Fmt, ctx: &Ctx<'_>) -> (String, String) {
+/// A slice label: its parts (first line, rest) per Desktop's label style; `v` is the value
+/// shown (the highlighted part under a highlight, `None` when blank) and `share` its share of
+/// the whole pie.
+fn slice_text(
+    s: &Slice,
+    v: Option<f64>,
+    share: f64,
+    most: f64,
+    style: &str,
+    f: &Fmt,
+    ctx: &Ctx<'_>,
+) -> (String, String) {
     let l = get(&f.raw, "labels");
     // Fluent 2: up to two decimals, trailing zeros dropped ("(15,1%)", Desktop 2.161.732.0)
     let (pmin, pmax) = match fin(get(l, "percent_precision")) {
@@ -78,9 +88,23 @@ fn slice_text(s: &Slice, share: f64, style: &str, f: &Fmt, ctx: &Ctx<'_>) -> (St
         None => (2, 2),
     };
     let pct = || ctx.loc.percent(share, pmin, pmax);
-    let val = || lbl(s.v, Some(&s.col), f, ctx);
+    // auto display units: one for the whole pie, its largest slice's (Power BI Desktop
+    // 2.161.851.0, 2026-12-18: `2K`, `0,2K`, `0,01K`)
+    let val = || {
+        v.map(|v| {
+            crate::fmt::fmt_label_in(
+                v,
+                Some(&s.col),
+                &ctx.loc,
+                fin(get(l, "display_units")),
+                fin(get(l, "precision")).map(|p| p.clamp(0.0, 10.0) as usize),
+                most,
+            )
+        })
+        .unwrap_or_default()
+    };
     let name = s.name.clone();
-    match style.to_ascii_lowercase().as_str() {
+    let (l1, l2) = match style.to_ascii_lowercase().as_str() {
         "data" => (val(), String::new()),
         "percent of total" => (pct(), String::new()),
         "both" => (name, val()),
@@ -88,6 +112,11 @@ fn slice_text(s: &Slice, share: f64, style: &str, f: &Fmt, ctx: &Ctx<'_>) -> (St
         "data value, percent of total" => (val(), format!("({})", pct())),
         "category, data value, percent of total" => (name, format!("{} ({})", val(), pct())),
         _ => (name, String::new()),
+    };
+    // a blank value leaves the rest ("(0%)")
+    match (l1.is_empty(), l2.trim_start()) {
+        (true, rest) => (rest.to_string(), String::new()),
+        _ => (l1, l2),
     }
 }
 
@@ -310,11 +339,28 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
         top: vy,
         bottom: vy + vh,
     };
+    // the value a label shows: under a highlight its highlighted part (blank: none) and that
+    // part's share of the whole pie (Power BI Desktop 2.161.851.0, 2026-12-18, docs/render.md
+    // "Highlights in ribbon charts, combo lines and pies")
+    let shown = |s: &Slice| -> (Option<f64>, f64) {
+        match s.i.and_then(|i| hits::hv(&cd, i, 0)) {
+            Some(h) => {
+                let h = h.filter(|h| h.is_finite() && *h != 0.0);
+                (h, h.unwrap_or(0.0) / total)
+            }
+            None => (Some(s.v), s.v / total),
+        }
+    };
+    let most = sl
+        .iter()
+        .map(|s| s.v.abs())
+        .filter(|v| v.is_finite())
+        .fold(0.0, f64::max);
     let slice_labels = || -> Vec<crate::pie_labels::SliceLabel> {
         sl.iter()
             .zip(&arcs)
             .map(|(s, (a0, da))| {
-                let (l1, l2) = slice_text(s, s.v / total, style, f, ctx);
+                let (l1, l2) = slice_text(s, shown(s).0, shown(s).1, most, style, f, ctx);
                 crate::pie_labels::SliceLabel {
                     l1,
                     l2,
@@ -355,7 +401,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
         // Desktop 2.158 draws them at the label weight (400 unless `labels.bold`)
         let bold = label_face(ctx, lpx).weight(lweight);
         for (s, m) in sl.iter().zip(&mids) {
-            let (l1, l2) = slice_text(s, s.v / total, style, f, ctx);
+            let (l1, l2) = slice_text(s, shown(s).0, shown(s).1, most, style, f, ctx);
             let one = if l2.is_empty() {
                 l1.clone()
             } else {
@@ -421,7 +467,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
         let tx0 = p2.0 + if right { 17.0 } else { -17.0 };
         // the text may run to the visual's edge (the body's padding)
         let room = if right { b.w + 5.0 - tx0 } else { tx0 + 5.0 }.max(0.0);
-        let (l1, l2) = slice_text(s, s.v / total, style, f, ctx);
+        let (l1, l2) = slice_text(s, shown(s).0, shown(s).1, most, style, f, ctx);
         let one = if l2.is_empty() {
             l1.clone()
         } else {

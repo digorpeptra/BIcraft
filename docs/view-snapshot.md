@@ -1027,6 +1027,11 @@ each kind):
   on `RangeStart` and `RangeEnd`; false while the model lacks either); the model's
   `incremental_refresh` `{parameters, problems}` (whether both are Date/Time parameters, and what
   is wrong).
+- Manage aggregations (2026-12-19, the table's menu › Manage aggregations): each column's
+  `aggregation`, only when it has one, `{summarization, base_table, base_column}` (the column's
+  `alternateOf`; `countTableRows` with a null `base_column` for Count table rows), and each
+  table's `aggregation_precedence`, only when the table has one
+  (`crates/engine/src/user_aggs.rs`).
 
 **Producer**: `crates/engine/src/snapshot.rs` (`table_json`, `model_json`, `report_json`,
 `security_json`, `perspective_members`), and `crates/engine/src/refresh_policy.rs` (`summary`,

@@ -144,12 +144,54 @@ was not driven, so this rule follows `Number.FromText` and is not verified again
 ### Power Query step names
 
 The editor's step names (`Filtered Rows`, `Changed Type`…) are only names: nothing in M or in
-Desktop matches on them, so they need not agree with Desktop's. BIcraft writes the English names
-of queries Desktop saves in English, or, from a French editor (`query.apply_step {ui_language:
-"fr"}`), its own French names, translated from the meaning of the English ones
-(`crates/data/src/m/step_names.rs`: `Lignes filtrées`, `Type modifié`, a step that adds a column
-`… (colonne insérée)`). The step names a French Desktop writes were not observed; a step name
-BIcraft wrote in French may differ from Desktop's.
+Desktop matches on them. BIcraft writes the English names of queries Desktop saves in English,
+or, from a French editor (`query.apply_step {ui_language: "fr"}`), French names
+(`crates/data/src/m/step_names.rs`). G67 had set Desktop's French names aside as BIcraft's own
+(2026-12-02); on 2026-12-19 they were read in Desktop at the maintainers' request and BIcraft's
+French follows them where they were seen.
+
+Observed in Power BI Desktop 2.161.851.0 (Store, French UI) on 2026-12-19: on a synthetic query
+of our own (text, whole number, decimal, date, date/time, time, duration and nullable text
+columns), each action of the editor's Home, Transform and Add column tabs that needs no dialog
+was done on one column and the new step's name and formula read from the Applied steps pane
+and the formula bar (corpus `crates/engine/tests/desktop/pq_step_names_fr.json`, 99 actions).
+No language setting was changed, and Desktop showed no English names. What it wrote, where it
+differs from a plain translation:
+
+| Action (M) | Desktop's French name |
+|---|---|
+| Keep errors (`Table.SelectRowsWithErrors`) | `Conserver les erreurs` |
+| Unpivot other columns (`Table.UnpivotOtherColumns`) | `Supprimer le tableau croisé dynamique des autres colonnes` |
+| Unpivot columns (also `Table.UnpivotOtherColumns`, over the other columns) | `Tableau croisé dynamique des colonnes supprimé` |
+| Unpivot only selected columns (`Table.Unpivot`) | `Seules les colonnes sélectionnées ont été supprimées du tableau croisé dynamique` |
+| Move (`Table.ReorderColumns`) | `Colonnes permutées` |
+| Duplicate column | `Duplication de la colonne` |
+| Count rows, Keep duplicates | `Lignes comptées`, `Doublons conservés` |
+| Capitalize each word, Trim | `Majuscule à chaque mot`, `Espaces supprimés` |
+| Statistics: count values, count distinct values | `Total calculé`, `Total d'éléments distincts calculé` |
+| Square, Cube (`Number.Power(_, 2)`, `3`), Exponent, Base 10, Natural | `Carré calculé`, `Cube calculé`, `Exposant calculé`, `Logarithme de base 10 calculé`, `Logarithme naturel calculé` |
+| Round up, Round down | `Arrondi à l'entier supérieur`, `Arrondi à l'entier inférieur` |
+| Is even, Is odd, Sign | `Élément sélectionné est pair`, `Élément sélectionné est impair`, `Signe extrait` |
+| Quarter, Week of year, Week of month, Day of week, Day of year | `Trimestre calculé`, `Semaine de l'année calculée`, `Semaine du mois calculée`, `Jour de la semaine calculé`, `Jour de l'année calculé` |
+| Start of year, month, quarter, week, day | `Début d'année calculé`, `Début de mois calculé`, `Début de trimestre calculé`, `Début de semaine calculé`, `Début de journée calculé` (ends alike, `Fin du mois calculée`, `Fin du trimestre calculée`) |
+| Days in month | `Jours calculés du mois` |
+| Time only, Hour (`DateTime.Time`, `Time.Hour`) | both `Heure extraite`; Minute, Second: `Minute extraite`, `Seconde extraite` |
+| Duration days … seconds | `Jours extraits`, `Heures extraites`, `Minutes extraites`, `Secondes extraites` |
+| Total years … seconds | `Total calculé des années` … `Total calculé des secondes` |
+| Uppercase as a new column (`Table.AddColumn`) | `Texte en majuscules inséré` |
+
+The other names read were the ones BIcraft already wrote (`Colonnes supprimées`, `Autres
+colonnes supprimées`, `Doublons supprimés`, `Lignes triées` for both orders, `Type modifié`, also
+for Detect data type, `Table transposée`, `Lignes inversées`, `Rempli vers le bas`, `Index
+ajouté`, `En-têtes rétrogradés`, `Texte en minuscules`, `Somme calculée`, `Année extraite`, `Âge
+calculé`…). BIcraft's French follows the table for the 94 actions it writes; the steps not
+observed keep BIcraft's own French: those that ask values in a dialog (filter, rename, replace
+values, group by, merge and expand, append, custom and conditional columns, split, pivot,
+prefix and suffix, first and last characters, ranges and delimiters, the Standard operations,
+Round and Power, removing or keeping top, bottom, alternate rows or a range, replacing errors,
+merging columns), promoted headers, and every added column but Uppercase (`… (colonne
+insérée)`). The test `a_french_editor_names_each_step_as_desktops_french_editor_does`
+(`crates/engine/src/query_steps_tests.rs`) checks every observed action against the corpus.
 
 ## Collation
 

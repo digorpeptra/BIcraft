@@ -38,6 +38,7 @@ fn col(name: &str, fam: Fam, aff: char) -> ColMeta {
         typed: false,
         aff,
         fam,
+        int: None,
         unnamed: None,
     }
 }

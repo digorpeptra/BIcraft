@@ -785,6 +785,88 @@ fn batch_is_atomic_by_default_and_undoable() {
 }
 
 #[test]
+fn batch_steps_use_earlier_results() {
+    let mut s = Server::new();
+    for (name, args) in [
+        ("new_model", json!({"name": "Shop"})),
+        ("add_table", json!({"name": "Sales"})),
+        (
+            "add_column",
+            json!({"table": "Sales", "name": "Region", "data_type": "string"}),
+        ),
+        ("run_command", json!({"command": "report.new"})),
+        ("add_page", json!({"display_name": "Overview"})),
+    ] {
+        let r = tool(&mut s, name, args);
+        assert_eq!(r["isError"], false, "{name}: {r}");
+    }
+    let fields = |s: &mut Server| {
+        tool(s, "report_summary", json!({"page": "Overview"}))["structuredContent"]["pages"][0]["visuals"][0]
+            ["fields"]
+            .as_array()
+            .map_or(0, Vec::len)
+    };
+    let visuals =
+        |s: &mut Server| tool(s, "inspect_file", json!({}))["structuredContent"]["report"]["visuals"].clone();
+
+    // A visual added by one step is bound by the next, by index and by name.
+    let r = tool(
+        &mut s,
+        "batch",
+        json!({"commands": [
+            {"command": "visual.add", "name": "chart",
+             "params": {"page": "Overview", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200}},
+            {"command": "visual.bind",
+             "params": {"page": "Overview", "visual": {"$ref": "0.visual"}, "role": "Values",
+                        "field": "Sales[Region]"}},
+            {"command": "visual.set_position",
+             "params": {"page": "Overview", "visual": {"$ref": "chart.visual"}, "x": 20}},
+        ]}),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(fields(&mut s), 1);
+
+    // A forward reference, a missing step and a missing path refuse the batch; the session is
+    // left as it was.
+    let before = visuals(&mut s);
+    for (bad, failed) in [
+        (json!({"$ref": "1.visual"}), 0),
+        (json!({"$ref": "nope.visual"}), 0),
+        (json!({"$ref": "7"}), 0),
+    ] {
+        let r = tool(
+            &mut s,
+            "batch",
+            json!({"commands": [
+                {"command": "visual.add", "params": {"page": "Overview", "visual": bad,
+                                                      "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200}},
+                {"command": "visual.add", "params": {"page": "Overview", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200}},
+            ]}),
+        );
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(r["structuredContent"]["failed_index"], failed, "{r}");
+        assert_eq!(r["structuredContent"]["rolled_back"], false, "{r}");
+        assert_eq!(visuals(&mut s), before);
+    }
+    let r = tool(
+        &mut s,
+        "batch",
+        json!({"commands": [
+            {"command": "visual.add", "params": {"page": "Overview", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200}},
+            {"command": "visual.bind",
+             "params": {"page": "Overview", "visual": {"$ref": "0.no_such_key"}, "role": "Values",
+                        "field": "Sales[Region]"}},
+        ]}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(r["structuredContent"]["failed_index"], 1, "{r}");
+    assert_eq!(r["structuredContent"]["rolled_back"], true, "{r}");
+    let error = r["structuredContent"]["error"].as_str().unwrap();
+    assert!(error.contains("no_such_key"), "{error}");
+    assert_eq!(visuals(&mut s), before);
+}
+
+#[test]
 fn evaluate_dax_query_runs_a_query() {
     let mut s = Server::new();
     assert_eq!(tool(&mut s, "new_model", json!({"name": "M"}))["isError"], false);

@@ -1436,8 +1436,14 @@ pub fn keys(app: &mut App, ui: &Ui) {
         return;
     }
     clipboard_keys(app, ui);
-    // the phone canvas has keys of its own (crate::mobile)
+    // the phone canvas has keys of its own (crate::mobile), after a table's or matrix's cells
+    // and data points from the keyboard, as below (G190)
     if crate::mobile::editing(app) {
+        if app.canvas.gesture.is_none()
+            && (crate::cell_select::keys(app, ui) || crate::point_keys::keys(app, ui))
+        {
+            return;
+        }
         crate::mobile::keys(app, ui);
         return;
     }
@@ -1459,6 +1465,10 @@ pub fn keys(app: &mut App, ui: &Ui) {
         all.sort_by(|a, b| b.z.total_cmp(&a.z));
         let names: Vec<String> = all.into_iter().map(|i| i.name.clone()).collect();
         select(app, &page, &names);
+    }
+    // a table's or matrix's cells selected from its focused cell (Shift and the arrows, G190)
+    if app.canvas.gesture.is_none() && crate::cell_select::keys(app, ui) {
+        return;
     }
     // a visual's data points from the keyboard (Ctrl+Right, the arrows, Enter, Escape)
     if app.canvas.gesture.is_none() && crate::point_keys::keys(app, ui) {
@@ -1537,7 +1547,11 @@ fn clipboard_keys(app: &mut App, ui: &Ui) {
     } else if cut {
         self::cut(app);
     } else if copy {
-        self::copy(app);
+        // the cells selected on a table or matrix (G190), else the visuals selected
+        let cells = app.cells.as_ref().map(|s| s.visual.clone());
+        if !cells.is_some_and(|v| crate::cell_select::copy(app, ui.ctx(), &v)) {
+            self::copy(app);
+        }
     }
     // Ctrl+V pastes at the copied place, not where a menu was opened
     if ctrl_v || !pasted.is_empty() {

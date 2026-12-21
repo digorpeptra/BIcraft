@@ -22,10 +22,14 @@ use crate::shell::Caps;
 const SALES: &str = "let\n    Source = #table(type table [Product = text, Qty = Int64.Type, City = text, Day = date], {{\"Bike\", 2, \"Paris\", #date(2024, 1, 31)}, {\"Car\", 1, \"Lyon\", #date(2024, 2, 1)}, {\"Pen\", 9, \"Paris\", #date(2024, 2, 1)}}),\n    Kept = Table.SelectRows(Source, each [Qty] > 0)\nin\n    Kept";
 
 fn session() -> Session {
+    session_of(SALES)
+}
+
+fn session_of(m: &str) -> Session {
     let mut s = Session::new();
     for (id, p) in [
         ("model.new", json!({"name": "Shop"})),
-        ("table.import", json!({"name": "Sales", "m": SALES})),
+        ("table.import", json!({"name": "Sales", "m": m})),
         ("report.new", json!({})),
     ] {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
@@ -36,7 +40,11 @@ fn session() -> Session {
 }
 
 pub(super) fn opened(lang: &str) -> Harness<'static, App> {
-    let mut app = App::new(lang, engine_shell(Caps::DESKTOP, session)).with_sync_render();
+    opened_with(lang, session)
+}
+
+fn opened_with(lang: &str, make: fn() -> Session) -> Harness<'static, App> {
+    let mut app = App::new(lang, engine_shell(Caps::DESKTOP, make)).with_sync_render();
     app.open_path(Path::new("shop.pbip"));
     let mut h = harness(app, (1500.0, 950.0));
     for _ in 0..200 {
@@ -593,4 +601,209 @@ fn statistics_and_parse_speak_french() {
     last(&mut h, "Statistiques");
     h.get_by_label("Écart type");
     h.get_by_label("Compter les valeurs distinctes");
+}
+
+/// Desktop 2.161.851.0's editor opens the settings of a Pivot column and an Append step
+/// (`crates/engine/tests/desktop/pq_g67.json`): the gear reopens their forms filled with the
+/// settings `query.steps` reads back.
+#[test]
+fn the_gear_reopens_pivot_and_append_filled() {
+    use crate::pq_editor::AGGS;
+    let pivot = json!({"kind": "pivot", "column": "Region", "values": "Qty", "aggregate": "sum"});
+    let sum = AGGS.iter().position(|a| a.0 == "sum").unwrap() + 1;
+    match crate::pq_tabs::settings_form(&pivot, crate::i18n::Lang::En) {
+        Some((Form::Pivot { values, agg }, cols)) => {
+            assert_eq!(
+                (values.as_str(), agg, cols),
+                ("Qty", sum, vec!["Region".to_string()])
+            );
+        }
+        other => panic!("{:?}", other.map(|x| x.1)),
+    }
+    let none = json!({"kind": "pivot", "column": "Region", "values": "Qty", "aggregate": "none"});
+    assert!(matches!(
+        crate::pq_tabs::settings_form(&none, crate::i18n::Lang::En),
+        Some((Form::Pivot { agg: 0, .. }, _))
+    ));
+    let append = json!({"kind": "append", "others": ["Items"]});
+    assert!(matches!(
+        crate::pq_tabs::settings_form(&append, crate::i18n::Lang::En),
+        Some((Form::Append { other }, _)) if other == "Items"
+    ));
+}
+
+/// The gear's five step kinds Desktop opens a gear on (docs/gaps.md G67): Choose columns, a
+/// filter's value list, Year and Is even added as columns and Custom column, each as BIcraft
+/// writes it.
+const GEARS: &str = "let\n    Source = #table(type table [Product = text, Qty = Int64.Type, City = text, Day = date], {{\"Bike\", 2, \"Paris\", #date(2024, 1, 31)}, {\"Car\", 1, \"Lyon\", #date(2024, 2, 1)}, {\"Pen\", 9, \"Paris\", #date(2025, 2, 1)}, {\"Cup\", 4, \"Nice\", #date(2025, 3, 1)}}),\n    Chosen = Table.SelectColumns(Source,{\"Qty\", \"City\", \"Day\"}),\n    #\"In cities\" = Table.SelectRows(Chosen, each ([City] = \"Paris\" or [City] = \"Lyon\")),\n    #\"Added year\" = Table.AddColumn(#\"In cities\", \"Year\", each Date.Year([Day]), Int64.Type),\n    #\"Added even\" = Table.AddColumn(#\"Added year\", \"Even\", each Number.IsEven([Qty]), type logical),\n    #\"Added twice\" = Table.AddColumn(#\"Added even\", \"Twice\", each [Qty] * 2)\nin\n    #\"Added twice\"";
+
+fn gear_session() -> Session {
+    session_of(GEARS)
+}
+
+/// Clicks the check box labelled `label` (a column or value of the open list).
+fn tick(h: &mut Harness<'_, App>, label: &str) {
+    h.get_by(|n| n.role() == Role::CheckBox && n.label().as_deref() == Some(label))
+        .click();
+    steps(h, 3);
+}
+
+/// The selected query's draft.
+fn draft(h: &Harness<'_, App>) -> String {
+    let e = editor(h);
+    e.selected
+        .and_then(|i| e.queries.get(i))
+        .map(|q| q.draft.clone())
+        .unwrap_or_default()
+}
+
+/// Selects step `step` and opens its settings (its form, or its filter menu).
+fn gear(h: &mut Harness<'_, App>, step: &str) {
+    click(h, step);
+    preview(h);
+    click(h, "Step settings");
+    assert_eq!(editor(h).editing.as_deref(), Some(step));
+}
+
+/// OK in the open form or filter menu, then the step's new M once rewritten.
+fn ok_rewrites(h: &mut Harness<'_, App>, step: &str, before: &str) -> Value {
+    click(h, "OK");
+    let p = last_sent(h, "query.edit_step").expect("OK runs query.edit_step");
+    assert_eq!(p["step"], step);
+    preview(h);
+    assert!(editor(h).editing.is_none());
+    assert_ne!(draft(h), before, "the step is rewritten");
+    p["settings"].clone()
+}
+
+#[test]
+fn the_gear_reopens_choose_columns_value_lists_new_columns_and_custom_columns() {
+    let mut h = opened_with("en-US", gear_session);
+    preview(&mut h);
+
+    // Choose columns lists the columns of the step it reads, those it keeps ticked
+    gear(&mut h, "Chosen");
+    until(&mut h, "the columns", |a| {
+        matches!(
+            &a.cmd.pq.as_ref().and_then(|e| e.form.clone()),
+            Some(Form::Choose {
+                names: Some(Ok(_)),
+                ..
+            })
+        )
+    });
+    match editor(&h).form {
+        Some(Form::Choose {
+            names: Some(Ok(list)),
+            ..
+        }) => assert_eq!(
+            list,
+            [("Product", false), ("Qty", true), ("City", true), ("Day", true)]
+                .map(|(n, on)| (n.to_string(), on))
+        ),
+        other => panic!("{other:?}"),
+    }
+    let before = draft(&h);
+    tick(&mut h, "Product");
+    let v = ok_rewrites(&mut h, "Chosen", &before);
+    assert_eq!(
+        v,
+        json!({"kind": "keep_columns", "columns": ["Qty", "City", "Day", "Product"]})
+    );
+    assert!(
+        draft(&h).contains("Chosen = Table.SelectColumns(Source,{\"Qty\", \"City\", \"Day\", \"Product\"})"),
+        "{}",
+        draft(&h)
+    );
+    click(&mut h, "Chosen");
+    let (columns, _) = preview(&mut h);
+    assert!(columns.contains(&"Product".to_string()), "{columns:?}");
+
+    // a value-list filter reopens its column's filter menu, ticked as the step keeps them
+    gear(&mut h, "In cities");
+    until(&mut h, "the values", |a| {
+        a.cmd
+            .pq
+            .as_ref()
+            .and_then(|e| e.filter.as_ref())
+            .is_some_and(|f| matches!(f.values, Some(Ok(_))))
+    });
+    let f = editor(&h).filter.expect("the filter menu");
+    assert_eq!(f.column, "City");
+    let ticked: Vec<(String, bool)> = match f.values {
+        Some(Ok(v)) => v
+            .into_iter()
+            .map(|(x, on)| (x.as_str().unwrap_or_default().to_string(), on))
+            .collect(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        ticked,
+        [("Lyon", true), ("Nice", false), ("Paris", true)].map(|(n, on)| (n.to_string(), on))
+    );
+    let before = draft(&h);
+    tick(&mut h, "Lyon");
+    let v = ok_rewrites(&mut h, "In cities", &before);
+    assert_eq!(
+        v,
+        json!({"kind": "filter_values", "column": "City", "values": ["Paris"], "exclude": false})
+    );
+    click(&mut h, "In cities");
+    let (_, rows) = preview(&mut h);
+    assert_eq!(rows.len(), 2, "Paris only: {rows:?}");
+
+    // Year and Is even added as columns ask their new column's name
+    for (step, name, new) in [("Added year", "Year", "Yr"), ("Added even", "Even", "Is even")] {
+        gear(&mut h, step);
+        match editor(&h).form {
+            Some(Form::Params { fields, .. }) => {
+                let x = fields.iter().find(|x| x.key == "name").expect("the name");
+                assert_eq!(x.value, name);
+            }
+            other => panic!("{other:?}"),
+        }
+        let before = draft(&h);
+        type_into(&mut h, "New column name", new);
+        let v = ok_rewrites(&mut h, step, &before);
+        assert_eq!(v["name"], new, "{v}");
+        click(&mut h, step);
+        let (columns, _) = preview(&mut h);
+        assert!(
+            columns.contains(&new.to_string()) && !columns.contains(&name.to_string()),
+            "{columns:?}"
+        );
+    }
+
+    // Custom column reopens with its name, formula and type
+    gear(&mut h, "Added twice");
+    match editor(&h).form {
+        Some(Form::Custom { name, formula, ty }) => {
+            assert_eq!((name.as_str(), formula.as_str(), ty), ("Twice", "[Qty] * 2", 0));
+        }
+        other => panic!("{other:?}"),
+    }
+    let before = draft(&h);
+    type_into(&mut h, "Formula (M, each row)", "[Qty] * 3");
+    let v = ok_rewrites(&mut h, "Added twice", &before);
+    assert_eq!(
+        v,
+        json!({"kind": "add_column", "name": "Twice", "formula": "[Qty] * 3"})
+    );
+    let (columns, rows) = preview(&mut h);
+    let at = columns.iter().position(|c| c == "Twice").expect("Twice");
+    let qty = columns.iter().position(|c| c == "Qty").expect("Qty");
+    for r in &rows {
+        assert_eq!(r[at].as_f64(), r[qty].as_f64().map(|q| q * 3.0), "{r:?}");
+    }
+    // its type reads back into the form
+    let typed = json!({"kind": "add_column", "name": "T", "formula": "[Qty]", "type": "decimal"});
+    let decimal = crate::pq_editor::TYPES
+        .iter()
+        .position(|x| x.0 == "decimal")
+        .unwrap()
+        + 1;
+    assert!(matches!(
+        crate::pq_tabs::settings_form(&typed, crate::i18n::Lang::En),
+        Some((Form::Custom { ty, .. }, _)) if ty == decimal
+    ));
 }

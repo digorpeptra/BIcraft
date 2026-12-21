@@ -428,7 +428,7 @@ impl Engine<'_, '_> {
                             let own = inner.rc.last().into_iter().find_map(|b| outer_in(eng, b, c));
                             match own {
                                 Some(v) => Ok(v),
-                                None => eng.related_value(c, inner.rc),
+                                None => eng.related_value(c, inner.rc, inner.fc, true),
                             }
                         })?;
                         return Ok(ClauseCol { vals, lin: Some(c) });
@@ -1069,7 +1069,9 @@ impl Engine<'_, '_> {
                 .collect();
             far.sort_unstable();
             for c in far {
-                let v = self.each_with(tab, s, |eng, inner| eng.related_value(c, inner.rc))?;
+                let v = self.each_with(tab, s, |eng, inner| {
+                    eng.related_value(c, inner.rc, inner.fc, true)
+                })?;
                 reach.push((c, v));
             }
         }

@@ -1075,9 +1075,15 @@ fn a_cells_menu_copies_the_table() {
     );
 }
 
-/// [`session`] with a table and a matrix of [Total] by Sales[Name] beside the chart.
+/// [`session`] with a table and a matrix of [Total] (formatted `#,0.00`) by Sales[Name] beside
+/// the chart.
 fn tables_session() -> Session {
     let mut s = session();
+    s.execute(
+        "measure.set",
+        &json!({"table": "Sales", "name": "Total", "format_string": "#,0.00"}),
+    )
+    .unwrap();
     let page = s.report.as_ref().unwrap().pages[0].name.clone();
     for (vtype, x, role) in [("tableEx", 660, "Values"), ("pivotTable", 960, "Rows")] {
         s.execute(
@@ -1142,9 +1148,20 @@ fn right_click_value(h: &mut Harness<'static, App>, visual: &str) -> bicraft_ren
     hit
 }
 
-/// A table's value right-clicked: Copy value copies the cell's text, Copy selection its row
-/// under the column names; a matrix's value cell copies its value and its row member; the
-/// keyboard's focused point opens the same menu with Shift+F10.
+/// A value as Copy value copies it (G190): the number a `#,0.00` text shows, without its
+/// formatting (`214,071.00` → `214071`).
+fn plain(shown: &str) -> String {
+    let n: f64 = shown
+        .replace(',', "")
+        .parse()
+        .unwrap_or_else(|_| panic!("not a number: {shown}"));
+    n.to_string()
+}
+
+/// A table's value right-clicked: Copy value copies the cell's value without its formatting
+/// (G190), Copy selection its row under the column names as the cells show it; a matrix's
+/// value cell copies its value and its row member; the keyboard's focused point opens the same
+/// menu with Shift+F10.
 #[test]
 fn a_table_and_a_matrix_value_menu_copies_the_value_and_the_selection() {
     let mut h = open_with(Caps::DESKTOP, tables_session);
@@ -1153,7 +1170,11 @@ fn a_table_and_a_matrix_value_menu_copies_the_value_and_the_selection() {
     let m = hit.action_for(false).unwrap()["measure"].as_u64().unwrap() as usize;
     let (name, total) = (hit.tip[0].1.clone(), hit.tip[m].1.clone());
     assert!(!total.is_empty() && total != name, "{:?}", hit.tip);
-    assert_eq!(copy_with(&mut h, "Copy value"), total);
+    assert!(
+        total.contains(',') && total.ends_with(".00"),
+        "formatted: {total}"
+    );
+    assert_eq!(copy_with(&mut h, "Copy value"), plain(&total));
     assert!(h.state().status.contains("Copied"), "{}", h.state().status);
     right_click_value(&mut h, &table);
     assert_eq!(
@@ -1170,7 +1191,7 @@ fn a_table_and_a_matrix_value_menu_copies_the_value_and_the_selection() {
     let matrix = visual_of(&h, "pivotTable");
     let hit = right_click_value(&mut h, &matrix);
     let value = hit.tip.last().unwrap().1.clone();
-    assert_eq!(copy_with(&mut h, "Copy value"), value);
+    assert_eq!(copy_with(&mut h, "Copy value"), plain(&value));
     right_click_value(&mut h, &matrix);
     let sel = copy_with(&mut h, "Copy selection");
     assert!(
@@ -1202,7 +1223,197 @@ fn a_table_and_a_matrix_value_menu_copies_the_value_and_the_selection() {
         .unwrap()
         .1
         .clone();
-    assert_eq!(copy_with(&mut h, "Copy value"), total);
+    assert_eq!(copy_with(&mut h, "Copy value"), plain(&total));
+}
+
+/// The hit of `visual`'s cell at (`row`, `col`) (`row` `None`: a header) once drawn, and the
+/// screen point at its middle.
+fn cell_hit(
+    h: &mut Harness<'static, App>,
+    visual: &str,
+    row: Option<usize>,
+    col: usize,
+) -> (Pos2, bicraft_render::hits::Hit) {
+    let wanted = |x: &bicraft_render::hits::Hit| {
+        x.visual == visual && x.cell.as_ref().is_some_and(|c| c.row == row && c.col == col)
+    };
+    until(h, "the cell", |a| {
+        a.shown
+            .as_ref()
+            .is_some_and(|(_, img)| img.as_ref().is_ok_and(|i| i.hits.iter().any(wanted)))
+    });
+    let app = h.state();
+    let placed = app.placed.unwrap();
+    let (_, img) = app.shown.as_ref().unwrap();
+    let hit = img
+        .as_ref()
+        .unwrap()
+        .hits
+        .iter()
+        .rev()
+        .find(|x| wanted(x))
+        .unwrap()
+        .clone();
+    let (x, y, w, hh) = hit.shape.bounds();
+    (
+        Pos2::new(
+            placed.rect.min.x + (x + w / 2.0) * placed.zoom,
+            placed.rect.min.y + (y + hh / 2.0) * placed.zoom,
+        ),
+        hit,
+    )
+}
+
+/// Ctrl+C as the shells send it (their copy event): the text that frame put on the clipboard.
+fn ctrl_c(h: &mut Harness<'_, App>) -> Option<String> {
+    h.event(Event::Copy);
+    h.step();
+    let text = copied(h);
+    steps(h, 2);
+    text
+}
+
+/// The cells the accessibility tree names as selected, by their names.
+fn selected_cells(h: &Harness<'_, App>) -> Vec<String> {
+    h.root()
+        .children_recursive()
+        .filter(|n| {
+            let a = n.accesskit_node();
+            a.role() == egui::accesskit::Role::Cell && a.is_selected() == Some(true)
+        })
+        .map(|n| n.accesskit_node().label().unwrap_or_default())
+        .collect()
+}
+
+/// Copy value on a table's grouping cell copies the cell's text, and so on a matrix's row header
+/// and column header (G190).
+#[test]
+fn copy_value_copies_a_grouping_cell_and_a_matrixs_headers() {
+    let mut h = open_with(Caps::DESKTOP, tables_session);
+    let table = visual_of(&h, "tableEx");
+    let (pos, hit) = cell_hit(&mut h, &table, Some(1), 0);
+    let name = hit.cell.unwrap().text;
+    assert!(name.starts_with("Item "), "{name}");
+    super::backstage_tests::right_click(&mut h, pos);
+    steps(&mut h, 2);
+    assert_eq!(copy_with(&mut h, "Copy value"), name);
+    let matrix = visual_of(&h, "pivotTable");
+    for (row, col) in [(Some(2), 0), (None, 1)] {
+        let (pos, hit) = cell_hit(&mut h, &matrix, row, col);
+        let text = hit.cell.unwrap().text;
+        assert!(!text.is_empty());
+        super::backstage_tests::right_click(&mut h, pos);
+        steps(&mut h, 2);
+        assert_eq!(copy_with(&mut h, "Copy value"), text, "{row:?} {col}");
+    }
+}
+
+/// [`tables_session`] with the table tall enough to draw every row.
+fn tall_table_session() -> Session {
+    let mut s = tables_session();
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let table = s.report.as_ref().unwrap().pages[0]
+        .visuals
+        .iter()
+        .find(|v| v.visual_type.as_deref() == Some("tableEx"))
+        .unwrap()
+        .name
+        .clone();
+    s.execute(
+        "visual.move",
+        &json!({"page": page, "visuals": [{"visual": table, "height": 600}]}),
+    )
+    .unwrap();
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+/// A click, Shift+click and Ctrl+click select a table's cells: outlined and named selected in
+/// the accessibility tree; Ctrl+C and the menu's Copy selection copy them as tab-separated text,
+/// under the headers when whole columns are selected; a change of the visual's data clears them
+/// (G190).
+#[test]
+fn cells_selected_on_a_table_copy_as_tab_separated_text() {
+    let mut h = open_with(Caps::DESKTOP, tall_table_session);
+    let table = visual_of(&h, "tableEx");
+    let text = |h: &mut Harness<'static, App>, r: usize, c: usize| {
+        cell_hit(h, &table, Some(r), c).1.cell.unwrap().text
+    };
+    let (a, b, c, d) = (
+        text(&mut h, 0, 0),
+        text(&mut h, 0, 1),
+        text(&mut h, 1, 0),
+        text(&mut h, 1, 1),
+    );
+    let (p0, _) = cell_hit(&mut h, &table, Some(0), 0);
+    click_at(&mut h, p0, Modifiers::NONE);
+    steps(&mut h, 3);
+    let (p1, _) = cell_hit(&mut h, &table, Some(1), 1);
+    click_at(&mut h, p1, Modifiers::SHIFT);
+    steps(&mut h, 3);
+    let mut named = selected_cells(&h);
+    named.sort();
+    let mut want = vec![a.clone(), b.clone(), c.clone(), d.clone()];
+    want.sort();
+    assert_eq!(named, want);
+    assert_eq!(ctrl_c(&mut h), Some(format!("{a}\t{b}\n{c}\t{d}")));
+    // the menu on a selected cell copies the same cells
+    super::backstage_tests::right_click(&mut h, p0);
+    steps(&mut h, 2);
+    assert_eq!(copy_with(&mut h, "Copy selection"), format!("{a}\t{b}\n{c}\t{d}"));
+    // Ctrl+click takes a cell out: its field stays, empty
+    click_at(&mut h, p1, Modifiers::COMMAND);
+    steps(&mut h, 3);
+    assert_eq!(selected_cells(&h).len(), 3);
+    assert_eq!(ctrl_c(&mut h), Some(format!("{a}\t{b}\n{c}\t")));
+    // every row of the first column: the header heads it
+    let rows = cell_hit(&mut h, &table, Some(0), 0).1.cell.unwrap().rows;
+    let (last, _) = cell_hit(&mut h, &table, Some(rows - 1), 0);
+    click_at(&mut h, p0, Modifiers::NONE);
+    steps(&mut h, 3);
+    click_at(&mut h, last, Modifiers::SHIFT);
+    steps(&mut h, 3);
+    let column = ctrl_c(&mut h).unwrap();
+    let lines: Vec<&str> = column.lines().collect();
+    assert_eq!(lines.first(), Some(&"Name"), "{column}");
+    assert_eq!(lines.len(), rows + 1, "{column}");
+    // the visual's data changes (sorted the other way): the selection goes
+    let page = h.state().page_names()[0].0.clone();
+    h.state_mut().interact(
+        json!({"action": "sort", "page": page, "visual": table, "field": "[Total]", "direction": "desc"}),
+    );
+    until(&mut h, "the selection cleared", |a| a.cells.is_none());
+    assert!(selected_cells(&h).is_empty());
+}
+
+/// From the keyboard: Ctrl+Right enters the table's points, Shift and the arrows select cells
+/// from the focused one, Shift+F10 opens the menu there and Copy selection copies them (G190).
+#[test]
+fn shift_and_the_arrows_select_a_tables_cells() {
+    let mut h = open_with(Caps::DESKTOP, tables_session);
+    let table = visual_of(&h, "tableEx");
+    let (a, b) = (
+        cell_hit(&mut h, &table, Some(0), 0).1.cell.unwrap().text,
+        cell_hit(&mut h, &table, Some(1), 0).1.cell.unwrap().text,
+    );
+    h.state_mut().cmd.visual = Some(crate::ribbon::VisualSel {
+        page: h.state().page_names()[0].0.clone(),
+        visual: table.clone(),
+    });
+    steps(&mut h, 3);
+    key(&mut h, egui::Key::ArrowRight, Modifiers::COMMAND);
+    assert_eq!(crate::point_keys::focus(&h.ctx), Some((table.clone(), 0)));
+    key(&mut h, egui::Key::ArrowDown, Modifiers::SHIFT);
+    steps(&mut h, 2);
+    let mut named = selected_cells(&h);
+    named.sort();
+    assert_eq!(named, vec![a.clone(), b.clone()]);
+    // the visual did not move, the focus stayed on its point
+    assert_eq!(crate::point_keys::focus(&h.ctx), Some((table.clone(), 0)));
+    key(&mut h, egui::Key::F10, Modifiers::SHIFT);
+    steps(&mut h, 3);
+    assert_eq!(copy_with(&mut h, "Copy selection"), format!("{a}\n{b}"));
 }
 
 /// [`session`] with a second table, Regions, loaded by its own query.
@@ -1336,16 +1547,16 @@ fn hide_column(h: &mut Harness<'_, App>, column: &str) {
 }
 
 /// Unhide all and Properties in the Data view (G166): a header's menu unhides every hidden
-/// column of its table (one `column.set` each), and so does the Data pane's table menu
-/// (Shift+F10); Properties shows the Model view with the column, or the table, selected alone.
+/// column of its table in one `model.set_properties`, so one Undo hides them again (G190), and
+/// so does the Data pane's table menu (Shift+F10); Properties shows the Model view with the
+/// column, or the table, selected alone.
 #[test]
 fn the_data_views_menus_unhide_all_and_show_the_properties() {
     let mut h = open_with(Caps::DESKTOP, two_tables);
     data_view(&mut h);
     hide_column(&mut h, "Name");
     hide_column(&mut h, "Id");
-    let sets = |h: &Harness<'_, App>| h.state().sent.iter().filter(|c| c.id == "column.set").count();
-    let before = sets(&h);
+    let sent = h.state().sent.len();
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Amount")
         .click_secondary();
     steps(&mut h, 3);
@@ -1353,7 +1564,25 @@ fn the_data_views_menus_unhide_all_and_show_the_properties() {
     until(&mut h, "Name and Id shown", |a| {
         !column_hidden(a, "Name") && !column_hidden(a, "Id")
     });
-    assert_eq!(sets(&h), before + 2);
+    // the edits sent (the grid's reads of its rows left out)
+    let ids: Vec<&str> = h
+        .state()
+        .sent
+        .iter()
+        .skip(sent)
+        .map(|c| c.id)
+        .filter(|id| *id != "table.rows")
+        .collect();
+    assert_eq!(ids, ["model.set_properties"], "one command");
+    // one Undo hides both again
+    crate::ribbon::invoke(h.state_mut(), "edit.undo", json!({}));
+    until(&mut h, "Name and Id hidden again", |a| {
+        column_hidden(a, "Name") && column_hidden(a, "Id")
+    });
+    crate::ribbon::invoke(h.state_mut(), "edit.redo", json!({}));
+    until(&mut h, "Name and Id shown again", |a| {
+        !column_hidden(a, "Name") && !column_hidden(a, "Id")
+    });
     // the Data pane's table menu, from the keyboard
     hide_column(&mut h, "Name");
     h.get_all_by_label("Sales")

@@ -98,6 +98,7 @@ const INTERACT_ACTIONS: &[&str] = &[
     "focus",
     "show_table",
     "records",
+    "rows",
     "spotlight",
     "sort",
     "tree_toggle",
@@ -339,6 +340,29 @@ pub static COMMANDS: &[Command] = &[
         shortcut: None,
         enabled: &[],
         form: &[P::req("file", K::Path)],
+    },
+    Command {
+        id: "rdl.outline",
+        label: "Outline of a paginated report file (.rdl): data sources, datasets, parameters and report items",
+        params: "{path: string}: a paginated report definition (.rdl, Report Definition Language, the \
+                 2005 to 2016 namespaces), read only (docs/formats/rdl.md); returns {namespace, version, \
+                 data_sources: [{name, kind: embedded|shared, extension?, connection? (passwords, keys, \
+                 tokens and secrets masked), integrated_security?, reference?}], datasets: [{name, \
+                 data_source?, command_type?, command_text?, shared_dataset?, query_parameters: [{name, \
+                 value}], fields: [{name, data_field?, value?, type_name?}]}], parameters: [{name, \
+                 data_type, prompt?, nullable, allow_blank, multi_value, hidden, defaults, \
+                 defaults_from?, allowed_values: [{value?, label?}], allowed_from?: {dataset, \
+                 value_field?, label_field?}}], items: [{kind (tablix, chart, textbox, image, \
+                 subreport, rectangle, ...), name, location: body|page_header|page_footer, \
+                 container?, dataset?, fields, report_name?, image_source?, image_value?}]}. Nothing \
+                 is rendered or evaluated; the session is unchanged",
+        run: |s, p| crate::rdl_outline::rdl_outline(s, p),
+        server: ServerPolicy::paths(&[PathParam::one("path")]).read_only(),
+        replay: Replay::Skip,
+        place: Place::palette("Paginated report outline", "file"),
+        shortcut: None,
+        enabled: &[],
+        form: &[P::req("path", K::Path)],
     },
     Command {
         id: "objects.import",
@@ -1441,7 +1465,8 @@ pub static COMMANDS: &[Command] = &[
                  table's M partition), partitions, description (the table's or shared query's), \
                  hidden, group (its query group), parameter (a parameter query), load (Enable load: \
                  true for a table), include_in_refresh (Include in report refresh of a table; null \
-                 for a query not loaded)}] in the editor's order (the model's PBI_QueryOrder \
+                 for a query not loaded), function_of (the sample query a function made by Create \
+                 function is tied to, else null)}] in the editor's order (the model's PBI_QueryOrder \
                  annotation, query.move; queries it does not list after, in model order), groups: \
                  [{folder, description}] (the model's query groups), data_root}. Nothing changes. The \
                  app's Transform data opens the Power Query editor on them",
@@ -1501,7 +1526,7 @@ pub static COMMANDS: &[Command] = &[
                  {column, columns, prefix? (default true: Other.Column), record? (default false: \
                  a column of tables; true: a column of records, Table.ExpandRecordColumn; \
                  query.expand_columns lists the names)}; append {others: [query]}; \
-                 add_column {name, formula (M for each row, e.g. [Qty] * 2)}; split_column {column, \
+                 add_column {name, formula (M for each row, e.g. [Qty] * 2), type?}; split_column {column, \
                  delimiter, parts? (default 2)}; unpivot {columns, other? (default true: unpivot the \
                  other columns)}; pivot {column, values, aggregate?: none|count|sum|average|median|min|\
                  max}; custom {} (Insert step after: = the step before); remove_top_rows|\
@@ -1700,15 +1725,20 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "query.create_function",
         label: "Create function: a Power Query function query made from a query, the parameters it reads becoming the function's",
-        params: "{name? | expression? (as query.steps), partition?, new_name? (default Query1, \
-                 Query2…), names?: [the names already taken] (default the model's queries), \
-                 queries?: [{name, expression}] (the editor's drafts, read for parameters before the \
-                 model's)}: returns {name, expression: `(P as text, …) => <the query's M>`, of, \
-                 parameters: [names]}: each parameter the query reads, in the order it first reads \
-                 it, becomes the function's, typed from its Type (any when it has none); a query \
-                 that reads none gives a function of no parameter. Refused on a parameter or a \
-                 function. The query itself is left as it is. Nothing in the model changes: \
-                 query.apply writes it",
+        params: "{name? | expression? (as query.steps), partition?, of? (the query whose draft \
+                 `expression` is), new_name? (default Query1, Query2…), names?: [the names already \
+                 taken] (default the model's queries), queries?: [{name, expression}] (the editor's \
+                 drafts, read for parameters before the model's)}: returns {name, expression: \
+                 `let Source = (P as text, …) => <the query's M> in Source`, of (the sample query), \
+                 parameters: [names], m_attributes (the binding to the sample: \
+                 `[ FunctionQueryBinding = \"{\"\"exemplarFormulaName\"\":…}\" ]`), group (Desktop's \
+                 new group, named after the function), grouped: [the sample (not a table of a PBIX \
+                 with data), the parameters, the function: the queries Desktop moves into it]}, as \
+                 Power BI Desktop 2.161.851.0 writes it: each parameter the query reads, in the order \
+                 it first reads it, becomes the function's, typed from its Type (any when it has \
+                 none); a query that reads none gives a function of no parameter. Refused on a \
+                 parameter or a function. The query itself is left as it is. Nothing in the model \
+                 changes: query.apply writes it (its function_of ties the function to the sample)",
         run: |s, p| crate::query_steps::query_create_function(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
@@ -1719,6 +1749,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("name", K::Name(Obj::Expression)),
             P::opt("partition", K::Text),
             P::opt("expression", K::M),
+            P::opt("of", K::Text),
             P::opt("new_name", K::Text),
             P::opt("names", K::List),
             P::opt("queries", K::Json),
@@ -1748,7 +1779,8 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "query.apply",
         label: "Close & Apply: write the Power Query editor's queries back to the model and reload their tables, as one edit",
-        params: "{queries: [{name, expression}] (1 to 200: a shared query, a table loaded by one M \
+        params: "{queries: [{name, expression, function_of?: the sample query of a function \
+                 made by Create function, which it then follows}] (1 to 200: a shared query, a table loaded by one M \
                  partition, or a new name: a new import table, as source.load), renamed?: [{name, \
                  new_name}] (model queries or tables renamed in the editor, first, in order; the M of \
                  the other queries follows; `queries` names them by their new names), removed?: [name] \
@@ -1776,7 +1808,9 @@ pub static COMMANDS: &[Command] = &[
                  refused while refresh is on. Returns {queries: [{name, source, changed?, new?, \
                  reloaded?, rows?, columns?}], refreshed, warnings, renamed, removed, groups, moves, \
                  loads, includes, descriptions (how many of each were applied), order (whether it \
-                 was written), autodetected?: {added} (with autodetect \
+                 was written), functions (the functions tied to a sample this apply changed, written \
+                 anew from it; a tied function whose own text changed is untied; a renamed sample \
+                 follows into the binding), autodetected?: {added} (with autodetect \
                  after load on: the relationships relationship.autodetect finds with a new table at one \
                  end, added in the same step, as Desktop's Close & Apply does)}",
         run: crate::query_steps::query_apply,
@@ -1957,7 +1991,13 @@ pub static COMMANDS: &[Command] = &[
                  drillthrough, formatting, bookmarks, properties and field parameters, stale queryRefs and \
                  formatting selectors, dangling visual interactions; each finding has `location` {kind, \
                  page, page_name, visual?, role?, bookmark?...}, `message`, `suggestion?` and `fix?` \
-                 {command, params} when an existing command removes the stale reference)}: returns \
+                 {command, params} when an existing command removes the stale reference; also the \
+                 REPORT_* layout rules: duplicate page or visual names, visuals off their page or of \
+                 no size), model_rules?: bool (default true: BIcraft's MODEL_* and M_* rules: two \
+                 active relationships between the same tables, ambiguous filter paths, key columns of \
+                 different types, sort-by cycles, sort-by columns with several values per value in the \
+                 data, a static and a dynamic format string, visible measures in hidden tables, M \
+                 names that do not exist; same finding shape)}: returns \
                  findings (rule, severity, object) and, per rule, whether it was evaluated, partly \
                  evaluated or not evaluated (with the reason)",
         run: |s, p| crate::analyze::model_analyze(s, p),
@@ -1973,6 +2013,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("severity_min", K::Text),
             P::opt("max_findings", K::Integer),
             P::flag("report_rules", true),
+            P::flag("model_rules", true),
         ],
     },
     Command {
@@ -3531,14 +3572,15 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         id: "model.set_properties",
-        label: "Set the same properties on one or several tables, columns and measures (the Properties pane's multi-selection)",
-        params: "{objects: [{table} | {table, column} | {table, measure}] (1 to 10000, each once), props: \
-                 {description?: string|null, hidden?: bool, synonyms?: [string] (Q&A terms in the model \
-                 culture's linguistic schema), display_folder?, format_string? (columns and measures), \
-                 data_category?: string|null, summarize_by?, sort_by_column?: string|null (columns), \
-                 storage_mode?: import|directQuery|dual (tables)}, force?: bool}: every object gets the \
-                 same values through its own setter (table.set, column.set, measure.set, \
-                 table.set_storage_mode), so their checks apply; a property that does not apply to one \
+        label: "Set the same properties on one or several tables, columns, measures and hierarchies (the Properties pane's multi-selection, the Data pane's Unhide all)",
+        params: "{objects: [{table} | {table, column} | {table, measure} | {table, hierarchy}] (1 to \
+                 10000, each once), props: {description?: string|null, hidden?: bool, synonyms?: \
+                 [string] (Q&A terms in the model culture's linguistic schema; not hierarchies), \
+                 display_folder? (columns, measures and hierarchies), format_string? (columns and \
+                 measures), data_category?: string|null, summarize_by?, sort_by_column?: string|null \
+                 (columns), storage_mode?: import|directQuery|dual (tables)}, force?: bool}: every \
+                 object gets the same values through its own setter (table.set, column.set, \
+                 measure.set, hierarchy.set, table.set_storage_mode), so their checks apply; a property that does not apply to one \
                  of the objects is refused. All or nothing, one undo step. Returns {objects, props, \
                  warnings}",
         run: crate::set_properties::set_properties,
@@ -3664,6 +3706,36 @@ pub static COMMANDS: &[Command] = &[
         shortcut: None,
         enabled: &[Need::Model],
         form: &[P::req("table", K::Name(Obj::Table))],
+    },
+    Command {
+        id: "table.set_aggregations",
+        label: "Manage aggregations: map an aggregation table's columns to the detail table's columns they summarize",
+        params: "{table (the aggregation table), columns: [{column, summarization: groupBy|sum|min|max|\
+                 count|countTableRows|none, base_table?, base_column?}] (each column once; none or an \
+                 empty summarization removes the column's mapping; the columns not listed keep theirs), \
+                 precedence?: integer >= 0 (the aggregation table's precedence: a higher one is tried \
+                 first)}: writes each column's TMSL `alternateOf` (`baseColumn` {table, column}, or \
+                 `baseTable` for Count table rows; TMDL, TMSL, PBIX). Refused, as Desktop's dialog does \
+                 (Microsoft Learn, User-defined aggregations): a summarization without its detail table \
+                 and column (Count table rows: a table, no column); a detail table that is the \
+                 aggregation table, is Import (it must be DirectQuery) or has aggregations itself, or an \
+                 aggregation table another table's aggregations use (chained aggregations); a detail \
+                 column of another data type (Group by, Sum, Min, Max); Count and Count table rows on a \
+                 column that is not a whole number; two entries with the same summarization, detail \
+                 table and detail column. Hides the aggregation table, as Desktop does, and raises the \
+                 compatibility level to 1460. Returns {table, aggregations: {column: {summarization, \
+                 base_table, base_column}}, precedence, hidden}. One undo step",
+        run: crate::user_aggs::table_set_aggregations,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Exact,
+        place: Place::menu(Menu::ModelObject, "Manage aggregations", "layers"),
+        shortcut: None,
+        enabled: &[Need::Model],
+        form: &[
+            P::req("table", K::Name(Obj::Table)),
+            P::req("columns", K::Json),
+            P::opt("precedence", K::Integer),
+        ],
     },
     Command {
         id: "partition.set",
@@ -3957,7 +4029,7 @@ pub static COMMANDS: &[Command] = &[
         id: "tmdl.check",
         label: "Check a TMDL script without applying it: its problems and what Apply would change (the TMDL view's Problems and Preview)",
         params: "{script: string}: the script read and merged into a copy of the model as tmdl.apply \
-                 does, nothing changed. Returns {problems: [{severity: error|warning, line, column, \
+                 does, nothing changed. Returns {problems: [{severity: error|warning, line, column, end_line?, end_column? (where a DAX diagnostic ends), \
                  message, object?}] (a parse error, an unknown `ref`, an object that cannot be \
                  applied, the DAX diagnostics of every object it touches), applies: bool (whether \
                  Apply would succeed without force), changes: [{kind, name, table?, action: \
@@ -5093,7 +5165,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "report.render",
         label: "Render report pages to PNG (pure Rust, like the live viewer; no Power BI Desktop)",
-        params: "{page?: string|number (name, display name or 0-based index; default every page), out?: string (a .png file for one page; a folder, or name.png → name-<n>.png, for several; without it the PNG comes back inline as base64), scale?: number (0.1–8, default 1), format?: \"png\", font_dirs?: [string], system_fonts?: bool (default true), badges?: bool (default true), ui_language?: string (language tag of the generated text: auto titles, (Blank), Total…; default the session's, see view.set_language), culture?: string (a model culture whose translated captions name tables, columns and measures; default the session's, see view.set_culture; it does not change number and date formatting nor the generated text. A culture name the model has no translations for, or its own culture, draws the stored names and adds a `warnings` entry; a malformed name is refused), format_culture?: string (culture of numbers, dates and axis labels, e.g. \"fr-FR\"; default the model's culture, like Desktop), as_of?: string (\"YYYY-MM-DD\" or \"YYYY-MM-DDTHH:MM:SS\": the date TODAY()/NOW() return; default the session's, see view.set_as_of), text_dump?: bool (also list every drawn text run: string, font, px size, weight, colour, box, clipped: true when the edge of the box it is drawn in cuts it; a `<page>.json` beside each PNG with `out`), lcd_text?: bool (subpixel, ClearType-like text antialiasing, as the app draws its pages at low DPI; default false: grayscale), high_contrast?: bool (draw the pages with the app's high-contrast palette, as View › High-contrast colours: black page, white text, bright series colours, images unchanged; the file does not change; default false), cache_abf?: string (PBIP: read this cache.abf instead of the project's, read-only), fail_on_empty?: bool (error naming the visuals without data), key_influencers?: \"placeholder\"|\"estimate\" (key influencers visuals: the placeholder naming their fields, the default, or BIcraft's own estimate from the data, badged and never Power BI's result; default the viewer's state, see view.interact; docs/key-influencers.md)}: draws the page with its theme, evaluated data, slicer selections, images and formatting; returns per-visual status (what was drawn: drawn, preview = made-up values, placeholder = not drawn, blank = no field bound, skipped) and data (what the evaluated dataset holds, whatever the language: ok, no_rows, blank_values, partial_blank, not_bound, not_evaluated; with rows, value_cells, blank_cells), and per page visuals_without_data (no_rows + blank_values + not_evaluated); `warnings` (only when there are some) lists the parameters that were taken but had no effect",
+        params: "{page?: string|number (name, display name or 0-based index; default every page), out?: string (a .png file for one page; a folder, or name.png → name-<n>.png, for several; without it the PNG comes back inline as base64), scale?: number (0.1–8, default 1), format?: \"png\", font_dirs?: [string], system_fonts?: bool (default true), badges?: bool (default true), ui_language?: string (language tag of the generated text: auto titles, (Blank), Total…; default the session's, see view.set_language), culture?: string (a model culture whose translated captions name tables, columns and measures; default the session's, see view.set_culture; it does not change number and date formatting nor the generated text. A culture name the model has no translations for, or its own culture, draws the stored names and adds a `warnings` entry; a malformed name is refused), format_culture?: string (culture of numbers, dates and axis labels, e.g. \"fr-FR\"; default the model's culture, like Desktop), as_of?: string (\"YYYY-MM-DD\" or \"YYYY-MM-DDTHH:MM:SS\": the date TODAY()/NOW() return; default the session's, see view.set_as_of), text_dump?: bool (also list every drawn text run: string, font, px size, weight, colour, box, clipped: true when the edge of the box it is drawn in cuts it; a `<page>.json` beside each PNG with `out`), lcd_text?: bool (subpixel, ClearType-like text antialiasing, as the app draws its pages at low DPI; default false: grayscale), high_contrast?: bool (draw the pages with the app's high-contrast palette, as View › High-contrast colours: black page, white text, bright series colours, images unchanged; the file does not change; default false), cache_abf?: string (PBIP: read this cache.abf instead of the project's, read-only), fail_on_empty?: bool (error naming the visuals without data), key_influencers?: \"placeholder\"|\"estimate\" (key influencers visuals: the placeholder naming their fields, the default, or BIcraft's own estimate from the data, badged and never Power BI's result; default the viewer's state, see view.interact; docs/key-influencers.md), scroll?: {visual name: number} (the first item each visual shows, as the reader scrolled it in the app: a table's or matrix's body row, a chart's category or step, a slicer's item, a small multiple; default the first; a visual whose result has more rows than the snapshot gives is drawn from its whole result as the app draws it, read as visual.rows reads it: a chart over a continuous axis draws its whole range reduced, docs/render.md)}: draws the page with its theme, evaluated data, slicer selections, images and formatting; returns per-visual status (what was drawn: drawn, preview = made-up values, placeholder = not drawn, blank = no field bound, skipped) and data (what the evaluated dataset holds, whatever the language: ok, no_rows, blank_values, partial_blank, not_bound, not_evaluated; with rows, value_cells, blank_cells), and per page visuals_without_data (no_rows + blank_values + not_evaluated); `warnings` (only when there are some) lists the parameters that were taken but had no effect",
         run: crate::cache_abf::report_render,
         server: ServerPolicy::paths(&[
             PathParam::one("out"),
@@ -5123,12 +5195,13 @@ pub static COMMANDS: &[Command] = &[
             P::opt("cache_abf", K::Path),
             P::flag("fail_on_empty", false),
             P::opt("key_influencers", K::Enum(&["placeholder", "estimate"])),
+            P::opt("scroll", K::Json),
         ],
     },
     Command {
         id: "report.export_pdf",
         label: "Export report pages to a PDF file (vector shapes, selectable text with embedded fonts), as Desktop's Export to PDF",
-        params: "{out?: string (the .pdf file; without it nothing is written and the answer carries the file: {name, media_type, data (base64, at most 64 MB)}, so a reader of a server workspace may run it), pages?: \"all\" (default: every page not hidden) | \"current\" (the active page) | \"2-4\" (a 1-based range, \"1,3-5\") | a page name, display name or 0-based index | [those] (pages named one by one are exported even when hidden), hidden?: bool (include hidden pages in \"all\" and ranges; default false), title?: string (the document title; default the file's name), scale?: number (1–4, default 2: the resolution of images and of parts placed as images), font_dirs?: [string], system_fonts?: bool (default true), ui_language?: string, format_culture?: string, as_of?: string, pdf_ua?: bool (default true: identified as PDF/UA-1 in its XMP metadata; the structure tree, with tables tagged as tables, is written either way), pdf_a?: bool (default false: identified as PDF/A-2b, with XMP metadata and an sRGB output intent), high_contrast?: bool (default false: the pages drawn with the high-contrast palette, as report.render {high_contrast} and View › High-contrast colours draw them: black page, white text, bright series colours; the report file does not change)}: one PDF page per report page at its size (0.75 pt per report pixel), drawn as report.render draws it; returns {path (with out), bytes, title, pages: [{index, page, display_name, width_pt, height_pt, visuals: [{name, type, status}], raster_parts}], fonts: [{name, embedded, glyphs}], conformance: {pdf_ua, pdf_a: \"2b\"|null}, skipped_hidden, warnings?}. Also `bicraft-cli export-pdf`",
+        params: "{out?: string (the .pdf file; without it nothing is written and the answer carries the file: {name, media_type, data (base64, at most 64 MB)}, so a reader of a server workspace may run it), pages?: \"all\" (default: every page not hidden) | \"current\" (the active page) | \"2-4\" (a 1-based range, \"1,3-5\") | a page name, display name or 0-based index | [those] (pages named one by one are exported even when hidden), hidden?: bool (include hidden pages in \"all\" and ranges; default false), title?: string (the document title; default the file's name), scale?: number (1–4, default 2: the resolution of images and of parts placed as images), font_dirs?: [string], system_fonts?: bool (default true), ui_language?: string, format_culture?: string, as_of?: string, pdf_ua?: bool (default true: identified as PDF/UA-1 in its XMP metadata; the structure tree, with tables tagged as tables, is written either way), pdf_a?: bool (default false: identified as PDF/A-2b, with XMP metadata and an sRGB output intent), high_contrast?: bool (default false: the pages drawn with the high-contrast palette, as report.render {high_contrast} and View › High-contrast colours draw them: black page, white text, bright series colours; the report file does not change), scroll?: {visual name: number} (as report.render)}: one PDF page per report page at its size (0.75 pt per report pixel), drawn as report.render draws it; returns {path (with out), bytes, title, pages: [{index, page, display_name, width_pt, height_pt, visuals: [{name, type, status}], raster_parts}], fonts: [{name, embedded, glyphs}], conformance: {pdf_ua, pdf_a: \"2b\"|null}, skipped_hidden, warnings?}. Also `bicraft-cli export-pdf`",
         run: |s, p| crate::export_pdf::report_export_pdf(s, p),
         server: ServerPolicy::paths(&[PathParam::one("out"), PathParam::many("font_dirs")])
             .read_only_unless(&["out"]),
@@ -5150,12 +5223,13 @@ pub static COMMANDS: &[Command] = &[
             P::flag("pdf_ua", true),
             P::flag("pdf_a", false),
             P::flag("high_contrast", false),
+            P::opt("scroll", K::Json),
         ],
     },
     Command {
         id: "report.print",
         label: "Print report pages: write them to a PDF and hand it to the operating system's PDF application to print",
-        params: "{pages?: as report.export_pdf (default every page not hidden; \"current\" the active page), hidden?: bool, title?: string, out?: string (the .pdf file; default a file in the temporary folder's bicraft-print folder; required on a server), dry_run?: bool (write the PDF, open nothing), ui_language?: string}: writes the PDF as report.export_pdf does (outline, tagged structure), then opens it with the default application for .pdf files (explorer.exe on Windows, open on macOS, xdg-open elsewhere; no shell), where it is printed; on a server nothing is opened (the browser prints the workspace file). Returns report.export_pdf's answer and {opened}",
+        params: "{pages?: as report.export_pdf (default every page not hidden; \"current\" the active page), hidden?: bool, title?: string, out?: string (the .pdf file; default a file in the temporary folder's bicraft-print folder; required on a server), dry_run?: bool (write the PDF, open nothing), ui_language?: string, scroll?: {visual name: number} (as report.render)}: writes the PDF as report.export_pdf does (outline, tagged structure), then opens it with the default application for .pdf files (explorer.exe on Windows, open on macOS, xdg-open elsewhere; no shell), where it is printed; on a server nothing is opened (the browser prints the workspace file). Returns report.export_pdf's answer and {opened}",
         run: |s, p| crate::export_pdf::report_print(s, p),
         server: ServerPolicy::paths(&[PathParam::one("out")]),
         replay: Replay::Skip,
@@ -5169,6 +5243,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("out", K::Path),
             P::flag("dry_run", false),
             P::opt("ui_language", K::Text),
+            P::opt("scroll", K::Json),
         ],
     },
     Command {
@@ -5264,7 +5339,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "view.interact",
         label: "Act on the report as a reader in the live viewer: click slicer items, select data points (cross-filtering), change page, click buttons",
-        params: "{action: \"page\" {page} | \"back\" | \"slicer_toggle\" {page, visual, value, ctrl?} |                  \"slicer_select_all\" {page, visual} | \"slicer_set\" {page, visual, values: [], inverted?} |                  \"slicer_clear\" {page, visual} | \"slicer_range\" {page, visual, from?, to?} (numbers, or ISO dates for a                  date column; null: open) | \"slicer_text\" {page, visual, text} | \"slicer_relative\" {page, visual,                  range: last|next|this, duration, period: days|weeks|calendar weeks|months|calendar months|years|calendar                  years} | \"select\" {page, visual, point: [{c, v}] (data column, value) | null, points?: [[{c, v}]] (several points selected together, point their first), ctrl?} |                  \"clear_selection\" {page} | \"clear_slicers\" {page} | \"apply_slicers\" {page} | \"slicer_apply\" {page, visual} (a slicer's own Apply button, with query reduction's isSlicerSelectionsButtonEnabled: its pending selection and its synced copies' become the applied ones) | \"button\" {page,                  visual, destination? (a conditional (fx) destination: the page, bookmark or URL the snapshot evaluated, interaction.button.destination; refused for a fixed one)} (the button's visualLink: PageNavigation, Back, ApplyAllSlicers, ClearAllSlicers, Drillthrough, WebUrl, Bookmark; a drillthrough button needs one selected data point, interaction.button.enabled) | \"bookmark\" {bookmark} (name or display name; in this view only: its page unless suppressActiveSection, its hidden and shown visuals unless suppressDisplay, its report, page and visual filters unless suppressData; a bookmark navigator's buttons send it) | \"bookmark_deselect\" (a bookmark navigator with Allow deselection and no deselection bookmark: no bookmark shows as selected) | \"decomp_path\" {page, visual, level, value, path?} | \"decomp_expand\" {page, visual, level, value, column | ai: high|low, path?, columns?} | \"decomp_collapse\" {page, visual, level} | \"decomp_scroll\" {page, visual, level, start} | {page, visual, shift} (decomposition trees: move the selected path, add a level, remove a level, show a level's members from `start` on (its scroll arrows), scroll a tree wider than the visual by `shift` levels; a new path or level resets the scroll of the levels below) | \"key_influencers\" {mode: \"estimate\"|\"placeholder\"} (key influencers visuals show BIcraft's estimate or the placeholder; kept by reset) | \"key_influencers_select\" {page, visual, index: 0-99 | null} (drill into the influencer of that rank in BIcraft's estimate: its row highlighted and its detail card drawn; null: the first; the snapshot's key_influencers.selected; reset clears it) | \"drill_down\" {page, visual, point?, role?} (without `point`: the one point selected in the visual, the header's drill down on the selection) | \"drill_up\" {page, visual, role?} | \"drill_next\" {page, visual, role?} (go to the next level) | \"drill_expand\" {page, visual, role?} (expand all down one level) | \"drill_mode\" {page, visual, on?} (a click on a point drills into it) | \"matrix_expand\" / \"matrix_collapse\" {page, visual, path: [values, top level shown first] | level: n | all: true, role?} (a matrix's +/-, entire level, all) | \"drillthrough\" {page, visual, point, target, report?} (opens the drillthrough page filtered on the point: a field used as category takes the point's value, a summarized one (asAggregation, a measure) the point's grouping values; Keep all filters carries the visual's filters; with `report` (another report's file, the snapshot's interaction.drillthrough[].report) the session is unchanged and the answer's `cross_report` {report, page, values, point, context, source} is the handoff to open there; needs report.settings cross_report_drillthrough) | \"drillthrough_apply\" {target, values: [{name, filter}], point?, context?, source?} (in the target report's session: applies a cross_report handoff, filters naming tables or columns the model lacks dropped; its Back answers `cross_back` {report, page}) | \"tooltip\" {page, visual, point | null} (the report-page tooltip of the hovered point; null hides it) | \"focus\" {page, visual | null} (focus mode: the visual shown alone; null leaves it; a page change leaves it too) | \"show_table\" {page, visual, on?: bool (default true)} (Show as a table: the visual in focus with its data as a table under it; off keeps the focus) | \"records\" {page, visual, point, points?, measure?, limit?, sort?} (See records of the point under this view's state, as visual.records answers it, in `records`; the state does not change) | \"spotlight\" {page, visual | null} (Spotlight: the page's other visuals fade; null ends it; a page change and reset too; a bookmark captures and applies it) | \"sort\" {page, visual, field | null, direction?: asc|desc} (the reader's sort, as visual.set_sort takes it, the report unchanged; null goes back to the report's sort; reset drops it; a bookmark carries it as orderBy) | \"tree_toggle\" {page, visual, id} (a BIcraft Org Chart node's collapse button: the reader's toggled nodes replace the stored tree.toggled in this view; visual.toggle_node saves them) | \"gantt_toggle\" {page, visual, path: [the category's members, top level first], collapsed: bool} (a Gantt's expand/collapse icon: the category's tasks hidden or shown in this view, over the saved row state) | \"filter\" {page?, visual?, field, then in | not_in | op, value | conditions, logic? | relative | top, by, direction: top|bottom (visual only), as visual.filter takes them} (the reader changes a filter card the author did not lock or hide: of the visual with page and visual, of the page with page, of every page with neither; a bound field of a visual counts as a card; changing the card's type needs report.settings allow_change_filter_types; this view only, the report unchanged; reset drops it) | \"filter_clear\" {page?, visual?, field} (the reader clears that card's condition, the card kept) | \"view_as\" {roles: [role names] | null, user?: string} (Modeling › View as: every evaluation applies the roles' row filters, united, through the relationships; USERPRINCIPALNAME() and USERNAME() return `user`; an unknown role is an error; roles null without user stops; cleared by reset) | \"reset\"}:                  Power BI Desktop's click rules (docs/view-snapshot.md, Interactions); returns {action, changed, state}.                  The snapshot shows the report under this state; the model, the report and the files are never changed",
+        params: "{action: \"page\" {page} | \"back\" | \"slicer_toggle\" {page, visual, value, ctrl?} |                  \"slicer_select_all\" {page, visual} | \"slicer_set\" {page, visual, values: [], inverted?} |                  \"slicer_clear\" {page, visual} | \"slicer_range\" {page, visual, from?, to?} (numbers, or ISO dates for a                  date column; null: open) | \"slicer_text\" {page, visual, text} | \"slicer_relative\" {page, visual,                  range: last|next|this, duration, period: days|weeks|calendar weeks|months|calendar months|years|calendar                  years} | \"select\" {page, visual, point: [{c, v}] (data column, value) | null, points?: [[{c, v}]] (several points selected together, point their first), ctrl?, measure?: the data column of the value clicked (a matrix cell: its bookmark names only that measure)} |                  \"clear_selection\" {page} | \"clear_slicers\" {page} | \"apply_slicers\" {page} | \"slicer_apply\" {page, visual} (a slicer's own Apply button, with query reduction's isSlicerSelectionsButtonEnabled: its pending selection and its synced copies' become the applied ones) | \"button\" {page,                  visual, destination? (a conditional (fx) destination: the page, bookmark or URL the snapshot evaluated, interaction.button.destination; refused for a fixed one)} (the button's visualLink: PageNavigation, Back, ApplyAllSlicers, ClearAllSlicers, Drillthrough, WebUrl, Bookmark; a drillthrough button needs one selected data point, interaction.button.enabled) | \"bookmark\" {bookmark} (name or display name; in this view only: its page unless suppressActiveSection, its hidden and shown visuals unless suppressDisplay, its report, page and visual filters unless suppressData; a bookmark navigator's buttons send it) | \"bookmark_deselect\" (a bookmark navigator with Allow deselection and no deselection bookmark: no bookmark shows as selected) | \"decomp_path\" {page, visual, level, value, path?} | \"decomp_expand\" {page, visual, level, value, column | ai: high|low, path?, columns?} | \"decomp_collapse\" {page, visual, level} | \"decomp_scroll\" {page, visual, level, start} | {page, visual, shift} (decomposition trees: move the selected path, add a level, remove a level, show a level's members from `start` on (its scroll arrows), scroll a tree wider than the visual by `shift` levels; a new path or level resets the scroll of the levels below) | \"key_influencers\" {mode: \"estimate\"|\"placeholder\"} (key influencers visuals show BIcraft's estimate or the placeholder; kept by reset) | \"key_influencers_select\" {page, visual, index: 0-99 | null} (drill into the influencer of that rank in BIcraft's estimate: its row highlighted and its detail card drawn; null: the first; the snapshot's key_influencers.selected; reset clears it) | \"drill_down\" {page, visual, point?, role?} (without `point`: the one point selected in the visual, the header's drill down on the selection) | \"drill_up\" {page, visual, role?} | \"drill_next\" {page, visual, role?} (go to the next level) | \"drill_expand\" {page, visual, role?} (expand all down one level) | \"drill_mode\" {page, visual, on?} (a click on a point drills into it) | \"matrix_expand\" / \"matrix_collapse\" {page, visual, path: [values, top level shown first] | level: n | all: true, role?} (a matrix's +/-, entire level, all) | \"drillthrough\" {page, visual, point, target, report?} (opens the drillthrough page filtered on the point: a field used as category takes the point's value, a summarized one (asAggregation, a measure) the point's grouping values; Keep all filters carries the visual's filters; with `report` (another report's file, the snapshot's interaction.drillthrough[].report) the session is unchanged and the answer's `cross_report` {report, page, values, point, context, source} is the handoff to open there; needs report.settings cross_report_drillthrough) | \"drillthrough_apply\" {target, values: [{name, filter}], point?, context?, source?} (in the target report's session: applies a cross_report handoff, filters naming tables or columns the model lacks dropped; its Back answers `cross_back` {report, page}) | \"tooltip\" {page, visual, point | null} (the report-page tooltip of the hovered point; null hides it) | \"focus\" {page, visual | null} (focus mode: the visual shown alone; null leaves it; a page change leaves it too) | \"show_table\" {page, visual, on?: bool (default true)} (Show as a table: the visual in focus with its data as a table under it; off keeps the focus) | \"records\" {page, visual, point, points?, measure?, limit?, sort?} (See records of the point under this view's state, as visual.records answers it, in `records`; the state does not change) | \"rows\" {page, visual, offset?, limit?, search?} (a window of the visual's rows under this view's state, as visual.rows answers it, in `rows`; the state does not change) | \"spotlight\" {page, visual | null} (Spotlight: the page's other visuals fade; null ends it; a page change and reset too; a bookmark captures and applies it) | \"sort\" {page, visual, field | null, direction?: asc|desc} (the reader's sort, as visual.set_sort takes it, the report unchanged; null goes back to the report's sort; reset drops it; a bookmark carries it as orderBy) | \"tree_toggle\" {page, visual, id} (a BIcraft Org Chart node's collapse button: the reader's toggled nodes replace the stored tree.toggled in this view; visual.toggle_node saves them) | \"gantt_toggle\" {page, visual, path: [the category's members, top level first], collapsed: bool} (a Gantt's expand/collapse icon: the category's tasks hidden or shown in this view, over the saved row state) | \"filter\" {page?, visual?, field, then in | not_in | op, value | conditions, logic? | relative | top, by, direction: top|bottom (visual only), as visual.filter takes them} (the reader changes a filter card the author did not lock or hide: of the visual with page and visual, of the page with page, of every page with neither; a bound field of a visual counts as a card; changing the card's type needs report.settings allow_change_filter_types; this view only, the report unchanged; reset drops it) | \"filter_clear\" {page?, visual?, field} (the reader clears that card's condition, the card kept) | \"view_as\" {roles: [role names] | null, user?: string} (Modeling › View as: every evaluation applies the roles' row filters, united, through the relationships; USERPRINCIPALNAME() and USERNAME() return `user`; an unknown role is an error; roles null without user stops; cleared by reset) | \"reset\"}:                  Power BI Desktop's click rules (docs/view-snapshot.md, Interactions); returns {action, changed, state}.                  The snapshot shows the report under this state; the model, the report and the files are never changed",
         run: crate::interact::view_interact,
         server: ServerPolicy::paths(&[PathParam::delegated("report")]),
         replay: Replay::Skip,
@@ -6957,15 +7032,25 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         id: "visual.rows",
-        label: "Read a window of a visual's rows past those the snapshot gives (scrolling a table)",
+        label: "Read a window of a visual's rows past those the snapshot gives (scrolling a table, matrix, multi-row card or slicer)",
         params: "{page (name, display name or index), visual, offset? (0-2000000000, default 0), limit? (1-1000, \
-                 default 1000)}: the visual's data as the snapshot gives it (columns, rows, total_rows, \
-                 truncated, totals, cell_styles, ...), its rows from `offset` in the visual's order, under the \
-                 reader's state (slicer selections, cross-filters, View as) as the visual shows it. The \
-                 whole result is read and sorted, so total_rows, truncated and a table's totals are the whole \
-                 result's; an offset past the last row gives no rows. A visual with visual calculations or \
-                 \"Show value as\" answers status `unsupported` past offset 0. Returns {page, visual, offset, \
-                 limit, data: {status, columns, rows, offset, total_rows, truncated, ...}}",
+                 default 1000), search? (a slicer of one field, a table or a multi-row card: the rows whose \
+                 first value holds this text, case ignored, at most 200 characters)}: the visual's data as the \
+                 snapshot gives it (columns, rows, total_rows, truncated, totals, cell_styles, ...), its rows \
+                 from `offset` in the visual's order, under the reader's state (slicer selections, \
+                 cross-filters, View as) as the visual shows it. Each window is cut from the visual's whole \
+                 result, evaluated once and kept between window reads, so total_rows, truncated and a table's \
+                 totals are the whole result's, and visual calculations and \"Show value as\" are computed over \
+                 every row (a table of more than 100000 rows with them answers status `unsupported` past \
+                 offset 0); an offset past the last row gives no rows; with `search`, total_rows counts the \
+                 rows that match and data.search echoes it. A matrix (pivotTable) counts \
+                 its body rows instead (members, subtotal rows, leaves, as drawn): its data holds the rows of \
+                 the window's members and of the members above its first row, its subtotal levels for them \
+                 and its grand total whole, and `body` {rows (every body row), lead (rows above the window \
+                 its data also gives), count (the window's body rows), depth (the deepest level shown)}; \
+                 truncated: body rows follow; a matrix without row fields or of more than 100000 data rows \
+                 answers `unsupported`. Returns {page, visual, offset, limit, data: {status, columns, rows, \
+                 offset, total_rows, truncated, body?, ...}}",
         run: |s, p| crate::visual_rows::visual_rows(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
@@ -6977,6 +7062,7 @@ pub static COMMANDS: &[Command] = &[
             P::req("visual", K::Name(Obj::Visual)),
             P::opt("offset", K::Integer),
             P::opt("limit", K::Integer),
+            P::opt("search", K::Text),
         ],
     },
     Command {
@@ -8609,6 +8695,47 @@ pub static COMMANDS: &[Command] = &[
             P::opt("table", K::Name(Obj::Table)),
             P::opt("measure", K::Name(Obj::Measure)),
             P::flag("references", false),
+        ],
+    },
+    Command {
+        id: "daxq.quick_query",
+        label: "Write a quick query of the DAX query view's Data pane: a table's first rows, a column's distinct values, a measure's value, measures defined",
+        params: "{kind: \"top_rows\" (table: its first 100 rows) | \"distinct_values\" (table and column: \
+                 its distinct values, in order) | \"evaluate_measure\" (measure: its value) | \
+                 \"define_measures\" (table: every measure of it defined, as dax.define_query) | \
+                 \"define_with_references\" (measure: it and the measures it references, transitively), \
+                 table?, column?, measure?}: the query the view's menu puts in a new tab and runs, written \
+                 from the model; run it with dax.evaluate. Returns {kind, query}; nothing is changed",
+        run: |s, p| crate::dax_quick::quick_query(s, p),
+        server: ServerPolicy::ALLOWED.read_only(),
+        replay: Replay::Skip,
+        place: Place::palette("Quick query", "measure"),
+        shortcut: None,
+        enabled: &[Need::Model],
+        form: &[
+            P::req("kind", K::Enum(crate::dax_quick::KINDS)),
+            P::opt("table", K::Name(Obj::Table)),
+            P::opt("column", K::Name(Obj::Column)),
+            P::opt("measure", K::Name(Obj::Measure)),
+        ],
+    },
+    Command {
+        id: "daxq.column_statistics",
+        label: "Write the DAX query of a column's statistics (rows, distinct values, blanks, smallest, largest, average)",
+        params: "{table, column}: one EVALUATE ROW of the column's figures: Rows, Distinct values and \
+                 Blank rows, Min and Max for a number or date column, Average and Standard deviation \
+                 (population) for a number column. The DAX query view's Column statistics, written from \
+                 the model; run it with dax.evaluate. Returns {table, column, statistics (the figures' \
+                 names, in order), query}; nothing is changed",
+        run: |s, p| crate::dax_quick::column_statistics(s, p),
+        server: ServerPolicy::ALLOWED.read_only(),
+        replay: Replay::Skip,
+        place: Place::palette("Column statistics", "table"),
+        shortcut: None,
+        enabled: &[Need::Model],
+        form: &[
+            P::req("table", K::Name(Obj::Table)),
+            P::req("column", K::Name(Obj::Column)),
         ],
     },
     Command {

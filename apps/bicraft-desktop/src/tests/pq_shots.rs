@@ -105,8 +105,14 @@ fn power_query_editor_screenshots() {
             h.state_mut(),
             json!({"kind": "merge", "other": "Cities", "keys": ["City"], "other_keys": ["City"]}),
         );
+        // the step named in the window's language (BIcraft's own French names)
+        let merged = if lang == "fr-FR" {
+            "Requêtes fusionnées"
+        } else {
+            "Merged Queries"
+        };
         wait(&mut h, "the merge", |a| {
-            settled(a) && a.cmd.pq.as_ref().and_then(|e| e.step.clone()).as_deref() == Some("Merged Queries")
+            settled(a) && a.cmd.pq.as_ref().and_then(|e| e.step.clone()).as_deref() == Some(merged)
         });
         h.step();
         let e = h.state().cmd.pq.clone().unwrap();

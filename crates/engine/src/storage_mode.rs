@@ -93,7 +93,7 @@ fn groups(mode: &str) -> (bool, bool) {
 }
 
 /// Whether a relationship between tables of these modes is limited (no source group in common).
-fn limited(a: &str, b: &str) -> bool {
+pub(crate) fn limited(a: &str, b: &str) -> bool {
     let (ai, ad) = groups(a);
     let (bi, bd) = groups(b);
     !((ai && bi) || (ad && bd))

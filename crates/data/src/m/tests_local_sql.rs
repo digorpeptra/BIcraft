@@ -639,8 +639,10 @@ fn duck_matches(v: &Val, json: &serde_json::Value, ty: &str) -> bool {
     }
 }
 
-/// DuckDB's recorded answers: stage 1 (`localsql-answers.json`) and stage 2 (subqueries, `WITH`,
-/// window functions: `localsql-answers2.json`).
+/// DuckDB's recorded answers: stage 1 (`localsql-answers.json`), stage 2 (subqueries, `WITH`,
+/// window functions: `localsql-answers2.json`), stage 3 (names and functions:
+/// `localsql-answers3.json`) and `INTERVAL` arithmetic with `GREATEST`/`LEAST` over NULL columns
+/// (`localsql-answers4.json`).
 fn duck_answers() -> Vec<serde_json::Value> {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../duckdb/tests/fixtures");
     let mut all = Vec::new();
@@ -648,6 +650,7 @@ fn duck_answers() -> Vec<serde_json::Value> {
         ("localsql-answers.json", 80),
         ("localsql-answers2.json", 25),
         ("localsql-answers3.json", 9),
+        ("localsql-answers4.json", 0),
     ] {
         let text = std::fs::read_to_string(fixtures.join(file)).unwrap();
         let answers: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
@@ -800,7 +803,22 @@ fn duckdb_constructs_outside_the_subset_are_refused_by_name() {
         ("SELECT id FROM people WHERE name = 1", "VARCHAR"),
         ("SELECT list_value(1, 2) AS l", "LIST_VALUE()"),
         ("SELECT id FROM people WHERE born > DATE '2000-01-01'", "DATE '…'"),
-        ("SELECT seen + INTERVAL 1 DAY AS s FROM people", "INTERVAL"),
+        // INTERVAL runs only added to or subtracted from a DATE or TIMESTAMP, by whole amounts
+        ("SELECT INTERVAL 1 DAY AS i", "INTERVAL value outside"),
+        ("SELECT seen - seen AS s FROM people", "arithmetic on TIMESTAMP"),
+        ("SELECT born + INTERVAL '1.5 days' AS s FROM people", "'1.5 days'"),
+        (
+            "SELECT born + INTERVAL (score) DAY AS s FROM people",
+            "amount of DOUBLE",
+        ),
+        (
+            "SELECT name + INTERVAL 1 DAY AS s FROM people",
+            "INTERVAL arithmetic on VARCHAR",
+        ),
+        (
+            "SELECT INTERVAL 1 DAY - born AS s FROM people",
+            "from an INTERVAL",
+        ),
         ("SELECT trim(id) AS t FROM people", "TRIM() of integer"),
         ("SELECT concat(score) AS c FROM people", "CONCAT() of DOUBLE"),
         ("SELECT year('2024-01-02') AS y", "YEAR() of VARCHAR"),

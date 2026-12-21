@@ -112,6 +112,16 @@ struct DaxCheck {
     line: usize,
 }
 
+/// 1-based line and column (in characters) of byte `at` of `text`, counted as a DAX diagnostic
+/// counts its start.
+fn line_col(text: &str, at: usize) -> (usize, usize) {
+    let before = text.get(..at.min(text.len())).unwrap_or_default();
+    let line = before.matches('\n').count().saturating_add(1);
+    let start = before.rfind('\n').map_or(0, |i| i.saturating_add(1));
+    let column = before.get(start..).map_or(0, |s| s.chars().count());
+    (line, column.saturating_add(1))
+}
+
 /// Where a DAX diagnostic (`dline`, `dcol` in the expression) is in the script: the expression's
 /// first line is searched from the declaration's line down.
 fn locate(lines: &[&str], c: &DaxCheck, dline: usize, dcol: usize) -> (usize, usize) {
@@ -1027,6 +1037,9 @@ fn validate(next: &SemanticModel, checks: &[DaxCheck], lines: &[&str]) -> Valida
         let mut located = Vec::new();
         for d in &v.diagnostics {
             let (line, column) = locate(lines, c, d.line, d.column);
+            // where the diagnostic's span ends, counted as the DAX diagnostics count its start
+            let (eline, ecol) = line_col(&c.expression, d.span.end);
+            let (end_line, end_column) = locate(lines, c, eline, ecol);
             let error = d.severity == bicraft_dax::Severity::Error;
             if error {
                 out.errors
@@ -1038,6 +1051,7 @@ fn validate(next: &SemanticModel, checks: &[DaxCheck], lines: &[&str]) -> Valida
             }));
             out.problems.push(json!({
                 "severity": if error { "error" } else { "warning" }, "line": line, "column": column,
+                "end_line": end_line, "end_column": end_column,
                 "message": format!("{} [{}]", d.message, d.code), "object": c.object,
             }));
         }

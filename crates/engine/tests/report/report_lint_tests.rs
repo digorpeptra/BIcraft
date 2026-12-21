@@ -166,6 +166,7 @@ fn a_clean_report_has_no_report_finding_and_every_rule_is_listed() {
         .as_array()
         .unwrap()
         .iter()
+        .filter(|r| r["source"] == "bicraft report rules")
         .map(|r| r["rule_id"].as_str().unwrap())
         .collect();
     assert_eq!(rules.len(), 10, "{rules:?}");
@@ -181,11 +182,15 @@ fn a_clean_report_has_no_report_finding_and_every_rule_is_listed() {
     let v = run(
         &mut s,
         "model.analyze",
-        json!({"default_rules": false, "report_rules": false}),
+        json!({"default_rules": false, "report_rules": false, "model_rules": false}),
     );
     assert_eq!(v["summary"]["rules"], 0);
     s.report = None;
-    let v = run(&mut s, "model.analyze", json!({"default_rules": false}));
+    let v = run(
+        &mut s,
+        "model.analyze",
+        json!({"default_rules": false, "model_rules": false}),
+    );
     assert_eq!(v["summary"]["rules"], 0);
 }
 

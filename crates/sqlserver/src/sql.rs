@@ -117,6 +117,17 @@ impl Dialect for Tsql {
         literal(v)
     }
 
+    /// `operand COLLATE collation`; code-page text compared as Unicode
+    /// ([`crate::types::UNICODE_BIN2`]) as `CAST(operand AS nvarchar(max)) COLLATE
+    /// Latin1_General_100_BIN2`.
+    fn collate(&self, operand: &str, collation: &str) -> String {
+        if collation == crate::types::UNICODE_BIN2 {
+            format!("CAST({operand} AS nvarchar(max)) COLLATE Latin1_General_100_BIN2")
+        } else {
+            format!("{operand} COLLATE {collation}")
+        }
+    }
+
     fn never(&self) -> &'static str {
         "1 = 0"
     }
@@ -707,7 +718,8 @@ mod join_tests {
         assert_eq!(twin(NV_SQL), Some("Latin1_General_100_BIN2"));
         assert_eq!(twin(V_SQL), Some("Latin1_General_100_BIN2"));
         assert_eq!(twin(V_UTF8), Some("Latin1_General_100_BIN2_UTF8"));
-        for none in [NV_BIN2, V_BIN, V_JA, &[0x38][..]] {
+        assert_eq!(twin(V_JA), Some(crate::types::UNICODE_BIN2));
+        for none in [NV_BIN2, V_BIN, &[0x38][..]] {
             assert_eq!(twin(none), None, "{none:?}");
         }
         let cols = vec![col("n", NV_CI), col("v", V_SQL), col("q", &[0x38])];

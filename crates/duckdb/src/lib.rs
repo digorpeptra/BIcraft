@@ -6,7 +6,7 @@
 //!
 //! Input files are hostile: every length, offset and count read from the file is bounded
 //! before use, every block checksum is checked, and what this reader does not decode
-//! (a compression no release writes, types such as BIT, newer storage versions) is refused by name, never
+//! (a compression no release writes, types such as GEOMETRY, newer storage versions) is refused by name, never
 //! guessed.
 
 #![deny(
@@ -36,7 +36,7 @@ mod zstd;
 pub use block::{Header, LATEST_STORAGE_VERSION, STORAGE_VERSION};
 pub use catalog::{ColumnInfo, Database, TableInfo, ViewInfo};
 pub use table::Rows;
-pub use value::{Type, Value};
+pub use value::{MAX_DECIMAL_BIGNUM_BYTES, Type, Value, bignum_decimal};
 
 /// The largest file [`Database::open`] accepts by default (callers may lower it).
 pub const MAX_FILE_BYTES: u64 = 4 << 30;

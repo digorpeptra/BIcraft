@@ -2136,6 +2136,8 @@ function renderCtx() {
     // classic look (no theme), as Desktop 2.158 draws it; only a visual's own font size applies.
     // Tables and slicers keep the theme's label size (px).
     chartPx: (classic ? 8 : 9) * PT,
+    // a Fluent 2 base theme (the renderer's `fluent2_bars`): a waterfall breakdown's thinner bar
+    fluent2: !classic && t.fluent2 === true,
     loc, fmts, types, colFmts, pages, classic, culture: str(model.culture),
     id: hash32(key) + ':' + key.length, pagesId: signature(pages),
   };
@@ -2526,6 +2528,9 @@ const MID = { 'text-anchor': 'middle', 'dominant-baseline': 'central' };
 // value axis domains and ticks, category bands, category labels, data labels, line styles.
 const lineH = px => px * 1.3125;
 const OUTER_PAD = 0.4, INNER_PAD = 0.2, BAR_SLOT = 0.966, MIN_CATEGORY = 20, MAX_MARGIN = 0.25, SCROLL = 9;
+// A waterfall breakdown's scroll bar under Fluent 2 (axes.rs `stepped_scroll_bar`): 8 px thick, its
+// track and thumb at Desktop 2.161.732.0's opacities.
+const SCROLL_STEPS = 8, STEP_BAR = { t: SCROLL_STEPS, track: '#e1e1e1', thumb: '#000000', trackAlpha: 0.5, thumbAlpha: 0.24 };
 // Most categories a column, bar or combo chart reads (charts.rs `MAX_SCROLLED_CATEGORIES`): the rows
 // the snapshot gives a visual, reached by its scroll bar (#35).
 const MAX_SCROLLED_CATEGORIES = 1000;
@@ -2729,13 +2734,15 @@ const minCat = F => F.x.catW != null ? F.x.catW : MIN_CATEGORY;
 // plot and the thumb for the categories shown, at the reader's place; `horiz` a bar chart's, down
 // its right side. The chart keeps the bar's place (`s.scSpec`) for liftText, which lays the
 // scroll bar control (scBar) over it.
-function scrollBar(s, horiz, a0, a1, at, b) {
+// `look`: a waterfall breakdown's thinner, translucent bar under Fluent 2 (STEP_BAR).
+function scrollBar(s, horiz, a0, a1, at, b, look) {
   const len = Math.max(0, a1 - a0), tl = len * b.n / Math.max(1, b.total), t0 = scThumbAt(len, tl, b.from, b.total, b.n);
-  const r = (x, y, w, hh, c) => s.append(svg('rect', { x: rd(x), y: rd(y), width: rd(w), height: rd(hh), fill: c }));
-  if (horiz) { r(at, a0, SCROLL, len, '#f4f4f4'); r(at, a0 + t0, SCROLL, tl, '#c4c4c4'); } else { r(a0, at, len, SCROLL, '#f4f4f4'); r(a0 + t0, at, tl, SCROLL, '#c4c4c4'); }
+  const k = look || { t: SCROLL, track: '#f4f4f4', thumb: '#c4c4c4' }, T = k.t;
+  const r = (x, y, w, hh, c, a) => s.append(svg('rect', Object.assign({ x: rd(x), y: rd(y), width: rd(w), height: rd(hh), fill: c }, a != null ? { 'fill-opacity': a } : {})));
+  if (horiz) { r(at, a0, T, len, k.track, k.trackAlpha); r(at, a0 + t0, T, tl, k.thumb, k.thumbAlpha); } else { r(a0, at, len, T, k.track, k.trackAlpha); r(a0 + t0, at, tl, T, k.thumb, k.thumbAlpha); }
   if (IXB.panel) return;
   const sv = obj(snapVisual(IXB.pk, IXB.name));
-  s.scSpec = Object.assign(horiz ? { x: at, y: a0, w: SCROLL, h: len } : { x: a0, y: at, w: len, h: SCROLL },
+  s.scSpec = Object.assign(horiz ? { x: at, y: a0, w: T, h: len } : { x: a0, y: at, w: len, h: T },
     { across: !horiz, at: t0, len: tl, first: b.from, shown: b.n, count: b.total, all: b.total, step: b.step, unit: 'categories', key: scKey(false),
       name: clip(str(sv.title) || autoTitle(sv) || IXB.name, 80) });
 }
@@ -2789,6 +2796,15 @@ function firstLabelReach(cl, first) {
   if (cl.mode !== 'turn' || cl.deg >= 90) return 0;
   const sn = Math.sin(cl.deg * Math.PI / 180), cs = Math.cos(cl.deg * Math.PI / 180);
   return Math.min(tw(first, cl.px), cl.len) * cs + lineH(cl.px) * 0.5 * sn + 8;
+}
+// Where a waterfall's plot starts for its first 35° label `first` (charts.rs `turned_plot_left`,
+// Desktop 2.161.732.0): PLOT_BOX + TURN_PLOT_LEFT when the label's run across does not fit left of
+// its bar's centre (`mid` px into a plot starting at `left`), less TURN_KEEP; null when it fits.
+const PLOT_BOX = 8.23, TURN_KEEP = 9.06, TURN_PLOT_LEFT = 45;
+function turnedPlotLeft(cl, first, left, mid) {
+  if (cl.mode !== 'turn' || cl.deg >= 90) return null;
+  const run = tw(first, cl.px) * Math.cos(cl.deg * Math.PI / 180);
+  return run > left + mid - PLOT_BOX - TURN_KEEP ? PLOT_BOX + TURN_PLOT_LEFT : null;
 }
 // Data labels: the report's `labels`, then each series' `series_labels` entry (by data column).
 const LPOS = { outsideend: 'out', outside: 'out', above: 'out', insideend: 'inEnd', insidecenter: 'inCenter', inside: 'inCenter', insidebase: 'inBase', under: 'inBase' };
@@ -3960,12 +3976,17 @@ function waterfallChart(ds, box, F, ctx, v) {
   const t0 = lt + (F.y.show ? lineH(vpx) / 2 + 2.5 : 4), ch = Math.max(1, box.h - lt), ip = innerPad(F), r = box.w;
   let bb = box.h - 22.5, tk = axisScale(lo, hi, bb - t0, true, F.y), l = 0, bands = mkBands(n, 1, ip, 0), cl = null;
   const labelsOf = t => { const af = tickFmt(t, se.col, ctx, F.y.units); return t.ticks.map(x => F.y.show ? af(x) : ''); };
+  // a breakdown's steps scroll over Desktop 2.161.732.0's thinner, translucent bar under Fluent 2
+  const stepped = broken && ctx.fluent2;
   for (let pass = 0; pass < 2; pass++) {
     l = F.y.show ? Math.max(0, ...labelsOf(tk).map(t => tw(t, vpx))) + 10 : 2;
+    // with 35° labels, the plot moves right when the first label does not fit (the renderer's)
+    const left = broken && cl ? turnedPlotLeft(cl, names[bands.from] || '', l, bands.mid(bands.from)) : null;
+    if (left != null) l = Math.max(l, left);
     // a breakdown's steps from the reader's first one (#35)
     bands = broken ? scrolledBands(steppedBands(n, r - l, ip, minCat(F))) : mkBands(n, r - l, ip, 0);
     cl = !F.x.show ? null : broken ? stepLabels(names, bands, cpx, ch) : catLabels(names, bands.step, cpx, ch, F);
-    bb = box.h - (bands.scrolls ? SCROLL : 0) - (cl ? cl.h : 4);
+    bb = box.h - (bands.scrolls ? (stepped ? SCROLL_STEPS : SCROLL) : 0) - (cl ? cl.h : 4);
     tk = axisScale(lo, hi, bb - t0, true, F.y);
   }
   const tl = labelsOf(tk);
@@ -3989,7 +4010,7 @@ function waterfallChart(ds, box, F, ctx, v) {
     if (i + 1 < bands.end()) s.append(svg('line', { x1: rd(x0), x2: rd(x0 + bands.step + gw), y1: rd(yb), y2: rd(yb), stroke: '#a6a6a6', 'stroke-width': 1 }));
   }
   if (cl) drawCatLabels(s, cl, names.slice(bands.from, bands.end()), bands.end() - bands.from, bands.step, F.x.color || ctx.muted, k => l + bands.mid(bands.from + k), bb);
-  if (bands.scrolls) scrollBar(s, false, l, r, box.h - SCROLL, bands);
+  if (bands.scrolls) scrollBar(s, false, l, r, box.h - (stepped ? SCROLL_STEPS : SCROLL), bands, stepped ? STEP_BAR : null);
   return s;
 }
 // Treemap (parts.rs `treemap_chart`): d3's squarified layout (golden-ratio aspect target, rows
@@ -4436,25 +4457,28 @@ function scLabel(o, all) {
       : o.unit === 'columns' ? T('Faire défiler les colonnes : colonnes', 'Scroll the columns: columns')
         : o.unit === 'categories' && o.name ? T('Faire défiler', 'Scroll') + ' ' + clip(o.name, 80) + T(' : ', ': ') + T('catégories', 'categories')
         : o.unit === 'categories' ? T('Faire défiler les catégories : catégories', 'Scroll the categories: categories')
+        : o.unit === 'multiples' ? T('Faire défiler les multiples : multiples', 'Scroll the small multiples: small multiples')
           : T('Faire défiler les lignes : lignes', 'Scroll the rows: rows');
   return what + ' ' + (o.first + 1) + '–' + Math.min(o.first + o.shown, all) + ' / ' + all;
 }
 // o: {across, x, y, w, h: the strip in P; at, len: the thumb along it; first, shown, count (the
 // scroll range), all (the result's items), step: an item's length (the wheel's step), unit, name;
-// key: where the position is kept (default scKey(across))}.
+// key: where the position is kept (default scKey(across)); per: the items one step scrolls (a row
+// of small multiples, as the app's `per`; default 1)}.
 function scBar(P, o) {
-  const key = o.key || scKey(o.across), max = Math.max(o.count - o.shown, 0), all = Math.max(o.all || 0, o.count);
+  const per = Math.max(Math.floor(o.per) || 1, 1);
+  const key = o.key || scKey(o.across), max = Math.ceil(Math.max(o.count - o.shown, 0) / per) * per, all = Math.max(o.all || 0, o.count);
   if (!(o.w > 0 && o.h > 0) || max <= 0) return null;
   const el = h('div', { class: 'scb', tabindex: '0', role: 'scrollbar', 'aria-orientation': o.across ? 'horizontal' : 'vertical',
     'aria-valuemin': '0', 'aria-valuemax': String(max), 'aria-valuenow': String(clamp(o.first, 0, max)), 'aria-label': scLabel(o, all),
     title: scLabel(o, all), style: { left: rd(o.x) + 'px', top: rd(o.y) + 'px', width: rd(o.w) + 'px', height: rd(o.h) + 'px' } });
   const go = n => { if (document.activeElement === el) SC_FOCUS = { key, at: Date.now() }; scSet(key, clamp(n, 0, max)); };
-  const page = Math.max(o.shown, 1);
+  const page = Math.max(Math.floor(o.shown / per), 1) * per;
   // the position asked last (keys repeated before the visual is drawn again add up)
   const cur = () => clamp(SCROLLED.get(key) || 0, 0, max);
   el.onkeydown = e => {
     const back = o.across ? 'ArrowLeft' : 'ArrowUp', forth = o.across ? 'ArrowRight' : 'ArrowDown', at = cur();
-    const to = { [back]: at - 1, [forth]: at + 1, PageUp: at - page, PageDown: at + page, Home: 0, End: max }[e.key];
+    const to = { [back]: at - per, [forth]: at + per, PageUp: at - page, PageDown: at + page, Home: 0, End: max }[e.key];
     if (to === undefined || e.ctrlKey || e.altKey || e.metaKey) return;
     e.preventDefault(); e.stopPropagation();
     go(to);
@@ -4482,7 +4506,7 @@ function scBar(P, o) {
   P.tl.append(el);
   // the wheel over the visual (its plane)
   const bars = P.el.scBars || (P.el.scBars = []);
-  bars.push({ key, across: !!o.across, first: o.first, max, step: Math.max(o.step || 1, 1e-3), area: o.area || null });
+  bars.push({ key, across: !!o.across, first: o.first, max, per, step: Math.max(o.step || 1, 1e-3), area: o.area || null });
   if (!P.el.onwheel) P.el.onwheel = scWheel;
   return el;
 }
@@ -4501,7 +4525,7 @@ function scWheel(e) {
   // lines and pages count as items; pixels as the item's length on screen
   const items = e.deltaMode === 1 ? d : e.deltaMode === 2 ? d * 5 : d / (b.step * k);
   const acc = (SC_WHEEL.get(b.key) || 0) + items, by = Math.trunc(acc);
-  const to = clamp(b.first + by, 0, b.max);
+  const to = clamp(b.first + by * (b.per || 1), 0, b.max);
   // at its end the visual lets the page scroll
   if (to === b.first && by !== 0) { SC_WHEEL.delete(b.key); return; }
   e.preventDefault(); e.stopPropagation();
@@ -5605,25 +5629,73 @@ function liftText(s) {
 }
 
 // Small multiples (format.small_multiples): one panel per value of the split column, in a grid,
-// each drawn by the chart's own renderer on that value's rows.
+// each drawn by the chart's own renderer on that value's rows. As the renderer's `small_multiples`
+// (#35): the multiples in their values' order (`multiple_ranks`: blanks first, numbers by value,
+// text by its characters), as many as the grid shows (its rows × columns, else up to 36), and past
+// them the grid scrolls by rows of panels from the reader's position, a scroll bar at its right.
+// Past the snapshot's rows it reads windows of multiples as the app does (the view's `rows`
+// interaction, `visual.rows`: `data.multiples`, every row of each panel), from 12 multiples above
+// the first in view; the panels not read yet are blank until they come.
 const SM_KINDS = new Set(['col', 'colS', 'colP', 'bar', 'barS', 'barP', 'line', 'area', 'areaS', 'areaP', 'combo', 'comboS']);
+const SM_MAX_PANELS = 36, SM_ABOVE = 12, SM_WINDOW = 1000;
+// per page/visual: {data, asked, of (the snapshot data it was read for)}; the request in flight
+const SM_WIN = new Map(), SM_ASK = new Map();
+let SM_GEN = 0;
+// The window held for visual v of page pk, if it was read for v's data in the snapshot.
+const smHeld = (pk, v) => { const w = SM_WIN.get(pk + '/' + str(v.name)); return w && w.of === v.data ? w : null; };
+// Asks for the window of multiples from `offset` (one request per visual at a time).
+function smAsk(pk, v, offset) {
+  const key = pk + '/' + str(v.name);
+  if (!IX_TOKEN || SM_ASK.get(key) === v.data) return;
+  SM_ASK.set(key, v.data);
+  const of = v.data;
+  ixSend({ action: 'rows', page: pk, visual: str(v.name), offset, limit: SM_WINDOW }, res => {
+    if (SM_ASK.get(key) === of) SM_ASK.delete(key);
+    const d = obj(obj(res.rows).data);
+    if (str(d.status) !== 'ok' || !isObj(d.multiples)) return;
+    SM_WIN.set(key, { data: d, asked: offset, of });
+    SM_GEN++;
+    scheduleRender();
+  });
+}
 function smallMultiples(ds, box, F, ctx, v, kind) {
   const ci = F.sm.column;
   if (ci < 0 || ci >= ds.cols.length) return BODY[kind](ds, box, F, ctx, v);
+  const pk = IXB.pk, held = IXB.panel ? null : smHeld(pk, v);
+  if (held) { const w = dataset(Object.assign({}, v, { data: held.data }), kind, ctx); if (!w.fake && w.cols.length === ds.cols.length) ds = w; }
+  const win = held ? obj(held.data.multiples) : {};
   const keys = [], groups = new Map();
   ds.rows.forEach((r, k) => {
     const key = keyOf(r[ci]);
     let g = groups.get(key);
-    if (!g) { if (groups.size >= 36) return; g = { value: r[ci], rows: [], at: [] }; groups.set(key, g); keys.push(key); }
+    if (!g) { g = { value: r[ci], key, rows: [], at: [] }; groups.set(key, g); keys.push(key); }
     g.rows.push(r.filter((_, i) => i !== ci)); g.at.push(k);
   });
-  const list = keys.map(k => groups.get(k)).sort((a, b) => cmpRaw(a.value, b.value));
-  const n = Math.max(1, list.length);
+  const list = keys.map(k => groups.get(k)).sort((a, b) => cmpRaw(a.value, b.value) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  // a window of them lies from multiple `base` of the `all` the whole result has
+  const nat = x => Number.isInteger(x) && x >= 0 ? x : null;
+  const base = nat(win.offset) || 0, all = Math.max(nat(win.all) || list.length, base + list.length);
+  const n = clamp(all, 1, SM_MAX_PANELS);
   let cols = F.sm.cols || Math.ceil(Math.sqrt(n * box.w / Math.max(1, box.h)));
   cols = clamp(cols, 1, n);
-  const rowsN = F.sm.rows ? Math.min(F.sm.rows, Math.ceil(n / cols)) : Math.ceil(n / cols);
-  const shown = list.slice(0, cols * rowsN), gap = 6, px = ctx.px;
-  const pw = (box.w - gap * (cols - 1)) / cols, ph = (box.h - gap * (rowsN - 1)) / rowsN, th = px * 1.5;
+  const rowsN = Math.max(1, F.sm.rows ? Math.min(F.sm.rows, Math.ceil(n / cols)) : Math.ceil(n / cols));
+  const per = cols * rowsN, scrolls = all > per && box.w > SCROLL * 4;
+  const last = Math.ceil(Math.max(all - per, 0) / cols) * cols;
+  const first = scrolls ? Math.floor(Math.min(SCROLLED.get(scKey(false)) || 0, last) / cols) * cols : 0;
+  // past the snapshot's rows: the window around the first in view, as the app reads it
+  const more = obj(v.data).truncated === true || (nat(obj(v.data).total_rows) || 0) > arr(obj(v.data).rows).length;
+  if (more && !IXB.panel) {
+    const covers = held && base <= first && (held.data.truncated === false || first + SM_MAX_PANELS <= base + (nat(win.count) || 0));
+    // from a little above the first in view; from the first itself when that window was read
+    // and could not hold the multiples in view; else no further read
+    const o = covers ? null : [Math.max(first - SM_ABOVE, 0), first].find(x => !held || x !== held.asked);
+    if (o != null) smAsk(pk, v, o);
+  }
+  // the multiples in view, those of the window held (the others blank until they come)
+  const shown = [];
+  for (let i = first; i < Math.min(first + per, all); i++) shown.push(i >= base ? list[i - base] || null : null);
+  const gw = scrolls ? box.w - SCROLL : box.w, gap = 6, px = ctx.px;
+  const pw = (gw - gap * (cols - 1)) / cols, ph = (box.h - gap * (rowsN - 1)) / rowsN, th = px * 1.5;
   const cols2 = ds.cols.filter((_, i) => i !== ci);
   // column indices after the split column shift down by one
   const at = c => c > ci ? c - 1 : c, shift = m => new Map([...m].filter(([c]) => c !== ci).map(([c, x]) => [at(c), x]));
@@ -5633,8 +5705,8 @@ function smallMultiples(ds, box, F, ctx, v, kind) {
     lines: F.lines.map(l => Number.isInteger(l.column) ? Object.assign({}, l, { column: at(l.column) }) : l),
     // per-series label and line settings name data columns too
     raw: Object.assign({}, F.raw, { series_labels: reCol(F.raw.series_labels), series_lines: reCol(F.raw.series_lines) }) });
-  return h('div', { class: 'smg', style: { gridTemplateColumns: 'repeat(' + cols + ', 1fr)', gridTemplateRows: 'repeat(' + rowsN + ', 1fr)', gap: gap + 'px' } },
-    shown.map(g => {
+  const panels = shown.map(g => {
+      if (!g) return h('div', { class: 'smp' });
       // the panel's own cell styles, re-indexed (the split column is removed)
       const styles = new Map();
       if (ds.styles && ds.styles.size) g.at.forEach((k, r) => { for (let c = 0; c < ds.cols.length; c++) { const st = ds.styles.get(k + ':' + c); if (st && c !== ci) styles.set(r + ':' + (c > ci ? c - 1 : c), st); } });
@@ -5648,7 +5720,16 @@ function smallMultiples(ds, box, F, ctx, v, kind) {
       if (body instanceof SVGElement) body = liftText(body);
       return h('div', { class: 'smp' }, h('div', { class: 'smt', style: { fontSize: rd(px) + 'px', color: ctx.fg2, height: rd(th) + 'px', lineHeight: rd(th) + 'px' } },
         fmtCell(g.value, ds.cols[ci], ctx) || BLANK()), h('div', { style: { position: 'absolute', left: 0, top: rd(th) + 'px', width: rd(pbox.w) + 'px', height: rd(pbox.h) + 'px' } }, body));
-    }));
+    });
+  const grid = h('div', { class: 'smg', style: { gridTemplateColumns: 'repeat(' + cols + ', 1fr)', gridTemplateRows: 'repeat(' + rowsN + ', 1fr)', gap: gap + 'px', width: rd(gw) + 'px' } }, panels);
+  if (!scrolls) return grid;
+  // the grid's scroll bar, by rows of panels (unit `multiples`, a step of one row)
+  const track = Math.max(box.h, 0), len = clamp(per / all * track, Math.min(20, track), track), thumb = scThumbAt(track, len, first, all, per);
+  const bar = svgRoot(SCROLL, track, ctx);
+  bar.append(svg('rect', { x: 0, y: 0, width: SCROLL, height: rd(track), fill: '#f4f4f4' }), svg('rect', { x: 0, y: rd(thumb), width: SCROLL, height: rd(len), fill: '#c4c4c4' }));
+  const layer = h('div', { class: 'tl' }), el = h('div', { class: 'svw' }, grid, h('div', { style: { position: 'absolute', left: rd(gw) + 'px', top: 0 } }, bar), layer);
+  scBar({ el, tl: layer }, { across: false, x: gw, y: 0, w: SCROLL, h: track, at: thumb, len, first, shown: per, count: all, all, step: ph + gap, per: cols, unit: 'multiples', key: scKey(false) });
+  return el;
 }
 function buildRendered(v, kind, ctx, pk) {
   IXB = { pk, name: str(v.name) };
@@ -6117,7 +6198,7 @@ function renderedBox(v, rank, pw, ph, pk, ctx) {
   const kind = isGroup(v) ? null : renderKind(v);
   const name = str(v.name), key = pk + '/' + name, sig1 = S.sigs.get('v:' + key);
   // the reader's scroll positions draw it anew (#35)
-  const sig0 = sig1 != null ? sig1 + '|' + scSig(key) : sig1;
+  const sig0 = sig1 != null ? sig1 + '|' + scSig(key) + '|' + (SM_WIN.has(key) ? SM_GEN : 0) : sig1;
   const sig = sig0 != null && kind === 'nav' ? sig0 + '|' + ctx.pagesId : sig0;
   const cacheable = !!kind && !!name && sig != null && !RC.used.has(key);
   if (cacheable) RC.used.add(key);

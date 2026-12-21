@@ -909,9 +909,10 @@ fn the_data_pane_adds_a_field_to_filters_and_to_drillthrough() {
     );
 }
 
-/// A Data pane table's Unhide all shows its hidden columns and measures again, Collapse all and
-/// Expand all fold and unfold the pane's tree, and Edit query opens the Power Query editor on the
-/// table's query (G166); the menu opens by right click and by Shift+F10.
+/// A Data pane table's Unhide all shows its hidden columns and measures again, in one command so
+/// one Undo hides them both again (G190), Collapse all and Expand all fold and unfold the pane's
+/// tree, and Edit query opens the Power Query editor on the table's query (G166); the menu opens
+/// by right click and by Shift+F10.
 #[test]
 fn the_data_pane_table_menu_unhides_all_folds_the_tree_and_edits_the_query() {
     let mut h = open(false);
@@ -932,18 +933,30 @@ fn the_data_pane_table_menu_unhides_all_folds_the_tree_and_edits_the_query() {
         h.query_by_label("Total").is_none(),
         "hidden measures are left out"
     );
+    let sent = h.state().sent.len();
     data_menu(&mut h, "Sales");
     h.get_by_label("Unhide all").click();
-    let _ = sent_last(&mut h, "column.set");
-    let _ = sent_last(&mut h, "measure.set");
-    let snap = h.state().loaded.as_ref().unwrap().snap.clone();
-    let table = &snap["model"]["tables"][0];
-    for kind in ["columns", "measures"] {
-        for o in table[kind].as_array().unwrap() {
-            assert_ne!(o["hidden"], json!(true), "{kind}: {o}");
-        }
-    }
+    let p = sent_last(&mut h, "model.set_properties");
+    assert_eq!(h.state().sent.len(), sent + 1, "one command");
+    assert_eq!(p["props"], json!({"hidden": false}));
+    let hidden = |h: &Harness<'_, App>, kind: &str, name: &str| {
+        let snap = h.state().loaded.as_ref().unwrap().snap.clone();
+        snap["model"]["tables"][0][kind]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["name"] == name)
+            .map(|o| o["hidden"].clone())
+    };
+    assert_eq!(hidden(&h, "columns", "Amount"), Some(json!(false)));
+    assert_eq!(hidden(&h, "measures", "Total"), Some(json!(false)));
     assert!(h.query_by_label("Amount").is_some(), "the column is listed again");
+    // one Undo hides both again; Redo shows them
+    run_and_wait(&mut h, "edit.undo", json!({}));
+    assert_eq!(hidden(&h, "columns", "Amount"), Some(json!(true)));
+    assert_eq!(hidden(&h, "measures", "Total"), Some(json!(true)));
+    run_and_wait(&mut h, "edit.redo", json!({}));
+    assert_eq!(hidden(&h, "measures", "Total"), Some(json!(false)));
     // nothing left hidden: no Unhide all
     data_menu(&mut h, "Sales");
     assert!(h.query_by_label("Unhide all").is_none());
@@ -1094,8 +1107,9 @@ fn the_data_pane_properties_show_the_object_in_the_model_view() {
 
 /// A display folder's menu in the Data pane (G166): Rename opens a name field in the tree
 /// (Escape cancels, Enter renames: every object inside follows, its subfolders too), Unhide all
-/// shows its hidden objects, Delete folder moves its objects up to where it was (the table's root
-/// here); one `column.set` or `measure.set` per object; by right click and by Shift+F10.
+/// shows its hidden objects in one `model.set_properties` (one undo step, G190), Delete folder
+/// moves its objects up to where it was (the table's root here; one `column.set` or `measure.set`
+/// per object); by right click and by Shift+F10.
 #[test]
 fn the_data_pane_folder_menu_renames_unhides_and_deletes_the_folder() {
     let mut h = open(false);
@@ -1155,15 +1169,252 @@ fn the_data_pane_folder_menu_renames_unhides_and_deletes_the_folder() {
     );
     assert_eq!(folder(&h, "columns", "Amount"), "Cash");
     assert_eq!(folder(&h, "measures", "Total"), "Cash\\Raw");
-    // Unhide all: the hidden measure inside
+    // Unhide all: the hidden measure inside, and a hidden column put in the folder; one Undo
+    // hides both again
+    run_and_wait(
+        &mut h,
+        "column.set",
+        json!({"table": "Sales", "name": "Category", "display_folder": "Cash", "hidden": true}),
+    );
+    let hidden = |h: &Harness<'_, App>, kind: &str, name: &str| {
+        let snap = h.state().loaded.as_ref().unwrap().snap.clone();
+        snap["model"]["tables"][0][kind]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["name"] == name)
+            .map(|o| o["hidden"].clone())
+    };
     data_menu(&mut h, "Cash");
+    let sent = h.state().sent.len();
     h.get_by_label("Unhide all").click();
-    let p = sent_last(&mut h, "measure.set");
-    assert_eq!((&p["name"], &p["hidden"]), (&json!("Total"), &json!(false)));
+    let p = sent_last(&mut h, "model.set_properties");
+    assert_eq!(h.state().sent.len(), sent + 1, "one command");
+    assert_eq!(
+        p["objects"],
+        json!([{"table": "Sales", "column": "Category"}, {"table": "Sales", "measure": "Total"}])
+    );
+    assert_eq!(hidden(&h, "measures", "Total"), Some(json!(false)));
+    assert_eq!(hidden(&h, "columns", "Category"), Some(json!(false)));
+    run_and_wait(&mut h, "edit.undo", json!({}));
+    assert_eq!(hidden(&h, "measures", "Total"), Some(json!(true)));
+    assert_eq!(hidden(&h, "columns", "Category"), Some(json!(true)));
+    run_and_wait(&mut h, "edit.redo", json!({}));
     // Delete folder: Amount to the table's root, Total's subfolder up a level
     data_menu(&mut h, "Cash");
     h.get_by_label("Delete folder").click();
     let _ = sent_last(&mut h, "measure.set");
     assert_eq!(folder(&h, "columns", "Amount"), Value::Null);
     assert_eq!(folder(&h, "measures", "Total"), "Raw");
+}
+
+/// A display folder's New measure (G190): the formula bar opens on a new measure, and its ✓
+/// sends `measure.add` with the folder, so the measure is listed in it; by Shift+F10.
+#[test]
+fn a_display_folders_new_measure_goes_into_the_folder() {
+    let mut h = open(false);
+    run_and_wait(
+        &mut h,
+        "column.set",
+        json!({"table": "Sales", "name": "Amount", "display_folder": "Money\\Raw"}),
+    );
+    h.get_by_label("Sales").click();
+    steps(&mut h, 3);
+    h.get_by_label("Money").click();
+    steps(&mut h, 3);
+    shift_f10(&mut h, "Raw");
+    h.get_by_label("New measure").click();
+    steps(&mut h, 3);
+    let t = h.state().formula.target.clone().expect("the bar is open");
+    assert!(t.new && t.table == "Sales", "{t:?}");
+    assert!(crate::formula::has_focus(&h.ctx), "the bar is focused");
+    h.event(Event::Text("COUNTROWS(Sales)".into()));
+    steps(&mut h, 2);
+    h.key_press(Key::Enter);
+    let p = sent_last(&mut h, "measure.add");
+    assert_eq!(p["display_folder"], "Money\\Raw");
+    let snap = h.state().loaded.as_ref().unwrap().snap.clone();
+    let m = snap["model"]["tables"][0]["measures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == t.name)
+        .cloned()
+        .expect("the new measure");
+    assert_eq!(m["display_folder"], "Money\\Raw");
+    // Home's New measure puts the next one in no folder
+    h.state_mut().formula.target = None;
+    crate::ribbon::invoke(h.state_mut(), "measure.add", json!({"table": "Sales"}));
+    steps(&mut h, 3);
+    assert_eq!(h.state().formula.folder, None);
+}
+
+/// The display folder of `kind` (`columns`, `measures`) `name` of Sales, in the latest snapshot.
+fn folder_in(h: &Harness<'_, App>, kind: &str, name: &str) -> Value {
+    let snap = h.state().loaded.as_ref().unwrap().snap.clone();
+    snap["model"]["tables"][0][kind]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["name"] == name)
+        .map(|o| o["display_folder"].clone())
+        .unwrap_or(Value::Null)
+}
+
+/// The check box `label` of the open dialog.
+fn tick(h: &mut Harness<'_, App>, label: &str) {
+    // the dialog's (nearest its name field), not the Data pane's field box of the same name
+    let field = h
+        .get_by(|n| {
+            n.role() == egui::accesskit::Role::TextInput && n.label().as_deref() == Some("Folder name")
+        })
+        .rect()
+        .center();
+    let at = h
+        .get_all_by(|n| n.role() == egui::accesskit::Role::CheckBox && n.label().as_deref() == Some(label))
+        .map(|n| n.rect().center())
+        .min_by(|a, b| a.distance(field).total_cmp(&b.distance(field)))
+        .unwrap_or_else(|| panic!("no check box `{label}`"));
+    click_on(h, at);
+    steps(h, 2);
+}
+
+/// A display folder's New folder (G190): a dialog asks for the name and the fields to put in
+/// it; Create stays greyed until a field is ticked (an empty folder is never written), then
+/// moves the fields ticked into `<folder>\<name>` with one `model.set_properties`, which one
+/// Undo takes back.
+#[test]
+fn a_display_folders_new_folder_moves_the_fields_ticked_in_one_step() {
+    let mut h = open(false);
+    run_and_wait(
+        &mut h,
+        "column.set",
+        json!({"table": "Sales", "name": "Amount", "display_folder": "Money"}),
+    );
+    h.get_by_label("Sales").click();
+    steps(&mut h, 3);
+    data_menu(&mut h, "Money");
+    h.get_by_label("New folder").click();
+    steps(&mut h, 3);
+    let create = |h: &Harness<'_, App>| {
+        h.get_by(|n| n.role() == egui::accesskit::Role::Button && n.label().as_deref() == Some("Create"))
+            .accesskit_node()
+            .is_disabled()
+    };
+    h.get_by(|n| n.role() == egui::accesskit::Role::TextInput && n.label().as_deref() == Some("Folder name"))
+        .type_text("Raw");
+    steps(&mut h, 2);
+    assert!(create(&h), "no field ticked: Create is greyed");
+    h.get_by_label_contains("a display folder exists only through the fields in it");
+    tick(&mut h, "Category");
+    tick(&mut h, "Total");
+    assert!(!create(&h));
+    let sent = h.state().sent.len();
+    h.get_by_label("Create").click();
+    let p = sent_last(&mut h, "model.set_properties");
+    assert_eq!(h.state().sent.len(), sent + 1, "one command");
+    assert_eq!(p["props"]["display_folder"], "Money\\Raw");
+    assert_eq!(
+        p["objects"],
+        json!([{"table": "Sales", "column": "Category"}, {"table": "Sales", "measure": "Total"}])
+    );
+    assert!(h.state().panes.folder_dialog.is_none(), "the dialog closed");
+    assert_eq!(folder_in(&h, "columns", "Category"), "Money\\Raw");
+    assert_eq!(folder_in(&h, "measures", "Total"), "Money\\Raw");
+    run_and_wait(&mut h, "edit.undo", json!({}));
+    assert_eq!(folder_in(&h, "columns", "Category"), Value::Null);
+    assert_eq!(folder_in(&h, "measures", "Total"), Value::Null);
+}
+
+/// The Data view's and the Model view's Data panes list the display folders as the Report
+/// view's does (G190), each with the same menu: Rename (a dialog there), New folder and Delete
+/// folder run their commands.
+#[test]
+fn the_data_and_model_views_panes_list_display_folders_with_their_menu() {
+    let mut h = open(false);
+    run_and_wait(
+        &mut h,
+        "column.set",
+        json!({"table": "Sales", "name": "Amount", "display_folder": "Money"}),
+    );
+    // the Data view: the table's columns under their folder
+    h.get_by_label("Data view").click();
+    for _ in 0..60 {
+        h.step();
+        if h.state().tab == crate::app::Tab::Data {
+            break;
+        }
+    }
+    steps(&mut h, 3);
+    let sales = h
+        .get_all_by_label("Sales")
+        .map(|n| n.rect())
+        .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+        .unwrap();
+    click_on(&mut h, sales.center());
+    let folder = h.get_by_label("Display folder Money").rect();
+    let amount = h
+        .get_all_by_label("Column Sales[Amount]")
+        .next()
+        .expect("the column is listed")
+        .rect();
+    assert!(amount.min.y > folder.min.y, "the column under its folder");
+    assert!(amount.min.x >= folder.min.x);
+    super::backstage_tests::right_click(&mut h, folder.center());
+    steps(&mut h, 2);
+    for item in ["New measure", "New folder", "Delete folder", "Unhide all"] {
+        // New measure is on the ribbon too
+        assert!(h.query_all_by_label(item).count() >= 1, "{item}");
+    }
+    h.get_by_label("Rename").click();
+    steps(&mut h, 3);
+    assert!(h.state().panes.folder_dialog.as_ref().is_some_and(|d| d.rename));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.get_by(|n| n.role() == egui::accesskit::Role::TextInput && n.label().as_deref() == Some("Folder name"))
+        .type_text("Cash");
+    steps(&mut h, 2);
+    h.get_by(|n| n.role() == egui::accesskit::Role::Button && n.label().as_deref() == Some("Rename"))
+        .click();
+    let p = sent_last(&mut h, "column.set");
+    assert_eq!(
+        (&p["name"], &p["display_folder"]),
+        (&json!("Amount"), &json!("Cash"))
+    );
+    assert_eq!(folder_in(&h, "columns", "Amount"), "Cash");
+    // the Model view: the folder in the Data tab's tree, its menu's Delete folder
+    h.get_by_label("Model view").click();
+    for _ in 0..60 {
+        h.step();
+        if h.state().tab == crate::app::Tab::Model {
+            break;
+        }
+    }
+    steps(&mut h, 3);
+    let sales = h
+        .get_all_by_label("Sales")
+        .map(|n| n.rect())
+        .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+        .unwrap();
+    click_on(&mut h, sales.center());
+    data_menu(&mut h, "Cash");
+    h.get_by_label("New folder");
+    h.get_by_label("Delete folder").click();
+    let _ = sent_last(&mut h, "column.set");
+    assert_eq!(folder_in(&h, "columns", "Amount"), Value::Null);
+}
+
+/// A plain click at `pos`.
+fn click_on(h: &mut Harness<'_, App>, pos: Pos2) {
+    h.hover_at(pos);
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+    }
+    steps(h, 4);
 }

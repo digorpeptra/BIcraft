@@ -127,6 +127,57 @@ fn several_columns_and_measures_in_one_undo_step() {
     assert_eq!(table(&s, "Product")["hidden"], true);
 }
 
+/// The Data pane's Unhide all (G190): the hidden columns, measures and hierarchies of a table,
+/// one command and one undo step, so one Undo hides them all again.
+#[test]
+fn unhide_all_with_a_hierarchy_is_one_undo_step() {
+    let mut s = shop();
+    run(
+        &mut s,
+        "hierarchy.add",
+        json!({"table": "Sales", "name": "Codes", "levels": ["Code", "Label"], "hidden": true}),
+    );
+    let objects = json!([
+        {"table": "Sales", "column": "Cost"},
+        {"table": "Sales", "measure": "Total"},
+        {"table": "Sales", "hierarchy": "codes"}
+    ]);
+    run(
+        &mut s,
+        "model.set_properties",
+        json!({"objects": objects, "props": {"hidden": true}}),
+    );
+    let hidden = |s: &Session| {
+        [
+            object(s, "Sales", "columns", "Cost")["hidden"].clone(),
+            object(s, "Sales", "measures", "Total")["hidden"].clone(),
+            object(s, "Sales", "hierarchy_levels", "Codes")["hidden"].clone(),
+        ]
+    };
+    assert_eq!(hidden(&s), [json!(true), json!(true), json!(true)]);
+    let v = run(
+        &mut s,
+        "model.set_properties",
+        json!({"objects": objects, "props": {"hidden": false, "display_folder": "Keys"}}),
+    );
+    assert_eq!(v["objects"][2], json!({"table": "Sales", "hierarchy": "Codes"}));
+    assert_eq!(hidden(&s), [json!(false), json!(false), json!(false)]);
+    assert_eq!(
+        object(&s, "Sales", "hierarchy_levels", "Codes")["display_folder"],
+        "Keys"
+    );
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(hidden(&s), [json!(true), json!(true), json!(true)]);
+    // a hierarchy takes no synonyms, and must exist
+    for bad in [
+        json!({"objects": [{"table": "Sales", "hierarchy": "Codes"}], "props": {"synonyms": ["c"]}}),
+        json!({"objects": [{"table": "Sales", "hierarchy": "Nope"}], "props": {"hidden": false}}),
+        json!({"objects": [{"table": "Sales", "hierarchy": "Codes", "column": "Code"}], "props": {"hidden": false}}),
+    ] {
+        assert!(s.execute("model.set_properties", &bad).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn a_refusal_changes_nothing_and_bad_params_are_errors() {
     let mut s = shop();

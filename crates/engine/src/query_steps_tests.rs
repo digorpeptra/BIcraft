@@ -419,11 +419,19 @@ fn extract_previous_convert_to_parameter_and_create_function() {
     );
     assert_eq!(v["name"], "Of city");
     assert_eq!(v["parameters"], json!(["City"]));
-    assert_eq!(v["expression"], format!("(City as text) => {q}"));
+    assert_eq!(
+        v["expression"],
+        format!("let\n    Source = (City as text) => {q}\nin\n    Source")
+    );
     // no parameter read: a function of no parameter, named as a new query
     let v = run(&mut s, "query.create_function", json!({"name": "Sales"}));
     assert_eq!(v["name"], "Query2");
-    assert!(v["expression"].as_str().unwrap().starts_with("() => let"));
+    assert!(
+        v["expression"]
+            .as_str()
+            .unwrap()
+            .starts_with("let\n    Source = () => let")
+    );
     for bad in [
         json!({"expression": param}),
         json!({"expression": "(x) => x"}),
@@ -1511,5 +1519,41 @@ fn queries_move_in_their_group_and_keep_their_descriptions() {
     assert!(
         s.execute("query.new", &json!({"expression": "let A = in"}))
             .is_err()
+    );
+}
+
+/// What Power BI Desktop 2.161.851.0's French editor named each step it added on our synthetic
+/// query (2026-12-19, `tests/desktop/pq_step_names_fr.json`, G67).
+const STEP_NAMES_FR: &str = include_str!("../tests/desktop/pq_step_names_fr.json");
+
+#[test]
+fn a_french_editor_names_each_step_as_desktops_french_editor_does() {
+    let c: Value = serde_json::from_str(STEP_NAMES_FR).expect("pq_step_names_fr.json parses");
+    let mut s = Session::new();
+    let mut wrong = Vec::new();
+    let mut checked = 0;
+    for st in c["steps"].as_array().expect("steps") {
+        let Some(step) = st.get("step").filter(|x| !x.is_null()) else {
+            continue;
+        };
+        let v = run(
+            &mut s,
+            "query.apply_step",
+            json!({"expression": c["query"], "step": step, "ui_language": c["ui_culture"]}),
+        );
+        checked += 1;
+        if v["step"] != st["name"] {
+            wrong.push(format!(
+                "{}: {} where Desktop wrote {}",
+                st["action"], v["step"], st["name"]
+            ));
+        }
+    }
+    assert!(checked > 80, "{checked} steps checked");
+    assert!(
+        wrong.is_empty(),
+        "{} of {checked} steps:\n{}",
+        wrong.len(),
+        wrong.join("\n")
     );
 }

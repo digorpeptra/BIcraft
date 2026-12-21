@@ -492,9 +492,9 @@ bar are found by their labels in both themes; clicking the toggle switches `dark
 after a restart (same store); the active tab is collapsible; the Connect dialog's Enter/Escape;
 the primary pill is absent without `Caps::open_in_desktop`; the browser caps show no File group.
 
-Screenshots (not in `ci`; `gpu-tests` feature, `BICRAFT_DESKTOP_SHOTS=DIR`): the Report (with a
-selected visual), Model (with a selected table) and Validation tabs, the start screen and the
-Connect dialog, each in light and dark, at 1280 × 800, pixels-per-point 1 and 2. The **browser**
+Screenshots (not in `ci`: `cargo xtask heavy` runs them when wgpu finds an adapter; `gpu-tests`
+feature, `BICRAFT_DESKTOP_SHOTS=DIR`): the Report (with a selected visual), Model (with a
+selected table) and Validation tabs, the start screen and the Connect dialog, each in light and dark, at 1280 × 800, pixels-per-point 1 and 2. The **browser**
 set: the same screens from `bicraft-cli view … --ui egui` in one headless browser (WebGPU, then
 WebGL2), same size and DPI, captured over WebDriver BiDi as in [webui.md](webui.md). Compared
 pairwise (desktop vs browser) with a small per-pixel tolerance for rasterisation differences;

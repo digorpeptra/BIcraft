@@ -1,7 +1,7 @@
 //! The scroll bar of a visual whose items overflow it (#35): a table's or matrix's rows, a
 //! multi-row card's cards, a chart's categories (column, bar, line, area, combo charts, a
-//! waterfall's steps), a slicer's items, laid as a widget over the drawn page, down or sideways as the renderer
-//! drew it. Its thumb drags, a click on its track pages towards the click, the mouse wheel over
+//! waterfall's steps) or its small multiples (by rows of panels), a slicer's items, laid as a
+//! widget over the drawn page, down or sideways as the renderer drew it. Its thumb drags, a click on its track pages towards the click, the mouse wheel over
 //! the visual scrolls its items (the page when they are at their end; a sideways bar takes the
 //! sideways wheel and Shift with the wheel, and the plain wheel when the visual has no bar down),
 //! and the scroll bar takes the keyboard focus (Tab) with the arrows along it, Page Up / Page
@@ -44,6 +44,8 @@ struct Area {
     all: usize,
     /// An item's length along the bar.
     step: f32,
+    /// The items one step scrolls (a row of small multiples' panels; 1 for others).
+    per: usize,
     /// The scroll bar's strip, in report pixels, and its thumb along it, from the strip's start.
     bar: Rect,
     thumb_at: f32,
@@ -51,11 +53,19 @@ struct Area {
 }
 
 impl Area {
-    /// The first item shown after scrolling `by` items (negative: up), within the items given.
+    /// The first item shown after scrolling `by` steps of [`Area::per`] items (negative: up),
+    /// within the items given.
     fn scrolled(&self, by: i64) -> usize {
-        let last = self.count.saturating_sub(self.shown);
+        let per = self.per.max(1);
+        let last = self
+            .count
+            .saturating_sub(self.shown)
+            .div_ceil(per)
+            .saturating_mul(per);
         let first = self.first.min(last);
-        let n = usize::try_from(by.unsigned_abs()).unwrap_or(usize::MAX);
+        let n = usize::try_from(by.unsigned_abs())
+            .unwrap_or(usize::MAX)
+            .saturating_mul(per);
         if by < 0 {
             first.saturating_sub(n)
         } else {
@@ -63,8 +73,9 @@ impl Area {
         }
     }
 
+    /// The steps a page scrolls: the items shown.
     fn page(&self) -> i64 {
-        i64::try_from(self.shown.max(1)).unwrap_or(1)
+        i64::try_from((self.shown / self.per.max(1)).max(1)).unwrap_or(1)
     }
 
     /// The scroll bar's length along its axis.
@@ -101,6 +112,10 @@ impl Area {
             "categories" => l.t(
                 "Scroll the categories: categories",
                 "Faire défiler les catégories : catégories",
+            ),
+            "multiples" => l.t(
+                "Scroll the small multiples: small multiples",
+                "Faire défiler les multiples : multiples",
             ),
             _ => l.t("Scroll the rows: rows", "Faire défiler les lignes : lignes"),
         };
@@ -165,6 +180,7 @@ fn areas(app: &App) -> Vec<Area> {
                     count: count(m, "count"),
                     all: count(m, "all"),
                     step: num(m, "step").max(1.0),
+                    per: count(m, "per").max(1),
                     bar,
                     thumb_at: num(m, "thumb_at"),
                     thumb_len: num(m, "thumb_len"),
@@ -213,7 +229,7 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
         ui.ctx().accesskit_node_builder(id, |node| {
             node.set_min_numeric_value(0.0);
             node.set_max_numeric_value(a.count.saturating_sub(a.shown) as f64);
-            node.set_numeric_value_step(1.0);
+            node.set_numeric_value_step(a.per.max(1) as f64);
             node.set_orientation(if a.across {
                 egui::accesskit::Orientation::Horizontal
             } else {
@@ -264,9 +280,10 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
         // the pointer's position and moves along the bar
         let along = |v: egui::Vec2| if a.across { v.x } else { v.y };
         if resp.dragged() {
-            // the thumb follows the pointer: an item per (free track / items beyond the view) px
+            // the thumb follows the pointer: a step per (free track / steps beyond the view) px
             let free = (a.track() - a.thumb_len).max(1.0) * zoom;
-            let per_item = free / a.all.max(a.count).saturating_sub(a.shown).max(1) as f32;
+            let beyond = a.all.max(a.count).saturating_sub(a.shown).div_ceil(a.per.max(1));
+            let per_item = free / beyond.max(1) as f32;
             let by = drag_lines(ui, id, along(resp.drag_delta()), per_item.max(1e-3));
             if by != 0 {
                 first = a.scrolled(by);

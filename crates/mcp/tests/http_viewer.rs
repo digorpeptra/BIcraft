@@ -2645,3 +2645,53 @@ fn model_roles_hide_the_metadata_their_object_security_hides() {
     let info = dax(&ed, "EVALUATE INFO.TABLES()").to_string();
     assert!(info.contains("Secret"), "{info}");
 }
+
+/// #35: a window of a visual's rows read from a reader's view (`view.interact {action: "rows"}`,
+/// the browser app's `visual.rows` on a server) follows that reader's slicers, not the session's
+/// nor another reader's, and changes nothing the view shows.
+#[test]
+fn readers_read_the_rows_of_their_own_view() {
+    let t = tokens();
+    let dir = workspace("viewer-rows");
+    let server = start(&dir, config(&t));
+    let a = server.addr();
+    let (rd, rd2) = (bearer(&t.reader), bearer(&t.reader2));
+    let (slicer, _) = shop(a, &t.editor);
+    let table = run(
+        a,
+        &t.editor,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 120, "width": 200, "height": 100,
+               "fields": [{"role": "Values", "field": "Sales[Category]"}, {"role": "Values", "field": "[Total]"}]}),
+    )["visual"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ok(a, &t.editor, "save", json!({}));
+    let (r1, r2) = (page(a, &rd), page(a, &rd2));
+    let r = interact(
+        a,
+        &rd,
+        &r1,
+        &json!({"action": "slicer_toggle", "page": "Main", "visual": slicer, "value": "Toys"}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let rows = |auth: &str, p: &Page| -> Value {
+        let r = interact(
+            a,
+            auth,
+            p,
+            &json!({"action": "rows", "page": "Main", "visual": table, "offset": 0}),
+        );
+        assert_eq!(r.status, 200, "{}", r.text());
+        let j = r.json();
+        assert_eq!(j["result"]["changed"], false, "{j}");
+        j["result"]["rows"]["data"]["rows"].clone()
+    };
+    assert_eq!(rows(&rd, &r1), json!([["Toys", 5]]));
+    assert_eq!(rows(&rd2, &r2), json!([["Toys", 5], ["Wheels", 150]]));
+    // reader 1 again, after reader 2: its own window still
+    assert_eq!(rows(&rd, &r1), json!([["Toys", 5]]));
+    // the session's own state is untouched
+    assert_eq!(run(a, &t.editor, "view.interactions", json!({}))["seq"], 0);
+}

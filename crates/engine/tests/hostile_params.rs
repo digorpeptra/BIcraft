@@ -212,6 +212,7 @@ const READ_PATHS: &[(&str, &str)] = &[
     ("file.open", "path"),
     ("project.test", "path"),
     ("file.textconv", "file"),
+    ("rdl.outline", "path"),
     ("file.diff", "a"),
     ("file.diff", "b"),
     ("file.convert", "from"),

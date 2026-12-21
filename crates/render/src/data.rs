@@ -367,7 +367,11 @@ pub fn safe_font(v: &str) -> String {
 impl<'a> Ctx<'a> {
     /// The first item the reader scrolled the visual being drawn to (`RenderOptions::scroll`;
     /// 0 when not scrolled).
+    /// A small-multiple panel is not scrolled: the grid takes the visual's position.
     pub fn scrolled_to(&self) -> usize {
+        if self.ix.in_panel() {
+            return 0;
+        }
         self.scroll.get(&self.ix.page_visual().1).copied().unwrap_or(0)
     }
 
@@ -1097,8 +1101,19 @@ pub struct Dataset {
     /// Rows of the whole result (`data.total_rows`), more than `rows` when truncated.
     pub total_rows: Option<usize>,
     /// The whole result's rows before `rows`: a window read past the snapshot's rows
-    /// (`data.offset`, `visual.rows`, #35); 0 for the snapshot's own.
+    /// (`data.offset`, `visual.rows`, #35); 0 for the snapshot's own. A matrix's window counts
+    /// body rows instead ([`Dataset::body`]).
     pub offset: usize,
+    /// A window of a matrix's body rows (`data.body`, `visual.rows`, #35): `offset` is its first
+    /// body row in the whole matrix.
+    pub body: Option<BodyWindow>,
+    /// A window of a chart's categories (`data.categories`, `visual.rows`, #35): the rows its
+    /// data gives are those of `count` categories from category `offset` of the whole result.
+    pub cats: Option<CatWindow>,
+    /// A window of a chart's small multiples (`data.multiples`, `visual.rows`, #35): the rows its
+    /// data gives are those of `count` multiples from multiple `offset` of the `all` the whole
+    /// result has, in the grid's order (`crate::multiple_ranks`).
+    pub multiples: Option<CatWindow>,
     /// `data.highlights`: the highlighted part of each row (a selection in another visual).
     pub hl: Option<Vec<Vec<Value>>>,
     /// `data.row_colors`: colours a conditional format sets row by row on a property of
@@ -1188,6 +1203,83 @@ fn levels(d: &Value) -> Vec<Level> {
         .collect()
 }
 
+/// A window of a matrix's body rows (`data.body`, #35): the rows its data gives are the members
+/// above the window (`lead` rows, read so that its rows keep their place in the hierarchy), then
+/// `count` body rows; the whole matrix has `all` body rows, its deepest at level `depth`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BodyWindow {
+    pub all: usize,
+    pub lead: usize,
+    pub count: usize,
+    pub depth: usize,
+}
+
+/// Most categories a chart's window places itself among (the engine's
+/// `visual_rows::CHART_SOURCE_ROWS`, the rows a chart's categories are cut from).
+pub const MAX_WINDOWED_CATEGORIES: usize = 1_000_000;
+
+/// A window of a chart's categories (`data.categories`, #35): its rows are those of `lead`
+/// categories above the window (a waterfall's previous category, from which its first steps
+/// change), then of `count` categories from category `offset` of the `all` the whole result has;
+/// `series` the legend's values over the whole result, in order of first appearance, so the
+/// series and their colours are the same in every window; `steps`, for a waterfall with a
+/// breakdown, (every step, the steps before category `offset`); `sampled`, over a continuous
+/// axis, the categories of the whole result its points were reduced from
+/// (`bicraft_render::continuous_keep`): the window then holds every category the chart draws,
+/// up to [`crate::sampling::MAX_POINTS`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CatWindow {
+    pub all: usize,
+    pub offset: usize,
+    pub lead: usize,
+    pub count: usize,
+    pub series: Vec<Value>,
+    pub steps: Option<(usize, usize)>,
+    pub sampled: Option<usize>,
+}
+
+fn cat_window(v: &Value) -> Option<CatWindow> {
+    let n = |x: &Value, k: &str| get(x, k).as_u64().and_then(|n| usize::try_from(n).ok());
+    let all = n(v, "all")?.min(MAX_WINDOWED_CATEGORIES);
+    let offset = n(v, "offset")?.min(all);
+    let steps = get(v, "steps");
+    let sampled = n(v, "sampled");
+    Some(CatWindow {
+        all,
+        offset,
+        lead: n(v, "lead").unwrap_or(0).min(offset).min(1),
+        count: n(v, "count")?
+            .min(all.saturating_sub(offset))
+            .min(if sampled.is_some() {
+                crate::sampling::MAX_POINTS
+            } else {
+                1_000
+            }),
+        sampled,
+        series: arr(get(v, "series")).iter().take(1_000).cloned().collect(),
+        steps: n(steps, "all").map(|a| {
+            // a category's steps: its items' changes (at most 1,000), Other and its column
+            let a = a.min(MAX_WINDOWED_CATEGORIES.saturating_mul(4));
+            (a, n(steps, "offset").unwrap_or(0).min(a))
+        }),
+    })
+}
+
+fn body_window(v: &Value) -> Option<BodyWindow> {
+    let n = |k: &str| {
+        get(v, k)
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(|n| n.min(1_000_000))
+    };
+    Some(BodyWindow {
+        all: n("rows")?,
+        lead: n("lead").unwrap_or(0).min(8),
+        count: n("count")?,
+        depth: n("depth").unwrap_or(0).min(8),
+    })
+}
+
 /// One hierarchy's expansion (`data.row_expansion`): per level whether its members are
 /// expanded, and the member paths that are the exceptions (keys of `key_of`, joined by U+0001).
 #[derive(Debug, Clone, Default)]
@@ -1209,7 +1301,7 @@ impl Expansion {
     }
 }
 
-fn expansion(v: &Value) -> Option<Expansion> {
+pub(crate) fn expansion(v: &Value) -> Option<Expansion> {
     let o = v.as_object()?;
     Some(Expansion {
         open: arr(o.get("open").unwrap_or(&Value::Null))
@@ -1233,7 +1325,7 @@ pub struct LevelTotal {
     pub label: Option<String>,
 }
 
-fn level_totals(v: &Value) -> Vec<LevelTotal> {
+pub(crate) fn level_totals(v: &Value) -> Vec<LevelTotal> {
     arr(v)
         .iter()
         .take(8)
@@ -1359,6 +1451,9 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
                     .as_u64()
                     .and_then(|n| usize::try_from(n).ok())
                     .map_or(0, |n| n.min(1_000_000)),
+                body: body_window(get(d, "body")),
+                cats: cat_window(get(d, "categories")),
+                multiples: cat_window(get(d, "multiples")),
                 errs: err_rows(d),
                 gradient: gradient_legend(get(d, "gradient_legend")),
                 row_colors: crate::bvis::fills_of(get(d, "row_colors")),
@@ -2295,7 +2390,9 @@ fn add_to(a: &mut Vec<Option<f64>>, i: usize, x: &Value) {
     }
 }
 
-/// Categories × series. A legend splits the first value column into series.
+/// Categories × series. A legend splits the first value column into series. A window of the
+/// categories read past the snapshot's (`data.categories`, #35) keeps each category at its index
+/// among all of them: those not held are blank, without values.
 pub fn chart_data(
     ds: &Dataset,
     ctx: &Ctx<'_>,
@@ -2303,7 +2400,23 @@ pub fn chart_data(
     sort_desc: bool,
     max_cats: usize,
 ) -> ChartData {
+    chart_data_of(ds, ctx, f, sort_desc, max_cats, ds.cats.as_ref())
+}
+
+/// [`chart_data`] with the categories of window `window` placed among all of them; `None`: the
+/// categories the data gives, from the first.
+pub(crate) fn chart_data_of(
+    ds: &Dataset,
+    ctx: &Ctx<'_>,
+    f: Option<&Fmt>,
+    sort_desc: bool,
+    max_cats: usize,
+    window: Option<&CatWindow>,
+) -> ChartData {
     let (cols, rows) = (&ds.cols, &ds.rows);
+    // a window: the categories before it (less those its rows give) are blank, and it reads as
+    // many categories as it holds
+    let max_cats = window.map_or(max_cats, |w| max_cats.max(w.offset.saturating_add(w.count)));
     let is_n: Vec<bool> = cols
         .iter()
         .enumerate()
@@ -2345,6 +2458,12 @@ pub fn chart_data(
         ..ChartData::default()
     };
     let mut at: HashMap<String, usize> = HashMap::new();
+    if let Some(w) = window {
+        let before = w.offset.saturating_sub(w.lead);
+        cd.cats = vec![String::new(); before];
+        cd.raw = vec![Value::Null; before];
+        cd.raw_more = vec![Vec::new(); before];
+    }
     let ci_col = ci.and_then(|i| cols.get(i));
     let mut cat_of = |r: &Vec<Value>, cd: &mut ChartData| -> Option<usize> {
         let x = ci.and_then(|i| r.get(i)).cloned().unwrap_or(Value::Null);
@@ -2435,30 +2554,35 @@ pub fn chart_data(
     };
     if let (Some(li), Some(&v0)) = (li, v1.first()) {
         let mut s_at: HashMap<String, usize> = HashMap::new();
+        let mut add = |lv: &Value, series: &mut Vec<Series>| -> Option<usize> {
+            let k = key_of(lv);
+            if let Some(s) = s_at.get(&k) {
+                return Some(*s);
+            }
+            if s_at.len() >= 12 {
+                return None;
+            }
+            let (lc, vc) = (cols.get(li)?, cols.get(v0)?);
+            let t = fmt_cell(lv, Some(&lc.cf()), &ctx.loc, false);
+            series.push(mk(
+                if t.is_empty() { ctx.blank() } else { t },
+                vc,
+                false,
+                lv.clone(),
+                None,
+            ));
+            s_at.insert(k, series.len() - 1);
+            Some(series.len() - 1)
+        };
+        // a window's series are the whole result's, in the same order whatever it holds
+        for lv in window.into_iter().flat_map(|w| &w.series) {
+            add(lv, &mut series);
+        }
         for (ri, r) in rows.iter().enumerate() {
             let Some(i) = cat_of(r, &mut cd) else { continue };
             let lv = r.get(li).cloned().unwrap_or(Value::Null);
-            let k = key_of(&lv);
-            let si = match s_at.get(&k) {
-                Some(s) => *s,
-                None => {
-                    if s_at.len() >= 12 {
-                        continue;
-                    }
-                    let (Some(lc), Some(vc)) = (cols.get(li), cols.get(v0)) else {
-                        continue;
-                    };
-                    let t = fmt_cell(&lv, Some(&lc.cf()), &ctx.loc, false);
-                    series.push(mk(
-                        if t.is_empty() { ctx.blank() } else { t },
-                        vc,
-                        false,
-                        lv.clone(),
-                        None,
-                    ));
-                    s_at.insert(k, series.len() - 1);
-                    series.len() - 1
-                }
+            let Some(si) = add(&lv, &mut series) else {
+                continue;
             };
             if let Some(s) = series.get_mut(si) {
                 s.src = Some(v0);
@@ -2592,6 +2716,12 @@ pub fn chart_data(
                 }
             }
         }
+    }
+    // a window: the categories after it are blank too
+    if let Some(w) = window.filter(|w| w.all > cd.cats.len()) {
+        cd.cats.resize(w.all, String::new());
+        cd.raw.resize(w.all, Value::Null);
+        cd.raw_more.resize(w.all, Vec::new());
     }
     let n = cd.cats.len();
     for s in &mut series {

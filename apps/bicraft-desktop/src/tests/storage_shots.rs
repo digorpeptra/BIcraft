@@ -88,7 +88,11 @@ fn storage_mode_screenshots() {
         ("fr-FR", "fr", false),
         ("en-US", "dark", true),
     ] {
-        let model = if lang == "fr-FR" { "Modèle" } else { "Model" };
+        let model = if lang == "fr-FR" {
+            "Modélisation"
+        } else {
+            "Modeling"
+        };
         let mut h = open(&path, lang, dark, model);
         h.state_mut().model_view.sel = Some(bicraft_ui::model_view::Sel::Table("Sales".into()));
         steps(&mut h);
@@ -147,7 +151,11 @@ fn refresh_policy_screenshots() {
         ("fr-FR", "fr", false),
         ("en-US", "dark", true),
     ] {
-        let model = if lang == "fr-FR" { "Modèle" } else { "Model" };
+        let model = if lang == "fr-FR" {
+            "Modélisation"
+        } else {
+            "Modeling"
+        };
         let mut h = open(&path, lang, dark, model);
         bicraft_ui::refresh_policy_dialog::open(h.state_mut(), "Orders");
         if let Some(d) = h.state_mut().cmd.refresh_policy.as_mut() {

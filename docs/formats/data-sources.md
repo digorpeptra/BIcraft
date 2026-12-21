@@ -1164,6 +1164,39 @@ Round 2 tables:
 then stores differs (see *Stored text* below); the comparisons above account for it, and the
 engine applies it after loading (`TextStorage`).
 
+### The editor's M in Desktop's editor (G67, 2026-12-18)
+
+Sources: Power BI Desktop 2.161.851.0 (Store, French UI) opened a PBIP and a PBIX that BIcraft's
+own commands wrote from a synthetic model, `PqCheck` (2026-12-18): two source tables, a
+parameter, a query not loaded, a function, and 19 queries whose steps `query.apply_step` wrote
+(group by, split, merge and expand, pivot, conditional column, unpivot, merge columns, index,
+text and date column operations, filters, replace values, custom column, keep and remove rows,
+append, rounding), in two groups and a subgroup. What the editor listed was read as its page's
+text; the corpus is `crates/engine/tests/desktop/pq_g67.json`.
+
+- **Opened.** Both files opened without an error; a full refresh of the project ran every query
+  without one, and each table's rows and columns equal BIcraft's preview of its query (in the
+  project after the refresh and in the PBIX's stored rows). The editor showed no step error.
+- **The queries list.** The groups in their `PBI_QueryGroupOrder`, each followed by its
+  subgroups then its queries in `PBI_QueryOrder`'s order, the queries in no group last; the
+  count shown beside a group is its direct children, subgroups included.
+- **The step settings gear.** Desktop offered the gear on these steps BIcraft wrote, where
+  `query.steps` gave no `settings`: Pivot column (`Table.Pivot`, its values column and
+  aggregation) and Append (`Table.Combine` of the step and one other query); Choose columns
+  (`Table.SelectColumns`), a filter that keeps a list of values, the date column operations
+  added as a new column (Year, Month name), Is even added as a column and Custom column. BIcraft
+  reads all of them back (`crates/data/src/m/transform_parse.rs`; the last five since
+  2026-12-19). Desktop's step kinds list Year and Is even added as a column as plain Add column
+  steps and Month name as a date-name step; BIcraft reopens the operation's own form (the new
+  column's name) for the three. BIcraft offers settings on a few steps Desktop opens no gear for (Sort, Change
+  type, Remove columns, Duplicate column, Unpivot, text and date operations in place): not an
+  interoperability matter.
+- **Not observed.** Copy and Paste of a query (the clipboard was not reachable in the session).
+- **Step names (2026-12-19).** Desktop's French editor named the steps of 99 actions done on a
+  synthetic query (corpus `crates/engine/tests/desktop/pq_step_names_fr.json`); BIcraft's French
+  step names follow them for the 94 it writes. The names, and the steps not observed:
+  [locales.md](locales.md#power-query-step-names).
+
 ## Connectors (`bicraft_data::connect`, `crates/databricks`)
 
 Status: implemented 2026-10-23 (G21). Six families: **Databricks**, **SQL Server**
@@ -2377,9 +2410,12 @@ refresh", read as UI items only ([parity-checklist.md](../parity-checklist.md) "
 inventory").
 
 - **Include in report refresh** is written as the table's `excludeFromModelRefresh: true` (absent
-  when on), the documented model property for it. Not observed: what a file Desktop saves with the
-  box cleared holds (no such file was compared); if Desktop keeps the flag elsewhere too (the
-  query's mashup metadata), BIcraft does not write or read that. `query.set_refresh {name,
+  when on), the documented model property for it. Power BI Desktop 2.161.851.0 (Store) wrote the
+  same when it saved a project (TMDL) of BIcraft's after the box was cleared, from the query's
+  Properties and from the queries list's menu, and kept the flag BIcraft had written on another
+  table (2026-12-18, synthetic model; corpus `crates/engine/tests/desktop/pq_g67.json`). What a
+  PBIX Desktop saves holds besides the metadata's `ExcludeFromModelRefresh` (a flag of the
+  mashup's own) was not looked at; BIcraft does not write or read one. `query.set_refresh {name,
   include}` and `query.apply {includes}` set it, for a table loaded by an M query only (a query
   that is not loaded takes no part in a refresh).
 - `model.refresh` and `model.refresh_schema` without `tables` skip such a table: it is listed in

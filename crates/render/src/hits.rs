@@ -194,6 +194,29 @@ pub struct Hit {
     /// A slicer item's check box or radio button, for the front end's accessibility tree and
     /// keyboard (G173): what the drawing shows of it.
     pub check: Option<Check>,
+    /// The table's or matrix's cell it covers (G190): the app copies its text and selects cells.
+    pub cell: Option<GridCell>,
+}
+
+/// A table's or matrix's cell as the drawing shows it ([`Hit::cell`]): its place in the whole
+/// grid, its text and its column's header, so the app can copy one cell or a selection of them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GridCell {
+    /// Its body row in the whole grid (rows scrolled out and rows before a window counted);
+    /// `None`: a header cell (a matrix's column member or value name).
+    pub row: Option<usize>,
+    /// Its grid column (a matrix's row headers are column 0; a column group's header, the
+    /// first column it spans).
+    pub col: usize,
+    /// The text drawn in it.
+    pub text: String,
+    /// Its value without the formatting (`fmt::plain_cell`), for Copy value; `None`: a cell
+    /// that shows no data value (a header, a total's label), copied as its text.
+    pub value: Option<String>,
+    /// The header drawn over its column (a matrix's lowest header row).
+    pub head: String,
+    /// Body rows of the whole grid, drawn or not.
+    pub rows: usize,
 }
 
 /// A slicer item as the drawing shows it ([`Hit::check`]): its visible label, its state and its
@@ -218,6 +241,14 @@ impl Hit {
     pub(crate) fn checked(self, check: Check) -> Hit {
         Hit {
             check: Some(check),
+            ..self
+        }
+    }
+
+    /// The hit over a table's or matrix's cell.
+    pub(crate) fn at_cell(self, cell: GridCell) -> Hit {
+        Hit {
+            cell: Some(cell),
             ..self
         }
     }
@@ -316,6 +347,27 @@ pub struct Scope {
     /// value. A panel's data columns skip the split one: its points are widened back to the
     /// visual's columns, the panel's value added ([`widen_in`]).
     pub panel: Option<(usize, Value)>,
+    /// The tables' and matrices' body rows drawn on the page ([`GridRows`]).
+    pub grids: Vec<GridRows>,
+}
+
+/// Most visuals whose body rows a page records ([`Scope::grids`]).
+const MAX_GRIDS: usize = 64;
+
+/// A table's or matrix's body rows as the renderer built them from the data it drew: every row
+/// of that data (the snapshot's or a window read past it), in view or scrolled out, so the app
+/// can copy a selection of cells over rows never drawn (G190, `crates/ui/src/cell_select.rs`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GridRows {
+    pub visual: String,
+    /// The row of the whole grid of `rows`' first.
+    pub offset: usize,
+    /// The whole grid's body rows, given or not.
+    pub total: usize,
+    /// Each grid column's header.
+    pub heads: Vec<String>,
+    /// Per row, its cells: (grid column, text drawn, value without its formatting).
+    pub rows: Vec<Vec<(usize, String, Option<String>)>>,
 }
 
 /// The renderer's interaction context (part of `Ctx`).
@@ -357,9 +409,28 @@ impl Ix {
         self.scope.borrow().on
     }
 
+    /// Whether a small-multiple panel is being drawn.
+    pub fn in_panel(&self) -> bool {
+        self.scope.borrow().panel.is_some()
+    }
+
     /// Enters (`Some((split column, value))`) or leaves a small-multiple panel.
     pub fn set_panel(&self, panel: Option<(usize, Value)>) {
         self.scope.borrow_mut().panel = panel;
+    }
+
+    /// Records the body rows of the grid being drawn (hits on; the visual's name filled in).
+    pub fn grid(&self, rows: GridRows) {
+        let mut s = self.scope.borrow_mut();
+        if s.on && s.grids.len() < MAX_GRIDS {
+            let visual = s.visual.clone();
+            s.grids.push(GridRows { visual, ..rows });
+        }
+    }
+
+    /// The grids recorded ([`Ix::grid`]), taken.
+    pub fn take_grids(&self) -> Vec<GridRows> {
+        std::mem::take(&mut self.scope.borrow_mut().grids)
     }
 
     pub fn page_visual(&self) -> (String, String) {
@@ -400,8 +471,8 @@ impl Ix {
     }
 
     /// The `select` action of a point of the value in data column `measure` (a chart series'
-    /// mark): the action also names that column, which See records follows (`view.interact`
-    /// ignores it).
+    /// mark, a matrix's value cell): the action also names that column, which See records
+    /// follows and a bookmark of a matrix cell names as its measure (`view.interact`).
     pub fn select_value(&self, point: &Point, measure: Option<usize>) -> HitAction {
         let s = self.scope.borrow();
         if !s.on || point.is_empty() {
@@ -488,6 +559,7 @@ impl Ix {
             tip_marks: Vec::new(),
             item: None,
             check: None,
+            cell: None,
         })
     }
 }
@@ -511,8 +583,8 @@ fn widen_in(panel: Option<&(usize, Value)>, point: &Point) -> Point {
 /// the app needs to lay its scroll bar over the drawing and scroll it ([`scroll_view`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScrollView {
-    /// What the items are: `rows`, `columns`, `cards`, `categories` or `steps` (the scroll
-    /// bar's label).
+    /// What the items are: `rows`, `columns`, `cards`, `categories`, `steps` or `multiples`
+    /// (the scroll bar's label).
     pub unit: &'static str,
     /// The strip runs sideways: its thumb moves along x (a grid's columns, a column chart's
     /// categories); else down.
@@ -528,6 +600,9 @@ pub(crate) struct ScrollView {
     pub all: usize,
     /// An item's length along the strip (the wheel's step).
     pub step: f32,
+    /// The items one step scrolls (a row of small multiples' panels); 1 for others. The first
+    /// item drawn is then a multiple of it.
+    pub per: usize,
     /// The scroll bar's strip (x, y, w, h), in the pixels of the canvas the visual's items are
     /// drawn on, and its thumb's start and length along that strip.
     pub bar: (f32, f32, f32, f32),
@@ -566,7 +641,8 @@ pub(crate) fn scroll_view(
     area: (f32, f32, f32, f32),
     v: ScrollView,
 ) {
-    if !ctx.ix.on() {
+    // a small multiple's panel does not scroll: the grid holds the visual's position
+    if !ctx.ix.on() || ctx.ix.in_panel() {
         return;
     }
     let (x, y, w, h) = v.bar;
@@ -575,7 +651,7 @@ pub(crate) fn scroll_view(
     let key = if v.second { across_key(&name) } else { name };
     let info = json!({
         "unit": v.unit, "across": v.across, "key": key, "first": v.first, "shown": v.shown,
-        "count": v.count, "all": v.all, "step": v.step, "area_x": area.0 - x,
+        "count": v.count, "all": v.all, "step": v.step, "per": v.per.max(1), "area_x": area.0 - x,
         "area_y": area.1 - y, "area_w": area.2, "area_h": area.3, "thumb_at": v.thumb.0,
         "thumb_len": v.thumb.1,
     });
@@ -834,6 +910,7 @@ mod tests {
             tip_marks: Vec::new(),
             item: None,
             check: None,
+            cell: None,
         };
         let j = h.to_json().unwrap();
         assert_eq!(j["shape"]["poly"], json!([[0.0, 0.0], [4.0, 0.0], [4.0, 3.0]]));

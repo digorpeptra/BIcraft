@@ -260,6 +260,18 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         .fold(0.0f64, f64::max);
     let gap = tallest * rf.gap;
     let cols: Vec<Vec<(usize, f64, f64)>> = vals.iter().map(|v| stack_gap(v, gap)).collect();
+    // Highlighted by another visual (Power BI Desktop 2.161.851.0, 2026-12-18, docs/render.md
+    // "Highlights in ribbon charts, combo lines and pies"): each segment fades and its highlighted
+    // part is drawn opaque from the segment's axis side; ribbons join only the highlighted parts
+    // of consecutive columns (both not blank), the full ribbons are not drawn.
+    let lit = ser.iter().any(|s| s.hvals.is_some());
+    let part = |i: usize, j: usize, a: f64, e: f64| -> Option<(f64, f64)> {
+        let h = hits::hv(&cd, i, j)
+            .flatten()
+            .filter(|h| h.is_finite() && *h != 0.0)?;
+        let h = h.abs().min((e - a).abs());
+        Some(if a >= 0.0 { (a, a + h) } else { (e - h, e) })
+    };
     let (mut lo, mut hi) = (0.0f64, 0.0f64);
     for c in &cols {
         for (_, a, e) in c {
@@ -269,21 +281,26 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
     }
     let span = b.h - lt - lb;
     let nt = ((span / (px * 6.0)).floor() as usize).clamp(2, 8);
+    // Desktop 2.158 hid the value axis of a ribbon chart (the plot spans the whole body); under
+    // a Fluent 2 base theme Desktop 2.161.732.0 draws it, with its gridlines, as a column
+    // chart's (docs/render.md "Desktop capture of the render test report")
+    let vpx = f.y.px.unwrap_or(px);
+    let axis = crate::charts::fluent2_bars(ctx) && f.y.show;
     // Desktop rounds the hidden axis up to the next nice tick (156K -> 200K), without the
-    // column chart's tightening; explicit bounds and log scales go through the shared scale
+    // column chart's tightening; explicit bounds and log scales go through the shared scale.
+    // The drawn axis is a column chart's: Power BI Desktop 2.161.851.0 ended it at 2K over a
+    // tallest column of 2 020 (2026-12-18, docs/render.md "Highlights in ribbon charts, combo
+    // lines and pies")
     let tk = if f.y.min.is_some() || f.y.max.is_some() || f.y.log {
         value_scale(lo, hi, nt, Some(&f.y))
+    } else if axis {
+        crate::axes::scale(lo, hi, span, true, vpx, None)
     } else {
         nice_ticks(lo, hi, nt)
     };
     let show_lab = f.labels == Some(true);
     let ctitle = axis_title(&f.x, &cd.cat_name);
     let x_th = if ctitle.is_empty() { 0.0 } else { px * 1.5 };
-    // Desktop 2.158 hid the value axis of a ribbon chart (the plot spans the whole body); under
-    // a Fluent 2 base theme Desktop 2.161.732.0 draws it, with its gridlines, as a column
-    // chart's (docs/render.md "Desktop capture of the render test report")
-    let vpx = f.y.px.unwrap_or(px);
-    let axis = crate::charts::fluent2_bars(ctx) && f.y.show;
     let tl: Vec<String> = if axis {
         let cf = ser.first().map(|s| s.col.cf()).unwrap_or_default();
         let af = tick_fmt(&tk, &cf, ctx, f.y.units);
@@ -358,6 +375,15 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             let Some((_, a1, e1)) = nc.iter().find(|s| s.0 == *j) else {
                 continue;
             };
+            let ((a0, e0), (a1, e1)) = if lit {
+                match (part(i - 1, *j, *a0, *e0), part(i, *j, *a1, *e1)) {
+                    (Some(p0), Some(p1)) => (p0, p1),
+                    _ => continue,
+                }
+            } else {
+                ((*a0, *e0), (*a1, *e1))
+            };
+            let (a0, e0, a1, e1) = (&a0, &e0, &a1, &e1);
             let series = ser.get(*j).map_or(ctx.accent, |s| s.color);
             let c = if rf.match_color {
                 series
@@ -395,6 +421,12 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             let s = ser.get(*j);
             let col = s.map_or(ctx.accent, |s| s.ptc(i));
             // the segment, faded by a selection, with its hit (tooltip, cross-filter on click)
+            let lit_part = lit.then(|| {
+                part(i, *j, *a, *e).map(|(lo, hi)| {
+                    let (yl, yh) = (y(lo), y(hi));
+                    (x0, yl.min(yh), cw, (yl - yh).abs().max(0.5))
+                })
+            });
             hits::bar_mark(
                 cv,
                 ctx,
@@ -403,7 +435,7 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
                 Some(*j),
                 (x0, ya.min(ye), cw, hgt.max(0.5)),
                 col,
-                None,
+                lit_part,
             );
             if show_lab && hgt > lpx * 1.2 {
                 // the segment's own value (negative below the axis)

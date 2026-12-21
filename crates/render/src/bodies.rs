@@ -582,6 +582,42 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     }
 }
 
+/// Most cards a multi-row card lays out: the snapshot's rows of a visual, or a window of them
+/// read past those (#35).
+const MAX_CARDS: usize = 1_000;
+
+/// A multi-row card's cards: the scroll range's length and the card at each place in it. Its
+/// rows are the snapshot's, or a window of them read past those (`data.offset`, `visual.rows`),
+/// among every row of the result when the app reads them as the reader scrolls (#35); a card not
+/// held yet is left blank until it comes.
+struct Cards<'a> {
+    rows: &'a [Vec<Value>],
+    offset: usize,
+    all: usize,
+}
+
+impl<'a> Cards<'a> {
+    fn of(ds: &'a Dataset, ctx: &Ctx<'_>) -> Cards<'a> {
+        let rows = ds.rows.get(..ds.rows.len().min(MAX_CARDS)).unwrap_or_default();
+        let held = ds.offset.saturating_add(rows.len());
+        let all = if ctx.reads_further() && !ds.fake {
+            ds.total_rows.unwrap_or(0).max(held)
+        } else {
+            held
+        };
+        Cards {
+            rows,
+            offset: ds.offset,
+            all,
+        }
+    }
+
+    /// The card at place `i` of the whole result, when held.
+    fn get(&self, i: usize) -> Option<&'a Vec<Value>> {
+        i.checked_sub(self.offset).and_then(|k| self.rows.get(k))
+    }
+}
+
 /// Multi-row card, Desktop's defaults: card title 13 pt, values 10 pt in equal columns, labels
 /// 9 pt under them, a grey bar on the left of each card, a scroll thumb when cards overflow,
 /// the cards from the one the reader scrolled to (`RenderOptions::scroll`, #35).
@@ -608,13 +644,14 @@ pub fn multi_row_body(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
     let head = if ti.is_some() { 26.0 } else { 0.0 };
     let card_h = head + (item_rows - 1) as f32 * 41.3 + 16.0 + 40.7;
     let first = if ti.is_some() { 13.3 } else { 11.0 };
-    let total = rows.len().min(200) as f32 * card_h;
+    let held = Cards::of(ds, ctx);
+    let total = held.all as f32 * card_h;
     let label_c = ctx.classic_ink(ctx.classes.category(), Rgb(0xa6, 0xa6, 0xa6), ctx.muted);
     let bar_c = ctx.fg.mix(ctx.bg, 0.6);
     let overflow = total - 30.0 > b.h;
     let w_text = if overflow { b.w - 10.0 } else { b.w };
     // the reader's scroll position: the cards that fit whole, from the first one scrolled to
-    let cards = rows.len().min(200);
+    let cards = held.all;
     let whole = ((b.h / card_h).floor() as usize).clamp(1, cards.max(1));
     let skip = if overflow {
         crate::hits::ScrollView::first_of(ctx.scrolled_to(), cards, whole)
@@ -638,16 +675,20 @@ pub fn multi_row_body(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
             count: cards,
             all: cards,
             step: card_h,
+            per: 1,
             bar: (b.w - 10.0, 0.0, 10.0, b.h),
             thumb,
         };
         crate::hits::scroll_view(cv, ctx, (0.0, 0.0, b.w, b.h), v);
     }
-    for (n, r) in rows.iter().take(200).skip(skip).enumerate() {
+    for n in (0..cards.saturating_sub(skip)).take(whole.saturating_add(2)) {
         let c0 = first + n as f32 * card_h;
         if c0 - 20.0 > b.h {
             break;
         }
+        let Some(r) = held.get(skip.saturating_add(n)) else {
+            continue;
+        };
         if let Some(ti) = ti {
             let t = fmt_cell(
                 r.get(ti).unwrap_or(&Value::Null),
@@ -740,7 +781,8 @@ fn multi_row_fluent2(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
     let head = if ti.is_some() { ITEMS } else { 0.0 };
     let card_h = head + item_rows as f32 * ROW;
     let pitch = card_h + GAP;
-    let n = rows.len().min(200);
+    let held = Cards::of(ds, ctx);
+    let n = held.all;
     let total = n as f32 * pitch;
     let overflow = total - GAP > b.h;
     let col_w = ((b.w - TEXT_X) / per_row as f32).max(1.0);
@@ -767,16 +809,20 @@ fn multi_row_fluent2(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
             count: n,
             all: n,
             step: pitch,
+            per: 1,
             bar: (b.w - 8.0, 0.0, 8.0, b.h),
             thumb,
         };
         crate::hits::scroll_view(cv, ctx, (0.0, 0.0, b.w, b.h), v);
     }
-    for (k, r) in rows.iter().take(n).skip(skip).enumerate() {
+    for k in (0..n.saturating_sub(skip)).take(whole.saturating_add(2)) {
         let top = k as f32 * pitch;
         if top > b.h {
             break;
         }
+        let Some(r) = held.get(skip.saturating_add(k)) else {
+            continue;
+        };
         cv.rect(0.0, top, 2.0, card_h, rule_c, 1.0);
         if let Some(ti) = ti {
             let t = fmt_cell(

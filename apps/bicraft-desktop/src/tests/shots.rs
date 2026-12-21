@@ -1108,8 +1108,16 @@ fn data_view_screenshots() {
         let pos = super::hit_pos(h.state(), &n.chart, |a| {
             a["action"] == "select" && !a["point"].is_null()
         });
-        let point = bicraft_ui::data_view::point_at(h.state(), pos);
-        let p = serde_json::json!({"page": n.page, "visual": n.chart, "point": point});
+        // the point, the points of a mark that stands for several and the measure, as the
+        // visual's right-click menu passes them
+        let (point, points, measure) = bicraft_ui::data_view::point_at(h.state(), pos).unwrap();
+        let mut p = serde_json::json!({"page": n.page, "visual": n.chart, "point": point});
+        if let Some(pts) = points {
+            p["points"] = pts;
+        }
+        if let Some(m) = measure {
+            p["measure"] = m;
+        }
         bicraft_ui::data_view::records(h.state_mut(), p);
         wait(&mut h, "the records", |a| a.cmd.data.stat.is_some());
         save(&mut h, &shots, &format!("data-{suffix}-records"));

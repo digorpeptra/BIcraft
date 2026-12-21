@@ -3,7 +3,8 @@
 //! phone canvas; a drag moves it and a handle resizes it (on Desktop's 18 x 20 grid with Snap to
 //! grid on), one undo step each,
 //! the desktop layout untouched; Delete and the X take it off; the Format pane formats the phone
-//! only; a narrow window reads the phone layout when its preference is on.
+//! only; a narrow window reads the phone layout when its preference is on; a table's cells are
+//! selected and copied there as on the report canvas.
 
 use std::path::Path;
 
@@ -450,4 +451,133 @@ fn copy_paste_and_duplicate_on_the_phone_keep_the_visual_on_its_page() {
         h.state().status
     );
     assert_eq!(count(&h, "visual.cut") + count(&h, "visual.group"), 0);
+}
+
+/// The canvas tests' page with a table of Sales[Category] and [Total] (two rows) placed alone on
+/// the phone canvas, View › Mobile layout on: the window and the table's name.
+fn phone_table() -> (Harness<'static, App>, String) {
+    let make = || {
+        let mut s = session(true);
+        let page = s.report.as_ref().unwrap().pages[0].name.clone();
+        let v = s
+            .execute(
+                "visual.add",
+                &json!({"page": page, "visual_type": "tableEx", "x": 100, "y": 300, "width": 300, "height": 200,
+                        "fields": [{"role": "Values", "field": "Sales[Category]"}, {"role": "Values", "field": "[Total]"}]}),
+            )
+            .unwrap()["visual"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        s.execute(
+            "visual.mobile",
+            &json!({"page": page, "visual": v, "x": 0, "y": 0, "width": 288, "height": 200}),
+        )
+        .unwrap();
+        s.dirty = false;
+        s.report_dirty = false;
+        s
+    };
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1400.0, 900.0));
+    open(&mut h);
+    h.get_by_role_and_label(Role::Button, "View").click();
+    steps(&mut h, 3);
+    h.get_by_role_and_label(Role::Button, "Mobile layout").click();
+    steps(&mut h, 6);
+    assert!(mobile::drawn(h.state()));
+    let table = name(h.state(), "tableEx");
+    (h, table)
+}
+
+/// The screen centre of the phone table's body cell at `row`, `col`, as drawn.
+fn cell_at(h: &Harness<'_, App>, table: &str, row: usize, col: usize) -> Pos2 {
+    let (_, Ok(img)) = h.state().shown.as_ref().expect("a page is drawn") else {
+        panic!("the page did not render");
+    };
+    let hit = img
+        .hits
+        .iter()
+        .rev()
+        .find(|x| {
+            x.visual == table
+                && x.cell
+                    .as_ref()
+                    .is_some_and(|c| c.row == Some(row) && c.col == col)
+        })
+        .unwrap_or_else(|| panic!("cell {row}, {col} is not drawn"));
+    let (x, y, w, hh) = hit.shape.bounds();
+    screen(h.state(), pos2(x + w / 2.0, y + hh / 2.0))
+}
+
+fn click_at(h: &mut Harness<'static, App>, pos: Pos2, button: egui::PointerButton, modifiers: Modifiers) {
+    h.hover_at(pos);
+    h.step();
+    for pressed in [true, false] {
+        h.event_modifiers(
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            },
+            modifiers,
+        );
+        h.step();
+    }
+    steps(h, 3);
+}
+
+/// The text the last frame put on the clipboard.
+fn copied(h: &Harness<'_, App>) -> Option<String> {
+    h.output().platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(t) => Some(t.clone()),
+        _ => None,
+    })
+}
+
+/// The phone canvas's tables select cells as the report canvas's do (G190): a click and a
+/// Shift+click select the cells between, the right-click menu's Copy selection and Copy value
+/// copy them, and Shift and the arrows extend the selection from the cell focused from the
+/// keyboard.
+#[test]
+fn the_phone_canvas_selects_and_copies_a_tables_cells() {
+    let (mut h, table) = phone_table();
+    let first = cell_at(&h, &table, 0, 0);
+    click_at(&mut h, first, egui::PointerButton::Primary, Modifiers::NONE);
+    let second = cell_at(&h, &table, 1, 1);
+    click_at(&mut h, second, egui::PointerButton::Primary, Modifiers::SHIFT);
+    assert_eq!(
+        h.state().cells.as_ref().map(|s| s.cells.len()),
+        Some(4),
+        "two rows of two cells"
+    );
+    // the menu's Copy selection: both rows under the headers
+    click_at(&mut h, second, egui::PointerButton::Secondary, Modifiers::NONE);
+    h.get_by_label("Copy selection").click();
+    h.step();
+    let text = copied(&h).expect("the selection was copied");
+    assert_eq!(text.lines().count(), 3, "{text:?}");
+    assert!(text.contains('\t'), "{text:?}");
+    steps(&mut h, 2);
+    // Copy value: the cell right-clicked
+    click_at(&mut h, first, egui::PointerButton::Secondary, Modifiers::NONE);
+    h.get_by_label("Copy value").click();
+    h.step();
+    let value = copied(&h).expect("the value was copied");
+    assert!(!value.is_empty() && !value.contains('\t'), "{value:?}");
+    steps(&mut h, 2);
+    // the keyboard: the table's first cell focused (Ctrl+Right), Shift+Down takes the next row
+    click_at(&mut h, first, egui::PointerButton::Primary, Modifiers::NONE);
+    key(&mut h, Key::ArrowRight, Modifiers::COMMAND);
+    key(&mut h, Key::ArrowDown, Modifiers::SHIFT);
+    let sel = h.state().cells.as_ref().expect("a selection from the keyboard");
+    assert_eq!(sel.visual, table);
+    assert_eq!(sel.cells.len(), 2, "{:?}", sel.cells);
+    assert_eq!(
+        phone_rect(h.state(), "tableEx").map(|r| r.min),
+        Some(pos2(0.0, 0.0)),
+        "not nudged"
+    );
 }

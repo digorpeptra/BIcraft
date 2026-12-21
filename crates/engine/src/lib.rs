@@ -26,6 +26,7 @@ mod amazons3;
 mod analyze;
 mod auto_date;
 mod azstorage;
+pub mod batch_refs;
 mod bigquery;
 mod bookmarks;
 mod bound_values;
@@ -57,6 +58,7 @@ mod date_table;
 mod date_table_gen;
 mod dax_define;
 mod dax_queries;
+mod dax_quick;
 mod dax_rename;
 mod db2;
 mod deltasharing;
@@ -71,6 +73,7 @@ mod envprofile;
 mod exasol;
 mod export_data;
 mod export_pdf;
+mod export_windows;
 mod fhir;
 mod field_param_queries;
 mod filter_edit;
@@ -99,6 +102,7 @@ mod measure_template;
 mod model_doc;
 mod model_doc_render;
 mod model_get;
+mod model_lint;
 mod model_props;
 mod mquery;
 mod mysql;
@@ -126,6 +130,7 @@ mod query_diagnose;
 mod query_expand;
 mod query_export;
 mod query_folding;
+mod query_function;
 mod query_groups;
 mod query_histogram;
 mod query_preview;
@@ -134,6 +139,7 @@ mod query_step_diff;
 mod query_steps;
 mod query_transforms;
 mod quick;
+mod rdl_outline;
 pub mod readers;
 mod recovery;
 mod redact;
@@ -199,6 +205,7 @@ mod udf;
 mod ui_lang;
 mod usage;
 mod usage_report;
+mod user_aggs;
 mod value_styles;
 mod value_styles_apply;
 pub mod view_drawings;
@@ -723,12 +730,15 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "file.inspect",
     "dax.format",
     "dax.define_query",
+    "daxq.quick_query",
+    "daxq.column_statistics",
     "dax.cancel",
     "dax.queries",
     "file.convert",
     "file.redact",
     "file.diff",
     "file.textconv",
+    "rdl.outline",
     "file.open_in_desktop",
     "model.summary",
     "model.validate",
@@ -1118,6 +1128,8 @@ impl Session {
 }
 
 #[cfg(test)]
+mod dax_quick_tests;
+#[cfg(test)]
 mod filter_edit_tests;
 #[cfg(test)]
 mod filter_relative_tests;
@@ -1131,6 +1143,8 @@ mod m_error_context_tests;
 mod query_check_tests;
 #[cfg(test)]
 mod query_deps_tests;
+#[cfg(test)]
+mod query_function_tests;
 #[cfg(test)]
 mod query_profile_tests;
 #[cfg(test)]

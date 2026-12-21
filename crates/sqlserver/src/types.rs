@@ -13,6 +13,11 @@ use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteType, RemoteVa
 
 use crate::wire::{Rd, protocol, utf16};
 
+/// The [`TypeInfo::binary_twin`] of code-page text no binary collation of its own code page
+/// compares as BIcraft reads it: not a collation name, but the text cast to `nvarchar(max)`
+/// under `Latin1_General_100_BIN2` (the T-SQL dialect's `collate`).
+pub const UNICODE_BIN2: &str = "Latin1_General_100_BIN2 (as nvarchar)";
+
 /// A column's type as `TYPE_INFO` describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeInfo {
@@ -199,8 +204,17 @@ impl TypeInfo {
     /// *Binary collations*), for `nchar` and `nvarchar` (a collation does not change Unicode
     /// values) and for `char` and `varchar` in Windows-1252, the code page of that collation, so
     /// `COLLATE` converts no character; `Latin1_General_100_BIN2_UTF8` for `char` and `varchar`
-    /// under a UTF-8 collation. `None` for other code pages (the conversion could merge values)
-    /// and for a binary collation ([`Self::padded_text`]).
+    /// under a UTF-8 collation; for `char` and `varchar` in another single-byte Windows code page
+    /// ([`code_page`]), a `_100_BIN2` Windows collation of that same code page, so `COLLATE` again
+    /// converts no character (Microsoft Learn, "Windows collation name"): `Czech_100_BIN2` (1250),
+    /// `Cyrillic_General_100_BIN2` (1251), `Greek_100_BIN2` (1253), `Hebrew_100_BIN2` (1255),
+    /// `Arabic_100_BIN2` (1256), `Lithuanian_100_BIN2` (1257), `Vietnamese_100_BIN2` (1258),
+    /// `Thai_100_BIN2` (874). Other `char` and `varchar` (Turkish, 1254, whose collations
+    /// upper-case `i` to `İ`; the double-byte code pages 932, 936, 949 and 950, where two byte
+    /// sequences may decode to one character; a code page BIcraft does not know) are compared as
+    /// the Unicode text they are read as, `CAST(… AS nvarchar(max))` under
+    /// `Latin1_General_100_BIN2` ([`UNICODE_BIN2`]). `None` for a binary collation
+    /// ([`Self::padded_text`]) and for other types.
     pub fn binary_twin(&self) -> Option<&'static str> {
         if self.padded_text() {
             return None;
@@ -208,11 +222,19 @@ impl TypeInfo {
         self.collation?;
         match self.code {
             NVARCHAR | NCHAR => Some("Latin1_General_100_BIN2"),
-            BIGVARCHR | BIGCHAR => match code_page(self.collation)? {
-                65001 => Some("Latin1_General_100_BIN2_UTF8"),
-                1252 => Some("Latin1_General_100_BIN2"),
-                _ => None,
-            },
+            BIGVARCHR | BIGCHAR => Some(match code_page(self.collation) {
+                Some(65001) => "Latin1_General_100_BIN2_UTF8",
+                Some(1252) => "Latin1_General_100_BIN2",
+                Some(1250) => "Czech_100_BIN2",
+                Some(1251) => "Cyrillic_General_100_BIN2",
+                Some(1253) => "Greek_100_BIN2",
+                Some(1255) => "Hebrew_100_BIN2",
+                Some(1256) => "Arabic_100_BIN2",
+                Some(1257) => "Lithuanian_100_BIN2",
+                Some(1258) => "Vietnamese_100_BIN2",
+                Some(874) => "Thai_100_BIN2",
+                _ => UNICODE_BIN2,
+            }),
             _ => None,
         }
     }
@@ -540,8 +562,11 @@ fn scaled(v: i128, scale: u32) -> String {
 }
 
 /// The code page of a collation ([MS-TDS] 2.2.5.1.2): 65001 for UTF-8 collations, 1252 for the
-/// Western European Windows collations and `SQL_Latin1_General_CP1_*`, else `None` (only ASCII
-/// text is read then).
+/// Western European Windows collations and `SQL_Latin1_General_CP1_*`, and for the other Windows
+/// collations whose language has one single-byte Windows code page, that code page (the ANSI code
+/// page of the LCID's primary language: 1250 Central European, 1251 Cyrillic, 1253 Greek, 1254
+/// Turkish, 1255 Hebrew, 1256 Arabic, 1257 Baltic, 1258 Vietnamese, 874 Thai), else `None`. Only
+/// 1252 and UTF-8 text is decoded beyond ASCII ([`ansi`]).
 fn code_page(collation: Option<[u8; 5]>) -> Option<u32> {
     let [a, b, c, d, sort_id] = collation?;
     let info = u32::from_le_bytes([a, b, c, d]);
@@ -551,12 +576,31 @@ fn code_page(collation: Option<[u8; 5]>) -> Option<u32> {
     if sort_id != 0 {
         return matches!(sort_id, 51..=54).then_some(1252);
     }
-    // the primary language of the LCID
+    // the primary language of the LCID (languages with several scripts, such as Serbian, are
+    // left out)
     let western = [
         0x03, 0x06, 0x07, 0x09, 0x0A, 0x0B, 0x0C, 0x0F, 0x10, 0x13, 0x14, 0x16, 0x1D, 0x21, 0x2D, 0x36, 0x38,
         0x3E, 0x41, 0x56,
     ];
-    western.contains(&(info & 0x3FF)).then_some(1252)
+    let others: [(&[u32], u32); 9] = [
+        (&[0x05, 0x0E, 0x15, 0x18, 0x1B, 0x1C, 0x24], 1250),
+        (&[0x02, 0x19, 0x22, 0x23, 0x2F], 1251),
+        (&[0x08], 1253),
+        (&[0x1F], 1254),
+        (&[0x0D], 1255),
+        (&[0x01, 0x20, 0x29], 1256),
+        (&[0x25, 0x26, 0x27], 1257),
+        (&[0x2A], 1258),
+        (&[0x1E], 874),
+    ];
+    let language = info & 0x3FF;
+    if western.contains(&language) {
+        return Some(1252);
+    }
+    others
+        .iter()
+        .find(|(languages, _)| languages.contains(&language))
+        .map(|(_, page)| *page)
 }
 
 /// Windows-1252's characters 0x80–0x9F (the Unicode mapping of the code page).
@@ -724,6 +768,39 @@ mod tests {
         let j = ty(&j);
         assert!(j.value(&mut Rd::new(&[2u8, 0, 0x82, 0xA0][..]), 100).is_err());
         assert_eq!(val(&j, &[2, 0, b'o', b'k']), RemoteValue::Text("ok".into()));
+        assert_eq!(j.binary_twin(), Some(UNICODE_BIN2));
+    }
+
+    /// A `varchar` under a case-insensitive Windows collation is compared exactly under the
+    /// `_100_BIN2` collation of its own code page; Turkish (whose `UPPER` of `i` is `İ`) and a
+    /// code page without a known one as Unicode text; a binary collation itself has none.
+    #[test]
+    fn varchar_columns_have_the_binary_collation_of_their_code_page() {
+        let twin = |lcid: [u8; 2], flags: [u8; 2]| {
+            let mut t = vec![BIGVARCHR, 10, 0];
+            t.extend_from_slice(&[lcid[0], lcid[1], flags[0], flags[1], 0x00]);
+            ty(&t).binary_twin()
+        };
+        // _CI_AS: IgnoreCase, IgnoreKana, IgnoreWidth
+        let ci = [0xD0, 0x00];
+        assert_eq!(twin([0x09, 0x04], ci), Some("Latin1_General_100_BIN2"));
+        assert_eq!(twin([0x19, 0x04], ci), Some("Cyrillic_General_100_BIN2"));
+        assert_eq!(twin([0x15, 0x04], ci), Some("Czech_100_BIN2"));
+        assert_eq!(twin([0x08, 0x04], ci), Some("Greek_100_BIN2"));
+        assert_eq!(twin([0x1E, 0x04], ci), Some("Thai_100_BIN2"));
+        // Turkish, Japanese, Chinese (PRC, Taiwan), Korean, Serbian
+        for lcid in [
+            [0x1F, 0x04],
+            [0x11, 0x04],
+            [0x04, 0x08],
+            [0x04, 0x04],
+            [0x12, 0x04],
+            [0x1A, 0x0C],
+        ] {
+            assert_eq!(twin(lcid, ci), Some(UNICODE_BIN2), "{lcid:?}");
+        }
+        // Cyrillic_General_BIN2 (fBinary2): padded, compared as it is
+        assert_eq!(twin([0x19, 0x04], [0x00, 0x02]), None);
     }
 
     #[test]

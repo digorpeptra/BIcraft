@@ -91,6 +91,8 @@ pub struct Popup {
     /// Opened from the keyboard (a dropdown slicer's Ctrl+Right, `crate::slicer_items`): its
     /// first item takes the focus, and Escape gives the focus back to the visual.
     pub keys: bool,
+    /// The search typed in a dropdown slicer's list (`crate::slicer_dropdown`).
+    pub search: String,
 }
 
 impl Popup {
@@ -130,11 +132,12 @@ impl Popup {
             period,
             fresh: true,
             keys: false,
+            search: String::new(),
         }
     }
 
     /// The action `{action, page, visual, …extra}` of this popup's slicer.
-    fn action(&self, action: &str, extra: Value) -> Value {
+    pub(crate) fn action(&self, action: &str, extra: Value) -> Value {
         let mut a = json!({"action": action, "page": self.spec["page"], "visual": self.spec["visual"]});
         if let (Some(o), Value::Object(e)) = (a.as_object_mut(), extra) {
             o.extend(e);
@@ -242,6 +245,8 @@ pub enum Then {
     Data(crate::data_view::Step),
     /// A window of a table's rows past the snapshot's ([`crate::visual_rows::answer`]).
     Rows(crate::visual_rows::Step),
+    /// Rows a copy of selected cells reads ([`crate::cell_select::answer`]).
+    CopyCells(crate::cell_select::Fetch),
     /// The answer of a Get data, Navigator or Enter data command ([`crate::get_data::answer`]).
     GetData(crate::get_data::Step),
     /// The answer of a Data source settings command ([`crate::source_settings::answer`]).
@@ -264,6 +269,9 @@ pub enum Then {
     FormatValues { field: String, revision: u64 },
     /// The answer of a Performance analyzer command ([`crate::perf_pane::answer`]).
     Perf(&'static str),
+    /// A Problems pane analysis asked at (snapshot revision, best practices)
+    /// ([`crate::problems_pane::answer`]).
+    Problems(u64, bool),
     /// The answer of the visual calculations window's Apply ([`crate::viscalc_dialog::answer`]).
     VisualCalc,
     /// The visual calculations window's live preview of the name and expression in its key
@@ -277,6 +285,8 @@ pub enum Then {
     Diagnostics,
     /// The answer of New date table ([`crate::date_table_dialog::answer`]).
     DateTable,
+    /// The answer of Manage aggregations' Apply all ([`crate::aggs_dialog::answer`]).
+    Aggs,
     /// The answer of Insert › Icons ([`crate::icon_gallery::answer`]).
     Icon,
     /// The answers of Manage relationships and its Create / Edit window
@@ -502,6 +512,8 @@ pub struct App {
     pub(crate) autosave: crate::recovery::Clock,
     /// The reader's drill on the canvas: header icons, menus, tooltip pages ([`crate::drill`]).
     pub drill: crate::drill::DrillUi,
+    /// The cells selected on a table or matrix of the canvas (view state; [`crate::cell_select`]).
+    pub cells: Option<crate::cell_select::CellSel>,
     /// Canvas editing: the drag in progress and the in-app clipboard, shared by the documents
     /// ([`crate::canvas`]).
     pub canvas: crate::canvas::CanvasUi,
@@ -599,6 +611,7 @@ impl App {
             autosave: crate::recovery::Clock::default(),
             formula: crate::formula::FormulaBar::default(),
             drill: crate::drill::DrillUi::default(),
+            cells: None,
             canvas: crate::canvas::CanvasUi::default(),
             focus_view: crate::focus::FocusCache::default(),
             mobile: crate::mobile::MobileUi::default(),
@@ -1168,8 +1181,10 @@ impl App {
                     (Then::Formula(step), r) => crate::formula::answer(self, step, r),
                     (Then::Data(step), r) => crate::data_view::answer(self, step, r),
                     (Then::Rows(step), r) => crate::visual_rows::answer(self, step, r),
+                    (Then::CopyCells(step), r) => crate::cell_select::answer(self, step, r),
                     (Then::Rich(step), r) => crate::rich::answer(self, step, r),
                     (Then::Perf(id), r) => crate::perf_pane::answer(self, id, r),
+                    (Then::Problems(rev, bpa), r) => crate::problems_pane::answer(self, rev, bpa, r),
                     (Then::VisualCalc, r) => crate::viscalc_dialog::answer(self, r),
                     (Then::VisualCalcPreview(asked), r) => {
                         crate::viscalc_dialog::preview_answer(self, &asked, r)
@@ -1178,6 +1193,7 @@ impl App {
                     (Then::ParamEdit, r) => crate::param_edit::answer(self, r),
                     (Then::Diagnostics, r) => crate::backstage::diagnostics_answer(self, r),
                     (Then::DateTable, r) => crate::date_table_dialog::answer(self, r),
+                    (Then::Aggs, r) => crate::aggs_dialog::answer(self, r),
                     (Then::Icon, r) => crate::icon_gallery::answer(self, r),
                     (Then::Rels(step), r) => crate::relationships_dialog::answer(self, step, r),
                     (Then::Roles(step), r) => crate::roles_dialog::answer(self, step, r),
@@ -1671,6 +1687,7 @@ impl App {
         crate::rich::windows(self, ui.ctx());
         crate::param_dialog::show(self, ui.ctx());
         crate::date_table_dialog::show(self, ui.ctx());
+        crate::folder_menu::show(self, ui.ctx());
         crate::icon_gallery::show(self, ui.ctx());
         crate::viscalc_dialog::show(self, ui.ctx());
         crate::group_dialog::show(self, ui.ctx());
@@ -1688,6 +1705,7 @@ impl App {
         crate::custom_visuals::show(self, ui.ctx());
         crate::storage_ui::show(self, ui.ctx());
         crate::refresh_policy_dialog::show(self, ui.ctx());
+        crate::aggs_dialog::show(self, ui.ctx());
         crate::get_data::show(self, ui.ctx());
         crate::options_dialog::show(self, ui.ctx());
         crate::source_settings::show(self, ui.ctx());
@@ -2757,6 +2775,19 @@ impl App {
                         if let Some((label, dot, tip)) = crate::recovery::status_pill(self) {
                             widgets::pill(ui, &label, Some(dot), false).on_hover_text(tip);
                         }
+                        // the Problems pane's count; a click opens or closes the pane
+                        if self.has_doc() && !self.chrome.reading() {
+                            let text = crate::problems_pane::status_text(self);
+                            let r = ui
+                                .add(egui::Button::selectable(self.cmd.problems.open, text))
+                                .on_hover_text(l.t(
+                                    "Show or hide the Problems pane (the model and report checks)",
+                                    "Afficher ou masquer le volet Problèmes (les vérifications du modèle et du rapport)",
+                                ));
+                            if r.clicked() {
+                                crate::problems_pane::toggle(self);
+                            }
+                        }
                     });
                 });
             });
@@ -3262,6 +3293,7 @@ impl App {
             this.placed = Some(Placed { rect, zoom });
             this.page_input(ui, &resp, rect, zoom);
             crate::point_keys::paint(this, ui, rect, zoom);
+            crate::cell_select::paint(this, ui, rect, zoom);
             if real.is_none() {
                 crate::rich::canvas(this, ui, &resp, rect, zoom);
             }
@@ -3554,6 +3586,8 @@ impl App {
     }
 
     fn page_input(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: Rect, zoom: f32) {
+        // the cells selected on a table or matrix: dropped when its data changes (G190)
+        crate::cell_select::frame(self);
         crate::menus::on_page(self, ui, resp, rect, zoom);
         // drill icons over the hovered visual, report-page tooltips (drill.rs)
         let on_icon = crate::drill::header(self, ui, rect, zoom);
@@ -3635,6 +3669,11 @@ impl App {
                 return;
             }
             let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+            // a table's or matrix's cell joins the cell selection; Shift+click only extends it
+            let shift = ui.input(|i| i.modifiers.shift);
+            if crate::cell_select::click(self, pos, ctrl, shift) {
+                return;
+            }
             let (x, y) = ((pos.x - rect.min.x) / zoom, (pos.y - rect.min.y) / zoom);
             self.click_report(x, y, ctrl, pos);
         }
@@ -3648,7 +3687,42 @@ impl App {
             let (_, stops) = crate::visual_focus::order(self)?;
             Some(stops.into_iter().find(|s| s.name == v)?.label)
         });
+        // a dropdown slicer's list: its items as the page drawn last gives them (the windows of
+        // values read since it opened), and what the app reads of the slicer
+        let dropdown = self.popup.as_ref().and_then(|p| {
+            (p.spec.get("kind").and_then(Value::as_str) == Some("dropdown"))
+                .then(|| p.spec.get("visual").and_then(Value::as_str).map(str::to_string))
+                .flatten()
+        });
+        let drawn_spec = dropdown.as_deref().and_then(|v| {
+            let (_, Ok(img)) = self.shown.as_ref()? else {
+                return None;
+            };
+            img.hits.iter().find_map(|h| match &h.action {
+                HitAction::Popup(s)
+                    if h.visual == v && s.get("kind").and_then(Value::as_str) == Some("dropdown") =>
+                {
+                    Some(s.clone())
+                }
+                _ => None,
+            })
+        });
+        let further = dropdown.as_deref().is_some_and(|v| self.rows.reads_further(v));
+        let held_search = dropdown
+            .as_deref()
+            .and_then(|v| self.rows.held_search(v))
+            .map(str::to_string);
+        let refused = dropdown.as_deref().and_then(|v| {
+            let search = self.popup.as_ref().map_or("", |p| p.search.trim());
+            self.rows.refused_for(v, search).map(str::to_string)
+        });
         let Some(p) = &mut self.popup else { return };
+        if let Some(s) = drawn_spec
+            && s != p.spec
+        {
+            p.spec = s;
+        }
+        let mut scrolled: Option<usize> = None;
         let mut send: Option<Value> = None;
         let mut close = false;
         let ctrl = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
@@ -3675,47 +3749,18 @@ impl App {
                                     egui::accesskit::Role::Group
                                 })
                                 .accessibility_label(slicer_name.clone().unwrap_or_default());
+                            let reads = crate::slicer_dropdown::Reads {
+                                further,
+                                held_search: held_search.as_deref(),
+                                refused: refused.as_deref(),
+                            };
+                            let done = crate::slicer_dropdown::list(ui, p, group, &reads, ctrl, l);
+                            send = done.send;
+                            scrolled = done.scrolled;
                             // opened from the keyboard: the first item takes the focus
-                            let mut first: Option<egui::Response> = None;
-                            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                                ui.scope_builder(group, |ui| {
-                                    if let Some(sa) = p.spec.get("select_all").filter(|s| s.is_object()) {
-                                        let mut on = sa.get("on").and_then(Value::as_bool).unwrap_or(false);
-                                        let label =
-                                            sa.get("label").and_then(Value::as_str).unwrap_or("Select all");
-                                        let r = ui.checkbox(&mut on, clip(label, 120));
-                                        if r.clicked() {
-                                            send = Some(p.action("slicer_select_all", json!({})));
-                                        }
-                                        first.get_or_insert(r);
-                                    }
-                                    let items = p
-                                        .spec
-                                        .get("items")
-                                        .and_then(Value::as_array)
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    for it in items.iter().take(500) {
-                                        let mut on = it.get("on").and_then(Value::as_bool).unwrap_or(false);
-                                        let label = it.get("label").and_then(Value::as_str).unwrap_or("");
-                                        let r = if single {
-                                            ui.radio(on, clip(label, 120))
-                                        } else {
-                                            ui.checkbox(&mut on, clip(label, 120))
-                                        };
-                                        if r.clicked() {
-                                            let v = it.get("value").cloned().unwrap_or(Value::Null);
-                                            send = Some(
-                                                p.action("slicer_toggle", json!({"value": v, "ctrl": ctrl})),
-                                            );
-                                        }
-                                        first.get_or_insert(r);
-                                    }
-                                });
-                            });
                             if p.keys
                                 && fresh_now
-                                && let Some(r) = first
+                                && let Some(r) = done.first
                             {
                                 r.request_focus();
                             }
@@ -3827,6 +3872,12 @@ impl App {
             if on_page {
                 close = true;
             }
+        }
+        // the list scrolled past the values held: the slicer's windows follow it
+        if let (Some(v), Some(first)) = (dropdown, scrolled)
+            && self.scroll.get(&v) != Some(&first)
+        {
+            self.scroll.insert(v, first);
         }
         if let Some(a) = send {
             self.popup = None;

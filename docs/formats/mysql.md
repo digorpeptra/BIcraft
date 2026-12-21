@@ -157,6 +157,12 @@ exactly up to trailing spaces under an explicit `COLLATE utf8mb4_bin` (*The bina
 Compared to _bin Collations*, *Trailing Space Handling in Comparisons*), which DirectQuery's
 grouped query writes on the group key, on a text list and, since the same day, on the column of
 a filter's `=`, `<>` or `IN` in `WHERE` (`` `c` COLLATE utf8mb4_bin IN (_utf8mb4 X'…') ``).
+Since 2026-12-21 (G10) a text column of another character set (latin1, utf8mb3, …), whatever
+its collation, is compared converted to utf8mb4, the text the connection receives, under
+`utf8mb4_bin`: `` CONVERT(`c` USING utf8mb4) COLLATE utf8mb4_bin `` wherever a utf8mb4 column
+gets `COLLATE utf8mb4_bin` (MySQL Reference Manual, *CONVERT*; `COLLATE utf8mb4_bin` on the
+column itself is an error, and a `latin1_bin` comparison would convert the utf8mb4 literal to
+latin1, a character it lacks becoming `?`). The binary character set is bytes, not text.
 Tried against the fake server only. The mapping follows the protocol and
 the values; it was **not compared with Desktop's MySQL connector**, whose own mapping Learn does
 not document.
@@ -354,7 +360,7 @@ designed.
 
 The RSA public-key exchange of `caching_sha2_password` and `sha256_password` on unencrypted
 connections; `OldGuids` and `HierarchicalNavigation`; stored functions in the navigation table;
-text folding outside utf8mb4 columns and filters under an explicit collation; prepared statements
+text folding on columns whose collation could not be read; prepared statements
 against a real server (the bound values, the binary rows and how a server reads a `BLOB`-typed
 value as bytes are tested against the fake server only); cursors and `COM_STMT_SEND_LONG_DATA`
 (a value goes in the execution's packets);

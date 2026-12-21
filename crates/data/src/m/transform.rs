@@ -466,10 +466,12 @@ pub enum Transform {
     },
     /// Append queries: this table then the `others`.
     Append(Vec<String>),
-    /// Add a column computed by M `formula` for each row (`each` is added).
+    /// Add a column computed by M `formula` for each row (`each` is added), of type `ty` when
+    /// given (Custom column's data type).
     AddColumn {
         name: String,
         formula: String,
+        ty: Option<ColumnType>,
     },
     /// Split a text column by a delimiter into `parts` columns `column.1`…
     SplitColumn {
@@ -766,7 +768,7 @@ impl Transform {
                 items.extend(others.iter().map(|o| ident(o)));
                 format!("Table.Combine({{{}}})", items.join(", "))
             }
-            Transform::AddColumn { name, formula } => {
+            Transform::AddColumn { name, formula, ty } => {
                 if name.trim().is_empty() {
                     return Err("add_column: name the new column".into());
                 }
@@ -775,7 +777,10 @@ impl Transform {
                 if f.is_empty() {
                     return Err("add_column: write the column's formula".into());
                 }
-                format!("Table.AddColumn({p}, {}, each {f})", text(name))
+                match ty {
+                    None => format!("Table.AddColumn({p}, {}, each {f})", text(name)),
+                    Some(t) => format!("Table.AddColumn({p}, {}, each {f}, {})", text(name), t.m()),
+                }
             }
             Transform::SplitColumn {
                 column,

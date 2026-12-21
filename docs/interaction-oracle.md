@@ -426,6 +426,66 @@ over Category.
    the phone layout's visuals pane listed visuals only, never a group (as `visual.mobile` refuses
    a group). A bookmark Desktop added on that page held no position.
 
+## Matrix cells, scatter points, bookmark options
+
+Recorded with Power BI Desktop 2.161.851.0 (Store), UI fr-FR, on 2026-12-18 (G29), by driving the
+report view through its DevTools protocol by hand with the same gestures (`Input` mouse events,
+Ctrl through the event's modifiers; the Bookmarks pane opened from View, its Add button, a
+bookmark's menu; the report view's Save button) and reading the page DOM and screenshots. The
+corpus is `crates/engine/tests/desktop/highlights_g29.json`: the report's `bicraft-cli run`
+commands (`build`), each click as the `view.interact` action it stands for, the bookmark Desktop
+added after it as Desktop saved it (`highlight`, `options`, `explorationState.version`, schema,
+the visuals its section holds) and what the other visuals drew (`drawn`); the engine tests
+`interact_g29_highlights_tests.rs` play it (Linux too). The report was opened as a PBIX built by
+BIcraft.
+
+**Report.** `Sales` (Amount, Units by product, region, month and day) under `Product` (Category)
+and `Region` (Country); page Hl: a matrix (rows Category, columns Country, Total and Units Sold),
+a scatter chart (details Product, legend Category, X Total, Y Units Sold), a pie over Region, a
+ribbon chart over Month with Country as legend, a line and clustered column combo over Month
+(Total in columns, Units Sold as the line), a table over Month (a number), Day (a date) and Total,
+and a column chart over Category.
+
+1. **A matrix cell** (Toys / FR / Total): the bookmark's `highlight` has the chart's shape, one
+   `dataMap` key per member (`Product.Category`, `Region.Country`), each scope that column's
+   `Comparison`; its `metadata` names **only the measure of the cell clicked** (`Sales.Total`, not
+   Units Sold). The scatter chart (a filter target) kept the two Toys points of FR; the pie, the
+   ribbon chart, the combo and the column chart were highlighted (render.md, "Highlights in
+   ribbon charts, combo lines and pies").
+2. **A scatter point** (Bike): one key per grouping column, the details then the legend
+   (`Product.Product`, `Product.Category`), `metadata` both measures (`Sales.Total`,
+   `Sales.Units Sold`). The selected point opaque, the others faded.
+3. **A table row of a number and a date** (1, 20/01/2024): one key, the first column, whose scope
+   is the `And` of `Sales.Month = 1L` and `Sales.Day = datetime'2024-01-20T00:00:00'`, as for text
+   rows. `valueMap` holds each value **as text**: `"1"` for the number and `"20/01/2024 00:00:00"`
+   for the date, the general date pattern of Desktop's UI culture (the model's culture was en-US):
+   a display cache. BIcraft writes the number's digits and the date in the general date pattern of
+   the model's culture (en-US: `1/20/2024 12:00:00 AM`), and reads selections back from the scopes
+   only.
+4. **Version and options.** `explorationState.version` was `1.3` for the three bookmarks holding a
+   selection and `1.0` for the others (also the bookmark BIcraft had written with `1.0.0`, which
+   Desktop saved back as `1.0`); every bookmark was saved with schema 2.3.0. `options` held
+   `targetVisualNames` naming the visual selected on the canvas when Add was clicked (the one
+   whose point was clicked: `["h_mx"]`, `["h_sc"]`, `["h_tbl"]`; `[]` with none selected) and
+   `preserveNewVisualVisibility: true`; a suppress flag appears only when true (BIcraft's
+   `suppressData: false` and `suppressDisplay: false` were dropped on save). With two visuals
+   selected on the canvas (a click, then Ctrl+click on their titles) and the bookmark switched to
+   "Selected visuals" in its menu, `options` was `{applyOnlyToTargetVisuals: true,
+   targetVisualNames: ["h_pie", "h_col"], preserveNewVisualVisibility: true}` and its section still
+   held all seven visuals.
+
+`bookmark.capture` writes all of this since 2026-12-18 (`bookmarks.rs`, `interact_highlight.rs`),
+except `preserveNewVisualVisibility`: Desktop wrote it with bookmark schema 2.3.0, and the schema
+BIcraft declares, 2.1.0, has no such option (an option change keeps it where a bookmark holds it):
+the clicked cell's measure comes with the click (`view.interact select` `measure`, which the app's
+matrix cells send), `targetVisualNames` is the selection's source visual (BIcraft has no canvas
+selection in the engine; `visuals` names them for a bookmark of some visuals), and the sections
+keep every visual's state whatever the targets. Desktop's own bookmarks of a matrix cell, a scatter
+point and a table row select the same points again in BIcraft, the matrix's measure too
+(`desktops_bookmarks_of_cells_points_and_rows_select_them_again`). Not recorded: Ctrl+click on
+cells of two measures (BIcraft names the last one), a matrix row header's `metadata`, the
+`singleVisual` and `filters` entries Desktop writes for every visual.
+
 ## Limits
 
 - One Desktop build (2.160.1151.0, Store), French UI, one machine; relative dates resolve against

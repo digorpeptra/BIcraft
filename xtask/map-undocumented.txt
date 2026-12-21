@@ -600,7 +600,6 @@ no-role crates/ui/src/data_view.rs
 no-role crates/ui/src/dax_box.rs
 no-role crates/ui/src/dax_query.rs
 no-role crates/ui/src/dax_query_tools.rs
-no-role crates/ui/src/dax_text.rs
 no-role crates/ui/src/decomp_ui.rs
 no-role crates/ui/src/diagram.rs
 no-role crates/ui/src/drill.rs

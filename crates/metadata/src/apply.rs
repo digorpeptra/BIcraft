@@ -872,7 +872,11 @@ impl<'a> Differ<'a> {
             &o.extra,
             &t.extra,
             object,
-            &["dataCategory", "excludeFromModelRefresh"],
+            &[
+                "dataCategory",
+                "excludeFromModelRefresh",
+                "alternateSourcePrecedence",
+            ],
         ) {
             self.stored_ok = self.fresh.iter().any(|f| f.eq_ignore_ascii_case(&t.name));
             let written = self.update_nested(
@@ -923,6 +927,20 @@ impl<'a> Differ<'a> {
             } else {
                 self.ed
                     .set("Table", pos, "ExcludeFromModelRefresh", flag(excluded(t)))?;
+            }
+        }
+        // An aggregation table's precedence (Manage aggregations) is metadata.
+        let precedence = |x: &Table| x.extra.get("alternateSourcePrecedence").cloned();
+        if precedence(o) != precedence(t) {
+            let n = match precedence(t) {
+                None => Some(0),
+                Some(v) => v.as_i64().filter(|n| i32::try_from(*n).is_ok()),
+            };
+            match n {
+                Some(n) => self
+                    .ed
+                    .set("Table", pos, "AlternateSourcePrecedence", MetaValue::Integer(n))?,
+                None => self.unsupported(object, "alternateSourcePrecedence is not a whole number"),
             }
         }
         self.annotations(ot::TABLE, at.at.id, &o.annotations, &t.annotations, object)?;

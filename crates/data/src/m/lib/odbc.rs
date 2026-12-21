@@ -369,6 +369,7 @@ fn read_rel(interp: &mut crate::m::eval::Interp, db: &Database, name: &str) -> R
             typed: true,
             aff: affinity_letter(c.affinity),
             fam: Fam::Any,
+            int: None,
             unnamed: None,
         })
         .collect();

@@ -146,9 +146,10 @@ fn user_defined_functions_are_evaluated() {
            FUNCTION Twice = (x) => AddTax(x, 1) \
          EVALUATE ROW(\"a\", AddTax(10), \"b\", AddTax(10, 0.5), \"c\", Twice(3))",
     );
+    // `Twice(3)` multiplies whole numbers: a whole number, as a variable holding one is (G205)
     assert_eq!(
         v["results"][0]["rows"][0],
-        json!({"[a]": 11.0, "[b]": 15.0, "[c]": 6.0})
+        json!({"[a]": 11.0, "[b]": 15.0, "[c]": 6})
     );
     // a model function called by a model measure, with a lazy table and an eager one
     s.execute(
@@ -530,6 +531,131 @@ fn leftovers_oracle_matches_the_engine() {
             "
 "
         )
+    );
+}
+
+/// `RELATED`, `RELATEDTABLE` and the expanded tables under the relationships `USERELATIONSHIP`
+/// and `CROSSFILTER` change (G204): the engine's results on `tests/dax_related_active/model.bim`.
+#[test]
+fn related_active_oracle_matches_the_engine() {
+    // differences left, not about relationships
+    const KNOWN: &[&str] = &[];
+    let doc: Value = serde_json::from_str(include_str!("../dax_related_active/expected.json")).unwrap();
+    let dir = TempDir::new("engine-dax-related-active-oracle");
+    let path = dir.path().join("model.bim");
+    std::fs::write(&path, include_str!("../dax_related_active/model.bim")).unwrap();
+    let mut s = Session::new();
+    s.execute("file.open", &json!({ "path": path })).unwrap();
+    let (mut agree, mut known, mut wrong) = (0usize, 0usize, Vec::new());
+    let entries = doc["queries"].as_array().unwrap();
+    for q in entries {
+        let id = q["id"].as_str().unwrap();
+        let query = q["query"].as_str().unwrap();
+        let got = s.execute("dax.evaluate", &json!({"query": query, "max_rows": 100_000}));
+        let verdict = match (q.get("error").is_some(), got) {
+            (true, Err(_)) => Ok(()),
+            (true, Ok(v)) => Err(format!("the engine fails, bicraft returns {}", v["results"])),
+            (false, Err(e)) => Err(format!("bicraft fails: {e}")),
+            (false, Ok(v)) => match compare(&v["results"], &q["results"], false) {
+                Ok(types) if types.is_empty() => Ok(()),
+                Ok(types) => Err(types.join(", ")),
+                Err(d) => Err(d),
+            },
+        };
+        match verdict {
+            Ok(()) => agree += 1,
+            Err(_) if KNOWN.contains(&id) => known += 1,
+            Err(d) => wrong.push(format!("{id}: {d}\n    {query}")),
+        }
+    }
+    println!(
+        "dax related-active oracle: {agree}/{} agree, {known} known differences",
+        entries.len()
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} results differ from the engine:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// A variable gives a result column the type of its expression (G205): a whole number, a
+/// logical in arithmetic, a Currency and a date read through a variable, a `VAR … RETURN` or a
+/// query's `DEFINE VAR`, are typed as the same expression written in place.
+#[test]
+fn variables_keep_their_expressions_type() {
+    let dir = TempDir::new("engine-dax-var-types");
+    let path = dir.path().join("model.bim");
+    std::fs::write(&path, include_str!("../dax_related_active/model.bim")).unwrap();
+    let mut s = Session::new();
+    s.execute("file.open", &json!({ "path": path })).unwrap();
+    let ty = |s: &mut Session, q: &str| eval(s, q)["results"][0]["columns"][0]["type"].clone();
+    for (value, body) in [
+        ("1", "x"),
+        ("1", "x + COUNTROWS(Dim)"),
+        ("TRUE()", "x + 1"),
+        ("CURRENCY(1.5)", "x * 2"),
+        ("DATE(2020, 1, 1)", "x + 1"),
+    ] {
+        let inline = body.replace('x', &format!("({value})"));
+        let want = ty(&mut s, &format!("EVALUATE ROW(\"a\", {inline})"));
+        for q in [
+            format!("EVALUATE ROW(\"a\", VAR x = {value} RETURN {body})"),
+            format!("EVALUATE ROW(\"a\", VAR y = {value} VAR x = y RETURN {body})"),
+            format!("DEFINE VAR x = {value} EVALUATE ROW(\"a\", {body})"),
+        ] {
+            assert_eq!(ty(&mut s, &q), want, "{q}");
+        }
+    }
+}
+
+/// Relationship arguments that name no relationship, one already active, either direction, or a
+/// table removed since give an answer or an error, never a panic (G204).
+#[test]
+fn related_under_hostile_relationship_arguments() {
+    let dir = TempDir::new("engine-dax-related-active-hostile");
+    let path = dir.path().join("model.bim");
+    std::fs::write(&path, include_str!("../dax_related_active/model.bim")).unwrap();
+    let mut s = Session::new();
+    s.execute("file.open", &json!({ "path": path })).unwrap();
+    let sumx = |args: &str| {
+        format!("EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, Sales[Amt] * RELATED(Dim[K])), {args}))")
+    };
+    let value = |s: &mut Session, q: &str| eval(s, q)["results"][0]["rows"][0]["[v]"].clone();
+    // no relationship between the columns, or between their tables
+    err(&mut s, &sumx("USERELATIONSHIP(Sales[Amt], Dim[K])"));
+    err(&mut s, &sumx("USERELATIONSHIP(Sales[B], Reg[RK])"));
+    // the active relationship, either way round, is the model's
+    let active = value(&mut s, &sumx("USERELATIONSHIP(Sales[A], Dim[K])"));
+    assert_eq!(active, value(&mut s, &sumx("USERELATIONSHIP(Dim[K], Sales[A])")));
+    assert_eq!(active, value(&mut s, "EVALUATE ROW(\"v\", [Weighted])"));
+    // the inactive one, either way round, changes what RELATED reads
+    let b = value(&mut s, &sumx("USERELATIONSHIP(Sales[B], Dim[K])"));
+    assert_eq!(b, value(&mut s, &sumx("USERELATIONSHIP(Dim[K], Sales[B])")));
+    assert_ne!(active, b);
+    // both directions of CROSSFILTER, and NONE twice over
+    for args in [
+        "CROSSFILTER(Sales[B], Dim[K], BOTH), USERELATIONSHIP(Sales[B], Dim[K])",
+        "CROSSFILTER(Dim[K], Sales[A], NONE), CROSSFILTER(Sales[A], Dim[K], NONE)",
+        "USERELATIONSHIP(Sales[B], Dim[K]), USERELATIONSHIP(Sales[B], Dim[K])",
+    ] {
+        let _ = s.execute("dax.evaluate", &json!({ "query": sumx(args) }));
+    }
+    // a table removed: the relationship and its columns are gone
+    s.execute("table.remove", &json!({ "name": "Reg", "force": true }))
+        .unwrap();
+    err(
+        &mut s,
+        "EVALUATE ROW(\"v\", CALCULATE(SUMX(Sales, RELATED(Reg[RK])), USERELATIONSHIP(Dim[RK2], Reg[RK])))",
+    );
+    assert_eq!(b, value(&mut s, &sumx("USERELATIONSHIP(Sales[B], Dim[K])")));
+    s.execute("table.remove", &json!({ "name": "Dim", "force": true }))
+        .unwrap();
+    err(&mut s, &sumx("USERELATIONSHIP(Sales[B], Dim[K])"));
+    err(
+        &mut s,
+        "EVALUATE CALCULATETABLE(FILTER(Sales, Sales[ID] > 2), USERELATIONSHIP(Sales[B], Dim[K]))",
     );
 }
 

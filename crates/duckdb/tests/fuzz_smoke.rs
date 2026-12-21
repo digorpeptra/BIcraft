@@ -13,7 +13,9 @@ use bicraft_duckdb::Database;
 /// TIMESTAMP_NS and the nested LIST, STRUCT, MAP, ARRAY and UNION columns over two row groups,
 /// (in `bitpacking128`) 128-bit BitPacking, (in `chimp`) Chimp and Patas segments, and (in
 /// `storage68`) storage version 68 with DictFSST strings in its three modes and Empty NULL masks,
-/// and (in `roaring`) Roaring NULL masks and BOOLEANs in every container kind.
+/// (in `roaring`) Roaring NULL masks and BOOLEANs in every container kind, and (in `moretypes`)
+/// TIME_NS, TIME WITH TIME ZONE, BIT and BIGNUM columns, alone and nested, and GEOMETRY
+/// statistics.
 const FIXTURES: &[&str] = &[
     "newer",
     "constant",
@@ -27,6 +29,7 @@ const FIXTURES: &[&str] = &[
     "storage68",
     "roaring",
     "zstd",
+    "moretypes",
 ];
 
 /// Fixtures written without a checkpoint, or with one DuckDB was stopped in: a database and the
@@ -38,6 +41,7 @@ const WAL_FIXTURES: &[&str] = &[
     "walfield",
     "walschema",
     "walstruct",
+    "moretypes",
     "wal",
     "cpheader",
     "cptruncate",
