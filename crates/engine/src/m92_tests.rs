@@ -5,9 +5,14 @@
 fn ambiguity_check_counts_paths() {
     use super::relationship_set::check_unique;
     use bicraft_vertipaq::CellValue;
-    assert!(check_unique(&[CellValue::Int(1), CellValue::Int(2)]).is_ok());
-    assert!(check_unique(&[CellValue::Text("A".into()), CellValue::Text("a".into())]).is_err());
-    assert!(check_unique(&[CellValue::Null]).is_err());
+    let keys = super::datasrc::member_keys(None);
+    let unique = |v: &[CellValue]| check_unique(v, &keys).is_ok();
+    let text = |t: &str| CellValue::Text(t.into());
+    assert!(unique(&[CellValue::Int(1), CellValue::Int(2)]));
+    assert!(!unique(&[text("A"), text("a")]));
+    // en-US stores these apart: two keys
+    assert!(unique(&[text("Ω"), text("ω")]));
+    assert!(!unique(&[CellValue::Null]));
 }
 
 #[test]

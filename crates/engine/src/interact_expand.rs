@@ -81,7 +81,10 @@ pub(crate) fn visual_expand(s: &mut Session, p: &Value) -> Result<Value, String>
             }
             drill::up(&mut d)?;
         }
-        None => drill::matrix(&mut d, v, !collapse, p)?,
+        None => {
+            let keys = crate::datasrc::member_keys(s.model.as_ref());
+            drill::matrix(&mut d, v, !collapse, p, &keys)?;
+        }
     }
     let key = (page.name.clone(), v.name.clone());
     let vis = s

@@ -682,7 +682,7 @@ fn stored_key(v: &CellValue) -> Option<Key> {
 
 /// A hashable form of a non-blank value. Numbers of every kind compare by value (an `Int64` key
 /// matches a `Double` key holding the same number); text compares case-insensitively
-/// ([`Key::of`]) or as relationship keys do ([`Key::related`]).
+/// ([`Key::of`]), as the model's culture stores it ([`Key::related`]) or as DAX's `=` does.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
     Num(u64),
@@ -690,6 +690,8 @@ pub(crate) enum Key {
     Bool(bool),
     /// A relationship key: the stored-text identity of the model's culture.
     Related(bicraft_vertipaq::system::EquivalenceKey),
+    /// A text as DAX's `=` compares it (`collation::sort_key_without_case`).
+    Equal(Vec<u32>),
 }
 
 impl Key {

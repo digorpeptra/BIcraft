@@ -10,6 +10,36 @@ files.
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-22
+
+Fixes only: texts compared with a computed value were counted wrongly in some models, and three
+access checks of the server and its Kubernetes controller were missing. Anyone who runs the
+controller with readers held to model roles should update. Archives for Windows x64 (installed and
+portable), Linux x64 (archive and AppImage) and macOS (unsigned and not notarized), with
+`SHA256SUMS` and a CycloneDX bill of materials.
+
+### Security
+
+- `bicraft-cli controller` refuses to start with a reader grant that names model roles
+  (`model_roles` in `--auth-config`): its gateway does not pass them to the workspaces, whose
+  readers saw all the data. `bicraft-cli serve` applied them and is not affected.
+- A document view opened with editor access is refused to its caller once they are only a reader.
+- The live updates of an embedded report stop when its token expires; an open frame went on
+  receiving them until it was reloaded.
+
+### Fixed
+
+- A text column of 64 values or more compared by `=`, `==`, `<>` or `IN` with a variable computed
+  from data (`VAR v = MAX(T[c]) RETURN CALCULATE(…, T[c] = v)`) keeps every value equal to it, as a
+  smaller column did: it missed those that differ by the case of Greek, Cyrillic or accented letters
+  or by a ligature (`Ωmega` and `ωmega`, `straße` and `strasse`), so counts and sums were too small.
+- Texts a column stores apart (`Ωmega` and `ωmega` in an en-US model, where the engine ignores the
+  case of ASCII letters only) stay apart in slicers, filter cards, selections, highlights, expanded
+  matrix rows, groups, sort-by columns, visual calculations, window functions, natural joins,
+  `TOPNSKIP`, `SUBSTITUTEWITHINDEX` and `ADDMISSINGITEMS`, which took them as one.
+- A query over a column that holds NaN no longer fails with an internal error, and every sort places
+  NaN before the numbers whatever the order of the rows.
+
 ## [0.11.0] - 2026-12-21
 
 Eleventh public release: matrices, charts, multi-row cards and slicers scroll through all their
@@ -1154,7 +1184,8 @@ Archives for Windows x64 and Linux x64 (glibc 2.35 or newer) with `SHA256SUMS`.
 - Many details still to be compared with Power BI Desktop ([docs/gaps.md](docs/gaps.md)).
 - The binaries are not code-signed.
 
-[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.11.1...HEAD
+[0.11.1]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.11.1
 [0.11.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.11.0
 [0.10.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.10.0
 [0.9.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.9.0

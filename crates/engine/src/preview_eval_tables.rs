@@ -35,8 +35,8 @@ use super::super::Fail;
 use super::super::store::Key;
 use super::topn::{TopKey, top_rows};
 use super::{
-    ColId, Engine, Ext, RowB, Scope, TCol, Tab, V, arg, compare_vals, currency, dax_error, days_in_month,
-    keyword, need, num, push_row, serial, subset, text_of, truth, unsupported, ymd,
+    ColId, Engine, Ext, RowB, Scope, TCol, Tab, V, arg, currency, dax_error, days_in_month, keyword, need,
+    num, order_vals, push_row, serial, subset, text_of, truth, unsupported, ymd,
 };
 
 /// Most rows a table function builds.
@@ -93,18 +93,14 @@ pub(super) fn pairs<'e>(
     Ok(out)
 }
 
-/// A row as a key: blank is `None`, text compares without case.
-pub(super) fn row_key(r: &[V]) -> Vec<Option<Key>> {
-    r.iter().map(V::key).collect()
-}
-
 /// A row as the engine identifies stored rows (`DISTINCT`, grouping, `INTERSECT`, `EXCEPT`): blank
 /// is `None`, texts are one value when `keys` stores them as one (en-US: ASCII case only).
 pub(super) fn stored_row_key(r: &[V], keys: &bicraft_vertipaq::system::TextStorage) -> Vec<Option<Key>> {
     r.iter().map(|v| v.stored_key(keys)).collect()
 }
 
-/// DAX sort order: blank first, then numbers (and dates), text (without case), booleans.
+/// DAX sort order: blank first, then numbers (and dates; NaN before the others), text (without
+/// case), booleans.
 pub(super) fn sort_cmp(a: &V, b: &V) -> Ordering {
     let rank = |v: &V| match v {
         V::Blank => 0,
@@ -113,7 +109,7 @@ pub(super) fn sort_cmp(a: &V, b: &V) -> Ordering {
         V::Bool(_) => 3,
     };
     match rank(a).cmp(&rank(b)) {
-        Ordering::Equal => compare_vals(a, b).unwrap_or(Ordering::Equal),
+        Ordering::Equal => order_vals(a, b).unwrap_or(Ordering::Equal),
         o => o,
     }
 }

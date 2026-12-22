@@ -479,7 +479,8 @@ fn sort_by_values(s: &Session, m: &SemanticModel, skip: &HashSet<(String, String
                         continue;
                     }
                 };
-            let mut conflicts = crate::model_props::sort_conflicts(&va, &vb);
+            let mut conflicts =
+                crate::model_props::sort_conflicts(&va, &vb, &crate::datasrc::member_keys(s.model.as_ref()));
             if conflicts.is_empty() {
                 continue;
             }

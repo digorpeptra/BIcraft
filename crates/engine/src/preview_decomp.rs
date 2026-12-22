@@ -19,6 +19,7 @@
 //! (`sortDefinition`, else by category, A to Z) and are capped at [`MAX_NODES`].
 
 use bicraft_report::{FieldBinding, FieldRef, Visual};
+use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Map, Value, json};
 
 use super::filters::{Cond, Item, Operand, Val};
@@ -361,10 +362,10 @@ fn val_of(x: &Value, data_type: &str) -> Val {
     }
 }
 
-/// Whether two member values are the same member (text without case, as the engine groups).
-pub(super) fn same_member(a: &Value, b: &Value) -> bool {
+/// Whether two member values are the same member (`keys`: texts as the model stores them).
+pub(super) fn same_member(a: &Value, b: &Value, keys: &TextStorage) -> bool {
     match (a, b) {
-        (Value::String(x), Value::String(y)) => x.to_lowercase() == y.to_lowercase(),
+        (Value::String(x), Value::String(y)) => x == y || keys.equivalent(x, y),
         (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
         // a blank member: null in the rows, `null` or an empty text in the files
         (Value::Null, Value::String(s)) | (Value::String(s), Value::Null) => s.is_empty(),
@@ -579,7 +580,10 @@ pub(super) fn compute(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan, notes: Vec<Str
         tips.truncate(MAX_NODES);
         let saved = spec.path.get(i);
         let (selected, auto) = match saved {
-            Some(p) => (nodes.iter().position(|(m, _)| same_member(m, p)), false),
+            Some(p) => {
+                let keys = crate::datasrc::member_keys(Some(ctx.model));
+                (nodes.iter().position(|(m, _)| same_member(m, p, &keys)), false)
+            }
             None => match ls.ai {
                 Some(ai) => (extreme(&nodes, ai).map(|(k, _)| k), true),
                 None => (None, false),
@@ -1109,10 +1113,13 @@ mod tests {
 
     #[test]
     fn members_compare_like_the_engine() {
-        assert!(same_member(&json!("South"), &json!("south")));
-        assert!(same_member(&Value::Null, &json!("")));
-        assert!(same_member(&json!(3), &json!(3.0)));
-        assert!(!same_member(&json!("a"), &json!("b")));
+        let keys = crate::datasrc::member_keys(None);
+        assert!(same_member(&json!("South"), &json!("south"), &keys));
+        assert!(same_member(&Value::Null, &json!(""), &keys));
+        assert!(same_member(&json!(3), &json!(3.0), &keys));
+        assert!(!same_member(&json!("a"), &json!("b"), &keys));
+        // en-US stores these apart
+        assert!(!same_member(&json!("Ω"), &json!("ω"), &keys));
     }
 
     #[test]

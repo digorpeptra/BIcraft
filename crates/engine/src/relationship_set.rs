@@ -29,12 +29,14 @@ use std::collections::HashMap;
 
 use bicraft_model::{Relationship, SemanticModel};
 use bicraft_vertipaq::CellValue;
+use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Value, json};
 
 use crate::Session;
 use crate::commands::model;
 use crate::edit::{Edit, apply, check_name, dax_column, parse_column_ref};
 use crate::params::{allow, opt_bool, opt_str};
+use crate::preview::Key;
 use crate::relationship_review::{Review, cards, is_both, resolve_column, review, set_flags};
 /// Path-search steps of the ambiguity check before it gives up (with a note).
 const MAX_PATH_STEPS: usize = 200_000;
@@ -187,24 +189,12 @@ pub(crate) fn ambiguous_pairs(m: &SemanticModel) -> Option<Vec<(String, String)>
     Some(out)
 }
 
-/// The key a relationship matches a value by (text ignoring case, numbers by value); `None` for a
-/// blank.
-pub(crate) fn value_key(v: &CellValue) -> Option<String> {
-    Some(match v {
-        CellValue::Null => return None,
-        CellValue::Text(s) => format!("t{}", s.to_lowercase()),
-        CellValue::Int(n) => format!("n{}", *n as f64),
-        CellValue::Real(x) | CellValue::DateTime(x) => format!("n{x}"),
-        CellValue::Decimal(d) => format!("n{}", *d as f64 / 10_000.0),
-        CellValue::Bool(b) => format!("b{b}"),
-    })
-}
-
-/// Unique, non-blank values ("one" side). `Err` names the first problem.
-pub(crate) fn check_unique(values: &[CellValue]) -> Result<(), String> {
+/// Unique, non-blank values ("one" side), told apart as a relationship matches them
+/// ([`Key::related`]). `Err` names the first problem.
+pub(crate) fn check_unique(values: &[CellValue], keys: &TextStorage) -> Result<(), String> {
     let mut seen = std::collections::HashSet::with_capacity(values.len());
     for (i, v) in values.iter().enumerate() {
-        let Some(key) = value_key(v) else {
+        let Some(key) = Key::related(v, keys) else {
             return Err(format!("has a blank value (row {})", i.saturating_add(1)));
         };
         if !seen.insert(key) {

@@ -17,7 +17,8 @@
 //!   [`Engine::row_deps`], evaluated once); `=`, `==`, `<>`, `<`, `<=`, `>`, `>=`; `&&`, `||`
 //!   (short-circuit, as the evaluator); `AND`, `OR`, `NOT`; `x IN { constants }`. The column
 //!   against a text constant (`=`, `==`, `<>`, `IN`) matches texts as the column stores them,
-//!   as the evaluator does ([`super::same_value`]).
+//!   as the evaluator does ([`super::same_value`]); against a value computed from data, also held
+//!   by a variable, by `=` ([`reads_data`]).
 //! - **Not compiled** (the reference runs): another column, any other measure, an aggregation,
 //!   anything else; and any evaluation error, so that the reference reports it (or not, when it
 //!   stops earlier) exactly as before.
@@ -31,7 +32,8 @@ use bicraft_vertipaq::CellValue;
 use bicraft_vertipaq::system::TextStorage;
 
 use super::{
-    ColId, Engine, Fail, Scope, Tab, TabId, V, compare_vals, same_value, strictly_equal, subset, truth,
+    ColId, Engine, Fail, Scope, Tab, TabId, V, compare_vals, reads_data, same_value, strictly_equal, subset,
+    truth,
 };
 
 /// The blank value a measure gives a row it has no value for.
@@ -294,8 +296,12 @@ impl Engine<'_, '_> {
                     let Some((a, b)) = two(self, lhs, rhs)? else {
                         return Ok(None);
                     };
-                    // the column against a text constant: matched as the column stores texts
-                    if matches!(k, Cmp::Eq | Cmp::StrictEq | Cmp::Ne) && self.imported_col(on.c) {
+                    // the column against a text constant: matched as the column stores texts (a
+                    // variable's value computed from data is no constant: compared by `=`)
+                    if matches!(k, Cmp::Eq | Cmp::StrictEq | Cmp::Ne)
+                        && self.imported_col(on.c)
+                        && !(reads_data(lhs, s.env, 0) && reads_data(rhs, s.env, 0))
+                    {
                         match (*a, *b) {
                             (P::Col, P::Const(v @ V::Text(_))) | (P::Const(v @ V::Text(_)), P::Col) => {
                                 return Ok(Some(P::Stored(k, Box::new(P::Col), v, self.text_keys())));
@@ -328,7 +334,11 @@ impl Engine<'_, '_> {
                                 None => return Ok(None),
                             }
                         }
-                        let keys = (matches!(a, P::Col) && self.imported_col(on.c)).then(|| self.text_keys());
+                        // (one value computed from data: the whole list compares by `=`)
+                        let keys = (matches!(a, P::Col)
+                            && self.imported_col(on.c)
+                            && !rows.iter().any(|r| reads_data(r, s.env, 0)))
+                        .then(|| self.text_keys());
                         return Ok(Some(P::In(Box::new(a), set, keys)));
                     }
                     _ => {}

@@ -370,6 +370,8 @@ pub(super) struct Caller {
     pub(super) embed: Option<String>,
     /// The embed token's scope ([`bicraft_auth::embed::EmbedGrant::scope`]), given to its views.
     pub(super) embed_scope: Option<String>,
+    /// The embed token's expiry (Unix seconds): its event streams end then.
+    pub(super) embed_expires: Option<u64>,
 }
 
 /// The model roles `identity` reads workspace `id` through (`None`: none, the data as stored).
@@ -457,6 +459,7 @@ pub(super) fn authenticate(
             roles: None,
             embed: None,
             embed_scope: None,
+            embed_expires: None,
         });
     };
     let base = public_base(state, auth, host);
@@ -534,6 +537,7 @@ pub(super) fn authenticate(
         roles,
         embed: None,
         embed_scope: None,
+        embed_expires: None,
     })
 }
 
@@ -624,6 +628,7 @@ fn embed_caller(
             roles,
             embed: Some(grant.file),
             embed_scope: Some(scope),
+            embed_expires: Some(grant.expires),
         })
     })())
 }
@@ -1324,6 +1329,14 @@ fn view_of(views: &Views, caller: &Caller, head: &Head, now: u64) -> Result<Foun
         .get_mut(vid)
         .filter(|v| v.owner == caller.key)
         .ok_or_else(gone)?;
+    // as its MCP endpoint answers: the session of a former editor holds unsaved edits and exports
+    // more than a reader may
+    if matches!(v.doc, Some(DocView::Edit(_))) && caller.access < Access::Editor {
+        return Err(err(
+            Status::Forbidden,
+            "this view was opened with editor access, which this identity no longer has: reload it",
+        ));
+    }
     v.last_used = now;
     Ok(Found {
         vid: vid.to_string(),
@@ -1669,6 +1682,14 @@ fn events(
     let mut ws_seq = views.seq();
     loop {
         if state.stop.load(Ordering::SeqCst) || state.draining.load(Ordering::SeqCst) {
+            break;
+        }
+        // an embed token's stream ends with the token: the frame asks again, with its renewed
+        // token or to be told that its access ended (docs/embedding.md)
+        if caller
+            .embed_expires
+            .is_some_and(|t| bicraft_auth::embed::now_secs() >= t)
+        {
             break;
         }
         let own = {

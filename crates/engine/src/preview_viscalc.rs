@@ -19,11 +19,12 @@ use std::rc::Rc;
 
 use bicraft_dax::ast::Expr;
 use bicraft_dax::visual_calc;
+use bicraft_locale::collation;
 use bicraft_report::query::{self, projection_meta, visual_calc as calc_of};
 use bicraft_report::{FieldRef, Visual};
 use serde_json::{Map, Value, json};
 
-use super::{Ctx, Item, matrix, out_json, show};
+use super::{Ctx, Item, matrix, number_order, out_json, show};
 
 /// Most levels of the visual matrix evaluated for navigation (`COLLAPSE`, `EXPAND`…).
 const MAX_LEVELS: usize = 36;
@@ -213,12 +214,13 @@ impl V {
         }
     }
 
-    /// A key for equality (case-insensitive text, as DAX compares).
+    /// The key of a member of an axis: a text without its ASCII case, which no culture tells
+    /// apart in a column (en-US stores `Ωmega` beside `ωmega`: two members).
     fn key(&self) -> String {
         match self {
             V::Blank => "b".into(),
             V::Num(x) => format!("n{x}"),
-            V::Text(s) => format!("s{}", s.to_lowercase()),
+            V::Text(s) => format!("s{}", s.to_ascii_lowercase()),
             V::Bool(b) => format!("l{b}"),
         }
     }
@@ -246,7 +248,7 @@ fn cmp_v(a: &V, b: &V, blanks: Blanks) -> Ordering {
             let blank_first = match blanks {
                 Blanks::First => true,
                 Blanks::Last => false,
-                Blanks::Default => !matches!(other, V::Num(x) if *x < 0.0),
+                Blanks::Default => !matches!(other, V::Num(x) if *x < 0.0 || x.is_nan()),
             };
             let o = if blank_first {
                 Ordering::Less
@@ -255,8 +257,8 @@ fn cmp_v(a: &V, b: &V, blanks: Blanks) -> Ordering {
             };
             if matches!(a, V::Blank) { o } else { o.reverse() }
         }
-        (V::Num(x), V::Num(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
-        (V::Text(x), V::Text(y)) => x.to_lowercase().cmp(&y.to_lowercase()).then_with(|| x.cmp(y)),
+        (V::Num(x), V::Num(y)) => number_order(*x, *y),
+        (V::Text(x), V::Text(y)) => collation::compare(x, y),
         (V::Bool(x), V::Bool(y)) => x.cmp(y),
         (x, y) => rank(x).cmp(&rank(y)),
     }
@@ -2212,7 +2214,7 @@ fn binary(op: &str, a: &V, b: &V) -> Result<V, Fail> {
         "&" => Ok(V::Text(format!("{}{}", a.text(), b.text()))),
         "=" | "==" | "<>" | "<" | ">" | "<=" | ">=" => {
             let o = match (a, b) {
-                (V::Text(_), _) | (_, V::Text(_)) => a.text().to_lowercase().cmp(&b.text().to_lowercase()),
+                (V::Text(_), _) | (_, V::Text(_)) => collation::compare_without_case(&a.text(), &b.text()),
                 _ => {
                     if op == "==" && (*a == V::Blank) != (*b == V::Blank) {
                         return Ok(V::Bool(false));

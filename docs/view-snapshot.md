@@ -344,7 +344,8 @@ the filters Desktop applies to its query, each a semantic query `{Version, From,
 - a slicer's own search (`objects.general.selfFilter`, the text typed in its search box) narrows
   that slicer's items only.
 
-Conditions: `In` (values or tuples; text compares without case), `Not`, `And`, `Or`,
+Conditions: `In` (values or tuples; a column's texts match as it stores them, a measure's as DAX's
+`=`, see [export-data.md](formats/export-data.md#dax-comparisons-of-text-desktop-21617320)), `Not`, `And`, `Or`,
 `Comparison` (`ComparisonKind` 0 `=`, 1 `>`, 2 `>=`, 3 `<`, 4 `<=`; DAX comparison rules, `= null`
 is "is blank"), `Between`, `Contains`, `StartsWith`, `EndsWith`. Relative dates: `Now`,
 `DateAdd(x, Amount, TimeUnit)` and `DateSpan(x, TimeUnit)` (TimeUnit 0 day, 1 week (from Sunday),

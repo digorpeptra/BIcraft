@@ -44,7 +44,8 @@ use super::currency::{self, Kind};
 use super::filters::{CmpOp, Cond, Item, Operand, TextOp, TopN, Val};
 use super::store::{ColData, Key, Miss};
 use super::{
-    Agg, Ctx, Fail, Grid, MAX_HOPS, Out, Query, agg_label, agg_of_pbir, as_num, data_type_name, unsupported,
+    Agg, Ctx, Fail, Grid, MAX_HOPS, Out, Query, agg_label, agg_of_pbir, as_num, data_type_name, number_order,
+    unsupported,
 };
 
 type ColId = usize;
@@ -198,17 +199,21 @@ impl V {
         }
     }
 
-    fn key(&self) -> Option<Key> {
-        Key::of(&self.to_cell())
-    }
-
     /// The key of the value as the engine identifies stored values (`DISTINCT`, grouping): texts
-    /// are one value when `keys` stores them as one (en-US: equal up to ASCII case only), where
-    /// [`V::key`] equates them as `=` does.
+    /// are one value when `keys` stores them as one (en-US: equal up to ASCII case only).
     fn stored_key(&self, keys: &bicraft_vertipaq::system::TextStorage) -> Option<Key> {
         match self {
             V::Text(t) => Some(Key::Related(keys.equivalence_key(t))),
-            other => other.key(),
+            other => Key::of(&other.to_cell()),
+        }
+    }
+
+    /// The key of the value as `=` compares it: case ignored in every script, a ligature equal
+    /// to its letters.
+    fn equal_key(&self) -> Option<Key> {
+        match self {
+            V::Text(t) => Some(Key::Equal(bicraft_locale::collation::sort_key_without_case(t))),
+            other => Key::of(&other.to_cell()),
         }
     }
 
@@ -348,6 +353,13 @@ fn compare_vals(a: &V, b: &V) -> Result<Ordering, Fail> {
             x.partial_cmp(&y).unwrap_or(Ordering::Equal)
         }
     })
+}
+
+/// The order a sort gives two values: [`compare_vals`]'s, with NaN before the other numbers
+/// ([`number_order`]).
+fn order_vals(a: &V, b: &V) -> Result<Ordering, Fail> {
+    let nan = |v: &V| matches!(v, V::Num(x) | V::Date(x) if x.is_nan());
+    Ok(compare_vals(a, b)?.then_with(|| nan(b).cmp(&nan(a))))
 }
 
 /// Whether DAX's `a op b` holds as the evaluator's operators compute it (`op` one of `=`, `==`,
@@ -1716,23 +1728,15 @@ impl<'c, 'a> Engine<'c, 'a> {
                 .collect();
             let key = |i: usize| keys.get(i);
             let cmp = |a: &usize, b: &usize| match (key(*a), key(*b)) {
-                (Some(x), Some(y)) => {
-                    x.0.cmp(&y.0)
-                        .then_with(|| x.1.partial_cmp(&y.1).unwrap_or(Ordering::Equal))
-                        .then_with(|| {
-                            x.2.as_deref()
-                                .unwrap_or_default()
-                                .cmp(y.2.as_deref().unwrap_or_default())
-                        })
-                }
+                (Some(x), Some(y)) => x.0.cmp(&y.0).then_with(|| number_order(x.1, y.1)).then_with(|| {
+                    x.2.as_deref()
+                        .unwrap_or_default()
+                        .cmp(y.2.as_deref().unwrap_or_default())
+                }),
                 _ => Ordering::Equal,
             };
-            if keys.iter().any(|k| k.1.is_nan()) {
-                order.sort_by(cmp);
-            } else {
-                // a total order once ties go by position: the stable sort's result, faster
-                order.sort_unstable_by(|a, b| cmp(a, b).then_with(|| a.cmp(b)));
-            }
+            // a total order once ties go by position: the stable sort's result, faster
+            order.sort_unstable_by(|a, b| cmp(a, b).then_with(|| a.cmp(b)));
             let mut rank = vec![0u32; d.values.len()];
             for (r, code) in order.iter().enumerate() {
                 if let Some(slot) = rank.get_mut(*code) {
@@ -3814,32 +3818,47 @@ impl<'c, 'a> Engine<'c, 'a> {
         }
         let mut order: Vec<usize> = (0..rows.len()).collect();
         if !keys.is_empty() {
-            let mut failed = None;
-            order.sort_by(|a, b| {
-                let (Some((_, ka)), Some((_, kb))) = (rows.get(*a), rows.get(*b)) else {
-                    return Ordering::Equal;
-                };
-                for (j, (_, desc)) in keys.iter().enumerate() {
-                    let (Some(x), Some(y)) = (ka.get(j), kb.get(j)) else {
-                        continue;
+            let sort = |order: &mut Vec<usize>, by_type: bool| -> Result<(), Fail> {
+                let mut failed = None;
+                order.sort_by(|a, b| {
+                    let (Some((_, ka)), Some((_, kb))) = (rows.get(*a), rows.get(*b)) else {
+                        return Ordering::Equal;
                     };
-                    let o = match compare_vals(x, y) {
-                        Ok(o) => o,
-                        Err(e) => {
-                            failed.get_or_insert(e);
-                            Ordering::Equal
+                    for (j, (_, desc)) in keys.iter().enumerate() {
+                        let (Some(x), Some(y)) = (ka.get(j), kb.get(j)) else {
+                            continue;
+                        };
+                        let o = match order_vals(x, y) {
+                            Ok(o) if !by_type => o,
+                            Ok(_) => tables::sort_cmp(x, y),
+                            Err(e) => {
+                                failed.get_or_insert(e);
+                                tables::sort_cmp(x, y)
+                            }
+                        };
+                        let o = if *desc { o.reverse() } else { o };
+                        if o != Ordering::Equal {
+                            return o;
                         }
-                    };
-                    let o = if *desc { o.reverse() } else { o };
-                    if o != Ordering::Equal {
-                        return o;
                     }
-                }
-                Ordering::Equal
+                    Ordering::Equal
+                });
+                failed.map_or(Ok(()), Err)
+            };
+            // values of two types are an error once compared, and a blank equal to values of both
+            // leaves no order: a sort by type, then by value, finds the error
+            let mixed = (0..keys.len()).any(|j| {
+                let mut vs = rows
+                    .iter()
+                    .filter_map(|(_, ks)| ks.get(j))
+                    .filter(|v| !v.is_blank());
+                let first = vs.next();
+                first.is_some_and(|f| vs.any(|v| compare_vals(f, v).is_err()))
             });
-            if let Some(e) = failed {
-                return Err(e);
+            if mixed {
+                sort(&mut order.clone(), true)?;
             }
+            sort(&mut order, false)?;
         }
         let mut out = String::new();
         for (n, i) in order.iter().enumerate() {
@@ -4102,7 +4121,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                     Agg::Sum => V::Num(total),
                     Agg::Avg => V::Num(total / nf),
                     Agg::Median => {
-                        items.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+                        items.sort_by(|a, b| number_order(a.0, b.0));
                         let nth = |k: u64| {
                             let mut seen = 0u64;
                             for (x, n) in &items {
@@ -5214,7 +5233,7 @@ fn iterate_agg(f: &str, vals: Vec<V>) -> Result<V, Fail> {
                 let better = match &best {
                     None => true,
                     Some(b) => {
-                        let o = compare_vals(&v, b)?;
+                        let o = order_vals(&v, b)?;
                         if f == "MINX" {
                             o == Ordering::Less
                         } else {
@@ -5341,16 +5360,79 @@ fn val_v(v: &Val) -> V {
     }
 }
 
+/// How the texts of a filter's operand match the ones the filter lists: as its column stores
+/// texts (an imported column against a constant, [`same_value`]), or by `=` for `None` (a
+/// measure's value, a DirectQuery column).
+pub(super) type Texts = Option<bicraft_vertipaq::system::TextStorage>;
+
+/// What tells most texts apart from the ones a filter lists without their keys: a culture's keys
+/// cost more than the rest of a filter over a column of millions of texts.
+pub(super) struct Near {
+    /// The listed texts' lengths in UTF-16 units: texts stored as one value have the same.
+    units: HashSet<usize>,
+    /// The listed texts in lower case, when all are printable ASCII ([`printable`]).
+    ascii: Option<HashSet<String>>,
+}
+
+/// `t` in lower case when it is printable ASCII: two such texts are never stored as one value
+/// when they differ by more than case, in any culture.
+fn printable(t: &str) -> Option<String> {
+    t.bytes()
+        .all(|b| matches!(b, b' '..=b'~'))
+        .then(|| t.to_ascii_lowercase())
+}
+
+fn utf16_units(t: &str) -> usize {
+    if t.is_ascii() {
+        t.len()
+    } else {
+        t.encode_utf16().count()
+    }
+}
+
+impl Near {
+    fn to<'v>(listed: impl Iterator<Item = &'v V>) -> Near {
+        let texts: Vec<&str> = listed
+            .filter_map(|v| match v {
+                V::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        Near {
+            units: texts.iter().map(|t| utf16_units(t)).collect(),
+            ascii: texts.iter().map(|t| printable(t)).collect(),
+        }
+    }
+
+    /// `v` is a text no listed one is stored as one value with.
+    fn refuses(&self, v: &V) -> bool {
+        let V::Text(t) = v else {
+            return false;
+        };
+        !self.units.contains(&utf16_units(t))
+            || self
+                .ascii
+                .as_ref()
+                .zip(printable(t))
+                .is_some_and(|(listed, t)| !listed.contains(&t))
+    }
+}
+
 /// A filter condition compiled against value positions.
 pub(super) enum CCond {
     In {
         at: Vec<usize>,
         set: HashSet<Vec<Option<Key>>>,
+        texts: Texts,
+        /// Per position, when `texts` says how a column stores them.
+        near: Vec<Near>,
     },
     Cmp {
         at: usize,
         op: CmpOp,
         right: V,
+        texts: Texts,
+        near: Near,
     },
     Text {
         at: usize,
@@ -5363,46 +5445,87 @@ pub(super) enum CCond {
 }
 
 impl CCond {
-    /// `pos`: the position of an operand's value.
-    pub(super) fn compile(c: &Cond, pos: &dyn Fn(&Operand) -> Option<usize>) -> Option<CCond> {
+    /// `pos`: the position of an operand's value; `texts`: how its texts match (a tuple with one
+    /// operand compared by `=` is compared by `=` whole, as DAX's `IN`).
+    pub(super) fn compile(
+        c: &Cond,
+        pos: &dyn Fn(&Operand) -> Option<usize>,
+        texts: &dyn Fn(&Operand) -> Texts,
+    ) -> Option<CCond> {
+        let both = |a: &Cond, b: &Cond| {
+            Some((
+                Box::new(Self::compile(a, pos, texts)?),
+                Box::new(Self::compile(b, pos, texts)?),
+            ))
+        };
         Some(match c {
             Cond::In { exprs, rows } => {
                 let at = exprs.iter().map(pos).collect::<Option<Vec<_>>>()?;
+                let texts = exprs.iter().map(texts).reduce(Option::and).flatten();
+                let rows: Vec<Vec<V>> = rows.iter().map(|r| r.iter().map(val_v).collect()).collect();
+                let near = match texts {
+                    Some(_) => (0..at.len())
+                        .map(|i| Near::to(rows.iter().filter_map(|r| r.get(i))))
+                        .collect(),
+                    None => Vec::new(),
+                };
                 let set = rows
                     .iter()
-                    .map(|r| r.iter().map(|x| val_v(x).key()).collect())
+                    .map(|r| r.iter().map(|v| text_key(v, &texts)).collect())
                     .collect();
-                CCond::In { at, set }
+                CCond::In { at, set, texts, near }
             }
-            Cond::Cmp { op, left, right } => CCond::Cmp {
-                at: pos(left)?,
-                op: *op,
-                right: val_v(right),
-            },
+            Cond::Cmp { op, left, right } => {
+                let right = val_v(right);
+                CCond::Cmp {
+                    at: pos(left)?,
+                    op: *op,
+                    near: Near::to(std::iter::once(&right)),
+                    right,
+                    texts: texts(left),
+                }
+            }
             Cond::Text { op, left, right } => CCond::Text {
                 at: pos(left)?,
                 op: *op,
                 right: right.to_lowercase(),
             },
-            Cond::Not(x) => CCond::Not(Box::new(Self::compile(x, pos)?)),
-            Cond::And(a, b) => CCond::And(Box::new(Self::compile(a, pos)?), Box::new(Self::compile(b, pos)?)),
-            Cond::Or(a, b) => CCond::Or(Box::new(Self::compile(a, pos)?), Box::new(Self::compile(b, pos)?)),
+            Cond::Not(x) => CCond::Not(Box::new(Self::compile(x, pos, texts)?)),
+            Cond::And(a, b) => both(a, b).map(|(a, b)| CCond::And(a, b))?,
+            Cond::Or(a, b) => both(a, b).map(|(a, b)| CCond::Or(a, b))?,
         })
     }
 
     /// Whether the values satisfy the condition (Power BI filter semantics: DAX comparisons,
-    /// `= blank` is "is blank", case-insensitive text).
+    /// `= blank` is "is blank", texts matched as [`Texts`] says).
     pub(super) fn holds(&self, vals: &[V]) -> bool {
         let at = |i: &usize| vals.get(*i).unwrap_or(&V::Blank);
         match self {
-            CCond::In { at: idx, set } => {
-                let key: Vec<Option<Key>> = idx.iter().map(|i| at(i).key()).collect();
+            CCond::In {
+                at: idx,
+                set,
+                texts,
+                near,
+            } => {
+                if idx.iter().zip(near).any(|(i, near)| near.refuses(at(i))) {
+                    return false;
+                }
+                let key: Vec<Option<Key>> = idx.iter().map(|i| text_key(at(i), texts)).collect();
                 set.contains(&key)
             }
-            CCond::Cmp { at: i, op, right } => {
+            CCond::Cmp {
+                at: i,
+                op,
+                right,
+                texts,
+                near,
+            } => {
                 let v = at(i);
                 if right.is_blank() && *op == CmpOp::Eq {
                     return v.is_blank();
+                }
+                if let (CmpOp::Eq, V::Text(a), V::Text(b), Some(keys)) = (op, v, right, texts) {
+                    return !near.refuses(v) && keys.equivalent(a, b);
                 }
                 let Ok(o) = compare_vals(v, right) else {
                     return false;
@@ -5432,6 +5555,24 @@ impl CCond {
             CCond::Or(a, b) => a.holds(vals) || b.holds(vals),
         }
     }
+}
+
+/// The key a filter's list finds a value by.
+fn text_key(v: &V, texts: &Texts) -> Option<Key> {
+    match texts {
+        Some(keys) => v.stored_key(keys),
+        None => v.equal_key(),
+    }
+}
+
+/// How the texts of the model column `c` of table `t` match a filter's ([`Texts`]).
+pub(super) fn column_texts(model: &SemanticModel, t: &str) -> Texts {
+    let direct = model
+        .tables
+        .iter()
+        .find(|x| x.name.eq_ignore_ascii_case(t))
+        .is_some_and(|x| crate::storage_mode::is_direct_query(model, x));
+    (!direct).then(|| crate::datasrc::relationship_keys(model))
 }
 
 /// A row value as a condition operand.
@@ -5600,7 +5741,12 @@ impl Engine<'_, '_> {
             return Ok(Err("a condition without a column".into()));
         };
         let t = self.col_table(first)?;
-        let Some(cc) = CCond::compile(c, &|o| ops.iter().position(|x| *x == o)) else {
+        let model = self.model;
+        let texts = |o: &Operand| match o {
+            Operand::Col { table, .. } => column_texts(model, table),
+            _ => None,
+        };
+        let Some(cc) = CCond::compile(c, &|o| ops.iter().position(|x| *x == o), &texts) else {
             return internal();
         };
         for x in &cols {
@@ -5823,7 +5969,7 @@ impl Engine<'_, '_> {
                 Err(e) => return Ok(Err(e)),
             }
         }
-        let cmp = |a: &V, b: &V| compare_vals(a, b).unwrap_or(Ordering::Equal);
+        let cmp = tables::sort_cmp;
         scored.sort_by(|a, b| if t.desc { cmp(&b.1, &a.1) } else { cmp(&a.1, &b.1) });
         let keep: Vec<u32> = if t.n == 0 {
             Vec::new()
@@ -6266,3 +6412,15 @@ mod tests;
 #[cfg(test)]
 #[path = "preview_eval_text_tests.rs"]
 mod text_tests;
+
+#[cfg(test)]
+#[path = "preview_eval_once_tests.rs"]
+mod once_tests;
+
+#[cfg(test)]
+#[path = "preview_eval_nan_tests.rs"]
+mod nan_tests;
+
+#[cfg(test)]
+#[path = "preview_eval_texteq_tests.rs"]
+mod texteq_tests;

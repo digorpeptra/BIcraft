@@ -141,6 +141,7 @@ pub(crate) fn controller(args: &[String]) -> Result<u8, Failure> {
                  --auth-config; docs/auth.md)",
         )
     })?;
+    no_model_roles(&auth_cfg.acl).map_err(fail)?;
     auth_cfg.acl.grants.extend(admin_grants.iter().cloned());
     let auth = Arc::new(Authenticator::new(auth_cfg).map_err(fail)?);
     let hosts = match host_policy(&o.auth, &env_var, auth.public_url()) {
@@ -228,9 +229,45 @@ pub(crate) fn controller(args: &[String]) -> Result<u8, Failure> {
     Ok(if clean { OK } else { SHUTDOWN_LOST })
 }
 
+/// The gateway tells a workspace's pod a caller's access, not its model roles: a grant naming
+/// some would show its readers every row, so the controller does not start with one.
+fn no_model_roles(acl: &Acl) -> Result<(), String> {
+    if acl.grants.iter().any(|g| !g.model_roles.is_empty()) {
+        return Err(
+            "controller: a reader grant names model roles, which the gateway does not pass on to the \
+             workspaces: their readers would see all the data (docs/auth.md, \"Model roles\")"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_grant_naming_model_roles_stops_the_controller() {
+        let acl = |roles: serde_json::Value| Acl {
+            grants: vec![
+                Grant::parse_json(&serde_json::json!({
+                    "subject": "group:west", "workspaces": ["sales"], "access": "reader", "model_roles": roles
+                }))
+                .unwrap(),
+            ],
+        };
+        let e = no_model_roles(&acl(serde_json::json!(["West"]))).unwrap_err();
+        assert!(e.contains("model roles") && !e.contains("West"), "{e}");
+        let none = Acl {
+            grants: vec![
+                Grant::parse_json(
+                    &serde_json::json!({"subject": "group:west", "workspaces": ["sales"], "access": "reader"}),
+                )
+                .unwrap(),
+            ],
+        };
+        assert!(no_model_roles(&none).is_ok());
+    }
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).to_string()).collect()

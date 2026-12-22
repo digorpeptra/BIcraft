@@ -49,9 +49,11 @@ use std::collections::HashMap;
 
 use bicraft_model::{DataType, SemanticModel};
 use bicraft_report::{FieldRef, Page, Report, Visual};
+use bicraft_vertipaq::system::{EquivalenceKey, TextStorage};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
+use crate::datasrc::member_keys;
 use crate::preview::filters;
 
 /// Most values one slicer selection or one data-point selection holds.
@@ -386,7 +388,7 @@ impl Interactions {
     /// Adds the interaction fields to a snapshot built from [`Interactions::effective`]: the
     /// top-level `interaction` object, each source visual's `interaction.selected`, each filtered
     /// visual's `interaction.filtered_by`, and `slicer.pending` on slicers with pending changes.
-    pub(crate) fn annotate(&self, r: &Report, snap: &mut Value) {
+    pub(crate) fn annotate(&self, r: &Report, snap: &mut Value, keys: &TextStorage) {
         let cf = cross_filter_default(r);
         let off = crate::optimize::interactions_off(r);
         let own_buttons = crate::optimize::slicer_apply_buttons(r);
@@ -447,7 +449,7 @@ impl Interactions {
                 }
                 if let Some(sel) = sel {
                     if sel.visual == name {
-                        info.insert("selected".into(), selected_json(sel, v));
+                        info.insert("selected".into(), selected_json(sel, v, keys));
                     } else if let Some(t) = page
                         .visuals
                         .iter()
@@ -739,10 +741,11 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                         result.insert("drilled".into(), json!(drilled));
                     }
                     if !drill_mode {
+                        let keys = member_keys(s.model.as_ref());
                         if group.len() > 1 {
-                            select_points(&mut next, &page.name, &v.name, group, ctrl);
+                            select_points(&mut next, &page.name, &v.name, group, ctrl, &keys);
                         } else {
-                            select_point(&mut next, &page.name, &v.name, point, ctrl);
+                            select_point(&mut next, &page.name, &v.name, point, ctrl, &keys);
                         }
                         let measure = clicked_measure(&shown_full, p)?;
                         if let Some(sel) = next.selections.get_mut(&page.name).filter(|x| x.visual == v.name)
@@ -794,7 +797,10 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                         Some(_) => return Err("`on` must be true or false".into()),
                     };
                 }
-                _ => drill::matrix(&mut d, &shown_full, action == "matrix_expand", p)?,
+                _ => {
+                    let keys = member_keys(s.model.as_ref());
+                    drill::matrix(&mut d, &shown_full, action == "matrix_expand", p, &keys)?;
+                }
             }
             // a selection in the visual names points of levels it may no longer show
             if !matches!(action, "drill_mode" | "matrix_expand" | "matrix_collapse")
@@ -2186,13 +2192,14 @@ fn put_first_items(s: &Session, r: &mut Report) -> Vec<(String, String, SlicerSt
     out
 }
 
-/// Value identity for toggling: numbers by value, text without case (as the filters compare).
-fn same_value(a: &Value, b: &Value) -> bool {
+/// Value identity for toggling: numbers by value, texts as the model stores them (as the filters
+/// compare).
+fn same_value(a: &Value, b: &Value, keys: &TextStorage) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
         // a date and its midnight are the same day (`2024-01-31`, `2024-01-31T00:00:00`)
         (Value::String(x), Value::String(y)) => {
-            x.to_lowercase() == y.to_lowercase() || iso_serial(x).is_some_and(|d| iso_serial(y) == Some(d))
+            x == y || keys.equivalent(x, y) || iso_serial(x).is_some_and(|d| iso_serial(y) == Some(d))
         }
         _ => a == b,
     }
@@ -2234,7 +2241,8 @@ fn slicer_action(
             let (single, ctrl_needed) = selection_options(v);
             let mut values = current.values;
             let mut inverted = current.inverted;
-            let at = values.iter().position(|x| same_value(x, &value));
+            let keys = member_keys(model);
+            let at = values.iter().position(|x| same_value(x, &value, &keys));
             if single {
                 return values_state(vec![value], false);
             }
@@ -2653,10 +2661,12 @@ fn same_columns(a: &[Pv], b: &[Pv]) -> bool {
     a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| x.c == y.c))
 }
 
-fn same_point(a: &[Pv], b: &[Pv]) -> bool {
+fn same_point(a: &[Pv], b: &[Pv], keys: &TextStorage) -> bool {
     a.len() == b.len()
-        && a.iter()
-            .all(|x| b.iter().any(|y| x.c == y.c && same_value(&x.value, &y.value)))
+        && a.iter().all(|x| {
+            b.iter()
+                .any(|y| x.c == y.c && same_value(&x.value, &y.value, keys))
+        })
 }
 
 /// `v` at its displayed drill level, its hierarchy levels read as their columns: what the data
@@ -2680,10 +2690,17 @@ fn selected_point(st: &Interactions, page: &str, visual: &str) -> Result<Vec<Pv>
 }
 
 /// Desktop's click rules on data points (module docs).
-fn select_point(st: &mut Interactions, page: &str, visual: &str, point: Vec<Pv>, ctrl: bool) {
+fn select_point(
+    st: &mut Interactions,
+    page: &str,
+    visual: &str,
+    point: Vec<Pv>,
+    ctrl: bool,
+    keys: &TextStorage,
+) {
     let current = st.selections.get(page).filter(|s| s.visual == visual).cloned();
     let mut points = current.map(|s| s.points).unwrap_or_default();
-    let at = points.iter().position(|p| same_point(p, &point));
+    let at = points.iter().position(|p| same_point(p, &point, keys));
     // Desktop keeps no selection of points of other columns: Ctrl+click on a matrix's value
     // after a row header (or on a row header after a value) selects that point alone (Power BI
     // Desktop 2.161.851.0, docs/formats/pbir.md "Include and Exclude")
@@ -2720,19 +2737,28 @@ fn select_point(st: &mut Interactions, page: &str, visual: &str, point: Vec<Pv>,
 /// Several points clicked together (a group): with Ctrl the group is added, or removed when all
 /// of it is selected; a plain click selects the group alone, or clears the selection when it is
 /// exactly the group (the runtime's `clickPlan` for a target of several selection ids).
-fn select_points(st: &mut Interactions, page: &str, visual: &str, group: Vec<Vec<Pv>>, ctrl: bool) {
+fn select_points(
+    st: &mut Interactions,
+    page: &str,
+    visual: &str,
+    group: Vec<Vec<Pv>>,
+    ctrl: bool,
+    keys: &TextStorage,
+) {
     let current = st.selections.get(page).filter(|s| s.visual == visual).cloned();
     let mut points = current.map(|s| s.points).unwrap_or_default();
-    let all_in = group.iter().all(|g| points.iter().any(|p| same_point(p, g)));
+    let all_in = group
+        .iter()
+        .all(|g| points.iter().any(|p| same_point(p, g, keys)));
     if ctrl {
         if all_in {
-            points.retain(|p| !group.iter().any(|g| same_point(p, g)));
+            points.retain(|p| !group.iter().any(|g| same_point(p, g, keys)));
         } else {
             for g in group {
                 if points.len() >= MAX_POINTS {
                     break;
                 }
-                if !points.iter().any(|p| same_point(p, &g)) {
+                if !points.iter().any(|p| same_point(p, &g, keys)) {
                     points.push(g);
                 }
             }
@@ -2814,9 +2840,7 @@ fn selection_filter(sel: &Selection) -> Option<Value> {
                 .map(|c| p.iter().find(|x| x.c == c.c).map(|x| &x.value))
                 .collect();
             if let Some(tuple) = tuple
-                && !tuples
-                    .iter()
-                    .any(|x| x.iter().zip(&tuple).all(|(a, b)| same_value(a, b)))
+                && !tuples.contains(&tuple)
             {
                 tuples.push(tuple);
             }
@@ -2872,7 +2896,7 @@ fn selection_filter(sel: &Selection) -> Option<Value> {
 /// `interaction.selected` of the source visual: the points as `[{c, v}]` lists and the indexes
 /// of the data rows they match (a point matches a row when every value it holds equals the
 /// row's).
-fn selected_json(sel: &Selection, v: &Value) -> Value {
+fn selected_json(sel: &Selection, v: &Value, keys: &TextStorage) -> Value {
     let rows = v
         .pointer("/data/rows")
         .and_then(Value::as_array)
@@ -2884,7 +2908,7 @@ fn selected_json(sel: &Selection, v: &Value) -> Value {
         .filter(|(_, r)| {
             sel.points.iter().any(|p| {
                 p.iter()
-                    .all(|x| r.get(x.c).is_some_and(|y| same_value(&x.value, y)))
+                    .all(|x| r.get(x.c).is_some_and(|y| same_value(&x.value, y, keys)))
             })
         })
         .map(|(i, _)| i)
@@ -3046,11 +3070,13 @@ pub(crate) fn iso_serial(s: &str) -> Option<f64> {
 /// Joins the highlight report's results to the data report's: each highlighted visual's `data`
 /// gets `highlights`, one entry per row of `rows` (the highlighted part of each value column,
 /// `null` under the grouping columns and where nothing is highlighted), matched on the grouping
-/// values. Desktop computes the same thing in one query (`IGNORE(CALCULATE(m,
-/// KEEPFILTERS(<selection>)))` next to `m`, oracle rule 11); bicraft evaluates the visual twice.
+/// values (`keys`: as the model stores texts). Desktop computes the same thing in one query
+/// (`IGNORE(CALCULATE(m, KEEPFILTERS(<selection>)))` next to `m`, oracle rule 11); bicraft
+/// evaluates the visual twice.
 pub(crate) fn merge_highlights(
     data: &mut HashMap<(String, String), Value>,
     highlight: &HashMap<(String, String), Value>,
+    keys: &TextStorage,
 ) {
     for (key, h) in highlight {
         let Some(d) = data.get_mut(key) else {
@@ -3073,22 +3099,21 @@ pub(crate) fn merge_highlights(
         if kinds.iter().all(|g| *g) {
             continue;
         }
-        let group_key = |row: &Value| -> String {
+        let group_key = |row: &Value| -> Vec<Result<EquivalenceKey, String>> {
             let cells = row.as_array().map(Vec::as_slice).unwrap_or_default();
-            let parts: Vec<String> = kinds
+            kinds
                 .iter()
                 .enumerate()
                 .filter(|(_, g)| **g)
                 .map(|(i, _)| match cells.get(i) {
-                    Some(Value::String(t)) => format!("s{}", t.to_lowercase()),
-                    Some(other) => other.to_string(),
-                    None => "null".into(),
+                    Some(Value::String(t)) => Ok(keys.equivalence_key(t)),
+                    Some(other) => Err(other.to_string()),
+                    None => Err("null".into()),
                 })
-                .collect();
-            parts.join("\u{1}")
+                .collect()
         };
         let ok = h.get("status").and_then(Value::as_str) == Some("ok");
-        let mut by_key: HashMap<String, &Value> = HashMap::new();
+        let mut by_key: HashMap<_, &Value> = HashMap::new();
         if ok {
             for r in h.get("rows").and_then(Value::as_array).into_iter().flatten() {
                 by_key.entry(group_key(r)).or_insert(r);

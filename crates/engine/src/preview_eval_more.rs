@@ -16,12 +16,11 @@
 //! - `FIRSTNONBLANK(column, expression)` evaluates the expression for each value of the column in
 //!   the context (ascending), with that value as row context (a measure sees it as a filter).
 
-use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use bicraft_dax::ast::Expr;
 
-use super::super::Fail;
+use super::super::{Fail, number_order};
 use super::tables::sort_cmp;
 use super::{
     ColId, Dir, Engine, FCtx, RowB, Scope, TCol, Tab, TabId, V, arg, dax_error, need, num, strictly_equal,
@@ -473,7 +472,7 @@ impl Engine<'_, '_> {
                     }),
                     "MEDIANX" | "PERCENTILE.INC" | "PERCENTILE.EXC" | "PERCENTILEX.INC"
                     | "PERCENTILEX.EXC" => {
-                        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+                        xs.sort_by(|a, b| number_order(*a, *b));
                         if xs.is_empty() {
                             return Ok(V::Blank);
                         }

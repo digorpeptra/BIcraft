@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{CCond, ColId, Engine, FKind, Fail, Filter, Key, TabId, V};
+use super::{CCond, ColId, Engine, FKind, Fail, Filter, Key, TabId, V, text_key};
 
 /// Most value combinations one condition's projection tests in all.
 const MAX_COMBINATIONS: usize = 1_000_000;
@@ -61,13 +61,13 @@ impl CCond {
         }
         match self {
             // a tuple of the list that matches the known values
-            CCond::In { at, set } => {
+            CCond::In { at, set, texts, .. } => {
                 *budget = budget.checked_sub(set.len().max(1))?;
                 let known: Vec<(usize, Option<Key>)> = at
                     .iter()
                     .enumerate()
                     .filter(|(_, p)| !unknown.contains(p))
-                    .map(|(k, p)| (k, vals.get(*p).unwrap_or(&V::Blank).key()))
+                    .map(|(k, p)| (k, text_key(vals.get(*p).unwrap_or(&V::Blank), texts)))
                     .collect();
                 Some(
                     set.iter()
@@ -210,7 +210,14 @@ impl Engine<'_, '_> {
                     .iter()
                     .map(|v| v.as_ref().and_then(|v| v.get(row).cloned()).unwrap_or(V::Blank))
                     .collect();
-                let key: Vec<Option<Key>> = vals.iter().map(V::key).collect();
+                // (texts as they are: the condition says which ones are equal)
+                let key: Vec<Option<Key>> = vals
+                    .iter()
+                    .map(|v| match v {
+                        V::Text(t) => Some(Key::Text(t.clone())),
+                        other => other.equal_key(),
+                    })
+                    .collect();
                 let keep = match memo.get(&key) {
                     Some(k) => *k,
                     None => {
@@ -264,7 +271,7 @@ mod tests {
                 vec![Val::Text("y".into()), Val::Num(2.0)],
             ],
         };
-        let cc = CCond::compile(&list, &pos).unwrap();
+        let cc = CCond::compile(&list, &pos, &|_| None).unwrap();
         let doms = vec![None, Some(Arc::new(vec![V::Num(1.0), V::Num(2.0), V::Num(3.0)]))];
         let mut budget = 100;
         assert_eq!(
@@ -288,7 +295,7 @@ mod tests {
                 right: Val::Num(1.0),
             }),
         );
-        let not = CCond::compile(&Cond::Not(Box::new(both)), &pos).unwrap();
+        let not = CCond::compile(&Cond::Not(Box::new(both)), &pos, &|_| None).unwrap();
         let mut vals = [text("x"), V::Blank];
         assert_eq!(not.exists(&mut vals, &doms, &mut budget), Some(true));
         assert_eq!(vals[1], V::Blank, "the values given back");

@@ -48,7 +48,7 @@ use bicraft_dax::ast::Expr;
 use bicraft_model::DataType;
 
 use super::super::Fail;
-use super::tables::{row_key, sort_cmp};
+use super::tables::{sort_cmp, stored_row_key};
 use super::{
     ColId, Engine, Scope, TCol, Tab, TabId, V, arg, dax_error, keyword, need, num, subset, truth, unsupported,
 };
@@ -294,7 +294,13 @@ impl Engine<'_, '_> {
         // rows identical to the last one kept tie with it and come along
         if end > start && end < len {
             let vals = self.tab_values(&t)?;
-            let key_at = |p: usize| order.get(p).and_then(|r| vals.get(*r)).map(|r| row_key(r));
+            let text_keys = self.text_keys();
+            let key_at = |p: usize| {
+                order
+                    .get(p)
+                    .and_then(|r| vals.get(*r))
+                    .map(|r| stored_row_key(r, &text_keys))
+            };
             let last = key_at(end.saturating_sub(1));
             while end < len && key_at(end) == last {
                 end = end.saturating_add(1);
@@ -347,12 +353,14 @@ impl Engine<'_, '_> {
         // the index of each combination of the right table (its first row in the sort order)
         let order = self.sorted_rows(&right, &keys, s)?;
         let rvals = self.tab_values(&right)?;
+        let text_keys = self.text_keys();
+        let key_of = |v: &V| v.stored_key(&text_keys);
         let mut index: HashMap<_, usize> = HashMap::new();
         for (pos, r) in order.iter().enumerate() {
             let Some(row) = rvals.get(*r) else { continue };
             let key: Vec<_> = common
                 .iter()
-                .map(|(_, ri)| row.get(*ri).and_then(V::key))
+                .map(|(_, ri)| row.get(*ri).and_then(key_of))
                 .collect();
             index.entry(key).or_insert(pos);
         }
@@ -372,7 +380,7 @@ impl Engine<'_, '_> {
         for row in lvals.iter() {
             let key: Vec<_> = common
                 .iter()
-                .map(|(li, _)| row.get(*li).and_then(V::key))
+                .map(|(li, _)| row.get(*li).and_then(key_of))
                 .collect();
             let Some(ix) = index.get(&key) else { continue };
             let mut out = Vec::with_capacity(cols.len());
@@ -497,6 +505,8 @@ impl Engine<'_, '_> {
         }
         let tvals = self.tab_values(&t)?;
         self.tick(tvals.len())?;
+        let text_keys = self.text_keys();
+        let key_of = |v: &V| v.stored_key(&text_keys);
         let width = tcols.len();
         let mut rows: Vec<Vec<V>> = tvals.as_ref().clone();
         // The levels of each ROLLUPISSUBTOTAL: the detail rows (no subtotal level rolled up),
@@ -575,7 +585,7 @@ impl Engine<'_, '_> {
             let mut seen: HashSet<Vec<Option<super::super::store::Key>>> = HashSet::new();
             for r in tvals.iter() {
                 if of_level(r)? {
-                    seen.insert(pairs.iter().map(|(_, ti)| r.get(*ti).and_then(V::key)).collect());
+                    seen.insert(pairs.iter().map(|(_, ti)| r.get(*ti).and_then(key_of)).collect());
                 }
             }
             // the combinations of the active show-all columns
@@ -603,7 +613,7 @@ impl Engine<'_, '_> {
                 d.as_ref().clone()
             };
             for combo in combos {
-                let key: Vec<_> = (0..pairs.len()).map(|k| combo.get(k).and_then(V::key)).collect();
+                let key: Vec<_> = (0..pairs.len()).map(|k| combo.get(k).and_then(key_of)).collect();
                 if !seen.insert(key) {
                     continue;
                 }
