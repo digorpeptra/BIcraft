@@ -1,6 +1,6 @@
 {
  "run": "HL-2026-11-25",
- "generator": "node xtask/interaction-oracle/highlight_probe.mjs (docs/interaction-oracle.md, \"Highlight probe\")",
+ "generator": "node oracles/interaction-oracle/highlight_probe.mjs (docs/interaction-oracle.md, \"Highlight probe\")",
  "desktop": "2.160.1151.0",
  "ui_culture": "fr-FR",
  "recorded": "2026-11-25T17:14:19+01:00",

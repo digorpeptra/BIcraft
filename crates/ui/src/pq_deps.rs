@@ -187,7 +187,16 @@ pub fn show(ui: &mut Ui, d: &mut Deps, l: Lang, t: &Tokens) -> Option<DepsAct> {
         {
             d.zoom_by(ZOOM_STEP);
         }
-        if widgets::small_button(ui, Icon::FitSmall, l.t("Fit", "Ajuster"), ready, false).clicked() && ready {
+        if widgets::small_button(
+            ui,
+            Icon::FitSmall,
+            l.t("Fit", "Ajuster##zoom to fit"),
+            ready,
+            false,
+        )
+        .clicked()
+            && ready
+        {
             d.fit = true;
         }
         ui.label(RichText::new(format!("{:.0} %", d.zoom * 100.0)).color(t.text_dim));

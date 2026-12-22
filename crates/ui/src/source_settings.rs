@@ -725,28 +725,30 @@ pub(crate) fn sign_in_status(ui: &mut Ui, s: &SignInRow, opened: Option<&str>, l
         "signed_in" => (
             Icon::Lock,
             match &s.account {
-                Some(a) => format!("{} {}", l.t("Signed in as", "Connecté en tant que"), clip(a, 80)),
+                Some(a) => crate::tr!(l, "Signed in as {a}", "Connecté en tant que {a}", a = clip(a, 80)),
                 None => l.t("Signed in", "Connecté").to_string(),
             },
             t.text,
         ),
         "failed" => (
             Icon::Lock,
-            format!(
-                "⚠ {} {}",
-                l.t("Sign-in failed:", "Échec de la connexion :"),
-                clip(s.error.as_deref().unwrap_or(""), 300)
+            crate::tr!(
+                l,
+                "⚠ Sign-in failed: {error}",
+                "⚠ Échec de la connexion : {error}",
+                error = clip(s.error.as_deref().unwrap_or(""), 300)
             ),
             t.warn,
         ),
         _ => (
             Icon::Lock,
             match (&s.user_code, &s.verification_uri) {
-                (Some(code), Some(uri)) => format!(
-                    "{} {} {} {code}",
-                    l.t("Waiting: open", "En attente : ouvrez"),
-                    clip(uri, 100),
-                    l.t("and enter the code", "et saisissez le code"),
+                (Some(code), Some(uri)) => crate::tr!(
+                    l,
+                    "Waiting: open {uri} and enter the code {code}",
+                    "En attente : ouvrez {uri} et saisissez le code {code}",
+                    uri = clip(uri, 100),
+                    code
                 ),
                 _ => l
                     .t(

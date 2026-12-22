@@ -105,10 +105,11 @@ fn controls(app: &App) -> Vec<Control> {
                     .filter(|_| p.get("level").and_then(Value::as_u64).is_some_and(|x| x > 0))
                     .and_then(|a| a.get("value"));
                 match member {
-                    Some(m) => format!(
-                        "{} {}",
-                        l.t("Add a level under", "Ajouter un niveau sous"),
-                        member_text(m, l)
+                    Some(m) => crate::tr!(
+                        l,
+                        "Add a level under {m}",
+                        "Ajouter un niveau sous {m}",
+                        m = member_text(m, l)
                     ),
                     None => l.t("Add a level", "Ajouter un niveau").to_string(),
                 }
@@ -131,10 +132,11 @@ fn controls(app: &App) -> Vec<Control> {
                 }
                 Some("decomp_collapse") if is_cross(h) => {
                     let level = action.get("level").and_then(Value::as_u64).unwrap_or(0);
-                    format!(
-                        "{} {}",
-                        l.t("Remove the level", "Retirer le niveau"),
-                        level_field(v, level)
+                    crate::tr!(
+                        l,
+                        "Remove the level {level}",
+                        "Retirer le niveau {level}",
+                        level = level_field(v, level)
                     )
                 }
                 Some("decomp_scroll") if action.get("shift").is_some() => {
@@ -156,16 +158,18 @@ fn controls(app: &App) -> Vec<Control> {
                     let field = level_field(v, level);
                     // the up arrow is above the tree's bars, the down arrow below them
                     if rect_of(h).center().y < bars_middle(img.hits.as_slice(), &h.visual) {
-                        format!(
-                            "{} {field} {}",
-                            l.t("Scroll", "Faire défiler"),
-                            l.t("up", "vers le haut")
+                        crate::tr!(
+                            l,
+                            "Scroll {field} up",
+                            "Faire défiler {field} vers le haut",
+                            field
                         )
                     } else {
-                        format!(
-                            "{} {field} {}",
-                            l.t("Scroll", "Faire défiler"),
-                            l.t("down", "vers le bas")
+                        crate::tr!(
+                            l,
+                            "Scroll {field} down",
+                            "Faire défiler {field} vers le bas",
+                            field
                         )
                     }
                 }
@@ -255,9 +259,11 @@ pub fn buttons(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
             app.popup = None;
             app.interact(action);
             if let Some(label) = say {
-                app.status = format!(
-                    "{}: {label}",
-                    app.lang.t("Influencer shown", "Influenceur affiché")
+                app.status = crate::tr!(
+                    app.lang,
+                    "Influencer shown: {label}",
+                    "Influenceur affiché : {label}",
+                    label
                 );
             }
         }

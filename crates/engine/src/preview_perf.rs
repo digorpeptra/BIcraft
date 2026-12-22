@@ -118,6 +118,31 @@ pub(super) fn viewed(
     s.perf.record(&page.name, crate::perf::Cause::View, t);
 }
 
+/// [`viewed`] for the whole result `visual.rows` evaluates for its windows
+/// ([`super::visual_window`]).
+pub(super) fn windowed(
+    s: &Session,
+    page: &Page,
+    v: &Visual,
+    applied: &Applied,
+    data: &Value,
+    elapsed: Duration,
+    detail: Option<Value>,
+) {
+    if !s.perf.recording() {
+        return;
+    }
+    let t = Timed {
+        visual: v.name.clone(),
+        visual_type: v.visual_type.clone(),
+        elapsed,
+        data: data.clone(),
+        query: query_text(v, applied),
+        detail: super::user_aggs::into_detail(detail, data),
+    };
+    s.perf.record(&page.name, crate::perf::Cause::Window, t);
+}
+
 /// The DAX query BIcraft evaluates for visual `v` under `applied`.
 pub(super) fn query_text(v: &Visual, applied: &Applied) -> QueryText {
     let mut notes = Vec::new();

@@ -133,6 +133,12 @@ fn auto_titles_per_language() {
     assert_eq!(t("nl-NL"), "Total per Region en Category");
     assert_eq!(t("pt-BR"), "Total por Region e Category");
     assert_eq!(t("ja-JP"), "RegionとCategoryごとのTotal");
+    for simplified in ["zh-Hans", "zh-CN", "zh"] {
+        assert_eq!(t(simplified), "Total（按Region和Category）", "{simplified}");
+    }
+    for traditional in ["zh-TW", "zh-Hant", "zh-Hant-HK"] {
+        assert_eq!(t(traditional), "Total by Region and Category", "{traditional}");
+    }
     let en = UiLanguage::default();
     // Desktop 2.158 (French UI): "A, B et C par D".
     let three = ["A".to_string(), "B".to_string(), "C".to_string()];

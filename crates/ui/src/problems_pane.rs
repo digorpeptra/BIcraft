@@ -156,10 +156,14 @@ pub fn status_text(app: &App) -> String {
         return l.t("Problems", "Problèmes").to_string();
     }
     let (e, w, i) = counts(p);
-    match l {
-        Lang::En => format!("✖ {e} errors  ⚠ {w} warnings  ℹ {i} info"),
-        Lang::Fr => format!("✖ {e} erreurs  ⚠ {w} avertissements  ℹ {i} info"),
-    }
+    crate::tr!(
+        l,
+        "✖ {error} errors  ⚠ {w} warnings  ℹ {i} info",
+        "✖ {error} erreurs  ⚠ {w} avertissements  ℹ {i} info",
+        error = e,
+        w,
+        i
+    )
 }
 
 /// Where a finding is, in words.
@@ -168,13 +172,13 @@ fn where_text(l: Lang, f: &Value) -> String {
     let s = |k: &str| loc.and_then(|x| x.get(k)).and_then(Value::as_str);
     let mut parts = Vec::new();
     if let Some(p) = s("page") {
-        parts.push(format!("{} {p}", l.t("Page", "Page")));
+        parts.push(crate::tr!(l, "Page {p}", "Page {p}", p));
     }
     if let Some(v) = s("visual") {
-        parts.push(format!("{} {v}", l.t("visual", "visuel")));
+        parts.push(crate::tr!(l, "visual {v}", "visuel {v}", v));
     }
     if let Some(q) = s("query") {
-        parts.push(format!("{} {q}", l.t("Query", "Requête")));
+        parts.push(crate::tr!(l, "Query {q}", "Requête {q}", q));
     }
     if parts.is_empty()
         && let Some(o) = f.get("object").and_then(Value::as_str)
@@ -245,10 +249,12 @@ fn pane(app: &mut App, ui: &mut Ui) {
     }
     if p.omitted > 0 {
         ui.label(
-            RichText::new(match l {
-                Lang::En => format!("{} more not listed", p.omitted),
-                Lang::Fr => format!("{} autres non listés", p.omitted),
-            })
+            RichText::new(crate::trn!(
+                l,
+                p.omitted,
+                ["{n} more not listed", "{n} more not listed"],
+                ["{n} autre non listé", "{n} autres non listés"]
+            ))
             .color(t.text_dim),
         );
     }
@@ -282,11 +288,12 @@ fn pane(app: &mut App, ui: &mut Ui) {
                         },
                     );
                 };
-                let sep = match l {
-                    Lang::En => ": ",
-                    Lang::Fr => " : ",
-                };
-                add(&mut text, &format!("{mark} {word}{sep}"), color);
+
+                add(
+                    &mut text,
+                    &crate::tr!(l, "{mark} {word}: ", "{mark} {word} : ", mark, word),
+                    color,
+                );
                 add(&mut text, &clip(message, 400), t.text);
                 if !place.is_empty() {
                     add(&mut text, &format!("\n{place}"), t.text_dim);

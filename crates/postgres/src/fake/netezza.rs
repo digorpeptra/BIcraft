@@ -565,7 +565,7 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
     let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD_NO_PAD.encode(d);
     let expected = match script.method {
         Method::Md5 => b64(&md5::compute(&salted).0),
-        Method::Sha256 => b64(ring::digest::digest(&ring::digest::SHA256, &salted).as_ref()),
+        Method::Sha256 => b64(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &salted).as_ref()),
         _ => script.password.clone(),
     };
     let user_ok = seen

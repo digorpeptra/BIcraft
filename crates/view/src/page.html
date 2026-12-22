@@ -352,6 +352,7 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
 .tl .slh:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 /* a visual's scroll bar over its drawn thumb (G165, #35) and a slicer's items (G175): focusable over the drawing */
 .tl .scb { position: absolute; pointer-events: auto; touch-action: none; }
+.tl .scb .sct { position: absolute; background: #ffffff; }
 .tl .scb:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .tl .slg { position: absolute; inset: 0; pointer-events: none; }
 .tl .sli { position: absolute; pointer-events: auto; }
@@ -768,14 +769,15 @@ function applySnapshot(snap) {
 // ---------------------------------------------------------------------------------------------
 // Connection: SSE with our own exponential backoff.
 let es = null, backoff = 500, retryTimer = 0, fetchSeq = 0;
-function setConn(state, text) { S.conn = state; S.connText = text; renderConn(); }
+function setConn(state, text) { if (ENDED) return; S.conn = state; S.connText = text; renderConn(); }
 function connect() {
   clearTimeout(retryTimer);
+  if (ENDED) return;
   setConn('wait', 'connecting…');
   try { es = new EventSource('api/events' + VQ); } catch (e) { retry(); return; }
   es.addEventListener('open', () => { backoff = 500; setConn('live', 'live'); });
   es.addEventListener('snapshot', ev => onEvent(ev.data));
-  es.addEventListener('error', () => { if (es) es.close(); es = null; retry(); });
+  es.addEventListener('error', () => { if (es) es.close(); es = null; retry(); checkAccess(); });
 }
 function retry() {
   const wait = backoff;
@@ -790,9 +792,43 @@ function onEvent(data) {
   if (Object.prototype.hasOwnProperty.call(msg, 'snapshot')) { fetchSeq++; applySnapshot(msg.snapshot); return; }
   const mine = ++fetchSeq;
   fetch('api/state' + VQ, { cache: 'no-store' })
-    .then(r => r.ok ? r.json() : Promise.reject(new Error(String(r.status))))
+    .then(stateAnswer)
     .then(s => { if (mine === fetchSeq) applySnapshot(s); })
     .catch(() => { /* the next event retries */ });
+}
+// A server's reader whose sign-in ended (401), or whose workspace is closed to them (404 with the
+// server's code; a view it only forgot has another one): the page stops asking, shows nothing of
+// the report any more and says so. A server that cannot be reached or is busy is retried.
+let ENDED = false;
+const accessOver = (role, status, body) => role === 'reader'
+  && (status === 401 || (status === 404 && !!body && !!body.error && body.error.code === -31002));
+function stateAnswer(r) {
+  if (r.ok) return r.json();
+  return r.json().catch(() => null).then(b => {
+    if (accessOver(str(obj(S.snap && S.snap.view).role), r.status, b)) endAccess();
+    throw new Error(String(r.status));
+  });
+}
+function checkAccess() {
+  if (!ENDED && str(obj(S.snap && S.snap.view).role) === 'reader') {
+    fetch('api/state' + VQ, { cache: 'no-store' }).then(stateAnswer).catch(() => { /* the retry goes on */ });
+  }
+}
+function endAccess() {
+  if (ENDED) return;
+  if (es) es.close();
+  es = null;
+  clearTimeout(retryTimer);
+  fetchSeq++;
+  S.snap = null;
+  ENDED = true;
+  const title = T('Votre accès à ce rapport a pris fin', 'Your access to this report has ended');
+  document.title = title;
+  // the live region first, then its words, so that a screen reader announces them
+  const box = h('main', { role: 'status', 'aria-live': 'polite' });
+  document.body.replaceChildren(box);
+  requestAnimationFrame(() => fill(box, empty(title,
+    T('Rechargez la page ou demandez l’accès au propriétaire du rapport.', 'Reload the page, or ask the owner of the report for access.'))));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -807,6 +843,7 @@ function select(sel) { UI.sel = sel; scheduleRender(); }
 function setTab(t) { UI.tab = t; store.set('tab', t); scheduleRender(); }
 
 function render() {
+  if (ENDED) return;
   const t0 = performance.now();
   const keep = new Map();
   document.querySelectorAll('[data-keep]').forEach(e => keep.set(e.dataset.keep, [e.scrollLeft, e.scrollTop]));
@@ -837,7 +874,7 @@ function render() {
   // Whole frame (header, page, panel, layout); exposed for performance checks.
   window.bicraftViewRenderMs = Math.round((performance.now() - t0) * 10) / 10;
 }
-function layout() { fitCanvas(); drawRels(); }
+function layout() { if (ENDED) return; fitCanvas(); drawRels(); }
 
 // Rendering mode keeps the live canvas between frames: unchanged boxes stay attached (no relayout),
 // changed ones are swapped in place, and the page bar, panel and page info are replaced.
@@ -1024,6 +1061,7 @@ let IXB = { pk: '', name: '' };
 const ixOn = () => !!IX_TOKEN && UI.mode === 'render';
 let ixMsgTimer = 0;
 function ixMsg(m) {
+  if (ENDED) return;
   let el = document.getElementById('ixmsg');
   if (!el) { el = h('div', { id: 'ixmsg', role: 'status' }); document.body.append(el); }
   el.textContent = m;
@@ -1038,7 +1076,7 @@ function ixSend(action, done) {
   fetch('api/interact' + VQ, { method: 'POST', cache: 'no-store', credentials: 'same-origin',
     headers: { 'X-Bicraft-Token': IX_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify(action) })
     .then(r => { status = r.status; return r.json().catch(() => null); })
-    .then(b => { const o = obj(b); if (status !== 200 || o.ok !== true) ixMsg('✕ ' + clip(str(o.error) || 'HTTP ' + status, 300)); else if (done) done(obj(o.result)); })
+    .then(b => { const o = obj(b); if (status === 401) checkAccess(); if (status !== 200 || o.ok !== true) ixMsg('✕ ' + clip(str(o.error) || 'HTTP ' + status, 300)); else if (done) done(obj(o.result)); })
     .catch(() => ixMsg('✕ ' + T('Viewer injoignable', 'Viewer unreachable')));
 }
 // Registers a clickable element (`act`: event → action) and its tooltip rows ([[label, value]]).
@@ -1892,12 +1930,15 @@ const AMPM = {
   'es-CO': ['a.\u202fm.', 'p.\u202fm.'], 'it-CH': ['AM', 'PM'], 'de-LU': ['AM', 'PM'], 'fr-LU': ['AM', 'PM'],
   'nn-NO': ['f.m.', 'e.m.'], 'is-IS': ['f.h.', 'e.h.'], 'sr-Latn-RS': ['', ''], 'ms-MY': ['PG', 'PTG'],
   'en-SG': ['am', 'pm'], 'hi-IN': ['पूर्वाह्न', 'अपराह्न'],
+  'eu-ES': ['AM', 'PM'], 'gl-ES': ['a.m.', 'p.m.'], 'kk-KZ': ['AM', 'PM'], 'sr-Cyrl-RS': ['AM', 'PM'], 'th-TH': ['AM', 'PM'],
 };
 function ampmOf(culture) {
   const c = str(culture).trim().replace(/_/g, '-').toLowerCase(), names = Object.keys(AMPM);
   const k = names.find(n => n.toLowerCase() === c) || names.find(n => n.split('-')[0].toLowerCase() === c.split('-')[0]);
   return AMPM[k || 'en-US'];
 }
+// The year the culture prints: Thai counts the years of the Buddhist era (Locale::year_offset).
+function calYear(dt, ctx) { return dt.getUTCFullYear() + (/^th\b/i.test(str(ctx.culture).trim()) ? 543 : 0); }
 function vbDate(dt, f, ctx) {
   const N = culNames(ctx.loc), Y = dt.getUTCFullYear(), Mo = dt.getUTCMonth(), D = dt.getUTCDate(), H = dt.getUTCHours(), Mi = dt.getUTCMinutes(), Se = dt.getUTCSeconds(), W = dt.getUTCDay();
   const p2 = x => String(x).padStart(2, '0'), P = datePats(ctx.culture), low = f.toLowerCase(), ampm = /am\/pm|a\/p|ampm/.test(low);
@@ -1912,7 +1953,7 @@ function vbDate(dt, f, ctx) {
     if (c === '"') { const e = f.indexOf('"', i + 1); if (e < 0) return null; out += f.slice(i + 1, e); i = e + 1; continue; }
     if (c === '\\') { if (i + 1 >= f.length) return null; out += f[i + 1]; i += 2; continue; }
     if (lc === 'c') { out += netDate(dt, P[0], ctx) + (H || Mi || Se ? ' ' + netDate(dt, P[2], ctx) : ''); i++; continue; }
-    if (lc === 'y') { const n = run('y'); out += n === 1 ? String(Math.floor((dt.getTime() - Date.UTC(Y, 0, 1)) / 864e5) + 1) : n < 4 ? p2(Y % 100) : String(Y).padStart(4, '0'); i += Math.min(n, 4); afterHour = false; continue; }
+    if (lc === 'y') { const n = run('y'); out += n === 1 ? String(Math.floor((dt.getTime() - Date.UTC(Y, 0, 1)) / 864e5) + 1) : n < 4 ? p2(calYear(dt, ctx) % 100) : String(calYear(dt, ctx)).padStart(4, '0'); i += Math.min(n, 4); afterHour = false; continue; }
     if (lc === 'd') { const n = Math.min(run('d'), 6); out += n === 1 ? String(D) : n === 2 ? p2(D) : n === 3 ? N.da[W] : n === 4 ? N.d[W] : n === 5 ? netDate(dt, P[0], ctx) : netDate(dt, P[1], ctx); i += n; afterHour = false; continue; }
     if (lc === 'm') {
       const n = Math.min(run('m'), 4), next = (f.slice(i + n).match(/[a-z]/i) || [''])[0].toLowerCase();
@@ -2006,6 +2047,11 @@ const DPAT = {
   'ms-MY': ["d/MM/yyyy", "dddd', 'd' 'MMMM' 'yyyy", "h:mm:ss'\u202f'tt", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
   'en-SG': ["d/M/yyyy", "dddd', 'd' 'MMMM' 'yyyy", "h:mm:ss' 'tt", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
   'hi-IN': ["dd/MM/yyyy", "dd' 'MMMM' 'yyyy", "HH:mm:ss", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
+  'eu-ES': ["yyyy/M/d", "yyyy'(e)ko 'MMMM'ren 'd'(a), 'dddd", "HH:mm:ss", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
+  'gl-ES': ["dd/MM/yyyy", "dddd', 'd' de 'MMMM' de 'yyyy", "HH:mm:ss", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
+  'kk-KZ': ["dd/MM/yyyy", "yyyy'\u202fж. 'd' 'MMMM', 'dddd", "HH:mm:ss", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
+  'sr-Cyrl-RS': ["d/M/yyyy'.'", "dddd', 'd'. 'MMMM' 'yyyy'.'", "HH:mm:ss", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
+  'th-TH': ["d/M/yyyy", "dddd'ที่ 'd' 'MMMM' พ.ศ. 'yyyy", "HH:mm:ss", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
 };
 function datePats(culture) {
   const c = str(culture).trim().replace(/_/g, '-').toLowerCase(), names = Object.keys(DPAT);
@@ -2015,7 +2061,7 @@ function datePats(culture) {
 // A date in a .NET-style culture pattern ("dddd', 'MMMM' 'd', 'yyyy"): quoted literals, `/` and
 // `:` the culture's separators, `tt` its AM/PM designator.
 function netDate(dt, pat, ctx) {
-  const N = culNames(ctx.loc), Y = dt.getUTCFullYear(), Mo = dt.getUTCMonth(), D = dt.getUTCDate(), H = dt.getUTCHours(), Mi = dt.getUTCMinutes(), Se = dt.getUTCSeconds(), W = dt.getUTCDay();
+  const N = culNames(ctx.loc), Y = calYear(dt, ctx), Mo = dt.getUTCMonth(), D = dt.getUTCDate(), H = dt.getUTCHours(), Mi = dt.getUTCMinutes(), Se = dt.getUTCSeconds(), W = dt.getUTCDay();
   const p2 = x => String(x).padStart(2, '0'), am = ampmOf(ctx.culture);
   let out = '', i = 0;
   const run = ch => { let n = 0; while (i + n < pat.length && pat[i + n] === ch) n++; return n; };
@@ -2582,11 +2628,13 @@ function axisUnit(tk, units) {
 }
 // Categories along an axis: d3 rangeBands(len, inner, 0.4), with a minimum category width beyond
 // which the chart shows the first categories and a scroll bar (Desktop keeps one fewer than fit).
-function mkBands(total, len, inner, minW) {
+// Past the least category width: one category fewer than fit in the classic look (Desktop 2.158),
+// every one that fits under Fluent 2 (Desktop 2.161.851.0; the renderer's `Bands::laid`).
+function mkBands(total, len, inner, minW, fluent2) {
   inner = clamp(inner, 0, 0.9); total = Math.max(1, total);
   const pad = 2 * OUTER_PAD - inner;
   let n = total, step = Math.max(len, 1) / (n + pad);
-  if (step < minW && n > 1) { n = Math.min(total, Math.max(1, Math.floor(len / minW - pad) - 1)); step = Math.max(len, 1) / (n + pad); }
+  if (step < minW && n > 1) { n = Math.min(total, Math.max(1, Math.floor(len / minW - pad) - (fluent2 ? 0 : 1))); step = Math.max(len, 1) / (n + pad); }
   return bandsOf(n, total, step, step * (1 - inner) * BAR_SLOT, OUTER_PAD * step, step * (1 - inner) / 2);
 }
 // Continuous category axes (the renderer's timeaxis.rs, docs/render.md "Continuous date axes"
@@ -2670,8 +2718,8 @@ function dateSteps(u, k, a, b) {
 // short date when the format writes a time), or "Jan 5" when `short`; hours as the short time.
 function dateTickText(u, x, ca, ctx, short) {
   const d = new Date(Math.round((x - 25569) * 864e5));
-  if (u === 'y') return String(d.getUTCFullYear());
-  if (u === 'm') return monthName(d.getUTCMonth(), ctx) + ' ' + d.getUTCFullYear();
+  if (u === 'y') return String(calYear(d, ctx));
+  if (u === 'm') return monthName(d.getUTCMonth(), ctx) + ' ' + calYear(d, ctx);
   const day = () => {
     if (short) return /^en-us/i.test(ctx.loc) ? monthName(d.getUTCMonth(), ctx) + ' ' + d.getUTCDate() : d.getUTCDate() + ' ' + monthName(d.getUTCMonth(), ctx);
     // a format writing a time of day (the renderer's fmt.rs `has_time`) gives the short date
@@ -3128,11 +3176,11 @@ function barChart(ds, box, F, ctx, v, o) {
     let bands = mkBands(n, 1, ip, minw), cl = null, reach = 0, ticks = [];
     for (let pass = 0; pass < 3; pass++) {
       l = yTW + (F.y.show ? Math.max(0, ...tl.map(t => tw(t, vpx))) + 10 : 2);
-      bands = ca ? contBands(ca, r - l, ip) : scrolledBands(mkBands(n, r - l, ip, minw));
+      bands = ca ? contBands(ca, r - l, ip) : scrolledBands(mkBands(n, r - l, ip, minw, ctx.fluent2));
       if (!ca && reach > l + bands.mid(bands.from)) {
         const k = bands.mid(bands.from) / Math.max(1, r - l);
         l = Math.max(l, (reach - k * r) / Math.max(0.1, 1 - k));
-        bands = scrolledBands(mkBands(n, r - l, ip, minw));
+        bands = scrolledBands(mkBands(n, r - l, ip, minw, ctx.fluent2));
       }
       let c = null;
       if (ca) {
@@ -3217,7 +3265,7 @@ function barChart(ds, box, F, ctx, v, o) {
     const hticks = ca ? contTicks(ca, ctx, F, bb - t0, ha, hs, cpx, () => lineH(cpx) * 1.6) : [];
     const cw = F.x.show ? Math.min(Math.max(0, ...(ca ? hticks.map(t => t[1]) : cd.cats.slice(0, 400)).map(c => tw(c, cpx))) + 4.4, box.w * (F.x.maxMargin != null ? F.x.maxMargin : MAX_MARGIN)) : 0;
     const l = yTW + (F.x.show ? cw + 9.5 : 2);
-    const bands = ca ? contBands(ca, bb - t0, ip) : scrolledBands(mkBands(n, bb - t0, ip, minw)), scroll = bands.scrolls ? SCROLL : 0;
+    const bands = ca ? contBands(ca, bb - t0, ip) : scrolledBands(mkBands(n, bb - t0, ip, minw, ctx.fluent2)), scroll = bands.scrolls ? SCROLL : 0;
     // the room right of the bars' ends for their labels
     const reserveFor = tk => {
       if (!anyOut) return 0;
@@ -3328,7 +3376,7 @@ function mergeAxes(F, a, b) {
 }
 function lineChart(ds, box, F, ctx, v, o) {
   const s = svgRoot(box.w, box.h, ctx);
-  const cd = chartData(ds, ctx, { F, sortDesc: false, maxCats: o.combo ? MAX_SCROLLED_CATEGORIES : 400 });
+  const cd = chartData(ds, ctx, { F, sortDesc: false, maxCats: MAX_SCROLLED_CATEGORIES });
   const ca = contAxis(cd, ds.cols, F, v && v.drill);
   const n = cd.cats.length;
   if (!cd.series.length || !n) return blankVisual(box, ctx, v, s);
@@ -3376,7 +3424,9 @@ function lineChart(ds, box, F, ctx, v, o) {
   const t0 = lt + (F.y.show ? lineH(vpx) / 2 + 2.5 : 4) + (lineLab && !colS.length ? lh : 0);
   const reserve = colOut ? lh + 8 : 0, ch = Math.max(1, box.h - lt - lb);
   const cont = !!ca && !colS.length;
-  const ip = innerPad(F), minw = colS.length ? minCat(F) : 0;
+  // lines and areas over a categorical axis scroll past the least category width as columns do
+  // (Desktop 2.161.851.0, docs/render.md "Categories past the plot's width")
+  const ip = innerPad(F), minw = minCat(F);
   // where the first value sits and the px per unit: value t at l + a + (t - lo) * s
   const tmap = (l, r) => cont ? [10.5, Math.max(1, r - l - 21) / (ca.hi - ca.lo)] : (([sc, bar]) => [0.5 + bar / 2, sc])(contScale(ca, r - l, ip));
   // two passes: tick labels' width → plot width → category labels → plot height → ticks
@@ -3386,8 +3436,9 @@ function lineChart(ds, box, F, ctx, v, o) {
   let l = 0, r = box.w, bands = mkBands(n, 1, ip, minw), cl = null, ticks = [];
   for (let pass = 0; pass < 2; pass++) {
     l = yTW + (F.y.show ? Math.max(0, ...tlL.map(t => tw(t, vpx))) + 10 : 2);
-    r = box.w - (showR ? Math.max(0, ...tlR.map(t => tw(t, rpx))) + 10 : ca ? 13 : !colS.length ? px * 0.6 : 0);
-    bands = cont ? mkBands(n, 1, ip, 0) : ca ? contBands(ca, r - l, ip) : scrolledBands(mkBands(n, r - l, ip, minw));
+    // a line that scrolls its categories keeps a column chart's plot (Desktop 2.161.851.0)
+    r = box.w - (showR ? Math.max(0, ...tlR.map(t => tw(t, rpx))) + 10 : ca ? 13 : !colS.length && !bands.scrolls ? px * 0.6 : 0);
+    bands = cont ? mkBands(n, 1, ip, 0) : ca ? contBands(ca, r - l, ip) : scrolledBands(mkBands(n, r - l, ip, minw, ctx.fluent2));
     let c = null;
     if (ca) {
       const [a, sc] = tmap(l, r);
@@ -4435,7 +4486,9 @@ const pPill = (P, x, y, w, hh) => P.s.append(svg('rect', { x: rd(x), y: rd(y), w
 // label naming what it scrolls; the thumb drags, the track pages, the wheel over the visual
 // scrolls (Shift or a sideways wheel for a bar that runs sideways; the plain wheel too when the
 // visual has no bar down) and, with its focus, the arrows, Page Up / Down, Home and End. A page
-// the server draws (high contrast) gets the positions with its request (`scQuery`).
+// the server draws (high contrast) gets the positions with its request (`scQuery`). Every move counts
+// from the position held, not from the one drawn: the server's image shows an older one until the
+// next comes.
 const SCROLLED = new Map(), ACROSS = '\u001facross';
 let SC_FOCUS = null, SC_DRAG = null;
 const scKey = across => IXB.pk + '/' + IXB.name + (across ? ACROSS : '');
@@ -4464,18 +4517,22 @@ function scLabel(o, all) {
 // o: {across, x, y, w, h: the strip in P; at, len: the thumb along it; first, shown, count (the
 // scroll range), all (the result's items), step: an item's length (the wheel's step), unit, name;
 // key: where the position is kept (default scKey(across)); per: the items one step scrolls (a row
-// of small multiples, as the app's `per`; default 1)}.
+// of small multiples, as the app's `per`; default 1); image: the thumb is in the server's image, so
+// it is drawn here while that image shows an older position}.
 function scBar(P, o) {
   const per = Math.max(Math.floor(o.per) || 1, 1);
   const key = o.key || scKey(o.across), max = Math.ceil(Math.max(o.count - o.shown, 0) / per) * per, all = Math.max(o.all || 0, o.count);
   if (!(o.w > 0 && o.h > 0) || max <= 0) return null;
+  // the position held (moves made before the visual is drawn again add up), and the thumb there
+  const cur = () => Math.floor(clamp(SCROLLED.get(key) || 0, 0, max) / per) * per;
+  const free = Math.max((o.across ? o.w : o.h) - o.len, 1), beyond = Math.max(all - o.shown, 1), first = cur();
+  const thumb = clamp(o.at + (first - o.first) * free / beyond, 0, free);
+  o = Object.assign({}, o, { first });
   const el = h('div', { class: 'scb', tabindex: '0', role: 'scrollbar', 'aria-orientation': o.across ? 'horizontal' : 'vertical',
     'aria-valuemin': '0', 'aria-valuemax': String(max), 'aria-valuenow': String(clamp(o.first, 0, max)), 'aria-label': scLabel(o, all),
     title: scLabel(o, all), style: { left: rd(o.x) + 'px', top: rd(o.y) + 'px', width: rd(o.w) + 'px', height: rd(o.h) + 'px' } });
   const go = n => { if (document.activeElement === el) SC_FOCUS = { key, at: Date.now() }; scSet(key, clamp(n, 0, max)); };
   const page = Math.max(Math.floor(o.shown / per), 1) * per;
-  // the position asked last (keys repeated before the visual is drawn again add up)
-  const cur = () => clamp(SCROLLED.get(key) || 0, 0, max);
   el.onkeydown = e => {
     const back = o.across ? 'ArrowLeft' : 'ArrowUp', forth = o.across ? 'ArrowRight' : 'ArrowDown', at = cur();
     const to = { [back]: at - per, [forth]: at + per, PageUp: at - page, PageDown: at + page, Home: 0, End: max }[e.key];
@@ -4490,12 +4547,12 @@ function scBar(P, o) {
     e.preventDefault(); e.stopPropagation();
     el.focus();
     const r = el.getBoundingClientRect(), k = zoom(), at = (o.across ? e.clientX - r.left : e.clientY - r.top) / k;
-    if (at < o.at) go(cur() - page);
-    else if (at > o.at + o.len) go(cur() + page);
+    if (at < thumb) go(cur() - page);
+    else if (at > thumb + o.len) go(cur() + page);
     else {
       // the thumb follows the pointer: an item per (free track / items beyond the view) px
-      const per = Math.max((Math.max((o.across ? o.w : o.h) - o.len, 1) / max) * k, 1e-3);
-      SC_DRAG = { key, across: !!o.across, from: o.across ? e.clientX : e.clientY, first: o.first, per, max };
+      const per = Math.max((free / beyond) * k, 1e-3);
+      SC_DRAG = { key, across: !!o.across, from: o.across ? e.clientX : e.clientY, first: cur(), per, max };
     }
   };
   // the click itself sends nothing, and is not a click on the visual
@@ -4503,10 +4560,14 @@ function scBar(P, o) {
   el.onclick = e => e.stopPropagation();
   el.scKey = key;
   el.scBorn = Date.now();
+  if (o.image && Math.abs(thumb - o.at) >= 0.5) {
+    el.style.background = '#000000';
+    el.append(h('div', { class: 'sct', style: o.across ? { left: rd(thumb) + 'px', top: 0, width: rd(o.len) + 'px', height: '100%' } : { left: 0, top: rd(thumb) + 'px', width: '100%', height: rd(o.len) + 'px' } }));
+  }
   P.tl.append(el);
   // the wheel over the visual (its plane)
   const bars = P.el.scBars || (P.el.scBars = []);
-  bars.push({ key, across: !!o.across, first: o.first, max, per, step: Math.max(o.step || 1, 1e-3), area: o.area || null });
+  bars.push({ key, across: !!o.across, cur, max, per, step: Math.max(o.step || 1, 1e-3), area: o.area || null });
   if (!P.el.onwheel) P.el.onwheel = scWheel;
   return el;
 }
@@ -4525,12 +4586,12 @@ function scWheel(e) {
   // lines and pages count as items; pixels as the item's length on screen
   const items = e.deltaMode === 1 ? d : e.deltaMode === 2 ? d * 5 : d / (b.step * k);
   const acc = (SC_WHEEL.get(b.key) || 0) + items, by = Math.trunc(acc);
-  const to = clamp(b.first + by * (b.per || 1), 0, b.max);
+  const from = b.cur(), to = clamp(from + by * (b.per || 1), 0, b.max);
   // at its end the visual lets the page scroll
-  if (to === b.first && by !== 0) { SC_WHEEL.delete(b.key); return; }
+  if (to === from && by !== 0) { SC_WHEEL.delete(b.key); return; }
   e.preventDefault(); e.stopPropagation();
   SC_WHEEL.set(b.key, acc - by);
-  if (by !== 0) { b.first = to; scSet(b.key, to); }
+  if (by !== 0) scSet(b.key, to);
 }
 window.addEventListener('pointermove', e => {
   if (!SC_DRAG) return;
@@ -5855,7 +5916,7 @@ function ownDrawing(v, pk) {
       const num0 = k => Math.max(Math.round(num(m[k], 0)), 0);
       IXB = { pk, name: str(m.visual) };
       scBar(P, { across: m.across === true, x: r[0], y: r[1], w: r[2], h: r[3], at: num(m.thumb_at, 0), len: num(m.thumb_len, 0), first: num0('first'),
-        shown: num0('shown'), count: num0('count'), all: num0('all'), step: num(m.step, 1), unit: str(m.unit), key: pk + '/' + str(m.key),
+        shown: num0('shown'), count: num0('count'), all: num0('all'), step: num(m.step, 1), unit: str(m.unit), image: true, key: pk + '/' + str(m.key),
         name: clip(str(obj(snapVisual(pk, str(m.visual))).title) || str(m.visual), 80),
         area: [r[0] + num(m.area_x, 0), r[1] + num(m.area_y, 0), num(m.area_w, 0), num(m.area_h, 0)] });
       continue;

@@ -1,5 +1,5 @@
 {
- "source": "Power BI Desktop 2.160.1233.0 (Store, French UI), 2026-12-14: what Desktop drew for a synthetic report written by `cargo xtask oracle-gen fluent2` whose report.json names the base theme Fluent2-CY26SU11 without its file, read from the page DOM (tools/render-oracle capture.mjs, frames.mjs, geometry.mjs); sizes in page pixels, colours as drawn in sRGB. Our own measurements; no Desktop or theme file is kept.",
+ "source": "Power BI Desktop 2.160.1233.0 (Store, French UI), 2026-12-14: what Desktop drew for a synthetic report written by `cargo xtask oracle-gen fluent2` whose report.json names the base theme Fluent2-CY26SU11 without its file, read from the page DOM (oracles/render-oracle capture.mjs, frames.mjs, geometry.mjs); sizes in page pixels, colours as drawn in sRGB. Our own measurements; no Desktop or theme file is kept.",
  "page_background": "#F7F7F7",
  "frame": {"background": "#FFFFFF", "border": "#E6E6E6", "radius_px": 8, "padding_px": {"top": 14, "bottom": 16, "left": 16, "right": 16}},
  "title": {"size_px": 20, "color": "#242424"},

@@ -278,7 +278,7 @@ the list above. Rows the lots closed since are marked D with their milestone (st
 | Model UI | DAX query view as a view | P | M | M | tabs, the formula bar's editor, update the model from `DEFINE MEASURE` |
 | Accessibility | App keyboard and screen readers | P | M | M | AccessKit nodes from the hit map for visuals |
 | Accessibility | High contrast | M | L | M | a high-contrast token set and report rendering |
-| Localisation | App UI languages | P | L | M per language | the i18n table holds EN and FR |
+| Localisation | App UI languages | P | L | M per language | one catalogue file per language ([translating.md](translating.md)), EN and FR complete |
 | Tools | External tools (XMLA) | M | L | XL | not planned; CLI and MCP instead |
 | Viewer: Visuals | Ribbon chart | P | L | S | render and app done 2026-11-20 (Ribbons card, totals, selection); page.html stacks columns |
 | Viewer: Visuals | Matrix expand and collapse | D (app) | H | M | lot 5 done 2026-11-06 (M11.19); render and page.html P |
@@ -333,7 +333,7 @@ it no longer matches the checklist.
 | **Viewer: Web viewer (`bicraft-cli view`, page.html)** | **30 of 56 (54%)** done, weighted 68% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
 | **Viewer: BIcraft app (egui, desktop and browser)** | **47 of 56 (84%)** done, weighted 93% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
 | **Desktop UI controls covered** | **65%** of 1488 in-scope controls (640 done, 664 partial, 184 missing; 183 groups, 1615 controls read, 127 out of scope) | **measured**: `cargo xtask parity` over the inventory of [parity-checklist.md](parity-checklist.md) (controls counted in Desktop as a black box; each group's status a judgement) |
-| Engine commands | **357** | **measured**: `cargo xtask parity` counts the `COMMANDS` table of `crates/engine/src/commands.rs` |
+| Engine commands | **358** | **measured**: `cargo xtask parity` counts the `COMMANDS` table of `crates/engine/src/commands.rs` |
 <!-- /HEADLINE -->
 
 | Number | Value | Kind |

@@ -46,6 +46,7 @@ use std::time::Instant;
 
 use bicraft_data::m::Chunked;
 use bicraft_data::{CellValue, Chunk, Values};
+use bicraft_locale::collation::TextOrder;
 use bicraft_model::{DataType, SemanticModel, Table};
 use bicraft_report::Visual;
 use serde_json::{Value, json};
@@ -417,7 +418,7 @@ fn run(
                 t.name
             ))));
         }
-        Ok(Chunked::Whole(data)) => Chunk::from(data),
+        Ok(Chunked::Whole(data)) => data,
         Err(e) => {
             let m = miss_of(t, &e, cap, root);
             return Err(match &e {
@@ -811,7 +812,8 @@ fn text_condition(
     cond: &Cond,
 ) -> Option<Pushed> {
     use super::general::{CCond, V};
-    let cc = CCond::compile(cond, &|_| Some(0), &|_| None)?;
+    let lang = TextOrder::for_culture(model.culture.as_deref());
+    let cc = CCond::compile(cond, &|_| Some(0), &|_| None, lang)?;
     let blank = cc.holds(&[V::Blank]);
     let values = texts(s, model, t, source)?;
     let culture = model.culture.as_deref().unwrap_or("en-US");
@@ -1017,6 +1019,7 @@ pub(super) fn isolated(st: &State) -> State {
         },
         activity: Arc::clone(&st.activity),
         user: st.user.clone(),
+        custom_data: st.custom_data.clone(),
         memory: mem,
         dq_model: st.dq_model.clone(),
         ..State::default()

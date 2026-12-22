@@ -1,7 +1,7 @@
 # Default tooltips of data points: what Desktop shows
 
 Sources: black-box observations of Power BI Desktop 2.160.1233.0 (Store edition, French UI, French
-Windows) on 2026-12-10, through `tools/render-oracle/capture.ps1`'s DevTools port: the pointer
+Windows) on 2026-12-10, through `oracles/render-oracle/capture.ps1`'s DevTools port: the pointer
 moved over data points of reports BIcraft wrote from its own invented data (the French energy
 template's "Coûts et carbone" page and a synthetic report of one line chart and one column chart
 without a theme), then a screenshot and the tooltip's drawn box and text nodes (size, colour,

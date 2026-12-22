@@ -199,41 +199,7 @@ fn database_xml(d: &DatabaseXml<'_>) -> String {
 
 /// The LCID of a culture name for the database language; 1033 when unknown.
 fn language_of(culture: Option<&str>) -> u32 {
-    const KNOWN: &[(&str, u32)] = &[
-        ("en-US", 1033),
-        ("en-GB", 2057),
-        ("fr-FR", 1036),
-        ("fr-CA", 3084),
-        ("fr-BE", 2060),
-        ("fr-CH", 4108),
-        ("de-DE", 1031),
-        ("de-CH", 2055),
-        ("de-AT", 3079),
-        ("es-ES", 3082),
-        ("es-MX", 2058),
-        ("it-IT", 1040),
-        ("pt-BR", 1046),
-        ("pt-PT", 2070),
-        ("nl-NL", 1043),
-        ("nl-BE", 2067),
-        ("ja-JP", 1041),
-        ("zh-CN", 2052),
-        ("ko-KR", 1042),
-        ("sv-SE", 1053),
-        ("da-DK", 1030),
-        ("nb-NO", 1044),
-        ("fi-FI", 1035),
-        ("pl-PL", 1045),
-        ("ru-RU", 1049),
-        ("tr-TR", 1055),
-    ];
-    let Some(c) = culture else {
-        return DEFAULT_LANGUAGE;
-    };
-    KNOWN
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(c))
-        .map_or(DEFAULT_LANGUAGE, |(_, l)| *l)
+    culture.and_then(bicraft_locale::lcid).unwrap_or(DEFAULT_LANGUAGE)
 }
 
 /// A seed from the model's name and the clock: the same inputs give the same IDs.

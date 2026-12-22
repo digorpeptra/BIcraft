@@ -99,7 +99,7 @@ fn client_config(cert: Option<&str>) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(leaf("ca.pem")).unwrap();
     let builder =
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(roots);
@@ -374,7 +374,7 @@ impl rustls::client::danger::ServerCertVerifier for AnyServerCert {
 
 /// A TLS connection whose handshake is done, and the leaf certificate the server presented.
 fn connect_any(addr: SocketAddr) -> (rustls::StreamOwned<rustls::ClientConnection, TcpStream>, Vec<u8>) {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -715,16 +715,17 @@ fn client_certificates_are_checked_by_ocsp() {
     let request_to = |addr: SocketAddr, (der, key): &(Vec<u8>, Key)| {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(leaf("ca.pem")).unwrap();
-        let config =
-            rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_client_auth_cert(
-                    vec![CertificateDer::from(der.clone())],
-                    PrivateKeyDer::Pkcs8(key.pkcs8.clone().into()),
-                )
-                .unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![CertificateDer::from(der.clone())],
+            PrivateKeyDer::Pkcs8(key.pkcs8.clone().into()),
+        )
+        .unwrap();
         let tcp = TcpStream::connect(addr).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         let conn =

@@ -19,9 +19,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bicraft_dax::ast::Expr;
+use bicraft_locale::collation::TextOrder;
 
 use super::super::Fail;
 use super::super::store::ColData;
+use super::ranks::first_texts;
 use super::storage::{Quick, VecPlan};
 use super::tables::{pairs, sort_cmp};
 use super::{Bind, ColId, Combos, Engine, Env, FCtx, MeasureDef, Scope, TCol, Tab, V, arg, num};
@@ -743,17 +745,23 @@ impl Engine<'_, '_> {
                 let kept_at = |p: usize| kept.get(p).map_or(usize::MAX, |ci| *ci as usize);
                 // the first key once for every kept group: its `take`-th value bounds the
                 // candidates
+                let mut texts = None;
                 let key = match first {
                     Some((KeyAt::Item(ii), _)) => TopKey::read(len, |p| item(ii, kept_at(p))),
-                    Some((KeyAt::Group(gi), _)) => {
+                    Some((KeyAt::Group(gi), desc)) => {
                         let vals: Vec<V> = (0..len).map(|p| group_value(gi, kept_at(p))).collect();
-                        TopKey::read(len, |p| vals.get(p).unwrap_or(&V::Blank))
+                        let at = |p: usize| vals.get(p).unwrap_or(&V::Blank);
+                        let key = TopKey::read(len, at);
+                        if key.is_none() {
+                            texts = first_texts(self.lang, len, take, desc, at);
+                        }
+                        key
                     }
                     None => None,
                 };
                 let at: Vec<usize> = match (&key, first) {
                     (Some(k), Some((_, desc))) => k.candidates(take, desc),
-                    _ => (0..len).collect(),
+                    _ => texts.unwrap_or_else(|| (0..len).collect()),
                 };
                 let cands: Vec<u32> = at.iter().filter_map(|p| kept.get(*p).copied()).collect();
                 let k0 = key.map(|k| k.at(&at));
@@ -801,6 +809,7 @@ impl Engine<'_, '_> {
             );
         }
         let blank = V::Blank;
+        let lang = self.lang;
         let cmp = |a: usize, b: usize| -> Ordering {
             for (k, (_, desc)) in keys.iter().enumerate() {
                 let o = match (&k0, k) {
@@ -808,7 +817,7 @@ impl Engine<'_, '_> {
                     _ => {
                         let x = mini.get(a).and_then(|r| r.get(k)).unwrap_or(&blank);
                         let y = mini.get(b).and_then(|r| r.get(k)).unwrap_or(&blank);
-                        sort_cmp(x, y)
+                        sort_cmp(lang, x, y)
                     }
                 };
                 let o = if *desc { o.reverse() } else { o };
@@ -1161,6 +1170,7 @@ impl TopSel {
         let order = Rc::new(KeyOrder {
             cols: pick.keys.iter().map(|(at, d)| (key_col(*at, ng), *d)).collect(),
             exact: pick.exact,
+            lang: eng.lang,
         });
         let nk = pick.keys.len();
         let heap_bytes = take.saturating_mul(super::mem::row_bytes(nk).saturating_add(16));
@@ -1322,10 +1332,10 @@ fn key_col(at: KeyAt, groups: usize) -> usize {
 
 /// The order of the first `TOPN` key (ascending): DAX's sort order, Currency values compared
 /// exactly (as [`TopKey`] compares them).
-fn first_key_cmp(a: &V, b: &V) -> Ordering {
+fn first_key_cmp(lang: TextOrder, a: &V, b: &V) -> Ordering {
     match (a, b) {
         (V::Cur(x), V::Cur(y)) => x.cmp(y),
-        _ => sort_cmp(a, b),
+        _ => sort_cmp(lang, a, b),
     }
 }
 
@@ -1337,14 +1347,15 @@ struct KeyOrder {
     /// (column of the row, descending) per key.
     cols: Vec<(usize, bool)>,
     exact: bool,
+    lang: TextOrder,
 }
 
 impl KeyOrder {
     fn at(&self, k: usize, x: &V, y: &V) -> Ordering {
         let o = if k == 0 {
-            first_key_cmp(x, y)
+            first_key_cmp(self.lang, x, y)
         } else {
-            sort_cmp(x, y)
+            sort_cmp(self.lang, x, y)
         };
         if self.cols.get(k).is_some_and(|c| c.1) {
             o.reverse()

@@ -67,7 +67,7 @@ pub const STANDARD_OPS: [Op; 8] = [
 /// `square` and `cube` are `power` with 2 and 3 ([`op_act`]).
 pub const SCIENTIFIC_OPS: [Op; 9] = [
     ("abs", "Absolute value", "Valeur absolue"),
-    ("square", "Square", "Carré"),
+    ("square", "Square", "Carré##power of 2"),
     ("cube", "Cube", "Cube"),
     ("power", "Power…", "Puissance…"),
     ("square_root", "Square root", "Racine carrée"),

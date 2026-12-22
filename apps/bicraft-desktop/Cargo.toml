@@ -27,6 +27,7 @@ harness = false
 bicraft-env.workspace = true
 # The UI control channel: the token, its comparison and the token file (`--control`, src/control.rs).
 bicraft-http.workspace = true
+bicraft-render.workspace = true
 bicraft-ui.workspace = true
 serde_json.workspace = true
 # The window: egui/eframe with the wgpu backend, the versions DeckCraft uses (MIT OR Apache-2.0).
@@ -43,7 +44,7 @@ bicraft-engine.workspace = true
 # `clock`: the machine's time zone for M's local clock (jiff's system time zone; docs/formats/data-sources.md)
 bicraft-locale = { workspace = true, features = ["clock"] }
 # Remote mode: a blocking HTTPS client (rustls with the bundled Mozilla roots), as crates/auth.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 # Native file dialogs (MIT; on Linux through the XDG desktop portal).
 rfd = "0.18"
 # The Paste button reads the OS clipboard (MIT OR Apache-2.0; already egui-winit's clipboard).
@@ -60,7 +61,6 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 
 [dev-dependencies]
 egui_kittest = "0.38"
-bicraft-render.workspace = true
 bicraft-mcp.workspace = true
 bicraft-auth.workspace = true
 # Builds the screenshot tests' own tiny `.pbiviz` package (pbiviz_shots.rs); the open speed

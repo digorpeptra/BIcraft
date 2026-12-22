@@ -211,6 +211,5 @@ pub fn page_label(app: &App) -> String {
         .nth(active)
         .map(|(_, label, _)| label)
         .unwrap_or_default();
-    l.t("Report page: {}", "Page du rapport : {}")
-        .replace("{}", &shown)
+    crate::tr!(l, "Report page: {name}", "Page du rapport : {name}", name = shown)
 }

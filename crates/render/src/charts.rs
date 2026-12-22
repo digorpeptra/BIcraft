@@ -2210,11 +2210,6 @@ fn merge_axes(f: &Fmt, l: (f64, f64), r: (f64, f64)) -> bool {
     union.is_finite() && union > 0.0 && overlap >= union * 0.1
 }
 
-/// Most categories a line or area chart lays out at once over a categorical axis: those in
-/// view, the rest reached by its scroll bar (#35). Over a continuous axis it lays out every
-/// category it reads.
-const LINE_CATEGORIES: usize = 400;
-
 /// A line, area or combo chart's categories × series. It reads up to
 /// [`MAX_SCROLLED_CATEGORIES`] categories, which it scrolls over a categorical axis and lays out
 /// whole over a continuous one; a window of points reduced over a continuous axis
@@ -2532,7 +2527,7 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
         })
     };
     let mut ticks: Vec<(f32, String)> = Vec::new();
-    let minw = if col_s.is_empty() { 0.0 } else { axes::min_cat(f) };
+    let minw = axes::min_cat(f);
     // two passes: tick labels' width → plot width → category labels → plot height → ticks
     let mut bb = b.h - lb - x_th - 22.5;
     let mut tk_l = left_ticks(bb - t0 - reserve);
@@ -2561,17 +2556,20 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
             } else if ta.is_some() {
                 // a continuous date axis keeps 13 px on the right (Desktop 2.158)
                 13.0
-            } else if col_s.is_empty() {
+            } else if col_s.is_empty() && !bands.scrolls() {
+                // a line that scrolls its categories keeps a column chart's plot: Desktop
+                // 2.161.851.0 drew both 236 px wide in 300 px charts
                 px * 0.6
             } else {
                 0.0
             } - if end_left { 0.0 } else { end_w };
-        // the categories from the reader's first one (#35); lines and areas fit theirs up to
-        // `LINE_CATEGORIES`
+        // the categories from the reader's first one (#35); lines and areas scroll past the
+        // least category width as columns do (Power BI Desktop 2.161.851.0: a 300 px line chart
+        // of 100 to 1,000 text categories showed 10 or 11 and a scroll bar, docs/render.md
+        // "Categories past the plot's width")
         bands = match &ta {
             Some(_) if cont => Bands::new(n, 1.0, ip, 0.0),
             Some(ta) => Bands::time(ta, r - l, ip),
-            None if col_s.is_empty() => Bands::at_most(n, r - l, ip, LINE_CATEGORIES, fluent2_bars(ctx)),
             None => Bands::laid(n, r - l, ip, minw, fluent2_bars(ctx)),
         }
         .scroll_to(ctx.scrolled_to());
@@ -3694,7 +3692,7 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                 legs.push(p.3.clone());
             }
         }
-        legs.sort_by(|a, b| crate::data::cmp_col(li.and_then(|l| cols.get(l)), a, b));
+        legs.sort_by(|a, b| crate::data::cmp_col(ctx.order, li.and_then(|l| cols.get(l)), a, b));
         legs.truncate(12);
     }
     let leg_at: std::collections::HashMap<String, usize> =

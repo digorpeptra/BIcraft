@@ -51,7 +51,9 @@ auth:
   # Controller-wide grants (SUBJECT=WORKSPACES); each workspace adds its own `spec.grants`.
   grants: []
   # Controller-wide reader grants (read-only commands and downloads, docs/auth.md "Roles"); each
-  # workspace adds its own `spec.readers`.
+  # workspace adds its own `spec.readers`. `SUBJECT=WORKSPACES:ROLES` holds readers to the model's
+  # roles ("group:west=sales:West,North%20West", docs/auth.md "Model roles"): the gateway hands them
+  # to the workspace pods, and refuses those readers while a pod's image is too old to apply them.
   readerGrants: []
   apiTokens:
     existingSecret: ""

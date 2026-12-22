@@ -2889,7 +2889,8 @@ fn an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows() {
     let _deadline = SlowMachine::lift_deadline();
     // 60,000 groups sorted by their sum of K, beside a measure only the general evaluator
     // computes (its filter replaces the group's K): refused before; descending, the largest K
-    // first; ascending, every K has a sum, so the rows are counted
+    // first; ascending, every K has a sum, so the rows are counted. Both measures computed over
+    // every cell at once (`preview_eval_cells.rs`), the whole result is held and counted
     let mut s = shop();
     add_scrambled(&mut s, "Huge", 60_000);
     add_measure(&mut s, "Huge", "SumK", "SUM(Huge[K])");
@@ -2903,7 +2904,12 @@ fn an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows() {
             {"role": "Values", "field": "[OfK1]"},
         ]),
     );
-    for (dir, total) in [("desc", None), ("asc", Some(60_000))] {
+    for (dir, cells, total) in [
+        ("desc", false, None),
+        ("asc", false, Some(60_000)),
+        ("desc", true, Some(60_000)),
+    ] {
+        crate::preview::set_cells_off(!cells);
         run(
             &mut s,
             "visual.set_sort",
@@ -2934,6 +2940,7 @@ fn an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows() {
             .collect();
         assert!(read_csv(&out)[1..] == want[..], "{dir}: the first rows differ");
     }
+    crate::preview::set_cells_off(false);
 }
 
 #[test]
@@ -3007,12 +3014,15 @@ fn an_export_stops_evaluating_its_groups_at_its_time_budget() {
         json!([{"role": "Values", "field": "Huge[K]"}, {"role": "Values", "field": "[OfK1]"}]),
     );
     let out = tmp("stopped.csv");
+    // group by group: computed over every cell at once, the measure needs no such budget
+    crate::preview::set_cells_off(true);
     crate::preview::set_export_caps(None, Some(std::time::Duration::ZERO));
     let r = s.execute(
         "visual.export_data",
         &json!({"visual": v, "out": out.display().to_string()}),
     );
     crate::preview::set_export_caps(None, None);
+    crate::preview::set_cells_off(false);
     let r = r.unwrap_or_else(|e| panic!("{e}"));
     let rows = r["rows"].as_u64().unwrap();
     assert!((1..30_000).contains(&rows), "{r}");

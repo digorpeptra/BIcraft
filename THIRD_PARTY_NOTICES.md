@@ -341,7 +341,8 @@ translated to safe Rust and adapted (guards against non-finite input, bounded lo
 ## Rust crates used by the renderer
 
 `bicraft-render` uses tiny-skia (BSD-3-Clause), skrifa and read-fonts (MIT OR Apache-2.0),
-harfrust (MIT; a Rust port of HarfBuzz, copyright the HarfBuzz developers), resvg/usvg
+harfrust (MIT; a Rust port of HarfBuzz, copyright the HarfBuzz developers), subsetter (MIT OR
+Apache-2.0, the fonts a server sends the browser app), resvg/usvg
 (Apache-2.0 OR MIT), zune-jpeg (MIT OR Apache-2.0 OR Zlib), gif (MIT OR Apache-2.0) and
 image-webp (MIT OR Apache-2.0), all pure Rust, through Cargo.
 
@@ -385,7 +386,7 @@ translated rule files are not included. See `docs/formats/bpa.md`.
 | License | Unicode License v3. Copyright © 1991-2025 Unicode, Inc. |
 | Used in | `crates/locale` (`bicraft-locale`): a subset (names, separators, percent pattern, compact display units, first day of the week) generated into `src/data.rs` |
 
-Only the needed subset is kept, as generated Rust data (`tools/locale-oracle/gen_data.mjs`); the
+Only the needed subset is kept, as generated Rust data (`oracles/locale-oracle/gen_data.mjs`); the
 license text is in `crates/locale/LICENSE-UNICODE` and the provenance in
 `crates/locale/SOURCE.txt`. See `docs/formats/locales.md`.
 
@@ -427,20 +428,27 @@ and a comment naming the icon and its licence. The French search words in
 ## HTTPS client of the Databricks, Web and OData connectors, TLS of the SQL Server, PostgreSQL and MySQL connectors
 
 `crates/databricks`, `crates/webdata`, `crates/sqlserver`, `crates/postgres` and `crates/mysql` (which use
-`rustls`, `ring` and `webpki-roots` directly for TDS, PostgreSQL and MySQL encryption; `crates/postgres`
-also uses `ring` for SCRAM-SHA-256, `base64` and `md5` (MIT OR Apache-2.0) for its sign-in exchanges,
-`crates/mysql` `ring` for the SHA-1 and SHA-256 of its sign-in exchanges; `crates/exasol` `rustls`, `ring` and
-`webpki-roots` for its TLS and WebSocket key, `base64` and `num-bigint` (MIT OR Apache-2.0) for its RSA password
-encryption; `crates/oracle` `rustls` and `ring` for its TLS and sign-in hashes, `aes`, `cipher`, `inout` and `md5`
-(MIT OR Apache-2.0) for O5LOGON's AES and 11g session key), and so the `bicraft-cli` binary, link these crates from
-crates.io, under their own permissive licences (no source was copied); `crates/webdata` also
-reads OData `$metadata` with `roxmltree` (MIT OR Apache-2.0), already linked for SVG:
+`rustls`, `aws-lc-rs` and `webpki-roots` directly for TDS, PostgreSQL and MySQL encryption; `crates/postgres`
+also uses `aws-lc-rs` for SCRAM-SHA-256, `base64` and `md5` (MIT OR Apache-2.0) for its sign-in exchanges,
+`crates/mysql` `aws-lc-rs` for the SHA-1 and SHA-256 of its sign-in exchanges; `crates/exasol` `rustls`,
+`aws-lc-rs` and `webpki-roots` for its TLS and WebSocket key, `base64` and `num-bigint` (MIT OR Apache-2.0) for
+its RSA password encryption; `crates/oracle` `rustls` and `aws-lc-rs` for its TLS and sign-in hashes, `aes`,
+`cipher`, `inout` and `md5` (MIT OR Apache-2.0) for O5LOGON's AES and 11g session key), and so the
+`bicraft-cli` binary and the desktop app, link these crates from crates.io, under their own permissive
+licences (no source was copied); `crates/webdata` also reads OData `$metadata` with `roxmltree` (MIT OR
+Apache-2.0), already linked for SVG.
+
+`aws-lc-rs` is the one cryptography provider of the build: it compiles AWS-LC, the C and assembly library of
+Amazon Web Services (a fork of BoringSSL and OpenSSL, with parts from s2n-bignum, fiat-crypto, mlkem-native,
+mldsa-native and the Jitter Entropy library, whose BSD licence is the one elected), into the programs. Its
+licence file, shipped with them, is `licenses/aws-lc/LICENSE`.
 
 | Crate | Licence |
 |---|---|
 | `ureq`, `ureq-proto`, `rustls-pki-types`, `utf8-zero`, `percent-encoding`, `base64`, `num-bigint`, `num-integer`, `num-traits`, `aes`, `cipher`, `inout` | MIT OR Apache-2.0 |
 | `rustls` | Apache-2.0 OR ISC OR MIT |
-| `ring` | Apache-2.0 AND ISC |
+| `aws-lc-rs` | ISC AND (Apache-2.0 OR ISC) |
+| `aws-lc-sys` (AWS-LC, `licenses/aws-lc/LICENSE`) | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) |
 | `rustls-webpki`, `untrusted` | ISC |
 | `subtle` | BSD-3-Clause |
 | `webpki-roots` (Mozilla's root certificates) | CDLA-Permissive-2.0 |

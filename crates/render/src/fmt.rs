@@ -803,6 +803,7 @@ pub fn fmt_date(s: &str, loc: &Locale) -> Option<String> {
         (0, 0)
     };
     let sep = loc.date_sep;
+    let y = i64::from(y) + loc.culture.year_offset();
     let date = match loc.date_order {
         'm' => format!("{m:02}{sep}{d:02}{sep}{y}"),
         'y' => format!("{y}{sep}{m:02}{sep}{d:02}"),
@@ -1292,6 +1293,11 @@ mod tests {
             Some("31/01/2025 14:05")
         );
         assert_eq!(fmt_date("2025-13-01", &Locale::new("en-US")), None);
+        // a Thai year is of the Buddhist era
+        assert_eq!(
+            fmt_date("2025-01-31", &Locale::new("th-TH")).as_deref(),
+            Some("31/01/2568")
+        );
         assert_eq!(
             fmt_date("2025-01-31", &Locale::new("ja-JP")).as_deref(),
             Some("2025/01/31")

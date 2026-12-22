@@ -3,7 +3,9 @@
 //! visible rows, `ALL` tables: [`super::storage`]) are listed in the order they start, each with
 //! its table and columns, the filters pushed into it, the rows it scanned and returned, its time
 //! and whether a cache answered it; the rest of the time is the evaluator's own work over the
-//! values those requests return.
+//! values those requests return. A chart's whole range over a continuous axis also says whether
+//! its points were chosen from the column store's codes or from the evaluated rows, and why
+//! (`continuous_axis`, G212).
 //!
 //! Role: measure query vertipaq
 //!
@@ -41,6 +43,9 @@ pub(in crate::preview) enum Kind {
     Aggregate(Agg),
     /// Several sums of one table's columns in one pass.
     Sums,
+    /// An iterator over a sum of products, as the sum of one aggregation per term
+    /// (`preview_eval_linear.rs`).
+    Terms,
     /// The existing combinations of columns.
     Group,
     /// The distinct values of a column among the visible rows.
@@ -59,6 +64,7 @@ impl Kind {
         match self {
             Kind::Aggregate(_) => "aggregate",
             Kind::Sums => "sums",
+            Kind::Terms => "terms",
             Kind::Group => "group",
             Kind::Values => "values",
             Kind::Rows => "rows",
@@ -151,6 +157,9 @@ pub(in crate::preview) struct Trace {
     code_labels: HashMap<(ColId, u32), Arc<str>>,
     names: HashMap<ColId, Arc<str>>,
     tables: HashMap<TabId, Arc<str>>,
+    /// How a chart's whole range over a continuous axis chose its points (G212): `None` from
+    /// the column store's codes, else from the evaluated rows, for this reason.
+    continuous_axis: Option<Option<String>>,
 }
 
 impl Default for Trace {
@@ -177,7 +186,14 @@ impl Trace {
             code_labels: HashMap::new(),
             names: HashMap::new(),
             tables: HashMap::new(),
+            continuous_axis: None,
         }
+    }
+
+    /// Records how a chart's whole range over a continuous axis chose its points: from the
+    /// column store's codes (`why` `None`), or from the evaluated rows, `why` not the codes.
+    pub(in crate::preview) fn continuous_axis(&mut self, why: Option<&str>) {
+        self.continuous_axis = Some(why.map(|w| clip(w.to_string()).to_string()));
     }
 
     fn begin(&mut self, r: Request) {
@@ -272,7 +288,7 @@ impl Trace {
             o.insert("answered".into(), json!(r.answered));
             list.push(Value::Object(o));
         }
-        json!({
+        let mut detail = json!({
             "total_ms": ms(total),
             "storage_ms": ms(storage),
             "evaluation_ms": ms(total.saturating_sub(storage)),
@@ -283,7 +299,19 @@ impl Trace {
             "rows_materialized": materialized,
             "requests": list,
             "requests_dropped": self.dropped,
-        })
+        });
+        if let (Some(why), Some(o)) = (&self.continuous_axis, detail.as_object_mut()) {
+            let mut a = Map::new();
+            a.insert(
+                "points_from".into(),
+                json!(if why.is_some() { "rows" } else { "codes" }),
+            );
+            if let Some(w) = why {
+                a.insert("reason".into(), json!(w));
+            }
+            o.insert("continuous_axis".into(), Value::Object(a));
+        }
+        detail
     }
 }
 

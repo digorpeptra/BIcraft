@@ -12,6 +12,9 @@
 //!   `perf.unrendered` names, per page, the visuals whose latest event has no render time yet: the
 //!   app sends the times of the drawing that shows them, after Refresh visuals and after the
 //!   viewer's own evaluations alike.
+//! - `visual.rows` records the whole result it evaluates for the windows past the snapshot's
+//!   rows (`cause: "window"`, no render time expected): its detail says how a chart over a
+//!   continuous axis chose its points (`continuous_axis`, G212).
 //! - `perf.results` returns the events; `perf.export {out}` writes them as JSON.
 //! - Each event carries its query detail (`detail`, as `dax.evaluate {detail: true}` returns it):
 //!   the time in BIcraft's column-store requests and in the rest of the evaluation, and the
@@ -47,6 +50,9 @@ pub(crate) enum Cause {
     Refresh,
     /// The viewer computed it for the page it shows.
     View,
+    /// `visual.rows` evaluated its whole result for the windows the app reads past the
+    /// snapshot's rows (a chart's whole range over a continuous axis among them).
+    Window,
 }
 
 impl Cause {
@@ -54,6 +60,7 @@ impl Cause {
         match self {
             Cause::Refresh => "refresh",
             Cause::View => "view",
+            Cause::Window => "window",
         }
     }
 }
@@ -114,7 +121,8 @@ impl Recorder {
         }
         let mut seen: HashSet<(&str, &str)> = HashSet::new();
         let mut latest: Vec<(&str, &str, bool)> = Vec::new();
-        for e in g.events.iter().rev() {
+        // a window's evaluation is no drawing of the visual's own
+        for e in g.events.iter().rev().filter(|e| e.cause != Cause::Window) {
             if seen.insert((&e.page, &e.visual)) {
                 latest.push((&e.page, &e.visual, e.render_ms.is_none()));
             }
@@ -294,6 +302,7 @@ pub(crate) fn perf_refresh(s: &mut Session, p: &Value) -> Result<Value, String> 
         rows_per_visual: crate::snapshot::SnapshotLimits::default().data_rows_per_visual,
         top_rows: false,
         offset: 0,
+        reduce: false,
         table_rows: preview::STORAGE_TABLE_ROWS,
         fallback_rows: crate::snapshot::SnapshotLimits::default().data_table_rows,
         budget: Duration::MAX,

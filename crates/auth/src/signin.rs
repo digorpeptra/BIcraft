@@ -33,7 +33,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use serde_json::{Map, Value};
 
 use crate::b64;
@@ -261,7 +261,7 @@ fn random(n: usize) -> Result<Vec<u8>, SignInError> {
 
 /// The S256 code challenge of a verifier (RFC 7636 §4.2).
 pub fn code_challenge(verifier: &str) -> String {
-    b64::encode(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref())
+    b64::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, verifier.as_bytes()).as_ref())
 }
 
 /// Percent-encodes `s` for a URL query or a form body (RFC 3986 unreserved characters kept).

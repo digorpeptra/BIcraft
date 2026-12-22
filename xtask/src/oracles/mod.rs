@@ -1,7 +1,7 @@
 //! Generators and comparers of the Windows-only oracles (formerly Python scripts under `tools/`):
 //!
 //! - `oracle-gen synth|parts|slicers|states|grids`: the synthetic reports of the render oracle
-//!   (tools/render-oracle), written as `bicraft-cli run` command files plus the layout JSON that
+//!   (oracles/render-oracle), written as `bicraft-cli run` command files plus the layout JSON that
 //!   `render-compare` reads;
 //! - `dax-corpus`: the DAX oracle corpus (crates/dax/tests/oracle/corpus.json);
 //! - `metadata-edit`: the TMSL edits of the metadata oracle;
@@ -34,6 +34,7 @@ mod interactions_tests;
 mod kpis;
 mod layout_oracle;
 mod metadata_edits;
+mod overflow;
 mod parts;
 mod pyjson;
 mod rendertest;
@@ -65,6 +66,7 @@ usage: cargo xtask oracle-gen <set> ARGS   (tools/render-oracle/README.md)
   synth OUT.pbix CMDS.json LAYOUT.json   one page per visual family (set `synth`)
   grids OUT.pbix CMDS.json LAYOUT.json   tables and matrices (set `grids`)
   charts OUT.pbix CMDS.json LAYOUT.json  bare columns, sparklines, visual-calculation errors
+  overflow OUT.pbix CMDS.json LAYOUT.json lines of 5,000 to 500,000 points, many categories, a wide matrix (G165)
   viscalc OUT.pbix CMDS.json LAYOUT.json visual-calculation resets, axes and hidden fields
   settle OUT.pbip CMDS.json LAYOUT.json  visual-calculation sorts, row limit, lookups; constants
   fluent2 OUT.pbix CMDS.json LAYOUT.json Desktop's new-report base theme named without its file
@@ -92,6 +94,7 @@ pub fn cmd_gen(args: &[String]) -> Result<(), String> {
         ["synth", out, cmds, layout] => synth::run(out, Path::new(cmds), Path::new(layout)),
         ["grids", out, cmds, layout] => grids::run(out, Path::new(cmds), Path::new(layout)),
         ["charts", out, cmds, layout] => charts::run(out, Path::new(cmds), Path::new(layout)),
+        ["overflow", out, cmds, layout] => overflow::run(out, Path::new(cmds), Path::new(layout)),
         ["viscalc", out, cmds, layout] => viscalc::run(out, Path::new(cmds), Path::new(layout)),
         ["settle", out, cmds, layout] => settle::run(out, Path::new(cmds), Path::new(layout)),
         ["fluent2", out, cmds, layout] => fluent2::run(out, Path::new(cmds), Path::new(layout)),

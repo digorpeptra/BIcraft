@@ -141,7 +141,6 @@ pub(crate) fn controller(args: &[String]) -> Result<u8, Failure> {
                  --auth-config; docs/auth.md)",
         )
     })?;
-    no_model_roles(&auth_cfg.acl).map_err(fail)?;
     auth_cfg.acl.grants.extend(admin_grants.iter().cloned());
     let auth = Arc::new(Authenticator::new(auth_cfg).map_err(fail)?);
     let hosts = match host_policy(&o.auth, &env_var, auth.public_url()) {
@@ -229,44 +228,241 @@ pub(crate) fn controller(args: &[String]) -> Result<u8, Failure> {
     Ok(if clean { OK } else { SHUTDOWN_LOST })
 }
 
-/// The gateway tells a workspace's pod a caller's access, not its model roles: a grant naming
-/// some would show its readers every row, so the controller does not start with one.
-fn no_model_roles(acl: &Acl) -> Result<(), String> {
-    if acl.grants.iter().any(|g| !g.model_roles.is_empty()) {
-        return Err(
-            "controller: a reader grant names model roles, which the gateway does not pass on to the \
-             workspaces: their readers would see all the data (docs/auth.md, \"Model roles\")"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
+    const CONFIG: &str = r#"{"image": "i", "namespace": "bi", "defaultClass": "s", "classes": {"s": {"memoryLimitMiB": 448,
+        "cpu": 1, "spillSize": "1Gi", "volumeSize": "1Gi", "maxVolumeSize": "1Gi"}}}"#;
+
+    /// One HTTP request over a socket: the status and the body.
+    fn http(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &str) -> (u16, String) {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        write!(
+            s,
+            "{method} {path} HTTP/1.1\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        let status = out.get(9..12).and_then(|c| c.parse().ok()).unwrap_or(0);
+        (
+            status,
+            out.split_once("\r\n\r\n")
+                .map(|(_, b)| b.to_string())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// A tool call on workspace `sales` with the credentials or identity of `who`.
+    fn tool(addr: SocketAddr, who: &str, name: &str, arguments: &Value) -> (u16, String) {
+        let v = bicraft_mcp::http::HTTP_PROTOCOL_VERSION;
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": name, "arguments": arguments, "_meta": {
+                "io.modelcontextprotocol/protocolVersion": v,
+                "io.modelcontextprotocol/clientCapabilities": {}}}});
+        let headers = format!(
+            "{who}Content-Type: application/json\r\nAccept: application/json\r\nMCP-Protocol-Version: {v}\r\n\
+             Mcp-Method: tools/call\r\nMcp-Name: {name}\r\n"
+        );
+        http(addr, "POST", "/w/sales/mcp", &headers, &body.to_string())
+    }
+
+    /// The total of the model's rows `who` sees.
+    fn total(addr: SocketAddr, who: &str) -> f64 {
+        let query = json!({"query": "EVALUATE ROW(\"v\", [Total])"});
+        let (s, b) = tool(addr, who, "evaluate_dax_query", &query);
+        assert_eq!(s, 200, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        v["result"]["structuredContent"]["results"][0]["rows"][0]["[v]"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{b}"))
+    }
+
+    /// The gateway in front of real workspace servers, each started with the arguments and
+    /// variables the controller gives its pod: a group's readers see their part of the model, as on
+    /// `bicraft-cli serve`; a server that ignores the scope variable (an older image) gets none of
+    /// them, and opens nothing to one that reaches it anyway.
     #[test]
-    fn a_grant_naming_model_roles_stops_the_controller() {
-        let acl = |roles: serde_json::Value| Acl {
-            grants: vec![
-                Grant::parse_json(&serde_json::json!({
-                    "subject": "group:west", "workspaces": ["sales"], "access": "reader", "model_roles": roles
-                }))
-                .unwrap(),
-            ],
+    fn readers_behind_the_gateway_see_their_model_roles() {
+        use bicraft_auth::tokens;
+        use bicraft_controller::{FakeKube, Resource, config, render, spec};
+        let dir = std::env::temp_dir().join(format!("bicraft-ctl-roles-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sales")).unwrap();
+        let cfg = Config::from_json(CONFIG).unwrap();
+        let object = json!({"metadata": {"name": "sales"}, "spec": {"grants": ["token:ed"], "readers": ["token:all"]}});
+        let trusted = ["127.0.0.1/32".to_string()];
+        let pod = |reads_scope: bool| {
+            let w = spec::resolve(&cfg, "sales", "u", 1, &spec::WorkspaceSpec::default()).unwrap();
+            let d = render::deployment(&cfg, &w, 1, &trusted);
+            let c = &d["spec"]["template"]["spec"]["containers"][0];
+            let list: Vec<String> = c["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap().to_string())
+                .collect();
+            let envs = c["env"].clone();
+            let env = move |k: &str| -> Option<String> {
+                let e = envs.as_array()?.iter().find(|e| e["name"] == k)?;
+                (reads_scope || k != "BICRAFT_GATEWAY_SCOPE_HEADER")
+                    .then(|| e["value"].as_str().map(str::to_string))?
+            };
+            let o = super::super::serve_cmd::parse(&list).unwrap();
+            let auth = Authenticator::new(auth_config(&o.auth, &env).unwrap().unwrap()).unwrap();
+            let http = bicraft_mcp::HttpConfig {
+                hosts: host_policy(&o.auth, &env, None),
+                auth: Some(Arc::new(auth)),
+                ..bicraft_mcp::HttpConfig::default()
+            };
+            bicraft_mcp::HttpServer::start("127.0.0.1:0".parse().unwrap(), dir.clone(), http).unwrap()
         };
-        let e = no_model_roles(&acl(serde_json::json!(["West"]))).unwrap_err();
-        assert!(e.contains("model roles") && !e.contains("West"), "{e}");
-        let none = Acl {
-            grants: vec![
-                Grant::parse_json(
-                    &serde_json::json!({"subject": "group:west", "workspaces": ["sales"], "access": "reader"}),
-                )
-                .unwrap(),
-            ],
+        let (new, old) = (pod(true), pod(false));
+        let current = Arc::new(std::sync::Mutex::new(new.addr()));
+
+        let mut auth = bicraft_auth::AuthConfig::default();
+        let mut bearer = std::collections::BTreeMap::new();
+        for (name, group) in [
+            ("ed", "bi"),
+            ("all", "x"),
+            ("w", "west"),
+            ("e", "east"),
+            ("m", "me"),
+            ("t", "t7"),
+        ] {
+            let t = tokens::generate().unwrap();
+            let entry = tokens::entry_json(name, &tokens::hash_token(&t).unwrap(), &[], &[group.to_string()]);
+            auth.add_tokens(tokens::parse(&json!([entry])).unwrap()).unwrap();
+            bearer.insert(name, format!("Host: localhost\r\nAuthorization: Bearer {t}\r\n"));
+        }
+        for g in [
+            "group:west=sales:West",
+            "group:east=*:East",
+            "group:me=sales:Mine",
+        ] {
+            auth.acl
+                .grants
+                .push(Grant::parse_text_as(g, bicraft_auth::Access::Reader).unwrap());
+        }
+        auth.acl.grants.push(
+            Grant::parse_json(
+                &json!({"subject": "group:t7", "workspaces": ["sales"], "access": "reader",
+                                      "model_roles": ["Tenant"], "custom_data": "East"}),
+            )
+            .unwrap(),
+        );
+        let kube = Arc::new(FakeKube::new());
+        kube.create(Resource::Workspace, &object).unwrap();
+        let ctl = Controller::new(cfg.clone(), kube, trusted.to_vec());
+        ctl.reconcile_all(std::time::Instant::now(), 0).unwrap();
+        let at = Arc::clone(&current);
+        let upstream: Upstream = Arc::new(move |_: &str| at.lock().unwrap().to_string());
+        let gw = Gateway::start(
+            "127.0.0.1:0".parse().unwrap(),
+            ctl,
+            GatewayConfig::new(
+                Arc::new(Authenticator::new(auth).unwrap()),
+                Acl::default(),
+                upstream,
+            ),
+        )
+        .unwrap();
+        let a = gw.addr();
+
+        let rows = r##"#table({"Region", "Amount", "Who"}, {{"East", 100, "m"}, {"East", 50, "x"}, {"West", 12, "m"}})"##;
+        let mut steps = vec![
+            ("model.new", json!({"name": "Sales"})),
+            (
+                "table.add",
+                json!({"name": "Sales", "partition": {"source_type": "m", "expression": rows}}),
+            ),
+            (
+                "column.add",
+                json!({"table": "Sales", "name": "Region", "data_type": "string"}),
+            ),
+            (
+                "column.add",
+                json!({"table": "Sales", "name": "Amount", "data_type": "double"}),
+            ),
+            (
+                "column.add",
+                json!({"table": "Sales", "name": "Who", "data_type": "string"}),
+            ),
+            (
+                "measure.add",
+                json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount])"}),
+            ),
+        ];
+        for (role, filter) in [
+            ("West", "[Region] = \"West\""),
+            ("East", "[Region] = \"East\""),
+            ("Mine", "[Who] = USERPRINCIPALNAME()"),
+            ("Tenant", "[Region] = CUSTOMDATA()"),
+        ] {
+            steps.push(("role.add", json!({"name": role})));
+            steps.push((
+                "role.set_filter",
+                json!({"role": role, "table": "Sales", "filter_expression": filter}),
+            ));
+        }
+        steps.push(("file.save_as", json!({"path": "sales.pbip"})));
+        for (command, params) in steps {
+            let run = json!({"command": command, "params": params});
+            let (s, b) = tool(a, &bearer["ed"], "run_command", &run);
+            assert!(s == 200 && b.contains("\"isError\":false"), "{command}: {b}");
+        }
+
+        // `m` is the token's name, as on `bicraft-cli serve`, not the gateway's label for it
+        let seen = |who: &str| total(a, &bearer[who]);
+        let expected = [
+            ("ed", 162.0),
+            ("all", 162.0),
+            ("w", 12.0),
+            ("e", 150.0),
+            ("m", 112.0),
+            ("t", 150.0),
+        ];
+        for (who, sum) in expected {
+            assert_eq!(seen(who), sum, "{who}");
+        }
+        assert_eq!(http(a, "GET", "/w/sales/files/", &bearer["w"], "").0, 403);
+
+        // the pod is an older version's: readers without roles as before, the others not at all
+        *current.lock().unwrap() = old.addr();
+        let query = json!({"query": "EVALUATE ROW(\"v\", [Total])"});
+        for who in ["w", "e", "m", "t"] {
+            let (s, b) = tool(a, &bearer[who], "evaluate_dax_query", &query);
+            assert_eq!(s, 503, "{b}");
+            assert!(b.contains("model roles"), "{b}");
+        }
+        assert_eq!(http(a, "GET", "/w/sales/files/", &bearer["all"], "").0, 200);
+        // the headers the gateway sends for `w`, had the pod changed after it was asked
+        let scope = bicraft_auth::GatewayScope {
+            workspace: "sales".into(),
+            roles: vec!["West".into()],
+            user: "w".into(),
+            custom_data: None,
         };
-        assert!(no_model_roles(&none).is_ok());
+        let sent = format!(
+            "Host: {}\r\n{}: token:w\r\n{}: west\r\n{}: {}\r\n",
+            render::upstream_host(&cfg, "sales"),
+            config::USER_HEADER,
+            config::GROUPS_HEADER,
+            config::SCOPE_HEADER,
+            scope.encode().unwrap(),
+        );
+        assert_eq!(total(new.addr(), &sent), 12.0);
+        assert_eq!(tool(old.addr(), &sent, "evaluate_dax_query", &query).0, 404);
+        assert_eq!(http(old.addr(), "GET", "/w/sales/files/", &sent, "").0, 404);
+        *current.lock().unwrap() = new.addr();
+        assert_eq!(seen("w"), 12.0);
+
+        drop((gw, new, old));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn args(a: &[&str]) -> Vec<String> {

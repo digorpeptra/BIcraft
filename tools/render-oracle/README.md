@@ -2,7 +2,9 @@
 
 Compares `bicraft-cli render` with Power BI Desktop's own rendering, per visual, on synthetic
 reports covering each visual family (and, locally only, on real reports). Method, metrics and
-limits: `docs/render.md`.
+limits: `docs/render.md`. The scripts named here (`capture.ps1` and the `.mjs` files) are in
+`oracles/render-oracle`, where the commands below are run from; the maintainers keep them
+(`docs/interoperability.md`). The floors are in this folder.
 
 ```powershell
 $w = "$env:TEMP\oracle-reports\render"   # any work folder outside the repository
@@ -62,7 +64,7 @@ steps). They only write `bicraft-cli run` command and layout JSON:
   `RUNNINGSUM` and `MOVINGAVERAGE` with relative resets over `ROWS COLUMNS`, `COLLAPSE` and
   `EXPAND` over `ROWS COLUMNS` (page Resets), and two matrices with a hidden row and a hidden
   column grouping field (page Hidden). The engine's verdict for each calculation came from
-  `xtask/interaction-oracle/replay.ps1 -Queries FILE` (a JSON array of query texts) against the
+  `oracles/interaction-oracle/replay.ps1 -Queries FILE` (a JSON array of query texts) against the
   opened report's engine ([dax-oracle.md](../../docs/dax-oracle.md), "Visual calculations").
 - `charts OUT.pbix CMDS.json LAYOUT.json`: column charts without axes at six sizes (page Bare),
   sparklines on a date and a text axis, as lines and columns (Spark), a calculation group over
@@ -105,7 +107,7 @@ steps). They only write `bicraft-cli run` command and layout JSON:
   is off with a subtitle and divider on (Titles), line widths (Widths), tables and matrices with
   visual-level filters and titles (Filters), a slicer selection and a column chart to cross-filter
   from (Cross), a page filter (PageF) and single-select slicers with nothing selected (Single,
-  Radio). Start Desktop with `xtask/interaction-oracle/launch.ps1` (it prints the engine's port and
+  Radio). Start Desktop with `oracles/interaction-oracle/launch.ps1` (it prints the engine's port and
   opens the DevTools port), run the DAX text comparisons with `replay.ps1 -Port ENGINE -Queries
   DIR\queries.json -Out dax.json`, and read each page with `node checks.mjs PORT OUT.json PAGE
   [--click X,Y]... [--ctrl] [--viewport W,H] [--stay]`: per visual, its text nodes, thin lines,
@@ -121,6 +123,18 @@ steps). They only write `bicraft-cli run` command and layout JSON:
   each page's first visual (a column chart), reads again and clicks it again to clear. Read in
   docs/render.md, "Secondary value axis" (combo reports built from the cases of
   `crates/engine/tests/desktop/combo_secondary_g196.json`).
+
+- `overflow OUT.pbix CMDS.json LAYOUT.json`: visuals whose content overflows (G165): lines over a
+  number and a date axis of 5,000, 50,000 and 500,000 points with a spike and a dip, one and three
+  value fields (Num, Date), three legend series and columns over a number axis (Legend), column
+  charts of 10 to 200 text categories (Few), line and column charts of 100 to 5,000 (Cats), a
+  matrix of 60 column groups (Wide) and a table of 300 rows (Rows); in one `bicraft-cli run`.
+  Start Desktop with `oracles/interaction-oracle/launch.ps1`, then `node overflow.mjs PORT OUT.json
+  PAGE [--drag I,TO] [--wheel I,DELTA,TIMES] [--keep-page] [--dump]` writes, per visual, its
+  paths' point counts, first, last, lowest and highest points (all of them with `--dump`), the x
+  axis' ticks, its rects, texts, scroll bars and grid cells, after dragging visual I's category
+  scroll bar to TO (0 to 1) or turning the wheel over it. Read in docs/render.md, "What Desktop
+  drew of overflowing visuals".
 
 They write the same JSON as the Python scripts they replace (LF line ends), so the local sets
 below still match. All image and text comparison is Rust too.

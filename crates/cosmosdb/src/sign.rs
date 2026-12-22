@@ -24,8 +24,8 @@ pub fn string_to_sign(verb: &str, resource_type: &str, resource_link: &str, date
 
 /// `Base64(HMAC-SHA256(key, string_to_sign))`.
 pub fn signature(key: &[u8], string_to_sign: &str) -> String {
-    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
-    let tag = ring::hmac::sign(&k, string_to_sign.as_bytes());
+    let k = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key);
+    let tag = aws_lc_rs::hmac::sign(&k, string_to_sign.as_bytes());
     base64::engine::general_purpose::STANDARD.encode(tag.as_ref())
 }
 

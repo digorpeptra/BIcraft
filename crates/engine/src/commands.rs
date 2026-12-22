@@ -365,6 +365,45 @@ pub static COMMANDS: &[Command] = &[
         form: &[P::req("path", K::Path)],
     },
     Command {
+        id: "file.merge",
+        label: "Merge two versions of a project file by object (a .tmdl file, model.bim, PBIR JSON), as git's merge driver",
+        params: "{base, ours, theirs: string (the common ancestor and the two versions), path?: string (the \
+                 file's real name, which picks the format; default `ours`), out?: string (write the merge \
+                 there; without it the answer carries `text`), report?: string (write the conflicts there as \
+                 JSON)}: a three-way merge by object of a .tmdl file, a .bim (model.bim) or a PBIR \
+                 report.json, pages.json, page.json, visual.json or bookmark file; any other file is refused. \
+                 Objects are matched by kind and name, then by lineageTag (a rename on one side follows the \
+                 object); a property changed on one side takes that side's value, changed on both to different \
+                 values is a conflict that keeps ours' value (in a .tmdl file an expression or a description \
+                 gets git's conflict markers around that object's own lines); added on one side is kept; \
+                 deleted on one side and unchanged on the other is deleted, changed on the other is a conflict; \
+                 order changes alone are not changes, and ours' order and text are kept for everything theirs \
+                 did not change. Returns {kind: tmdl|tmsl|pbir, clean, conflicts: [{path, property, base, ours, \
+                 theirs}], out?, report?, text?} (docs/diff.md, \"Merging branches\"). Also `bicraft-cli merge` \
+                 and `bicraft-cli merge-driver %O %A %B %P`",
+        run: |s, p| crate::merge::file_merge(s, p),
+        server: ServerPolicy::paths(&[
+            PathParam::one("base"),
+            PathParam::one("ours"),
+            PathParam::one("theirs"),
+            PathParam::one("out"),
+            PathParam::one("report"),
+        ])
+        .read_only_unless(&["out", "report"]),
+        replay: Replay::Skip,
+        place: Place::palette("Merge two versions of a file", "compare"),
+        shortcut: None,
+        enabled: &[],
+        form: &[
+            P::req("base", K::Path),
+            P::req("ours", K::Path),
+            P::req("theirs", K::Path),
+            P::opt("path", K::Text),
+            P::opt("out", K::Path),
+            P::opt("report", K::Path),
+        ],
+    },
+    Command {
         id: "objects.import",
         label: "Copy measures, tables, columns, calculation groups, functions, M queries, roles, pages, visuals, bookmarks or the theme from another file into the open one",
         params: "{source: string (a .pbix/.pbit/.pbip/model.bim or project folder, opened read-only in a \
@@ -1139,14 +1178,22 @@ pub static COMMANDS: &[Command] = &[
                  Table.Sort, before the row limit), explain? (default false; true: the answer's \
                  errors: [{column, count, context}] lists the rows' error values, and an M error of \
                  the query answers error: {message, context} instead of failing; context says where \
-                 it starts, docs/mcp.md \"M error context\")}: evaluated by bicraft's M evaluator as \
+                 it starts, docs/mcp.md \"M error context\"), refresh? (default false; true: the \
+                 query steps' tables kept by earlier previews are dropped first, as Home › Refresh \
+                 preview does)}: evaluated by bicraft's M evaluator as \
                  Table.FirstN(query, limit + 1), with the model's other queries and parameters and its \
-                 culture; nothing is loaded or changed. Naming allow_connectors opens network connections \
+                 culture; nothing is loaded or changed. A step whose table an earlier preview of this \
+                 session evaluated whole is read from that table when its text, the steps it reads, the \
+                 other queries and the settings are the same and the files read are unchanged on disk \
+                 (docs/formats/data-sources.md \"Step tables kept between previews\"); the call's \
+                 cancel flag (a newer preview) stops it: \"cancelled by the client\", no rows. Naming allow_connectors opens network connections \
                  (refused to readers, and in server mode unless the server allows network access). Returns \
                  {name, source: query|table|expression, columns: [{name, data_type, date_kind? (date|\
                  datetime|time|datetimezone|duration: the M type the load kept; a duration \
                  column stays data_type double and filters as #duration)}], rows: [[values]], \
-                 row_count, truncated, scalar, sort, connectors, elapsed_ms}",
+                 row_count, truncated, scalar, sort, connectors, kept_steps: [the query's steps read \
+                 from kept tables], evaluated_steps: [the steps evaluated, in full or for their first \
+                 rows], elapsed_ms}",
         run: |s, p| crate::query_preview::query_preview(s, p),
         // the connector checks the server's network setting itself (`refresh::connectors`)
         server: ServerPolicy::paths(&[PathParam::clearable("data_root")])
@@ -1168,6 +1215,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("scalar", K::Bool),
             P::opt("sort", K::Json),
             P::flag("explain", false),
+            P::flag("refresh", false),
         ],
     },
     Command {
@@ -5269,7 +5317,7 @@ pub static COMMANDS: &[Command] = &[
         id: "view.set_language",
         label: "Set the UI language of generated visual text (auto titles, implicit-measure names, (Blank), Total, slicer All) in the viewer and report.render",
         params: "{ui_language: string (BCP 47 tag, e.g. \"fr-FR\"; phrase tables for en, fr, de, es, it, \
-                 nl, pt, ja; other languages use English)}: returns {ui_language, previous, \
+                 nl, pt, ja, zh (simplified characters); other languages use English)}: returns {ui_language, previous, \
                  strings_language, fallback, supported}; the model and report are not changed",
         run: crate::ui_lang::view_set_language,
         server: ServerPolicy::ALLOWED,
@@ -6945,8 +6993,9 @@ pub static COMMANDS: &[Command] = &[
                  show?, font_size?, color? (#RRGGBB), alignment? (left|center|right), bold?, italic?, \
                  underline?, font_family?} (null removes one property), or null (removes the title \
                  formatting); the properties may also be given flat beside it (with a text, the title \
-                 is shown unless show says). Returns {changed, changes, props}",
-        run: visual_props::visual_set_title,
+                 is shown unless show says). visuals?: [names] titles those visuals of the page too, \
+                 in one step. Returns {changed, changes, props}",
+        run: |s, p| visual_props::on_each_visual(s, p, visual_props::visual_set_title),
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
         // the Build pane's Format visual tab (General › Title) is its place, as in Desktop
@@ -6966,6 +7015,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("italic", K::Bool),
             P::opt("underline", K::Bool),
             P::opt("font_family", K::Text),
+            P::opt("visuals", K::List),
         ],
     },
     Command {
@@ -7383,8 +7433,9 @@ pub static COMMANDS: &[Command] = &[
                  \"12L\"} or a PBIR {expr}/{solid} value. Stateful objects (new card, new slicers, \
                  buttons, navigators, shapes) go to the `default` state entry (selector {id: \
                  \"default\"}), the one Desktop draws; state: \"hover\"|\"press\"|… targets another \
-                 state, \"none\" the entry without selector",
-        run: visual_props::visual_format,
+                 state, \"none\" the entry without selector. visuals?: [names] formats those \
+                 visuals of the page too, in one step (all or none)",
+        run: |s, p| visual_props::on_each_visual(s, p, visual_props::visual_format),
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
         place: Place::ribbon(Tab::Visual, "Format", "Format", "format"),
@@ -7405,6 +7456,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("x_axis", K::Json),
             P::opt("y_axis", K::Json),
             P::opt("objects", K::List),
+            P::opt("visuals", K::List),
         ],
     },
     Command {
@@ -7435,8 +7487,9 @@ pub static COMMANDS: &[Command] = &[
                  auto|none|thousands|millions|billions|trillions, precision? (0-15), font_size? (8-60), \
                  color?, invert?, type?: \"categorical\"|\"continuous\" (x), clear?: true}: x is categoryAxis, y valueAxis, y2 the secondary axis \
                  (combo, line and area charts); null removes one setting, clear removes them all. \
-                 Returns {changed, changes, props}",
-        run: crate::visual_extras::visual_axis,
+                 visuals?: [names] formats those visuals' axis too, in one step. Returns {changed, \
+                 changes, props}",
+        run: |s, p| visual_props::on_each_visual(s, p, crate::visual_extras::visual_axis),
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
         place: Place::palette("Axes", "chart"),
@@ -7466,6 +7519,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("color", K::Color),
             P::opt("invert", K::Bool),
             P::opt("type", K::Enum(&["categorical", "continuous"])),
+            P::opt("visuals", K::List),
             P::opt("label_angle", K::Number),
             P::opt("ticks", K::Json),
         ],
@@ -7526,8 +7580,9 @@ pub static COMMANDS: &[Command] = &[
         id: "visual.tooltip_page",
         label: "Show a report page as a visual's tooltip, or restore / hide the default tooltip",
         params: "{page, visual, tooltip_page: page name or display name | \"default\" | \"none\" | null}: \
-                 warns when the page is not a tooltip page (page.set_type)",
-        run: crate::visual_extras::visual_tooltip_page,
+                 warns when the page is not a tooltip page (page.set_type); visuals?: [names] sets \
+                 it on those visuals of the page too, in one step",
+        run: |s, p| visual_props::on_each_visual(s, p, crate::visual_extras::visual_tooltip_page),
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
         place: Place::palette("Tooltip page", "page"),
@@ -7537,6 +7592,7 @@ pub static COMMANDS: &[Command] = &[
             P::req("page", K::Name(Obj::Page)),
             P::req("visual", K::Name(Obj::Visual)),
             P::req("tooltip_page", K::Name(Obj::Page)),
+            P::opt("visuals", K::List),
         ],
     },
     Command {
@@ -8151,17 +8207,22 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "visual.move",
         label: "Move or resize several visuals in one step (a drag on the canvas)",
-        params: "{page, visuals: [{visual, x?, y?, width?, height?}]}: only the given values change; a \
-                 group's members move and scale with its rectangle, and the groups around a moved \
-                 visual are refitted to their members. A visual and its group cannot both be listed. \
-                 Returns {page, changed, moved: [{visual, position, previous}], warnings}",
+        params: "{page, visuals: [{visual, x?, y?, width?, height?}], within_page? (false)}: only the \
+                 given values change; a group's members move and scale with its rectangle, and the \
+                 groups around a moved visual are refitted to their members. A visual and its group \
+                 cannot both be listed. A rectangle off the page is a warning, refused with \
+                 within_page. Returns {page, changed, moved: [{visual, position, previous}], warnings}",
         run: crate::canvas_edit::visual_move,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
         place: Place::palette("Move visuals", "move"),
         shortcut: None,
         enabled: &[Need::Report],
-        form: &[P::req("page", K::Name(Obj::Page)), P::req("visuals", K::Json)],
+        form: &[
+            P::req("page", K::Name(Obj::Page)),
+            P::req("visuals", K::Json),
+            P::flag("within_page", false),
+        ],
     },
     Command {
         id: "visual.align",
@@ -8849,7 +8910,7 @@ pub static COMMANDS: &[Command] = &[
         id: "perf.results",
         label: "The Performance analyzer's recording: BIcraft's evaluation and render time and DAX query text of each visual evaluated",
         params: "{}: returns {recording, elapsed_ms, events: [{seq, at_ms, page, visual, visual_type, \
-                 cause: \"refresh\"|\"view\", evaluation_ms, render_ms|null, total_ms, status, reason?, rows, \
+                 cause: \"refresh\"|\"view\"|\"window\" (`visual.rows`' whole result), evaluation_ms, render_ms|null, total_ms, status, reason?, rows, \
                  query|null, query_notes}], dropped, clock: \"monotonic\", measured_by: \"BIcraft\"}. Times are \
                  BIcraft's own (its evaluator, its renderer), in milliseconds from a monotonic clock",
         run: crate::perf::perf_results,

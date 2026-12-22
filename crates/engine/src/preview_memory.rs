@@ -337,6 +337,10 @@ fn changing_bytes(c: &ColData) -> usize {
     let mut derived = per(d.index.get().is_some(), 48)
         .saturating_add(per(d.nums.get().is_some(), 16))
         .saturating_add(per(d.ranks.get().is_some(), 8))
+        .saturating_add(per(
+            d.ranks.get().is_some_and(|(_, _, shared)| shared.is_some()),
+            4,
+        ))
         .saturating_add(per(d.currency.get().is_some_and(Option::is_some), 16))
         .saturating_add(per(d.ints.get().is_some_and(Option::is_some), 16));
     if let Some(Some(v)) = d.counts.get() {

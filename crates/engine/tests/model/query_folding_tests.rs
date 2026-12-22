@@ -150,6 +150,28 @@ fn without_the_connector_steps_are_unknown_and_local_queries_do_not_fold() {
     assert_eq!(v["connectors"], json!(["odata"]), "{v}");
 }
 
+/// A local query folds nowhere: its steps are said not folded without being evaluated (G221: a
+/// probe read the step's file whole, after each edit in the editor). The file it reads does not
+/// exist: any evaluation would fail.
+#[test]
+fn a_local_query_is_not_folded_without_being_read() {
+    let mut s = session();
+    let m = "let\n    Source = Csv.Document(File.Contents(\"missing.csv\")),\n    \
+             Promoted = Table.PromoteHeaders(Source),\n    \
+             Kept = Table.SelectRows(Promoted, each [Qty] <> null)\nin\n    Kept";
+    let v = run(&mut s, "query.folding", json!({"expression": m}));
+    assert_eq!(
+        indicators(&v),
+        [
+            ("Source".to_string(), "not_folded".to_string()),
+            ("Promoted".into(), "not_folded".into()),
+            ("Kept".into(), "not_folded".into()),
+        ],
+        "{v}"
+    );
+    assert_eq!(v["connectors"], json!([]));
+}
+
 #[test]
 fn bad_parameters_are_errors() {
     let mut s = session();

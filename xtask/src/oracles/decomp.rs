@@ -13,7 +13,7 @@
 //! bicraft-cli run --file DIR/cmds1.json          -> DIR/proj/Decomp.pbip
 //! cargo xtask oracle-gen decomp DIR patch     -> expansion states, options, filters
 //! bicraft-cli run --file DIR/cmds2.json          -> DIR/decomp.pbix
-//! xtask/decomposition-tree-oracle/record.ps1 -Dir DIR     -> DIR/readings.json (Desktop: every tree's drawing)
+//! oracles/decomposition-tree-oracle/record.ps1 -Dir DIR     -> DIR/readings.json (Desktop: every tree's drawing)
 //! cargo xtask oracle-gen decomp DIR collect   -> testsupport/decomp_oracle/corpus.json
 //! ```
 //! Culture en-US; Desktop formats in its own locale (the corpus keeps the parsed numbers).

@@ -11,8 +11,10 @@
 //! names them changes nothing either, but counts as writing for the server's roles (a reader
 //! cannot open connections) and runs exclusively.
 
+use std::sync::Arc;
 use std::time::Instant;
 
+use bicraft_data::m::{Cancel, StepReport, StepReuse, StepStore};
 use bicraft_data::{Limits, SourceOptions, TableData};
 use serde_json::{Value, json};
 
@@ -30,6 +32,20 @@ const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 /// Name of the wrapped query's step.
 const STEP: &str = "__bicraft_preview_source";
+/// The bytes the query steps' tables kept between previews may take (G221).
+const KEPT_BYTES: usize = 128 << 20;
+
+/// The query steps' tables kept by a session's previews for the next ones
+/// (`bicraft_data::m::StepStore`, docs/formats/data-sources.md *Step tables kept between
+/// previews*): a preview of a step below an edit starts from the table of the step above it.
+#[derive(Debug, Clone)]
+pub(crate) struct KeptSteps(pub(crate) Arc<StepStore>);
+
+impl Default for KeptSteps {
+    fn default() -> Self {
+        Self(Arc::new(StepStore::new(KEPT_BYTES)))
+    }
+}
 
 pub(crate) fn uint(p: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<u64, String> {
     match p.get(key) {
@@ -113,6 +129,8 @@ pub(crate) struct Evaluated {
     pub started: Instant,
     /// The query's value is not a table: `data` holds it as one cell (`scalar: true` asked it).
     pub scalar: bool,
+    /// The query's steps read from kept tables, and those evaluated.
+    pub report: StepReport,
 }
 
 /// `query.preview`; see the module docs.
@@ -132,8 +150,13 @@ pub(crate) fn query_preview(s: &Session, p: &Value) -> Result<Value, String> {
             "scalar",
             "sort",
             "explain",
+            "refresh",
         ],
     )?;
+    // Home › Refresh preview: every step is read again from its sources
+    if opt_bool(p, "refresh")?.unwrap_or(false) {
+        s.kept_steps.0.clear();
+    }
     let limit = usize::try_from(uint(p, "limit", DEFAULT_LIMIT as u64, 1, MAX_LIMIT as u64)?)
         .unwrap_or(DEFAULT_LIMIT);
     let explain = opt_bool(p, "explain")?.unwrap_or(false);
@@ -177,6 +200,8 @@ pub(crate) fn query_preview(s: &Session, p: &Value) -> Result<Value, String> {
         "scalar": ev.scalar,
         "sort": sort_param(p)?.map(|(column, desc)| json!({"column": column, "descending": desc})),
         "connectors": ev.connectors,
+        "kept_steps": ev.report.kept,
+        "evaluated_steps": ev.report.evaluated,
         "elapsed_ms": u64::try_from(ev.started.elapsed().as_millis()).unwrap_or(u64::MAX),
     });
     if explain {
@@ -311,6 +336,10 @@ struct Prepared<'a> {
     limits: Limits,
     drafts: Vec<(String, String)>,
     started: Instant,
+    /// The session's kept step tables, and what this call read and evaluated.
+    reuse: StepReuse,
+    /// The flags that stop this call (a newer preview, the client gone).
+    cancel: Cancel,
 }
 
 impl Prepared<'_> {
@@ -325,6 +354,8 @@ impl Prepared<'_> {
             self.limits,
         );
         o.connectors = self.connectors.clone();
+        o.reuse = Some(self.reuse.clone());
+        o.cancel = Some(self.cancel.clone());
         if !self.drafts.is_empty()
             && let Some(m) = self.s.model.as_ref()
         {
@@ -381,6 +412,8 @@ fn prepare<'a>(s: &'a Session, p: &Value) -> Result<Prepared<'a>, String> {
         limits,
         drafts,
         started,
+        reuse: StepReuse::new(Arc::clone(&s.kept_steps.0)),
+        cancel: Cancel::new(s.cancel_flags()),
     })
 }
 
@@ -540,6 +573,11 @@ pub(crate) fn evaluate_explained(
     count_errors: bool,
 ) -> Result<Evaluated, Failed> {
     let pr = prepare(s, p)?;
+    // a preview a newer one replaced, or whose client is gone: no rows, never a partial table
+    let stopped = || -> Failed { crate::CANCELLED.to_string().into() };
+    if pr.cancel.is_raised() {
+        return Err(stopped());
+    }
     let text = pr.text.as_str();
     let opts = |m: &str| pr.opts(m);
     // sorted over the whole query (a source that folds a sort sorts it) before the row limit
@@ -605,6 +643,7 @@ pub(crate) fn evaluate_explained(
     };
     let (data, errors) = match tables {
         Ok(d) => d,
+        Err(_) if pr.cancel.is_raised() => return Err(stopped()),
         // not a table, or an error of the query: the query's own answer says which
         Err(_) => match load(text) {
             Ok(d) => d,
@@ -619,6 +658,9 @@ pub(crate) fn evaluate_explained(
             }
         },
     };
+    if pr.cancel.is_raised() {
+        return Err(stopped());
+    }
     Ok(Evaluated {
         kind: pr.kind,
         name: pr.name.clone(),
@@ -628,5 +670,6 @@ pub(crate) fn evaluate_explained(
         connectors: pr.allow_list.clone(),
         started: pr.started,
         scalar,
+        report: pr.reuse.report(),
     })
 }

@@ -80,6 +80,7 @@ path without its last `app/` segment:
 ```text
 GET  {root}api/state[?v=VIEW]          the snapshot (on each change; once per burst of events)
 GET  {root}api/asset/ID[?v=VIEW]       its images (kept across snapshots by id)
+GET  {root}api/font/LANGS/CHARS[?v=VIEW]  fonts for characters the bundled faces lack (below)
 GET  {root}api/events[?v=VIEW]         EventSource: `event: snapshot`; an inline snapshot
                                        (bicraft-cli view, up to 1 MiB) is used without a fetch
 POST {root}api/interact[?v=VIEW]       view.interact, X-Bicraft-Token from the page
@@ -93,7 +94,7 @@ POST {root}api/interact[?v=VIEW]       view.interact, X-Bicraft-Token from the p
 - **Browser storage** (decision of 2026-11-04): the app keeps **UI preferences only** in
   `localStorage`, as page.html keeps its tab and display mode: the theme (light/dark), the fit
   mode, the ribbon collapsed or not, the remembered tab, the palette's recent commands (ids
-  only), the Report view's panes open or collapsed and their widths. Never a token, a path, a server URL,
+  only), the Report view's panes open or collapsed and their widths, the language chosen. Never a token, a path, a server URL,
   report data or anything from the snapshot; nothing in `sessionStorage` or IndexedDB. The store
   is the web shell's `PrefsStore`; every access is wrapped, so storage that is blocked, absent or
   full, or a damaged value, gives the defaults and the app keeps working ([design.md](design.md) §8).
@@ -129,6 +130,29 @@ POST {root}api/interact[?v=VIEW]       view.interact, X-Bicraft-Token from the p
   tabs and a toolbar of the reader's tools); an editor switches with View › Reading view and
   View › Report only. Both are view state of the window (`crates/ui/src/reading.rs`), not engine
   commands.
+
+## Screen readers
+
+The canvas is one picture to the browser, and eframe 0.38 drops the accessibility tree egui builds
+on the web, so a screen reader found only eframe's hidden text input. In the reading views (the
+viewer and the embed page) the app therefore keeps the report **in words** beside the canvas, in a
+visually hidden part of the page (`#bicraft_words` in `crates/view/src/webui/app.html`):
+
+- a heading naming the page shown, then for each visual, in the order the keyboard visits them, a
+  heading with its title and type, its alt text, a text box's text, and its values as a table whose
+  columns and cells read as the visual draws them (the first 50 rows, the caption says of how many);
+- a polite live region with the window's message: an error, or that the access has ended, when
+  nothing of the report stays in the page;
+- the page's name as the label of the text input that holds the keyboard focus.
+
+`crates/ui/src/outline.rs` makes it from the snapshot the page is drawn from, so it holds what the
+reader's model roles let them see and nothing more, and `apps/bicraft-web` writes it in the page as
+text, never as HTML, each time the snapshot, the page or the message changes. The full app does not
+have it: its panes and dialogs stay out of a screen reader's reach in the browser (the desktop app
+gives them through AccessKit). Left: the copy is read, not operated (a page change, a slicer or a
+selection goes through the canvas's own keys, and what the focus is on is not announced); a visual in focus
+mode, and the rows scrolled past the snapshot's, are described as the page has them. Tested on the
+outline (`the_outline_says_what_the_page_draws`); not tried with a screen reader (G84).
 
 ## Building and embedding
 
@@ -181,8 +205,16 @@ Measured on Windows, 2026-10-29, `cargo xtask webui` (profile `webui`, no wasm-o
 | `bicraft_web.js` | 0.15 MB | 0.02 MB |
 | total | 10.93 MB | 3.95 MB (budget 8 MB) |
 
+On 2026-12-22, with seven interface languages: 28.46 MB, 9.60 MB in gzip, over the budget (v0.11.1:
+9.26 MB); G259 is to bring it back under.
+
 A browser downloads it once; later loads revalidate (304). The bulk is wgpu/naga, egui and
 `bicraft-render` (with its fonts).
+
+The interface's languages are inside the module ([translating.md](translating.md)). A complete one adds
+about 0.34 MB, 0.10 MB in gzip (estimated on 2026-12-22 from the French phrases written as a file):
+0.5 MB in gzip for the five languages, so all are embedded and
+none is loaded apart.
 
 ## Tests and checks
 
@@ -563,6 +595,36 @@ app page ◀── GET /api/control/events (SSE `event: control` {seq, request})
   (`crates/ui/src/tests/control_ui_tests.rs`); the wasm shell is checked by `cargo xtask webui
   check`.
 
+## Characters the bundled faces lack (2026-12-22, G43)
+
+The browser reads no font of the reader's computer. When a page or the app's own text has a
+character none of its faces draws, the app asks its server for it, once, and draws a box until the
+answer comes ([render.md](render.md#characters-the-bundled-faces-lack-in-the-app-2026-12-22) has
+the choice of the face, the same as on the desktop):
+
+```text
+GET {root}api/font/ja-JP,fr/4e2d-6587     languages, the most wanted first (`-`: none) / characters, in hexadecimal
+```
+
+- **From which fonts.** `bicraft-cli view` and `bicraft-cli serve` look in the folders of `--font-dir DIR`
+  (repeatable), then of `BICRAFT_FONT_DIRS`, then in the server's system fonts. A container image
+  has none: mount a folder with, for example, Noto Sans CJK (SIL OFL 1.1) and name it.
+- **What is sent.** A font made for the request with the glyphs of those characters only; for a
+  script whose letters join, stack or reorder (Arabic, Hebrew, Thai, the scripts of India…), that
+  script's glyphs and its layout tables, so that its words keep their shape. At most 256
+  characters are read from a request and 16 MB answered. Measured on Windows' fonts, 2026-12-22: 10 KB
+  for six Chinese characters (of a 19.7 MB file), 0.3 to 0.5 MB for Thai, Hebrew or Arabic, 1.2 MB
+  for Devanagari, each drawing the text as the whole font does. The answers of the last requests are kept
+  (16 MB), and one search runs at a time.
+- **What is not.** The request holds languages and code points, nothing else: a name, a path or
+  any other text is refused (400), and the answer never says which file a font came from. A font whose
+  `OS/2` table restricts embedding or forbids subsetting (`fsType`) is passed over for the next.
+  Whoever runs the server answers for the licence of the fonts it serves.
+- **Who may ask.** `bicraft-cli serve` answers whoever may open the workspace's viewer, an embed page
+  included; `bicraft-cli view` answers this computer.
+- **Without a font** the characters stay boxes, and the status line says once which, and to start
+  the server with `--font-dir`.
+
 ## Parity checklist: page.html → egui (desktop and browser)
 
 Status: ✅ done in egui · 🟡 partly · ❌ missing · ➖ not applicable / not wanted. The browser
@@ -661,7 +723,7 @@ difference is the shell's.
 |---|---|---|---|
 | Live updates (SSE, inline snapshots, refetch) | ✅ (watcher / SSE) | ✅ (EventSource, inline used) | |
 | Reconnect with back-off | ✅ 0.5–5 s | ✅ 0.5–15 s | |
-| Language: chrome FR/EN from the browser; generated text from `ui.strings` | ✅ chrome from OS/`--lang`; visuals from the snapshot | ✅ chrome from `navigator.language` | |
+| Language: chrome FR/EN from the browser; generated text from `ui.strings` | ✅ chrome from `--lang`, the settings or the OS, any catalogue file ([translating.md](translating.md)); visuals from the snapshot | ✅ chrome from the settings or `navigator.language` | |
 | Light and dark themes (`prefers-color-scheme`) | ✅ design tokens, light by default, toggle kept | ✅ | the app's choice, not the OS's (design.md §8); page canvas colours are the report's |
 | Empty states (waiting, no report, no pages, no model, snapshot error) | 🟡 | 🟡 | no report (a `.bim`) and no pages ✅ as page.html, without an error bar; snapshot error still the red bar |
 | Remembered tab and display mode (`localStorage`) | ✅ settings file (tab, fit, theme, ribbon) | ✅ `localStorage` (UI preferences only, see "Browser storage") | |
@@ -684,6 +746,10 @@ difference is the shell's.
   path). `bicraft-cli render` keeps the system's fonts plus `BICRAFT_FONT_DIRS`, for comparisons with
   Power BI Desktop. The symbols (`✓`, `✕`, `⚠`…) come from a bundled Noto Sans Symbols 2 subset
   in both shells.
+- Since 2026-12-22 (G43) a character no bundled face has (Chinese, Japanese, Korean, Thai, Hindi,
+  Arabic, Hebrew…) draws with a font of the computer on the desktop, and in the browser with one
+  its server sends ([Characters the bundled faces lack](#characters-the-bundled-faces-lack-2026-12-22-g43)).
+  Text in the bundled faces' characters keeps the same pixels in both shells.
 - The look is DeckCraft's design system with BIcraft's amber accent ([design.md](design.md)):
   title row, tab row and ribbon card, status bar, light by default with a kept dark toggle.
 - The ribbon is built from the engine's command registry (ROADMAP M11): every ribbon-placed

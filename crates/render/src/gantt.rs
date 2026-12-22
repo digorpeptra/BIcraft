@@ -622,7 +622,7 @@ fn ticks(lay: &Layout, unit: Unit, v: &Value, ctx: &Ctx<'_>, single: bool) -> Ve
                 .copied()
                 .unwrap_or("");
             match unit {
-                Unit::Year => y.to_string(),
+                Unit::Year => y.saturating_add(culture.year_offset()).to_string(),
                 Unit::Month => month.to_string(),
                 Unit::Day if single && (first || d == 1) => format!("{d} {month}"),
                 Unit::Day => d.to_string(),

@@ -18,11 +18,11 @@ bicraft-data = { workspace = true, features = ["tls"] }
 bicraft-env.workspace = true
 bicraft-locale.workspace = true
 # TLS without an async runtime and without OpenSSL, configured as crates/sqlserver does: rustls
-# with ring and the bundled Mozilla roots. ring also gives SCRAM-SHA-256 its SHA-256, HMAC,
-# PBKDF2 and random nonce. Licences: Apache-2.0/ISC/MIT (rustls), Apache-2.0 AND ISC (ring),
+# with aws-lc-rs and the bundled Mozilla roots. aws-lc-rs also gives SCRAM-SHA-256 its SHA-256, HMAC,
+# PBKDF2 and random nonce. Licences: Apache-2.0/ISC/MIT (rustls), ISC AND Apache-2.0 (aws-lc-rs),
 # CDLA-Permissive-2.0 (webpki-roots); THIRD_PARTY_NOTICES.md.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+aws-lc-rs.workspace = true
 # SCRAM's base64 and the md5 password exchange; both already in the build (ureq, winauth).
 # MIT OR Apache-2.0; THIRD_PARTY_NOTICES.md.
 base64 = "0.22"

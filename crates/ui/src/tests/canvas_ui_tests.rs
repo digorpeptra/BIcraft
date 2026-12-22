@@ -1220,3 +1220,44 @@ fn a_resize_lays_the_visual_out_at_its_outline_while_it_runs() {
     assert_eq!(count(&h, "visual.move"), 1);
     assert_eq!(rect_of(h.state(), &card).max, r0.max + d);
 }
+
+/// The Format pane follows the click (G222): a click on a chart's empty corner formats that
+/// chart; a click on a grouped visual selects its group, whose pane offers Select its visuals,
+/// which selects them to be formatted at once; a second click formats the visual alone.
+#[test]
+fn the_format_pane_follows_the_click_and_a_group_selects_its_visuals() {
+    let mut h = app();
+    let (group, card) = grouped(&mut h);
+    h.state_mut().prefs.panes.build = true;
+    h.state_mut().panes.format.tab = crate::format_pane::Tab::Format;
+    steps(&mut h, 3);
+    let (chart, rch) = find(h.state(), "clusteredColumnChart");
+    click_rep(&mut h, rch.max - vec2(6.0, 6.0), Modifiers::NONE);
+    steps(&mut h, 6);
+    assert_eq!(canvas::selection(h.state()), vec![chart.clone()]);
+    let own = h.state().panes.format.own.as_ref().map(|o| o.visual.clone());
+    assert_eq!(own.as_deref(), Some(chart.as_str()), "the chart's cards");
+    let rc = rect_of(h.state(), &card);
+    click_rep(&mut h, rc.center(), Modifiers::NONE);
+    steps(&mut h, 3);
+    assert_eq!(canvas::selection(h.state()), vec![group.clone()]);
+    h.get_by_label("Select its visuals").click();
+    steps(&mut h, 4);
+    let mut sel = canvas::selection(h.state());
+    sel.sort();
+    let mut members: Vec<String> = visuals(h.state(), 0)
+        .into_iter()
+        .filter(|v| matches!(v.1.as_str(), "card" | "slicer"))
+        .map(|v| v.0)
+        .collect();
+    members.sort();
+    assert_eq!(sel, members, "the group's visuals are selected");
+    // the pane's note (the status bar says it too)
+    assert!(h.query_all_by_label_contains("2 visuals selected").count() >= 2);
+    // a click on the card formats it alone
+    click_rep(&mut h, rc.center(), Modifiers::NONE);
+    steps(&mut h, 6);
+    assert_eq!(canvas::selection(h.state()), vec![card.clone()]);
+    let own = h.state().panes.format.own.as_ref().map(|o| o.visual.clone());
+    assert_eq!(own.as_deref(), Some(card.as_str()));
+}

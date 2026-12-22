@@ -105,7 +105,7 @@ pub fn fx_params(object: &str, prop: &str, measure: Option<(&str, &str)>) -> Val
 
 /// The phrase `en` or `fr` in language `l` (English when the French is missing).
 fn pick<'v>(l: Lang, en: &'v str, fr: &'v str) -> &'v str {
-    if l == Lang::Fr && !fr.is_empty() { fr } else { en }
+    l.t(en, if fr.is_empty() { en } else { fr })
 }
 
 /// The phrase of `v` (its `en` and `fr` keys) in language `l`.

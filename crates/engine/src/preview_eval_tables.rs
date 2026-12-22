@@ -26,14 +26,19 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use bicraft_dax::ast::Expr;
+use bicraft_locale::collation::TextOrder;
 use bicraft_model::DataType;
 
 use super::super::Fail;
 use super::super::store::Key;
+use super::ranks::first_texts;
+use super::storage::cells::CellItem;
 use super::topn::{TopKey, top_rows};
+use super::tuples::Tuples;
 use super::{
     ColId, Engine, Ext, RowB, Scope, TCol, Tab, V, arg, currency, dax_error, days_in_month, keyword, need,
     num, order_vals, push_row, serial, subset, text_of, truth, unsupported, ymd,
@@ -41,6 +46,33 @@ use super::{
 
 /// Most rows a table function builds.
 const MAX_TABLE_ROWS: usize = 2_000_000;
+
+/// Values or rows [`Engine::groups_past`] hashes at a time.
+const HASH_BLOCK: usize = 65_536;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests lower the cap of a table's rows, so small tables go past it.
+    static TABLE_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: caps the rows of a table at `cap` (`None`: [`MAX_TABLE_ROWS`]) on this thread.
+#[cfg(test)]
+pub(super) fn set_table_rows_cap(cap: Option<usize>) {
+    TABLE_ROWS.with(|c| c.set(cap));
+}
+
+/// Most rows of a table a function builds ([`MAX_TABLE_ROWS`], fewer in some tests).
+fn max_table_rows() -> usize {
+    #[cfg(test)]
+    {
+        TABLE_ROWS.with(std::cell::Cell::get).unwrap_or(MAX_TABLE_ROWS)
+    }
+    #[cfg(not(test))]
+    {
+        MAX_TABLE_ROWS
+    }
+}
 /// Most subtotal levels `SUMMARIZECOLUMNS` builds for its `ROLLUPADDISSUBTOTAL` arguments.
 const MAX_ROLLUP_LEVELS: usize = 1024;
 /// Deepest measure chain followed to guess a column's type.
@@ -100,8 +132,8 @@ pub(super) fn stored_row_key(r: &[V], keys: &bicraft_vertipaq::system::TextStora
 }
 
 /// DAX sort order: blank first, then numbers (and dates; NaN before the others), text (without
-/// case), booleans.
-pub(super) fn sort_cmp(a: &V, b: &V) -> Ordering {
+/// case, in the order of the model's language), booleans.
+pub(super) fn sort_cmp(lang: TextOrder, a: &V, b: &V) -> Ordering {
     let rank = |v: &V| match v {
         V::Blank => 0,
         V::Num(_) | V::Cur(_) | V::Date(_) => 1,
@@ -109,9 +141,62 @@ pub(super) fn sort_cmp(a: &V, b: &V) -> Ordering {
         V::Bool(_) => 3,
     };
     match rank(a).cmp(&rank(b)) {
-        Ordering::Equal => order_vals(a, b).unwrap_or(Ordering::Equal),
+        Ordering::Equal => order_vals(lang, a, b).unwrap_or(Ordering::Equal),
         o => o,
     }
+}
+
+/// Sorts row numbers by their order keys, in turn: `keys` gives each one's direction (descending)
+/// and whether its texts sort as a stored column's do ([`TextOrder::compare`]) rather than as
+/// [`sort_cmp`] orders them; `at(row, k)` the row's `k`-th key. Stable, each text's collation key
+/// made once.
+pub(super) fn sort_rows<'v>(
+    lang: TextOrder,
+    rows: &mut [usize],
+    keys: &[(bool, bool)],
+    at: &(dyn Fn(usize, usize) -> &'v V + Sync),
+) {
+    let first = |column: &dyn Fn(usize, bool) -> Option<Ordering>| {
+        keys.iter()
+            .enumerate()
+            .filter_map(|(k, (desc, stored))| column(k, *stored).map(|o| if *desc { o.reverse() } else { o }))
+            .find(|o| o.is_ne())
+            .unwrap_or(Ordering::Equal)
+    };
+    super::super::sort::sort_by_keys(
+        rows,
+        |r| {
+            keys.iter()
+                .enumerate()
+                .map(|(k, (_, stored))| {
+                    let v = at(*r, k);
+                    Some(match v {
+                        // equal to every number: no place among the others
+                        V::Num(x) | V::Date(x) if x.is_nan() => return None,
+                        V::Text(s) if *stored => (v, lang.sort_key(s)),
+                        V::Text(s) => (v, lang.sort_key_without_case(s)),
+                        _ => (v, Vec::new()),
+                    })
+                })
+                .collect::<Option<Vec<(&V, Vec<u32>)>>>()
+        },
+        |a, b| {
+            first(&|k, _| {
+                Some(match (a.get(k)?, b.get(k)?) {
+                    ((V::Text(_), x), (V::Text(_), y)) => x.cmp(y),
+                    ((x, _), (y, _)) => sort_cmp(lang, x, y),
+                })
+            })
+        },
+        |a, b| {
+            first(&|k, stored| {
+                Some(match (at(*a, k), at(*b, k)) {
+                    (V::Text(x), V::Text(y)) if stored => lang.compare(x, y),
+                    (x, y) => sort_cmp(lang, x, y),
+                })
+            })
+        },
+    );
 }
 
 /// A date given as text (`YYYY-MM-DD`, optionally with ` hh:mm:ss` or `Thh:mm:ss`).
@@ -161,20 +246,38 @@ fn extend(t: Tab, new: Vec<TCol>, vals: Vec<Vec<V>>) -> Tab {
             }
         }
         Tab::Tuples { cols, rows, .. } => {
-            let mut c = cols.as_ref().clone();
-            c.extend(new);
-            let rows = rows
-                .iter()
-                .zip(vals)
-                .map(|(r, v)| {
-                    let mut r = r.clone();
-                    r.extend(v);
-                    r
-                })
-                .collect();
-            Tab::tuples(c, rows)
+            let mut added: Vec<Vec<V>> = vec![Vec::with_capacity(rows.len()); new.len()];
+            for r in vals {
+                for (a, v) in added.iter_mut().zip(r) {
+                    a.push(v);
+                }
+            }
+            with_columns(&cols, &rows, new, added)
         }
     }
+}
+
+/// A table of the columns `cols` and `rows`, plus the columns `new` whose values `added` lists by
+/// column.
+fn with_columns(cols: &[TCol], rows: &Tuples, new: Vec<TCol>, added: Vec<Vec<V>>) -> Tab {
+    let mut c = cols.to_vec();
+    c.extend(new);
+    Tab::Tuples {
+        cols: std::sync::Arc::new(c),
+        rows: rows.with(added),
+        levels: None,
+    }
+}
+
+/// `n` rows of the values `cols` lists by column.
+fn rows_of_columns(cols: Vec<Vec<V>>, n: usize) -> Vec<Vec<V>> {
+    let mut rows: Vec<Vec<V>> = vec![Vec::with_capacity(cols.len()); n];
+    for col in cols {
+        for (r, v) in rows.iter_mut().zip(col) {
+            r.push(v);
+        }
+    }
+    rows
 }
 
 /// A group-by column of `SUMMARIZE`: its lineage and where its value is read.
@@ -218,7 +321,8 @@ impl Engine<'_, '_> {
                 }
             }
         }
-        for r in Arc::make_mut(rows).iter_mut() {
+        let mut held = std::mem::take(rows).into_rows();
+        for r in &mut held {
             for (m, i) in first.iter().zip(&fix) {
                 if let Some(V::Text(t)) = r.get_mut(*i)
                     && let Some(sp) = m.get(&keys.equivalence_key(t))
@@ -228,6 +332,7 @@ impl Engine<'_, '_> {
                 }
             }
         }
+        *rows = held.into();
     }
 
     /// The table functions of this module; `None` for the others.
@@ -254,7 +359,19 @@ impl Engine<'_, '_> {
                 all.extend(new.iter().cloned());
                 self.check_names(&all, f)?;
                 let mut vals = match self.each_direct_items(&t, &items, s)? {
-                    Some(v) => v,
+                    Some(added) => {
+                        // (a table with subtotals keeps its levels below, a text its spelling)
+                        if let Tab::Tuples {
+                            cols,
+                            rows,
+                            levels: None,
+                        } = &t
+                            && !added.iter().flatten().any(|v| matches!(v, V::Text(_)))
+                        {
+                            return Ok(Some(with_columns(cols, rows, new, added)));
+                        }
+                        rows_of_columns(added, t.len())
+                    }
                     None => self.each_with(&t, s, |eng, inner| {
                         items
                             .iter()
@@ -504,6 +621,9 @@ impl Engine<'_, '_> {
                 if self.tab_cols(&t1).len() != self.tab_cols(&t2).len() {
                     return dax_error(format!("{f}(): the tables have different numbers of columns"));
                 }
+                if let Some(picked) = self.set_rows(&t1, &t2, up == "INTERSECT")? {
+                    return Ok(Some(subset(&t1, &picked)));
+                }
                 let keys = self.text_keys();
                 let right_rows = self.tab_values(&t2)?;
                 let right: HashSet<Vec<Option<Key>>> =
@@ -618,8 +738,109 @@ impl Engine<'_, '_> {
         Ok(subset(&t, &picked))
     }
 
+    /// Whether the rows of `t` surely make more than `cap` groups of `groups`, found from the
+    /// columns' codes without reading the rows as values. The groups are told apart by a hash of
+    /// each value as [`stored_row_key`] identifies it, and a column that cannot be read this way
+    /// is left out: either can only make fewer groups, never more. `false` proves nothing.
+    fn groups_past(&mut self, t: &Tab, groups: &[GroupCol], s: &Scope, cap: usize) -> Result<bool, Fail> {
+        let Tab::Rows { table, rows, .. } = t else {
+            return Ok(false);
+        };
+        if rows.len() <= cap {
+            return Ok(false);
+        }
+        let own = self.value_cols(*table);
+        let path = self.expanded_in(s.fc, *table);
+        // per column: the relationships from a row of `t` to its row (the codes, their codes on
+        // the other side, the first row of each), its codes and the hash of each one's value
+        let mut cols = Vec::with_capacity(groups.len());
+        let mut most = 1usize;
+        let keys = self.text_keys();
+        let hash = |v: &V| {
+            let mut h = std::hash::DefaultHasher::new();
+            v.stored_key(&keys).hash(&mut h);
+            h.finish()
+        };
+        for g in groups {
+            let (c, hops) = match g.pos {
+                Some(p) => (own.get(p).copied(), Some(Vec::new())),
+                None => (
+                    g.col.lin,
+                    match g.col.lin {
+                        Some(c) => super::hops_to(&path, self.col_table(c)?),
+                        None => None,
+                    },
+                ),
+            };
+            let (Some(c), Some(hops)) = (c, hops) else {
+                continue;
+            };
+            let via: Option<Vec<_>> = hops
+                .into_iter()
+                .map(|r| {
+                    let (from, to) = self.rels.get(r).map(|r| (r.from, r.to))?;
+                    let first = self.col(to).ok()?.rows_of_codes()?;
+                    Some((self.col(from).ok()?, self.rel_map(r, true).ok()?, first))
+                })
+                .collect();
+            // a column that fails to load fails where the rows are read
+            let (Some(via), Ok(d)) = (via, self.col(c)) else {
+                continue;
+            };
+            most = most.saturating_mul(d.values.len().saturating_add(1));
+            cols.push((via, d));
+        }
+        if most <= cap {
+            return Ok(false);
+        }
+        let blank = hash(&V::Blank);
+        let mut read = Vec::with_capacity(cols.len());
+        for (via, d) in cols {
+            let n = d.values.len();
+            let blocks = bicraft_scan::pool::map(n.div_ceil(HASH_BLOCK), |b| {
+                d.values
+                    .iter()
+                    .skip(b.saturating_mul(HASH_BLOCK))
+                    .take(HASH_BLOCK)
+                    .map(|v| hash(&V::of_cell(v)))
+                    .collect::<Vec<u64>>()
+            });
+            let Some(blocks) = blocks else {
+                return Ok(false);
+            };
+            read.push((via, d, blocks.concat()));
+        }
+        let mut seen: HashSet<u64> = HashSet::new();
+        for block in rows.chunks(HASH_BLOCK) {
+            // stops at a cancel or the time limit, without counting work the rows did not need
+            self.tick(0)?;
+            for row in block {
+                let mut h = std::hash::DefaultHasher::new();
+                for (via, d, hashes) in &read {
+                    let mut at = Some(*row);
+                    for (from, map, first) in via {
+                        at = at.and_then(|r| {
+                            let to = *map.get(from.codes.get(r as usize)? as usize)?;
+                            first.get(to as usize).copied().filter(|r| *r != super::NONE)
+                        });
+                    }
+                    let value = at.map(|r| d.codes.get(r as usize).unwrap_or(0));
+                    value
+                        .and_then(|code| hashes.get(code as usize))
+                        .unwrap_or(&blank)
+                        .hash(&mut h);
+                }
+                seen.insert(h.finish());
+            }
+            if seen.len() > cap {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn cap_rows(&self, n: usize, f: &str) -> Result<(), Fail> {
-        if n > MAX_TABLE_ROWS {
+        if n > max_table_rows() {
             return unsupported(format!("{f}() builds more than {MAX_TABLE_ROWS} rows"));
         }
         Ok(())
@@ -811,6 +1032,11 @@ impl Engine<'_, '_> {
         }
         self.check_names(&cols, f)?;
 
+        // more groups than a table may hold: refused before every row is read as values
+        if self.groups_past(&t, &groups, s, max_table_rows())? {
+            self.cap_rows(usize::MAX, f)?;
+        }
+
         // the group-by values of every row
         let vals = self.tab_values(&t)?;
         let mut keys: Vec<Vec<V>> = Vec::with_capacity(t.len());
@@ -890,10 +1116,10 @@ impl Engine<'_, '_> {
                     None => {
                         index.insert(id, found.len());
                         found.push((kv, vec![r]));
+                        self.cap_rows(out_rows.len().saturating_add(found.len()), f)?;
                     }
                 }
             }
-            self.cap_rows(out_rows.len().saturating_add(found.len()), f)?;
             if rolled_from.is_some() {
                 let rank = |gi: usize, v: &V| {
                     ranks
@@ -1194,7 +1420,12 @@ impl Engine<'_, '_> {
                 self.show_hidden_blank = shown;
                 let combos = combos?;
                 // the sums of several columns in one pass
-                let sums: Vec<_> = direct.iter().flatten().copied().collect();
+                let mut sums: Vec<_> = direct.iter().flatten().copied().collect();
+                if self.cells_apply(&scope, &active, &combos) {
+                    for (_, e) in direct.iter().zip(&unwrapped).filter(|(d, _)| d.is_none()) {
+                        self.cell_sums(CellItem::Expr(e), s.env, &mut sums, 0);
+                    }
+                }
                 self.prefetch_sums(&sums, fc, &active)?;
                 let nv = direct.iter().flatten().count();
                 let nc = combos.len();
@@ -1206,8 +1437,17 @@ impl Engine<'_, '_> {
                 for (d, e) in direct.iter().zip(&unwrapped) {
                     vectors.push(match d {
                         Some((agg, c)) => self.vector_agg(*agg, *c, fc, &active, &combos)?,
-                        // a row iterator over a fact: every cell from one grouped scan
-                        None => self.vector_iter(e, s, fc, &active, &combos, 0)?,
+                        // a row iterator over a fact: every cell from one grouped scan; else a
+                        // measure made of several values, from the scans it reads
+                        None => match self.vector_iter(e, s, fc, &active, &combos, 0)? {
+                            Some(v) => Some(v),
+                            None => self
+                                .cell_form(CellItem::Expr(e), &scope, fc, &active, &combos)?
+                                .map(|(v, held)| {
+                                    charges.push(held);
+                                    v
+                                }),
+                        },
                     });
                 }
                 // every item computed by grouped scans: no filter context per combination
@@ -1484,7 +1724,7 @@ impl Engine<'_, '_> {
             })?,
         };
         let tuple_rows = match &t {
-            Tab::Tuples { rows, .. } => Some(Arc::clone(rows)),
+            Tab::Tuples { rows, .. } => Some(rows.clone()),
             Tab::Rows { .. } => None,
         };
         let key_of = |row: usize, k: usize| -> &V {
@@ -1496,10 +1736,11 @@ impl Engine<'_, '_> {
                 _ => keys.get(row).and_then(|r| r.get(k)).unwrap_or(&V::Blank),
             }
         };
+        let lang = self.lang;
         let cmp = |a: usize, b: usize| -> Ordering {
             for (k, (_, desc)) in keys_of.iter().enumerate() {
                 let (x, y) = (key_of(a, k), key_of(b, k));
-                let o = sort_cmp(x, y);
+                let o = sort_cmp(lang, x, y);
                 let o = if *desc { o.reverse() } else { o };
                 if o != Ordering::Equal {
                     return o;
@@ -1522,7 +1763,7 @@ impl Engine<'_, '_> {
                     let o = if first_desc { o.reverse() } else { o };
                     o.then_with(|| {
                         for (k, (_, desc)) in keys_of.iter().enumerate().skip(1) {
-                            let o = sort_cmp(key_of(a, k), key_of(b, k));
+                            let o = sort_cmp(lang, key_of(a, k), key_of(b, k));
                             let o = if *desc { o.reverse() } else { o };
                             if o != Ordering::Equal {
                                 return o;
@@ -1533,7 +1774,11 @@ impl Engine<'_, '_> {
                 };
                 top_rows(cands, take, &full)
             }
-            None => top_rows((0..len).collect(), take, &cmp),
+            None => {
+                let desc = keys_of.first().is_some_and(|(_, d)| *d);
+                let cands = first_texts(lang, len, take, desc, |i| key_of(i, 0));
+                top_rows(cands.unwrap_or_else(|| (0..len).collect()), take, &cmp)
+            }
         };
         let out = subset(&t, &picked);
         self.keep_levels(&t, out, Some(&picked), &order)
@@ -2283,8 +2528,10 @@ fn widen(a: Option<DataType>, b: Option<DataType>) -> Option<DataType> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::sort_tests::{TEXTS, splitmix};
     use super::super::V;
-    use super::{parse_date_text, sort_cmp};
+    use super::{parse_date_text, sort_cmp, sort_rows};
+    use bicraft_locale::collation::TextOrder;
     use std::cmp::Ordering;
 
     #[test]
@@ -2292,11 +2539,70 @@ mod tests {
         assert_eq!(parse_date_text("2024-01-01"), Some(45_292.0));
         assert_eq!(parse_date_text("2024-01-01 12:00:00"), Some(45_292.5));
         assert_eq!(parse_date_text("x"), None);
-        assert_eq!(sort_cmp(&V::Blank, &V::Num(-5.0)), Ordering::Less);
-        assert_eq!(sort_cmp(&V::Num(2.0), &V::Text("a".into())), Ordering::Less);
         assert_eq!(
-            sort_cmp(&V::Text("B".into()), &V::Text("a".into())),
+            sort_cmp(TextOrder::default(), &V::Blank, &V::Num(-5.0)),
+            Ordering::Less
+        );
+        assert_eq!(
+            sort_cmp(TextOrder::default(), &V::Num(2.0), &V::Text("a".into())),
+            Ordering::Less
+        );
+        assert_eq!(
+            sort_cmp(TextOrder::default(), &V::Text("B".into()), &V::Text("a".into())),
             Ordering::Greater
         );
+    }
+
+    #[test]
+    fn rows_sort_by_their_order_keys_as_the_values_compare() {
+        for case in 0..150u64 {
+            let seed = splitmix(case);
+            // each language's own letters, and accents compared from the end (fr)
+            let lang = TextOrder::for_culture(
+                [None, Some("fr-FR"), Some("tr-TR"), Some("da-DK")][(seed >> 5) as usize % 4],
+            );
+            let n = [0, 1, 2, 31, 33, 64, 600, 2_000][(case % 8) as usize];
+            // each key: its direction, whether it is a stored column's, the values it holds
+            let keys: Vec<(bool, bool, u64)> = (0..1 + seed % 3)
+                .map(|k| splitmix(seed ^ k))
+                .map(|r| (r % 2 == 0, r >> 8 & 1 == 0, (r >> 16) % 4))
+                .collect();
+            let value = |kind: u64, r: u64| match (kind, r % 11) {
+                (_, 0) => V::Blank,
+                (0 | 1, _) | (3, 1..=3) => {
+                    V::Text(format!("{}{}", TEXTS[(r >> 8) as usize % 30], (r >> 20) % 4))
+                }
+                (_, 4 | 5) => V::Num([f64::INFINITY, -0.0, 0.0, 2.0][(r >> 8) as usize % 4]),
+                (_, 6 | 7) => V::Cur((r >> 8) as i64 % 9 * 5_000),
+                (3, 8) => V::Bool(r >> 8 & 1 == 0),
+                _ => V::Date((r >> 8) as f64 % 5.0),
+            };
+            let rows: Vec<Vec<V>> = (0..n)
+                .map(|r| {
+                    keys.iter()
+                        .enumerate()
+                        .map(|(k, (_, _, kind))| value(*kind, splitmix(seed ^ (r << 9) ^ k as u64)))
+                        .collect()
+                })
+                .collect();
+            let mut want: Vec<usize> = (0..rows.len()).collect();
+            want.sort_by(|a, b| {
+                for (k, (desc, stored, _)) in keys.iter().enumerate() {
+                    let o = match (&rows[*a][k], &rows[*b][k]) {
+                        (V::Text(x), V::Text(y)) if *stored => lang.compare(x, y),
+                        (x, y) => sort_cmp(lang, x, y),
+                    };
+                    let o = if *desc { o.reverse() } else { o };
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                Ordering::Equal
+            });
+            let mut got: Vec<usize> = (0..rows.len()).collect();
+            let directions: Vec<(bool, bool)> = keys.iter().map(|k| (k.0, k.1)).collect();
+            sort_rows(lang, &mut got, &directions, &|r, k| &rows[r][k]);
+            assert_eq!(got, want, "case {case}: {n} rows, keys {keys:?}");
+        }
     }
 }

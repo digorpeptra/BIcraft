@@ -123,6 +123,55 @@ pub struct FormatUi {
     /// The state the stateful cards of a button, navigator or shape edit (Desktop's "Apply
     /// settings to › State"): empty or `default`, `hover`, `press`, `selected`, `disabled`.
     pub state: String,
+    /// The other selected visuals' own formatting (several visuals formatted at once), by name.
+    pub more_own: BTreeMap<String, Own>,
+    /// The `visual.props` asked for them: (page, visual, revision).
+    pub more_asked: BTreeSet<(String, String, u64)>,
+    /// The General › Size and position card's view state.
+    pub size: crate::size_card::SizeUi,
+}
+
+/// Most other selected visuals the Format pane reads and formats with the first one.
+pub const MAX_MORE: usize = 200;
+
+/// The commands that take `visuals` (several visuals formatted in one command, one undo step).
+pub(crate) const MANY: &[&str] = &[
+    "visual.format",
+    "visual.set_title",
+    "visual.axis",
+    "visual.tooltip_page",
+];
+
+/// Whether `card` can format several visuals at once: every edit it sends takes `visuals`, and
+/// none depends on one visual's fields (data colours per value, subtotals per level, a field's
+/// format) or opens a form.
+pub fn shared(card: &Card) -> bool {
+    let to_ok = |to: To| {
+        matches!(
+            to,
+            To::Title(_) | To::Format(..) | To::Whole(_) | To::Object(..) | To::Axis(..) | To::TooltipPage
+        )
+    };
+    !matches!(
+        card.key,
+        "dataPoint" | "rowSubtotals" | "columnSubtotals" | "dataFormat"
+    ) && card.switch.is_none_or(|(to, _)| to_ok(to))
+        && card.sections.iter().all(|s| {
+            s.switch.is_none_or(|(to, _)| to_ok(to))
+                && s.props
+                    .iter()
+                    .all(|p| to_ok(p.to) && !matches!(p.ctl, Ctl::Run(..) | Ctl::RunWith(..) | Ctl::Fx(_)))
+        })
+}
+
+/// The cards of `group` several visuals share: the first one's type `vtype`, the others' `types`.
+/// The Visual cards only when they are all of one type.
+pub fn shared_cards(group: Group, vtype: &str, types: &[&str]) -> Vec<Card> {
+    let same = !vtype.is_empty() && types.iter().all(|t| *t == vtype);
+    match group {
+        Group::Visual if !same => Vec::new(),
+        _ => cards(group, vtype).into_iter().filter(shared).collect(),
+    }
 }
 
 /// The states a visual type's stateful cards offer (value, EN, FR): buttons (Microsoft Learn,
@@ -3978,6 +4027,8 @@ struct Cx<'a> {
     state: &'a str,
     /// The edits committed this frame: (pending key, value shown, command, params).
     acts: Vec<Act>,
+    /// The other selected visuals formatted with this one: (own formatting, snapshot entry).
+    more: &'a [(Option<Value>, Value)],
 }
 
 enum Act {
@@ -4035,12 +4086,38 @@ impl Cx<'_> {
                 return v;
             }
         }
-        current(self.own, self.snap, to).unwrap_or(match def {
+        current(self.own, self.snap, to).unwrap_or_else(|| self.def_value(def))
+    }
+
+    fn def_value(&self, def: Def) -> Value {
+        match def {
             Def::None => Value::Null,
             Def::Bool(b) => json!(b),
             Def::Num(n) => json!(n),
             Def::Str(s) => json!(s),
             Def::Accent => json!(self.accent),
+        }
+    }
+
+    /// Whether several visuals are formatted at once.
+    fn multi(&self) -> bool {
+        !self.more.is_empty()
+    }
+
+    /// Whether `key` differs among the visuals formatted at once (an edit just sent is the same
+    /// for all of them).
+    fn mixed(&self, key: &str, to: To, def: Def) -> bool {
+        if !self.multi() || self.pending.contains_key(&self.pending_key(key, to)) {
+            return false;
+        }
+        let mine = self.value(key, to, def);
+        self.more.iter().any(|(own, snap)| {
+            let theirs = current(own.as_ref(), snap, to).unwrap_or_else(|| self.def_value(def));
+            // colours are compared without their letter case
+            !match (theirs.as_str(), mine.as_str()) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => same_value(&theirs, &mine),
+            }
         })
     }
 
@@ -4099,8 +4176,59 @@ pub(crate) fn ask_props(app: &mut App, sel: &VisualSel, revision: u64) {
     );
 }
 
-/// Keeps the answer of a `visual.props` call ([`Then::FormatProps`]).
+/// Runs `visual.props` for `visual`, selected with the first visual, at each snapshot revision.
+fn ask_more_props(app: &mut App, page: &str, visual: &str, revision: u64) {
+    let key = (page.to_string(), visual.to_string(), revision);
+    if app.panes.format.more_asked.contains(&key) || ribbon::state(app, "visual.props").is_err() {
+        return;
+    }
+    // the reads of earlier revisions are not kept
+    app.panes.format.more_asked.retain(|k| k.2 == revision);
+    app.panes.format.more_asked.insert(key);
+    app.run(
+        Call {
+            id: "visual.props",
+            params: json!({"page": page, "visual": visual}),
+        },
+        Then::FormatProps {
+            page: page.to_string(),
+            visual: visual.to_string(),
+            revision,
+        },
+    );
+}
+
+/// Keeps the answer of a `visual.props` call ([`Then::FormatProps`]): the first selected
+/// visual's, or one of the others' formatted with it.
 pub fn props_answer(app: &mut App, page: String, visual: String, revision: u64, r: Result<Value, String>) {
+    let other = app
+        .panes
+        .format
+        .more_asked
+        .contains(&(page.clone(), visual.clone(), revision))
+        && app
+            .cmd
+            .visual
+            .as_ref()
+            .is_none_or(|s| s.page != page || s.visual != visual);
+    if other {
+        match r {
+            Ok(v) => {
+                let props = v.get("props").cloned().unwrap_or(Value::Null);
+                let own = Own {
+                    page,
+                    visual: visual.clone(),
+                    revision,
+                    props,
+                };
+                app.panes.format.more_own.insert(visual, own);
+            }
+            Err(_) => {
+                app.panes.format.more_own.remove(&visual);
+            }
+        }
+        return;
+    }
     match r {
         Ok(v) => {
             app.panes.format.own = Some(Own {
@@ -4139,9 +4267,10 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
     if id != "visual.format" || app.reads_only() {
         return false;
     }
-    let values = params
-        .as_object()
-        .is_some_and(|o| o.keys().any(|k| k != "page" && k != "visual"));
+    let values = params.as_object().is_some_and(|o| {
+        o.keys()
+            .any(|k| !matches!(k.as_str(), "page" | "visual" | "visuals"))
+    });
     if values {
         return false;
     }
@@ -4176,7 +4305,7 @@ pub fn tabs(app: &mut App, ui: &mut Ui) -> Tab {
     };
     let mut pick = None;
     // the icons are laid out first, from the right, so the name takes only the width left and
-    // is cut with an ellipsis instead of running under them (a long French name in a narrow pane)
+    // wraps instead of running under them (a long French name in a narrow pane)
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), 26.0),
         egui::Layout::right_to_left(egui::Align::Center),
@@ -4202,8 +4331,7 @@ pub fn tabs(app: &mut App, ui: &mut Ui) -> Tab {
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(
-                    egui::Label::new(egui::RichText::new(name).font(theme::bold(13.0)).color(t.text))
-                        .truncate(),
+                    egui::Label::new(egui::RichText::new(name).font(theme::bold(13.0)).color(t.text)).wrap(),
                 );
             });
         },
@@ -4272,8 +4400,10 @@ fn group_tab(ui: &mut Ui, label: &str, a11y: &str, on: bool) -> egui::Response {
     resp
 }
 
-/// The Format visual tab for the selected visual `sel` (its snapshot entry `v`).
-pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value) {
+/// The Format visual tab for the selected visual `sel` (its snapshot entry `v`), and the other
+/// visuals selected with it, `more` (name, snapshot entry): with them, the cards they share, a
+/// value that differs among them shown as mixed, each edit sent to all of them in one command.
+pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value, more: &[(String, Value)]) {
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
     let Some(snap) = app.loaded.as_ref().map(|x| x.snap.clone()) else {
@@ -4301,26 +4431,58 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value) {
     let revision = snap.get("revision").and_then(Value::as_u64).unwrap_or(0);
     ask_props(app, sel, revision);
     let vtype = v.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+    // several visuals selected (the phone layout formats one visual at a time)
+    let more: &[(String, Value)] = if crate::mobile::editing(app) {
+        &[]
+    } else {
+        more.get(..MAX_MORE.min(more.len())).unwrap_or_default()
+    };
+    for (name, _) in more {
+        ask_more_props(app, &sel.page, name, revision);
+    }
+    let types: Vec<&str> = more
+        .iter()
+        .map(|(_, x)| x.get("type").and_then(Value::as_str).unwrap_or(""))
+        .collect();
+    let others: Vec<(Option<Value>, Value)> = more
+        .iter()
+        .map(|(name, x)| {
+            let own = app
+                .panes
+                .format
+                .more_own
+                .get(name)
+                .filter(|o| o.page == sel.page)
+                .map(|o| o.props.clone());
+            (own, x.clone())
+        })
+        .collect();
+    let multi = !others.is_empty();
+    if multi {
+        let n = others.len().saturating_add(1);
+        ui.label(
+            egui::RichText::new(crate::tr!(l, "{n} visuals selected: the cards they share; a value that differs among them shows as Mixed, an edit changes them all.", "{n} visuels sélectionnés : les cartes qu'ils partagent ; une valeur qui diffère entre eux est indiquée « Mixte », une modification les change tous.", n))
+            .small()
+            .color(t.text_dim),
+        );
+        ui.add_space(4.0);
+    }
     // Visual | General
     ui.horizontal(|ui| {
         let f = &mut app.panes.format;
-        for (g, en, fr, a11y_en, a11y_fr) in [
+        for (g, name, a11y) in [
             (
                 Group::Visual,
-                "Visual",
-                "Visuel",
-                "Visual cards",
-                "Cartes du visuel",
+                l.t("Visual", "Visuel"),
+                l.t("Visual cards", "Cartes du visuel"),
             ),
             (
                 Group::General,
-                "General",
-                "Général",
-                "General cards",
-                "Cartes générales",
+                l.t("General", "Général"),
+                l.t("General cards", "Cartes générales"),
             ),
         ] {
-            if group_tab(ui, l.t(en, fr), l.t(a11y_en, a11y_fr), f.group == g).clicked() {
+            if group_tab(ui, name, a11y, f.group == g).clicked() {
                 f.group = g;
             }
         }
@@ -4338,7 +4500,11 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value) {
     ui.add_space(6.0);
     let query = crate::palette::fold(app.panes.format.search.trim());
     let group = app.panes.format.group;
-    let list = cards(group, &vtype);
+    let list = if multi {
+        shared_cards(group, &vtype, &types)
+    } else {
+        cards(group, &vtype)
+    };
     // the values shown
     let own = app
         .panes
@@ -4485,6 +4651,18 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value) {
         "default".to_string()
     };
     let mut open = std::mem::take(&mut app.panes.format.open);
+    // General › Size and position: the rectangles of the visuals formatted (not the phone's)
+    let rects: Vec<(String, [f64; 4])> = if group == Group::General && !crate::mobile::editing(app) {
+        std::iter::once((sel.visual.as_str(), v))
+            .chain(more.iter().map(|(n, x)| (n.as_str(), x)))
+            .filter_map(|(n, x)| Some((n.to_string(), crate::size_card::rect_of(x)?)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let move_state = ribbon::state(app, "visual.move");
+    let mut size = std::mem::take(&mut app.panes.format.size);
+    let mut size_move = None;
     let mut cx = Cx {
         sel,
         vtype: &vtype,
@@ -4502,6 +4680,7 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value) {
         l,
         state: &state,
         acts: Vec::new(),
+        more: &others,
     };
     egui::ScrollArea::vertical()
         .id_salt("bicraft-format-cards")
@@ -4512,7 +4691,17 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value) {
             let pack = (group == Group::Visual)
                 .then(|| crate::pack_cards::cards_of(v))
                 .flatten();
-            if let (true, Some(cards)) = (list.is_empty(), pack) {
+            if multi && list.is_empty() {
+                ui.label(
+                    egui::RichText::new(l.t(
+                        "The selected visuals are not all of one type: the cards they share are \
+                         under General.",
+                        "Les visuels sélectionnés ne sont pas tous du même type : les cartes \
+                         qu'ils partagent sont sous Général.",
+                    ))
+                    .color(t.text_dim),
+                );
+            } else if let (true, Some(cards)) = (list.is_empty(), pack) {
                 let enabled = cx.state("visual.format").is_ok();
                 let rules = crate::pack_cards::rules_of(v);
                 let mut pcx = crate::pack_cards::Ctx {
@@ -4558,6 +4747,20 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value) {
                 }
             }
             let mut shown = 0;
+            if !rects.is_empty() && (query.is_empty() || crate::size_card::matches(&query, l)) {
+                shown += 1;
+                let key = crate::size_card::KEY;
+                let is_open = !query.is_empty() || open.contains(key);
+                let (toggled, edit) = crate::size_card::card(ui, l, &mut size, &rects, &move_state, is_open);
+                if toggled {
+                    if open.contains(key) {
+                        open.remove(key);
+                    } else {
+                        open.insert(key.to_string());
+                    }
+                }
+                size_move = edit;
+            }
             for card in &list {
                 if !query.is_empty() && !matches(card, &query, l) {
                     continue;
@@ -4584,14 +4787,39 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value) {
     f.pending = pending;
     f.drafts = drafts;
     f.open = open;
+    f.size = size;
+    // one visual.move for every visual formatted: one undo step, refused off the page
+    if let Some(rows) = size_move {
+        match ribbon::state(app, "visual.move") {
+            Ok(()) => {
+                app.run(
+                    Call {
+                        id: "visual.move",
+                        params: json!({"page": sel.page, "visuals": rows, "within_page": true}),
+                    },
+                    Then::SizeMove,
+                );
+            }
+            Err(why) => app.panes.format.size.said = Some(format!("✕ {why}")),
+        }
+    }
     for a in acts {
         match a {
             Act::Edit {
                 key,
                 shown,
                 id,
-                params,
-            } => send(app, sel, key, shown, id, params),
+                mut params,
+            } => {
+                if multi
+                    && MANY.contains(&id)
+                    && let Some(o) = params.as_object_mut()
+                {
+                    let names: Vec<&str> = more.iter().map(|(n, _)| n.as_str()).collect();
+                    o.insert("visuals".into(), json!(names));
+                }
+                send(app, sel, key, shown, id, params)
+            }
             Act::Invoke(id) => {
                 if let Some(c) = crate::registry::find(id) {
                     let mut p = ribbon::prefill(app, c, None);
@@ -4650,7 +4878,7 @@ pub(crate) fn send(
         return;
     };
     if let Err(why) = ribbon::state(app, id) {
-        app.status = format!("{} {why}", app.lang.t("Unavailable:", "Indisponible :"));
+        app.status = crate::tr!(app.lang, "Unavailable: {why}", "Indisponible : {why}", why);
         return;
     }
     let mut p = params.as_object().cloned().unwrap_or_default();
@@ -4677,7 +4905,7 @@ pub(crate) fn send_tracked(app: &mut App, sel: &VisualSel, id: &'static str, par
         return false;
     };
     if let Err(why) = ribbon::state(app, id) {
-        app.status = format!("{} {why}", app.lang.t("Unavailable:", "Indisponible :"));
+        app.status = crate::tr!(app.lang, "Unavailable: {why}", "Indisponible : {why}", why);
         return false;
     }
     let mut p = params.as_object().cloned().unwrap_or_default();
@@ -4760,9 +4988,11 @@ fn card_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card, open: bool) -> bool {
                         )
                         .frame(false),
                     );
-                    let a11y = format!(
-                        "{} {title}",
-                        l.t("Reset to default", "Rétablir les valeurs par défaut")
+                    let a11y = crate::tr!(
+                        l,
+                        "Reset to default {title}",
+                        "Rétablir les valeurs par défaut {title}",
+                        title
                     );
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, st.is_ok(), &a11y));
                     if r.clicked() {
@@ -4849,10 +5079,11 @@ fn series_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card) {
     }
     if let Err(why) = &st {
         ui.label(
-            egui::RichText::new(format!(
-                "{} {}",
-                l.t("Unavailable:", "Indisponible :"),
-                clip(why, 120)
+            egui::RichText::new(crate::tr!(
+                l,
+                "Unavailable: {why}",
+                "Indisponible : {why}",
+                why = clip(why, 120)
             ))
             .small()
             .color(t.text_faint),
@@ -4983,14 +5214,29 @@ fn switch_ui(ui: &mut Ui, cx: &mut Cx<'_>, key: &str, to: To, def: bool, label: 
     let on = as_bool(&cx.value(key, to, Def::Bool(def))).unwrap_or(def);
     let (id, _) = edit(to, Ctl::Toggle, json!(true));
     let st = cx.state(id);
-    let r = widgets::switch(ui, on, st.is_ok(), label);
+    let mixed = cx.mixed(key, to, Def::Bool(def));
+    let name = if mixed {
+        format!("{label}, {}", mixed_word(cx.l))
+    } else {
+        label.to_string()
+    };
+    let r = widgets::switch(ui, on, st.is_ok(), &name);
     let r = match &st {
+        Ok(()) if mixed => r.on_hover_text(cx.l.t(
+            "Mixed: on for some of the selected visuals; click to set them all",
+            "Mixte : activé pour une partie des visuels sélectionnés ; cliquez pour les régler tous",
+        )),
         Ok(()) => r.on_hover_text(if on {
             cx.l.t("On: click to turn it off", "Activé : cliquez pour désactiver")
         } else {
             cx.l.t("Off: click to turn it on", "Désactivé : cliquez pour activer")
         }),
-        Err(why) => r.on_hover_text(format!("{} {why}", cx.l.t("Unavailable:", "Indisponible :"))),
+        Err(why) => r.on_hover_text(crate::tr!(
+            cx.l,
+            "Unavailable: {why}",
+            "Indisponible : {why}",
+            why
+        )),
     };
     if r.clicked() {
         cx.commit(key.to_string(), to, Ctl::Toggle, json!(!on));
@@ -5062,7 +5308,10 @@ fn styles_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card, s: &Section, run: &[&Pro
                 let (id, _) = edit(prop.to, prop.ctl, json!(true));
                 let st = cx.state(id);
                 let r = ui.add_enabled(st.is_ok(), egui::Button::selectable(on, text));
-                let name = a11y(card, s, prop, l);
+                let mut name = a11y(card, s, prop, l);
+                if cx.mixed(&key, prop.to, prop.def) {
+                    name = format!("{name}, {}", mixed_word(l));
+                }
                 r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, st.is_ok(), on, &name));
                 if r.on_hover_text(l.t(prop.en, prop.fr)).clicked() {
                     cx.commit(key, prop.to, prop.ctl, json!(!on));
@@ -5087,18 +5336,37 @@ fn prop_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card, s: &Section, prop: &Prop) 
     let st = cx.state(id);
     let enabled = st.is_ok();
     let cur = cx.value(&key, prop.to, prop.def);
+    // several visuals whose values differ: the row says so, in its name too
+    let mixed = cx.mixed(&key, prop.to, prop.def);
+    let (label, name) = if mixed {
+        let m = mixed_word(l);
+        (format!("{label} · {m}"), format!("{name}, {m}"))
+    } else {
+        (label.to_string(), name)
+    };
+    // conditional formatting is one visual's (its fields): not with several
+    let fx = |cx: &Cx<'_>| {
+        (!cx.multi())
+            .then(|| fx_target(cx.vtype, prop.to, prop.ctl))
+            .flatten()
+    };
     ui.add_enabled_ui(enabled, |ui| match prop.ctl {
         Ctl::Text => {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(label).small().color(t.text_dim));
+                ui.label(egui::RichText::new(&label).small().color(t.text_dim));
                 // a title's or subtitle's text from a field (Field value)
-                if let Some(target) = fx_target(cx.vtype, prop.to, prop.ctl) {
+                if let Some(target) = fx(cx) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         fx_ui(ui, cx, target, &name);
                     });
                 }
             });
-            let now = as_text(&cur).unwrap_or_default();
+            // mixed texts: the box starts empty, what is typed goes to every visual
+            let now = if mixed {
+                String::new()
+            } else {
+                as_text(&cur).unwrap_or_default()
+            };
             let visual = cx.sel.visual.clone();
             let entry = cx
                 .drafts
@@ -5107,11 +5375,13 @@ fn prop_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card, s: &Section, prop: &Prop) 
             if entry.0 != visual {
                 *entry = (visual, now.clone());
             }
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut entry.1)
-                    .char_limit(MAX_TEXT)
-                    .desired_width(ui.available_width()),
-            );
+            let mut edit = egui::TextEdit::singleline(&mut entry.1)
+                .char_limit(MAX_TEXT)
+                .desired_width(ui.available_width());
+            if mixed {
+                edit = edit.hint_text(mixed_word(l));
+            }
+            let r = ui.add(edit);
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, enabled, &name));
             let mut typed = None;
             if r.lost_focus() {
@@ -5148,10 +5418,10 @@ fn prop_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card, s: &Section, prop: &Prop) 
         }
         _ => {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(label).small());
+                ui.label(egui::RichText::new(&label).small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Desktop's fx button, at the right of the colour it formats
-                    if let Some(target) = fx_target(cx.vtype, prop.to, prop.ctl) {
+                    if let Some(target) = fx(cx) {
                         fx_ui(ui, cx, target, &name);
                     }
                     control(ui, cx, &key, prop, &cur, &name);
@@ -5161,15 +5431,21 @@ fn prop_ui(ui: &mut Ui, cx: &mut Cx<'_>, card: &Card, s: &Section, prop: &Prop) 
     });
     if let Err(why) = &st {
         ui.label(
-            egui::RichText::new(format!(
-                "{} {}",
-                l.t("Unavailable:", "Indisponible :"),
-                clip(why, 120)
+            egui::RichText::new(crate::tr!(
+                l,
+                "Unavailable: {why}",
+                "Indisponible : {why}",
+                why = clip(why, 120)
             ))
             .small()
             .color(t.text_faint),
         );
     }
+}
+
+/// The word a value that differs among the selected visuals shows.
+fn mixed_word(l: Lang) -> &'static str {
+    l.t("Mixed", "Mixte")
 }
 
 /// The `visual.conditional` target of a row Desktop gives an fx button: a colour of the visual's
@@ -5350,17 +5626,19 @@ fn fx_ui(ui: &mut Ui, cx: &mut Cx<'_>, target: &'static str, name: &str) {
         theme::font(12.0),
         if st.is_ok() { t.text } else { t.text_faint },
     );
-    let a = format!(
-        "{name} {}",
-        l.t("Conditional formatting", "Mise en forme conditionnelle")
+    let a = crate::tr!(
+        l,
+        "{name} Conditional formatting",
+        "{name} Mise en forme conditionnelle",
+        name
     );
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, st.is_ok(), on, &a));
     let hover = match (&st, on) {
-        (Err(why), _) => format!("{} {why}", l.t("Unavailable:", "Indisponible :")),
-        (Ok(()), true) => format!(
-            "{} ({})",
-            l.t("Conditional formatting", "Mise en forme conditionnelle"),
-            l.t("on", "activée")
+        (Err(why), _) => crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why),
+        (Ok(()), true) => crate::tr!(
+            l,
+            "Conditional formatting (on)",
+            "Mise en forme conditionnelle (activée)"
         ),
         (Ok(()), false) => l
             .t("Conditional formatting", "Mise en forme conditionnelle")
@@ -5467,7 +5745,7 @@ pub(crate) fn pick_color(
                     .desired_width(80.0)
                     .hint_text("#118DFF"),
             );
-            let a = format!("{name} {}", l.t("hex", "hex"));
+            let a = crate::tr!(l, "{name} hex", "{name} hex", name);
             er.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &a));
             let typed = entry.1.trim().to_string();
             if er.lost_focus()

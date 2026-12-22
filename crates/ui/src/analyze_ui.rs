@@ -90,7 +90,7 @@ pub fn show(ui: &mut Ui, v: &Value, l: Lang, t: &Tokens) -> Option<Act> {
                         if let Some(fix) = f.get("fix")
                             && let Some(command) = fix.get("command").and_then(Value::as_str)
                         {
-                            let label = format!("{} ({command})", l.t("Fix", "Corriger"));
+                            let label = crate::tr!(l, "Fix ({command})", "Corriger ({command})", command);
                             if ui.button(label).clicked() {
                                 act = Some(Act::Fix {
                                     command: command.to_string(),
@@ -100,8 +100,13 @@ pub fn show(ui: &mut Ui, v: &Value, l: Lang, t: &Tokens) -> Option<Act> {
                         }
                         if let Some(sug) = f.get("suggestion").and_then(Value::as_str) {
                             ui.label(
-                                RichText::new(format!("{} {sug}", l.t("Did you mean", "Vouliez-vous dire")))
-                                    .color(t.text_dim),
+                                RichText::new(crate::tr!(
+                                    l,
+                                    "Did you mean {sug}",
+                                    "Vouliez-vous dire {sug}",
+                                    sug
+                                ))
+                                .color(t.text_dim),
                             );
                         }
                     });

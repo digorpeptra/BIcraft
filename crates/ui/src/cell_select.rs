@@ -320,7 +320,7 @@ fn rows_of(app: &App, visual: &str, data: Value) -> Option<bicraft_render::hits:
     let img = crate::pages::render_at(
         &l.snap,
         &l.assets,
-        &crate::pages::font_book(),
+        &crate::pages::font_book_with(app.faces.shared()),
         crate::pages::Key::new(l.seq, page, 0.05),
         None,
         &crate::pages::GanttViews::new(),
@@ -382,12 +382,11 @@ fn copied_status(l: crate::i18n::Lang, missing: usize) -> String {
     if missing == 0 {
         l.t("Copied", "Copié").to_string()
     } else {
-        format!(
-            "{} {missing}",
-            l.t(
-                "Copied; cells whose rows could not be read were left out:",
-                "Copié ; cellules dont les lignes n'ont pas pu être lues laissées de côté :"
-            )
+        crate::tr!(
+            l,
+            "Copied; cells whose rows could not be read were left out: {missing}",
+            "Copié ; cellules dont les lignes n'ont pas pu être lues laissées de côté : {missing}",
+            missing
         )
     }
 }

@@ -78,6 +78,39 @@ fn app(n: usize) -> Harness<'static, App> {
     h
 }
 
+/// G246: a visual scrolled to rows still being read says so after half a second, keeps saying it
+/// through the moves made meanwhile, and stops once they are drawn; the first rows never do.
+#[test]
+fn a_visual_waiting_for_its_rows_says_so_without_blinking() {
+    let words = "Reading the data…";
+    let mut h = app(5000);
+    let says = |h: &Harness<'_, App>| h.query_by_label(words).is_some();
+    let now = |h: &Harness<'_, App>| h.ctx.input(|i| i.time);
+    h.state_mut().rows.stalled = true;
+    h.state_mut().scroll.insert("rows".into(), 3000);
+    h.step();
+    let t = now(&h);
+    let mut said = false;
+    for k in 0..40 {
+        // the reader goes on scrolling
+        h.state_mut().scroll.insert("rows".into(), 3000 + 40 * k);
+        h.step();
+        let waited = now(&h) - t;
+        if waited < 0.4 {
+            assert!(!says(&h), "said after {waited} s");
+        }
+        assert!(!said || says(&h), "the words went after {waited} s");
+        said |= says(&h);
+    }
+    assert!(said, "nothing said after {} s", now(&h) - t);
+    // the rows come
+    h.state_mut().rows = crate::visual_rows::Rows::default();
+    settle(&mut h);
+    steps(&mut h, 80);
+    assert!(!says(&h));
+    assert!(drawn(&h).contains(&4560), "{:?}", drawn(&h));
+}
+
 /// Steps until no command waits and the page drawn is the latest.
 fn settle(h: &mut Harness<'_, App>) {
     for _ in 0..80 {

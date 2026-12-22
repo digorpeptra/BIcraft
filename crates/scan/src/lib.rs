@@ -2881,6 +2881,11 @@ impl Ranged for DistinctPairs {
     }
 }
 
+/// [`SparseDistinct::count_union`] marks a bitmap from one code per this many of the column's: the
+/// bitmap took 1/2 to 1/5 of the sort's time there, over columns of 20,000 to 100,000,000 codes in
+/// 2 and 30 groups, and as long as the sort at one code per 256 to 512 (docs/benchmarks.md).
+const BITMAP_UNION: usize = 128;
+
 /// Distinct codes per group, sorted: group `g`'s are `codes[offsets[g]..offsets[g + 1]]`.
 #[derive(Debug, Clone)]
 pub struct SparseDistinct {
@@ -2909,8 +2914,38 @@ impl SparseDistinct {
         (c.len() as u64, c.first() == Some(&0))
     }
 
-    /// [`SparseDistinct::count`] of the union of several groups.
-    pub fn count_union(&self, groups: &[usize]) -> (u64, bool) {
+    /// [`SparseDistinct::count`] of the union of several groups: the groups' codes marked in a
+    /// bitmap of `card` bits when they are many enough for it to win ([`BITMAP_UNION`]) and it is
+    /// within `max_bytes`, else sorted together.
+    pub fn count_union(&self, groups: &[usize], max_bytes: usize) -> (u64, bool) {
+        let codes = groups
+            .iter()
+            .map(|g| self.group(*g).len())
+            .fold(0, usize::saturating_add);
+        let words = self.card.div_ceil(64);
+        if codes.saturating_mul(BITMAP_UNION) >= self.card
+            && words.saturating_mul(8) <= max_bytes
+            && let Some(n) = self.count_marked(groups, words)
+        {
+            return n;
+        }
+        self.count_sorted(groups)
+    }
+
+    /// [`SparseDistinct::count_union`] by a bitmap of `words` words; `None`: a code past it.
+    fn count_marked(&self, groups: &[usize], words: usize) -> Option<(u64, bool)> {
+        let mut bits = vec![0u64; words];
+        for g in groups {
+            for c in self.group(*g) {
+                *bits.get_mut((*c / 64) as usize)? |= 1u64 << (*c % 64);
+            }
+        }
+        let n = bits.iter().map(|w| u64::from(w.count_ones())).sum();
+        Some((n, bits.first().is_some_and(|w| w & 1 == 1)))
+    }
+
+    /// [`SparseDistinct::count_union`] by sorting the groups' codes together.
+    fn count_sorted(&self, groups: &[usize]) -> (u64, bool) {
         let mut all: Vec<u32> = groups
             .iter()
             .flat_map(|g| self.group(*g).iter().copied())

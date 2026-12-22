@@ -234,6 +234,16 @@ pub struct SourceOptions {
     /// Where the evaluation records the local files and folders it read and whether it read
     /// anything without a stamp ([`stamp`]); `None` (the default): nothing is recorded.
     pub trace: Option<stamp::Trace>,
+    /// Where the query's step tables are read from and kept for later evaluations
+    /// ([`m::StepReuse`]); `None` (the default): every step is evaluated, nothing is kept.
+    pub reuse: Option<m::StepReuse>,
+    /// What stops the evaluation where it checks its time budget ([`m::Cancel`]): it then fails
+    /// with [`m::CANCELLED`]. `None` (the default): it runs to its end or its time budget.
+    pub cancel: Option<m::Cancel>,
+    /// Every step evaluated row by row by the evaluator, none by blocks of columns
+    /// (docs/formats/data-sources.md, *Steps by blocks*): the same tables, slower. For the tests
+    /// and benchmarks that compare the two; no command sets it.
+    pub by_rows: bool,
 }
 
 /// One typed column.

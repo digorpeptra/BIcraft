@@ -356,7 +356,7 @@ impl Plan {
                         heap = Some(h);
                         template = Some(Table {
                             columns: t.columns.clone(),
-                            rows: Vec::new(),
+                            rows: Vec::new().into(),
                             keys: t.keys.clone(),
                             partition: t.partition.clone(),
                             cube: None,

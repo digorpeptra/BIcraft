@@ -482,10 +482,7 @@ fn value_text(s: &str, tone: Tone, t: &Tokens) -> RichText {
 /// `n` with its thousands grouped (`100,000`, `100 000` in French).
 pub fn count(n: usize, l: Lang) -> String {
     let digits = n.to_string();
-    let sep = match l {
-        Lang::En => ',',
-        Lang::Fr => ' ',
-    };
+    let sep = l.separators().0;
     let mut out = String::new();
     for (i, ch) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
@@ -496,19 +493,44 @@ pub fn count(n: usize, l: Lang) -> String {
     out
 }
 
+/// `1 row`, `12,345 rows`.
+pub fn rows_text(n: usize, l: Lang) -> String {
+    crate::trn!(
+        l,
+        n,
+        ["{n} row", "{n} rows"],
+        ["{n} ligne", "{n} lignes"],
+        n = count(n, l)
+    )
+}
+
+/// `1 column`, `12 columns`.
+pub fn columns_text(n: usize, l: Lang) -> String {
+    crate::trn!(
+        l,
+        n,
+        ["{n} column", "{n} columns"],
+        ["{n} colonne", "{n} colonnes"]
+    )
+}
+
 fn summary(ui: &mut Ui, g: &Grid, t: &Tokens, l: Lang) {
     let mut s = format!(
-        "{} {} · {} {}",
-        count(g.rows.len(), l),
-        l.t("rows", "lignes"),
-        g.columns.len(),
-        l.t("columns", "colonnes")
+        "{} · {}",
+        rows_text(g.rows.len(), l),
+        columns_text(g.columns.len(), l)
     );
     if g.rows_left_out > 0 {
-        s.push_str(&format!(
-            " · {} {}",
-            count(g.rows_left_out, l),
-            l.t("more rows in the JSON", "lignes de plus dans le JSON")
+        s.push_str(" · ");
+        s.push_str(&crate::trn!(
+            l,
+            g.rows_left_out,
+            ["{n} more row in the JSON", "{n} more rows in the JSON"],
+            [
+                "{n} ligne de plus dans le JSON",
+                "{n} lignes de plus dans le JSON"
+            ],
+            n = count(g.rows_left_out, l)
         ));
     }
     ui.label(RichText::new(s).small().color(t.text_dim));
@@ -544,7 +566,7 @@ fn tree(ui: &mut Ui, n: &Node, grids: &mut [Grid], salt: egui::Id, depth: usize,
             }
             Node::Grid(i) => {
                 let rows = grids.get(*i).map_or(0, |g| g.rows.len());
-                let head = format!("{k} · {} {}", count(rows, l), l.t("rows", "lignes"));
+                let head = format!("{k} · {}", rows_text(rows, l));
                 egui::CollapsingHeader::new(RichText::new(head).color(t.text))
                     .id_salt(salt.with(("answer-node", depth, &k)))
                     .default_open(depth < 4)
@@ -561,7 +583,13 @@ fn tree(ui: &mut Ui, n: &Node, grids: &mut [Grid], salt: egui::Id, depth: usize,
                     .show(ui, |ui| tree(ui, v, grids, salt, depth + 1, t, l));
             }
             Node::List(items, _) => {
-                let head = format!("{k} · {} {}", items.len(), l.t("items", "éléments"));
+                let n = crate::trn!(
+                    l,
+                    items.len(),
+                    ["{n} item", "{n} items"],
+                    ["{n} élément", "{n} éléments"]
+                );
+                let head = format!("{k} · {n}");
                 egui::CollapsingHeader::new(RichText::new(head).color(t.text))
                     .id_salt(salt.with(("answer-node", depth, &k)))
                     .default_open(depth < 2 && items.len() <= 24)
@@ -571,7 +599,7 @@ fn tree(ui: &mut Ui, n: &Node, grids: &mut [Grid], salt: egui::Id, depth: usize,
     }
     if left > 0 {
         ui.label(
-            RichText::new(format!("… {left} {}", l.t("more", "de plus")))
+            RichText::new(crate::tr!(l, "… {left} more", "… {left} de plus", left))
                 .small()
                 .color(t.text_faint),
         );
@@ -623,10 +651,14 @@ pub fn grid(ui: &mut Ui, g: &mut Grid, salt: egui::Id, max_h: f32, t: &Tokens, l
         }
         if g.columns_left_out > 0 {
             ui.label(
-                RichText::new(format!(
-                    "{} {}",
+                RichText::new(crate::trn!(
+                    l,
                     g.columns_left_out,
-                    l.t("more columns in the JSON", "colonnes de plus dans le JSON")
+                    ["{n} more column in the JSON", "{n} more columns in the JSON"],
+                    [
+                        "{n} colonne de plus dans le JSON",
+                        "{n} colonnes de plus dans le JSON"
+                    ]
                 ))
                 .small()
                 .color(t.text_dim),

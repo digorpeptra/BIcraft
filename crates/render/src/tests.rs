@@ -6721,6 +6721,32 @@ fn a_multi_row_card_of_3000_cards_scrolls_to_its_last_through_a_window() {
 }
 
 #[test]
+fn a_table_that_only_says_it_has_more_rows_scrolls_past_those_it_gives() {
+    // G238: a large table gives its first rows and how many rows it has more than
+    // (`total_rows_over`, `total_rows` null): the scroll range passes the rows given, so the app
+    // reads on, and a window that knows of more rows stretches it
+    let cols = json!([{"name": "Region", "role": "Values", "kind": "column", "data_type": "string"}]);
+    let rows = |from: usize, to: usize, over: usize| {
+        let mut d = rows_window(cols.clone(), "T", &[], from, to);
+        d["total_rows"] = Value::Null;
+        d["total_rows_over"] = json!(over);
+        d["truncated"] = json!(true);
+        d
+    };
+    let page = snap(json!([vis("t", "tableEx", 10.0, 300.0, rows(0, 1000, 1000))]));
+    let visual = &page["report"]["pages"][0]["visuals"][0];
+    assert!(crate::further::further(visual).is_some(), "{visual}");
+    let (view, _) = further_view(&page, "t", 0, None);
+    assert_eq!(view["count"], 1001, "{view}");
+    let (view, text) = further_view(&page, "t", 1500, Some(rows(1300, 2300, 2800)));
+    assert_eq!(view["count"], 2801, "{view}");
+    assert!(text.contains(&"T1500".into()), "{text:?}");
+    let words = crate::words::text_tables(&page, 0, &FontBook::bundled_only(), None, 5);
+    let words = &words["t"];
+    assert!(words.more && words.total > words.rows.len(), "{words:?}");
+}
+
+#[test]
 fn list_slicers_of_3000_items_scroll_to_their_last_through_a_window() {
     // #35: a classic list slicer, a new list slicer and a button slicer of 3,000 values, the
     // snapshot giving the first 1,000: every item is in the scroll range, and a window read past
@@ -6748,6 +6774,76 @@ fn list_slicers_of_3000_items_scroll_to_their_last_through_a_window() {
         let (_, text) = further_view(&snapshot, "s", 1_000_000, Some(w));
         assert!(text.contains(&"S2999".into()), "{ty}: {text:?}");
         assert!(!text.contains(&"S0000".into()), "{ty}: {text:?}");
+    }
+}
+
+/// G246: rows, cards and items not read yet keep their place under the thumb, each a pale line,
+/// where nothing was drawn.
+#[test]
+fn rows_not_read_yet_are_drawn_as_lines_at_their_place() {
+    let cols = json!([{"name": "Region", "role": "Values", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Values", "kind": "measure"}]);
+    for (ty, theme) in [
+        ("tableEx", Value::Null),
+        ("multiRowCard", Value::Null),
+        ("multiRowCard", json!({"name": "F", "fluent2": true})),
+        ("slicer", Value::Null),
+        ("listSlicer", Value::Null),
+        ("advancedSlicerVisual", Value::Null),
+    ] {
+        let mut page = snap(json!([vis(
+            "s",
+            ty,
+            10.0,
+            300.0,
+            rows_window(cols.clone(), "S", &[json!(1)], 0, 1000)
+        )]));
+        page["report"]["theme"] = theme.clone();
+        let o = RenderOptions {
+            hits: true,
+            raw: true,
+            scale: 1.0,
+            scroll: HashMap::from([("s".to_string(), 1500)]),
+            read_further: std::collections::HashSet::from(["s".to_string()]),
+            ..opts()
+        };
+        let img = render_page(
+            &page,
+            0,
+            &HashMap::<String, Vec<u8>>::new(),
+            &FontBook::bundled_only(),
+            &o,
+        )
+        .unwrap();
+        let (view, bar) = img
+            .hits
+            .iter()
+            .find_map(|h| match &h.action {
+                hits::HitAction::Menu(m) if m["kind"] == "scroll_view" => Some((m.clone(), h.shape.bounds())),
+                _ => None,
+            })
+            .unwrap();
+        let n = |k: &str| view[k].as_f64().unwrap_or(0.0) as f32;
+        // down the visual, over its left half: the runs of lines of pixels where something is drawn
+        let (left, top) = (bar.0 + n("area_x"), bar.1 + n("area_y"));
+        let drawn = |y: f32| {
+            let at = |x: f32| (y as usize * img.width as usize + x as usize) * 4;
+            img.rgba
+                .get(at(left + 1.0)..at(left + n("area_w") / 2.0))
+                .is_some_and(|line| line.iter().any(|c| *c < 250))
+        };
+        let mut runs = 0;
+        let mut on = false;
+        for k in 0..n("area_h") as usize {
+            let here = drawn(top + k as f32);
+            runs += usize::from(here && !on);
+            on = here;
+        }
+        let shown = n("shown") as usize;
+        assert!(
+            shown > 1 && runs >= shown,
+            "{ty} {theme}: {runs} lines for {shown} rows"
+        );
     }
 }
 
@@ -7053,8 +7149,9 @@ fn a_waterfalls_breakdown_scrolls_past_1000_categories_through_a_window() {
 
 #[test]
 fn a_line_chart_of_5000_categories_scrolls_to_its_last_through_a_window() {
-    // #35: a line over a categorical axis fits up to 400 categories, then scrolls them as a
-    // column chart does; a window read past the snapshot's 1,000 puts every category in the
+    // #35: a line over a categorical axis scrolls its categories past the least category width
+    // as a column chart does (Desktop 2.161.851.0, `crates/engine/tests/desktop/overflow_g165.json`);
+    // a window read past the snapshot's 1,000 puts every category in the
     // scroll range and draws its categories where the whole data draws them
     let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
                       {"name": "Total", "role": "Y", "kind": "measure"}]);
@@ -7098,10 +7195,14 @@ fn a_line_chart_of_5000_categories_scrolls_to_its_last_through_a_window() {
     let (_, text) = further_view(&snapshot, "l", 500, Some(w));
     assert!(!named(&text).is_empty(), "{text:?}");
     assert_eq!(named(&text), named(&whole));
-    // 400 categories or fewer still fit without a scroll bar
-    let fit: Vec<Value> = rows.iter().take(400).cloned().collect();
+    // as many categories as the least width allows fit without a scroll bar; 400 no longer do
+    let fit: Vec<Value> = rows.iter().take(10).cloned().collect();
     let (view, _) = further_view(&page(data(cols.clone(), Value::Array(fit))), "l", 0, None);
     assert!(view.is_null(), "{view}");
+    let many: Vec<Value> = rows.iter().take(400).cloned().collect();
+    let (view, _) = further_view(&page(data(cols.clone(), Value::Array(many))), "l", 0, None);
+    let shown = view["shown"].as_u64().unwrap_or(0);
+    assert!(shown > 0 && shown < 400, "{view}");
 }
 
 #[test]

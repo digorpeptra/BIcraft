@@ -61,6 +61,7 @@ impl StructEval {
                 rows_per_visual: max_rows,
                 top_rows: false,
                 offset: 0,
+                reduce: false,
                 table_rows: max_rows,
                 fallback_rows: max_rows,
                 budget: MAX_TOTAL,
@@ -186,9 +187,9 @@ impl StructEval {
         &mut self,
         table: &str,
         column: &str,
-        values: &[CellValue],
+        values: Vec<CellValue>,
     ) -> Result<(), String> {
-        let data = Arc::new(ColData::from_stored(values.to_vec()).map_err(|m| match m {
+        let data = Arc::new(ColData::from_stored(values).map_err(|m| match m {
             Miss::Unavailable(r) | Miss::Error(r) => r,
         })?);
         let lower = table.to_lowercase();

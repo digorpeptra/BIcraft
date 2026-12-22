@@ -95,6 +95,10 @@ pub const LICENSE_FILES: &[(&str, &str)] = &[
         "licenses/lucide/LICENSE",
         include_str!("../about/licenses/lucide/LICENSE"),
     ),
+    (
+        "licenses/aws-lc/LICENSE",
+        include_str!("../about/licenses/aws-lc/LICENSE"),
+    ),
 ];
 
 /// The whole text: the notices, then each licence file under a heading.

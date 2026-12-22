@@ -21,7 +21,7 @@ the gap is listed.
 | **OPC** | ECMA-376 Part 2 / ISO/IEC 29500-2, Open Packaging Conventions: part names, part-name equivalence (ASCII case-insensitive), percent-encoding of part names, the Content Types stream (`Default` / `Override`) |
 | **SCHEMAS** | Microsoft's JSON schemas, <https://github.com/microsoft/json-schemas/tree/main/fabric>, vendored under `crates/pbir/schemas/` |
 | **OBS** | Structure of files Desktop saved. Two PBIX files and two PBIT files saved by Desktop 2.158.1304.0, held locally and never committed. Only their structure was read, with `cargo xtask pkg-oracle observe`, which prints no content. |
-| **ORA-x** | Oracle case `x`. A BIcraft-generated file with one fact changed (`cargo xtask pkg-oracle mutate`) was opened in Desktop 2.159.883.0 by `tools/packaging-oracle/run.ps1`. **accept** means the report page appeared and its card showed the value Desktop's engine computed. **refuse** means the page never appeared: Desktop fell back to an empty report, usually with an error dialog. |
+| **ORA-x** | Oracle case `x`. A BIcraft-generated file with one fact changed (`cargo xtask pkg-oracle mutate`) was opened in Desktop 2.159.883.0 by `oracles/packaging-oracle/run.ps1`. **accept** means the report page appeared and its card showed the value Desktop's engine computed. **refuse** means the page never appeared: Desktop fell back to an empty report, usually with an error dialog. |
 | **G26** | The black-box runs recorded in pbix-package.md §9–11, pbit.md and pbip.md: Desktop opening our files and variants of them, and .NET's public `System.IO.Packaging` API used as an oracle. |
 
 Base files for the ORA cases are made by `bicraft-cli run` from the commands in the oracle steps
@@ -204,7 +204,7 @@ bicraft-cli run --file $w\base\cmds.json    # probe.pbix, probe.pbit
 bicraft-cli convert $w\base\probe.pbix $w\base\proj\probe.pbip
 cargo xtask pkg-oracle mutate $w\base\probe.pbit $w\base\probe.pbix $w\base\proj $w\m
 # takes $env:BICRAFT_LOCKS_DIR\desktop per case and waits 90 s between cases
-tools\packaging-oracle\run.ps1 -Cases $w\m\cases.json -Out $w\results.json [-Only v01,v02]
+oracles\packaging-oracle\run.ps1 -Cases $w\m\cases.json -Out $w\results.json [-Only v01,v02]
 cargo xtask pkg-oracle observe <file.pbix | file.pbit | project folder>   # structure only
 ```
 
@@ -235,5 +235,5 @@ and nothing for the accepted cases.
 - **Tolerant**: PK-VER-COPILOT (the `/Version` raise is not needed).
 - **Not done**: a fresh Desktop "Save as" (PBIX / PBIT / PBIP) driven through UI Automation. The
   structure of what Desktop writes comes from the Desktop-saved local files (OBS) and from the
-  project saves of G26 (pbip.md "Desktop answers"). `tools/packaging-oracle/cdp.mjs` and
+  project saves of G26 (pbip.md "Desktop answers"). `oracles/packaging-oracle/cdp.mjs` and
   `uia-tree.ps1` are the starting point for that step.

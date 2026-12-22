@@ -536,7 +536,7 @@ pub(crate) fn force(interp: &mut Interp, r: &Remote) -> Res<Rc<Table>> {
             }
             Table {
                 columns,
-                rows,
+                rows: rows.into(),
                 keys: Vec::new(),
                 partition: None,
                 cube: None,
@@ -1191,7 +1191,7 @@ fn fetch(interp: &mut Interp, r: &Remote, plan: &Plan) -> Res<Table> {
     })?;
     Ok(Table {
         columns,
-        rows,
+        rows: rows.into(),
         keys: Vec::new(),
         partition: None,
         cube: None,
@@ -1218,12 +1218,7 @@ fn with_computed(interp: &mut Interp, mut t: Table, computed: &[Computed]) -> Re
         if let Some(col) = t.columns.pop() {
             let at = c.at.min(t.columns.len());
             t.columns.insert(at, col);
-            for row in &mut t.rows {
-                if let Some(v) = row.pop() {
-                    let at = c.at.min(row.len());
-                    row.insert(at, v);
-                }
-            }
+            t.rows.move_last(c.at);
         }
     }
     Ok(t)

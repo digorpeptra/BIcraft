@@ -29,7 +29,7 @@ pub enum ClientCert {
 /// The thumbprint of a certificate (its DER bytes).
 pub fn thumbprint(der: &[u8]) -> Thumbprint {
     let mut out = [0u8; 32];
-    out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, der).as_ref());
+    out.copy_from_slice(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der).as_ref());
     out
 }
 

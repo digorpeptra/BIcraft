@@ -776,10 +776,10 @@ fn open(app: &mut App, path: &str, frame: u64) -> Outcome {
 }
 
 /// The window has nothing left to do: no source about to start, the document's snapshot here
-/// (or its error), every command answered, every bound visual's data computed, and the page
-/// shown drawn.
-fn idle(app: &App) -> bool {
-    if app.opening() || app.calls_pending() > 0 {
+/// (or its error), every command answered, every bound visual's data computed, the faces its
+/// characters need looked for, and the page shown drawn.
+pub(crate) fn idle(app: &App) -> bool {
+    if app.opening() || app.calls_pending() > 0 || app.faces.pending() {
         return false;
     }
     if !app.has_doc() {
@@ -1227,7 +1227,7 @@ pub fn inspect(app: &App, ctx: &egui::Context) -> Value {
     json!({
         "title": app.window_title(),
         "shell": if app.caps().open_files { "desktop" } else { "browser" },
-        "lang": match app.lang { crate::i18n::Lang::En => "en", crate::i18n::Lang::Fr => "fr" },
+        "lang": app.lang.tag(),
         "theme": app.prefs.theme.name(),
         "window": {"width": rect.width(), "height": rect.height(), "pixelsPerPoint": ctx.pixels_per_point()},
         "view": app.tab.name(),

@@ -274,3 +274,38 @@ fn a_partition_of_several_segments_has_segment_map_type_1() {
     let editor = DataModelEditor::open(&part, &bicraft_pbix::DataModelLimits::default()).unwrap();
     assert_eq!(editor.row_count("Big").unwrap(), Some(rows as u64));
 }
+
+/// `ColumnStorage.Locale` of the text columns (`Name` of `Product`) of a `DataModel` part.
+fn text_locales(part: &[u8]) -> Vec<i64> {
+    let abf = bicraft_xpress9::decompress_datamodel(part, 1 << 30).unwrap();
+    let abf = bicraft_abf::Abf::parse(&abf).unwrap();
+    let db = bicraft_sqlite::Database::from_bytes(abf.metadata_sqlitedb().unwrap()).unwrap();
+    db.query_all("ColumnStorage")
+        .unwrap()
+        .iter()
+        .filter(|r| r["Name"].as_str().is_some_and(|n| n.starts_with("Name")))
+        .map(|r| r["Locale"].as_i64().unwrap())
+        .collect()
+}
+
+/// The text columns carry their model's language, whose rules their dictionaries follow (G236).
+/// They all said 1033 (en-US): Power BI Desktop then took `ILIK` and `ilik` of a tr-TR model as
+/// one text, found it twice in the dictionary and refused the file (the observation read here).
+#[test]
+fn text_columns_carry_the_language_of_the_model() {
+    let seen: serde_json::Value =
+        serde_json::from_str(include_str!("../../engine/tests/desktop/text_languages.json")).unwrap();
+    let cultures = seen["cultures"].as_array().unwrap();
+    assert_eq!(cultures.len(), 3);
+    for c in cultures {
+        let mut m = model();
+        m.culture = c["culture"].as_str().map(String::from);
+        let part = bicraft_pbix::fresh::build_data_model_at(&m, &data(), NOW).unwrap();
+        assert_eq!(
+            text_locales(&part),
+            [c["lcid"].as_i64().unwrap()],
+            "{}",
+            c["culture"]
+        );
+    }
+}

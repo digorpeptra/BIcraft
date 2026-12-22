@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use bicraft_dax::ast::Expr;
 use bicraft_dax::visual_calc;
-use bicraft_locale::collation;
+use bicraft_locale::collation::TextOrder;
 use bicraft_report::query::{self, projection_meta, visual_calc as calc_of};
 use bicraft_report::{FieldRef, Visual};
 use serde_json::{Map, Value, json};
@@ -241,7 +241,7 @@ fn unsupported<T>(why: impl Into<String>) -> Result<T, Fail> {
 
 /// Ascending order of axis keys: blank numbers between the negative numbers and zero, blank text
 /// before every text (`DEFAULT`), or blanks first / last.
-fn cmp_v(a: &V, b: &V, blanks: Blanks) -> Ordering {
+fn cmp_v(lang: TextOrder, a: &V, b: &V, blanks: Blanks) -> Ordering {
     match (a, b) {
         (V::Blank, V::Blank) => Ordering::Equal,
         (V::Blank, other) | (other, V::Blank) => {
@@ -258,7 +258,7 @@ fn cmp_v(a: &V, b: &V, blanks: Blanks) -> Ordering {
             if matches!(a, V::Blank) { o } else { o.reverse() }
         }
         (V::Num(x), V::Num(y)) => number_order(*x, *y),
-        (V::Text(x), V::Text(y)) => collation::compare(x, y),
+        (V::Text(x), V::Text(y)) => lang.compare(x, y),
         (V::Bool(x), V::Bool(y)) => x.cmp(y),
         (x, y) => rank(x).cmp(&rank(y)),
     }
@@ -307,6 +307,8 @@ struct Level {
 /// every field per cell).
 #[derive(Debug, Clone, Default)]
 struct Matrix {
+    /// The order of texts in the model's language.
+    lang: TextOrder,
     /// Row-axis grouping fields, top level first (positions among the visual's fields).
     rows: Vec<usize>,
     /// Column-axis grouping fields.
@@ -1105,7 +1107,7 @@ impl<'m> Eval<'m> {
         };
         keyed.sort_by(|a, b| {
             for (i, (x, y)) in a.1.iter().zip(&b.1).enumerate() {
-                let o = cmp_v(x, y, w.blanks);
+                let o = cmp_v(m.lang, x, y, w.blanks);
                 let o = if desc.get(i).copied().unwrap_or(false) {
                     o.reverse()
                 } else {
@@ -1116,7 +1118,7 @@ impl<'m> Eval<'m> {
                 }
             }
             for (i, (x, y)) in a.2.iter().zip(&b.2).enumerate() {
-                let o = cmp_v(x, y, w.blanks);
+                let o = cmp_v(m.lang, x, y, w.blanks);
                 let o = if axis_desc.get(i).copied().unwrap_or(false) {
                     o.reverse()
                 } else {
@@ -1139,7 +1141,7 @@ impl<'m> Eval<'m> {
                     (Some(a), Some(b)) => {
                         a.1.iter()
                             .zip(&b.1)
-                            .all(|(x, y)| cmp_v(x, y, w.blanks) == Ordering::Equal)
+                            .all(|(x, y)| cmp_v(m.lang, x, y, w.blanks) == Ordering::Equal)
                     }
                     _ => false,
                 };
@@ -1306,7 +1308,7 @@ impl<'m> Eval<'m> {
                 }
                 let a = self.eval(lhs, cx, env, d)?;
                 let b = self.eval(rhs, cx, env, d)?;
-                binary(&up, &a, &b)
+                binary(self.m.lang, &up, &a, &b)
             }
             Expr::Var { bindings, body, .. } => {
                 let mut env: Vec<(String, Val)> = env.to_vec();
@@ -1935,7 +1937,7 @@ impl<'m> Eval<'m> {
                     .ok_or_else(|| Fail::Unsupported(format!("no field [{name}]")))?;
                 let lv = cx.lv();
                 let vals: Vec<V> = cx.cells().into_iter().map(|r| self.m.cell(lv, r, f)).collect();
-                Ok(aggregate(up, &vals))
+                Ok(aggregate(self.m.lang, up, &vals))
             }
             "SUMX" | "AVERAGEX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX" => {
                 if matches!(up, "SUMX" | "AVERAGEX" | "COUNTX")
@@ -1954,7 +1956,11 @@ impl<'m> Eval<'m> {
                     vals.push(self.eval(e, &Cx::Cell(lv, r), env, d)?);
                 }
                 let base = up.trim_end_matches('X');
-                Ok(aggregate(if base == "COUNTA" { "COUNTA" } else { base }, &vals))
+                Ok(aggregate(
+                    self.m.lang,
+                    if base == "COUNTA" { "COUNTA" } else { base },
+                    &vals,
+                ))
             }
             "COUNTROWS" => {
                 if let Some((_, span)) = self.span_of(need0()?, cx, env, d)? {
@@ -1977,7 +1983,7 @@ impl<'m> Eval<'m> {
                 let mut i = 1usize;
                 while let (Some(w), Some(r)) = (arg(args, i), arg(args, i.saturating_add(1))) {
                     let wv = self.eval(w, cx, env, d)?;
-                    if binary("=", &v, &wv)? == V::Bool(true) {
+                    if binary(self.m.lang, "=", &v, &wv)? == V::Bool(true) {
                         return self.eval(r, cx, env, d);
                     }
                     i = i.saturating_add(2);
@@ -2040,7 +2046,7 @@ impl<'m> Eval<'m> {
                     None => return unsupported(format!("{up} with one argument")),
                 };
                 let vals = [a, b];
-                Ok(aggregate(up, &vals))
+                Ok(aggregate(self.m.lang, up, &vals))
             }
             "ABS" | "SQRT" | "INT" | "SIGN" | "EXP" | "LN" => {
                 let v = self.eval(need0()?, cx, env, d)?;
@@ -2127,11 +2133,11 @@ fn lookup_eq(cell: &V, want: &V) -> bool {
     match (cell, want) {
         (V::Blank, V::Blank) => true,
         (V::Blank, _) | (_, V::Blank) => false,
-        _ => binary("=", cell, want).is_ok_and(|v| v == V::Bool(true)),
+        _ => binary(TextOrder::default(), "=", cell, want).is_ok_and(|v| v == V::Bool(true)),
     }
 }
 
-fn aggregate(f: &str, vals: &[V]) -> V {
+fn aggregate(lang: TextOrder, f: &str, vals: &[V]) -> V {
     let nums: Vec<f64> = vals.iter().filter_map(V::num).collect();
     match f {
         "SUM" => {
@@ -2151,9 +2157,9 @@ fn aggregate(f: &str, vals: &[V]) -> V {
         "MIN" | "MAX" => {
             let it = vals.iter().filter(|v| **v != V::Blank);
             let best = if f == "MIN" {
-                it.min_by(|a, b| cmp_v(a, b, Blanks::Default))
+                it.min_by(|a, b| cmp_v(lang, a, b, Blanks::Default))
             } else {
-                it.max_by(|a, b| cmp_v(a, b, Blanks::Default))
+                it.max_by(|a, b| cmp_v(lang, a, b, Blanks::Default))
             };
             best.cloned().unwrap_or(V::Blank)
         }
@@ -2174,7 +2180,7 @@ fn count(n: usize) -> V {
     if n == 0 { V::Blank } else { V::Num(n as f64) }
 }
 
-fn binary(op: &str, a: &V, b: &V) -> Result<V, Fail> {
+fn binary(lang: TextOrder, op: &str, a: &V, b: &V) -> Result<V, Fail> {
     let num = |v: &V| -> Result<f64, Fail> {
         match v {
             V::Blank => Ok(0.0),
@@ -2214,7 +2220,14 @@ fn binary(op: &str, a: &V, b: &V) -> Result<V, Fail> {
         "&" => Ok(V::Text(format!("{}{}", a.text(), b.text()))),
         "=" | "==" | "<>" | "<" | ">" | "<=" | ">=" => {
             let o = match (a, b) {
-                (V::Text(_), _) | (_, V::Text(_)) => collation::compare_without_case(&a.text(), &b.text()),
+                (V::Text(_), _) | (_, V::Text(_)) => {
+                    // `=` is the same in every language
+                    let lang = match op {
+                        "=" | "==" | "<>" => TextOrder::default(),
+                        _ => lang,
+                    };
+                    lang.compare_without_case(&a.text(), &b.text())
+                }
                 _ => {
                     if op == "==" && (*a == V::Blank) != (*b == V::Blank) {
                         return Ok(V::Bool(false));
@@ -2468,6 +2481,7 @@ pub(super) fn apply(
     let aligned = v.fields.len() == base_width && is_group.len() >= base_width;
     // the axes, by role
     let mut m = Matrix {
+        lang: ctx.text_order(),
         names: sp.names.clone(),
         ..Matrix::default()
     };

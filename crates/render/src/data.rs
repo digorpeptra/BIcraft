@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use bicraft_locale::collation::TextOrder;
 use serde_json::Value;
 
 use crate::canvas::Rgb;
@@ -164,8 +165,9 @@ pub fn key_of(x: &Value) -> String {
         other => format!("object:{}", clip(&other.to_string(), 200)),
     }
 }
-/// Order of raw values: blanks first, numbers numerically, text by its characters.
-pub fn cmp_raw(a: &Value, b: &Value) -> std::cmp::Ordering {
+/// Order of raw values: blanks first, numbers numerically, texts as the model's language lists
+/// them (`lang`: [`Ctx::order`]).
+pub fn cmp_raw(lang: TextOrder, a: &Value, b: &Value) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (a.is_null(), b.is_null()) {
         (true, true) => return Ordering::Equal,
@@ -176,16 +178,15 @@ pub fn cmp_raw(a: &Value, b: &Value) -> std::cmp::Ordering {
     if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
         return x.partial_cmp(&y).unwrap_or(Ordering::Equal);
     }
-    let (x, y) = (st(a), st(b));
-    x.to_lowercase().cmp(&y.to_lowercase()).then(x.cmp(&y))
+    lang.compare_listed(&st(a), &st(b))
 }
 
 /// Orders two values of column `c`: by their model sort-by keys when the column has them (a
 /// value without one after those with one), then as `cmp_raw`.
-pub fn cmp_col(c: Option<&Col>, a: &Value, b: &Value) -> std::cmp::Ordering {
+pub fn cmp_col(lang: TextOrder, c: Option<&Col>, a: &Value, b: &Value) -> std::cmp::Ordering {
     if let Some(keys) = c.and_then(|c| c.sort_keys.as_ref()) {
         let o = match (keys.get(&key_of(a)), keys.get(&key_of(b))) {
-            (Some(x), Some(y)) => cmp_raw(x, y),
+            (Some(x), Some(y)) => cmp_raw(lang, x, y),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => std::cmp::Ordering::Equal,
@@ -194,7 +195,7 @@ pub fn cmp_col(c: Option<&Col>, a: &Value, b: &Value) -> std::cmp::Ordering {
             return o;
         }
     }
-    cmp_raw(a, b)
+    cmp_raw(lang, a, b)
 }
 
 // --- context -------------------------------------------------------------------------------
@@ -232,6 +233,8 @@ pub struct Ctx<'a> {
     /// Text box font size (px).
     pub text_px: f32,
     pub loc: Locale,
+    /// The order of texts in the model's language (whatever culture the numbers are drawn in).
+    pub order: TextOrder,
     fmts: HashMap<(String, String), String>,
     fmts_by_name: HashMap<String, String>,
     types: HashMap<(String, String), String>,
@@ -532,6 +535,7 @@ impl<'a> Ctx<'a> {
                     .or_else(|| get(model, "culture").as_str())
                     .unwrap_or("en-US"),
             ),
+            order: TextOrder::for_culture(get(model, "culture").as_str()),
             fmts,
             fmts_by_name,
             types,
@@ -1098,7 +1102,7 @@ pub struct Dataset {
     /// (the top field's entry is the grand total); empty when per-level settings are off.
     pub row_level_totals: Vec<LevelTotal>,
     pub col_level_totals: Vec<LevelTotal>,
-    /// Rows of the whole result (`data.total_rows`), more than `rows` when truncated.
+    /// Rows of the whole result ([`whole_rows`]), more than `rows` when truncated.
     pub total_rows: Option<usize>,
     /// The whole result's rows before `rows`: a window read past the snapshot's rows
     /// (`data.offset`, `visual.rows`, #35); 0 for the snapshot's own. A matrix's window counts
@@ -1344,6 +1348,13 @@ fn web_url(v: &Value) -> bool {
         && (t.to_ascii_lowercase().starts_with("http://") || t.to_ascii_lowercase().starts_with("https://"))
 }
 
+/// Rows of the whole result `d` (a visual's `data`): `total_rows`, or, of a large table that gives
+/// its first rows and only says it has more than `total_rows_over`, that number and one.
+pub(crate) fn whole_rows(d: &Value) -> Option<usize> {
+    let count = |k: &str| get(d, k).as_u64().and_then(|n| usize::try_from(n).ok());
+    count("total_rows").or_else(|| count("total_rows_over")?.checked_add(1))
+}
+
 pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
     let fields: Vec<Value> = arr(get(v, "fields"))
         .iter()
@@ -1443,10 +1454,7 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
                 col_exp: expansion(get(d, "column_expansion")),
                 row_level_totals: level_totals(get(d, "row_level_totals")),
                 col_level_totals: level_totals(get(d, "column_level_totals")),
-                total_rows: get(d, "total_rows")
-                    .as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .map(|n| n.min(1_000_000)),
+                total_rows: whole_rows(d).map(|n| n.min(1_000_000)),
                 offset: get(d, "offset")
                     .as_u64()
                     .and_then(|n| usize::try_from(n).ok())
@@ -2604,7 +2612,7 @@ pub(crate) fn chart_data_of(
                 }
             }
         }
-        series.sort_by(|a, b| cmp_col(cols.get(li), &a.raw, &b.raw));
+        series.sort_by(|a, b| cmp_col(ctx.order, cols.get(li), &a.raw, &b.raw));
         let extra: Vec<usize> = vi
             .iter()
             .copied()
@@ -2863,6 +2871,29 @@ mod tests {
         assert_eq!(cd.series.len(), 2);
         assert_eq!(cd.series[0].vals, vec![Some(1.0), Some(3.0)]);
         assert_eq!(cd.series[1].vals, vec![Some(2.0), None]);
+    }
+
+    /// A legend lists its values in the order of the model's language (G250), whatever culture
+    /// the numbers are drawn in.
+    #[test]
+    fn a_legend_follows_the_models_language() {
+        let fonts = FontBook::bundled_only();
+        for (culture, want) in [
+            (Some("fr-FR"), ["cote", "côte", "coté"]),
+            (Some("en-US"), ["cote", "coté", "côte"]),
+            (None, ["cote", "coté", "côte"]),
+        ] {
+            let snap = json!({"model": {"culture": culture}});
+            let ctx = Ctx::new(&snap, &fonts, Some("de-DE"));
+            let v = json!({"fields": [], "data": {"status": "ok",
+                "columns": [{"name": "Cat", "role": "Category", "data_type": "string"},
+                            {"name": "Leg", "role": "Series", "data_type": "string"},
+                            {"name": "Val", "role": "Y", "kind": "measure"}],
+                "rows": [["a", "coté", 1], ["a", "côte", 2], ["b", "cote", 3]]}});
+            let cd = chart_data(&dataset(&v, "col", &ctx), &ctx, None, true, 60);
+            let got: Vec<&str> = cd.series.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(got, want, "{culture:?}");
+        }
     }
 
     /// A hidden field (a visual calculation's input) is in the data but not drawn.

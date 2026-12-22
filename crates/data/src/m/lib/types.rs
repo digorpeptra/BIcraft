@@ -10,6 +10,7 @@ use std::rc::Rc;
 use super::table::col;
 use super::{Builtin, arg, b, conv_err, count, func, items, list, native, record, text};
 use crate::m::ast::Param;
+use crate::m::cols::Rows;
 use crate::m::convert;
 use crate::m::eval::Interp;
 use crate::m::value::{Column, Facet, FnSig, Func, Kind, MType, Native, Record, Res, Table, Value, expr_err};
@@ -343,7 +344,7 @@ fn table_schema(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let cols: Vec<Column> = columns(&t).into_iter().map(|(n, ty)| col(n, ty)).collect();
     let empty = Value::table(Table {
         columns: cols,
-        rows: Vec::new(),
+        rows: Rows::default(),
         keys: Vec::new(),
         partition: None,
         cube: None,

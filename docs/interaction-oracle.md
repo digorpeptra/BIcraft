@@ -15,15 +15,15 @@ evaluator.
 | `xtask/src/oracles/interactions.rs` | The scenarios (one page each), the synthetic model, the report generator: `cargo xtask oracle-gen interactions DIR [patch]` |
 | `xtask/src/oracles/interactions_collect.rs` | `cargo xtask oracle-gen interactions DIR collect [OUT.json]`: recordings → corpus |
 | `xtask/src/oracles/interactions_tests.rs` | The tests on the corpus (run on Linux, no Desktop) |
-| `xtask/interaction-oracle/record.ps1` | One recording, Windows only: Desktop, trace, driver, replay |
-| `xtask/interaction-oracle/launch.ps1` | Starts Desktop on the report with WebView2's DevTools port, finds its engine port (the port file, `msmdsrv.port.txt`, that the engine writes in its workspace folder) |
-| `xtask/interaction-oracle/trace.ps1` | AMO server trace (QueryBegin / QueryEnd) of that engine, one JSON line per event |
-| `xtask/interaction-oracle/drive.mjs` | Plays the steps through the DevTools protocol and reads every visual (Node 22+) |
-| `xtask/interaction-oracle/drill_plan.mjs` | The drill recording's `bicraft-cli run` commands and driver plan, from the drill corpus ([Drill](#drill)) |
+| `oracles/interaction-oracle/record.ps1` | One recording, Windows only: Desktop, trace, driver, replay |
+| `oracles/interaction-oracle/launch.ps1` | Starts Desktop on the report with WebView2's DevTools port, finds its engine port (the port file, `msmdsrv.port.txt`, that the engine writes in its workspace folder) |
+| `oracles/interaction-oracle/trace.ps1` | AMO server trace (QueryBegin / QueryEnd) of that engine, one JSON line per event |
+| `oracles/interaction-oracle/drive.mjs` | Plays the steps through the DevTools protocol and reads every visual (Node 22+) |
+| `oracles/interaction-oracle/drill_plan.mjs` | The drill recording's `bicraft-cli run` commands and driver plan, from the drill corpus ([Drill](#drill)) |
 | `crates/engine/tests/desktop/drill_g51.json` | The drill corpus (recorded, committed) |
 | `crates/engine/tests/desktop/interactions_g29.json` | Selections over several tables, points without data, bookmarks of a selection, groups ([below](#selections-over-several-tables-points-without-data-bookmarks-groups)) |
-| `xtask/interaction-oracle/replay.ps1` | Runs every traced query again on the same engine (ADOMD) and keeps the results; `-Queries FILE` runs a JSON array of query texts instead of a trace, `-Messages` keeps the engine's message of a refused query (local use only, never committed) |
-| `xtask/interaction-oracle/refresh.ps1` | Refreshes the open model in full (a TMSL `refresh` through ADOMD), so the engine loads and sorts its tables itself instead of reading the sort order the file holds |
+| `oracles/interaction-oracle/replay.ps1` | Runs every traced query again on the same engine (ADOMD) and keeps the results; `-Queries FILE` runs a JSON array of query texts instead of a trace, `-Messages` keeps the engine's message of a refused query (local use only, never committed) |
+| `oracles/interaction-oracle/refresh.ps1` | Refreshes the open model in full (a TMSL `refresh` through ADOMD), so the engine loads and sorts its tables itself instead of reading the sort order the file holds |
 | `testsupport/interaction_oracle/corpus.json` | The corpus (generated, committed) |
 | `testsupport/interaction_oracle/model.bim` | The model it was recorded on (generated, committed) |
 
@@ -40,7 +40,7 @@ cargo xtask oracle-gen interactions $d                   # model.bim, cmds1.json
 bicraft-cli run --file $d\cmds1.json                    # -> $d\proj\Interactions.pbip
 cargo xtask oracle-gen interactions $d patch             # selections, interactions, sync groups, page filters
 bicraft-cli run --file $d\cmds2.json                    # -> $d\interactions.pbix (data computed by bicraft)
-powershell -ExecutionPolicy Bypass -File xtask\interaction-oracle\record.ps1 -Dir $d
+powershell -ExecutionPolicy Bypass -File oracles\interaction-oracle\record.ps1 -Dir $d
 cargo xtask oracle-gen interactions $d collect           # -> testsupport\interaction_oracle\
 cargo test -p xtask interaction -- --nocapture
 ```
@@ -87,7 +87,7 @@ filter is the only neutral way to keep each page's queries visible in the trace.
 `objects.general.filter` (and `data.mode`, numeric bounds, relative-date settings), the page's
 `visualInteractions`, a visual's `syncGroup`, `isHidden`, a button's `visualLink`. Click states are
 played by `drive.mjs` in Desktop's report view, a WebView2 page reached through its DevTools port
-(the same channel as `tools/render-oracle/capture.ps1`): page tabs are clicked, data points
+(the same channel as `oracles/render-oracle/capture.ps1`): page tabs are clicked, data points
 clicked with `Input.dispatchMouseEvent` (Ctrl through the event's modifiers; buttons are
 Ctrl+clicked, as Desktop's editing view requires). No window focus or screen is involved, and no
 UI Automation was needed.
@@ -315,7 +315,7 @@ visual drew (DOM), **P** the highlight probe (`highlight_types.json`).
 ## Highlight probe
 
 Which built-in visual types Desktop highlights, rather than filters, when a data point of another
-visual is selected. `xtask/interaction-oracle/highlight_probe.mjs gen` writes, on the oracle's
+visual is selected. `oracles/interaction-oracle/highlight_probe.mjs gen` writes, on the oracle's
 model, one page with a source bar chart (`Product[Category]`) and one target per type (29
 types), each target with a measure of its own (`HL_<type>` = `[Total Amount]`) so that its query
 can be told apart in the engine trace; `record.ps1` plays a click on Toys in the source and
@@ -354,10 +354,10 @@ the engine tests `interact_drill_desktop_tests.rs` play it (Linux too). Findings
 
 ```powershell
 $d = "$env:TEMP\oracle-reports\drill"                      # any folder outside the repository
-node xtask\interaction-oracle\drill_plan.mjs crates\engine\tests\desktop\drill_g51.json $d   # cmds.json, plan.json
+node oracles\interaction-oracle\drill_plan.mjs crates\engine\tests\desktop\drill_g51.json $d   # cmds.json, plan.json
 bicraft-cli run --file $d\cmds.json                          # -> $d\drill.pbix
 foreach ($s in 'chart.mode','chart.header','chart.next_after_drill','chart.expand_saved','matrix','drillthrough') {
-  powershell -ExecutionPolicy Bypass -File xtask\interaction-oracle\record.ps1 -Dir $d -Pbix drill.pbix -Fresh -Only $s -Raw "raw-$s"
+  powershell -ExecutionPolicy Bypass -File oracles\interaction-oracle\record.ps1 -Dir $d -Pbix drill.pbix -Fresh -Only $s -Raw "raw-$s"
 }
 ```
 

@@ -122,9 +122,61 @@ fn signed(key: &EmbedKey, file: &str, roles: &[&str], user: Option<&str>) -> Str
         file: file.into(),
         roles: roles.iter().map(|r| r.to_string()).collect(),
         user: user.map(str::to_string),
+        custom_data: None,
+        exports: Default::default(),
         ttl_secs: 600,
     };
     embed::issue(key, &r).unwrap().token
+}
+
+/// `CUSTOMDATA()` from an embed token: frames that differ by it alone see their own rows, turn
+/// after turn, and a token with another text never takes over a frame's view.
+#[test]
+fn embed_tokens_carry_custom_data() {
+    let t = tokens();
+    let ow = tokens::generate().unwrap();
+    let dir = workspace("embed-custom-data");
+    let server = start(&dir, embed_config(&t, &ow, true));
+    let a = server.addr();
+    let card_name = tenant_shop(a, &t.editor);
+    let token = |data: Option<&str>| {
+        let mut body = json!({"file": "roles.pbip", "model_roles": ["Tenant"]});
+        if let Some(d) = data {
+            body["custom_data"] = json!(d);
+        }
+        let r = ask_token(a, &bearer(&ow), &body);
+        assert_eq!(r.status, 200, "{}", r.text());
+        bearer(r.json()["token"].as_str().unwrap())
+    };
+    let frames: Vec<(String, Page, Option<f64>)> = [
+        (Some("East"), Some(150.0)),
+        (Some("West"), Some(12.0)),
+        (None, None),
+    ]
+    .into_iter()
+    .map(|(data, total)| {
+        let auth = token(data);
+        let p = embed_view(a, auth.trim_start_matches("Authorization: Bearer ").trim());
+        (auth, p, total)
+    })
+    .collect();
+    for _ in 0..2 {
+        for (auth, p, total) in &frames {
+            assert_eq!(card(a, auth, p, &card_name).as_f64(), *total);
+        }
+    }
+    let other = request(
+        a,
+        "GET",
+        &format!("/w/a/view/api/state?v={}", frames[0].1.vid),
+        &frames[1].0,
+        b"",
+    );
+    assert_eq!(other.status, 404, "{}", other.text());
+    for bad in [json!(7), json!(""), json!("x".repeat(2000))] {
+        let body = json!({"file": "roles.pbip", "model_roles": ["Tenant"], "custom_data": bad});
+        assert_eq!(ask_token(a, &bearer(&ow), &body).status, 400);
+    }
 }
 
 #[test]
@@ -275,6 +327,45 @@ fn embed_tokens_are_refused_when_forged_expired_or_out_of_scope() {
         ask_token(a, &bearer(&ow), &json!({"file": "roles.pbip"})).status,
         404
     );
+}
+
+/// G43: `GET …/view/api/font/<languages>/<characters>` answers a caller of the workspace fonts made
+/// for those characters, an embed token's page too, and nobody else; no file is reachable.
+#[test]
+fn the_browser_app_gets_fonts_for_the_characters_it_lacks() {
+    use bicraft_render::{face_server, fallback};
+    let t = tokens();
+    let ow = tokens::generate().unwrap();
+    let dir = workspace("viewer-fonts");
+    let fonts = TempDir::new("viewer-fonts-dir");
+    let font = fallback::stand_in("Yu Gothic UI", &['\u{4e2d}'], 'W').unwrap();
+    std::fs::write(fonts.path().join("yu.ttf"), font).unwrap();
+    let mut c = embed_config(&t, &ow, true);
+    c.faces = Arc::new(face_server::FaceServer::new(
+        vec![fonts.path().to_path_buf()],
+        false,
+    ));
+    let server = start(&dir, c);
+    let a = server.addr();
+    roles_shop(a, &t.editor);
+    let get = |auth: &str, path: &str| request(a, "GET", &format!("/w/a/view/api/font/{path}"), auth, b"");
+    let r = get(&bearer(&t.reader), "ja-JP/4e2d");
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(face_server::decode(&r.body).unwrap().len(), 1);
+    let east = ask_token(
+        a,
+        &bearer(&ow),
+        &json!({"file": "roles.pbip", "model_roles": ["East"]}),
+    );
+    let east = east.json()["token"].as_str().unwrap().to_string();
+    assert_eq!(get(&bearer(&east), "ja-JP/4e2d").status, 200);
+    assert_eq!(
+        get(&bearer(&tokens::generate().unwrap()), "ja-JP/4e2d").status,
+        401
+    );
+    for bad in ["", "-/yu.ttf", "../../roles.pbip/4e2d", "-/%2e%2e%2froles.pbip"] {
+        assert_eq!(get(&bearer(&t.reader), bad).status, 400, "{bad}");
+    }
 }
 
 /// `POST /w/a/view/embed-revoke` as `auth`.
@@ -463,4 +554,263 @@ fn a_renewed_token_takes_over_its_frames_view() {
     assert_eq!(card(a, &bearer(&renewed), &p, &card_name), json!(150));
     let r = interact(a, &bearer(&renewed), &p, &json!({"action": "reset"}));
     assert_eq!(r.status, 200, "{}", r.text());
+}
+
+/// `GET /w/a/view/embed-tokens` as `auth`.
+fn listed(a: SocketAddr, auth: &str) -> Response {
+    request(a, "GET", "/w/a/view/embed-tokens", auth, b"")
+}
+
+/// The owner's list names what this server issued, and only that: no token, user or custom data;
+/// an editor, a reader, an embed token and a caller without credentials get none of it.
+#[test]
+fn an_owner_lists_the_tokens_this_server_issued_and_only_an_owner() {
+    let t = tokens();
+    let ow = tokens::generate().unwrap();
+    let dir = workspace("embed-list");
+    let server = start(&dir, embed_config(&t, &ow, true));
+    let a = server.addr();
+    roles_shop(a, &t.editor);
+    let ow = bearer(&ow);
+    let issue = |body: Value| {
+        let r = ask_token(a, &ow, &body);
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json()
+    };
+    let first = issue(
+        json!({"file": "roles.pbip", "model_roles": ["East"], "ttl_secs": 900,
+                             "user": "ana@example.com", "custom_data": "tenant-42"}),
+    );
+    let second = issue(json!({"file": "roles.pbip"}));
+    assert_eq!(first["page"], "http://127.0.0.1/w/a/view/embed/");
+
+    let r = listed(a, &ow);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.header("cache-control").as_deref(), Some("no-store"));
+    let j = r.json();
+    let tokens = j["tokens"].as_array().unwrap();
+    assert_eq!(tokens.len(), 2);
+    // newest first
+    assert_eq!(tokens[0]["id"], second["id"]);
+    assert_eq!(tokens[1]["id"], first["id"]);
+    assert_eq!(tokens[1]["file"], "roles.pbip");
+    assert_eq!(tokens[1]["model_roles"], json!(["East"]));
+    assert_eq!(tokens[1]["expires_at"], first["expires_at"]);
+    assert_eq!(j["complete"], true);
+    assert_eq!(j["framed_by"], json!([FRAMER]));
+    assert_eq!(j["page"], first["page"]);
+    for secret in [
+        first["token"].as_str().unwrap(),
+        second["token"].as_str().unwrap(),
+        "ana@example.com",
+        "tenant-42",
+    ] {
+        assert!(!r.text().contains(secret), "{}", r.text());
+    }
+
+    // only an owner
+    for (who, auth, status) in [
+        ("editor", bearer(&t.editor), 403),
+        ("reader", bearer(&t.reader), 403),
+        ("nobody", String::new(), 401),
+        ("embed token", bearer(first["token"].as_str().unwrap()), 403),
+    ] {
+        let r = listed(a, &auth);
+        assert_eq!(r.status, status, "{who}: {}", r.text());
+        assert!(!r.text().contains(first["id"].as_str().unwrap()), "{who}");
+    }
+    assert_eq!(request(a, "POST", "/w/a/view/embed-tokens", &ow, b"").status, 405);
+
+    // a revoked token leaves the list
+    let r = revoke(a, &ow, &json!({"id": second["id"]}));
+    assert_eq!(r.status, 200, "{}", r.text());
+    let j = listed(a, &ow).json();
+    assert_eq!(j["tokens"].as_array().unwrap().len(), 1);
+    assert_eq!(j["tokens"][0]["id"], first["id"]);
+
+    // the owner's app is told it may offer the screen; no one else's is
+    for (auth, offered) in [
+        (ow.clone(), true),
+        (bearer(&t.editor), false),
+        (bearer(&t.reader), false),
+    ] {
+        let p = page(a, &auth);
+        let snap = state(a, &auth, &p);
+        assert_eq!(snap["view"]["embed_tokens"] == true, offered, "{}", snap["view"]);
+    }
+
+    // without an embed secret there is nothing to list
+    drop(server);
+    let owner = tokens::generate().unwrap();
+    let dir = workspace("embed-list-off");
+    let server = start(&dir, embed_config(&t, &owner, false));
+    assert_eq!(listed(server.addr(), &bearer(&owner)).status, 404);
+}
+
+/// The app's screen signs with its login cookie, only together with its own view and that view's
+/// token: a cookie alone, another page's view or a wrong token are refused.
+#[test]
+fn the_owners_screen_signs_with_its_view_and_that_views_token() {
+    let t = tokens();
+    let ow = tokens::generate().unwrap();
+    let dir = workspace("embed-screen");
+    let server = start(&dir, embed_config(&t, &ow, true));
+    let a = server.addr();
+    roles_shop(a, &t.editor);
+    let cookie = login_cookie(a, &bearer(&ow));
+    let p = page(a, &cookie);
+    let other = page(a, &bearer(&t.reader));
+    let send = |cookie: &str, method: &str, route: &str, vid: &str, token: &str, body: &str| {
+        request(
+            a,
+            method,
+            &format!("/w/a/view/{route}?v={vid}"),
+            &format!(
+                "{cookie}Origin: http://127.0.0.1\r\nSec-Fetch-Site: same-origin\r\n\
+                 X-Bicraft-Token: {token}\r\nContent-Type: application/json\r\n"
+            ),
+            body.as_bytes(),
+        )
+    };
+    let ask = r#"{"file": "roles.pbip", "ttl_secs": 600}"#;
+    let r = send(&cookie, "POST", "embed-token", &p.vid, &p.token, ask);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let r = send(&cookie, "GET", "embed-tokens", &p.vid, &p.token, "");
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["tokens"][0]["id"], id.as_str());
+
+    // the cookie alone signs none of them
+    for (method, route) in [
+        ("GET", "embed-tokens"),
+        ("POST", "embed-token"),
+        ("POST", "embed-revoke"),
+    ] {
+        let r = request(
+            a,
+            method,
+            &format!("/w/a/view/{route}"),
+            &format!("{cookie}Content-Type: application/json\r\n"),
+            ask.as_bytes(),
+        );
+        assert_eq!(r.status, 401, "{method} {route}: {}", r.text());
+        // nor a view without its token, or with another page's
+        let r = send(&cookie, method, route, &p.vid, &other.token, ask);
+        assert_eq!(r.status, 403, "{method} {route}: {}", r.text());
+        // nor another identity's view
+        let r = send(&cookie, method, route, &other.vid, &other.token, ask);
+        assert_eq!(r.status, 404, "{method} {route}: {}", r.text());
+        // nor a page of another site
+        let r = request(
+            a,
+            method,
+            &format!("/w/a/view/{route}?v={}", p.vid),
+            &format!(
+                "{cookie}Origin: https://evil.example.com\r\nX-Bicraft-Token: {}\r\n\
+                 Content-Type: application/json\r\n",
+                p.token
+            ),
+            ask.as_bytes(),
+        );
+        assert_eq!(r.status, 403, "{method} {route}: {}", r.text());
+    }
+    // a reader signed in by cookie, from its own view, is still no owner
+    let reader = login_cookie(a, &bearer(&t.reader));
+    let rp = page(a, &reader);
+    let r = send(&reader, "GET", "embed-tokens", &rp.vid, &rp.token, "");
+    assert_eq!(r.status, 403, "{}", r.text());
+    // revoke from the screen
+    let r = send(
+        &cookie,
+        "POST",
+        "embed-revoke",
+        &p.vid,
+        &p.token,
+        &json!({"id": id}).to_string(),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = send(&cookie, "GET", "embed-tokens", &p.vid, &p.token, "");
+    assert_eq!(r.json()["tokens"], json!([]));
+}
+
+/// A frame exports only what its token allows, under the token's roles; every other export is
+/// refused, whatever the page asks.
+#[test]
+fn a_frame_exports_only_what_its_token_allows() {
+    let t = tokens();
+    let ow = tokens::generate().unwrap();
+    let dir = workspace("embed-exports");
+    let server = start(&dir, embed_config(&t, &ow, true));
+    let a = server.addr();
+    let card_name = roles_shop(a, &t.editor);
+    // a frame whose token was issued with `export` (under `roles`): its bearer line and view
+    let frame = |roles: &[&str], export: Value| {
+        let mut body = json!({"file": "roles.pbip", "model_roles": roles});
+        if !export.is_null() {
+            body["export"] = export;
+        }
+        let r = ask_token(a, &bearer(&ow), &body);
+        assert_eq!(r.status, 200, "{}", r.text());
+        let token = r.json()["token"].as_str().unwrap().to_string();
+        (bearer(&token), embed_view(a, &token))
+    };
+    let pdf_of = json!({"action": "export_pdf", "page": "Main"});
+    let data_of = json!({"action": "export_data", "page": "Main", "visual": card_name, "format": "csv"});
+    let others = [
+        json!({"action": "export_png", "page": "Main"}),
+        json!({"action": "document"}),
+        json!({"action": "convert", "format": "pbix"}),
+        json!({"action": "redact"}),
+    ];
+    let allowed = |auth: &str, p: &Page| {
+        let r = request(a, "GET", &format!("/w/a/view/api/state?v={}", p.vid), auth, b"");
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json()["view"]["embed_export"].clone()
+    };
+    let export = |auth: &str, p: &Page, action: &Value| interact(a, auth, p, action);
+    let file = |auth: &str, p: &Page, r: Response| {
+        assert_eq!(r.status, 200, "{}", r.text());
+        let url = r.json()["result"]["download"].as_str().unwrap().to_string();
+        fetch_export(a, auth, p, &url)
+    };
+
+    // by default nothing, with roles or without (a whole-file Convert included)
+    for roles in [&[][..], &["East"][..]] {
+        let (auth, p) = frame(roles, Value::Null);
+        assert_eq!(allowed(&auth, &p), json!({"pdf": false, "data": false}));
+        let print = json!({"action": "print", "page": "Main"});
+        for action in [&pdf_of, &data_of, &print].into_iter().chain(&others) {
+            let r = export(&auth, &p, action);
+            assert_eq!(r.status, 403, "{roles:?} {action}: {}", r.text());
+        }
+    }
+
+    // data only: the rows of the token's role, and no PDF
+    let (auth, p) = frame(&["East"], json!(["data"]));
+    assert_eq!(allowed(&auth, &p), json!({"pdf": false, "data": true}));
+    let csv = file(&auth, &p, export(&auth, &p, &data_of)).text();
+    assert!(csv.contains("150") && !csv.contains("162"), "{csv}");
+    for action in [&pdf_of].into_iter().chain(&others) {
+        assert_eq!(export(&auth, &p, action).status, 403, "{action}");
+    }
+
+    // PDF only: the page and Print, no data
+    let (auth, p) = frame(&["East"], json!(["pdf"]));
+    let f = file(&auth, &p, export(&auth, &p, &pdf_of));
+    assert!(f.body.starts_with(b"%PDF-"), "{}", f.status);
+    let print = json!({"action": "print", "page": "Main"});
+    assert_eq!(export(&auth, &p, &print).status, 200);
+    for action in [&data_of].into_iter().chain(&others) {
+        assert_eq!(export(&auth, &p, action).status, 403, "{action}");
+    }
+
+    // the list says what each token allows; anything else is refused when the token is made
+    let list = listed(a, &bearer(&ow)).json();
+    let tokens = list["tokens"].as_array().unwrap();
+    assert!(tokens.iter().any(|t| t["export"] == json!(["pdf"])), "{tokens:?}");
+    assert!(tokens.iter().any(|t| t["export"] == json!([])), "{tokens:?}");
+    for bad in [json!("pdf"), json!(["all"]), json!([7])] {
+        let body = json!({"file": "roles.pbip", "export": bad});
+        assert_eq!(ask_token(a, &bearer(&ow), &body).status, 400, "{bad}");
+    }
 }

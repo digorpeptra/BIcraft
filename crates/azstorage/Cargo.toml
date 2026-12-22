@@ -23,13 +23,13 @@ jiff.workspace = true
 # Shared Key: the account key arrives in base64 and the signature leaves in base64 (already in
 # the build: crates/bigquery, crates/exasol, crates/hive).
 base64 = "0.22"
-# Shared Key's HMAC-SHA256, from the ring rustls already uses (crates/auth, crates/exasol).
-ring = "0.17"
+# Shared Key's HMAC-SHA256, from the aws-lc-rs rustls already uses (crates/auth, crates/exasol).
+aws-lc-rs.workspace = true
 # The XML listings of the Blob service, read-only, no DTD (as crates/webdata reads OData metadata).
 roxmltree = "0.21"
-# The same blocking HTTP(S) client as crates/kusto and crates/bigquery (rustls with ring,
+# The same blocking HTTP(S) client as crates/kusto and crates/bigquery (rustls with aws-lc-rs,
 # webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 bicraft-azstorage = { path = ".", features = ["fake-server"] }

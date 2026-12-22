@@ -6,7 +6,7 @@
 //! also draws on a visual (auto titles, implicit-measure names, "(Blank)", "Total", slicer
 //! texts) were compared with what Desktop shows (`docs/view-snapshot.md`); the prompts (empty
 //! visual, no active filter, the open button) are BIcraft's own; the German, Spanish, Italian,
-//! Dutch, Portuguese and Japanese ones are BIcraft's own translations of the English, not
+//! Dutch, Portuguese, Japanese and Simplified Chinese ones are BIcraft's own translations of the English, not
 //! compared with Desktop (`docs/formats/locales.md`, "UI phrases").
 
 use bicraft_report::{FieldRef, Visual};
@@ -32,6 +32,8 @@ enum Lang {
     Nl,
     Pt,
     Ja,
+    /// Chinese in simplified characters.
+    Zh,
 }
 
 /// The phrases of one language. `{v}`, `{c}` and `{0}` are placeholders.
@@ -407,9 +409,56 @@ const JA: Phrases = Phrases {
     visual_error_sparkline_group: EN.visual_error_sparkline_group,
 };
 
+const ZH: Phrases = Phrases {
+    title_by: "{v}（按{c}）",
+    and: "和",
+    list_sep: "、",
+    blank: "(无值)",
+    total: "合计",
+    all: "所有",
+    multiple_selections: "已选多个值",
+    select_all: "选择全部",
+    search: "查找",
+    other: "其余",
+    increase: "上升",
+    decrease: "下降",
+    goal: "目标值",
+    empty_visual: "添加字段后，此视觉对象将显示数据",
+    no_filters_applied: "没有生效的筛选器",
+    open_in_desktop: "用 Power BI Desktop 打开",
+    year: "年",
+    quarter: "季度",
+    month: "月",
+    day: "日",
+    today: "今天",
+    sum: "{0}（求和）",
+    average: "{0}（平均）",
+    min: "{0}（最小）",
+    max: "{0}（最大）",
+    first: "{0}（首个）",
+    last: "{0}（末个）",
+    count: "{0}（计数）",
+    distinct_count: "{0}（计数）",
+    median: "{0}（中位数）",
+    std_dev: "{0}（标准差）",
+    variance: "{0}（方差）",
+    visual_error: EN.visual_error,
+    visual_error_calculation: EN.visual_error_calculation,
+    visual_error_legend: EN.visual_error_legend,
+    visual_error_sparkline_group: EN.visual_error_sparkline_group,
+};
+
 impl Lang {
-    fn from_primary(p: &str) -> Option<Self> {
+    /// The table of primary language `p`; `rest`: the tag's other parts (a script, a region).
+    fn of(p: &str, rest: &[&str]) -> Option<Self> {
+        // Chinese in traditional characters has no table
+        let traditional = |part: &&str| {
+            ["hant", "tw", "hk", "mo"]
+                .iter()
+                .any(|t| part.eq_ignore_ascii_case(t))
+        };
         Some(match p {
+            "zh" if !rest.iter().any(traditional) => Self::Zh,
             "en" => Self::En,
             "fr" => Self::Fr,
             "de" => Self::De,
@@ -432,6 +481,7 @@ impl Lang {
             Self::Nl => &NL,
             Self::Pt => &PT,
             Self::Ja => &JA,
+            Self::Zh => &ZH,
         }
     }
 
@@ -445,12 +495,13 @@ impl Lang {
             Self::Nl => "nl",
             Self::Pt => "pt",
             Self::Ja => "ja",
+            Self::Zh => "zh",
         }
     }
 }
 
 /// Primary languages with a phrase table.
-pub const SUPPORTED_LANGUAGES: &[&str] = &["en", "fr", "de", "es", "it", "nl", "pt", "ja"];
+pub const SUPPORTED_LANGUAGES: &[&str] = &["en", "fr", "de", "es", "it", "nl", "pt", "ja", "zh"];
 
 /// The UI language of the generated visual text: a BCP 47 tag (`fr-FR`) and the phrase table it
 /// selects. Languages without a table use English (`fallback`).
@@ -511,7 +562,7 @@ impl UiLanguage {
                 _ => p.to_ascii_lowercase(),
             }))
             .collect();
-        let (lang, fallback) = match Lang::from_primary(&primary) {
+        let (lang, fallback) = match Lang::of(&primary, parts.get(1..).unwrap_or_default()) {
             Some(l) => (l, false),
             None => (Lang::En, true),
         };

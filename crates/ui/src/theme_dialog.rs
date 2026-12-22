@@ -559,11 +559,11 @@ impl Dialog {
         }
         for (i, c) in self.colors.iter().enumerate() {
             if !is_color(c.trim()) {
-                out.push(format!(
-                    "{} {}: {}",
-                    l.t("Color", "Couleur"),
-                    i + 1,
-                    l.t("use #RRGGBB", "utilisez #RRVVBB")
+                out.push(crate::tr!(
+                    l,
+                    "Color {i}: use #RRGGBB",
+                    "Couleur {i} : utilisez #RRVVBB",
+                    i = i + 1
                 ));
             }
         }
@@ -572,10 +572,11 @@ impl Dialog {
                 && let Some(Value::String(s)) = self.values.get(&id_of(f))
                 && !is_color(s.trim())
             {
-                out.push(format!(
-                    "{}: {}",
-                    f.label(l),
-                    l.t("use #RRGGBB", "utilisez #RRVVBB")
+                out.push(crate::tr!(
+                    l,
+                    "{label}: use #RRGGBB",
+                    "{label} : utilisez #RRVVBB",
+                    label = f.label(l)
                 ));
             }
         }
@@ -792,7 +793,7 @@ fn name_and_colors(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens) {
         .spacing(vec2(10.0, 6.0))
         .show(ui, |ui| {
             for i in 0..shown {
-                let what = format!("{} {}", l.t("Color", "Couleur"), i + 1);
+                let what = crate::tr!(l, "Color {i}", "Couleur {i}", i = i + 1);
                 if let Some(c) = d.colors.get_mut(i) {
                     ui.vertical(|ui| {
                         ui.set_min_width(118.0);

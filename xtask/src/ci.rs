@@ -3,8 +3,8 @@
 //! The gate runs in groups so the GitHub jobs can run them side by side:
 //!
 //! - `lint`: fmt --check, conflicts (no git conflict marker), layers, docs, module-docs (every
-//!   non-test module has its `//!` role line and Role line), assets, profiles,
-//!   clippy -D warnings, a check of the cargo-fuzz targets;
+//!   non-test module has its `//!` role line and Role line), assets, lang (the
+//!   interface's catalogue files), profiles, clippy -D warnings, a check of the cargo-fuzz targets;
 //! - `test`: the tests, with cargo-nextest when it is installed (`cargo test` otherwise), then
 //!   the doctests; the heavy tests of [`crate::heavy`] are left out;
 //! - `webui`: the wasm32 check of the browser app.
@@ -45,6 +45,7 @@ const STEPS: &[(&str, Group, StepFn)] = &[
     ("docs", Group::Lint, |_| crate::docs_check::cmd()),
     ("module-docs", Group::Lint, |_| crate::codemap::modules::cmd(&[])),
     ("assets", Group::Lint, |_| crate::assets::cmd()),
+    ("lang", Group::Lint, |_| crate::lang::cmd(&["--check".into()])),
     ("profiles", Group::Lint, |_| crate::profiles::check()),
     ("clippy", Group::Lint, |_| {
         crate::run_cargo(&[
@@ -367,6 +368,7 @@ mod tests {
                 "docs",
                 "module-docs",
                 "assets",
+                "lang",
                 "profiles",
                 "clippy",
                 "fuzz"

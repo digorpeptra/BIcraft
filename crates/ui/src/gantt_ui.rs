@@ -303,12 +303,13 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
             let screen = to_screen(a.vbar_rect());
             let id = ui.scope_id().with(("bicraft-gantt-rows", &a.visual));
             let resp = ui.interact(screen, id, Sense::click_and_drag());
-            let label = format!(
-                "{} {}–{} / {}",
-                l.t("Scroll the tasks: rows", "Faire défiler les tâches : lignes"),
-                a.first + 1,
-                a.first + a.shown,
-                a.total
+            let label = crate::tr!(
+                l,
+                "Scroll the tasks: rows {first}–{shown} / {total}",
+                "Faire défiler les tâches : lignes {first}–{shown} / {total}",
+                first = a.first + 1,
+                shown = a.first + a.shown,
+                total = a.total
             );
             resp.widget_info(|| {
                 let mut info = egui::WidgetInfo::labeled(egui::Role::ScrollBar, true, &label);
@@ -372,10 +373,11 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
             let screen = to_screen(a.axis_rect());
             let id = ui.scope_id().with(("bicraft-gantt-zoom", &a.visual));
             let resp = ui.interact(screen, id, Sense::click());
-            let label = format!(
-                "{} {}×",
-                l.t("Zoom the time line:", "Zoom de la chronologie :"),
-                (a.zoom * 10.0).round() / 10.0
+            let label = crate::tr!(
+                l,
+                "Zoom the time line: {zoom}×",
+                "Zoom de la chronologie : {zoom}×",
+                zoom = (a.zoom * 10.0).round() / 10.0
             );
             resp.widget_info(|| {
                 let mut info = egui::WidgetInfo::labeled(egui::Role::Slider, true, &label);

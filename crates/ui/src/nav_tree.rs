@@ -313,11 +313,13 @@ pub fn show(ui: &mut Ui, n: &mut Nav, l: Lang, t: &Tokens) -> Option<usize> {
                     );
                 }
                 let name = path.last().map_or("", String::as_str);
-                let label = format!(
-                    "{}  ({checked} {} {total} {})",
-                    clip(name, 60),
-                    l.t("of", "sur"),
-                    l.t("checked", "coché(s)")
+                let label = crate::tr!(
+                    l,
+                    "{name}  ({checked} of {total} checked)",
+                    "{name}  ({checked} sur {total} coché(s))",
+                    name = clip(name, 60),
+                    checked,
+                    total
                 );
                 p.text(
                     pos2(x + 16.0, rect.center().y),
@@ -362,7 +364,7 @@ pub fn show(ui: &mut Ui, n: &mut Nav, l: Lang, t: &Tokens) -> Option<usize> {
                 // the check box: a part of the row (one stop for Tab), clicked on its own
                 let b = Rect::from_center_size(pos2(x + 16.0 + BOX / 2.0, rect.center().y), vec2(BOX, BOX));
                 let check = ui.interact(b, id.with("check"), Sense::CLICK);
-                let name = format!("{} {}", l.t("Load", "Charger"), it.name);
+                let name = crate::tr!(l, "Load {name}", "Charger {name}", name = it.name);
                 check.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ok, on, &name));
                 let kind = crate::get_data::kind_text(&it.kind, l);
                 let text = format!("{}  ({kind})", clip(label, 60));

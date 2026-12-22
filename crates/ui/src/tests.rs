@@ -287,8 +287,16 @@ fn every_character_the_ui_uses_has_a_glyph() {
         .iter()
         .flat_map(|s| s.lines())
         .filter(|l| !l.trim_start().starts_with("//"))
+        // and every letter of the languages offered (docs/translating.md)
+        // but those whose letters come from a font found
+        .chain(
+            crate::i18n::Lang::all()
+                .into_iter()
+                .filter(|l| !l.needs_face())
+                .flat_map(|l| [l.name(), l.letters()]),
+        )
         .flat_map(str::chars)
-        .filter(|c| !c.is_ascii())
+        .filter(|c| !c.is_ascii() && !c.is_control())
         .collect();
     chars.sort_unstable();
     chars.dedup();
@@ -510,7 +518,7 @@ fn pages_use_the_bundled_fonts_everywhere() {
     let key = crate::pages::Key::new(snap.seq, 0, 1.0);
     let sync = crate::pages::render(&snap.snap, &snap.assets, &crate::pages::font_book(), key).unwrap();
     // the render thread (what the shells run)
-    let mut pages = crate::pages::Pages::threaded(Arc::new(|| {}));
+    let mut pages = crate::pages::Pages::threaded(Arc::new(|| {}), None);
     let deadline = Instant::now() + Duration::from_secs(60);
     let threaded = loop {
         if let Some((k, Ok(img))) = pages.get(&snap, key)
@@ -525,6 +533,139 @@ fn pages_use_the_bundled_fonts_everywhere() {
     assert!(
         threaded.rgba == sync.rgba,
         "the render thread draws what the browser draws"
+    );
+}
+
+/// G43: a report in Chinese characters asks the shell once for a face, in the model's language
+/// before the app's; until it comes they are boxes, then the page and the app's own text draw with
+/// it. A character no face has is said once, in words, in the status line.
+#[test]
+fn text_the_bundled_faces_lack_draws_with_the_face_the_shell_finds() {
+    use bicraft_render::fallback::{Ask, FoundFace, stand_in};
+    const WIDE: &str = "\u{4e2d}\u{4e2d}\u{4e2d}\u{4e2d}";
+    type Asked = Rc<RefCell<Vec<(Ask, crate::shell::FacesFound)>>>;
+    let mut shown = shop_snapshot();
+    let mut snap = (*shown.snap).clone();
+    let name = snap["report"]["pages"][0]["display_name"].clone();
+    snap["report"]["pages"][0]["display_name"] = json!(WIDE);
+    snap["model"]["culture"] = json!("ja-JP");
+    let text = snap.to_string().replace("Wheels", WIDE);
+    shown.snap = Arc::new(serde_json::from_str(&text).unwrap());
+    assert_ne!(name, json!(WIDE));
+
+    for (on_server, words) in [(false, "Installez une police"), (true, "--font-dir")] {
+        let asked: Asked = Rc::default();
+        let mut shell = fixed(Caps::DESKTOP, Some(shown.clone()));
+        let to = Rc::clone(&asked);
+        shell.find_faces = Some(crate::shell::FindFaces {
+            find: Box::new(move |ask, found| to.borrow_mut().push((ask, found))),
+            on_server,
+        });
+        let mut app = App::new("fr-FR", shell).with_sync_render();
+        app.open_path(Path::new("shop.pbip"));
+        // the characters are boxes on purpose until their face comes
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, app: &mut App| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+        let settle = |h: &mut Harness<'static, App>| {
+            for _ in 0..20 {
+                h.step();
+            }
+        };
+        let page = |h: &Harness<'static, App>| match &h.state().shown {
+            Some((_, Ok(img))) => img.rgba.clone(),
+            _ => panic!("the page was never drawn"),
+        };
+        let width = |h: &Harness<'static, App>| {
+            h.ctx.fonts_mut(|f| {
+                f.layout_no_wrap(WIDE.into(), FontId::proportional(14.0), egui::Color32::BLACK)
+                    .size()
+                    .x
+            })
+        };
+        settle(&mut h);
+        let (boxes, boxed) = (page(&h), width(&h));
+        let (ask, found) = asked.borrow_mut().pop().expect("a face is asked for");
+        assert!(asked.borrow().is_empty(), "one search at a time");
+        assert!(
+            !crate::control::idle(h.state()),
+            "a screenshot waits for the face"
+        );
+        assert_eq!(ask.chars, ['\u{4e2d}']);
+        assert_eq!(ask.languages[..2], ["ja-JP", "fr-FR"]);
+        let face = FoundFace {
+            name: "found".into(),
+            data: Arc::new(stand_in("Found", &['\u{4e2d}'], 'l').unwrap()),
+            index: 0,
+        };
+        found(vec![(Arc::new(face), ask.chars.clone())]);
+        settle(&mut h);
+        assert_ne!(page(&h), boxes, "the page draws with the face");
+        assert!(
+            width(&h) < boxed,
+            "the app's own text too: {} < {boxed}",
+            width(&h)
+        );
+        assert!(asked.borrow().is_empty(), "nothing more to ask");
+        assert!(crate::control::idle(h.state()));
+
+        // another character, which nobody has: said once
+        let told = |h: &Harness<'static, App>| h.state().status.contains(words);
+        assert!(!told(&h));
+        for (c, says) in [("\u{6587}", true), ("\u{5b57}", false)] {
+            h.state_mut().status = c.into();
+            settle(&mut h);
+            let (ask, found) = asked.borrow_mut().pop().expect("the status line's character");
+            assert_eq!(ask.chars, [c.chars().next().unwrap()]);
+            h.state_mut().status.clear();
+            found(Vec::new());
+            settle(&mut h);
+            assert_eq!(told(&h), says, "{}", h.state().status);
+        }
+
+        // text written from right to left is not reordered: said once, though its face is found
+        let told = |h: &Harness<'static, App>| h.state().status.contains("droite à gauche");
+        for (c, says) in [("\u{5d0}", true), ("\u{627}", false)] {
+            h.state_mut().status = c.into();
+            settle(&mut h);
+            assert_eq!(told(&h), says, "{}", h.state().status);
+            asked.borrow_mut().pop().expect("the letter is asked for").1(Vec::new());
+        }
+    }
+}
+
+/// Without a shell that finds faces, and with one but no text that needs it, the frames are the
+/// same: nothing is asked for.
+#[test]
+fn a_report_in_bundled_characters_asks_for_no_face() {
+    let snap = shop_snapshot();
+    let plain = frame(&shell_app(Caps::DESKTOP, &snap, "en-US"));
+    let mut shell = fixed(Caps::DESKTOP, Some(snap.clone()));
+    shell.find_faces = Some(crate::shell::FindFaces {
+        find: Box::new(|ask, _| panic!("asked for {ask:?}")),
+        on_server: false,
+    });
+    let mut app = App::new("en-US", shell).with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1280.0, 800.0));
+    for _ in 0..200 {
+        h.step();
+        if h.state().shown.is_some() {
+            break;
+        }
+    }
+    h.step();
+    let (_, _, page) = frame(&h);
+    assert!(
+        !page.is_empty() && page == plain.2,
+        "the page draws the same pixels"
     );
 }
 
@@ -726,6 +867,7 @@ mod dax_query_ui_tests;
 mod decomp_ui_tests;
 mod dialog_tests;
 mod drill_ui_tests;
+mod embed_tokens_ui_tests;
 mod export_tests;
 mod filter_order_ui_tests;
 mod filter_pane_format_ui_tests;
@@ -746,6 +888,7 @@ mod group_ui_tests;
 mod icon_gallery_ui_tests;
 mod interactions_ui_tests;
 mod keyboard_ui_tests;
+mod language_ui_tests;
 mod lineage_ui_tests;
 mod maps_ui_tests;
 mod matrix_ui_tests;
@@ -755,6 +898,7 @@ mod model_sec_ui_tests;
 mod navigator_ui_tests;
 mod optimize_ui_tests;
 mod options_dialog_ui_tests;
+mod overflow_ui_tests;
 mod own_visuals_ui_tests;
 mod palette_ui_tests;
 mod panes_ui_tests;
@@ -764,6 +908,7 @@ mod perf_ui_tests;
 mod pq_editor_ui_tests;
 mod pq_folding_ui_tests;
 mod pq_header_menu_ui_tests;
+mod pq_speed_tests;
 mod pq_tabs_ui_tests;
 mod privacy_options_ui_tests;
 mod problems_ui_tests;
@@ -778,12 +923,14 @@ mod report_settings_ui_tests;
 mod ribbon_tests;
 mod rich_ui_tests;
 mod roles_ui_tests;
+mod scroll_moves_ui_tests;
 mod selection_ui_tests;
 mod sharepoint_ui_tests;
 mod sign_out_ui_tests;
 mod signin_ui_tests;
 mod slicer_items_ui_tests;
 mod slicer_scroll_ui_tests;
+mod speed_scroll;
 mod speed_ui_tests;
 mod storage_ui_tests;
 mod sync_ui_tests;

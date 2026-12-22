@@ -1,6 +1,6 @@
 //! Test identity provider: locally generated signing keys and a loopback HTTP server serving
 //! OpenID Connect discovery and a JWKS that tests can rotate. Shared by `bicraft-auth` and
-//! `bicraft-mcp` tests (`#[path = "../../../testsupport/idp.rs"]`). Needs `ring`, `serde_json`
+//! `bicraft-mcp` tests (`#[path = "../../../testsupport/idp.rs"]`). Needs `aws-lc-rs`, `serde_json`
 //! and `bicraft-auth` (for base64url).
 
 #![allow(dead_code)]
@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{self, EcdsaKeyPair, Ed25519KeyPair, KeyPair, RsaKeyPair};
 use bicraft_auth::b64;
-use ring::rand::SystemRandom;
-use ring::signature::{self, EcdsaKeyPair, Ed25519KeyPair, KeyPair, RsaKeyPair};
 use serde_json::{Value, json};
 
 /// A 2048-bit RSA key generated for these tests only (`openssl genpkey`, PKCS#8 DER, base64).
@@ -54,10 +54,7 @@ impl Key {
         let rng = SystemRandom::new();
         let alg = &signature::ECDSA_P256_SHA256_FIXED_SIGNING;
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
-        Key::Ec(
-            EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap(),
-            kid.into(),
-        )
+        Key::Ec(EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref()).unwrap(), kid.into())
     }
 
     pub fn rsa(kid: &str) -> Key {
@@ -94,9 +91,10 @@ impl Key {
                     "x": b64::encode(&pt[1..33]), "y": b64::encode(&pt[33..65])})
             }
             Key::Rsa(p, kid) => {
-                let pk = signature::RsaPublicKeyComponents::<Vec<u8>>::from(p.public());
+                let pk = p.public_key();
                 json!({"kty": "RSA", "kid": kid, "use": "sig",
-                    "n": b64::encode(&pk.n), "e": b64::encode(&pk.e)})
+                    "n": b64::encode(pk.modulus().big_endian_without_leading_zero()),
+                    "e": b64::encode(pk.exponent().big_endian_without_leading_zero())})
             }
             Key::Ed(p, kid) => json!({"kty": "OKP", "crv": "Ed25519", "kid": kid,
                 "x": b64::encode(p.public_key().as_ref())}),
@@ -114,7 +112,7 @@ impl Key {
                     "PS256" => &signature::RSA_PSS_SHA256,
                     _ => &signature::RSA_PKCS1_SHA256,
                 };
-                let mut sig = vec![0; p.public().modulus_len()];
+                let mut sig = vec![0; p.public_modulus_len()];
                 p.sign(enc, &rng, msg, &mut sig).unwrap();
                 sig
             }
@@ -147,8 +145,8 @@ pub fn hmac_token(secret: &[u8], claims: &Value) -> String {
         b64::encode(header.to_string().as_bytes()),
         b64::encode(claims.to_string().as_bytes())
     );
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-    let tag = ring::hmac::sign(&key, input.as_bytes());
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret);
+    let tag = aws_lc_rs::hmac::sign(&key, input.as_bytes());
     format!("{input}.{}", b64::encode(tag.as_ref()))
 }
 

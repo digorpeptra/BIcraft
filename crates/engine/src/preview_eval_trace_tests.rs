@@ -108,6 +108,43 @@ fn query_detail_names_the_filters_pushed_into_a_request() {
 }
 
 #[test]
+fn query_detail_names_a_sum_of_products_and_its_scans() {
+    let mut s = star_with(3_000, false, true);
+    s.execute("dax.clear_cache", &json!({})).unwrap();
+    let margin = "SUMX(Ventes, Ventes[Montant] - Ventes[Quantite] * RELATED(Produit[PrixCatalogue]))";
+    let sums =
+        |d: &Value| -> Vec<Value> { requests(d).into_iter().filter(|r| r["kind"] == "terms").collect() };
+    let q = format!("EVALUATE ROW(\"m\", CALCULATE({margin}, Produit[Categorie] = \"Cat03\"))");
+    let d = detailed(&mut s, &q);
+    let first = sums(&d);
+    assert_eq!(first.len(), 1, "{d:#}");
+    assert_eq!(first[0]["answered"], true, "{d:#}");
+    assert_eq!(first[0]["cache"], "miss", "{d:#}");
+    assert_eq!(first[0]["table"], "Ventes");
+    let columns = first[0]["columns"].to_string();
+    for c in [
+        "'Ventes'[Montant]",
+        "'Ventes'[Quantite]",
+        "'Produit'[PrixCatalogue]",
+    ] {
+        assert!(columns.contains(c), "{c}: {d:#}");
+    }
+    // its products are aggregations of their own, listed inside it
+    assert!(
+        requests(&d)
+            .iter()
+            .any(|r| r["kind"] == "aggregate" && r["level"] == 1),
+        "{d:#}"
+    );
+    // another category: the sums grouped by category are kept, no sale is read again
+    let d = detailed(&mut s, &q.replace("Cat03", "Cat04"));
+    let next = sums(&d);
+    assert_eq!(next.len(), 1, "{d:#}");
+    assert_eq!(next[0]["cache"], "hit", "{d:#}");
+    assert_eq!(d["rows_scanned"], 0, "{d:#}");
+}
+
+#[test]
 fn query_detail_is_only_there_when_asked_and_never_outlives_its_query() {
     let mut s = star_with(3_000, false, true);
     let plain =

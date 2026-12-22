@@ -45,8 +45,9 @@ Usage: bicraft [FILE] [--lang TAG]
        bicraft --register | --unregister
 
   FILE              a .pbix, .pbit, .pbip (or a project folder) or .bim to open
-  --lang TAG        the UI language (en, fr…; default: the system's), also the language of the
-                    text Power BI generates in visuals (auto titles, (Blank), Total)
+  --lang TAG        the UI language (en, fr…; default: the one chosen in the app, else the
+                    system's), also the language of the text Power BI generates in
+                    visuals (auto titles, (Blank), Total)
   --server URL      a BIcraft server (bicraft-cli serve); the token comes from BICRAFT_SERVER_TOKEN
   --workspace ID    the workspace on that server
   --control PORT    the UI control channel for agents on 127.0.0.1:PORT (0: a free port; also
@@ -240,6 +241,7 @@ fn port(s: &str) -> Result<u16, String> {
 }
 
 fn main() -> ExitCode {
+    bicraft_http::install_crypto_provider();
     let start = match startup(std::env::args().skip(1)) {
         Ok(s) => s,
         Err(e) => {
@@ -303,6 +305,7 @@ fn main() -> ExitCode {
     let control_file = control_file
         .or_else(|| bicraft_env::var_os("BICRAFT_CONTROL_FILE").map(PathBuf::from))
         .or_else(bicraft_desktop::control::default_file);
+    let lang_given = lang.is_some();
     let lang = lang
         .or_else(bicraft_desktop::os_tag)
         .unwrap_or_else(|| "en-US".into());
@@ -346,7 +349,7 @@ fn main() -> ExitCode {
             made.store(true, Ordering::SeqCst);
             let window: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
             let _ = window.set(cc.egui_ctx.clone());
-            let mut app = new_app(&lang, file, server, &window);
+            let mut app = new_app((&lang, lang_given), file, server, &window);
             let control = match control {
                 None => None,
                 Some(p) => Some(
@@ -373,15 +376,16 @@ fn main() -> ExitCode {
     }
 }
 
-/// The app in the native shell, in `lang`, with `file` or `server` open; the system's high
+/// The app in the native shell, in `lang` (whatever the settings say when `lang_given`), with `file` or `server` open; the system's high
 /// contrast sets its first theme and is followed while it runs (a repaint of `window`).
 fn new_app(
-    lang: &str,
+    (lang, lang_given): (&str, bool),
     file: Option<PathBuf>,
     server: Option<(String, String)>,
     window: &Arc<OnceLock<egui::Context>>,
 ) -> bicraft_ui::App {
     let mut shell = bicraft_desktop::shell(bicraft_desktop::prefs::default_path());
+    shell.lang_given = lang_given;
     shell.system_high_contrast = bicraft_desktop::contrast::system_high_contrast();
     let w = Arc::clone(window);
     shell.system_contrast = Some(bicraft_desktop::contrast::watch(
@@ -480,7 +484,8 @@ fn start_control(
 }
 
 /// `--render`: the app with no settings file and no recovery journal, its pages drawn with the
-/// bundled fonts on the window's thread (the same pixels on every machine), drawn offscreen.
+/// bundled fonts on the window's thread (the same pixels on every machine, but for characters
+/// only a font of the computer has), drawn offscreen.
 fn render(
     file: Option<PathBuf>,
     lang: Option<String>,

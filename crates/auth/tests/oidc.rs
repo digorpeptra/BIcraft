@@ -488,7 +488,7 @@ fn cert_thumbprint(file: &str) -> Vec<u8> {
         .replace('+', "-")
         .replace('/', "_");
     let der = bicraft_auth::b64::decode(&body).unwrap();
-    ring::digest::digest(&ring::digest::SHA256, &der)
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der)
         .as_ref()
         .to_vec()
 }

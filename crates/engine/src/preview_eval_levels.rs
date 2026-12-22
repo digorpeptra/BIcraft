@@ -251,7 +251,7 @@ impl Engine<'_, '_> {
         }
         Ok(Tab::Tuples {
             cols: Arc::clone(cols),
-            rows: Arc::new(kept),
+            rows: kept.into(),
             levels: None,
         })
     }

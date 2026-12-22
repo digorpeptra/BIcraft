@@ -235,6 +235,10 @@ pub enum Then {
     FilterValues(String, u64),
     /// Select the visual a command created (`visual.add`: its `page` and `visual`).
     SelectVisual,
+    /// The server's answer to a frame's Export to PDF or Print ([`crate::reading::frame_exported`]).
+    FrameExport,
+    /// The server's answer to an owner's embed tokens call ([`crate::embed_tokens::answer`]).
+    Embed(crate::embed_tokens::Step),
     /// The answer of one of the formula bar's commands ([`crate::formula::answer`]).
     Formula(crate::formula::Step),
     /// `visual.copy`'s clip: to the clipboards ([`crate::canvas::copied`]).
@@ -264,6 +268,8 @@ pub enum Then {
     },
     /// The answer of an edit of the Format visual tab ([`crate::format_pane::edit_answer`]).
     FormatEdit { page: String, visual: String },
+    /// The answer of the Format pane's Size and position card ([`crate::size_card::answer`]).
+    SizeMove,
     /// The values of the column the Data colours card lists colours for
     /// ([`crate::format_pane::values_answer`]): its field text, the revision asked at.
     FormatValues { field: String, revision: u64 },
@@ -354,6 +360,7 @@ pub struct Doc {
     files: Option<Result<Vec<WsFile>, String>>,
     cmd: crate::ribbon::DocUi,
     refused: bool,
+    ended: bool,
     autosave: crate::recovery::Clock,
 }
 
@@ -395,6 +402,8 @@ pub struct App {
     pub os: egui::os::OperatingSystem,
     /// The session's UI language for the text inside visuals (`--lang`).
     pub ui_tag: String,
+    /// The system's language, or the one the shell was asked for ([`Shell::lang_given`]).
+    pub system_tag: String,
     pub origin: Option<Origin>,
     worker: Option<Worker>,
     pending: Option<Origin>,
@@ -419,6 +428,9 @@ pub struct App {
     /// The server refused the active document's source (its tab closes, [`App::strip_note`]
     /// says why).
     refused: bool,
+    /// The caller's access to the active document ended ([`Update::Ended`]): the window shows
+    /// only that ([`crate::reading::ended_view`]).
+    pub ended: bool,
     /// A message of the document tab strip: why a tab could not open (the server's limit or
     /// 503 answer). Cleared by a click on it.
     pub strip_note: Option<String>,
@@ -470,7 +482,7 @@ pub struct App {
     fonts: bool,
     pub(crate) pages: Option<Pages>,
     sync_render: bool,
-    texture: Option<(Key, TextureHandle)>,
+    pub(crate) texture: Option<(Key, TextureHandle)>,
     /// The page on screen (rendered image and hit map).
     pub shown: Option<Rendered>,
     pub placed: Option<Placed>,
@@ -528,6 +540,8 @@ pub struct App {
     /// ([`App::system_contrast_changed`]): restored when it goes off, and what the preferences
     /// keep meanwhile.
     pub(crate) before_system_contrast: Option<(Brightness, bool)>,
+    /// The faces found for the characters the bundled ones lack ([`crate::faces`]).
+    pub(crate) faces: crate::faces::Faces,
     /// The shell dialog the window waits on ([`crate::dialogs`]).
     pub(crate) asked: std::cell::RefCell<Option<crate::dialogs::Asked>>,
     /// New project's name and template while its folder dialog is up.
@@ -535,7 +549,8 @@ pub struct App {
 }
 
 impl App {
-    /// A window in language `lang_tag` (also the session's UI language) in `shell`.
+    /// A window in language `lang_tag` (also the session's UI language) in `shell`, or in the
+    /// language the settings keep.
     pub fn new(lang_tag: &str, shell: Shell) -> App {
         let stored = shell.prefs.as_ref().map(|s| s.load());
         let mut prefs = stored.as_ref().map(Prefs::from_json).unwrap_or_default();
@@ -544,10 +559,16 @@ impl App {
             prefs.theme = Brightness::HighContrast;
             prefs.report_contrast = true;
         }
+        let tag = match prefs.language.as_str() {
+            kept if !shell.lang_given && Lang::find(kept).is_some() => kept.to_string(),
+            _ => lang_tag.to_string(),
+        };
+        let faces = crate::faces::Faces::new(&shell);
         App {
-            lang: Lang::from_tag(lang_tag),
+            lang: Lang::from_tag(&tag),
             os: egui::os::OperatingSystem::from_target_os(),
-            ui_tag: lang_tag.to_string(),
+            ui_tag: tag,
+            system_tag: lang_tag.to_string(),
             origin: None,
             worker: None,
             pending: None,
@@ -563,6 +584,7 @@ impl App {
             output: None,
             files: None,
             refused: false,
+            ended: false,
             strip_note: None,
             docs: Vec::new(),
             active: 0,
@@ -617,6 +639,7 @@ impl App {
             mobile: crate::mobile::MobileUi::default(),
             keyboard: crate::keyboard::KeyboardUi::default(),
             before_system_contrast: None,
+            faces,
             asked: std::cell::RefCell::new(None),
             new_project_folder: None,
         }
@@ -704,10 +727,12 @@ impl App {
             return;
         }
         if self.docs.len() >= max {
-            self.error = Some(match self.lang {
-                Lang::En => format!("At most {max} files open at once: close one first."),
-                Lang::Fr => format!("{max} fichiers ouverts au plus : fermez-en un d'abord."),
-            });
+            self.error = Some(crate::tr!(
+                self.lang,
+                "At most {max} files open at once: close one first.",
+                "{max} fichiers ouverts au plus : fermez-en un d'abord.",
+                max
+            ));
             return;
         }
         let cur = self.take_doc();
@@ -795,6 +820,7 @@ impl App {
         swap(&mut self.files, &mut d.files);
         swap(&mut self.cmd, &mut d.cmd);
         swap(&mut self.refused, &mut d.refused);
+        swap(&mut self.ended, &mut d.ended);
         swap(&mut self.autosave, &mut d.autosave);
     }
 
@@ -892,6 +918,41 @@ impl App {
         }
         self.calls.push((tag, id, Then::Output(task)));
         true
+    }
+
+    /// Sends a request of the active document's source that is neither a command nor an export
+    /// (`request` is given its tag); its answer goes to `then`, as `id`. False when no document
+    /// is open.
+    pub(crate) fn send_then(
+        &mut self,
+        id: &'static str,
+        request: impl FnOnce(u64) -> Request,
+        then: Then,
+    ) -> bool {
+        let Some(w) = &self.worker else {
+            return false;
+        };
+        self.tag = self.tag.saturating_add(1);
+        let tag = self.tag;
+        w.send(request(tag));
+        if self.calls.len() >= 256 {
+            self.calls.remove(0);
+        }
+        self.calls.push((tag, id, then));
+        true
+    }
+
+    /// The tag of the last command [`App::run`] sent.
+    pub(crate) fn last_tag(&self) -> u64 {
+        self.tag
+    }
+
+    /// Stops the command `tag` sent, when it can be stopped (`source::CallFlags`): it answers
+    /// that it was cancelled.
+    pub(crate) fn cancel_call(&self, tag: u64) {
+        if let Some(w) = &self.worker {
+            w.cancel_call(tag);
+        }
     }
 
     /// Runs an engine command on the active document's source; `then` says what to do with the
@@ -1021,12 +1082,11 @@ impl App {
             None => self.open_path(Path::new(&r.path)),
             Some(ws) if self.shell.workspace.as_ref() == Some(ws) => self.open_ws_file(&r.path),
             Some(ws) => {
-                self.error = Some(format!(
-                    "{} {ws}",
-                    self.lang.t(
-                        "This file belongs to another workspace:",
-                        "Ce fichier appartient à un autre espace de travail :"
-                    )
+                self.error = Some(crate::tr!(
+                    self.lang,
+                    "This file belongs to another workspace: {ws}",
+                    "Ce fichier appartient à un autre espace de travail : {ws}",
+                    ws
                 ));
             }
         }
@@ -1076,6 +1136,27 @@ impl App {
         true
     }
 
+    /// The caller's access to the active document ended: nothing of the report stays in the
+    /// window (its snapshot, its drawing, the dialogs and menus over it), only the document's
+    /// source, which may connect again (an embedding page's renewed token).
+    fn end_access(&mut self) {
+        let page = self.loaded.as_ref().and_then(|l| {
+            let pages = page_tabs::tab_pages(&l.snap);
+            pages.get(self.active_page()).map(|p| p.name.clone())
+        });
+        let old = self.take_doc();
+        self.origin = old.origin;
+        self.worker = old.worker;
+        self.access = old.access;
+        self.ended = true;
+        // back on the same page if the access comes back
+        self.start_page = page.or(self.start_page.take());
+        self.backstage = None;
+        self.palette = None;
+        self.form = None;
+        self.confirm = None;
+    }
+
     /// Takes in one update of the active document's source.
     fn handle(&mut self, u: Update) {
         match u {
@@ -1102,9 +1183,11 @@ impl App {
                 }
             }
             Update::Error(e) => self.error = Some(e),
+            Update::Ended => self.end_access(),
             Update::Connected { access } => {
                 self.access = Some(access);
                 self.error = None;
+                self.ended = false;
                 // a server's reader goes to the viewer (crate::reading)
                 crate::reading::on_access(self);
             }
@@ -1143,7 +1226,8 @@ impl App {
                 {
                     self.save_prefs();
                 }
-                if self.control.attached() {
+                // (an embed token is shown by its dialog only, never kept for the control channel)
+                if self.control.attached() && !matches!(then, Then::Embed(_)) {
                     if self.answered.len() >= 8 {
                         drop(self.answered.remove(0));
                     }
@@ -1178,6 +1262,8 @@ impl App {
                     (Then::FilterValues(field, rev), r) => {
                         crate::filters_pane::values_answer(self, &field, rev, r)
                     }
+                    (Then::Embed(step), r) => crate::embed_tokens::answer(self, step, r),
+                    (Then::FrameExport, r) => crate::reading::frame_exported(self, r),
                     (Then::Formula(step), r) => crate::formula::answer(self, step, r),
                     (Then::Data(step), r) => crate::data_view::answer(self, step, r),
                     (Then::Rows(step), r) => crate::visual_rows::answer(self, step, r),
@@ -1218,6 +1304,7 @@ impl App {
                     (Then::FormatEdit { page, visual }, r) => {
                         crate::format_pane::edit_answer(self, &page, &visual, r)
                     }
+                    (Then::SizeMove, r) => crate::size_card::answer(&mut self.panes.format.size, &r),
                     (Then::FormatValues { field, revision }, r) => {
                         crate::format_pane::values_answer(self, field, revision, r)
                     }
@@ -1358,13 +1445,14 @@ impl App {
         }
         if self.pages.is_none() {
             self.pages = Some(if self.sync_render {
-                Pages::synchronous(crate::pages::font_book())
+                Pages::synchronous(crate::pages::font_book_with(self.faces.shared()))
             } else {
                 let c = ctx.clone();
                 let notify: Notify = Arc::new(move || c.request_repaint());
-                Pages::threaded(notify)
+                Pages::threaded(notify, self.faces.shared())
             });
         }
+        crate::faces::follow(self, ctx);
         self.start_pending(ctx);
         // a document opened while another was opening: start its source too
         for i in 0..self.docs.len() {
@@ -1514,6 +1602,7 @@ impl App {
         crate::keyboard::begin(self, ui.ctx());
         self.window_ui(ui);
         crate::keyboard::finish(self, ui.ctx());
+        crate::faces::after(self, ui.ctx());
     }
 
     /// The system's high contrast turned on or off while the app runs ([`Shell::system_contrast`]):
@@ -1554,6 +1643,10 @@ impl App {
             ui.ctx().request_repaint();
             return;
         }
+        if self.ended {
+            crate::reading::ended_view(self, ui);
+            return;
+        }
         // the reading views (crate::reading): the page the app URL named is shown once the report
         // is there
         crate::reading::apply_start_page(self);
@@ -1568,6 +1661,7 @@ impl App {
         if let Chrome::Report { tabs, .. } = chrome {
             crate::view_as::served_banner(self, ui);
             crate::view_as::banner(self, ui);
+            crate::reading::frame_toolbar(self, ui);
             if tabs && self.report_loaded() {
                 crate::reading::page_tabs(self, ui);
             }
@@ -1642,7 +1736,7 @@ impl App {
     }
 
     /// Whether the active document's snapshot has a report.
-    fn report_loaded(&self) -> bool {
+    pub(crate) fn report_loaded(&self) -> bool {
         self.loaded
             .as_ref()
             .is_some_and(|l| l.snap.get("report").is_some_and(Value::is_object))
@@ -1696,6 +1790,7 @@ impl App {
         crate::translations_dialog::show(self, ui.ctx());
         crate::value_styles_dialog::show(self, ui.ctx());
         crate::view_as::show(self, ui.ctx());
+        crate::embed_tokens::show(self, ui.ctx());
         crate::relationships_dialog::show(self, ui.ctx());
         crate::autodetect::show(self, ui.ctx());
         crate::param_edit::show(self, ui.ctx());
@@ -1802,7 +1897,7 @@ impl App {
                             Rect::from_center_size(pos2(r.max.x - 14.0, r.center().y), Vec2::splat(18.0));
                         let x_resp =
                             ui.interact(xr, ui.scope_id().with(("bicraft-doc-close", i)), Sense::click());
-                        let close_label = format!("{} {name}", l.t("Close", "Fermer"));
+                        let close_label = crate::tr!(l, "Close {name}", "Fermer {name}", name);
                         x_resp.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::Role::Button, true, &close_label)
                         });
@@ -1869,11 +1964,11 @@ impl App {
         let (title, text, ok) = match &c {
             Confirm::DeletePage { label, .. } => (
                 l.t("Delete page", "Supprimer la page"),
-                format!(
-                    "{} “{}” {}",
-                    l.t("Delete", "Supprimer"),
-                    clip(label, 80),
-                    l.t("and its visuals?", "et ses visuels ?")
+                crate::tr!(
+                    l,
+                    "Delete “{label}” and its visuals?",
+                    "Supprimer “{label}” et ses visuels ?",
+                    label = clip(label, 80)
                 ),
                 l.t("Delete", "Supprimer"),
             ),
@@ -1881,11 +1976,11 @@ impl App {
                 let name = self.doc_tabs().0.get(*i).map(|t| t.0.clone()).unwrap_or_default();
                 (
                     l.t("Unsaved changes", "Modifications non enregistrées"),
-                    format!(
-                        "{} “{}” {}",
-                        l.t("Close", "Fermer"),
-                        clip(&name, 80),
-                        l.t("without saving?", "sans enregistrer ?")
+                    crate::tr!(
+                        l,
+                        "Close “{name}” without saving?",
+                        "Fermer “{name}” sans enregistrer ?",
+                        name = clip(&name, 80)
                     ),
                     l.t("Close without saving", "Fermer sans enregistrer"),
                 )
@@ -1899,13 +1994,12 @@ impl App {
                     .unwrap_or_default();
                 (
                     l.t("Unsaved changes", "Modifications non enregistrées"),
-                    format!(
-                        "{} “{}” {} “{}” {}",
-                        l.t("Replace", "Remplacer"),
-                        clip(&doc, 80),
-                        l.t("with the template", "par le modèle"),
-                        clip(name, 80),
-                        l.t("without saving?", "sans enregistrer ?")
+                    crate::tr!(
+                        l,
+                        "Replace “{doc}” with the template “{name}” without saving?",
+                        "Remplacer “{doc}” par le modèle “{name}” sans enregistrer ?",
+                        doc = clip(&doc, 80),
+                        name = clip(name, 80)
                     ),
                     l.t("Replace without saving", "Remplacer sans enregistrer"),
                 )
@@ -1971,6 +2065,42 @@ impl App {
         if self.prefs.tab != name {
             self.prefs.tab = name;
             self.save_prefs();
+        }
+    }
+
+    /// The interface in the language of `tag`, or in the system's when it is empty, kept in the
+    /// preferences. The text of the visuals follows in the window's own sessions; a server's
+    /// session keeps its language.
+    pub fn set_language(&mut self, tag: &str) {
+        self.prefs.language = tag.to_string();
+        self.save_prefs();
+        self.ui_tag = if tag.is_empty() {
+            self.system_tag.clone()
+        } else {
+            tag.to_string()
+        };
+        self.lang = Lang::from_tag(&self.ui_tag);
+        self.tag = self.tag.saturating_add(1);
+        let request = |tag| Request::Command {
+            tag,
+            id: "view.set_language".into(),
+            params: serde_json::json!({ "ui_language": self.ui_tag }),
+        };
+        let mut open = vec![(&mut self.origin, &mut self.pending, &self.worker)];
+        open.extend(
+            self.docs
+                .iter_mut()
+                .map(|d| (&mut d.origin, &mut d.pending, &d.worker)),
+        );
+        for (origin, pending, worker) in open {
+            if let Some(o) = pending {
+                o.set_lang(&self.ui_tag);
+            }
+            if origin.as_mut().is_some_and(|o| o.set_lang(&self.ui_tag))
+                && let Some(w) = worker
+            {
+                w.send(request(self.tag));
+            }
         }
     }
 
@@ -2071,10 +2201,11 @@ impl App {
                 }
                 // the command palette is the editor's (the reading views run no command)
                 if !self.chrome.reading() {
-                    let search = format!(
-                        "{} ({})",
-                        l.t("Search commands", "Rechercher une commande"),
-                        crate::chord_label::label("Ctrl+Shift+P", right.ctx().os())
+                    let search = crate::tr!(
+                        l,
+                        "Search commands ({shortcut})",
+                        "Rechercher une commande ({shortcut})",
+                        shortcut = crate::chord_label::label("Ctrl+Shift+P", right.ctx().os())
                     );
                     if widgets::icon_toggle(&mut right, Icon::Search, &search, true, self.palette.is_some())
                         .clicked()
@@ -2126,11 +2257,10 @@ impl App {
         }
         for k in ["model", "report", "queries"] {
             if snap.pointer(&format!("/dirty/{k}")).and_then(Value::as_bool) == Some(true) {
-                let label = match (k, self.lang) {
-                    ("model", Lang::Fr) => "modèle",
-                    ("report", Lang::Fr) => "rapport",
-                    ("queries", Lang::Fr) => "requêtes",
-                    (k, _) => k,
+                let label = match k {
+                    "model" => self.lang.t("model", "modèle"),
+                    "report" => self.lang.t("report", "rapport"),
+                    _ => self.lang.t("queries", "requêtes"),
                 };
                 pills.push((label.to_string(), Some(t.accent)));
             }
@@ -2568,9 +2698,11 @@ impl App {
                 let bad = n("/model/invalid_count");
                 widgets::pill(
                     ui,
-                    &format!(
-                        "{} {bad}",
-                        l.t("Invalid model objects:", "Objets du modèle non valides :")
+                    &crate::tr!(
+                        l,
+                        "Invalid model objects: {bad}",
+                        "Objets du modèle non valides : {bad}",
+                        bad
                     ),
                     Some(if bad > 0 { t.err } else { t.ok }),
                     true,
@@ -2579,10 +2711,12 @@ impl App {
                 let (e, w) = (n("/report/error_count"), n("/report/warning_count"));
                 widgets::pill(
                     ui,
-                    &format!(
-                        "{} {e} · {} {w}",
-                        l.t("Report errors:", "Erreurs du rapport :"),
-                        l.t("warnings:", "avertissements :")
+                    &crate::tr!(
+                        l,
+                        "Report errors: {e} · warnings: {w}",
+                        "Erreurs du rapport : {e} · avertissements : {w}",
+                        e,
+                        w
                     ),
                     Some(if e > 0 {
                         t.err
@@ -2700,10 +2834,7 @@ impl App {
                         let n = names.len();
                         let i = self.active_page().saturating_add(1).min(n);
                         ui.label(
-                            RichText::new(match l {
-                                Lang::En => format!("Page {i} of {n}"),
-                                Lang::Fr => format!("Page {i} sur {n}"),
-                            })
+                            RichText::new(crate::tr!(l, "Page {i} of {n}", "Page {i} sur {n}", i, n))
                             .font(theme::font(12.0))
                             .color(t.text_dim),
                         );
@@ -2746,7 +2877,7 @@ impl App {
                             .color(t.text_dim),
                     );
                     crate::keyboard::live_region(ui.ctx(), status.id, &clip(&self.status, 160));
-                    if self.pages.as_ref().is_some_and(Pages::busy) {
+                    if self.pages.as_ref().is_some_and(Pages::busy) || self.faces.pending() {
                         ui.spinner();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2765,6 +2896,18 @@ impl App {
                                 self.sign_out_button(ui);
                             }
                             widgets::pill(ui, role, writes.then_some(t.accent), true);
+                        }
+                        // an owner of a server workspace with embed tokens on
+                        if crate::embed_tokens::offered(self) {
+                            let open = self.cmd.embed.is_some();
+                            let r = widgets::small_button(ui, Icon::Export, l.t("Embed", "Intégrer"), true, open)
+                                .on_hover_text(l.t(
+                                    "Embed this report in another site: make, list and revoke tokens",
+                                    "Intégrer ce rapport dans un autre site : créer, lister et révoquer des jetons",
+                                ));
+                            if r.clicked() {
+                                crate::embed_tokens::open(self);
+                            }
                         }
                         if let Some((label, dot)) = self.connection() {
                             widgets::pill(ui, &label, Some(dot), false);
@@ -2810,7 +2953,7 @@ impl App {
                     )
                     .to_string(),
                 Ok(_) => l.t("Signed out.", "Déconnecté.").to_string(),
-                Err(why) => format!("{}: {why}", l.t("Sign-out failed", "Échec de la déconnexion")),
+                Err(why) => crate::tr!(l, "Sign-out failed: {why}", "Échec de la déconnexion : {why}", why),
             };
         }
         let busy = self.signing_out.is_some();
@@ -3030,7 +3173,9 @@ impl App {
             crate::focus::end_spotlight(self);
             return;
         }
-        if esc && self.panes.renaming.is_none() && !crate::formula::has_focus(ui.ctx()) {
+        // Escape in a text box (a Format pane box) restores the box; the selection stays
+        let in_text = crate::keyboard::text_had_focus(self, ui.ctx());
+        if esc && !in_text && self.panes.renaming.is_none() && !crate::formula::has_focus(ui.ctx()) {
             // a slicer's list opened from the keyboard gives the focus back to the slicer
             // (crate::slicer_items), which the focus selects again
             if let Some(v) = self
@@ -3450,6 +3595,7 @@ impl App {
             .with_scroll(&self.scroll)
             .with_rows(&further)
             .with_today(self.today_serial())
+            .with_faces(self.faces.generation())
             .with_grid(crate::canvas::grid_under(
                 self,
                 scale / ui.ctx().pixels_per_point(),
@@ -4008,10 +4154,11 @@ impl App {
                             } else {
                                 status(
                                     ui,
-                                    format!(
-                                        "✕ {} {}",
+                                    crate::trn!(
+                                        l,
                                         n(&vm, "invalid_count"),
-                                        l.t("invalid objects", "objets non valides")
+                                        ["✕ {n} invalid object", "✕ {n} invalid objects"],
+                                        ["✕ {n} objet non valide", "✕ {n} objets non valides"]
                                     ),
                                     t.err,
                                 );
@@ -4071,10 +4218,13 @@ impl App {
                                 };
                                 status(
                                     ui,
-                                    format!(
-                                        "{mark} {e} {}, {w} {}",
-                                        l.t("errors", "erreurs"),
-                                        l.t("warnings", "avertissements")
+                                    crate::tr!(
+                                        l,
+                                        "{mark} {error} errors, {w} warnings",
+                                        "{mark} {error} erreurs, {w} avertissements",
+                                        mark,
+                                        error = e,
+                                        w
                                     ),
                                     color,
                                 );

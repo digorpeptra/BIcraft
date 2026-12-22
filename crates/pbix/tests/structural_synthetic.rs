@@ -199,6 +199,64 @@ fn synthetic_pbix_structural_round_trip() {
     assert!(abf.files().iter().any(|f| f.path.contains("Dim")));
 }
 
+/// Tables large enough for their columns to be encoded several at once: each column has its own
+/// values, and an error names the column it is in.
+#[test]
+fn synthetic_pbix_large_tables() {
+    let pkg = bicraft_pbix::synthetic::pbix(&bicraft_pbix::synthetic::storage_database().unwrap()).unwrap();
+    let names = ["Key", "Name", "Amount", "Flag"];
+    let types = [
+        DataType::Int64,
+        DataType::String,
+        DataType::Double,
+        DataType::Boolean,
+    ];
+    let mut m = read_model(&pkg).unwrap();
+    let mut data = StructuralData::default();
+    for (t, name) in ["One", "Two"].iter().enumerate() {
+        let by = t as i64 + 1;
+        let columns = names.iter().zip(types);
+        let columns = columns
+            .zip(0..)
+            .map(|((n, ty), i)| col(n, ty, 10 * by as u32 + i));
+        m.tables.push(table(name, by as u32, columns.collect()));
+        let rows = || 0..5000i64;
+        data.tables.push(TableValues {
+            name: (*name).into(),
+            columns: vec![
+                values("Key", rows().map(|i| Cell::Int(i * by)).collect()),
+                values(
+                    "Name",
+                    rows().map(|i| text(&format!("n{}", i % (7 * by)))).collect(),
+                ),
+                values(
+                    "Amount",
+                    rows().map(|i| Cell::Real(i as f64 / 4.0 + by as f64)).collect(),
+                ),
+                values("Flag", rows().map(|i| Cell::Bool(i % 3 == by - 1)).collect()),
+            ],
+        });
+    }
+    let written = editor(&write(&pkg, &m, &data));
+    for t in &data.tables {
+        for c in &t.columns {
+            assert!(
+                written.column_values(&t.name, &c.name).unwrap() == c.values,
+                "{}[{}]",
+                t.name,
+                c.name
+            );
+        }
+    }
+
+    data.tables[1].columns[2].values = values("Amount", vec![text("x"); 5000]).values;
+    let e = editor(&pkg)
+        .write_at(&m, &data, Some(NOW))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("'Two'[Amount]"), "{e}");
+}
+
 #[test]
 fn synthetic_pbix_structural_refusals() {
     let pkg = bicraft_pbix::synthetic::pbix(&bicraft_pbix::synthetic::storage_database().unwrap()).unwrap();
@@ -304,6 +362,131 @@ fn synthetic_pbix_text_relationship_keys() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("duplicate"), "{e}");
+}
+
+/// G236: a model written from columns already made canonical is, byte for byte, the one written
+/// from their raw texts (which the writer makes canonical itself), in several cultures, with text
+/// keys related many-to-one and one-to-one, a sort-by column and a table of two partitions.
+#[test]
+fn synthetic_pbix_canonical_columns_write_the_same_bytes() {
+    use bicraft_pbix::structural::PartitionRows;
+    use bicraft_vertipaq::system::TextStorage;
+    let words = [
+        "a", "A ", "b\t", "B", "é", "É", "e", "Ω", "ω ", "ı", "I", "i", "ch", "CH", "co-op", "coop", "", " ",
+        "å", "Å", "z\u{1}",
+    ];
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for (round, culture) in ["en-US", "fr-FR", "tr-TR", "sv-SE", "cs-CZ", "en-US", "fr-FR"]
+        .into_iter()
+        .enumerate()
+    {
+        let storage = TextStorage::for_culture(culture, true);
+        let empty = SemanticModel {
+            culture: Some(culture.into()),
+            compatibility_level: Some(1606),
+            ..Default::default()
+        };
+        let part = bicraft_pbix::fresh::empty_data_model_at(&empty, NOW).unwrap();
+        let ed = DataModelEditor::open(&part, &DataModelLimits::default()).unwrap();
+        let mut m = ed.base().clone();
+        assert_eq!(m.culture.as_deref(), Some(culture));
+        let mut label = col("Label", DataType::String, 2);
+        label.sort_by_column = Some("Rank".into());
+        m.tables.push(table(
+            "Dim",
+            1,
+            vec![
+                col("Key", DataType::String, 1),
+                label,
+                col("Rank", DataType::Int64, 3),
+            ],
+        ));
+        let mut fact = table(
+            "Fact",
+            2,
+            vec![col("Key", DataType::String, 4), col("Note", DataType::String, 5)],
+        );
+        let mut p2 = fact.partitions[0].clone();
+        p2.name = "P2".into();
+        p2.expression = Some("#table({}, {}) // P2".into());
+        fact.partitions.push(p2);
+        m.tables.push(fact);
+        m.relationships.push(relationship("Fact", "Dim"));
+        m.tables
+            .push(table("Side", 3, vec![col("Key", DataType::String, 6)]));
+        m.relationships.push(Relationship {
+            name: "00000000-0000-4000-a000-000000000002".into(),
+            from_cardinality: Some("one".into()),
+            to_cardinality: Some("one".into()),
+            cross_filtering_behavior: Some("bothDirections".into()),
+            ..relationship("Side", "Dim")
+        });
+        // keys unique as stored, in their raw spelling
+        let keys = |shift: usize| -> Vec<Cell> {
+            let mut out: Vec<Cell> = Vec::new();
+            for i in 0..words.len() {
+                let w = words[(i * 5 + shift) % words.len()];
+                let known = |c: &Cell| matches!(c, Cell::Text(t) if storage.equivalent(t, w));
+                if !out.iter().any(known) {
+                    out.push(text(w));
+                }
+            }
+            out
+        };
+        let dim = keys(round);
+        let n = dim.len();
+        let rows = 40 + round;
+        let mut some = |n: usize| -> Vec<Cell> {
+            (0..n)
+                .map(|_| match next(words.len() + 1) {
+                    0 => Cell::Null,
+                    k => text(words[k - 1]),
+                })
+                .collect()
+        };
+        let labels = (0..n).map(|i| text(&format!("L{i} "))).collect();
+        let raw = StructuralData {
+            tables: vec![
+                TableValues {
+                    name: "Dim".into(),
+                    columns: vec![
+                        values("Key", dim),
+                        values("Label", labels),
+                        values("Rank", (0..n as i64).rev().map(Cell::Int).collect()),
+                    ],
+                },
+                TableValues {
+                    name: "Fact".into(),
+                    columns: vec![values("Key", some(rows)), values("Note", some(rows))],
+                },
+                TableValues {
+                    name: "Side".into(),
+                    columns: vec![values("Key", keys(round + 3))],
+                },
+            ],
+            columns: vec![],
+        };
+        let mut canonical = raw.clone();
+        for c in canonical.tables.iter_mut().flat_map(|t| &mut t.columns) {
+            c.values = std::mem::take(&mut c.values).canonicalize(&storage).unwrap();
+            assert!(c.values.is_canonical(&storage));
+        }
+        let parts = [PartitionRows {
+            table: "Fact".into(),
+            rows: vec![13, rows as u64 - 13],
+        }];
+        let write = |data: &StructuralData| {
+            ed.write_partitioned(&m, data, &parts, Some(NOW + 10))
+                .unwrap_or_else(|e| panic!("{culture}: {e}"))
+        };
+        assert!(write(&raw) == write(&canonical), "{culture}: other bytes");
+    }
 }
 
 /// Regression (G10): columns holding only blanks are written like the engine's (no

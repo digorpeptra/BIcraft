@@ -7,11 +7,16 @@
 //! This module turns their offsets into the protocol's positions.
 //! Role: complete dax-expression m-expression tmdl (cli)
 
+use std::collections::HashMap;
+
+use bicraft_dax::deps::ObjectRef;
 use bicraft_daxlang as dax;
 use bicraft_engine::Session;
 use bicraft_model::SemanticModel;
 use serde_json::{Value, json};
 
+use crate::bim;
+use crate::embedded::{self, Code, Embedded};
 use crate::position::{self, Pos, range};
 use crate::project::{Kind, Place, Project};
 
@@ -21,16 +26,19 @@ pub enum Lang {
     Dax,
     M,
     Tmdl,
+    /// A `model.bim`: checked, and read in place of the saved file.
+    Bim,
 }
 
 impl Lang {
-    /// `.dax`, `.m` / `.pq` / `.pqm`, `.tmdl` (any case); `None` for any other file.
+    /// `.dax`, `.m` / `.pq` / `.pqm`, `.tmdl`, `.bim` (any case); `None` for any other file.
     pub fn of(path: &str) -> Option<Lang> {
         let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
         match ext.as_str() {
             "dax" => Some(Lang::Dax),
             "m" | "pq" | "pqm" => Some(Lang::M),
             "tmdl" => Some(Lang::Tmdl),
+            "bim" => Some(Lang::Bim),
             _ => None,
         }
     }
@@ -131,7 +139,7 @@ fn diagnostic(start: Pos, end: Pos, severity: &str, code: Option<&str>, message:
 }
 
 /// Whether DAX text is a query (its first word, after comments, is DEFINE or EVALUATE).
-fn is_query(text: &str) -> bool {
+pub fn is_query(text: &str) -> bool {
     dax::lex(text)
         .iter()
         .find(|t| {
@@ -211,15 +219,31 @@ pub fn diagnostics(doc: &Doc, s: &Session, project: Option<&Project>) -> Vec<Val
             if text.trim().is_empty() {
                 return Vec::new();
             }
-            match run(s, "m.validate", json!({"expression": text})) {
-                Ok(v) => arr(v.get("diagnostics"))
-                    .iter()
-                    .map(|d| m_diagnostic(text, d))
-                    .collect(),
-                Err(e) => failed(&e),
-            }
+            m_diagnostics(s, text, |at| position::position(text, at)).unwrap_or_else(|e| failed(&e))
         }
-        Lang::Tmdl => tmdl_diagnostics(doc, s, project),
+        Lang::Tmdl => {
+            let mut out = tmdl_diagnostics(doc, s, project);
+            // the M of its partitions and shared expressions, at their places in the file
+            for e in embedded::find(text, doc.file.unwrap_or("document.tmdl")) {
+                if e.code == Code::M
+                    && let Ok(ds) = m_diagnostics(s, &e.text, |at| e.file_pos(text, at))
+                {
+                    out.extend(ds);
+                }
+            }
+            out
+        }
+        Lang::Bim => {
+            if text.trim().is_empty() {
+                return Vec::new();
+            }
+            bim::error_of(text)
+                .map(|(at, message)| {
+                    let end = position::line_end(text, at.line);
+                    vec![diagnostic(at, end, "error", Some("tmsl"), &message)]
+                })
+                .unwrap_or_default()
+        }
     }
 }
 
@@ -227,33 +251,40 @@ fn text_or<'a>(v: &'a Value, k: &str) -> &'a str {
     field(v, k).unwrap_or_default()
 }
 
-/// An `m.validate` diagnostic: its byte span, else its line and column (characters, from 1).
-fn m_diagnostic(text: &str, d: &Value) -> Value {
-    let (start, end) = match d.get("span") {
-        Some(span) => (
-            position::position(text, num(span, "start").unwrap_or(0)),
-            position::position(text, num(span, "end").unwrap_or(0)),
-        ),
-        None => {
-            let line = num(d, "line").unwrap_or(1).saturating_sub(1);
-            let col = num(d, "column").unwrap_or(1).saturating_sub(1);
-            let start = position::char_in_line(text, line, col);
-            let end = match d.get("name").and_then(Value::as_str) {
-                Some(n) if !n.is_empty() => {
-                    position::char_in_line(text, line, col.saturating_add(n.chars().count()))
-                }
-                _ => position::line_end(text, line),
-            };
-            (start, end)
-        }
+/// `m.validate`'s diagnostics of `text`, `at` placing a byte of it in the document.
+fn m_diagnostics(s: &Session, text: &str, at: impl Fn(usize) -> Pos) -> Result<Vec<Value>, String> {
+    let v = run(s, "m.validate", json!({"expression": text}))?;
+    Ok(arr(v.get("diagnostics"))
+        .iter()
+        .map(|d| {
+            let (start, end) = m_span(text, d);
+            diagnostic(
+                at(start),
+                at(end),
+                text_or(d, "severity"),
+                field(d, "code"),
+                text_or(d, "message"),
+            )
+        })
+        .collect())
+}
+
+/// The bytes an `m.validate` diagnostic covers: its byte span, else from its line and column
+/// (characters, from 1) over its name, or to the line's end.
+fn m_span(text: &str, d: &Value) -> (usize, usize) {
+    if let Some(span) = d.get("span") {
+        return (num(span, "start").unwrap_or(0), num(span, "end").unwrap_or(0));
+    }
+    let line = num(d, "line").unwrap_or(1).saturating_sub(1);
+    let col = num(d, "column").unwrap_or(1).saturating_sub(1);
+    let start = position::line_start(text, line);
+    let l = position::line_text(text, line);
+    let at = |chars: usize| start.saturating_add(position::byte_of_char(l, chars));
+    let end = match d.get("name").and_then(Value::as_str) {
+        Some(n) if !n.is_empty() => at(col.saturating_add(n.chars().count())),
+        _ => start.saturating_add(l.len()),
     };
-    diagnostic(
-        start,
-        end,
-        text_or(d, "severity"),
-        field(d, "code"),
-        text_or(d, "message"),
-    )
+    (at(col), end)
 }
 
 /// A TMDL file's diagnostics: `tmdl.check` on the file as a script against the model (with every
@@ -344,44 +375,100 @@ fn tmdl_problem(text: &str, p: &Value) -> Value {
     diagnostic(start, end, text_or(p, "severity"), code, message)
 }
 
-/// A piece of a document the DAX services read: the whole text of a `.dax` file, or the
-/// cursor's line of a TMDL file (whose other lines are not DAX).
+/// The piece of a document the DAX or M services read at a cursor: the whole text of a `.dax` or
+/// `.m` file; in a TMDL file, the expression the cursor is in, else the cursor's line (read as
+/// DAX).
 struct Slice<'a> {
+    code: Code,
     text: &'a str,
-    /// The line it is, for a TMDL line.
-    line: Option<usize>,
+    spot: Spot<'a>,
+    /// The table of a TMDL expression: the home table of its DAX, the table of an M partition
+    /// (its columns in scope).
+    table: Option<&'a str>,
+}
+
+/// Where a [`Slice`] is in its document.
+enum Spot<'a> {
+    Whole,
+    Line(usize),
+    Expression { e: &'a Embedded, file: &'a str },
+}
+
+/// The expressions of a TMDL document (none for other files).
+fn expressions(doc: &Doc) -> Vec<Embedded> {
+    match doc.lang {
+        Lang::Tmdl => embedded::find(doc.text, doc.file.unwrap_or("document.tmdl")),
+        _ => Vec::new(),
+    }
 }
 
 impl<'a> Slice<'a> {
-    fn of(doc: &Doc<'a>, pos: Pos) -> (Slice<'a>, usize) {
-        match doc.lang {
-            Lang::Tmdl => {
-                let t = position::line_text(doc.text, pos.line);
-                let cur = position::offset(t, Pos { line: 0, ..pos });
-                (
-                    Slice {
-                        text: t,
-                        line: Some(pos.line),
-                    },
-                    cur,
-                )
-            }
-            _ => (
+    /// The slice at `pos` and the cursor's byte in it.
+    fn of(doc: &Doc<'a>, exprs: &'a [Embedded], pos: Pos) -> (Slice<'a>, usize) {
+        let whole = |code| {
+            (
                 Slice {
+                    code,
                     text: doc.text,
-                    line: None,
+                    spot: Spot::Whole,
+                    table: None,
                 },
                 position::offset(doc.text, pos),
-            ),
+            )
+        };
+        match doc.lang {
+            // nothing is asked of a `model.bim` but its diagnostics
+            Lang::Dax | Lang::Bim => whole(Code::Dax),
+            Lang::M => whole(Code::M),
+            Lang::Tmdl => {
+                let inside = exprs.iter().find_map(|e| Some((e, e.offset_at(doc.text, pos)?)));
+                if let Some((e, cur)) = inside {
+                    let slice = Slice {
+                        code: e.code,
+                        text: &e.text,
+                        spot: Spot::Expression { e, file: doc.text },
+                        table: e.table.as_deref(),
+                    };
+                    return (slice, cur);
+                }
+                let t = position::line_text(doc.text, pos.line);
+                let cur = position::offset(t, Pos { line: 0, ..pos });
+                let slice = Slice {
+                    code: Code::Dax,
+                    text: t,
+                    spot: Spot::Line(pos.line),
+                    table: None,
+                };
+                (slice, cur)
+            }
         }
     }
 
+    /// The document position of byte `at` of the slice.
     fn pos(&self, at: usize) -> Pos {
-        let p = position::position(self.text, at);
-        match self.line {
-            Some(line) => Pos { line, ..p },
-            None => p,
+        match self.spot {
+            Spot::Whole => position::position(self.text, at),
+            Spot::Line(line) => Pos {
+                line,
+                ..position::position(self.text, at)
+            },
+            Spot::Expression { e, file } => e.file_pos(file, at),
         }
+    }
+
+    /// The params of an M service at byte `cur`: the expression, the cursor (characters) and,
+    /// with `scope` (`m.complete`, `m.hover`), the partition's table, whose columns are in scope.
+    fn m_params(&self, cur: usize, scope: bool) -> Value {
+        let mut p = json!({"expression": self.text, "cursor": position::char_of_byte(self.text, cur)});
+        if let (true, Some(t), Some(o)) = (scope, self.table, p.as_object_mut()) {
+            o.insert("table".into(), json!(t));
+        }
+        p
+    }
+
+    /// The document position of character `c` of the slice.
+    fn pos_of_char(&self, c: usize) -> Pos {
+        self.pos(position::byte_of_char(self.text, c))
     }
 }
 
@@ -407,18 +494,20 @@ fn names(m: Option<&SemanticModel>) -> dax::Names {
 
 /// The completion items at `pos`; `home` is the table the cursor's TMDL line belongs to.
 pub fn completion(doc: &Doc, s: &Session, funcs: &Functions, pos: Pos, home: Option<&str>) -> Vec<Value> {
-    match doc.lang {
-        Lang::M => {
-            let at = position::offset(doc.text, pos);
-            let params = json!({"expression": doc.text, "cursor": position::char_of_byte(doc.text, at), "explicit": true});
-            let Ok(v) = run(s, "m.complete", params) else {
+    let exprs = expressions(doc);
+    let (slice, cur) = Slice::of(doc, &exprs, pos);
+    match slice.code {
+        Code::M => {
+            let mut params = slice.m_params(cur, true);
+            if let Some(o) = params.as_object_mut() {
+                o.insert("explicit".into(), json!(true));
+            }
+            let v = run(s, "m.complete", params);
+            let Ok(v) = v else {
                 return Vec::new();
             };
             let rep = v.get("replace");
-            let at_char = |k: &str| {
-                let c = rep.and_then(|r| num(r, k)).unwrap_or(0);
-                position::position(doc.text, position::byte_of_char(doc.text, c))
-            };
+            let at_char = |k: &str| slice.pos_of_char(rep.and_then(|r| num(r, k)).unwrap_or(0));
             let r = range(at_char("start"), at_char("end"));
             arr(v.get("items"))
                 .iter()
@@ -441,8 +530,7 @@ pub fn completion(doc: &Doc, s: &Session, funcs: &Functions, pos: Pos, home: Opt
                 })
                 .collect()
         }
-        Lang::Dax | Lang::Tmdl => {
-            let (slice, cur) = Slice::of(doc, pos);
+        Code::Dax => {
             let Some(ctx) = dax::context(slice.text, cur, true) else {
                 return Vec::new();
             };
@@ -452,7 +540,7 @@ pub fn completion(doc: &Doc, s: &Session, funcs: &Functions, pos: Pos, home: Opt
                 &names(s.model.as_ref()),
                 &funcs.funcs,
                 &funcs.keywords,
-                home,
+                slice.table.or(home),
                 false,
             )
             .into_iter()
@@ -577,10 +665,10 @@ fn member<'m>(
 
 /// The hover at `pos`.
 pub fn hover(doc: &Doc, s: &Session, funcs: &Functions, pos: Pos, home: Option<&str>) -> Option<Value> {
-    if doc.lang == Lang::M {
-        let at = position::offset(doc.text, pos);
-        let params = json!({"expression": doc.text, "cursor": position::char_of_byte(doc.text, at)});
-        let v = run(s, "m.hover", params).ok()?;
+    let exprs = expressions(doc);
+    let (slice, cur) = Slice::of(doc, &exprs, pos);
+    if slice.code == Code::M {
+        let v = run(s, "m.hover", slice.m_params(cur, true)).ok()?;
         let h = v.get("hover").filter(|h| h.is_object())?;
         let mut md = match field(h, "signature") {
             Some(sig) if !sig.is_empty() => format!("```\n{sig}\n```"),
@@ -591,16 +679,12 @@ pub fn hover(doc: &Doc, s: &Session, funcs: &Functions, pos: Pos, home: Option<&
             md.push_str(d);
         }
         let r = h.get("range");
-        let at_char = |k: &str| {
-            let c = r.and_then(|r| num(r, k)).unwrap_or(0);
-            position::position(doc.text, position::byte_of_char(doc.text, c))
-        };
+        let at_char = |k: &str| slice.pos_of_char(r.and_then(|r| num(r, k)).unwrap_or(0));
         return Some(json!({
             "contents": {"kind": "markdown", "value": md},
             "range": range(at_char("start"), at_char("end")),
         }));
     }
-    let (slice, cur) = Slice::of(doc, pos);
     let model = s.model.as_ref();
     let (target, r) = target_at(slice.text, cur, funcs, model)?;
     let md = match target {
@@ -632,7 +716,7 @@ pub fn hover(doc: &Doc, s: &Session, funcs: &Functions, pos: Pos, home: Option<&
         }
         Target::Member { table, name } => {
             let m = model?;
-            let (kind, t) = member(m, table.as_deref(), &name, home)?;
+            let (kind, t) = member(m, table.as_deref(), &name, slice.table.or(home))?;
             match kind {
                 Kind::Measure => {
                     let x = t.measures.iter().find(|x| x.name.eq_ignore_ascii_case(&name))?;
@@ -708,10 +792,10 @@ fn param_labels(signature: &str, names: &[String]) -> Vec<Value> {
 
 /// The signature help at `pos`.
 pub fn signature_help(doc: &Doc, s: &Session, funcs: &Functions, pos: Pos) -> Option<Value> {
-    let (signature, description, params, active) = if doc.lang == Lang::M {
-        let at = position::offset(doc.text, pos);
-        let params = json!({"expression": doc.text, "cursor": position::char_of_byte(doc.text, at)});
-        let v = run(s, "m.signature", params).ok()?;
+    let exprs = expressions(doc);
+    let (slice, cur) = Slice::of(doc, &exprs, pos);
+    let (signature, description, params, active) = if slice.code == Code::M {
+        let v = run(s, "m.signature", slice.m_params(cur, false)).ok()?;
         let f = v.get("function").filter(|f| f.is_object())?;
         let names: Vec<String> = arr(f.get("params"))
             .iter()
@@ -724,7 +808,6 @@ pub fn signature_help(doc: &Doc, s: &Session, funcs: &Functions, pos: Pos) -> Op
             num(&v, "active"),
         )
     } else {
-        let (slice, cur) = Slice::of(doc, pos);
         let (name, arg) = dax::call_at(slice.text, cur)?;
         let f = funcs.get(&name)?;
         (
@@ -753,40 +836,128 @@ pub fn definition<'p>(
     pos: Pos,
     home: Option<&str>,
 ) -> Option<&'p Place> {
-    if doc.lang == Lang::M {
+    let exprs = expressions(doc);
+    let (slice, cur) = Slice::of(doc, &exprs, pos);
+    if slice.code == Code::M {
         return None;
     }
-    let (slice, cur) = Slice::of(doc, pos);
     let model = project.session.model.as_ref();
     let (target, _) = target_at(slice.text, cur, funcs, model)?;
     match target {
         Target::Function(_) => None,
         Target::Table(name) => project.find(Kind::Table, None, &name),
         Target::Member { table, name } => {
-            let (kind, t) = member(model?, table.as_deref(), &name, home)?;
+            let (kind, t) = member(model?, table.as_deref(), &name, slice.table.or(home))?;
             project.find(kind, Some(&t.name), &name)
         }
     }
 }
 
-/// The edits that format the document: `dax.format` for DAX, `m.format` for M. TMDL files have
-/// no formatter here (BIcraft lays them out when it saves a model): an error says so.
-pub fn formatting(doc: &Doc, s: &Session) -> Result<Vec<Value>, String> {
-    let (id, params, key) = match doc.lang {
-        Lang::Dax => ("dax.format", json!({"query": doc.text}), "query"),
-        Lang::M => ("m.format", json!({"expression": doc.text}), "expression"),
-        Lang::Tmdl => {
-            return Err(
-                "BIcraft formats DAX and M files; TMDL files are laid out by BIcraft's model writer when it saves a model, not here"
-                    .to_string(),
-            );
-        }
+/// The table, column or measure of the model the cursor names: a name in DAX, or, in a TMDL file,
+/// the declaration on the cursor's line. Named as the model names it.
+pub fn object_at(
+    doc: &Doc,
+    project: &Project,
+    funcs: &Functions,
+    pos: Pos,
+    home: Option<&str>,
+) -> Option<ObjectRef> {
+    let model = project.session.model.as_ref()?;
+    let exprs = expressions(doc);
+    let (slice, cur) = Slice::of(doc, &exprs, pos);
+    let named = if slice.code == Code::Dax {
+        target_at(slice.text, cur, funcs, Some(model)).and_then(|(target, _)| match target {
+            Target::Function(_) => None,
+            Target::Table(name) => model
+                .tables
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(&name))
+                .map(|t| ObjectRef::Table { name: t.name.clone() }),
+            Target::Member { table, name } => {
+                let (kind, t) = member(model, table.as_deref(), &name, slice.table.or(home))?;
+                member_ref(kind, t, &name)
+            }
+        })
+    } else {
+        None
     };
+    named.or_else(|| {
+        // a declaration's line in a TMDL file
+        let file = doc.file?;
+        let line = pos.line.saturating_add(1);
+        let p = project.places.iter().find(|p| p.file == file && p.line == line)?;
+        let t = model
+            .tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(&p.table))?;
+        match p.kind {
+            Kind::Table => Some(ObjectRef::Table { name: t.name.clone() }),
+            kind => member_ref(kind, t, &p.name),
+        }
+    })
+}
+
+/// A column or measure of `t` as a reference, named as the model names it.
+fn member_ref(kind: Kind, t: &bicraft_model::Table, name: &str) -> Option<ObjectRef> {
+    let table = t.name.clone();
+    match kind {
+        Kind::Measure => t
+            .measures
+            .iter()
+            .find(|x| x.name.eq_ignore_ascii_case(name))
+            .map(|x| ObjectRef::Measure {
+                table,
+                name: x.name.clone(),
+            }),
+        Kind::Column => t
+            .columns
+            .iter()
+            .find(|x| x.name.eq_ignore_ascii_case(name))
+            .map(|x| ObjectRef::Column {
+                table,
+                name: x.name.clone(),
+            }),
+        Kind::Table => None,
+    }
+}
+
+/// `text` laid out by `dax.format` or `m.format`.
+fn formatted(s: &Session, code: Code, text: &str) -> Result<String, String> {
+    let (id, params, key) = match code {
+        Code::Dax => ("dax.format", json!({"query": text}), "query"),
+        Code::M => ("m.format", json!({"expression": text}), "expression"),
+    };
+    let v = run(s, id, params)?;
+    Ok(field(&v, key).unwrap_or(text).to_string())
+}
+
+/// A TMDL file laid out as BIcraft's writer lays a model out, its DAX and M by `dax.format` and
+/// `m.format` (an expression they cannot read stays as written, as does a user-defined function).
+fn formatted_tmdl(s: &Session, text: &str, file: &str) -> Result<String, String> {
+    let code: HashMap<usize, Code> = embedded::find(text, file)
+        .iter()
+        .filter(|e| !e.udf)
+        .map(|e| (e.line, e.code))
+        .collect();
+    bicraft_tmdl::format_document(file, text, &mut |line, expression| {
+        let new = formatted(s, *code.get(&line)?, expression).ok()?;
+        (!new.trim().is_empty()).then_some(new)
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// The edits that format the document: `dax.format` for DAX, `m.format` for M, BIcraft's TMDL
+/// layout for TMDL; an error when it cannot be formatted as it stands.
+pub fn formatting(doc: &Doc, s: &Session) -> Result<Vec<Value>, String> {
     if doc.text.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let v = run(s, id, params)?;
-    let new = field(&v, key).unwrap_or(doc.text);
+    let new = match doc.lang {
+        Lang::Dax => formatted(s, Code::Dax, doc.text)?,
+        Lang::M => formatted(s, Code::M, doc.text)?,
+        Lang::Tmdl => formatted_tmdl(s, doc.text, doc.file.unwrap_or("document.tmdl"))?,
+        Lang::Bim => return Ok(Vec::new()),
+    };
     if new == doc.text {
         return Ok(Vec::new());
     }

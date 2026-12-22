@@ -15,7 +15,7 @@ flate2.workspace = true
 bicraft-versions.workspace = true
 # HTTP client of `cargo xtask schema-watch` (rustls). Optional so that `cargo xtask ci` and the
 # other commands build without it; schema-watch re-runs xtask with `--features net`.
-ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }
+ureq = { version = "3.6", optional = true, default-features = false, features = ["rustls"] }
 # PNG input/output of `render-compare` (already in the tree through bicraft-render).
 # YAML parser of `cargo xtask deploy check` (the Kubernetes manifests and the Helm chart). Pure
 # Rust, no unsafe in its parser, MIT OR Apache-2.0; two small new crates (arraydeque, hashlink).

@@ -511,13 +511,24 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   `bicraft-render` bundles, metric-compatible with Segoe UI), headings and card headers in
   semibold, DAX and badges in Hack; the symbols (`✓`, `✕`, `⚠`, `●`, `▶`…) from a bundled subset
   of Noto Sans Symbols 2. **The report pages are drawn with the bundled faces too**, never the
-  system's: the window and the browser draw the same pixels ([webui.md](webui.md)). `bicraft
+  system's: the window and the browser draw the same pixels ([webui.md](webui.md)). Only a
+  character none of them has (Chinese, Japanese, Korean, Thai, Hindi, Arabic, Hebrew…) takes a
+  font of `BICRAFT_FONT_DIRS` or of the computer, looked for in the background when a text first
+  needs it ([render.md](render.md#characters-the-bundled-faces-lack-in-the-app-2026-12-22)). `bicraft
   render` still uses the system's fonts (Segoe UI on Windows).
 
-**Language.** English or French chrome, from `--lang` or the system's language. The tag is also
+**Language.** The chrome speaks English, French, or any language with a catalogue file
+(`crates/ui/lang/<tag>.json`, [translating.md](translating.md)); a phrase the file does not
+translate shows in English. The language is the one `--lang` names, for that window; else the one chosen
+on the start screen or in Options › Global › Regional settings, kept in the settings file; else the
+system's, when there is a file for it; else English. The lists show each language under its own
+name. Beside one no native speaker has read, a line says in that language and in English that the
+translation is automatic, with a link to its file in the public repository. `--lang qps-ploc` shows
+the pseudo-language that finds cut labels and phrases missing from the catalogue. The tag is also
 the session's UI language for local files: the text Power BI generates inside visuals (auto
 titles, "(Blank)", "Total", slicer words) follows it, as `bicraft-cli view --lang` does
-([view-snapshot.md](view-snapshot.md), "UI language"). On a server, that text is the server's.
+([view-snapshot.md](view-snapshot.md), "UI language"), and changes with it in every open file. On a
+server, that text is the server's.
 
 **Settings** (recent files with the date last opened and their pins, recent servers, zoom, light
 or dark, ribbon collapsed, the tab shown, the palette's recent commands, the panes open or
@@ -632,7 +643,8 @@ of the buttons a key tip presses, as their click does.
   backward in a section"). The arrow keys move the focus to the neighbouring control (ribbon
   buttons, page tabs, rows of a list). Enter or Space activates the focused control.
 - **Data pane tree**: Right arrow unrolls the focused table, folder or hierarchy, Left arrow rolls
-  it up; Enter and Space toggle it.
+  it up; Enter and Space toggle it. In its search box, Enter or Down arrow takes the focus to the
+  first matching field (G222).
 - **DAX query view**: Ctrl+Enter or F5 runs the query, Ctrl+/ comments or uncomments the selected
   lines (Shift held too, as AZERTY types `/`), Ctrl+F opens find, Ctrl+H find and replace (Enter,
   Shift+Enter the next and previous match, Esc closes it); its Data pane is a tree like the one
@@ -652,8 +664,9 @@ of the buttons a key tip presses, as their click does.
   surrounds the focused control (light `#0B57D0`, dark `#8CCBFF`, high contrast `#1AEBFF`; 4.5:1
   or more on the chrome, cards, canvas, fields, hover, pressed and selected fills, 7:1 on the
   high-contrast chrome: `theme::tests::the_focus_ring_meets_4_5_to_1`). A pointer press hides it.
-- **Screen readers** read the AccessKit tree egui builds (Windows UI Automation on the desktop,
-  the browser's accessibility tree on the web): every button, check box, text field, combo box,
+- **Screen readers** read the AccessKit tree egui builds (Windows UI Automation on the desktop; in
+  the browser eframe drops it, and the reading views give the report in words instead, webui.md
+  "Screen readers"): every button, check box, text field, combo box,
   radio button, slider, tab and menu item has a name, in English and French, in the Report view
   (with and without a visual selected), the Data, Model and DAX query views and the Manage
   relationships, Manage security roles and Customize theme dialogs
@@ -728,6 +741,27 @@ culture reads it as a number; a date as ISO 8601 (`2024-01-31`, with ` 13:45:00`
 time of day); a text as it is; True or False; a blank as nothing. A cell that shows no data value
 (a column header, a total's label) copies its text. The decimal separator is BIcraft's choice:
 Learn does not say which one Desktop writes.
+
+## Report authoring frictions (G222, 2026-12-21)
+
+Points users of report tools raise when building reports, checked in BIcraft and fixed where it
+fell short. Each row names the test that guards it.
+
+| Friction | Before | After | Test |
+|---|---|---|---|
+| The Format pane follows the clicked visual, its empty space included | Already: a click anywhere in a visual's rectangle selects the topmost visual there (`canvas::hit`), and the Format pane reads the selection | Unchanged; now guarded by a test | `the_format_pane_follows_the_click_and_a_group_selects_its_visuals` (canvas) |
+| A visual inside a group | The first click selects the group (Desktop's rule, kept), whose Format pane said only "This visual type has no Visual cards here yet" | The group's pane says that a click on one of its visuals formats that visual, and **Select its visuals** selects them all, to format them at once; a second click formats the visual alone | same test |
+| A visual under another's transparent area | The topmost visual under the pointer is selected, as Desktop does; the one under it is reached by Tab (keyboard order) or the Selection pane | Unchanged (a click through a visual would make the top one unreachable by the pointer) | — |
+| Keyboard selection | Already: Tab and Shift+Tab select the focused visual (`visual_focus.rs`), and the Format pane follows | Unchanged | the focus tests (`focus_ui_tests.rs`) |
+| Format several visuals at once | The Format pane showed the first selected visual only; an edit changed that visual alone | The cards the selected visuals share: General (title, subtitle, effects, header icons, tooltips, properties) and, when they are all of one type, that type's cards; a value that differs shows as **Mixed** (in the row's name for the accessibility tree too); an edit is one command over all of them (`visuals` on `visual.format`, `visual.set_title`, `visual.axis`, `visual.tooltip_page`), so one undo step, all or nothing. Per-visual cards (data colours per value, subtotals per level, data format) and the fx buttons stay one visual's | `several_selected_visuals_are_formatted_at_once`; `one_format_command_formats_several_visuals_in_one_undo_step`, `several_visuals_are_formatted_all_or_none` (engine) |
+| Size and position of a visual | No card: the canvas's handles, arrow keys and `visual.move` placed visuals; the pane showed no numbers, for one visual or several | General's first card, **Size and position**: width, height, X and Y in report pixels, for one visual, several selected or a group; a value they do not share shows as **Mixed** (the box's hint and its accessibility name); **Lock aspect ratio** keeps each visual's ratio (view state, not written to the file). Tab reaches each box, Enter or leaving it commits, Escape restores. An edit is one `visual.move` over all of them with `within_page`: one undo step, all or nothing; a rectangle off the page, a size past the engine's limit or a text that is no number is refused and the card says why | `one_visual_is_moved_and_resized_from_the_size_card`, `three_visuals_of_different_widths_get_one_width_in_one_step`, `a_refused_size_leaves_the_visuals_and_says_why`; `within_page_refuses_a_rectangle_off_the_page` (engine) |
+| Search the Data pane of a large model | Every frame rebuilt every table's field tree (10,000 fields: 10,000 nodes a frame, typing or not) and, with a search, compared them with it again | The trees are built once per snapshot and filtered once per keystroke (one pass over the fields); frames without a keystroke do no work on them. A match inside display folders opens its folders; Enter or Down arrow in the search box takes the focus to the first match | `the_data_pane_search_of_a_large_model_works_per_keystroke` |
+| A list slicer row's click target | Already: the whole row (box and label, the item's pitch) is one hit, classic and new list slicers | Unchanged | `a_cut_list_label_shows_whole_in_its_tooltip` (render) |
+| A long slicer label | Cut with an ellipsis, with no way to read it whole | Cut with an ellipsis, the whole label in the item's tooltip (list, new list and button slicers) | same test |
+| A slicer box's contrast | The empty box drew in the theme's foreground (4.5:1 in every built-in theme), but the partly selected "Select all" box kept Desktop's light grey outline (1.7:1 on white) | Outside the classic look (a report without a theme, kept as Desktop draws it), the partial box is outlined as the other boxes: 3:1 at least in every built-in theme, light and dark | `list_boxes_read_at_three_to_one_in_every_built_in_theme` (render) |
+| A dropdown slicer's list inside the window | Already: the list is an egui area kept inside the window (constrained), its items in a scroll area of at most 320 points | Unchanged | — |
+
+Nothing is left of the audit (G222 closed on 2026-12-21).
 
 ## Insert: text boxes, buttons, shapes, images, page format (M11.20)
 
@@ -1001,7 +1035,7 @@ Which visuals scroll (2026-12-17):
 | Multi-row card (classic and Fluent 2) | vertical | yes | yes |
 | Column, bar and combo charts: categories (`axes::scroll_bar`) | horizontal (vertical for bars) | yes, every category the snapshot gives (up to 1,000 since 2026-12-18; 40 for bars and 60 for columns before) | yes |
 | Column, bar and combo charts: categories past the snapshot's 1,000 rows | horizontal (vertical for bars) | yes since 2026-12-18 (chart lot): read from the engine in windows of whole categories, every series of each (`visual.rows`, below), up to 100,000 rows; not over a continuous axis, with small multiples or an axis expanded several levels (said in the status bar) | yes |
-| Line, area, stacked area and 100 % stacked area charts over a categorical axis: categories (`axes::scroll_bar`) | horizontal | yes since 2026-12-18 (line lot): up to 400 categories fit, more scroll; past the snapshot's 1,000 rows read from the engine in windows of categories (`visual.rows`, below); over a continuous axis (dates, numbers) the first 400 laid out, no bar, said in the status bar | yes |
+| Line, area, stacked area and 100 % stacked area charts over a categorical axis: categories (`axes::scroll_bar`) | horizontal | yes since 2026-12-18 (line lot): since 2026-12-21 they scroll past the least category width as column charts do (Desktop 2.161.851.0; up to 400 categories fitted before); past the snapshot's 1,000 rows read from the engine in windows of categories (`visual.rows`, below); over a continuous axis (dates, numbers) the first 400 laid out, no bar, said in the status bar | yes |
 | Waterfall: a breakdown's steps (`axes::stepped_scroll_bar` under Fluent 2, `axes::scroll_bar` else) | horizontal | yes, up to 1,000 categories (60 before 2026-12-18; a waterfall without a breakdown fits its 60 first categories); past the snapshot's rows since 2026-12-18 (chart lot), in windows of steps | yes |
 | Slicer: classic list (and its hierarchy), new list, a button slicer's rows of tiles | vertical | yes | yes |
 | Slicer: the dropdown's open list | vertical | yes (an egui list; since 2026-12-19 through every value, past the snapshot's read in windows, with a search over every value) | no (already) |
@@ -1015,15 +1049,16 @@ bar's range, thumb and accessible value span the whole result (`data.total_rows`
 reader scrolls past the rows the app holds it reads the rows around the scroll position from the
 engine, `visual.rows` ([mcp.md](mcp.md)), 1,000 rows from 200 above the first row in view, which the
 renderer draws at their place in the whole result instead of the snapshot's
-(`RenderOptions::windows`, `RenderOptions::read_further`); rows not read yet are blank for the
-moment the window takes. The app keeps one window per table of the page shown (at most 1,000 rows
+(`RenderOptions::windows`, `RenderOptions::read_further`); rows not read yet are pale lines for
+the moment the window takes, and past half a second the visual says it is reading them
+([render.md](render.md#scrolling-while-a-page-is-drawn-2026-12-22-g246-35)). The app keeps one window per table of the page shown (at most 1,000 rows
 past the snapshot's, however far the reader scrolls; back within the first 1,000 the window is
 dropped), drops it when the table's data in the snapshot changes (a filter, a sort, an edit) or
 the page changes, and asks for one window per table at a time. The total row is the whole
 result's in every window (the engine evaluates it), and the rows are banded by their place in the
 whole result. Since 2026-12-19 the engine cuts every window from the visual's whole result,
 evaluated once and kept between window reads (at most 4 results and 400,000 rows per evaluation
-state, 256 MiB since 2026-12-20, keyed by the data, the model, the visual, the filters under the reader's state and View
+state, 256 MiB since 2026-12-20, their rows packed since 2026-12-22, keyed by the data, the model, the visual, the filters under the reader's state and View
 as), so scrolling through a visual evaluates it once; a table's visual calculations and "Show
 value as" are computed over its whole result (up to 100,000 rows, 1,000,000 since 2026-12-20), then
 cut, so they scroll past the snapshot's rows too (a larger table, or one whose result exceeds
@@ -1075,8 +1110,10 @@ as 500 categories for column and bar charts and 30 for a waterfall with a breakd
 are 1,000.
 
 Line, area, stacked area and 100 % stacked area charts over a categorical axis scroll their
-categories since the line lot of 2026-12-18: up to 400 categories fit the plot as before (no least
-width), more are drawn 400 at a time from the reader's first one, with the column charts' scroll
+categories since the line lot of 2026-12-18: since 2026-12-21 they show as many categories as fit
+at the least category width (20 px) and scroll past them as column charts do, as Desktop
+2.161.851.0 drew them (docs/render.md, "What Desktop drew of overflowing visuals"; up to 400
+categories fitted before, then 400 at a time from the reader's first one), with the column charts' scroll
 bar (thumb, track, wheel, keys, its accessible name and value), and past the snapshot's 1,000 rows
 they read their categories through the same windows, the legend's series and colours the whole
 result's. Over a continuous axis (dates or numbers not set categorical) a line or area keeps its
@@ -1086,9 +1123,9 @@ bar says its categories past those are not read. Microsoft Learn gives no number
 and area charts to "High-density line sampling in Power BI" (read 2026-12-18, updated 2026-11-20),
 whose sampling is for line and area charts over a continuous x-axis only (at most 3,500 points
 shown, 60 series), and gives a combo chart the column chart's strategy (windows of 500
-categories). Neither page says what Desktop does on a categorical axis. What Desktop
-draws for a line over a categorical axis of many categories (its least category width, a scroll bar
-or a sample) is not observed: BIcraft scrolls it as a column chart, its choice. A hierarchy slicer
+categories). Neither page says what Desktop does on a categorical axis; Desktop 2.161.851.0 scrolled
+such a line as a column chart (10 or 11 categories of a 300 px chart, its first 1,000 categories
+read). A hierarchy slicer
 (a slicer of several fields; BIcraft lists its top level, its chevrons do not expand it) reads its
 top-level items in the same windows when its result has more rows than the snapshot gives: a
 window is up to 1,000 values of its first field with every row of the levels under each (at most
@@ -1250,9 +1287,34 @@ design, as is the drag and drop below).
   writes it) and Replace values with the value filled in. The filters are disabled, with the
   reason on hover, on a null cell and on a time, duration or date/time/zone column. Not in the
   menu: Drill down and Add as new query, which the editor does not have.
+- **Responsiveness (G221).** Each step's preview, once read, is kept for the window's life
+  (`crates/ui/src/pq_cache.rs`, 32 MiB of answers, the least recently used dropped first), under
+  a key of what its evaluation reads: the steps up to it (names and M), the folder, the
+  connectors and the drafts of the other queries. A step shown again evaluates nothing; an edit
+  changes the keys of the steps from it down, so those are read again and the previews of the
+  steps above it stay. Renaming a step (its name field or its Properties) or a query is an edit
+  that changes no evaluation: the previews and folding indicators follow the new names and
+  nothing is evaluated. One preview is read at a time: steps clicked while one is read wait,
+  only the step shown last is read next, and the preview being read is stopped (its own cancel
+  flag, `source::CallFlags`; it answers "cancelled by the client" and is not shown) so the step
+  shown is read sooner. The local file worker hands the flag to the session; on a BIcraft server
+  (`Client::command_until`, `apps/bicraft-desktop/src/remote.rs`) and in the browser (an aborted
+  `fetch`) that request's own connection is closed, which raises the flag of that request alone
+  on the server ([web-deployment.md](web-deployment.md), "Cancellation"). Closing the tab stops
+  it too. The session keeps the tables of the steps a preview evaluated whole
+  (data-sources.md, *Step tables kept between previews*): a preview after an edit of a step
+  starts from the table of the step above it, so an edit below a group by does not read and
+  group the file again, a step renamed or moved in between included. Home › Refresh preview forgets the previews kept and the session's step
+  tables and reads the step shown again (a source file changed on disk is read again anyway). The folding indicators of a
+  query that calls no connector are said without evaluating its steps (`query.folding`, mcp.md).
+  The previews evaluate on the session's worker thread, as every command does, so the window
+  never waits for them. The measured table is in [gaps-done.md](history/gaps-done.md#g221-power-query-editor-responsiveness-2026-12-21-closed-2026-12-22).
+  Every column action (Remove columns and Remove other columns, Change type, Replace values,
+  Remove duplicates, Remove errors, Fill, Unpivot, and the header menu's) takes every column
+  picked: the test picks 50 of 60.
 
 Tests: `crates/ui/src/tests/pq_editor_ui_tests.rs`, `pq_tabs_ui_tests.rs`, `pq_folding_ui_tests.rs`,
-`pq_header_menu_ui_tests.rs`.
+`pq_header_menu_ui_tests.rs`, `pq_speed_tests.rs`.
 
 ## File dialogs
 
@@ -1769,7 +1831,9 @@ bicraft Sales.pbip --render shot.png --set '{"page": "Overview", "theme": "dark"
   is drawn in software (`Raster`): egui's tessellated triangles filled on the CPU, colours
   interpolated, textures sampled as their options say (bilinear or nearest), clipped, blended
   with premultiplied alpha, each pixel of a shared edge blended once. Report pages are drawn
-  with the bundled fonts on the window's thread, as in the screenshot tests.
+  with the bundled fonts on the window's thread, as in the screenshot tests; a character they
+  lack takes a font of `BICRAFT_FONT_DIRS` or of the computer, as in the window, so a picture with
+  such characters depends on the machine's fonts.
 - **Deterministic.** No GPU, thread or clock in the drawing: the same file, size, scale,
   language and `--set` give the same PNG bytes, however busy the machine. What the window went
   through before (how many frames the file took to open, which status lines were shown) does

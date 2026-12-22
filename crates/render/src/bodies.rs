@@ -678,6 +678,7 @@ pub fn multi_row_body(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
             per: 1,
             bar: (b.w - 10.0, 0.0, 10.0, b.h),
             thumb,
+            track: (1.7, b.h - 1.7),
         };
         crate::hits::scroll_view(cv, ctx, (0.0, 0.0, b.w, b.h), v);
     }
@@ -687,6 +688,7 @@ pub fn multi_row_body(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
             break;
         }
         let Some(r) = held.get(skip.saturating_add(n)) else {
+            unread(cv, ctx, x0, c0, (w_text - x0) * 0.6);
             continue;
         };
         if let Some(ti) = ti {
@@ -757,6 +759,14 @@ pub fn multi_row_body(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
     }
 }
 
+/// The pale line in place of the text of a row the app has not read yet (#35, G246), its middle
+/// at `y`: the row keeps its place under the thumb, and is seen to be still to come.
+pub(crate) fn unread(cv: &mut Canvas, ctx: &Ctx<'_>, x: f32, y: f32, w: f32) {
+    if w > 0.0 {
+        cv.rect(x, y - 3.0, w, 6.0, ctx.fg.mix(ctx.bg, 0.85), 1.0);
+    }
+}
+
 /// The multi-row card under Fluent 2, as Power BI Desktop 2.161.732.0 drew it (docs/render.md
 /// "Third reading"): each card a 2 px #BDBDBD rule at the left, its title 16 px regular in the
 /// first data colour, then rows of items 44 px apart, each its value over its field's name in
@@ -812,6 +822,7 @@ fn multi_row_fluent2(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
             per: 1,
             bar: (b.w - 8.0, 0.0, 8.0, b.h),
             thumb,
+            track: (0.0, b.h),
         };
         crate::hits::scroll_view(cv, ctx, (0.0, 0.0, b.w, b.h), v);
     }
@@ -821,6 +832,7 @@ fn multi_row_fluent2(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
             break;
         }
         let Some(r) = held.get(skip.saturating_add(k)) else {
+            unread(cv, ctx, TEXT_X, top + TITLE / 2.0, (b.w - TEXT_X) * 0.6);
             continue;
         };
         cv.rect(0.0, top, 2.0, card_h, rule_c, 1.0);

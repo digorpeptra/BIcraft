@@ -988,7 +988,7 @@ fn redact_a_copy_runs_file_redact() {
     assert_eq!(sent.id, "file.redact");
     assert_eq!(sent.params["data"], true);
     assert!(out.exists(), "the redacted project was written");
-    h.get_by_label_contains("values replaced");
+    h.get_by_label_contains("value replaced");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1040,7 +1040,7 @@ fn document_the_model_runs_model_document() {
     assert_eq!(sent.params["m_source"], "omit");
     assert_eq!(sent.params["include_usage"], true);
     assert!(out.exists(), "the workbook was written");
-    h.get_by_label_contains("1 measures · 0 relationships");
+    h.get_by_label_contains("1 measure · 0 relationships");
     let _ = std::fs::remove_dir_all(&dir);
 
     // the same task in French

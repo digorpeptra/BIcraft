@@ -25,7 +25,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use ring::rand::SecureRandom;
+use aws_lc_rs::rand::SecureRandom;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -156,7 +156,7 @@ impl Checker {
             .find(|u| u.starts_with("http://"))
             .ok_or("the certificate names no http:// OCSP responder")?;
         let mut nonce = [0u8; 16];
-        ring::rand::SystemRandom::new()
+        aws_lc_rs::rand::SystemRandom::new()
             .fill(&mut nonce)
             .map_err(|_| "no random nonce".to_string())?;
         let request = request(&leaf, &issuer, &nonce);
@@ -183,21 +183,21 @@ fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
 }
 
 /// The hash `alg` names (SHA-1, -256, -384, -512) of `data`.
-fn digest(alg: &[u8], data: &[u8]) -> Option<ring::digest::Digest> {
+fn digest(alg: &[u8], data: &[u8]) -> Option<aws_lc_rs::digest::Digest> {
     let alg = match alg {
-        OID_SHA1 => &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
-        OID_SHA256 => &ring::digest::SHA256,
-        OID_SHA384 => &ring::digest::SHA384,
-        OID_SHA512 => &ring::digest::SHA512,
+        OID_SHA1 => &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        OID_SHA256 => &aws_lc_rs::digest::SHA256,
+        OID_SHA384 => &aws_lc_rs::digest::SHA384,
+        OID_SHA512 => &aws_lc_rs::digest::SHA512,
         _ => return None,
     };
-    Some(ring::digest::digest(alg, data))
+    Some(aws_lc_rs::digest::digest(alg, data))
 }
 
 /// The OCSP request for `leaf` (RFC 6960 §4.1.1): one CertID with SHA-1 hashes, as RFC 5019
 /// asks and every responder reads, and a nonce extension (RFC 8954).
 fn request(leaf: &Cert<'_>, issuer: &Cert<'_>, nonce: &[u8]) -> Vec<u8> {
-    let sha1 = |d: &[u8]| ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, d);
+    let sha1 = |d: &[u8]| aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, d);
     let alg = tlv(SEQUENCE, &[tlv(OID, OID_SHA1), vec![NULL, 0]].concat());
     let cert_id = tlv(
         SEQUENCE,
@@ -233,7 +233,9 @@ impl Responder<'_> {
         match self {
             Responder::Name(name) => cert.subject == *name,
             Responder::KeyHash(hash) => {
-                ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, cert.key.bits).as_ref() == *hash
+                aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, cert.key.bits)
+                    .as_ref()
+                    == *hash
             }
         }
     }

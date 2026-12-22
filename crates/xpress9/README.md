@@ -95,11 +95,13 @@ The tests check that:
   on the fast path and byte-identical to the reference decoder (`tests/testdata.rs`; skipped
   when unset).
 
-Regenerating the vectors (development machine, WSL with gcc):
+Regenerating the vectors (development machine, WSL with gcc, from this folder; the driver,
+`oracles/xpress9/` from the repository root, is one of the maintainers' scripts,
+`docs/interoperability.md`):
 
 ```bash
 # fetch dev/ese/src/_xpress9 at the commit above into $SRC (outside the repository), then:
-gcc -O2 -fno-strict-aliasing -w -include oracle/shim.h -I"$SRC" -o x9driver oracle/driver.c \
+gcc -O2 -fno-strict-aliasing -w -include ../../oracles/xpress9/shim.h -I"$SRC" -o x9driver ../../oracles/xpress9/driver.c \
     "$SRC"/Xpress9DecLz77.c "$SRC"/Xpress9DecHuffman.c "$SRC"/Xpress9EncLz77.c \
     "$SRC"/Xpress9EncHuffman.c "$SRC"/Xpress9Misc.c
 ./x9driver gen tests/vectors        # writes *.x9 and manifest.txt, after a C round trip

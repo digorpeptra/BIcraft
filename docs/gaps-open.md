@@ -983,7 +983,7 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   - **Amazon S3 (2026-12-15):** `AmazonS3.Storage([url, roleArn, options])`, Power Query's Amazon
     S3 connector (Learn: Preview, kind `AmazonS3`), runs over `crates/amazons3` (layer L3, connector
     `amazons3`) and S3's REST API, HTTPS by default. Each request is signed with AWS Signature
-    Version 4 by `crates/sigv4` (layer L0, on `ring`, for other AWS connectors to reuse), whose
+    Version 4 by `crates/sigv4` (layer L0, on `aws-lc-rs`, for other AWS connectors to reuse), whose
     tests check AWS's four published worked examples signature by signature. Without a URL the
     call lists the access key's buckets (`Name`, `Data`, each reached in the region ListBuckets
     names); with a bucket or folder URL (virtual-hosted or path style, legacy and dualstack hosts,
@@ -2307,15 +2307,59 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   endpoint or the file routes, get 401; revoking the token in use closes the frame's event stream
   at once and its next requests get 401, the frame retrying with growing delays (1, 2, 4, 8,
   15 s).
-- **Left.** After a revocation or an expiry without renewal the frame keeps the last drawing under
-  a technical line ("authentication failed (401): check the token") instead of saying in plain
-  words that access to the report has ended, and keeps retrying; the frame gives the browser no
-  accessibility tree (a screen reader finds only an empty text box). Revocation is per server
+- **Done (2026-12-21, branch `feat/g162-embed-access`): access ended, in plain words**
+  ([embedding.md](embedding.md#when-access-ends)). A frame whose token is revoked or expires
+  without renewal, and a reader's viewer whose sign-in ended or whose workspace is closed to them,
+  stop asking, drop the report and say that access has ended, in a live region (`Update::Ended`,
+  `reading::ended_view`, `protocol::access_ended`, `endAccess` in the HTML page); a renewed token
+  brings the report back (`Browser::resume`); an unreachable server stays another message, retried.
+  An embed view's event stream now ends when its token expires, so an idle frame notices. Not
+  checked whole in a browser.
+- **Done (2026-12-22, same branch): model roles from the command line**
+  ([auth.md](auth.md#model-roles)). `--reader-grant SUBJECT=WORKSPACES:ROLES` and
+  `BICRAFT_AUTH_READER_GRANTS` name model roles as the file's `model_roles` does
+  (`Grant::parse_text_as`); the controller refused to start with a grant naming roles, which its
+  gateway dropped (their readers saw every row), until the gateway passed them on (below).
+- **Done (2026-12-22, same branch): `CUSTOMDATA()`** in role filters and measures
+  ([auth.md](auth.md#model-roles), [embedding.md](embedding.md#issuing-a-token)), from an embed
+  token's `custom_data` (signed, 1024 characters at most, part of the token's scope) or a reader
+  grant's in the configuration file; blank without one. Secured states and the viewer's kept
+  snapshots are kept per roles, user and text; a reader two grants give different texts to is
+  refused (403).
+- **Done (2026-12-22, same branch): the report in words for screen readers** in the browser's
+  reading views, embed page included ([webui.md](webui.md#screen-readers)): a visually hidden HTML
+  copy of the page's name, its visuals in keyboard order with their alt text, text and values, and
+  the window's message in a live region (`crates/ui/src/outline.rs`,
+  `bicraft_render::words::text_tables`, `write_words` in `apps/bicraft-web`).
+- **Done (2026-12-22, branch `feat/g162-controller-roles`): model roles through the Kubernetes
+  controller** ([kubernetes.md](kubernetes.md#the-gateway), [threat-model.md](threat-model.md)). The
+  gateway computes a reader's roles, user name and custom data for each request and sends them in
+  `X-Bicraft-Gateway-Scope` (`crates/auth/src/scope.rs`, `reader_scope` in
+  `crates/controller/src/gateway.rs`); the pod takes them from the gateway only and closes the
+  workspace on anything missing or at odds (`Authenticator::access`). A pod that does not announce
+  it on `/readyz` gets no reader held by roles. A document view opened as an editor is refused to a
+  caller who is now a reader (`view_of`).
+- **Done (2026-12-22, branch `feat/g162-token-screen`): an owner's screen for tokens**
+  ([embedding.md](embedding.md#the-owners-screen)). Desktop and browser: an **Embed** button for
+  an owner only, a dialog that makes a token (shown once, with its `<iframe>`), lists the tokens
+  this server process issued (`GET /w/<id>/view/embed-tokens`: file, roles, expiry, id; owner
+  only, bounded, `crates/auth/src/embed.rs` `IssuedTokens`) and revokes them
+  (`crates/ui/src/embed_tokens.rs`). Not tried in a browser or against a running desktop.
+- **Done (2026-12-22, same branch): export and print in the frame**
+  ([embedding.md](embedding.md#export-and-print)), off unless the token allows the page to PDF
+  (and Print) or a visual's data (`export` in the request, `--allow-export`, two boxes in the
+  owner's screen). The server refuses every other export from a frame, which also closes a
+  whole-file Convert that a token without roles could ask for. Not tried in a browser.
+- **Left.** Roles behind the controller come from its own grants, not from a workspace's
+  `spec.readers`, and have not been tried in a cluster (`cargo xtask deploy controller-smoke` has no
+  reader with roles). A screen reader reads the frame's report but does not operate it: pages, slicers and
+  selections go through the canvas's own keys, without an announcement of the focus. Neither the
+  hidden copy nor the ended-access message has been tried in a browser. Revocation is per server
   process (a `--read-only` server takes none; read replicas rotate the secret). Behind the
-  controller, asking for a workspace's embed page wakes it without credentials. Tokens are issued
-  and revoked over HTTP and the command line only (the app has no owner screen for them). The
-  embed page offers no export or print.
-- **Effort.** S (the ended-access message), M (the frame's accessibility tree).
+  controller, asking for a workspace's embed page wakes it without credentials. The list of issued
+  tokens is in memory, per server process: no token made on the command line, before a restart or
+  by another replica. A frame exports the page shown only, not a range of pages.
+- **Effort.** M (operating the frame with a screen reader).
 
 ### G164. DuckDB database files as a data source (2026-12-16, issue #30)
 
@@ -2921,86 +2965,92 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   `a_waterfalls_first_turned_label_moves_its_plot_right`,
   `small_multiples_scroll_through_every_multiple`,
   `small_multiples_read_their_window_past_the_snapshot` (`crates/view/tests/page.rs`).
-- **Left.** Desktop's drawing of a continuous axis past 3,500 points (its bins, its ends) and
-  of a line over a categorical axis of many categories (its least category width, or a sample)
-  is not observed. A chart's result past 1,000,000 rows is refused past the snapshot's
+- **Done (2026-12-21, compared with Desktop).** Power BI Desktop 2.161.851.0 drew a synthetic
+  report of overflowing visuals (`cargo xtask oracle-gen overflow`, read with
+  `oracles/render-oracle/overflow.mjs`; corpus `crates/engine/tests/desktop/overflow_g165.json`,
+  docs/render.md "What Desktop drew of overflowing visuals"). Where a reader saw a difference,
+  BIcraft now draws as Desktop: a line over a continuous axis keeps 3,500 points per legend
+  series whatever its value fields (three value fields kept about 1,166 categories, Desktop
+  about 3,477; `sampling::continuous_keep`); under Fluent 2 a column chart shows every text
+  category that fits at the least category width before scrolling (one fewer before: 7 where
+  Desktop showed 8; `axes::Bands::laid`, `page.html` `mkBands`); line and area charts over a
+  categorical axis scroll past the least category width as columns do (they fitted up to 400
+  categories; `charts::line_chart`, `page.html` `lineChart`). Seen to agree already: the
+  spike and the ends of a reduced line, the value axis spanning every category read (not those
+  in view, before and after scrolling), a wide matrix's columns sized to the wider of their
+  header and values, and Export to PDF keeping the scroll position of the visual shown (rows
+  167 to 176 of a table scrolled there). BIcraft's own choice kept: past the first 1,000 text
+  categories, which Desktop alone reads, it reads windows so every category is reachable.
+  Tests: `text_categories_scroll_where_desktop_scrolls_them`,
+  `a_continuous_line_keeps_about_as_many_points_as_desktop_drew`
+  (`crates/engine/tests/report/overflow_g165_tests.rs`; each failed before this change), and
+  `a_line_chart_of_5000_categories_scrolls_to_its_last_through_a_window` updated (400 line
+  categories no longer fit without a bar).
+- **Left.** A chart's result past 1,000,000 rows is refused past the snapshot's
   categories. A table or matrix past 1,000,000 rows, or
   whose result exceeds 256 MiB: a table's windows are then evaluated one by one (its visual
   calculations and "Show value as" stop at the snapshot's rows), a matrix's rows past the
   snapshot's are refused; Desktop reads further rows as it scrolls. Desktop's search box
   in a dropdown is not compared.
-  Not compared with Desktop: the thumb's place once scrolled, the wheel's step, how Desktop sizes
-  the columns of a wide matrix, whether a chart's value axis follows the categories shown
-  (BIcraft's spans the window's categories), and whether Desktop's Export to PDF keeps a
-  visual's scroll position.
+  Not compared with Desktop (look, not files or results): the thumb's place once scrolled and
+  the wheel's step; Desktop's tooltips over a reduced line; whether Desktop keeps a page's scroll
+  positions once the page is left. The 90° category labels Desktop drew are G227.
 - **Effort.** M.
 
-### G212. Continuous axes reduced while evaluated (2026-12-21)
+### G234. Margins and other row expressions (2026-12-22)
 
-Since 2026-12-20 (G165) a line, area or column chart over a continuous (number or date) axis
-draws its whole range, reduced to at most 3,500 points (`docs/render.md`, "Continuous axes past
-their points"). The reduction runs after the whole result is evaluated: on 1,000,000 categories
-that costs 3.9–4.3 s before the drawing (measured 2026-12-21: release build, one core of a small
-Linux machine, a line of Sum(Y) by a 1,000,000-value number column, three runs; the same range
-read again from the kept result takes 1.7 ms). The first display of that chart took 10.6–10.9 s
-in the same run, most of it the test's own table being generated by Power Query, which is not
-separated from the snapshot's share.
+- **Gap.** A `SUMX` whose row expression is not one product (a margin) runs row by row on one thread: 15–34 s at 10 M rows, refused on the canvas; split into exact terms it takes 0.09–0.54 s.
+- **Evidence.** Finding 2 of the [engine review of December 2026](design-engine-review-2026-12.md): its workload, load, places in the code and risks. BIcraft's own numbers.
+- **Want.** The change that finding describes, with results identical to today's (last digits of doubles only where the review says so), checked against the general path.
+- **Done (2026-12-22).** Iterators (`SUMX`, `AVERAGEX`, `COUNTX`) over sums and differences of whole-number or Currency products are one grouped scan per term, in queries and on the canvas, and are named in the Performance analyzer (a margin by month over 10 M rows: 29–35 ms, 15.2–18.0 s before).
+- **Left.** Doubles, division, `VAR` inside the row expression, cells mixing Currency and whole-number rows, and `AVERAGEX` where blanks cannot be decided keep the general path; evaluating any expression by blocks is not started.
+- **Effort.** S for sums of exact terms, L for evaluation by blocks.
 
-- **Want.** The range reduced while it is evaluated: the axis cut into the intervals the drawing
-  keeps, each series' lowest and highest point (and the first and last category) computed per
-  interval in one pass over the column store, without making one group per category; the
-  points drawn stay the same as today's (a test comparing both on the same data). Then measure
-  again on the same case and on a model whose data is already loaded (a PBIX), separating the
-  snapshot's evaluation from the data load. Target, estimated: under 0.5 s for 1,000,000
-  categories on one core.
-- **Where.** `crates/engine/src/visual_rows.rs` (`reduced`), `crates/render/src/sampling.rs`
-  (`continuous_keep`), the evaluator's grouping over storage (`crates/engine/src/preview_eval_storage.rs`).
+### G236. Refresh of large text columns (2026-12-22)
+
+- **Gap.** A refresh makes a large text column canonical again at each stage (59–68 s, 35–44 s in a prototype).
+- **Evidence.** Finding 4 of the [engine review of December 2026](design-engine-review-2026-12.md): its workload, load, places in the code and risks. BIcraft's own numbers.
+- **Want.** The change that finding describes, with results identical to today's (last digits of doubles only where the review says so), checked against the general path.
+- **Done (2026-12-22).** A text column made canonical once stays marked from loading to encoding, for every culture and import trimming; a relationship's unique side is checked on the column's distinct values. Files unchanged byte for byte (refresh of the customer table: 22.3–29.0 s, 46.6–54.4 s before).
+- **Left.** Columns read back from storage are not marked, so the writer maps them at each use; `relationship.add` on a CSV table never saved still loads the whole file.
+- **Effort.** S.
+
+- **Fixed (2026-12-22, Power BI Desktop 2.161.851.0, branch `feat/desktop-opens-our-files`).** The text columns of a file in another language than
+  English said they followed en-US rules (`ColumnStorage.Locale` 1033): Desktop refused a tr-TR
+  file, and regrouped fr-FR and de-DE texts when it refreshed them. They now carry the model
+  culture's identifier (`bicraft_locale::lcid`, `Ctx::locale` in `crates/metadata`), and Desktop
+  shows the texts, sums and relationships BIcraft shows, before and after its own refresh
+  ([formats/vertipaq-system-tables.md](formats/vertipaq-system-tables.md) §5). A file saved by an
+  earlier version is corrected by refreshing its tables and saving it.
+
+### G238. Visuals of many cells and detail tables (2026-12-22)
+
+- **Gap.** A visual asks for composite measures cell by cell and is refused past 20,000 combinations or 5 s; detail tables (date, customer, product) are refused though their export writes.
+- **Evidence.** Finding 6 and 9 of the [engine review of December 2026](design-engine-review-2026-12.md): its workload, load, places in the code and risks. BIcraft's own numbers.
+- **Want.** The change that finding describes, with results identical to today's (last digits of doubles only where the review says so), checked against the general path.
+- **Done (2026-12-22).** Composite measures are computed over all the cells of a grouping at once (`preview_eval_cells.rs`), in queries and visuals, up to 5,000,000 combinations when every value can be (by customer with last year's: 1.1–3.1 s, over 40 s before; the canvas shows what it refused). Tables, multi-row cards and one-field slicers past 2,000,000 groups show their first rows through the export's path and scroll to row 1,000,000.
+- **Left.** Cell by cell still: `RANKX`, iterators over `VALUES` of composites, table functions that read every cell, `SELECTEDVALUE` and `HASONEVALUE` on the only grouping column, `TOPN` and `ADDCOLUMNS` over composites, DirectQuery models and aggregation-table hits. Large tables still refused: measure filters, "Show value as", visual calculations, conditional formatting of cells, items with no data, measures only the general evaluator computes, windows past row 1,000,000, a sort by a value past 8,000,000 groups. A table by 2,000,000 customers is too large to keep, so each window is evaluated again (3.6–13.1 s).
 - **Effort.** M.
 
-### G220. Merging PBIP branches by object (2026-12-21)
+### G239. A filter over the fact table (2026-12-22)
 
-Teams that keep a PBIP project in git report merge conflicts when two branches change different
-objects of the same file (two measures added to one table, a visual moved on one branch and
-retitled on the other), and when a save only changes the order of objects (raised in public user
-forums, 2026-12-21). `bicraft-cli diff` and `file.textconv` compare by object; nothing merges by
-object.
-
-- **Want.** A three-way merge by object for `.tmdl` files, `model.bim` and PBIR JSON files: a
-  command, `bicraft-cli merge`, and a git merge-driver form; a property changed on one side takes
-  that side; both sides to different values is a conflict, reported by object and property; a
-  rename recognised by `lineageTag` follows the object; order changes alone are not changes;
-  ours' order and text kept for everything unchanged. The setup lines for git in `docs/diff.md`.
-- **Where.** `crates/diff`, `crates/tmdl`, `crates/tmsl`, `crates/pbir`, `crates/engine`,
-  `apps/bicraft-cli`.
+- **Gap.** `FILTER` over the fact table as a filter argument becomes a list of rows, hashed for each cell (1.9–6.1 s where the column form takes 0.04–0.10 s).
+- **Evidence.** Finding 7 of the [engine review of December 2026](design-engine-review-2026-12.md): its workload, load, places in the code and risks. BIcraft's own numbers.
+- **Want.** The change that finding describes, with results identical to today's (last digits of doubles only where the review says so), checked against the general path.
 - **Effort.** M.
 
-### G221. Power Query editor responsiveness (2026-12-21)
+### G256. Right-to-left reports (2026-12-22)
 
-Users of other tools report that renaming one applied step re-runs the preview for minutes and
-that long queries make the editor sluggish (public user forums, 2026-12-21). BIcraft's editor was
-not measured on such queries.
+- **Gap.** Arabic, Hebrew, Persian and Urdu readers expect the first column of a table at the right, legends and axes mirrored and texts from right to left. Power BI Desktop has no such setting (its users ask for it on the public forums), and BIcraft has none either.
+- **Want.**
+  - A direction on a page or a visual (`auto` from the report's language, left to right, right to left), drawn by BIcraft everywhere: tables and matrices (columns, row headers and hierarchy at the right, scroll from the right), slicers, cards, titles, legends, category and value axes, tooltips, the export to PDF, the reader's and embedded views.
+  - **Kept in Power BI Desktop.** Desktop does not know the direction, so BIcraft writes the file already turned, with settings Desktop has: fields of a table in the opposite order, alignments, legend and axis sides, an inverted axis range, visuals mirrored on the page. The file also holds, in an annotation Desktop keeps, that it was turned and what the author's order was, so that BIcraft reads back the author's report and turning twice changes nothing. An edit made in Desktop in between is kept.
+  - What Desktop cannot show turned (a matrix's row headers stay at the left, for one, to be checked) is listed to the author when the file is written, visual by visual, never passed over in silence.
+  - A command and its button turn an existing left-to-right report, as one undo step.
+- **Depends on.** Shaping of Arabic and Hebrew text (G43).
+- **To observe in Desktop** (black box, synthetic files): which settings invert each chart's axis, whether an annotation on a visual and on a page survives a save, how a mixed text is drawn.
 
-- **Want.** Measured on a 30-step query over a 1,000,000-row file (BIcraft's own numbers): no
-  evaluation for renaming a step or the query; the cached preview for a step already evaluated;
-  an edit of step k re-evaluating from k only; previews in the background, cancelled by a newer
-  edit, reading only the rows shown where the steps allow; every column action working on many
-  selected columns at once.
-- **Where.** `crates/ui` (the editor), `crates/engine` (`query.*`), `crates/data`.
-- **Effort.** M.
-
-### G222. Report authoring frictions (2026-12-21)
-
-Points users of other tools raise when building reports (public user forums, 2026-12-21), not
-checked in BIcraft.
-
-- **Want.** An audit table in `docs/desktop.md`, then: the Format pane shows the clicked visual's
-  cards wherever it is clicked (its empty space, inside a group); several selected visuals
-  formatted at once (shared cards, mixed values, one undo step, through a command); the Data
-  pane's search staying immediate on a model of 10,000 columns and measures; a list slicer's
-  whole row as its click target, long labels cut with a tooltip, its box at 3:1 contrast in every
-  theme.
-- **Where.** `crates/ui`, `crates/render`, `crates/engine`.
-- **Effort.** M.
+- **Effort.** L.
 
 ## P3
 
@@ -3432,16 +3482,27 @@ checked in BIcraft.
   render (`missing_glyphs` and a warning of `report.render`). Tests: every character of the
   fixtures and a list of common report characters have a glyph
   (`crates/render/tests/glyph_coverage.rs`).
-- **Left.** **CJK** (Chinese, Japanese, Korean) is not bundled: a usable face is 15–20 MB, more
-  than the whole browser bundle. Such text uses the system's fonts (Windows has them) or a face
-  given with `--font-dir` / `BICRAFT_FONT_DIRS` (Noto Sans CJK, OFL) and otherwise draws as boxes,
-  listed; the app's pages (bundled fonts only, desktop and browser) always draw boxes. An
-  optional CJK download for the app is open. Emoji are monochrome (Desktop shows colour emoji),
-  and only a list of common ones is bundled (`EMOJI` in `xtask/src/font_subset.rs`);
-  the symbol faces have one weight (bold text gets regular arrows and shapes); the scripts of
-  South and South-East Asia, Arabic and Hebrew are not bundled either (system fonts only). The
-  rare characters of the bundled blocks left out are listed at the end of `SOURCE.txt`.
-- **Effort.** M (an optional CJK face for the app).
+- **Found faces (2026-12-22, branch `feat/g43-system-fonts`).** The app draws the characters its
+  bundled faces lack (Chinese, Japanese, Korean, Thai, the scripts of India, Arabic, Hebrew…), on
+  its pages and in its own text: on the desktop with a face of `BICRAFT_FONT_DIRS` or of the
+  system, in the browser with a font its server makes for the characters asked
+  ([render.md](render.md#characters-the-bundled-faces-lack-in-the-app-2026-12-22),
+  [webui.md](webui.md#characters-the-bundled-faces-lack-2026-12-22-g43)). The model's language, then
+  the app's, chooses the face of Chinese characters. Without a face they stay boxes and the status
+  line says once what to do.
+- **Left.** No CJK face is bundled: a usable one is 15–20 MB, more than the whole browser bundle, so
+  a computer or a server without such a font (`--font-dir`, Noto Sans CJK, OFL) still draws boxes,
+  listed. A found face has one weight: bold text is drawn regular. `bicraft-cli render`, the
+  images and the PDF choose the face of Chinese characters by a fixed order, not by the model's
+  language. The server does not send a font with CFF outlines for a script whose letters join, nor
+  one with CFF2 outlines. The app's own text first seen after a Korean face was found takes its
+  Chinese characters from that face until a page asks for them. Checked with Windows'
+  fonts only, by measures and not by eye: not on Linux or macOS, nor with Noto Sans CJK. Emoji are
+  monochrome (Desktop shows colour emoji), and only a list of common ones is bundled (`EMOJI` in `xtask/src/font_subset.rs`); the symbol faces have one weight (bold
+  text gets regular arrows and shapes). The rare characters of the bundled blocks left out are
+  listed at the end of `SOURCE.txt`. The order of text written from right to left is
+  [G254](#g254-text-written-from-right-to-left-is-not-reordered-2026-12-22).
+- **Effort.** S.
 
 ### G47. Editing interactions by hand (M11.15) — done
 
@@ -3709,7 +3770,7 @@ checked in BIcraft.
   `interact_drill_desktop_tests.rs` (`drill_mode_header_icons_and_matrix_expansion_agree_with_desktop`,
   `keep_drill_writes_what_desktop_saved`, `desktops_saved_drill_reads_back`,
   `new_visuals_take_the_reports_drilling_filters_setting`); repeatable with
-  `xtask/interaction-oracle/drill_plan.mjs` and `drive.mjs`'s drill gestures
+  `oracles/interaction-oracle/drill_plan.mjs` and `drive.mjs`'s drill gestures
   ([interaction-oracle.md](interaction-oracle.md#drill)). Fixed after it: a click in drill mode at
   the lowest level no longer selects; *Show next level* is refused while levels are expanded and
   *Expand all down one level* after a skipped level (`drill.can_next`, `drill.can_expand`, used by
@@ -4056,7 +4117,7 @@ checked in BIcraft.
   On 2026-12-15 (branch `feat/desktop-render-export`, Power BI Desktop 2.160.1233.0) Desktop's
   CSV of a table sorted by a text column of 90 synthetic words (case, accents, ligatures,
   symbols, digits, an empty text, a blank, six other scripts; `cargo xtask oracle-gen
-  fluentparts`, exported with the new `tools/render-oracle/export.mjs`) gave its text order:
+  fluentparts`, exported with the new `oracles/render-oracle/export.mjs`) gave its text order:
   `-` and `'` passed over, symbols then digits then letters, `+ < = >` after `~`, case and
   accents ignored first, `æ œ ß` as `ae oe ss`, other scripts after Latin
   ([formats/export-data.md](formats/export-data.md#text-order)). `bicraft_locale::collation`
@@ -4067,7 +4128,7 @@ checked in BIcraft.
   `crates/engine/tests/desktop/export_text_order.json`).
   On 2026-12-15 (branch `feat/desktop-render-dax-order`, Power BI Desktop 2.161.732.0) DAX text
   comparisons were run on Desktop's engine (`cargo xtask oracle-gen fluentchecks`, queries
-  through `xtask/interaction-oracle/replay.ps1`): `<`, `=`, `==` over 118 texts pairwise,
+  through `oracles/interaction-oracle/replay.ps1`): `<`, `=`, `==` over 118 texts pairwise,
   `MINX`/`MAXX`/`CONCATENATEX` over ties, `TOPN` and `ORDER BY`
   ([formats/export-data.md](formats/export-data.md#dax-comparisons-of-text-desktop-21617320)).
   The evaluator's `cmp_text` now compares by `bicraft_locale::collation::compare_without_case`
@@ -4152,7 +4213,7 @@ checked in BIcraft.
   data; answers in `crates/engine/tests/desktop/dax_text_col.json`,
   [formats/export-data.md](formats/export-data.md#a-stored-text-columns-own-sort-desktop-21617320)).
   The earlier column sorts were the order BIcraft's PBIX writer stores, read back by an engine
-  that had not loaded the tables itself; after a refresh (`xtask/interaction-oracle/refresh.ps1`)
+  that had not loaded the tables itself; after a refresh (`oracles/interaction-oracle/refresh.ps1`)
   the column, the visual and its export sort as DAX's `<` does, texts equal under `=` in an
   order that changed between loads. `bicraft_locale::collation` has one order again (the DAX
   key without the column-only branches), with the mark weights the 1,409 texts fit (ogonek =
@@ -6985,7 +7046,7 @@ checked in BIcraft.
   workbooks.
 - **Done 2026-11-23.** A workbook Excel 16.0.20625 saved from our own synthetic worksheet tables
   (three tables, two relationships, three measures with formats and a description; built
-  through Excel's COM object model by `crates/powerpivot/tests/fixtures/excel/make-model.ps1`,
+  through Excel's COM object model by `oracles/powerpivot-excel/make-model.ps1`,
   its computer name scrubbed by the `scrub_workbook` example) is a fixture with its
   `SOURCE.txt`. Reading it found and fixed: the ABF reader named `<db>.0.db.xml` and the
   measure group / partition files `.xml` (a file whose name starts with its group folder's
@@ -8580,39 +8641,6 @@ checked in BIcraft.
     refused.
 - **Effort.** M.
 
-### G145. Date table generator (2026-12-03)
-
-- **Status.** Open, mostly done 2026-12-03; only the Desktop check is left. Asked by the
-  maintainers: a date table made in one step, as a standard model object, without hurting
-  interoperability.
-- **Done (2026-12-03).** `model.add_date_table` (Model › Calculations › New date table, the command
-  palette, CLI and MCP; [mcp.md](mcp.md) "Date table generator") adds a table of one row per day:
-  by default a calculated table `ADDCOLUMNS(CALENDAR(DATE(…), DATE(…)), …)` written as
-  `table.import {dax}` writes one (`calculatedTableColumn`s, [formats/parameters.md](formats/parameters.md)),
-  or with `source: "m"` an import table whose M query (`List.Dates`, `Table.FromColumns`,
-  `Table.AddColumn`) is written as `table.import {m}` writes one. No new stored shape: the date-table
-  mark (`dataCategory` `Time`, `isKey` on Date), `sortByColumn` and `summarizeBy` are those of
-  [formats/model-objects.md](formats/model-objects.md), the relationships those of
-  `relationship.add {active: true}`, auto date/time off the `__PBI_TimeIntelligenceEnabled`
-  annotation of the Options page. Bounds typed or from the model's import date columns in whole
-  calendar years, 1900–2200 and at most 100 years; fiscal year named by the year it ends in;
-  week numbering from the chosen first day (`WEEKNUM` return types 1, 2, 12–16; `Date.WeekOfYear`)
-  or ISO weeks (`WEEKNUM(…, 21)`, ISO year from the week's Thursday); month and day names are
-  literals from `bicraft_locale` (DAX `FORMAT`'s names for DAX, Power Query's for M); holidays
-  only from the list given. One undo step, nothing changed on failure. Tests in
-  `crates/engine/tests/model/date_table_tests.rs` (hand-checked fiscal and ISO days from both
-  the DAX and the M table, auto bounds, mark and relationship with one undo, an ambiguous
-  relationship refused, invalid params, a PBIP TMDL round trip whose `model.refresh` and reopened project load every column and one row per day; seen red with a fiscal, ISO-year,
-  relationship or bounds fault put in) and `crates/ui/src/tests/date_table_ui_tests.rs` (the
-  dialog, its live-region result, French, the palette entry); the hostile-params sweep covers the
-  command.
-- **Left.** Not opened in Desktop: `tools/layout-oracle` converts legacy reports and has no case
-  that opens a model, so no file from this command has been opened or refreshed in Power BI Desktop
-  2.160.1151.0. With the DAX source, the mark's date checks are not run on the rows (BIcraft's
-  preview reads only literal calculated tables; the rows are one per day by construction, and
-  `file.save` to PBIX evaluates them); with the M source they are.
-- **Effort.** S (the Desktop check).
-
 ### G146. Renderer limits from the report templates (2026-12-03)
 
 - **Status.** Open, mostly fixed 2026-12-03. Found while designing BIcraft's built-in report
@@ -8782,7 +8810,7 @@ checked in BIcraft.
     ([formats/pbip.md](formats/pbip.md#base-theme-of-a-new-report-2026-12-13)).
   - Fluent 2's look measured and drawn (2026-12-14, branch `feat/desktop-autodetect-fluent2`,
     Power BI Desktop 2.160.1233.0): a synthetic report naming `Fluent2-CY26SU11` without its file
-    (`cargo xtask oracle-gen fluent2`) captured in Desktop with `tools/render-oracle` (texts,
+    (`cargo xtask oracle-gen fluent2`) captured in Desktop with `oracles/render-oracle` (texts,
     frames through the new `frames.mjs`, shapes); BIcraft's own measurements are kept as a theme
     document in `crates/engine/src/theme_fluent2.rs`, laid under a `Fluent2-…` base theme by
     `theme::resolve`: #F7F7F7 page, white containers with a 1 px #E6E6E6 border, 8 px radius and
@@ -8822,7 +8850,7 @@ checked in BIcraft.
     `a_hidden_title_hides_the_subtitle`.
   - Compared with Power BI Desktop 2.161.732.0 (the Store updated it; 2026-12-15, branch
     `feat/desktop-render-dax-order`, synthetic report `cargo xtask oracle-gen fluentchecks` read
-    with the new `tools/render-oracle/checks.mjs`; values in
+    with the new `oracles/render-oracle/checks.mjs`; values in
     `crates/render/tests/desktop/fluent2_parts.json`): a visual whose title is off draws neither
     subtitle nor divider (line chart, card, 120 × 50 chart), as BIcraft already did; the default
     line is 3 px at every page zoom (the 2.5 px came from reading pixels), now the Fluent 2
@@ -9184,9 +9212,11 @@ checked in BIcraft.
   `theme_colours_follow_the_theme`, `a_renamed_column_keeps_its_generated_measures` (each with
   PBIP and PBIX round trips where something is written; [formats/value-styles.md](formats/value-styles.md)).
 - **Left.** (1) Labels and markers: a per-value data label colour or marker shape needs a selector
-  form Desktop has not been seen to write; not attempted without that observation. (2) The colours' files have not been opened in Power
-  BI Desktop; the shapes are those `visual.series` and `visual.conditional` already write (the
-  Field value data colour past 500 values and the `ThemeDataColor` per-value fill included).
+  form Desktop has not been seen to write; not attempted without that observation.
+- **Checked in Desktop (2026-12-22, Power BI Desktop 2.161.851.0, branch `feat/desktop-opens-our-files`).** The colours of column, bar, pie, funnel, treemap, table and
+  matrix visuals, the theme colour and the Field value colour past 500 values are drawn as BIcraft
+  draws them, and Desktop's save loses none
+  ([formats/value-styles.md](formats/value-styles.md#what-desktop-draws-black-box-observation)).
 - **Effort.** M (icons and images), S (the rest).
 ### G153. Report templates (2026-12-03)
 
@@ -9213,13 +9243,15 @@ checked in BIcraft.
   both commands. On 2026-12-04 the README gained a gallery of the thumbnails and its app
   screenshots show the Retail executive template; [templates.md](templates.md#gallery) shows every
   English page, drawn by `cargo xtask templates gallery`.
-- **Left.** (1) No file saved from a template has been opened in Power BI Desktop 2.160.1151.0 by
-  this change. (2) `bicraft-templates`' `build.rs` reads `assets/templates` from outside its
+- **Checked in Desktop (2026-12-22, Power BI Desktop 2.161.851.0, branch `feat/desktop-opens-our-files`).** The 26 files (13 templates, two languages) and Care's phone
+  layout open and save with no message and no visual in error. Five templates held charts too small
+  for Desktop to draw; they were enlarged ([templates.md](templates.md#opened-in-power-bi-desktop)).
+- **Left.** (1) `bicraft-templates`' `build.rs` reads `assets/templates` from outside its
   crate folder, so the crate cannot be published to crates.io as is; the files would have to move
-  into it. (3) The thumbnails show the English pages in both languages. (4) Only dates typed in
-  with `table.enter_data` move; a template that computed dates in DAX or M would not. (5) The
+  into it. (2) The thumbnails show the English pages in both languages. (3) Only dates typed in
+  with `table.enter_data` move; a template that computed dates in DAX or M would not. (4) The
   browser shell shares the gallery's code (the UI crate is checked for wasm32) but was not run
-  live; with no document open it asks to open a file first. (6) `cargo xtask templates check` is
+  live; with no document open it asks to open a file first. (5) `cargo xtask templates check` is
   not in the gate (the engine test replays the same batches).
 - **Effort.** S (the Desktop check, the crate packaging).
 ### G150. Translation spreadsheets (2026-12-03)
@@ -9258,13 +9290,13 @@ checked in BIcraft.
   `translations_io_tests.rs` (`imported_translations_survive_tmdl_and_pbix` without its former
   workaround), seen red first.
 - **Left.** (1) A culture column whose language is not among the 59 cultures of BIcraft's locale
-  tables is refused; such a culture can still be added with `culture.add`. (2) No file written by
-  the import has been opened in Power BI Desktop 2.160.1151.0; the stored translations are the
-  shapes `translation.set` already writes.
+  tables is refused; such a culture can still be added with `culture.add`.
+- **Checked in Desktop (2026-12-22, Power BI Desktop 2.161.851.0, branch `feat/desktop-opens-our-files`).** A PBIX with translations imported from an edited CSV, a new
+  culture included, opens with no message and is saved with every translation kept.
 - **Effort.** S (the PBIX lookups).
 ### G147. Icon gallery (2026-12-03)
 
-- **Status.** Open, mostly done 2026-12-03; the Desktop check is left. Asked by the maintainers:
+- **Status.** Open, mostly done 2026-12-03. Asked by the maintainers:
   an Insert › Icons gallery and a command that puts an icon on a page as a standard Power BI
   object Desktop opens.
 - **Done (2026-12-03).** The Lucide set (release 1.87.0, 2,177 icons, ISC with the Feather icons
@@ -9282,8 +9314,10 @@ checked in BIcraft.
   `crates/engine/tests/report/icons_tests.rs` (recoloured SVG, theme colour, PBIP and PBIX round
   trips, bad params, search), `crates/ui/src/tests/icon_gallery_ui_tests.rs` (search in English and
   French, pick, insert, live region), and the hostile-params sweep.
-- **Left.** Not opened in Power BI Desktop: no file with an icon (nor an SVG from `image.add`) has
-  been opened in 2.160.1151.0 (`tools/layout-oracle` could do it on Windows). The colour is written
+- **Checked in Desktop (2026-12-22, Power BI Desktop 2.161.851.0, branch `feat/desktop-opens-our-files`).** A PBIX with icons in hex and theme colours opens
+  with no message, draws them, and is saved with nothing lost
+  ([formats/icons.md](formats/icons.md#what-desktop-draws-black-box-observation)).
+- **Left.** The colour is written
   into the SVG, so a theme change does not recolour an inserted icon (insert it again); a Format
   pane card to recolour or resize an inserted icon in place is not offered.
 - **Effort.** S (the Desktop check).
@@ -9530,7 +9564,7 @@ checked in BIcraft.
     [render.md](render.md)).
 - **Done (2026-12-08, Desktop 2.160.1233.0).** Four synthetic reports BIcraft wrote from its own
   invented data, opened in Desktop 2.160.1233.0 (Store, French UI; the Store updated it from
-  2.160.1151.0) and captured with `tools/render-oracle/capture.ps1`
+  2.160.1151.0) and captured with `oracles/render-oracle/capture.ps1`
   ([formats/chart-labels.md](formats/chart-labels.md#inside-labels-are-white-unless-a-colour-is-set-2026-12-08)
   and the sections after it):
   - Inside labels take the colour the visual or series sets, else white on every fill: Desktop
@@ -9725,7 +9759,9 @@ existing engine command unless said otherwise.
     roles read it too (Learn: roles filtering both tables keep the hits; not checked); a
     measure of several aggregations (`[Sales] - [Cost]`, Learn's subqueries) is not split.
     Whether Desktop accepts a Dual detail table, and Desktop's answers on these models, were not
-    observed (BIcraft refuses Import only).
+    observed (BIcraft refuses Import only): Desktop 2.161.851.0 opens and saves a file with
+    aggregations unchanged (2026-12-22), but asks for the detail table's server before it draws
+    anything, so the answers need a reachable DirectQuery source.
   - Phone layout read on a narrow window: no visual is selected there, so Shift and the arrows
     have no focused cell to start from (clicks, Ctrl+C and the menu work).
   - Power Query: Paste reads the query's M only (BIcraft's Copy copies the M, not Desktop's
@@ -9776,16 +9812,259 @@ Desktop's.
   (`secondary`, `scale`).
 - **Effort.** S.
 
-### G214. Language server, what G207 left (2026-12-21)
+### G227. Category labels turned 90° where Desktop turned them (2026-12-21)
 
-`bicraft-cli lsp` (G207, [lsp.md](lsp.md)) checks, completes and explains the DAX of TMDL files
-and the `.dax` and `.m` files of a project. Not yet:
+Power BI Desktop 2.161.851.0 drew the text category labels of 240 px column charts (8 categories
+of about 22 px, labels of five characters such as K0001) at 90°; BIcraft draws them at 45°
+(docs/render.md, "What Desktop drew of overflowing visuals"). The labels are look only: the
+categories and values are the same. BIcraft's Fluent 2 chart plots were also 6 to 9 px wider than Desktop's in
+the same charts (Desktop's 300 px column chart had a 236 px plot), so near a boundary BIcraft may
+show one category more before it scrolls.
 
-- **Want.** The M of a TMDL file's partitions and shared expressions checked, completed and
-  explained in place (`m.validate`, `m.complete`, `m.hover` over the expression's lines, mapped
-  back to the file); DAX completion in a TMDL file reading the whole expression, not only the
-  cursor's line; TMDL formatting of a definition file; rename, references, document symbols and
-  code actions (the fixes `model.analyze` offers); a `model.bim` model following unsaved edits;
-  the saved files re-read when they change outside the editor, not only at the next save.
-- **Where.** `crates/lsp` (`features.rs`, `project.rs`).
+- **Want.** The plot's margins compared with Desktop's (value axis labels, scroll bar, title) and
+  aligned. BIcraft's label angle rule (`axes::cat_labels`: 90° when categories are narrower
+  than two label heights) compared with Desktop's on categories of 15 to 60 px and labels of 3 to
+  20 characters, and aligned where they differ.
+- **Where.** `crates/render/src/axes.rs`, `crates/view/src/page.html`.
+- **Effort.** S.
+
+### G241. Standard deviations by group (2026-12-22)
+
+- **Gap.** `STDEV.P` and its family over a column of many values scan the fact once per group, on one thread (4.9–5.1 s, about 0.2 s estimated).
+- **Evidence.** Finding 10 of the [engine review of December 2026](design-engine-review-2026-12.md): its workload, load, places in the code and risks. BIcraft's own numbers.
+- **Want.** The change that finding describes, with results identical to today's (last digits of doubles only where the review says so), checked against the general path.
 - **Effort.** M.
+
+### G235. Running totals and the constant part of a filter (2026-12-22)
+
+- **Gap.** The constant part of a `FILTER` condition (`MAX(Date)` in a running total) is evaluated on every row: 6–12 s by day, about 0.1 s once.
+- **Evidence.** Finding 3 of the [engine review of December 2026](design-engine-review-2026-12.md): its workload, load, places in the code and risks. BIcraft's own numbers.
+- **Want.** The change that finding describes, with results identical to today's (last digits of doubles only where the review says so), checked against the general path.
+- **Done (2026-12-22).** The parts of a `FILTER` condition that read no row are evaluated once, when first reached, and comparisons over a whole table use the columns' sorted values (`ALL('Date'[Date])` by day: 203–230 ms, 4.7–5.5 s before).
+- **Done (2026-12-22, second step).** Running totals over `ALL('Date')` and `ALLSELECTED('Date')` share one scan after 16 different filters (0.12–0.18 s by day, 5.5–5.8 s without it).
+- **Left.** Outer-row columns, `RELATED`, `ALLSELECTED` parts and nested `VAR` in a condition are still evaluated per row; distinct counts and medians over many values keep one scan per cell.
+- **Effort.** S.
+
+### G244. Editing a large Power Query step above a group by (2026-12-22)
+
+- **Gap.** The session keeps the tables a preview evaluated whole when each fits a quarter of its
+  128 MiB (G221). Over a large file the steps above a group by do not, so editing the group by, or a
+  step just above it, and showing a step below reads the file again.
+- **Evidence.** Measured on G221's 1,000,000-row query (a release run, BIcraft's own numbers, one
+  Windows machine beside other builds, a prototype since removed): editing the step just above the
+  group by, then showing the last step, takes 30.2–30.6 s, and 7.5–8.1 s when the step above the
+  edit is kept. Kept as rows, one such table takes 146–287 MB, more than the whole budget. Kept as
+  columns (4-byte codes and the distinct texts, 8 bytes a number or date) it would take 31–64 MB
+  (estimated from its cells), so one or two fit. Keeping all 19 of them made the first preview 59 s
+  instead of 32 s, about 1.4 s a table.
+- **Since G248 (2026-12-22).** The steps run on columns, so evaluating them all again is what
+  opening the editor takes, 0.63–0.88 s on that query, and a kept table holds the columns
+  themselves (9 bytes a cell and the texts). What keeps the large ones out is the size counted for
+  them, still that of a cell held as a value.
+- **Want.** The last large table before a small one (the group by's input) kept as columns, within
+  the same 128 MiB and without dropping the small tables below it; the kept result equal to the
+  evaluated one. Steps far above the group by stay evaluated again: their tables would not all fit.
+- **Where.** `crates/data/src/m/eval/reuse.rs` (`Kept`, `keep_table`, `keep_steps`).
+- **Effort.** S.
+
+### G247. The first window of a large visual's rows (2026-12-22)
+
+Left by G246 (#35). A table or a list slicer of 1,000,000 rows waits about 1.7 s for the first rows
+read past the snapshot's ([ui-perf.md](ui-perf.md#large-visuals-after-g246-2026-12-22); about 4 s on
+a busy machine): the visual's whole result is evaluated then, once, and every later window is cut
+from it. A matrix and a chart evaluate theirs when their page
+opens. The time is spent in that evaluation (`preview.rs` `compute`; measured from outside only).
+
+- **Want.** The first window in under a second: a table's rows read from the column store without
+  every row written as values, or the window asked for evaluated alone while the whole result is
+  prepared behind it.
+- **Where.** `crates/engine/src/preview.rs` (`visual_window`, `compute`), the evaluator's files.
+- **Effort.** M.
+### G248. Power Query steps evaluated row by row (2026-12-22)
+
+- **Gap.** The M evaluator passed every row through every step one by one, each cell an M value:
+  opening the editor on G221's 30-step query over a 1,000,000-row CSV file took 26 to 32 s, and a
+  refresh of the query as long.
+- **Profile before** (2026-12-22, release build, 200,000 rows, one Windows machine beside other
+  builds, share of the evaluation's time; the timers are removed since). Three queries of
+  `crates/data/examples/m_steps_bench.rs`: `steps`, G221's 30 steps; `wide`, 24 columns with a
+  type change on each, a filter and a computed column; `merge`, two large tables joined, one side's
+  columns expanded, then a group by.
+
+  | Work | `steps` | `wide` | `merge` |
+  |---|---:|---:|---:|
+  | Copying rows between steps | 20 % | 7 % | 12–13 % |
+  | Freeing the tables of the steps | 17–18 % | 9 % | 13 % |
+  | `each` expressions | 14–16 % | 5 % | — |
+  | The record made of each row | 9 % | 3 % | — |
+  | Reading and decoding the CSV text | 7–8 % | 32 % | 11–13 % |
+  | Typing cells | 7–8 % | 25 % | 17–19 % |
+  | `AddColumn`, `TransformColumnTypes`, `TransformColumns`, `SelectRows` beside those | 12 % | 7 % | 3 % |
+  | `NestedJoin` and the expand | 7–8 % | — | 26–31 % |
+  | `Group` and its aggregations | 2–3 % | — | 11 % |
+  | The result as typed columns | — | 10 % | — |
+
+  Nearly half of `steps` was making, copying and freeing rows of M values, which no faster
+  expression would have removed: columns shared between steps came first, compiled expressions on
+  them second. After M, a refresh encodes the rows: under 1 % of its time for the 24 rows of
+  `steps`, 3 % for its 884,444 rows before the group by, 10 % for `wide`, 13 % for `merge`
+  ([benchmarks.md](benchmarks.md#power-query-steps-by-blocks-2026-12-22)).
+- **Done (2026-12-22, branch `perf/g248-m-blocks`).** A table's rows are held as columns of small
+  cells between steps (`crates/data/src/m/cols.rs`), the functions of a row made of fields,
+  literals, operators, `if` and pure library functions are compiled once and run over blocks on the
+  scan pool (`m/eval/blocks.rs`), and the common steps have a columnar form (`m/lib/columns.rs`):
+  the CSV read, `PromoteHeaders`, `SelectRows`, `AddColumn`, `TransformColumns`,
+  `TransformColumnTypes`, rename, remove, reorder, `ReplaceValue`, fill, `Sort`, `Distinct`,
+  `Group`, `NestedJoin` and its expand. The row evaluator stays the reference and does every row or
+  step the others cannot: [formats/data-sources.md](formats/data-sources.md), *Steps by blocks*.
+  Same binary, row by row then by blocks, 3 runs each, 1,000,000 rows (same section): opening the editor
+  29.9–42.5 s → 0.63–0.88 s, refreshing the query into a PBIX 30.8–39.1 s → 0.80–0.91 s.
+  Tests, each seen failing with deliberate mistakes in the columnar form: the nine of
+  `crates/data/src/m/tests_columns.rs`, among them 600 generated tables and queries in seven
+  cultures evaluated both ways.
+- **Done (2026-12-22, branch `perf/g248-columns-to-encoder`): from the columns to the file.**
+  Encoding after M was 46 to 70 % of a refresh storing many rows or texts. The profile gave sort
+  keys of texts made again at each comparison of the hierarchy's sort (most of `merge` and
+  `names`), the columns of a table encoded one after the other, and a `CellValue` per cell. M's
+  columns now go to the encoder as coded columns (`crates/data/src/m/coded.rs`), a table's columns
+  are encoded several at once, and the keys are made once. Same binary, off then on, 3 runs each
+  ([benchmarks.md](benchmarks.md#from-the-columns-to-the-file-2026-12-22)): 884,444 rows of
+  11 columns 1.98–2.22 s → 1.30–1.36 s, `wide` 1.39–1.51 s → 0.62–0.72 s, `merge` 2.44–2.55 s →
+  0.79–0.81 s, 1,000,000 distinct names 14.2 s or more → 6.3–6.4 s; the table files are the same
+  byte for byte. Tests, each seen failing with a deliberate mistake:
+  `columns_held_as_cells_are_loaded_as_codes`, `blocks_put_together_are_the_rows_pushed`,
+  `sort_bytes_order_as_the_keys`, `members_are_in_the_order_of_compare_values`,
+  `synthetic_pbix_large_tables`.
+- **Done (2026-12-22, same branch): aggregations and row functions.** The usual aggregations of
+  `Table.Group` are read off the groups' cells by the workers (`crates/data/src/m/lib/grouped.rs`),
+  and row functions with `let`, `try … otherwise`, `is`, `as`, `List.Contains` of a known list and
+  `[A]?` are compiled (`m/eval/blocks.rs`). A query of these over 1,000,000 rows and 200,000 groups:
+  7.0–7.6 s → 0.35–0.42 s, same binary, 3 runs each
+  ([benchmarks.md](benchmarks.md#aggregations-and-row-functions-2026-12-22)). Tests, against the row
+  evaluator: `aggregations_of_every_kind_of_values_are_the_same`,
+  `types_and_lists_compare_every_value_the_same`, `names_of_nested_lets_are_the_evaluators` and the
+  generated queries, seen failing with 16 deliberate mistakes.
+- **Done (2026-12-22, same branch): steps that reshape tables.** `Table.Combine`, unpivot, pivot,
+  `SplitColumn`, `CombineColumns`, `ExpandRecordColumn`, `Table.Join` and the right, full and anti
+  kinds of `NestedJoin` have a columnar form (`crates/data/src/m/lib/reshape.rs`,
+  `columns.rs`). A query of these over 1,000,000 rows: 19.6–20.9 s → 2.1–2.4 s, same binary, 3 runs
+  each ([benchmarks.md](benchmarks.md#steps-that-reshape-tables-2026-12-22)). Tests, against the row
+  evaluator: `reshaped_tables_are_the_evaluators`, `keys_of_every_kind_sort_group_and_join_the_same`
+  and the generated queries, seen failing with 17 deliberate mistakes.
+- **Left** (the first measured, the others in the order expected):
+  - A refresh of many distinct texts (1,000,000 names, 6.3–6.4 s) spends about 2.0 s writing the
+    text dictionary, on one thread and with a buffer per text
+    (`crates/vertipaq/src/encode/dictionary.rs`), 1.0 s reading back what was written to check it,
+    and 0.5 s on the hierarchy (one profiled run).
+  - Row functions with `try … catch`, a list or a record as a value, or a function of the query take
+    the evaluator for every row; so do, for each group, the aggregations of an expression
+    (`List.Sum(List.Transform(…))`) and those not named in
+    [formats/data-sources.md](formats/data-sources.md), *Steps by blocks*.
+  - Steps without a columnar form: local grouping, comparers that ignore case,
+    `AggregateTableColumn`; `SplitColumn` by another splitter than a delimiter, several, positions or
+    lengths; `CombineColumns` by another function than a delimiter's; a combine, an unpivot or an
+    outer join that would put nulls or other rows into a column of nested tables.
+  - Other sources (Excel, Parquet, databases, JSON) give rows of values, turned into columns by the
+    first step that has a columnar form.
+  - The session's kept step tables ([G244](#g244-editing-a-large-power-query-step-above-a-group-by-2026-12-22)).
+- **Where.** `crates/data/src/m`.
+- **Effort.** L (left: S).
+
+### G253. Texts still listed in another order than the model's language (2026-12-22)
+
+What G250 ([gaps-done.md](history/gaps-done.md#g250-sorting-by-the-models-language-2026-12-22-closed-2026-12-22))
+left.
+
+- **Gap.**
+  - A model in en-US, or without a language, lists texts by the code points of their lower case
+    (`école` after `z`) in the Data view, a column's list of values, and the legends, matrix
+    columns, small multiples and slicers the renderer orders, where `ORDER BY` and a visual's own
+    sort follow Desktop's order (`TextOrder::listed_key` keeps the two apart). Other languages
+    use theirs everywhere.
+  - The plain web page sorts by the browser's language (`cmpRaw` in `crates/view/src/page.html`),
+    and the desktop app sorts the rows of a query's result it holds by lower case (`cmp_cells`
+    in `crates/ui/src/data_view.rs`).
+  - A visual calculation's matrix tells the values of its axes apart by ASCII case whatever the
+    language (`V::key` in `crates/engine/src/preview_viscalc.rs`): in a tr-TR model `ILIK` and
+    `ilik`, two values, take one place in it (`ROWNUMBER` gives both the same number).
+  - Not observed in Desktop: whether `<` between two texts follows the model's language (BIcraft:
+    yes) and whether `=` does (BIcraft: no, the same in every language, so `I` = `i` in a tr-TR
+    model though `ı` sorts between them); how Desktop orders the letters of languages other than
+    fr, tr, de, es, pl and en-GB in a visual (BIcraft: the order its PBIX writer stores, which the
+    engine of Desktop 2.158 gave for each language's own letters).
+- **Want.** One order for every list in en-US too, seen in Desktop's Data view and slicers first;
+  the page and the app's query results by the model's language; the comparisons observed in a
+  tr-TR and a fr-FR model.
+- **Where.** `crates/collation/src/desktop.rs` (`TextOrder`), the files above.
+- **Effort.** S.
+
+### G233. Sorting the rows of large visuals (2026-12-22)
+
+- **Gap.** Sorting the rows of a large table, matrix or slicer builds text sort keys again at every comparison, on one thread (a table of 2 M customers: 111–129 s; 14–21 s in a prototype).
+- **Evidence.** Finding 1 of the [engine review of December 2026](design-engine-review-2026-12.md): its workload, load, places in the code and risks. BIcraft's own numbers.
+- **Want.** The change that finding describes, with results identical to today's (last digits of doubles only where the review says so), checked against the general path.
+- **Done (2026-12-22).** Rows of visuals, `ORDER BY`, `SAMPLE`, `TOPNSKIP`, `SUBSTITUTEWITHINDEX`, the Data view's sort and a filter's value list sort by keys made at most twice, in blocks on the scan pool, in the same order (a table of 2 M customers: 10.9–13.8 s, 93–122 s before). A `SUMMARIZE` past 2,000,000 rows is refused from its columns' codes before its rows are read.
+- **Done (2026-12-22, second step).** Ranks of a large text column are sorted by blocks in parallel, their keys never all held; `MIN`, `MAX`, `FIRSTNONBLANK`, `LASTNONBLANK` and a small `TOPN` no longer rank the whole column (`MIN` of 2,000,000 names: 0.5–0.6 s, 13.3–17.7 s before).
+- **Left.** `MIN` or `MAX` of a text over some rows or by group still ranks the column. A `SUMMARIZE` within its limit still reads every row as values (62–74 s and 4.2 GB for 60,000 groups of 10 M sales).
+- **Effort.** S.
+
+### G240. Sets of customers (2026-12-22)
+
+- **Gap.** Sets of customers (new, returning, best, `RANKX`) are tables of values, not dictionary codes: 4 s to over 40 s, or refused.
+- **Evidence.** Finding 8 of the [engine review of December 2026](design-engine-review-2026-12.md): its workload, load, places in the code and risks. BIcraft's own numbers.
+- **Want.** The change that finding describes, with results identical to today's (last digits of doubles only where the review says so), checked against the general path.
+- **Done (2026-12-22).** New, returning and over-an-amount customers and `RANKX(ALL(…))` stay dictionary codes, with one scan for all customers (new customers by year: 1.0–5.8 s, 9.2–47 s before; by month 3.9–10.9 s, no answer in 600 s before).
+- **Left.** `RANKX` over `ALLSELECTED`, and a per-customer `CALCULATE` with `KEEPFILTERS`, with other filters that read the row or over several columns, take the general path.
+- **Effort.** L.
+
+### G257. Interface languages (2026-12-22)
+
+- **Gap.** About 3,700 phrases and 400 command names are written in the code in English and French (`Lang::t`). Power BI Desktop 2.161 ships its licence in 42 languages.
+- **Want.** One catalogue file per language with the English as the key, a missing phrase shown in English and listed by a check, so that a translator needs no code. First German, Spanish, Brazilian Portuguese, Japanese and Simplified Chinese, translated from the meaning of the English and marked as not reviewed until a native speaker has; then Arabic and Hebrew with the window laid out from right to left, which Desktop does not offer.
+- **Done (2026-12-22), the catalogue.** One file per language under `crates/ui/lang/` ([translating.md](translating.md)): 4,197 phrases with parameters by name, CLDR plural forms, a context where one English has two meanings, notes for the translator; the French file is written from the code, where English and French stay side by side. About 400 phrases that were glued from pieces are whole. `cargo xtask lang` collects the phrases and fills the files, and its `--check` is in the gate. The language is chosen on the start screen, in Options, by `--lang`, else from the system or the browser; one not reviewed says so with a link to its file. A pseudo-language (`--lang qps-ploc`) finds cut labels.
+- **Done (2026-12-22), phrases another language could not order.** Sentences around boxes and lists are one phrase, cut at each control by `around!` (automatic saves, the relative date filter, the rules of conditional formatting and of value styles, incremental refresh); a filter card's condition, “Sum of” a field, and every number beside a word are one phrase with parameters or plural forms, so “1 rows” is now “1 row”; five English words with two meanings and one French (Square, Type, Fit, After and Before, Basic) have a context of their own, written after `##` in the French ([translating.md](translating.md#in-the-code)). `cargo xtask lang --check` refuses controls in another order, a context two French texts share and one that is not needed.
+- **Done (2026-12-22), five languages.** German, Spanish, Brazilian Portuguese, Japanese and Simplified Chinese: the 4,209 phrases, each with a glossary of established terms and the public page of each. All are marked automatic until a native speaker has read them, the French too.
+- **Left.** Native speakers' reviews. Cut labels are looked for on the ribbon, the File view, the Options pages and the Report view's panes, not yet in the other dialogs, the Model view and the Power Query editor. The window laid out from right to left. Eleven phrases are still the piece of a longer line (they start or end with a space: “ · hidden”, “ ({skipped} skipped)”), and some lines join whole phrases with a symbol (`·`, a line break). In forms, a list of operators is followed by its box (“is greater than”, then the number), and accessible names put a card, a section and a property side by side: both keep the order of the English. A phrase with several numbers (`{count} rows removed, {count2} rows added`) has one plural form. In English and French only: the names and words of the report templates (`bicraft_templates`), the descriptions of DAX and M functions, the words of BIcraft's own visuals' cards (`crates/engine/src/chart_pack/`), and the commands' long descriptions, which are English. In English only: the CLI, the MCP server, engine errors and check messages. Apart, by design: words inside visuals follow the phrase tables of `view.set_language` and [formats/locales.md](formats/locales.md), and the HTML viewer (`crates/view/src/page.html`) has its own English and French.
+- **Effort.** L.
+
+### G258. Letters of the interface's languages (2026-12-22)
+
+- **Gap.** No Japanese, Chinese, Korean or Thai font is bundled: on a system, or behind a server, without one, the interface in such a language falls back to English and names in it show boxes (the status line says what to do).
+- **Done (2026-12-22).** The letters the bundled fonts lack come from the system's fonts on the desktop and from the server's in the browser (G43), so Japanese and Chinese are offered (`FOUND_FONT`, `crates/ui/src/i18n.rs`). Arabic, Hebrew, Persian and Urdu files are not offered before their text is reordered (G254).
+- **Want.** A bundled subset per script, under its licence, with the letters the catalogue file uses (a few hundred kB), so that the interface never needs a font from elsewhere; the container image with a font of these scripts, or its page saying how to add one.
+- **Effort.** S.
+
+### G259. The browser app is larger than its budget (2026-12-22)
+
+- **Gap.** The browser downloads 9.60 MB in gzip (28.46 MB) before the first page, over the 8 MB budget of [webui.md](webui.md#size); 9.26 MB in v0.11.1, 3.95 MB on 2026-10-29. Later loads revalidate and download nothing.
+- **Evidence.** `cargo xtask webui` of 2026-12-22, without wasm-opt.
+- **Want.** What each part weighs (templates, fonts, map data, languages, the icon gallery, code), then the parts most readers never use loaded when asked for, and wasm-opt tried; the embed page and the viewer first.
+- **Where.** `apps/bicraft-web`, `crates/view/src/webui.rs`, `xtask/src/webui.rs`.
+- **Effort.** M.
+
+### G254. Text written from right to left is not reordered (2026-12-22)
+
+Found while giving Hebrew and Arabic text a face (G43). The page renderer and egui shape each run of
+one face with harfrust (letters join, a run is laid from right to left), then lay the runs of a
+line from left to right; neither applies the Unicode bidirectional algorithm. Observed 2026-12-22 on Windows with Segoe
+UI, in the order of the glyphs from left to right:
+
+| Text (logical order) | Expected | Report page | The app's own text |
+|---|---|---|---|
+| two Hebrew words, three Arabic words | the first word at the right | as expected | the first word at the left: each word is right, their order is reversed (the space comes from another face, which cuts the run) |
+| a Hebrew or Arabic word, then `2026` | the number at the left | the number at the right | the number at the right |
+| `Sales`, a Hebrew word, `2026` | `Sales`, the number, the word | `Sales`, the word, the number | `Sales`, the word, the number |
+
+Letters join in Arabic and vowel signs take their place in Hindi and Thai, in both.
+The app says once in its status line that such text can be in the wrong order; `bicraft-cli render`
+and the exports do not say it.
+
+- **Want.** The line's runs in visual order before shaping, in the page renderer first
+  (`shape_line` in `crates/render/src/fonts.rs`), then in the app's own text, which needs it in
+  egui or a galley of BIcraft's own. Alignment in a right-to-left report is not part of it.
+- **What a crate brings, measured 2026-12-22.** `unicode-bidi` 0.3.18 (MIT OR Apache-2.0, no
+  dependency, not in the tree) gives the visual runs of a line, one call per line: 65 KB more in
+  a release wasm module built for size (26 KB compressed), and 2 to 4 µs a line on the development
+  laptop, a cost a line with no right-to-left character need not pay. For `מכירות 2026 (EUR)` it
+  gives the number to the left of the word, as a browser draws it.
+- **Effort.** S for the pages, M for the app's own text.

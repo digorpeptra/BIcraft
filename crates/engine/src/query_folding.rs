@@ -8,6 +8,12 @@
 //! Both evaluate the query at each step with `bicraft_data::m::folding::probe`, which never reads
 //! a remote table's rows (navigation listings and column lists may be read). As in
 //! `query.preview`, connectors run only when `allow_connectors` names them.
+//!
+//! A query that calls no connector, itself or through the model's queries, with none allowed,
+//! folds nowhere: only a connector's tables fold. `query.folding` then says every step is not
+//! folded without evaluating any (a probe evaluates the step's sources whole, which on a large
+//! local file the editor would wait for after each edit, G221); an error the query would raise
+//! is the preview's to show.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -186,9 +192,21 @@ pub(crate) fn query_folding(s: &Session, p: &Value) -> Result<Value, String> {
     allow(p, PARAMS)?;
     let pr = Probing::new(s, p)?;
     let names = pr.steps()?;
+    let needed = needed_connectors(s, &pr.text);
+    // no connector can run: nothing folds, whatever the steps read (see the module docs)
+    let local = needed.is_empty() && pr.allow_list.is_empty();
     let mut out = Vec::with_capacity(names.len());
     for n in &names {
-        let x = pr.probe(s, n);
+        let x = if local {
+            Probe {
+                folding: Folding::NotFolded,
+                connector: None,
+                native: None,
+                reason: Some("no source that folds: BIcraft's evaluator runs the query".into()),
+            }
+        } else {
+            pr.probe(s, n)
+        };
         out.push(json!({
             "name": n,
             "folding": x.folding.as_str(),
@@ -201,7 +219,7 @@ pub(crate) fn query_folding(s: &Session, p: &Value) -> Result<Value, String> {
         "name": pr.name,
         "source": pr.kind,
         "steps": out,
-        "connectors": needed_connectors(s, &pr.text),
+        "connectors": needed,
         "allow_connectors": pr.allow_list,
         "elapsed_ms": u64::try_from(pr.started.elapsed().as_millis()).unwrap_or(u64::MAX),
     }))

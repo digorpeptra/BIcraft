@@ -71,7 +71,7 @@ Per issuer:
   `jwks_refresh_secs` (3600). A token whose `kid` is unknown refetches the keys once (rotation),
   at most every `jwks_min_refetch_secs` (30) so random `kid`s cannot flood the issuer; an
   unreachable issuer is retried at most every 10 s. Old keys stay in use while a refresh fails.
-- **Fetching**: blocking HTTPS (`ureq` + rustls/ring + bundled Mozilla roots, no proxy, 10 s
+- **Fetching**: blocking HTTPS (`ureq` + rustls/aws-lc-rs + bundled Mozilla roots, no proxy, 10 s
   timeout, 1 MiB cap, up to 3 HTTPS-only redirects). `http://` only for loopback hosts (a local
   Keycloak, tests).
 - **Algorithms**: RS256/384/512, PS256/384/512, ES256, ES384, EdDSA (Ed25519) by default.
@@ -162,7 +162,7 @@ and set it only for a verified client certificate.
 
 **Where the certificate comes from, on the server's own TLS.** With `--tls-cert FILE` and
 `--tls-key FILE` (PEM: the certificate chain, leaf first, and its PKCS#8, PKCS#1 or SEC1 key),
-`bicraft-cli serve` speaks TLS 1.2 and 1.3 on its port (rustls with the ring provider) and plain
+`bicraft-cli serve` speaks TLS 1.2 and 1.3 on its port (rustls with the aws-lc-rs provider) and plain
 HTTP there is refused. `--tls-client-ca FILE` (a PEM bundle of CA certificates) makes the server
 ask each client for a certificate during the handshake; one the client presents must chain to
 those CAs (rustls' WebPKI client verifier: signature, validity dates, the `clientAuth` key usage),
@@ -177,6 +177,20 @@ that does it itself). The server refuses to start on an unreadable file, a file 
 certificate or no key, or a key that does not match the certificate, and names the file. Each
 handshake runs on its connection's own thread with a 10-second deadline, so a client that stalls
 it holds only its own connection slot.
+
+**Cryptography and algorithms** (every TLS connection, served or made: `--tls-cert`, the HTTPS
+clients and the database connectors). The provider is AWS-LC through `aws-lc-rs`, the only one in
+the build (`bicraft_http::install_crypto_provider`; a test in `crates/http/tests/tls_provider.rs`
+and `deny.toml` keep a second one out). TLS 1.2 and 1.3, with the AES-GCM and ChaCha20-Poly1305
+suites with forward secrecy (ECDHE in TLS 1.2). Key exchange, in order of preference: the
+post-quantum hybrid X25519MLKEM768, then secp384r1, X25519 and secp256r1. Certificate signatures:
+RSA (2048 to 8192 bits), ECDSA P-256, P-384 and P-521, Ed25519, ML-DSA.
+
+What a proxy or an old server can notice: a TLS 1.3 ClientHello carries the hybrid key share and
+is about 1.2 kB larger than a classical one, so it can span two TCP segments; a middlebox or a server that reads the hello in a single packet, or refuses a long one,
+resets or times out the handshake. A server that prefers the client's order may pick secp384r1
+where it picked X25519 before, and one that wants a group the client sent no key for asks again
+(one more round trip).
 
 **Revoked client certificates.** `--tls-client-crl FILE` (repeatable; needs `--tls-client-ca`, the
 server refuses to start otherwise) gives the certificate revocation lists (RFC 5280) the client
@@ -212,7 +226,7 @@ the CA's OCSP responder (RFC 6960) about each client certificate, during the han
   -384 or -512); with a `thisUpdate` not in the future and a `nextUpdate` not past (five minutes of
   clock skew allowed); and with the request's nonce when it carries one (a responder that sends no
   nonce, as pre-signed answers do, is accepted). Signatures: ECDSA P-256 or P-384, RSA PKCS#1
-  v1.5 (2048 to 8192 bits) or Ed25519, verified with ring;
+  v1.5 (2048 to 8192 bits) or Ed25519, verified with aws-lc-rs;
 - `good` lets the client in; `revoked` and `unknown` fail the handshake, in both modes;
 - with no answer that counts (no responder, a network error, a timeout, an HTTP error, a bad
   signature, an expired or garbled answer), `prefer` lets the revocation lists decide as without
@@ -363,8 +377,8 @@ separated by `;` or spaces. In the file: `{"subject": "group:bi-team", "workspac
 Reader grants have the same form: `--reader-grant 'group:bi-viewers=*'`,
 `BICRAFT_AUTH_READER_GRANTS`, or `"access": "reader"` in the file (`"editor"` is the default).
 Owner grants too: `--owner-grant`, `BICRAFT_AUTH_OWNER_GRANTS`, `"access": "owner"`. A reader
-grant in the file may also name the model's roles its readers see the data through
-(`"model_roles": ["West"]`, "Model roles" below).
+grant may also name the model's roles its readers see the data through: `"model_roles": ["West"]`
+in the file, `--reader-grant 'group:west=sales:West'` on the command line ("Model roles" below).
 
 ## Roles
 
@@ -450,8 +464,8 @@ Over MCP HTTP:
 
 Status: implemented 2026-12-12 (G65; code `crates/auth/src/acl.rs`, `crates/engine/src/call_scope.rs`,
 `crates/engine/src/preview_rls.rs`, `crates/mcp/src/http.rs`, `crates/mcp/src/http/viewer.rs`). A
-reader grant in the configuration file can name roles of the semantic model, as a published
-model applies row-level security to its viewers:
+reader grant can name roles of the semantic model, as a published model applies row-level security
+to its viewers. In the configuration file:
 
 ```json
 {"acl": [
@@ -461,21 +475,41 @@ model applies row-level security to its viewers:
 ]}
 ```
 
+On the command line and in the variables (2026-12-22), after the workspaces and a `:`, the names
+separated by commas:
+
+```sh
+bicraft-cli serve --root /srv/ws --api-tokens tokens.json \
+  --reader-grant 'group:sales-west=sales:West' --reader-grant 'email:ana@example.com=sales:West,North'
+BICRAFT_AUTH_READER_GRANTS='group:sales-west=sales:West;group:north=sales:North%20West'
+```
+
+In a name, a space is `%20`, a comma `%2C`, a semicolon `%3B`, an equals sign `%3D` and a percent
+sign `%25`. No workspace id holds a `:`, so a grant without roles reads as it always did. An empty
+name, an empty list after the `:` or a broken escape stops the start; it never gives a grant
+without roles.
+
 - **Who.** `model_roles` (1 to 64 names, matched to the model's roles ignoring case) is accepted on
   reader grants only: a grant with `"access": "editor"` or `"owner"` and `model_roles` stops the
   start, because an editor can change the model's roles, so they would not hold. An identity whose
   highest access is editor or owner is never held by roles, whatever reader grants also match it
-  (as workspace members are not, in a published model). The flags and variables
-  (`--reader-grant`…) name no roles.
+  (as workspace members are not, in a published model). The same holds for the flags and
+  variables: `--grant` and `--owner-grant` refuse roles.
+- **Behind the workspace controller (2026-12-22).** The controller's own grants (`auth.readerGrants`,
+  or its configuration file with `custom_data`) name roles in the same way; its gateway computes a
+  reader's roles, user name and custom data for each request and hands them to the workspace's pod,
+  which applies them as below ([kubernetes.md](kubernetes.md#the-gateway)). A workspace's own
+  `spec.readers` names no roles, and lifts none another grant names.
 - **Which roles.** A reader's roles are those of every matching grant, united (a viewer in several
   roles sees what any of them keeps). A matching grant without `model_roles` adds none and never
   lifts the roles another grant names: a reader matched by `*` without roles and by a group with
-  roles is held by the group's roles.
+  roles is held by the group's roles. So a reader matched by `=sales:West` and `=sales:North` sees
+  the rows of both, and one matched by `=sales:West` and `=sales` only West's.
 - **What they hold for.** Every evaluation the reader causes reads the data through the roles'
   row filters and object security, as View as does (`view-snapshot.md`, "View as"): the viewer's
   visuals, slicers and cards, its exports (Export data, Export to PDF), and over MCP
-  `dax.evaluate`, `table.rows`, `visual.records` and `visual.export_data`. They fail closed: a role
-  the model does not have, an error in a role's filter, or roles the engine refuses show nothing,
+  `dax.evaluate`, `table.rows`, `visual.records` and `visual.export_data`. They fail closed (the start does not know the
+  models, so a role is checked when a report is read): a role the model does not have, an error in a role's filter, or roles the engine refuses show nothing,
   and each visual or call says why.
 - **What is refused.** Over MCP such a reader may run only those commands, `file.open` (its
   answer then has no `summary`, whose counts are the stored rows') and `list_commands`; every other
@@ -485,16 +519,24 @@ model applies row-level security to its viewers:
 - **The user.** `USERPRINCIPALNAME()` and `USERNAME()` return the signed-in identity's e-mail when
   it has one (the OIDC `email` claim, the proxy's e-mail header), else its subject (the OIDC `sub`,
   the proxy's user header, the API token's name), so a role filter such as
-  `[Email] = USERPRINCIPALNAME()` keeps each reader's own rows. `CUSTOMDATA()` is not evaluated
-  (an unsupported function, as before: the server passes no custom data). For a caller without
+  `[Email] = USERPRINCIPALNAME()` keeps each reader's own rows. For a caller without
   model roles or View as, `USERPRINCIPALNAME()` still has no signed-in user (unsupported).
+- **Custom data (2026-12-22).** `CUSTOMDATA()` returns the text the reader's grant gives, in the
+  configuration file only, beside `model_roles`: `{"subject": "group:tenant-7", "workspaces":
+  ["sales"], "access": "reader", "model_roles": ["Tenant"], "custom_data": "tenant-7"}`, so one role
+  filter such as `[Tenant] = CUSTOMDATA()` serves many groups. It is 1 to 1024 characters without a
+  control character, and needs `model_roles`. Without one it is blank, as Microsoft Learn
+  ("CUSTOMDATA") says of a connection that defines none. Two matching grants that give the same text,
+  or one that gives a text and one that gives none, give that text; two that give different texts
+  leave no right answer, so the reader's requests on that workspace get 403, naming neither. An
+  embed token carries its own ([embedding.md](embedding.md)).
 - **View as only narrows.** A reader with roles may choose View as with some of its own roles,
   never another role and never another user (refused, the view unchanged); stopping View as goes
   back to the reader's roles, never to the data as stored.
 - **Per caller.** Each request applies its caller's roles on the thread that runs it
-  (`bicraft_engine::served_roles`); the evaluations run on a secured state of the caller's roles
-  and user, never shared with other roles or another user. A session keeps up to 8 of them, one
-  per set of roles and user (2026-12-13), so readers with different roles taking turns build
+  (`bicraft_engine::served_roles`); the evaluations run on a secured state of the caller's roles,
+  user and custom data, never shared with another of any of them. A session keeps up to 8 of them,
+  one per set of roles, user and custom data (2026-12-13), so readers with different roles taking turns build
   none again; together they hold at most a quarter of the session's memory budget when there is
   one (their filtered copies of the secured columns and their own caches), the least recently
   used going first, and any model or data change (an edit, an undo, a refresh) builds them
@@ -504,7 +546,7 @@ model applies row-level security to its viewers:
   `bicraft_secured_state_evictions_total`) and, with `--metrics-workspace-label`, per workspace
   (`bicraft_workspace_secured_states`, `bicraft_workspace_secured_state_bytes`; docs/kubernetes.md
   "Observability").
-  The viewer's kept snapshots are keyed by the roles too, and the
+  The viewer's kept snapshots are keyed by the roles, the user and the custom data too, and the
   paused-report memory of what visuals last showed (shared by a session's callers) is neither read
   nor written under roles. The viewer's snapshot names the reader's roles in `view.model_roles`.
 - **The banner (2026-12-13).** The browser app (`…/view/app/`, desktop app too) and the HTML
@@ -651,12 +693,16 @@ or `.bim`; a project is a folder and is listed there). An editor's unsaved edits
 downloaded file, and the link says so.
 
 **Embedding in another site** (G162, 2026-12-16). An owner issues short-lived embed tokens
-(`POST /w/<id>/view/embed-token`, or `bicraft-cli serve token embed`): HMAC-signed with the
+(the app's **Embed** button, `POST /w/<id>/view/embed-token`, or `bicraft-cli serve token
+embed`): HMAC-signed with the
 server's embed secret (`--embed-secret-file`), for one file of one workspace, reader access only,
 carrying the model roles and the user the report is filtered with. The embed page
 (`/w/<id>/view/embed/`, framed only by the `--embed-origin` origins) reads the token from its
 address's fragment and sends it as `Authorization: Bearer`; it reaches that view's API only, never
-the MCP endpoint or the file routes, and uses no cookie. Details, the security model and the
+the MCP endpoint or the file routes, and uses no cookie. An owner lists the tokens this server
+process issued (`GET /w/<id>/view/embed-tokens`, never the token itself) and revokes one. On the
+three owner routes the viewer's session cookie counts only with the id of the owner's own view
+(`?v=`), that view's `X-Bicraft-Token` and the same origin. Details, the security model and the
 limits: [embedding.md](embedding.md).
 
 ## Configuration
@@ -686,7 +732,7 @@ Relative file names in it are relative to its folder.
 | `--tls-require-client-cert` | | a client without a certificate fails the handshake (needs `--tls-client-ca`; probes on the metrics listener; "Required client certificates") |
 | `--metrics-tls` | | the metrics listener speaks the same TLS (needs `--tls-cert` and `--metrics-listen`; "Certificate-bound tokens") |
 | `--grant SUBJECT=WORKSPACES` | `BICRAFT_AUTH_GRANTS` | editor grants |
-| `--reader-grant SUBJECT=WORKSPACES` | `BICRAFT_AUTH_READER_GRANTS` | reader grants (same form) |
+| `--reader-grant SUBJECT=WORKSPACES[:ROLES]` | `BICRAFT_AUTH_READER_GRANTS` | reader grants (same form, and the model roles they see the data through) |
 | `--owner-grant SUBJECT=WORKSPACES` | `BICRAFT_AUTH_OWNER_GRANTS` | owner grants (same form) |
 | `--rate-limit N[:B]` | | requests per minute per identity, bursts of `B` (default `N`); off by default |
 | `--auth-failure-limit N[:B]` | | failed sign-ins per minute per client address; off by default |

@@ -89,6 +89,12 @@ mod dq;
 #[path = "preview_user_aggs.rs"]
 mod user_aggs;
 
+#[path = "preview_axis_codes.rs"]
+mod axis_codes;
+
+#[path = "preview_sort.rs"]
+mod sort;
+
 pub(crate) use general::query::{DATA_UNAVAILABLE, dax_evaluate};
 pub(crate) use general::structural::StructEval;
 
@@ -101,12 +107,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bicraft_dax::ast::Expr;
+use bicraft_locale::collation::{ListedKey, TextOrder};
 use bicraft_model::{Relationship, SemanticModel};
 use bicraft_report::{FieldRef, Report, Visual};
 use bicraft_vertipaq::CellValue;
 use serde_json::{Map, Value, json};
 
 use crate::refs::same_field;
+use crate::visual_rows::{Cut, Held};
 use crate::{Session, Source};
 use currency::Kind;
 use filters::{Applied, CmpOp, Cond, Item, Operand, Val};
@@ -136,14 +144,19 @@ const COMPUTED_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PreviewLimits {
     pub rows_per_visual: usize,
-    /// Only the first `rows_per_visual` rows are wanted (an export, `export_rows`): a visual of
-    /// grouping columns only keeps the first combinations in its order while it reads the rows,
-    /// instead of grouping every row ([`Eval::top_rows`]).
+    /// Only the first `rows_per_visual` rows are wanted (an export, `export_rows`; a table of
+    /// more rows than the evaluators hold, [`first_rows`]): a visual of grouping columns only
+    /// keeps the first combinations in its order while it reads the rows, instead of grouping
+    /// every row ([`Eval::top_rows`]).
     pub top_rows: bool,
     /// The visual's rows left out before the `rows_per_visual` rows given: a window of its rows
     /// past the first (`visual.rows`, [`visual_window`]); 0 elsewhere. The whole result is still
     /// read and sorted, so `total_rows` and the totals are the whole result's.
     pub offset: usize,
+    /// A chart's whole result for its windows (`visual.rows`, [`visual_window`]) that is drawn
+    /// whole, its points reduced, when its axis turns out continuous: the rows drawn are then
+    /// chosen before the rows are written ([`finish_data`]), not from every row written.
+    pub reduce: bool,
     /// Largest table (rows) read: the storage engine's limit for the viewer's visuals
     /// ([`STORAGE_TABLE_ROWS`]), the caller's own cap elsewhere.
     pub table_rows: usize,
@@ -484,6 +497,8 @@ struct State {
     /// What `USERPRINCIPALNAME()` and `USERNAME()` return (`None`: they are not evaluated): set
     /// under View as.
     user: Option<String>,
+    /// What `CUSTOMDATA()` returns (`None`: blank): the text a server gives its reader.
+    custom_data: Option<String>,
     /// The DirectQuery tables read from their sources since the last reset (`preview_dq.rs`), by
     /// lower-cased name.
     dq_used: std::collections::BTreeSet<String>,
@@ -610,6 +625,45 @@ pub(crate) fn column_values(
     column: &str,
     max_rows: usize,
 ) -> Result<Option<Vec<CellValue>>, String> {
+    with_column(s, table, column, max_rows, rows_of)
+}
+
+/// `check` of a column's values, one per row, as [`column_values`] gives them. A compressed column
+/// of as many values as rows gives its dictionary, its rows are not read.
+pub(crate) fn check_column<R>(
+    s: &Session,
+    table: &str,
+    column: &str,
+    max_rows: usize,
+    check: impl FnOnce(&[CellValue]) -> R,
+) -> Result<Option<R>, String> {
+    with_column(s, table, column, max_rows, |c| match c.all_distinct() {
+        Some(values) => check(values),
+        None => check(&rows_of(c)),
+    })
+}
+
+fn rows_of(c: &ColData) -> Vec<CellValue> {
+    c.codes
+        .iter()
+        .map(|&k| {
+            usize::try_from(k)
+                .ok()
+                .and_then(|k| c.values.get(k))
+                .cloned()
+                .unwrap_or(CellValue::Null)
+        })
+        .collect()
+}
+
+/// `f` of a column of the open model as stored; see [`column_values`].
+fn with_column<R>(
+    s: &Session,
+    table: &str,
+    column: &str,
+    max_rows: usize,
+    f: impl FnOnce(&ColData) -> R,
+) -> Result<Option<R>, String> {
     let Some(model) = s.model.as_ref() else {
         return Ok(None);
     };
@@ -619,6 +673,7 @@ pub(crate) fn column_values(
         rows_per_visual: 0,
         top_rows: false,
         offset: 0,
+        reduce: false,
         table_rows: max_rows,
         fallback_rows: max_rows,
         budget: Duration::from_secs(60),
@@ -632,25 +687,14 @@ pub(crate) fn column_values(
         limits: &limits,
     };
     match ctx.column(table, column) {
-        Ok(c) => Ok(Some(
-            c.codes
-                .iter()
-                .map(|&k| {
-                    usize::try_from(k)
-                        .ok()
-                        .and_then(|k| c.values.get(k))
-                        .cloned()
-                        .unwrap_or(CellValue::Null)
-                })
-                .collect(),
-        )),
+        Ok(c) => Ok(Some(f(&c))),
         Err(Miss::Unavailable(_)) => Ok(None),
         Err(Miss::Error(e)) => Err(e),
     }
 }
 
 /// The distinct values of one column of the open model (only those some row uses), as JSON,
-/// sorted: blank first, then numbers, dates and text (text case-insensitively). `Ok(None)` when
+/// sorted: blank first, then numbers, dates and text ([`TextOrder::listed_key`]). `Ok(None)` when
 /// the session has no data for it; tables over `max_rows` rows are an error.
 pub(crate) fn distinct_values(
     s: &Session,
@@ -666,6 +710,7 @@ pub(crate) fn distinct_values(
         rows_per_visual: 0,
         top_rows: false,
         offset: 0,
+        reduce: false,
         table_rows: max_rows,
         fallback_rows: max_rows,
         budget: Duration::from_secs(60),
@@ -712,14 +757,23 @@ pub(crate) fn distinct_values(
         CellValue::Bool(b) => f64::from(u8::from(*b)),
         _ => 0.0,
     };
-    vals.sort_by(|a, b| {
+    let lang = TextOrder::for_culture(model.culture.as_deref());
+    let order = |(a, x): &(&CellValue, Option<ListedKey>), (b, y): &(&CellValue, Option<ListedKey>)| {
         rank(a).cmp(&rank(b)).then_with(|| match (a, b) {
-            (CellValue::Text(x), CellValue::Text(y)) => {
-                x.to_lowercase().cmp(&y.to_lowercase()).then_with(|| x.cmp(y))
-            }
+            (CellValue::Text(s), CellValue::Text(t)) => x.cmp(y).then_with(|| s.cmp(t)),
             _ => num(a).total_cmp(&num(b)),
         })
-    });
+    };
+    let key = |v: &&'_ CellValue| match v {
+        CellValue::Text(s) => Some(lang.listed_key(s)),
+        _ => None,
+    };
+    sort::sort_by_keys(
+        &mut vals,
+        |v| Some((*v, key(v))),
+        order,
+        |a, b| order(&(*a, key(a)), &(*b, key(b))),
+    );
     let mut out: Vec<Value> = Vec::with_capacity(vals.len().saturating_add(1));
     if blank && !vals.iter().any(|v| matches!(v, CellValue::Null)) {
         out.push(Value::Null);
@@ -760,6 +814,7 @@ pub(crate) fn column_bounds(s: &Session, table: &str, column: &str) -> Option<(f
         rows_per_visual: 0,
         top_rows: false,
         offset: 0,
+        reduce: false,
         table_rows: MAX_DOMAIN_ROWS,
         fallback_rows: MAX_DOMAIN_ROWS,
         budget: Duration::from_secs(30),
@@ -948,6 +1003,7 @@ pub(crate) fn dax_aggregations(s: &Session, p: &Value) -> Result<Value, String> 
             rows_per_visual: 0,
             top_rows: false,
             offset: 0,
+            reduce: false,
             table_rows: usize::MAX,
             fallback_rows: usize::MAX,
             budget: Duration::from_secs(3600),
@@ -1777,6 +1833,7 @@ pub(crate) fn export_rows(
         rows_per_visual: rows,
         top_rows: true,
         offset: 0,
+        reduce: false,
         table_rows: STORAGE_TABLE_ROWS,
         fallback_rows: crate::SnapshotLimits::default().data_table_rows,
         budget: Duration::from_secs(120),
@@ -1907,6 +1964,7 @@ pub(crate) fn visual_data(s: &Session, page: &str, v: &Visual) -> Value {
         rows_per_visual: defaults.data_rows_per_visual,
         top_rows: false,
         offset: 0,
+        reduce: false,
         table_rows: STORAGE_TABLE_ROWS,
         fallback_rows: defaults.data_table_rows,
         budget: Duration::from_secs(60),
@@ -1928,13 +1986,13 @@ pub(crate) fn visual_data(s: &Session, page: &str, v: &Visual) -> Value {
 /// `truncated` and a table's `totals` are the whole result's. The window is cut from the
 /// visual's whole result, evaluated once and kept between window reads
 /// ([`crate::visual_rows::Wholes`], keyed by everything the result depends on): a table's, a
-/// multi-row card's or a one-field slicer's is a range of its rows (`visual_rows::cut_rows`, at
+/// multi-row card's or a one-field slicer's is a range of its rows (`visual_rows::Held`, at
 /// most [`crate::visual_rows::TABLE_SOURCE_ROWS`] rows read whole; a window past them, or of a
 /// result larger than [`crate::visual_rows::MAX_WHOLE_BYTES`], is
 /// evaluated on its own, the rows before it left out once sorted), narrowed to `search` when
-/// given; a matrix's a range of its body rows (`visual_rows::cut_matrix`, at most
+/// given; a matrix's a range of its body rows (at most
 /// [`crate::visual_rows::MATRIX_SOURCE_ROWS`] rows); a chart's a range of its categories and a
-/// hierarchy slicer's of its top-level items (`visual_rows::cut_chart`). Visual calculations and
+/// hierarchy slicer's of its top-level items. Visual calculations and
 /// "Show value as" are computed over the whole result, then cut. Evaluated under the snapshot's
 /// limits; each window cached like a visual's data.
 #[allow(clippy::too_many_arguments)]
@@ -1987,6 +2045,7 @@ pub(crate) fn visual_window(
             .and_then(|sm| sm.get("column").and_then(Value::as_u64))
             .and_then(|c| usize::try_from(c).ok()),
             items: false,
+            lang: TextOrder::for_culture(s.model.as_ref().and_then(|m| m.culture.as_deref())),
         }
     });
     let chart = chart.or_else(|| {
@@ -2010,6 +2069,13 @@ pub(crate) fn visual_window(
         },
         top_rows: false,
         offset: 0,
+        // a chart cut whole over a continuous axis (`visual_rows::Range`); visual
+        // calculations and "Show value as" read every row
+        reduce: !exact
+            && !reduce_once_written()
+            && chart.as_ref().is_some_and(|c| {
+                !c.categorical && !c.items && c.waterfall.is_none() && c.multiples.is_none()
+            }),
         table_rows: STORAGE_TABLE_ROWS,
         fallback_rows: defaults.data_table_rows,
         budget: Duration::from_millis(defaults.data_budget_ms),
@@ -2020,6 +2086,7 @@ pub(crate) fn visual_window(
     let window_limits = PreviewLimits {
         rows_per_visual: rows,
         offset,
+        reduce: false,
         ..whole_limits
     };
     let mut st = s.preview.acquire(s);
@@ -2051,18 +2118,35 @@ pub(crate) fn visual_window(
             st.wholes.evaluated = st.wholes.evaluated.saturating_add(1);
             return compute(s, &mut st, v, &applied, &window_limits);
         }
-        let (whole, outline) = match st.wholes.get(whole_key) {
+        let held = match st.wholes.get(whole_key) {
             Some(kept) => kept,
             None => {
-                let d = Arc::new(compute(s, &mut st, v, &applied, &whole_limits));
+                // the Performance analyzer records it, with its detail
+                let recorded = s.perf.recording();
+                if recorded {
+                    st.trace = Some(general::trace::Trace::capped(perf::MAX_REQUESTS));
+                }
+                let t0 = Instant::now();
+                let d = compute(s, &mut st, v, &applied, &whole_limits);
+                if recorded {
+                    let elapsed = t0.elapsed();
+                    let detail = st.trace.take().map(|t| t.to_json(Some(elapsed)));
+                    perf::windowed(s, page, v, &applied, &d, elapsed, detail);
+                }
                 st.wholes.evaluated = st.wholes.evaluated.saturating_add(1);
+                if d.get("status").and_then(Value::as_str) != Some("ok") {
+                    return d;
+                }
                 // only a result read to its end is cut again: an error, or a result stopped at
                 // its time budget, is evaluated again at the next window
-                if d.get("status").and_then(Value::as_str) == Some("ok")
-                    && d.get("stopped_after_s").is_none()
-                    && !st.wholes.insert(whole_key, Arc::clone(&d))
-                    && matrix.is_some()
-                {
+                let whole = d.get("stopped_after_s").is_none();
+                let cut = match (&matrix, &chart) {
+                    (Some(table), _) => Cut::Matrix(table),
+                    (None, Some(c)) => Cut::Chart(c),
+                    (None, None) => Cut::Rows,
+                };
+                let held = Arc::new(Held::of(d, cut));
+                if whole && !st.wholes.insert(whole_key, Arc::clone(&held)) && matrix.is_some() {
                     // a matrix's body rows are laid out from its whole result only: past the
                     // memory its windows may keep, they stay the snapshot's
                     return status(
@@ -2070,33 +2154,16 @@ pub(crate) fn visual_window(
                         "the matrix's result is larger than the memory kept for its windows: its rows past the first are not read",
                     );
                 }
-                (d, None)
+                held
             }
         };
-        match (&matrix, &chart) {
-            (Some(table), _) => {
-                // its body rows, laid out once per result kept
-                let outline = match outline {
-                    Some(o) => o,
-                    None => {
-                        let o = Arc::new(crate::visual_rows::matrix_outline(&whole, table));
-                        st.wholes.set_outline(whole_key, Arc::clone(&o));
-                        o
-                    }
-                };
-                crate::visual_rows::cut_matrix((*whole).clone(), offset, rows, &outline)
-            }
-            (None, Some(cut)) => crate::visual_rows::cut_chart((*whole).clone(), cut, offset, rows),
-            (None, None) => {
-                // a search matches each first value's label, as the reader sees it
-                let labels = search.map(|_| crate::visual_rows::Labels::of(s, v, &whole));
-                match crate::visual_rows::cut_rows(&whole, offset, rows, exact, search.zip(labels.as_ref())) {
-                    Some(d) => d,
-                    None => {
-                        st.wholes.evaluated = st.wholes.evaluated.saturating_add(1);
-                        compute(s, &mut st, v, &applied, &window_limits)
-                    }
-                }
+        // a search matches each first value's label, as the reader sees it
+        let labels = search.map(|_| crate::visual_rows::Labels::of(s, v, &held));
+        match held.window(offset, rows, exact, search.zip(labels.as_ref())) {
+            Some(d) => d,
+            None => {
+                st.wholes.evaluated = st.wholes.evaluated.saturating_add(1);
+                compute(s, &mut st, v, &applied, &window_limits)
             }
         }
     }))
@@ -2167,16 +2234,7 @@ fn kept_matrix_rows(
     if let Some(d) = st.results.get(&key) {
         return (d.get("status").and_then(Value::as_str) == Some("ok")).then(|| d.clone());
     }
-    let (data, outline) = st.wholes.get(whole)?;
-    let outline = match outline {
-        Some(o) => o,
-        None => {
-            let o = Arc::new(crate::visual_rows::matrix_outline(&data, &table));
-            st.wholes.set_outline(whole, Arc::clone(&o));
-            o
-        }
-    };
-    let d = crate::visual_rows::cut_matrix((*data).clone(), 0, rows, &outline);
+    let d = st.wholes.get(whole)?.window(0, rows, false, None)?;
     st.results.insert(key, d.clone());
     (d.get("status").and_then(Value::as_str) == Some("ok")).then_some(d)
 }
@@ -2205,6 +2263,7 @@ pub(crate) fn slicer_first_item(
         rows_per_visual: defaults.data_rows_per_visual,
         top_rows: false,
         offset: 0,
+        reduce: false,
         table_rows: STORAGE_TABLE_ROWS,
         fallback_rows: defaults.data_table_rows,
         budget: Duration::from_millis(defaults.data_budget_ms),
@@ -2269,6 +2328,7 @@ pub(crate) fn grouped_rows(
         rows_per_visual: rows,
         top_rows: false,
         offset: 0,
+        reduce: false,
         table_rows: STORAGE_TABLE_ROWS,
         fallback_rows: crate::SnapshotLimits::default().data_table_rows,
         budget: Duration::from_secs(60),
@@ -2574,6 +2634,11 @@ struct Grid {
     /// How many rows the visual has: `rows` all of them, or its first rows only
     /// ([`Eval::top_rows`]).
     total: Total,
+    /// A chart's whole range over a continuous axis whose points were chosen while it was
+    /// evaluated from the column store's codes (`preview_axis_codes.rs`): `rows` are the points
+    /// drawn, of `total`, and this the entry that tells `visual_rows::chart_layout` so
+    /// ([`crate::visual_rows::REDUCED`]); `None` elsewhere.
+    reduced: Option<Value>,
 }
 
 /// How many rows a visual has against the rows its [`Grid`] holds.
@@ -2705,6 +2770,7 @@ fn compute_visual(
             &mut d,
             &mut |sv| compute_visual(s, st, sv, applied, limits),
             &sort_by,
+            TextOrder::for_culture(s.model.as_ref().and_then(|m| m.culture.as_deref())),
         );
         sparks::apply_formats(v, &mut d);
         // Desktop 2.160.1233.0 shows the whole visual in error when a selected calculation
@@ -2835,8 +2901,13 @@ fn compute_inner(
             add_extra(v, &mut extra, f.clone());
         }
     }
-    // the storage engine (general evaluator), else the row-by-row fast path ([`grid`])
-    let run = |ctx: &mut Ctx<'_>, q: &Query<'_>| grid(ctx, v, q);
+    // the storage engine (general evaluator), else the row-by-row fast path ([`grid`]); a table's
+    // first rows when it has more than both hold ([`first_rows`])
+    let table = crate::visual_rows::by_rows(v);
+    let run = |ctx: &mut Ctx<'_>, q: &Query<'_>, reader: Option<&str>| match table && reader.is_none() {
+        true => first_rows(ctx, v, q),
+        false => grid(ctx, v, q),
+    };
     let mut notes = plan.ignored.clone();
     let full = Query {
         filters: &plan.items,
@@ -2846,7 +2917,32 @@ fn compute_inner(
     let mut used_filters: &[Item] = &plan.items;
     // why the conditional formatting rules that read measures were left out
     let mut unformatted: Option<String> = None;
-    let mut result = run(&mut ctx, &full);
+    // a chart's whole range over a continuous axis: its points straight from the column store's
+    // codes (G212), else from the rows evaluated below, the reason kept for the query detail;
+    // what reads every row after the evaluation keeps them all
+    let row_reader = if !plan.values.is_empty() {
+        Some("a measure filter reads every row")
+    } else if rules.reads_rows() {
+        Some("conditional formatting reads every row")
+    } else if !bars.is_empty() {
+        Some("error bars read every row")
+    } else if crate::visual_extras::anomaly_detection(v).is_some() {
+        Some("anomaly detection reads every row")
+    } else if calcs.is_some() || v.fields.iter().any(|b| b.show_as.is_some()) {
+        Some("visual calculations and \"Show value as\" read every row")
+    } else if v
+        .fields
+        .iter()
+        .any(|b| bicraft_report::query::show_all(query, &b.role))
+    {
+        Some("the items with no data are listed")
+    } else {
+        None
+    };
+    let mut result = match axis_codes::first(&mut ctx, v, &full, row_reader) {
+        Some(g) => Ok(g),
+        None => run(&mut ctx, &full, row_reader),
+    };
     // a stop at the time cap is reported: the paths below would show other rows
     if let Err(Fail::Unsupported(r)) = &result
         && !extra.is_empty()
@@ -2858,7 +2954,7 @@ fn compute_inner(
             filters: &plan.items,
             extra: &[],
         };
-        result = run(&mut ctx, &q);
+        result = run(&mut ctx, &q, row_reader);
         if result.is_ok() {
             used_extra = &[];
             if !plan.values.is_empty() {
@@ -2879,7 +2975,7 @@ fn compute_inner(
             filters: &[],
             extra: &[],
         };
-        result = run(&mut ctx, &q);
+        result = run(&mut ctx, &q, row_reader);
         if result.is_ok() {
             used_extra = &[];
             used_filters = &[];
@@ -2998,6 +3094,11 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    /// The order of texts in the model's language.
+    fn text_order(&self) -> TextOrder {
+        TextOrder::for_culture(self.model.culture.as_deref())
+    }
+
     /// The opened backup, if the source has one (opened on first use).
     fn store(&mut self) -> Result<Option<Arc<VertipaqStore>>, Miss> {
         if self.st.store.is_none() {
@@ -4678,25 +4779,36 @@ fn out_json(o: &Out) -> Value {
 }
 
 /// Total order for sorting: blank first, then numbers, then text (in a stored column's own order,
-/// `bicraft_locale::collation::sort_key`: DAX's order, texts equal under `=` by code points), then
-/// bools.
-fn compare(a: &Out, b: &Out) -> std::cmp::Ordering {
-    compare_keys(&sort_key(a), &sort_key(b))
+/// [`TextOrder::sort_key`]: DAX's order, texts equal under `=` by code points), then bools.
+fn compare(lang: TextOrder, a: &Out, b: &Out) -> std::cmp::Ordering {
+    compare_keys(&sort_key(lang, a), &sort_key(lang, b))
 }
 
 /// What [`compare`] compares a cell by.
-fn sort_key(o: &Out) -> SortKey {
+fn sort_key(lang: TextOrder, o: &Out) -> SortKey {
     match o {
-        Out::Blank | Out::Cell(CellValue::Null) => (0, 0.0, Vec::new()),
+        Out::Blank => (0, 0.0, Vec::new()),
         Out::Num(x) => (1, *x, Vec::new()),
-        Out::Cell(CellValue::Text(s)) => (2, 0.0, bicraft_locale::collation::sort_key(s)),
-        Out::Cell(CellValue::Bool(b)) => (3, f64::from(u8::from(*b)), Vec::new()),
-        Out::Cell(v) => (1, as_num(v).unwrap_or(0.0), Vec::new()),
+        Out::Cell(v) => cell_sort_key(lang, v),
+    }
+}
+
+fn cell_sort_key(lang: TextOrder, v: &CellValue) -> SortKey {
+    match v {
+        CellValue::Null => (0, 0.0, Vec::new()),
+        CellValue::Text(s) => (2, 0.0, lang.sort_key(s)),
+        CellValue::Bool(b) => (3, f64::from(u8::from(*b)), Vec::new()),
+        v => (1, as_num(v).unwrap_or(0.0), Vec::new()),
     }
 }
 
 /// A cell's [`sort_key`]: its type's rank, its number, its text's collation key.
 type SortKey = (u8, f64, Vec<u32>);
+
+/// [`sort_key`], but `None` for a NaN, which [`compare_keys`] finds equal to every number.
+fn total_key(lang: TextOrder, o: &Out) -> Option<SortKey> {
+    Some(sort_key(lang, o)).filter(|k| !k.1.is_nan())
+}
 
 fn compare_keys(ra: &SortKey, rb: &SortKey) -> std::cmp::Ordering {
     ra.0.cmp(&rb.0)
@@ -4769,12 +4881,12 @@ struct ColView {
 }
 
 impl ColView {
-    fn new(col: Arc<ColData>, agg: Agg) -> Self {
-        Self::with_values(col, None, agg)
+    fn new(lang: TextOrder, col: Arc<ColData>, agg: Agg) -> Self {
+        Self::with_values(lang, col, None, agg)
     }
 
     /// The view of `col`'s codes, each one's value taken from `cells` when given.
-    fn with_values(col: Arc<ColData>, cells: Option<Vec<CellValue>>, agg: Agg) -> Self {
+    fn with_values(lang: TextOrder, col: Arc<ColData>, cells: Option<Vec<CellValue>>, agg: Agg) -> Self {
         let values: &[CellValue] = cells.as_deref().unwrap_or(&col.values);
         let nums: Vec<Option<f64>> = values.iter().map(as_num).collect();
         let scaled = values
@@ -4795,7 +4907,7 @@ impl ColView {
             order.sort_by(|a, b| {
                 let va = values.get(*a as usize).cloned().map_or(Out::Blank, Out::Cell);
                 let vb = values.get(*b as usize).cloned().map_or(Out::Blank, Out::Cell);
-                compare(&va, &vb)
+                compare(lang, &va, &vb)
             });
             rank = vec![0u32; values.len()];
             for (r, code) in order.iter().enumerate() {
@@ -5506,7 +5618,7 @@ impl Eval<'_, '_> {
     /// rendered PNGs would vary from run to run).
     fn leaf_values(&mut self, leaf: &Leaf) -> Result<(Vec<(u128, Out)>, Kind), Fail> {
         let tg = self.table_groups(&leaf.table)?;
-        let (accs, read) = self.leaf_accs(leaf, &tg)?;
+        let (accs, read) = self.leaf_accs(leaf, &tg.row_group, tg.keys.len())?;
         let kind = read.kind;
         let values = accs
             .into_iter()
@@ -5516,24 +5628,31 @@ impl Eval<'_, '_> {
         Ok((values, kind))
     }
 
-    /// The accumulator of `leaf` per group of `tg` (its table's groups), and how it is read.
-    fn leaf_accs(&mut self, leaf: &Leaf, tg: &TableGroups) -> Result<(Vec<Acc>, LeafRead), Fail> {
+    /// The accumulator of `leaf` per group of its table, `count` of them, `row_group` each row's
+    /// group (a table's groups, [`TableGroups`], or a chart's points by their codes,
+    /// `preview_axis_codes.rs`), and how it is read.
+    fn leaf_accs(
+        &mut self,
+        leaf: &Leaf,
+        row_group: &[u32],
+        count: usize,
+    ) -> Result<(Vec<Acc>, LeafRead), Fail> {
         let read = self.leaf_read(leaf)?;
         for view in &read.views {
-            if view.col.rows() != tg.row_group.len() {
+            if view.col.rows() != row_group.len() {
                 return Err(Fail::Miss(Miss::Error(format!(
                     "columns of '{}' have different lengths",
                     leaf.table
                 ))));
             }
         }
-        let mut accs: Vec<Acc> = (0..tg.keys.len()).map(|_| read.acc(leaf.agg)).collect();
+        let mut accs: Vec<Acc> = (0..count).map(|_| read.acc(leaf.agg)).collect();
         // a block of codes at a time: a compressed column is not unpacked whole
-        let block = GROUP_BLOCK.min(tg.row_group.len());
+        let block = GROUP_BLOCK.min(row_group.len());
         let mut buf = Vec::new();
         let mut codes: Vec<Vec<u32>> = read.views.iter().map(|_| vec![0u32; block]).collect();
         let mut vals = Vec::new();
-        for (b, groups) in tg.row_group.chunks(GROUP_BLOCK).enumerate() {
+        for (b, groups) in row_group.chunks(GROUP_BLOCK).enumerate() {
             fill_codes(
                 &read,
                 &mut codes,
@@ -5568,7 +5687,12 @@ impl Eval<'_, '_> {
                     .unwrap_or(CellValue::Null)
             })
             .collect();
-        Ok(ColView::with_values(Arc::clone(from), Some(cells), agg))
+        Ok(ColView::with_values(
+            self.ctx.text_order(),
+            Arc::clone(from),
+            Some(cells),
+            agg,
+        ))
     }
 
     /// How a leaf is read a row at a time: its columns with their views, the codes its filters
@@ -5614,9 +5738,10 @@ impl Eval<'_, '_> {
             filters.push((cond.clone(), at));
         }
         let mut views = Vec::with_capacity(names.len());
+        let lang = self.ctx.text_order();
         for (related, name) in &names {
             views.push(match related {
-                None => ColView::new(self.ctx.column(&leaf.table, name)?, leaf.agg),
+                None => ColView::new(lang, self.ctx.column(&leaf.table, name)?, leaf.agg),
                 Some(t) => self.related_view(&leaf.table, t, name, leaf.agg)?,
             });
         }
@@ -5641,7 +5766,7 @@ impl Eval<'_, '_> {
                 Operand::Col { table, .. } => general::column_texts(self.ctx.model, table),
                 _ => None,
             };
-            let Some(cc) = general::CCond::compile(&cond, &|_o: &Operand| Some(0), &texts) else {
+            let Some(cc) = general::CCond::compile(&cond, &|_o: &Operand| Some(0), &texts, lang) else {
                 return unsupported("a filter bicraft does not compile");
             };
             let card = view.values().len().max(1);
@@ -5702,19 +5827,24 @@ impl Eval<'_, '_> {
 
     /// Group-column values of a key.
     fn decode(&self, key: u128) -> Vec<Out> {
+        let mut out = Vec::new();
+        self.decode_into(key, &mut out);
+        out
+    }
+
+    /// [`Eval::decode`] into `out`, emptied first.
+    fn decode_into(&self, key: u128, out: &mut Vec<Out>) {
+        out.clear();
         let mut rest = key;
-        self.groups
-            .iter()
-            .map(|g| {
-                let card = g.data.values.len().max(1) as u128;
-                let code = (rest % card) as usize;
-                rest /= card;
-                g.data.values.get(code).cloned().map_or(Out::Blank, |v| match v {
-                    CellValue::Null => Out::Blank,
-                    v => Out::Cell(v),
-                })
+        out.extend(self.groups.iter().map(|g| {
+            let card = g.data.values.len().max(1) as u128;
+            let code = (rest % card) as usize;
+            rest /= card;
+            g.data.values.get(code).cloned().map_or(Out::Blank, |v| match v {
+                CellValue::Null => Out::Blank,
+                v => Out::Cell(v),
             })
-            .collect()
+        }));
     }
 
     /// An export's bounded read of a visual of grouping columns only (`rows_per_visual` with
@@ -5753,6 +5883,9 @@ impl Eval<'_, '_> {
             let (Some(bk), Some(cs)) = (block_keys.get_mut(..len), codes.get_mut(..len)) else {
                 break;
             };
+            if self.ctx.s.is_cancelled() {
+                return unsupported(crate::CANCELLED);
+            }
             rank_keys(&reaches, &ranked, start, bk, cs, &mut buf);
             for (i, &k) in bk.iter().enumerate() {
                 if mask
@@ -5892,7 +6025,10 @@ impl Eval<'_, '_> {
             let mut more = false;
             let mut tops = Vec::with_capacity(passes.len());
             for p in &passes {
-                let (top, rest) = p.first_keys(leaves, &ranked, after, m);
+                let stop = || self.ctx.s.is_cancelled();
+                let Some((top, rest)) = p.first_keys(leaves, &ranked, after, m, &stop) else {
+                    return unsupported(crate::CANCELLED);
+                };
                 more |= rest;
                 tops.push(top);
             }
@@ -5955,7 +6091,7 @@ impl Eval<'_, '_> {
         let mut accs = Vec::with_capacity(leaves.len());
         let mut reads = Vec::with_capacity(leaves.len());
         for leaf in leaves {
-            let (a, r) = self.leaf_accs(leaf, &tg)?;
+            let (a, r) = self.leaf_accs(leaf, &tg.row_group, tg.keys.len())?;
             accs.push(a.into_iter());
             reads.push(r);
         }
@@ -5999,14 +6135,16 @@ struct GroupPass {
 
 impl GroupPass {
     /// The first `m` keys of this table's visible rows after `after` (keys: ranks in the visual's
-    /// order, [`rank_keys`]), each with its leaves' accumulators, and whether keys were left out.
+    /// order, [`rank_keys`]), each with its leaves' accumulators, and whether keys were left out;
+    /// `None` once `stop` says so.
     fn first_keys(
         &self,
         leaves: &[Leaf],
         ranked: &[Ranked],
         after: Option<u128>,
         m: usize,
-    ) -> (std::collections::BTreeMap<u128, Vec<Acc>>, bool) {
+        stop: &dyn Fn() -> bool,
+    ) -> Option<(std::collections::BTreeMap<u128, Vec<Acc>>, bool)> {
         let block = GROUP_BLOCK.min(self.rows);
         let mut block_keys = vec![0u128; block];
         let mut codes = vec![0u32; block];
@@ -6025,6 +6163,9 @@ impl GroupPass {
             let (Some(bk), Some(cs)) = (block_keys.get_mut(..len), codes.get_mut(..len)) else {
                 break;
             };
+            if stop() {
+                return None;
+            }
             rank_keys(&self.reaches, ranked, start, bk, cs, &mut buf);
             for (read, lc) in self.reads.iter().zip(leaf_codes.iter_mut()) {
                 fill_codes(read, lc, start, len, &mut buf);
@@ -6072,7 +6213,7 @@ impl GroupPass {
             }
             start += len;
         }
-        (top, more)
+        Some((top, more))
     }
 }
 
@@ -6106,9 +6247,9 @@ type TakeGroup<'f> = dyn FnMut(&[Out], &[Out], &[Kind]) -> bool + 'f;
 /// for a row the visual does not show ([`Eval::best_rows`]).
 type MakeRow<'f> = dyn Fn(&[Out], &[Out], &[Kind]) -> Option<Vec<Out>> + 'f;
 
-/// A grouping column's codes ranked in a visual's order ([`Eval::ranked`]): the rank of each
-/// code, the code of each rank, the value of each code.
-type Ranked = (Vec<u32>, Vec<u32>, Vec<Out>);
+/// A grouping column's codes ranked in a visual's order ([`Eval::ranked`]): the rank of each code and
+/// the code of each rank, and the column.
+type Ranked = (store::Places, Arc<ColData>);
 
 /// Each grouping column of `spec` (grouping column, descending) once, most significant first.
 fn each_once(spec: &[(usize, bool)]) -> Vec<(usize, bool)> {
@@ -6136,61 +6277,84 @@ fn rank_classes(
     ctx: &mut Ctx<'_>,
     cols: &[(String, String, Arc<ColData>, bool)],
 ) -> Option<(Vec<Ranked>, bool)> {
+    let lang = ctx.text_order();
     let mut ranked: Vec<Ranked> = Vec::with_capacity(cols.len());
     let mut strict = true;
     let mut span: u128 = 1;
     for (t, c, data, desc) in cols {
-        let card = data.values.len().max(1);
-        let card32 = u32::try_from(card).ok()?;
-        let outs: Vec<Out> = (0..card)
-            .map(|code| match data.values.get(code) {
-                Some(CellValue::Null) | None => Out::Blank,
-                Some(v) => Out::Cell(v.clone()),
-            })
-            .collect();
-        let by = sort_by_map(ctx, t, c);
-        let keys: Vec<SortKey> = outs
-            .iter()
-            .map(|o| match &by {
-                Some(map) => sort_key(
-                    &out_key(o)
-                        .and_then(|k| map.get(&k).cloned())
-                        .unwrap_or_else(|| o.clone()),
-                ),
-                None => sort_key(o),
-            })
-            .collect();
-        let blank: SortKey = (0, 0.0, Vec::new());
-        let key_of = |code: u32| keys.get(code as usize).unwrap_or(&blank);
-        let mut codes: Vec<u32> = (0..card32).collect();
-        codes.sort_by(|a, b| compare_keys(key_of(*a), key_of(*b)));
-        // values that sort as equal share a rank
-        let mut rank = vec![0u32; card];
-        let mut r = 0u32;
-        let mut prev: Option<u32> = None;
-        for code in &codes {
-            if let Some(p) = prev {
-                if compare_keys(key_of(p), key_of(*code)).is_eq() {
-                    strict = false;
-                } else {
-                    r = r.saturating_add(1);
-                }
+        let card = data.values.len();
+        u32::try_from(card).ok()?;
+        let (places, shared) = match sort_by_map(ctx, t, c) {
+            Some(by) => {
+                let (rank, codes, shared) = place_codes(card, |code| {
+                    let o = value_of(data, code);
+                    sort_key(lang, out_key(&o).and_then(|k| by.get(&k)).unwrap_or(&o))
+                });
+                (Arc::new((rank, codes)), shared.map(Arc::new))
             }
-            prev = Some(*code);
-            if let Some(slot) = rank.get_mut(*code as usize) {
-                *slot = r;
+            None => column_places(lang, data),
+        };
+        strict &= shared.is_none();
+        let rank = shared.as_deref().unwrap_or(&places.0);
+        let ranks = match (*desc, &shared) {
+            (false, None) => places,
+            (false, Some(_)) => Arc::new((rank.clone(), places.1.clone())),
+            (true, _) => {
+                let last = rank.iter().max().copied().unwrap_or(0);
+                let mirrored = rank.iter().map(|r| last.saturating_sub(*r)).collect();
+                Arc::new((mirrored, places.1.iter().rev().copied().collect()))
             }
-        }
-        if *desc {
-            codes.reverse();
-            for x in &mut rank {
-                *x = r.saturating_sub(*x);
-            }
-        }
-        span = span.checked_mul(card as u128)?;
-        ranked.push((rank, codes, outs));
+        };
+        span = span.checked_mul(card.max(1) as u128)?;
+        ranked.push((ranks, Arc::clone(data)));
     }
     Some((ranked, strict))
+}
+
+/// The value of a column's code.
+fn value_of(data: &ColData, code: usize) -> Out {
+    match data.values.get(code) {
+        Some(CellValue::Null) | None => Out::Blank,
+        Some(v) => Out::Cell(v.clone()),
+    }
+}
+
+/// The codes of a column in the order of its values ([`sort_key`], ties by code), computed once
+/// per decoded column and kept with it (made again when the model's language changed since): the
+/// place of each code and the code at each place; and, when two values sort as equal, the rank of
+/// each code among the different ones.
+fn column_places(lang: TextOrder, d: &ColData) -> (store::Places, Option<Arc<Vec<u32>>>) {
+    let make = || {
+        let (rank, codes, shared) = place_codes(d.values.len(), |code| sort_key(lang, &value_of(d, code)));
+        (lang, Arc::new((rank, codes)), shared.map(Arc::new))
+    };
+    let mut kept = d.derived.get().ranks.get_or_init(make).clone();
+    if kept.0 != lang {
+        kept = make();
+        d.derived.set_ranks(kept.clone());
+    }
+    (kept.1, kept.2)
+}
+
+/// Codes `0..card` in the order of their keys, ties by code: the place of each, the code at each
+/// place and, when two keys are equal, the rank of each among the different keys. The keys are
+/// made by blocks on the scan pool, never all held at once.
+fn place_codes(card: usize, key: impl Fn(usize) -> SortKey + Sync) -> (Vec<u32>, Vec<u32>, Option<Vec<u32>>) {
+    let codes = sort::ordered(card, &key, compare_keys);
+    let tied = sort::ties(&codes, &key, compare_keys);
+    let (mut place, mut rank) = (vec![0u32; card], vec![0u32; card]);
+    let (mut next, mut ties) = (0u32, false);
+    for ((at, code), tied) in (0u32..).zip(&codes).zip(tied) {
+        if tied {
+            ties = true;
+        } else if at > 0 {
+            next = next.saturating_add(1);
+        }
+        if let (Some(p), Some(r)) = (place.get_mut(*code as usize), rank.get_mut(*code as usize)) {
+            (*p, *r) = (at, next);
+        }
+    }
+    (place, codes, ties.then_some(rank))
 }
 
 /// The keys of rows `start..start + keys.len()` (`codes` as long, a scratch): each row's ranks
@@ -6205,7 +6369,8 @@ fn rank_keys(
     buf: &mut Vec<u32>,
 ) {
     keys.fill(0);
-    for (reach, (rank, _, _)) in reaches.iter().zip(ranked) {
+    for (reach, (ranks, _)) in reaches.iter().zip(ranked) {
+        let rank = &ranks.0;
         reach.fill(start, codes, buf);
         let card = rank.len().max(1) as u128;
         for (k, c) in keys.iter_mut().zip(codes.iter()) {
@@ -6219,15 +6384,14 @@ fn rank_keys(
 fn ranked_values(key: u128, order: &[(usize, bool)], ranked: &[Ranked], width: usize) -> Vec<Out> {
     let mut rest = key;
     let mut vals = vec![Out::Blank; width];
-    for ((g, _), (rank, codes, outs)) in order.iter().zip(ranked).rev() {
+    for ((g, _), (ranks, data)) in order.iter().zip(ranked).rev() {
+        let (rank, codes) = &**ranks;
         let card = rank.len().max(1) as u128;
         let r = usize::try_from(rest % card).unwrap_or(0);
         rest /= card;
         let value = codes
             .get(r)
-            .and_then(|code| outs.get(*code as usize))
-            .cloned()
-            .unwrap_or(Out::Blank);
+            .map_or(Out::Blank, |code| value_of(data, *code as usize));
         if let Some(slot) = vals.get_mut(*g) {
             *slot = value;
         }
@@ -6511,6 +6675,58 @@ pub(crate) fn set_row_by_row_first(on: bool) {
     ROW_BY_ROW_FIRST.with(|c| c.set(on));
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The equivalence test of G212 computes a chart's whole range over a continuous axis the
+    /// old way too: every row written, the points drawn chosen from them.
+    static ONCE_WRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Chooses a continuous axis' points drawn on this thread the old way (once every row is
+/// written) or the new one (while the result is evaluated, G212).
+#[cfg(test)]
+pub(crate) fn set_reduce_once_written(on: bool) {
+    ONCE_WRITTEN.with(|c| c.set(on));
+}
+
+/// Whether this thread chooses the points the old way ([`set_reduce_once_written`]).
+#[cfg(test)]
+fn reduce_once_written() -> bool {
+    ONCE_WRITTEN.with(std::cell::Cell::get)
+}
+
+/// Outside tests the new way.
+#[cfg(not(test))]
+fn reduce_once_written() -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The equivalence test of G212's second step chooses a continuous axis' points from the
+    /// evaluated rows too, as before the codes path (`preview_axis_codes.rs`).
+    static NOT_BY_CODES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Chooses a continuous axis' points on this thread from the column store's codes (`true`, the
+/// default) or from the evaluated rows only (G212's first step).
+#[cfg(test)]
+pub(crate) fn set_reduce_by_codes(on: bool) {
+    NOT_BY_CODES.with(|c| c.set(!on));
+}
+
+/// Whether this thread chooses a continuous axis' points from the codes first.
+#[cfg(test)]
+fn reduce_by_codes() -> bool {
+    !NOT_BY_CODES.with(std::cell::Cell::get)
+}
+
+/// Outside tests from the codes first.
+#[cfg(not(test))]
+fn reduce_by_codes() -> bool {
+    true
+}
+
 /// Lowers the general evaluator's combinations cap to `cap` and an export's time budget for
 /// evaluating its groups to `deadline` on this thread (tests of the paths past them); `None`
 /// restores each.
@@ -6527,11 +6743,21 @@ pub(crate) fn set_time_cap(d: Option<Duration>) {
     general::set_time_cap(d);
 }
 
+/// Turns off the computation of a visual's measures over all its combinations at once on this thread
+/// (tests of what serves the visuals it does not).
+#[cfg(test)]
+pub(crate) fn set_cells_off(off: bool) {
+    general::storage::cells::set_cells_off(off);
+}
+
 /// The evaluator order in the viewer's result keys: a result computed one way is not read back
 /// for the other, so a test comparing the two in one session compares them, not the cache.
 #[cfg(test)]
 fn evaluator_key() -> u8 {
     u8::from(ROW_BY_ROW_FIRST.with(std::cell::Cell::get))
+        | (u8::from(reduce_once_written()) << 1)
+        | (u8::from(!reduce_by_codes()) << 2)
+        | (FIRST_ROWS.with(|f| f.get().map_or(0, |always| 1 + u8::from(always))) << 3)
 }
 
 /// Outside tests nothing picks the order: it follows from the visual, the model and the limits.
@@ -6566,7 +6792,7 @@ fn grid(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> {
                     model: ctx.model,
                     limits: &narrow,
                 };
-                general::evaluate(&mut c, v, q)
+                general::evaluate(&mut c, v, q, false)
             }
             other => other,
         };
@@ -6574,7 +6800,7 @@ fn grid(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> {
     let fields = || v.fields.iter().map(|b| &b.field).chain(q.extra.iter());
     if fields().all(|f| matches!(f, FieldRef::Column { .. })) {
         return match row_by_row(ctx, v, q) {
-            Err(Fail::Unsupported(_)) => general::evaluate(ctx, v, q),
+            Err(Fail::Unsupported(_)) => general::evaluate(ctx, v, q, false),
             Err(Fail::Miss(Miss::Error(m))) => {
                 let mut tables: Vec<String> = fields()
                     .filter_map(|f| match f {
@@ -6590,12 +6816,12 @@ fn grid(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> {
                          row-by-row evaluator only"
                     ))));
                 }
-                general::evaluate(ctx, v, q)
+                general::evaluate(ctx, v, q, false)
             }
             other => other,
         };
     }
-    let storage = match general::evaluate(ctx, v, q) {
+    let storage = match general::evaluate(ctx, v, q, false) {
         Ok(g) => return Ok(g),
         // stopped by the client or at the time cap (the machine's load): no other path, whose
         // rows could differ
@@ -6615,6 +6841,15 @@ fn grid(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> {
         Err(Fail::Miss(Miss::Error(m))) => m.ends_with(ROW_CAP) || m.ends_with(GROUP_CAP),
         _ => false,
     };
+    // its values computed over all its combinations at once, when they can be; what it says
+    // otherwise is what it said under the cap
+    if past_cap && by_row_refused {
+        match general::evaluate(ctx, v, q, true) {
+            Ok(g) => return Ok(g),
+            Err(Fail::Unsupported(r)) if r == crate::CANCELLED => return unsupported(r),
+            Err(_) => {}
+        }
+    }
     if ctx.limits.top_rows
         && past_cap
         && by_row_refused
@@ -6636,6 +6871,140 @@ fn grid(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> {
     }
 }
 
+/// [`grid`] of a table (a multi-row card, a one-field slicer) nothing reads whole. One of more rows
+/// than the evaluators hold gives its first rows, up to the last one wanted, as its export makes
+/// them ([`Eval::top_rows`], [`Eval::first_groups`], [`Eval::best_rows`]): in the visual's order,
+/// under the same filters, with how many rows there are or are more than ([`Total`]). A table of
+/// columns alone is read that way from the start: the same rows and count, without a row per
+/// group. Wanted past [`crate::visual_rows::TABLE_SOURCE_ROWS`], or past what a memory limit
+/// admits ([`GROUP_BYTES`] a row), the refusal stands. The whole result a window is cut from
+/// ([`visual_window`]) is, for such a table, its first [`FIRST_ROWS_HELD`] rows.
+fn first_rows(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> {
+    let wanted = ctx.limits.offset.saturating_add(ctx.limits.rows_per_visual);
+    if ctx.limits.top_rows || !q.extra.is_empty() || wanted > crate::visual_rows::TABLE_SOURCE_ROWS {
+        return grid(ctx, v, q);
+    }
+    #[cfg(test)]
+    let (off, always) = FIRST_ROWS.with(|f| (f.get() == Some(false), f.get() == Some(true)));
+    #[cfg(not(test))]
+    let (off, always) = (false, false);
+    if off {
+        return grid(ctx, v, q);
+    }
+    let held = match wanted >= crate::visual_rows::TABLE_SOURCE_ROWS && ctx.limits.offset == 0 {
+        true => FIRST_ROWS_HELD,
+        false => wanted,
+    };
+    let first = |ctx: &mut Ctx<'_>, wanted: usize| -> Result<Option<Grid>, Fail> {
+        let mut charge = ctx.st.memory.pool().empty(bicraft_mem::Class::Query);
+        if charge.try_grow(wanted.saturating_mul(GROUP_BYTES)).is_err() {
+            return Ok(None);
+        }
+        let limits = PreviewLimits {
+            rows_per_visual: wanted,
+            top_rows: true,
+            ..*ctx.limits
+        };
+        let mut c = Ctx {
+            s: ctx.s,
+            st: &mut *ctx.st,
+            model: ctx.model,
+            limits: &limits,
+        };
+        match row_by_row(&mut c, v, q) {
+            Ok(g) => Ok(Some(g)),
+            Err(Fail::Unsupported(r)) if r == crate::CANCELLED => unsupported(r),
+            Err(_) => Ok(None),
+        }
+    };
+    let columns = v
+        .fields
+        .iter()
+        .all(|b| matches!(b.field, FieldRef::Column { .. }));
+    if (columns || always)
+        && let Some(g) = first(ctx, held)?
+    {
+        // rows that can be counted are all read, for a search
+        let counted = held < wanted && matches!(g.total, Total::Counted(_));
+        return match counted {
+            true => first(ctx, wanted)?.map_or_else(|| grid(ctx, v, q), Ok),
+            false => Ok(g),
+        };
+    }
+    match grid(ctx, v, q) {
+        Err(f) if !columns && too_many(&f) => first(ctx, held)?.ok_or(f),
+        r => r,
+    }
+}
+
+/// Rows of a table of more than the evaluators hold that are kept to cut its windows from: a
+/// window past them is evaluated on its own, from the ranks kept with its columns
+/// ([`column_places`]).
+#[cfg(not(test))]
+const FIRST_ROWS_HELD: usize = 100_000;
+#[cfg(test)]
+const FIRST_ROWS_HELD: usize = 2_000;
+
+#[cfg(test)]
+thread_local! {
+    /// [`first_rows`] never gives a table's first rows alone (`false`), or always when it can
+    /// (`true`), whatever its size (tests).
+    static FIRST_ROWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether tables give their first rows alone, on this thread; `None`: past the caps (tests).
+#[cfg(test)]
+pub(crate) fn set_first_rows(always: Option<bool>) {
+    FIRST_ROWS.with(|f| f.set(always));
+}
+
+/// Whether an evaluation was refused for its number of rows, groups or combinations.
+fn too_many(f: &Fail) -> bool {
+    match f {
+        Fail::Unsupported(m) | Fail::Miss(Miss::Error(m)) => {
+            [general::CANDIDATES_CAP, general::WORK_CAP, ROW_CAP, GROUP_CAP]
+                .iter()
+                .any(|cap| m.contains(cap))
+        }
+        Fail::Miss(_) => false,
+    }
+}
+
+/// The row-by-row evaluator's groups and their leaves' values ([`evaluate`]): each group's key,
+/// and its `width` values one group after the other, so that a million groups are not a
+/// million vectors.
+struct LeafRows {
+    keys: Vec<u128>,
+    values: Vec<Out>,
+    width: usize,
+}
+
+impl LeafRows {
+    /// Adds group `k`, its values blank; its place.
+    fn push(&mut self, k: u128) -> usize {
+        self.keys.push(k);
+        self.values.extend(std::iter::repeat_n(Out::Blank, self.width));
+        self.keys.len().saturating_sub(1)
+    }
+
+    /// Value `li` of group `r`.
+    fn cell(&mut self, r: usize, li: usize) -> Option<&mut Out> {
+        let at = r.checked_mul(self.width)?.checked_add(li)?;
+        if li >= self.width {
+            return None;
+        }
+        self.values.get_mut(at)
+    }
+
+    /// The values of group `r`.
+    fn of(&self, r: usize) -> &[Out] {
+        let start = r.saturating_mul(self.width);
+        self.values
+            .get(start..start.saturating_add(self.width))
+            .unwrap_or_default()
+    }
+}
+
 /// [`evaluate`] under the row-by-row evaluator's cap ([`PreviewLimits::fallback_rows`]).
 fn row_by_row(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> {
     let narrow = PreviewLimits {
@@ -6648,13 +7017,15 @@ fn row_by_row(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail
         model: ctx.model,
         limits: &narrow,
     };
-    evaluate(&mut c, v, q)
+    evaluate(&mut c, v, q, false)
 }
 
 /// How the error of a table over a row cap ends ([`Ctx::rows`], [`store`]).
 const ROW_CAP: &str = "rows (preview limit)";
 
-fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> {
+/// The row-by-row evaluator; with `codes`, a chart's whole range over a continuous axis reduced
+/// from the column store's codes instead (`preview_axis_codes.rs`), or an error saying why not.
+fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>, codes: bool) -> Result<Grid, Fail> {
     let model = ctx.model;
     // calculation items transform measure references: only the general evaluator applies them
     if model
@@ -6855,6 +7226,17 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
         ev.masks = masks;
         ignored = why;
     }
+    if codes {
+        let shape = axis_codes::Shape {
+            fields: &fields,
+            leaves: &leaves,
+            every_group: every_group.is_some(),
+            columns: columns_json,
+            groups: group_names,
+            ignored,
+        };
+        return axis_codes::reduce(&mut ev, v, shape);
+    }
     // an export of grouping columns only: the first rows in the visual's order, not every group
     if let Some(base) = &base
         && ev.ctx.limits.top_rows
@@ -6890,6 +7272,7 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
                 rows,
                 ignored,
                 total,
+                reduced: None,
             });
         }
     }
@@ -6950,6 +7333,7 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
                     rows: kept,
                     ignored,
                     total: if every { Total::All } else { Total::Over(n) },
+                    reduced: None,
                 });
             }
         }
@@ -6964,19 +7348,20 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
                 rows,
                 ignored,
                 total: Total::Counted(total),
+                reduced: None,
             });
         }
     }
 
-    // group key → leaf values
-    let mut rows: Vec<(u128, Vec<Out>)> = Vec::new();
-    let mut row_of: HashMap<u128, usize> = HashMap::new();
-    let mut push_key = |rows: &mut Vec<(u128, Vec<Out>)>, k: u128| -> usize {
-        *row_of.entry(k).or_insert_with(|| {
-            rows.push((k, vec![Out::Blank; leaves.len()]));
-            rows.len().saturating_sub(1)
-        })
+    // group key → leaf values (each row's, `leaves.len()` of them, one after the other)
+    let mut rows = LeafRows {
+        keys: Vec::new(),
+        values: Vec::new(),
+        width: leaves.len(),
     };
+    let mut row_of: HashMap<u128, usize> = HashMap::new();
+    let mut push_key =
+        |rows: &mut LeafRows, k: u128| -> usize { *row_of.entry(k).or_insert_with(|| rows.push(k)) };
     if ev.groups.is_empty() {
         push_key(&mut rows, 0);
     } else if let Some(t) = base.as_ref().or(every_group.as_ref()) {
@@ -6985,27 +7370,48 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
             push_key(&mut rows, *k);
         }
     }
+    // leaves of one table, without groups listed first: a group's row found by its place among
+    // that table's groups (each leaf lists them in the same order), not by its key's hash
+    let one_table = !ev.groups.is_empty()
+        && base.is_none()
+        && every_group.is_none()
+        && leaves
+            .first()
+            .is_some_and(|f| leaves.iter().all(|l| l.table.eq_ignore_ascii_case(&f.table)));
+    let mut row_at: Vec<usize> = Vec::new();
     let mut kinds = vec![Kind::Real; leaves.len()];
     for (li, leaf) in leaves.iter().enumerate() {
         let (values, kind) = ev.leaf_values(leaf)?;
         if let Some(slot) = kinds.get_mut(li) {
             *slot = kind;
         }
-        for (k, out) in values {
+        if one_table && row_at.len() < values.len() {
+            row_at.resize(values.len(), usize::MAX);
+        }
+        for (i, (k, out)) in values.into_iter().enumerate() {
             if out == Out::Blank {
                 continue;
             }
-            let r = push_key(&mut rows, k);
-            if let Some(slot) = rows.get_mut(r).and_then(|(_, ls)| ls.get_mut(li)) {
+            let r = match row_at.get_mut(i).filter(|_| one_table) {
+                Some(at) if *at != usize::MAX => *at,
+                Some(at) => {
+                    *at = rows.push(k);
+                    *at
+                }
+                None => push_key(&mut rows, k),
+            };
+            if let Some(slot) = rows.cell(r, li) {
                 *slot = out;
             }
         }
     }
 
     // evaluate rows
-    let mut table: Vec<Vec<Out>> = Vec::with_capacity(rows.len());
-    for (k, leaf_values) in &rows {
-        let group_values = ev.decode(*k);
+    let mut table: Vec<Vec<Out>> = Vec::with_capacity(rows.keys.len());
+    let mut group_values = Vec::new();
+    for (r, k) in rows.keys.iter().enumerate() {
+        let leaf_values = rows.of(r);
+        ev.decode_into(*k, &mut group_values);
         let mut row = Vec::with_capacity(fields.len());
         let mut any_value = false;
         for (i, f) in fields.iter().enumerate() {
@@ -7034,6 +7440,7 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
         rows: table,
         ignored,
         total: Total::All,
+        reduced: None,
     })
 }
 
@@ -7068,6 +7475,7 @@ fn sort_by_keys(ctx: &mut Ctx<'_>, groups: &[Option<(String, String)>]) -> Vec<O
 /// A visual's order of its rows ([`order_spec`]), each grouping column ordered by its model
 /// sort-by column when it has one.
 struct Sorter {
+    lang: TextOrder,
     spec: Vec<(usize, bool)>,
     keys: Vec<Option<HashMap<Key, Out>>>,
 }
@@ -7084,30 +7492,57 @@ impl Sorter {
         } else {
             Vec::new()
         };
-        Sorter { spec, keys }
+        Sorter {
+            lang: ctx.text_order(),
+            spec,
+            keys,
+        }
     }
 
     /// Sorts `rows` in the visual's order; rows it does not tell apart keep their order.
     fn sort(&self, rows: &mut [Vec<Out>]) {
-        let sort_value = |i: usize, o: &Out| -> Out {
-            match self.keys.get(i).and_then(Option::as_ref) {
-                Some(map) => out_key(o)
-                    .and_then(|k| map.get(&k).cloned())
-                    .unwrap_or_else(|| o.clone()),
-                None => o.clone(),
-            }
-        };
-        rows.sort_by(|a, b| {
-            for (i, desc) in &self.spec {
-                let (x, y) = (a.get(*i).unwrap_or(&Out::Blank), b.get(*i).unwrap_or(&Out::Blank));
-                let o = compare(&sort_value(*i, x), &sort_value(*i, y));
-                let o = if *desc { o.reverse() } else { o };
-                if o != std::cmp::Ordering::Equal {
-                    return o;
-                }
-            }
-            std::cmp::Ordering::Equal
-        });
+        if self.spec.is_empty() {
+            return;
+        }
+        sort::sort_by_keys(
+            rows,
+            |r| {
+                self.spec
+                    .iter()
+                    .map(|(i, _)| total_key(self.lang, self.value(r, *i)))
+                    .collect::<Option<Vec<SortKey>>>()
+            },
+            |a, b| self.first_difference(|k| Some(compare_keys(a.get(k)?, b.get(k)?))),
+            |a, b| self.compare_rows(a, b),
+        );
+    }
+
+    /// The value row `r` is sorted by in its column `i`: its sort-by column's, else its own.
+    fn value<'a>(&'a self, r: &'a [Out], i: usize) -> &'a Out {
+        let o = r.get(i).unwrap_or(&Out::Blank);
+        self.keys
+            .get(i)
+            .and_then(Option::as_ref)
+            .and_then(|map| map.get(&out_key(o)?))
+            .unwrap_or(o)
+    }
+
+    /// The order of two rows, their keys made for this comparison alone.
+    fn compare_rows(&self, a: &[Out], b: &[Out]) -> std::cmp::Ordering {
+        self.first_difference(|k| {
+            let (i, _) = self.spec.get(k)?;
+            Some(compare(self.lang, self.value(a, *i), self.value(b, *i)))
+        })
+    }
+
+    /// The first sort column that tells two rows apart, `column(k)` comparing the `k`-th.
+    fn first_difference(&self, column: impl Fn(usize) -> Option<std::cmp::Ordering>) -> std::cmp::Ordering {
+        self.spec
+            .iter()
+            .enumerate()
+            .filter_map(|(k, (_, desc))| column(k).map(|o| if *desc { o.reverse() } else { o }))
+            .find(|o| o.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
     }
 }
 
@@ -7192,7 +7627,7 @@ fn finish_data(
     let mut applied = plan.items.len().saturating_sub(grid.ignored.len());
     for c in &plan.values {
         let at = |o: &Operand| pos(&operand_field(o));
-        match general::CCond::compile(c, &at, &|_| None) {
+        match general::CCond::compile(c, &at, &|_| None, ctx.text_order()) {
             Some(cc) => {
                 grid.rows
                     .retain(|r| cc.holds(&r.iter().map(general::out_v).collect::<Vec<_>>()));
@@ -7220,6 +7655,19 @@ fn finish_data(
     let skip = skip.min(grid.rows.len());
     grid.rows.drain(..skip);
     let truncated = total.is_none_or(|t| t > skip.saturating_add(cap));
+    // a chart's whole range over a continuous axis (`visual.rows`): the rows drawn chosen now,
+    // from every row, so only those are written; anomalies are estimated from every row
+    let chosen = match grid.reduced.take() {
+        // chosen from the codes already: every row given is drawn
+        Some(m) => Some((vec![true; grid.rows.len()], m)),
+        None => (ctx.limits.reduce
+            && !rest
+            && !truncated
+            && total == Some(grid.rows.len())
+            && crate::visual_extras::anomaly_detection(v).is_none())
+        .then(|| continuous_kept(&grid.columns, &grid.rows))
+        .flatten(),
+    };
     let nth = |f: &FieldRef, k: usize| {
         all.iter()
             .enumerate()
@@ -7227,16 +7675,39 @@ fn finish_data(
             .nth(k)
             .map(|(i, _)| i)
     };
-    let styles = rules.styles(&grid.rows, cap, &nth, shown);
+    let mut styles = rules.styles(&grid.rows, cap, &nth, shown);
     let gradient_legend = rules.gradient_legend(&grid.rows, &nth);
     // Power BI hands a custom visual its measure colours row by row in the category's objects:
     // without a category bound, Desktop 2.160.1151.0 drew the static colour, so the renderer does
     // too (docs/formats/bicraft-visuals.md "Bullet chart")
-    let row_colors = if has_category(v) {
+    let mut row_colors = if has_category(v) {
         rules.row_colors(&grid.rows, cap, &nth)
     } else {
         Map::new()
     };
+    if let Some((keep, _)) = &chosen {
+        // styles read every row (a colour scale's ends): those of the rows kept, renumbered
+        let mut by_row = Map::new();
+        by_row.insert("cell_styles".into(), Value::Array(std::mem::take(&mut styles)));
+        by_row.insert(
+            "row_colors".into(),
+            Value::Object(std::mem::take(&mut row_colors)),
+        );
+        crate::visual_rows::keep_rows(&mut by_row, keep);
+        if let Some(Value::Array(a)) = by_row.remove("cell_styles") {
+            styles = a;
+        }
+        if let Some(Value::Object(m)) = by_row.remove("row_colors") {
+            row_colors = m;
+        }
+        let all = std::mem::take(&mut grid.rows);
+        grid.rows = all
+            .into_iter()
+            .zip(keep)
+            .filter(|(_, k)| **k)
+            .map(|(r, _)| r)
+            .collect();
+    }
     let rows_json: Vec<Value> = grid
         .rows
         .iter()
@@ -7299,6 +7770,9 @@ fn finish_data(
     if applied > 0 {
         o.insert("filters_applied".into(), json!(applied));
     }
+    if let Some((_, m)) = chosen {
+        o.insert(crate::visual_rows::REDUCED.into(), m);
+    }
     notes.dedup();
     if !notes.is_empty() {
         o.insert("filters_ignored".into(), Value::Bool(true));
@@ -7310,6 +7784,51 @@ fn finish_data(
         o.insert("filters_ignored_reason".into(), json!(text));
     }
     Value::Object(o)
+}
+
+/// The rows of a chart's sorted result (`columns` its shown columns, `rows` its rows) that its
+/// drawing keeps over a continuous axis (`bicraft_render::keep_points`, the rule
+/// `visual_rows::chart_layout` applies to the rows written), and the entry that tells
+/// `chart_layout` so ([`crate::visual_rows::REDUCED`]); `None` when the axis is not continuous or
+/// every point is drawn.
+fn continuous_kept(columns: &[Value], rows: &[Vec<Out>]) -> Option<(Vec<bool>, Value)> {
+    if !crate::visual_rows::continuous_axis(columns) {
+        return None;
+    }
+    let (ci, li, vals) = bicraft_render::point_columns(columns)?;
+    // each row's cells as they are written (`out_json`), read in one pass over the rows
+    let width = vals.len();
+    let mut cats: Vec<Value> = Vec::with_capacity(rows.len());
+    let mut series: Option<Vec<Option<Value>>> = li.map(|_| Vec::with_capacity(rows.len()));
+    let mut ys: Vec<Option<f64>> = Vec::with_capacity(rows.len().saturating_mul(width));
+    for r in rows {
+        cats.push(r.get(ci).map_or(Value::Null, out_json));
+        if let (Some(s), Some(li)) = (series.as_mut(), li) {
+            s.push(r.get(li).map(out_json));
+        }
+        ys.extend(
+            vals.iter()
+                .map(|vi| r.get(*vi).and_then(|o| out_json(o).as_f64())),
+        );
+    }
+    let series_refs: Option<Vec<Option<&Value>>> =
+        series.as_ref().map(|s| s.iter().map(Option::as_ref).collect());
+    let kept = bicraft_render::keep_points(&cats, series_refs.as_deref(), width, |r, j| {
+        ys.get(r.checked_mul(width)?.checked_add(j)?).copied().flatten()
+    })?;
+    let mut m = Map::new();
+    m.insert("kept".into(), json!(kept.kept));
+    m.insert("sampled".into(), json!(kept.categories));
+    if let Some(s) = &series {
+        let first: Vec<Value> = kept
+            .series_rows
+            .iter()
+            .filter_map(|r| s.get(*r).cloned().flatten())
+            .take(crate::visual_rows::MAX_WINDOW)
+            .collect();
+        m.insert("series".into(), Value::Array(first));
+    }
+    Some((kept.rows, Value::Object(m)))
 }
 
 /// The order of a visual's rows, as (field index, descending): its saved sort, else (a Gantt) its
@@ -7458,6 +7977,14 @@ mod filters_tests;
 #[cfg(test)]
 #[path = "preview_grid_tests.rs"]
 mod grid_tests;
+
+#[cfg(test)]
+#[path = "preview_sort_tests.rs"]
+mod sort_tests;
+
+#[cfg(test)]
+#[path = "preview_language_tests.rs"]
+mod language_tests;
 
 #[cfg(test)]
 #[path = "preview_show_tests.rs"]

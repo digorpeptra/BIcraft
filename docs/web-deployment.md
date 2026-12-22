@@ -293,7 +293,10 @@ Stage 1, lot 2 (2026-10-26, branch `feat/mcphttp`):
   engine holds during the call (`Session::set_cancel`); the evaluator checks it in its work
   counter next to the deadline and fails with `cancelled by the client`. Nothing more is written
   for a cancelled request. Limits: a client that half-closes its sending side after the request
-  is treated as gone; only DAX evaluation stops early (render, save and open run to completion).
+  is treated as gone; only DAX evaluation and Power Query previews (`query.preview`,
+  `query.profile`) stop early (render, save and open run to completion). BIcraft's own clients
+  close a preview's connection when a newer one replaces it (G221, since 2026-12-22): the desktop
+  app gives such a command a connection of its own, the browser app aborts its `fetch`.
 - **`bicraft-cli serve --root DIR [--listen 127.0.0.1:7878] [--allow-network] [--allow-origin O]...
   [--max-body-bytes N] [--queue N] [auth flags]`**: binds loopback (127.0.0.1:7878 by default);
   a non-loopback `--listen` needs an authentication mode and `--public-url` or `--allow-host`
@@ -672,6 +675,7 @@ unchanged).
 | `--no-viewer` | viewer on | no live viewer at `/w/<id>/view/` (`docs/kubernetes.md`, "Viewer"; added with `feat/viewer`) |
 | `--viewer-copies N` | 1 | read-only copies of saved files kept for readers (one per file) |
 | `--max-viewers N` | 256 | private browser views kept per workspace |
+| `--font-dir DIR` | none | repeatable: fonts for the characters the browser app lacks (Chinese, Japanese…), before those of `BICRAFT_FONT_DIRS` and the system's ([webui.md](webui.md#characters-the-bundled-faces-lack-2026-12-22-g43)); read-only, only parsed as fonts |
 | `--max-concurrent-reads N` | 4 | read-only calls and viewer reads running at once on one workspace (1: one at a time; added with `feat/concurrency`) |
 | `--max-connections N` | 128 | open connections at most; beyond, the accept thread answers 503 `busy` (added with `feat/serve-load`) |
 | `--max-connections-per-address N` | 32 | open connections per client address (an IPv6 client by its /64). Behind an ingress or the controller's gateway every request comes from the proxy, so this caps the whole server there; raising it trades 503s for waiting ([Load tests](#load-tests); added with `feat/serve-load`) |
@@ -1192,7 +1196,7 @@ for each item (the server is Linux-first).
   with that client certificate, named by a trusted proxy in `X-Client-Cert-S256`;
   `--require-bound-tokens` refuses unbound OIDC tokens ([auth.md](auth.md), "Certificate-bound
   tokens"). **TLS served by the server itself** (2026-12-12, `feat/serve-tls`): `--tls-cert`,
-  `--tls-key` (TLS 1.2 and 1.3, rustls with ring) and `--tls-client-ca` (optional client
+  `--tls-key` (TLS 1.2 and 1.3, rustls with aws-lc-rs) and `--tls-client-ca` (optional client
   certificates, verified; their thumbprint feeds the bound-token check, the header is then
   ignored), the HTTP handlers over one connection type for TCP and TLS (`bicraft_http::Conn`).
   **Helm values** (2026-12-12, `chore/helm-tls-values`): `tls.*`, `auth.trustedProxy.certHeader`

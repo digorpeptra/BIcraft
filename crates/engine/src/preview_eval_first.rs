@@ -304,6 +304,7 @@ pub(in crate::preview) fn first_rows(
         rows: made.kept,
         ignored,
         total,
+        reduced: None,
     }))
 }
 
@@ -781,7 +782,8 @@ impl Level {
 
     /// The key of the blank row's combination (every code 0): its rank key, and its key of codes.
     fn blank_keys(&self) -> (u128, u128) {
-        let rank = self.ranked.iter().fold(0u128, |k, (rank, _, _)| {
+        let rank = self.ranked.iter().fold(0u128, |k, (ranks, _)| {
+            let rank = &ranks.0;
             let card = rank.len().max(1) as u128;
             k.saturating_mul(card)
                 .saturating_add(u128::from(rank.first().copied().unwrap_or(0)))
@@ -795,8 +797,8 @@ impl Level {
     fn each_row<F: FnMut(u128, u128, u64)>(&self, within: Option<u128>, f: &mut F) {
         // a rank key over the earlier columns: the key divided by the ranks of the others
         let own = self.prefix.map_or(0, |(_, len)| len);
-        let div = self.ranked.iter().skip(own).fold(1u128, |d, (rank, _, _)| {
-            d.saturating_mul(rank.len().max(1) as u128)
+        let div = self.ranked.iter().skip(own).fold(1u128, |d, (ranks, _)| {
+            d.saturating_mul(ranks.0.len().max(1) as u128)
         });
         let keep = |r: u128| within.is_none_or(|w| r / div == w);
         let block = GROUP_BLOCK.min(self.rows);
@@ -884,7 +886,8 @@ impl Level {
     /// Writes the codes of combination key `key` into `codes` (by grouping column).
     fn put_codes(&self, key: u128, codes: &mut [u32]) {
         let mut rest = key;
-        for ((g, (rank, by_rank, _)), card) in self.cols.iter().zip(&self.ranked).zip(&self.cards).rev() {
+        for ((g, (ranks, _)), card) in self.cols.iter().zip(&self.ranked).zip(&self.cards).rev() {
+            let (rank, by_rank) = &**ranks;
             let code = if self.strict {
                 let card = rank.len().max(1) as u128;
                 let r = usize::try_from(rest % card).unwrap_or(0);

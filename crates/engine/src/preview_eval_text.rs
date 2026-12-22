@@ -17,7 +17,7 @@
 //!   at the start position);
 //! - `FORMAT` covers the named formats and the custom number and date/time format strings in the
 //!   model's culture or the culture argument (`bicraft_locale::vb`, checked against the engine
-//!   in 59 cultures); a culture whose language bicraft has no data for is refused, not guessed;
+//!   in 59 of its 64 cultures); a culture whose language bicraft has no data for is refused, not guessed;
 //! - `VALUE` reads numbers with the model culture's separators and currency symbol.
 
 use bicraft_dax::ast::Expr;

@@ -286,7 +286,9 @@ auth:
   # BICRAFT_AUTH_GRANTS: editor grants SUBJECT=WORKSPACES, e.g. "token:ci=main", "group:bi-team=*".
   grants: []
   # BICRAFT_AUTH_READER_GRANTS: reader grants, same form (read-only commands, file downloads and
-  # listings; docs/auth.md "Roles"). An identity matching both kinds is an editor.
+  # listings; docs/auth.md "Roles"). An identity matching both kinds is an editor. A reader grant may
+  # name the model roles its readers see the data through, a space written %20:
+  # "group:west=sales:West,North%20West" (docs/auth.md "Model roles").
   readerGrants: []
   # BICRAFT_AUTH_OWNER_GRANTS: owner grants, same form: editors who may also end every browser
   # login of the workspace (docs/auth.md "Roles").

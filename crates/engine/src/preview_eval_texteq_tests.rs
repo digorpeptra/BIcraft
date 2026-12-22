@@ -836,7 +836,7 @@ fn a_list_keeps_the_texts_stored_as_one_with_a_listed_one() {
                 right: Val::Text(listed[0].clone()),
             };
             let holds = |c: &Cond| {
-                CCond::compile(c, &|_| Some(0), &|_| Some(keys))
+                CCond::compile(c, &|_| Some(0), &|_| Some(keys), Default::default())
                     .unwrap()
                     .holds(&[V::Text(value.clone())])
             };
@@ -850,4 +850,118 @@ fn a_list_keeps_the_texts_stored_as_one_with_a_listed_one() {
         }
     }
     assert!(kept > 1000, "{kept}");
+}
+
+/// A list that filters a measure compares its texts by `=`, as DAX does with a computed value: a
+/// measure holding `ωmega` is kept by a listed `Ωmega`, one holding `strasse` by `straße`.
+#[test]
+fn a_list_filters_a_measure_by_equality() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Measured"}));
+    let m = "#table(type table [Word = text, N = Int64.Type], \
+             {{\"ωmega\", 1}, {\"strasse\", 2}, {\"apple\", 4}})";
+    run(&mut s, "table.import", json!({"name": "W", "m": m}));
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "W", "name": "Said", "expression": "MAXX(W, W[Word])"}),
+    );
+    let said = json!({"Measure": {"Expression": {"SourceRef": {"Source": "w"}}, "Property": "Said"}});
+    for (listed, want) in [("Ωmega", "ωmega"), ("straße", "strasse"), ("APPLE", "apple")] {
+        let cond = json!({"In": {"Expressions": [said], "Values": [[literal(listed)], [literal("none")]]}});
+        let got: Vec<Value> = visual_words(&mut s, "Sum(W[N])", &card(cond))
+            .into_iter()
+            .map(|(w, _)| w)
+            .collect();
+        assert_eq!(got, [json!(want)], "listed {listed}");
+    }
+}
+
+/// Expressions built one after the other at one address (G252): each reads its own column, and is
+/// compared by its own rule, whatever the one before it was.
+#[test]
+fn an_expression_at_the_address_of_a_former_one_is_read_for_itself() {
+    let mut s = Session::new();
+    s.execute("model.new", &json!({"name": "Places"})).unwrap();
+    for (name, m) in [
+        (
+            "W",
+            r#"#table(type table [Word = nullable text, Other = nullable text, Day = nullable date],
+                {{"ωmega", "Ωmega", #date(2024, 3, 5)}})"#,
+        ),
+        (
+            "Days",
+            "#table(type table [Date = nullable date, Year = Int64.Type], {{#date(2024, 3, 5), 2024}})",
+        ),
+    ] {
+        s.execute("table.import", &json!({"name": name, "m": m})).unwrap();
+    }
+    s.execute("relationship.add", &json!({"from": "W[Day]", "to": "Days[Date]"}))
+        .unwrap();
+    let model = s.model.as_mut().unwrap();
+    let relationship = Some(model.relationships[0].name.clone());
+    model
+        .table_mut("W")
+        .and_then(|t| t.column_mut("Day"))
+        .unwrap()
+        .set_variations(&[bicraft_model::Variation {
+            name: "Variation".into(),
+            relationship,
+            is_default: true,
+            ..Default::default()
+        }]);
+    let limits = super::super::PreviewLimits {
+        rows_per_visual: 10,
+        top_rows: false,
+        offset: 0,
+        reduce: false,
+        table_rows: 1_000,
+        fallback_rows: 1_000,
+        budget: std::time::Duration::from_secs(3600),
+        now: 0.0,
+        utc_offset: 0.0,
+    };
+    let mut st = s.preview.acquire(&s);
+    let mut ctx = super::super::Ctx {
+        s: &s,
+        st: &mut st,
+        model: s.model.as_ref().unwrap(),
+        limits: &limits,
+    };
+    let mut eng = super::Engine::new(&mut ctx);
+    let row = |eng: &super::Engine, t: &str| super::RowB::Row {
+        table: eng.table_id(t).unwrap(),
+        row: 0,
+    };
+    let (w, d) = (row(&eng, "W"), row(&eng, "Days"));
+    let parse = |t: &str| bicraft_dax::parse_expression(t).0.unwrap();
+    // both sides of a comparison, replaced in place
+    let mut e = parse("1 = 1");
+    let (true_, false_) = (V::Bool(true), V::Bool(false));
+    for (lhs, rhs, in_days, want) in [
+        ("W[Day]", "DATE(2024, 3, 5)", false, &true_),
+        ("W[Day].[Year]", "2024", false, &true_),
+        ("W[Day]", "2024", false, &false_),
+        // a constant is matched as the column stores its texts, a row's value by `=`
+        ("W[Word]", "\"Ωmega\"", false, &false_),
+        ("W[Word]", "W[Other]", false, &true_),
+        ("[Word]", "\"Ωmega\"", false, &false_),
+        ("[Other]", "\"Ωmega\"", false, &true_),
+        ("[Year]", "2024", true, &true_),
+    ] {
+        let bicraft_dax::ast::Expr::Binary { lhs: l, rhs: r, .. } = &mut e else {
+            panic!("{e:?}");
+        };
+        (**l, **r) = (parse(lhs), parse(rhs));
+        let (fc, vars) = (super::FCtx::default(), super::Env::new());
+        let scope = super::Scope {
+            fc: &fc,
+            rc: std::slice::from_ref(if in_days { &d } else { &w }),
+            env: &vars,
+            depth: 0,
+            mdepth: 0,
+        };
+        let got = eng.scalar(&e, &scope).ok();
+        assert_eq!(format!("{got:?}"), format!("{:?}", Some(want)), "{lhs} = {rhs}");
+    }
 }

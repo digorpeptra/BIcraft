@@ -17,6 +17,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use bicraft_locale::collation::TextOrder;
 use bicraft_report::query::{self, Sparkline, sparkline};
 use bicraft_report::{FieldBinding, FieldRef, Visual};
 use serde_json::{Map, Value, json};
@@ -201,6 +202,7 @@ fn points_for(
     groups: &[usize],
     eval: &mut dyn FnMut(&Visual) -> Value,
     sort_by: &dyn Fn(&FieldRef) -> Option<FieldRef>,
+    lang: TextOrder,
 ) -> Result<(HashMap<String, Vec<Value>>, bool), String> {
     let n_x = spark
         .groupings
@@ -215,7 +217,7 @@ fn points_for(
         return Err("the X axis is one of the visual's own rows: each row would have one point".into());
     }
     let (sv, layout) = series_visual(base, spark, groups, sort_by);
-    points_by_group(&eval(&sv), &layout)
+    points_by_group(&eval(&sv), &layout, lang)
 }
 
 /// The sparkline cell of `row` (its group's cells at `groups`).
@@ -263,8 +265,9 @@ fn key_of<'a>(cells: impl Iterator<Item = &'a Value>) -> String {
     Value::Array(cells.cloned().collect()).to_string()
 }
 
-/// Order of X values: numbers by value, text (ISO dates sort as dates) as text, blanks first.
-fn cmp_x(a: &Value, b: &Value) -> Ordering {
+/// Order of X values: numbers by value, text (ISO dates sort as dates) as text (in the order of
+/// the model's language when it names one), blanks first.
+fn cmp_x(lang: TextOrder, a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Null, Value::Null) => Ordering::Equal,
         (Value::Null, _) => Ordering::Less,
@@ -276,6 +279,7 @@ fn cmp_x(a: &Value, b: &Value) -> Ordering {
             .unwrap_or(Ordering::Equal),
         (Value::Number(_), _) => Ordering::Less,
         (_, Value::Number(_)) => Ordering::Greater,
+        (Value::String(x), Value::String(y)) if !lang.is_default() => lang.compare(x, y),
         _ => a.to_string().cmp(&b.to_string()),
     }
 }
@@ -283,7 +287,11 @@ fn cmp_x(a: &Value, b: &Value) -> Ordering {
 /// The points of each group of the flat table `d` (its cells where `layout` says), keyed by
 /// [`key_of`] the group cells, in the order of their X's sort keys; `Err` when it could not be
 /// evaluated.
-fn points_by_group(d: &Value, layout: &Layout) -> Result<(HashMap<String, Vec<Value>>, bool), String> {
+fn points_by_group(
+    d: &Value,
+    layout: &Layout,
+    lang: TextOrder,
+) -> Result<(HashMap<String, Vec<Value>>, bool), String> {
     let Layout { n_groups, n_x, .. } = *layout;
     if d.get("status").and_then(Value::as_str) != Some("ok") {
         let why = d
@@ -319,7 +327,7 @@ fn points_by_group(d: &Value, layout: &Layout) -> Result<(HashMap<String, Vec<Va
     let order = |a: &Vec<Value>, b: &Vec<Value>| {
         a.iter()
             .zip(b)
-            .map(|(p, q)| cmp_x(p, q))
+            .map(|(p, q)| cmp_x(lang, p, q))
             .find(|o| o.is_ne())
             .unwrap_or(Ordering::Equal)
     };
@@ -372,12 +380,13 @@ fn sampled(n: usize) -> Option<Vec<usize>> {
 
 /// Inserts the sparklines' columns into the base visual's data `d`. `eval` evaluates a flat
 /// table visual (the same filters as the visual); `sort_by` gives a column's model sort-by
-/// column, if it has one.
+/// column, if it has one; `lang` orders the X axis's texts.
 pub(super) fn apply(
     sp: &Split,
     d: &mut Value,
     eval: &mut dyn FnMut(&Visual) -> Value,
     sort_by: &dyn Fn(&FieldRef) -> Option<FieldRef>,
+    lang: TextOrder,
 ) {
     let Some(o) = d.as_object_mut() else { return };
     if o.get("status").and_then(Value::as_str) != Some("ok") {
@@ -392,7 +401,7 @@ pub(super) fn apply(
     let row_fields = matrix::group_fields(&sp.base, &is_group, "Rows");
     let col_fields = matrix::group_fields(&sp.base, &is_group, "Columns");
     for s in order {
-        let result = points_for(&sp.base, &s.spark, &groups, eval, sort_by);
+        let result = points_for(&sp.base, &s.spark, &groups, eval, sort_by, lang);
         let at = s.at;
         let (pts, mut cut) = match &result {
             Ok((p, c)) => (Some(p), *c),
@@ -409,7 +418,7 @@ pub(super) fn apply(
         // the total row: the points in the total's filter context (Desktop 2.159.1231.0 draws
         // a sparkline there), a blank when they cannot be evaluated
         if let Some(t) = o.get_mut("totals").and_then(Value::as_array_mut) {
-            let cell = match points_for(&sp.base, &s.spark, &[], eval, sort_by) {
+            let cell = match points_for(&sp.base, &s.spark, &[], eval, sort_by, lang) {
                 Ok((p, c)) => {
                     cut |= c;
                     cell_of(&[], &[], &p)
@@ -434,7 +443,7 @@ pub(super) fn apply(
                     .chain(col_fields.iter().take(depth("columns")))
                     .copied()
                     .collect();
-                let level_pts = match points_for(&sp.base, &s.spark, &kept, eval, sort_by) {
+                let level_pts = match points_for(&sp.base, &s.spark, &kept, eval, sort_by, lang) {
                     Ok((p, c)) => {
                         cut |= c;
                         Some(p)

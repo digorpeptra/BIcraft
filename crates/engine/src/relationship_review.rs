@@ -156,7 +156,7 @@ fn active_problem(before: &SemanticModel, next: &SemanticModel, new: &Relationsh
 /// Whether column `table[column]` holds unique, non-blank values, read from the session's data.
 fn unique(s: &Session, table: &str, column: &str) -> Result<Option<Result<(), String>>, String> {
     let keys = crate::datasrc::member_keys(s.model.as_ref());
-    Ok(crate::preview::column_values(s, table, column, MAX_CHECK_ROWS)?.map(|v| check_unique(&v, &keys)))
+    crate::preview::check_column(s, table, column, MAX_CHECK_ROWS, |v| check_unique(v, &keys))
 }
 
 /// Inputs of a review.

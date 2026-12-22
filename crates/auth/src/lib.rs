@@ -36,6 +36,7 @@ pub mod jwk;
 pub mod jwt;
 pub mod oidc;
 pub mod proxy;
+pub mod scope;
 pub mod signin;
 pub mod signin_store;
 pub mod tokens;
@@ -54,6 +55,7 @@ pub use introspect::IntrospectionConfig;
 pub use jwk::Alg;
 pub use oidc::{Issuer, IssuerConfig};
 pub use proxy::{Cidr, ProxyConfig};
+pub use scope::GatewayScope;
 pub use tokens::TokenEntry;
 
 /// Where an identity comes from.
@@ -74,6 +76,9 @@ pub struct Identity {
     pub groups: Vec<String>,
     pub roles: Vec<String>,
     pub scopes: Vec<String>,
+    /// What BIcraft's gateway says of a reader ([`scope`]); it holds for the request that carried
+    /// it, so it is not kept between runs ([`Identity::to_json`]).
+    pub scope: Option<GatewayScope>,
 }
 
 impl Identity {
@@ -87,10 +92,13 @@ impl Identity {
     }
 
     /// The name `USERPRINCIPALNAME()` and `USERNAME()` return for this identity under model
-    /// roles: its email when it has one, else its subject (the OIDC `sub`, the proxy's user header,
-    /// the API token's name).
+    /// roles: the one its gateway computed with those roles; else its email when it has one, else
+    /// its subject (the OIDC `sub`, the proxy's user header, the API token's name).
     pub fn user_name(&self) -> &str {
-        self.email.as_deref().unwrap_or(&self.subject)
+        match &self.scope {
+            Some(s) if !s.roles.is_empty() => &s.user,
+            _ => self.email.as_deref().unwrap_or(&self.subject),
+        }
     }
 
     /// The identity as JSON, to keep it between runs (the viewer's persisted logins).
@@ -142,6 +150,7 @@ impl Identity {
             groups: list("groups")?,
             roles: list("roles")?,
             scopes: list("scopes")?,
+            scope: None,
         })
     }
 }
@@ -312,7 +321,7 @@ pub fn load_tokens_file(path: &Path) -> Result<Vec<TokenEntry>, String> {
 
 /// The SHA-256 of the tokens files' paths and contents (each read capped like [`read_json`]).
 fn tokens_fingerprint(files: &[PathBuf]) -> Result<[u8; 32], String> {
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     for f in files {
         let meta = std::fs::metadata(f).map_err(|e| format!("{}: {e}", f.display()))?;
         if meta.len() > 4 * 1024 * 1024 {
@@ -896,6 +905,15 @@ impl Authenticator {
             }
             return proxy_identity(p, user, &header);
         }
+        if self
+            .proxy
+            .as_ref()
+            .and_then(|p| p.scope_header.as_deref())
+            .and_then(&header)
+            .is_some()
+        {
+            return Err(Denial::InvalidRequest("gateway scope without its identity"));
+        }
         let binding = binding::Binding {
             presented: match cert {
                 binding::ClientCert::Proxy => self.presented_certificate(peer, &header)?,
@@ -923,6 +941,7 @@ impl Authenticator {
                     groups: e.groups.clone(),
                     roles: e.roles.clone(),
                     scopes: Vec::new(),
+                    scope: None,
                 });
             }
         }
@@ -1003,15 +1022,61 @@ impl Authenticator {
         binding::header_thumbprint(value).map_err(Denial::InvalidRequest)
     }
 
-    /// The access `id` has on `workspace` (`None`: closed; answer as if it did not exist).
-    pub fn access(&self, id: &Identity, workspace: &str) -> Option<Access> {
-        self.acl.access(id, workspace)
+    /// The grants.
+    pub fn acl(&self) -> &Acl {
+        &self.acl
     }
 
-    /// The model roles a reader `id` reads `workspace` through ([`Acl::model_roles`]; empty:
-    /// none).
+    /// Whether this server applies the scopes of BIcraft's gateway ([`ProxyConfig::scope_header`]).
+    pub fn takes_gateway_scope(&self) -> bool {
+        self.proxy.as_ref().is_some_and(|p| p.scope_header.is_some())
+    }
+
+    /// The access `id` has on `workspace` (`None`: closed; answer as if it did not exist).
+    ///
+    /// Behind BIcraft's gateway ([`Authenticator::takes_gateway_scope`]) a scope naming model roles
+    /// is itself the reader's grant: the gateway puts such a reader in no access group, so a server
+    /// that does not read the scope opens nothing. Closed as well, never open without roles: a
+    /// reader without a scope, a scope for another workspace, one given to an editor or an owner,
+    /// and one beside grants of this server's own that name roles.
+    pub fn access(&self, id: &Identity, workspace: &str) -> Option<Access> {
+        let granted = self.acl.access(id, workspace);
+        if id.source != Source::Proxy || !self.takes_gateway_scope() {
+            return granted;
+        }
+        let edits = granted.is_some_and(|a| a > Access::Reader);
+        match &id.scope {
+            None => granted.filter(|_| edits),
+            Some(s)
+                if edits || s.workspace != workspace || !self.acl.model_roles(id, workspace).is_empty() =>
+            {
+                None
+            }
+            Some(s) if s.roles.is_empty() => granted,
+            Some(_) => Some(Access::Reader),
+        }
+    }
+
+    /// The model roles a reader `id` reads `workspace` through (its gateway's scope, else
+    /// [`Acl::model_roles`]; empty: none).
     pub fn model_roles(&self, id: &Identity, workspace: &str) -> Vec<String> {
-        self.acl.model_roles(id, workspace)
+        match &id.scope {
+            Some(s) => s.roles.clone(),
+            None => self.acl.model_roles(id, workspace),
+        }
+    }
+
+    /// The text `CUSTOMDATA()` returns for a reader `id` of `workspace` (its gateway's scope, else
+    /// [`Acl::custom_data`]).
+    pub fn custom_data(
+        &self,
+        id: &Identity,
+        workspace: &str,
+    ) -> Result<Option<String>, acl::CustomDataConflict> {
+        match &id.scope {
+            Some(s) => Ok(s.custom_data.clone()),
+            None => self.acl.custom_data(id, workspace),
+        }
     }
 
     /// The protected resource metadata (RFC 9728) of `resource`. `None` without an OIDC issuer
@@ -1162,6 +1227,10 @@ fn proxy_identity<'h>(
                 .collect()
         })
         .unwrap_or_default();
+    let scope = match p.scope_header.as_deref().and_then(header) {
+        None => None,
+        Some(v) => Some(GatewayScope::decode(v).ok_or(Denial::InvalidRequest("malformed gateway scope"))?),
+    };
     Ok(Identity {
         source: Source::Proxy,
         subject,
@@ -1169,6 +1238,7 @@ fn proxy_identity<'h>(
         groups,
         roles: Vec::new(),
         scopes: Vec::new(),
+        scope,
     })
 }
 

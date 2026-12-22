@@ -469,6 +469,20 @@ pub fn click_target(items: &[Item], sel: &[String], name: &str) -> String {
     .unwrap_or_else(|| name.to_string())
 }
 
+/// The pickable visuals inside group `group`, at any depth, in the page's order.
+pub fn members(items: &[Item], group: &str) -> Vec<String> {
+    items
+        .iter()
+        .filter(|i| i.pickable && !i.name.eq_ignore_ascii_case(group))
+        .filter(|i| {
+            chain(items, &i.name)
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case(group))
+        })
+        .map(|i| i.name.clone())
+        .collect()
+}
+
 /// Whether visual `name` is selected, itself or through one of its groups.
 fn covered(items: &[Item], sel: &[String], name: &str) -> bool {
     chain(items, name).iter().any(|x| sel.contains(x))
@@ -1672,10 +1686,12 @@ pub fn copied(app: &mut App, v: &Value) {
             let n = v.get("count").and_then(Value::as_u64).unwrap_or(0);
             app.canvas.clip = Some(clip.clone());
             app.canvas.os_copy = Some(text);
-            app.status = match l {
-                Lang::En => format!("Copied {n} visual(s)"),
-                Lang::Fr => format!("{n} visuel(s) copié(s)"),
-            };
+            app.status = crate::trn!(
+                l,
+                n,
+                ["Copied {n} visual", "Copied {n} visuals"],
+                ["{n} visuel copié", "{n} visuels copiés"]
+            );
         }
         _ => {
             app.status = l
@@ -1852,15 +1868,21 @@ pub fn pasted(app: &mut App, v: &Value) {
     let n = names.len();
     select(app, page, &names);
     let warnings = v.get("warnings").and_then(Value::as_array).map_or(0, Vec::len);
-    app.status = match (app.lang, warnings) {
-        (Lang::En, 0) => format!("Pasted {n} visual(s)"),
-        (Lang::Fr, 0) => format!("{n} visuel(s) collé(s)"),
-        (Lang::En, w) => format!(
-            "Pasted {n} visual(s), {w} warning(s): fields this model lacks are kept as broken references"
-        ),
-        (Lang::Fr, w) => format!(
-            "{n} visuel(s) collé(s), {w} avertissement(s) : les champs absents du modèle sont gardés comme références rompues"
-        ),
+    app.status = if warnings == 0 {
+        crate::trn!(
+            app.lang,
+            n,
+            ["Pasted {n} visual", "Pasted {n} visuals"],
+            ["{n} visuel collé", "{n} visuels collés"]
+        )
+    } else {
+        crate::tr!(
+            app.lang,
+            "Pasted {n} visual(s), {w} warning(s): fields this model lacks are kept as broken references",
+            "{n} visuel(s) collé(s), {w} avertissement(s) : les champs absents du modèle sont gardés comme références rompues",
+            n,
+            w = warnings
+        )
     };
 }
 

@@ -118,10 +118,11 @@ pub fn field_label(name: &str) -> String {
 /// palette. An unknown id is an error in the window.
 pub fn open(app: &mut App, cmd_id: &str, prefill: Value) {
     let Some(spec) = registry::find(cmd_id) else {
-        app.error = Some(format!(
-            "{} `{}`",
-            app.lang.t("Unknown command", "Commande inconnue"),
-            crate::app::clip(cmd_id, 80)
+        app.error = Some(crate::tr!(
+            app.lang,
+            "Unknown command `{cmd_id}`",
+            "Commande inconnue `{cmd_id}`",
+            cmd_id = crate::app::clip(cmd_id, 80)
         ));
         return;
     };
@@ -275,10 +276,11 @@ pub fn value(i: &Input, lang: Lang) -> Result<Option<Value>, String> {
             if values.contains(&t) {
                 json!(t)
             } else {
-                return Err(format!(
-                    "{} {}",
-                    lang.t("one of", "une valeur parmi"),
-                    values.join(", ")
+                return Err(crate::tr!(
+                    lang,
+                    "one of {values}",
+                    "une valeur parmi {values}",
+                    values = values.join(", ")
                 ));
             }
         }
@@ -309,8 +311,14 @@ pub fn value(i: &Input, lang: Lang) -> Result<Option<Value>, String> {
         }
         Kind::Paths => {
             if t.starts_with('[') || t.starts_with('{') {
-                serde_json::from_str::<Value>(t)
-                    .map_err(|e| format!("{}: {e}", lang.t("not valid JSON", "JSON non valide")))?
+                serde_json::from_str::<Value>(t).map_err(|e| {
+                    crate::tr!(
+                        lang,
+                        "not valid JSON: {error}",
+                        "JSON non valide : {error}",
+                        error = e
+                    )
+                })?
             } else {
                 let lines: Vec<&str> = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
                 match lines.as_slice() {
@@ -322,7 +330,12 @@ pub fn value(i: &Input, lang: Lang) -> Result<Option<Value>, String> {
         Kind::Json => match serde_json::from_str::<Value>(t) {
             Ok(v) => v,
             Err(e) if t.starts_with('{') || t.starts_with('[') => {
-                return Err(format!("{}: {e}", lang.t("not valid JSON", "JSON non valide")));
+                return Err(crate::tr!(
+                    lang,
+                    "not valid JSON: {error}",
+                    "JSON non valide : {error}",
+                    error = e
+                ));
             }
             // a bare word: the shapes that take a name or a keyword
             Err(_) => json!(t),
@@ -791,7 +804,7 @@ fn unavailable(ui: &mut egui::Ui, why: &str, t: &Tokens, l: Lang) {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), egui::Sense::hover());
                 crate::icons::paint(ui.painter(), r, crate::icons::Icon::Warning, t.err, false);
                 ui.label(
-                    RichText::new(format!("{} {why}", l.t("Unavailable:", "Indisponible :")))
+                    RichText::new(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why))
                         .color(t.err_text),
                 );
             });
@@ -833,10 +846,11 @@ fn result(ui: &mut egui::Ui, form: &mut Form, t: &Tokens, l: Lang) {
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new(format!(
-                            "✕ {} {}",
-                            l.t("Error:", "Erreur :"),
-                            crate::app::clip(e, 2000)
+                        RichText::new(crate::tr!(
+                            l,
+                            "✕ Error: {error}",
+                            "✕ Erreur : {error}",
+                            error = crate::app::clip(e, 2000)
                         ))
                         .color(t.err_text),
                     );
@@ -1007,7 +1021,7 @@ fn widget(
         }
         Kind::Enum(values) => {
             let default = match default_of(f) {
-                Some(Value::String(d)) => format!("{} {d}", l.t("(default)", "(par défaut)")),
+                Some(Value::String(d)) => crate::tr!(l, "(default) {d}", "(par défaut) {d}", d),
                 _ => l.t("(default)", "(par défaut)").to_string(),
             };
             let shown = if input.text.is_empty() {

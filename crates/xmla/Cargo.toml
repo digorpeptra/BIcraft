@@ -21,9 +21,9 @@ bicraft-env.workspace = true
 base64 = "0.22"
 # The SOAP answers, read-only, no DTD (as crates/azstorage and crates/webdata read XML).
 roxmltree = "0.21"
-# The same blocking HTTP(S) client as crates/kusto and crates/clickhouse (rustls with ring,
+# The same blocking HTTP(S) client as crates/kusto and crates/clickhouse (rustls with aws-lc-rs,
 # webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 bicraft-xmla = { path = ".", features = ["fake-server"] }

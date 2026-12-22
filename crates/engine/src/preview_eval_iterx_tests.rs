@@ -244,6 +244,27 @@ const BODIES: &[&str] = &[
     "DIVIDE(F[Qty], RELATED(D[Poids]))",
 ];
 
+/// Sums and differences of exact products: all Currency, all whole numbers, then of both types
+/// (a row with a blank amount is a whole number) and near misses of the path.
+const SUMS: &[&str] = &[
+    "F[Amt] - F[Qty] * RELATED(D[Prix])",
+    "F[Qty] * (RELATED(D[Prix]) - F[Amt])",
+    "-(F[Amt] - RELATED(D[Prix])) + F[Amt] * 2",
+    "F[Qty] * 3 - F[Amt] * 0 * F[Qty] + F[Amt]",
+    "F[Qty] * RELATED(D[Poids]) - F[Qty] * RELATED(G[Taux])",
+    "F[Qty] - 2",
+    "2 * (F[Qty] - RELATED(D[Poids])) - (F[Qty] - 1) * (RELATED(G[Taux]) + 3)",
+    "RELATED(D[Poids]) + RELATED(G[Taux]) + F[Qty] - F[Qty]",
+    "0 * F[Qty] + 0 * RELATED(D[Poids])",
+    "F[Amt] - F[Qty]",
+    "F[Amt] - 1",
+    "F[Amt] * RELATED(D[Poids]) + F[Qty] * RELATED(G[Taux]) - 4",
+    "F[Amt] - F[Qty] * 0.5",
+    "F[Real] - F[Qty]",
+    "F[Amt] - F[Amt] * RELATED(D[Prix])",
+    "F[Amt] - F[Qty] / 2",
+];
+
 const ITERS: &[&str] = &["SUMX", "AVERAGEX", "MINX", "MAXX", "COUNTX"];
 
 const FILTERS: &[&str] = &[
@@ -288,7 +309,11 @@ fn random_query(r: &mut Rng) -> String {
     let items = 1 + r.below(2);
     for i in 0..items {
         let f = r.pick(ITERS);
-        let body = r.pick(BODIES);
+        let body = if r.below(2) == 0 {
+            r.pick(BODIES)
+        } else {
+            r.pick(SUMS)
+        };
         let src = if r.below(4) == 0 {
             format!("FILTER(F, F[Qty] >= {})", r.below(6))
         } else {
@@ -400,6 +425,106 @@ fn grouped_iterators_match_the_reference_evaluator() {
     );
 }
 
+/// The same iterators evaluated one cell at a time, as a visual on the canvas and `CALCULATE` do:
+/// under the row context's filters, sets of values, `FILTER` arguments, `ALL`, another
+/// relationship; divided, which a Currency and a double do not do alike.
+#[test]
+fn sums_of_products_match_the_reference_in_any_filter_context() {
+    let seed = bicraft_env::var("BICRAFT_FUZZ_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0x9u64);
+    let cases: u64 = bicraft_env::var("BICRAFT_FUZZ_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(160);
+    const MODIFIERS: &[&str] = &[
+        "D[Poids] < 4",
+        "F[Qty] IN {1, 2, 5}",
+        "D[DKey] IN {1, 2, 3, 7}",
+        "KEEPFILTERS(S[Region] = \"R1\")",
+        "ALL(D)",
+        "ALL(F)",
+        "REMOVEFILTERS(S[Region])",
+        "FILTER(ALL(F[Qty], F[SKey]), F[Qty] > F[SKey])",
+        "FILTER(F, F[Amt] > RELATED(D[Prix]))",
+        "USERELATIONSHIP(F[Alt], S[SKey])",
+        "CROSSFILTER(F[DKey], D[DKey], NONE)",
+        "CROSSFILTER(F[DKey], D[DKey], BOTH)",
+        "F[Qty] > 100",
+    ];
+    let before = iterx_hits();
+    let mut r = Rng(seed);
+    let mut s = snowflake(seed, 1_500, false);
+    for i in 0..cases {
+        if i % 40 == 39 {
+            s = snowflake(r.next(), 300 + r.below(2_000), false);
+        }
+        let f = r.pick(&["SUMX", "AVERAGEX", "SUMX", "COUNTX"]);
+        let src = r.pick(&["F", "F", "FILTER(F, F[Qty] >= 3)", "FILTER(F, F[Amt] <= 100)"]);
+        let body = if r.below(4) == 0 {
+            r.pick(BODIES)
+        } else {
+            r.pick(SUMS)
+        };
+        let mut item = format!("{f}({src}, {body})");
+        if r.below(3) == 0 {
+            // a variable's whole number is a constant of the expression
+            item = format!("VAR k = {} RETURN {f}({src}, k * ({body}))", r.below(5));
+        }
+        let mut args = vec![item];
+        for _ in 0..r.below(3) {
+            args.push(r.pick(MODIFIERS).to_string());
+        }
+        let mut item = format!("CALCULATE({})", args.join(", "));
+        if r.below(3) == 0 {
+            item = format!("({item}) / 7");
+        }
+        let g = r.pick(GROUPS);
+        let q = match r.below(3) {
+            0 => format!("EVALUATE ROW(\"x\", {item})"),
+            1 => format!("EVALUATE ADDCOLUMNS(VALUES({g}), \"x\", {item}) ORDER BY {g}"),
+            _ => format!(
+                "DEFINE MEASURE F[M] = {item} EVALUATE SUMMARIZECOLUMNS({g}, \"m\", [M]) ORDER BY {g}"
+            ),
+        };
+        check(&mut s, &q);
+    }
+    assert!(iterx_hits().2 > before.2, "the cells' path taken");
+}
+
+/// The sums kept from one query answer the next ones: never those of other terms, of other rows
+/// of the table or of another grouping.
+#[test]
+fn kept_sums_of_products_are_those_of_the_same_terms_and_rows() {
+    let mut s = snowflake(13, 2_000, false);
+    let mut queries = Vec::new();
+    for g in ["D[DKey]", "S[Region]", "G[GName]"] {
+        for body in [
+            "F[Amt] - F[Qty] * RELATED(D[Prix])",
+            "F[Amt] + F[Qty] * RELATED(D[Prix])",
+            "F[Amt] - 2 * F[Qty] * RELATED(D[Prix])",
+            "F[Amt] - F[Qty] * RELATED(D[Prix]) * RELATED(D[Poids])",
+        ] {
+            for src in ["F", "FILTER(F, F[Qty] >= 2)", "FILTER(F, F[Qty] >= 5)"] {
+                queries.push(format!(
+                    "EVALUATE SUMMARIZECOLUMNS({g}, \"x\", SUMX({src}, {body})) ORDER BY {g}"
+                ));
+                queries.push(format!(
+                    "EVALUATE ADDCOLUMNS(VALUES({g}), \"x\", CALCULATE(SUMX({src}, {body}), F[SKey] < 3)) ORDER BY {g}"
+                ));
+            }
+        }
+    }
+    s.execute("dax.clear_cache", &json!({})).unwrap();
+    let kept: Vec<_> = queries.iter().map(|q| evaluate(&mut s, q, true)).collect();
+    for (q, got) in queries.iter().zip(kept) {
+        let want = evaluate(&mut s, q, false);
+        assert_eq!(want.is_ok(), got.is_ok(), "{q}");
+        assert!(close(&want.unwrap(), &got.unwrap()), "{q}");
+    }
+}
+
 /// The shapes the module was written for, each checked to take its path.
 #[test]
 fn grouped_iterator_shapes_take_their_paths() {
@@ -415,6 +540,10 @@ fn grouped_iterator_shapes_take_their_paths() {
          EVALUATE SUMMARIZECOLUMNS(D[DName], \"m\", [M]) ORDER BY D[DName]",
         "EVALUATE SUMMARIZECOLUMNS(G[Taux], \"x\", SUMX(F, RELATED(D[Prix]))) ORDER BY G[Taux]",
         "EVALUATE SUMMARIZECOLUMNS(D[DName], \"x\", CALCULATE(SUMX(F, F[Qty] * RELATED(D[Prix])), F[Qty] > 3, S[Region] = \"R1\")) ORDER BY D[DName]",
+        "EVALUATE SUMMARIZECOLUMNS(D[DName], \"x\", SUMX(F, F[Amt] - F[Qty] * RELATED(D[Prix]))) ORDER BY D[DName]",
+        "EVALUATE SUMMARIZECOLUMNS(S[Region], \"x\", SUMX(F, F[Qty] * (RELATED(D[Poids]) - 1) + 3)) ORDER BY S[Region]",
+        // (a constant is in every row: the rows with a value are all the rows)
+        "EVALUATE SUMMARIZECOLUMNS(S[Region], \"x\", AVERAGEX(F, F[Qty] * RELATED(D[Poids]) - 3)) ORDER BY S[Region]",
     ];
     for q in products {
         let before = iterx_hits();
@@ -432,19 +561,40 @@ fn grouped_iterator_shapes_take_their_paths() {
         check(&mut s, q);
         assert!(iterx_hits().1 > before.1, "weighted path: {q}");
     }
+    // one cell at a time: the first scans, the others read it
+    let cells = [
+        "EVALUATE ADDCOLUMNS(VALUES(D[DName]), \"x\", CALCULATE(SUMX(F, F[Amt] - F[Qty] * RELATED(D[Prix])))) ORDER BY D[DName]",
+        "EVALUATE ROW(\"x\", CALCULATE(SUMX(FILTER(F, F[Qty] > 3), F[Amt] - F[Qty] * RELATED(D[Prix])), S[Region] = \"R1\"))",
+        "EVALUATE ROW(\"x\", SUMX(F, F[Amt] - F[Qty] * RELATED(D[Prix])))",
+        "EVALUATE ADDCOLUMNS(VALUES(S[Region]), \"x\", CALCULATE(SUMX(F, F[Amt] - F[Qty] * RELATED(D[Prix])), \
+         USERELATIONSHIP(F[Alt], S[SKey]))) ORDER BY S[Region]",
+    ];
+    for q in cells {
+        let before = iterx_hits();
+        check(&mut s, q);
+        assert!(iterx_hits().2 > before.2, "one cell's sums of products: {q}");
+    }
     // a relationship override: the cells one by one
     let q = "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(S[Region], \"x\", SUMX(F, F[Qty] * RELATED(D[Prix]))), \
              USERELATIONSHIP(F[Alt], S[SKey])) ORDER BY S[Region]";
     let before = iterx_hits();
     check(&mut s, q);
-    assert_eq!(iterx_hits(), before, "USERELATIONSHIP falls back");
-    // a CALCULATE filter on a grouping column's table: the cells one by one
+    let after = iterx_hits();
+    assert_eq!(
+        (after.0, after.1),
+        (before.0, before.1),
+        "USERELATIONSHIP falls back"
+    );
+    // a CALCULATE filter on a grouping column's table: not from here (`preview_eval_cells.rs`)
     let q = "EVALUATE SUMMARIZECOLUMNS(D[DName], \"x\", CALCULATE(SUMX(F, F[Qty] * RELATED(D[Prix])), D[Poids] > 2)) ORDER BY D[DName]";
     let before = iterx_hits();
+    super::storage::cells::set_cells_off(true);
     check(&mut s, q);
+    super::storage::cells::set_cells_off(false);
+    let after = iterx_hits();
     assert_eq!(
-        iterx_hits(),
-        before,
+        (after.0, after.1),
+        (before.0, before.1),
         "a filter on the grouping's table falls back"
     );
 }
@@ -460,6 +610,9 @@ fn grouped_iterators_overflow_as_the_reference() {
             "EVALUATE SUMMARIZECOLUMNS(S[Region], \"x\", SUMX(F, F[Amt])) ORDER BY S[Region]",
             "EVALUATE SUMMARIZECOLUMNS(S[Region], \"x\", AVERAGEX(F, F[Amt] * RELATED(D[Poids]))) ORDER BY S[Region]",
             "EVALUATE SUMMARIZECOLUMNS(G[GName], \"x\", SUMX(F, RELATED(D[Prix]))) ORDER BY G[GName]",
+            "EVALUATE SUMMARIZECOLUMNS(G[GName], \"x\", SUMX(F, F[Amt] - RELATED(D[Prix]))) ORDER BY G[GName]",
+            "EVALUATE SUMMARIZECOLUMNS(G[GName], \"x\", SUMX(F, 0 * (F[Amt] + RELATED(D[Prix])))) ORDER BY G[GName]",
+            "EVALUATE ROW(\"x\", SUMX(F, F[Amt] - F[Amt] - RELATED(D[Prix])))",
         ] {
             check(&mut s, q);
         }

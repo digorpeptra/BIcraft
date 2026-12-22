@@ -83,6 +83,9 @@ Windows `time,12:30`) is CSV text and is never looked up relative to the process
   would be read or written. Uploads never create them.
 - **Fonts**: `report.render` scans the system font folders unless `system_fonts: false`
   (`BICRAFT_FONT_DIRS` too). They are operator-controlled, read-only and only parsed as fonts.
+  The viewer's `GET …/api/font/<languages>/<characters>` sends parts of those fonts to the browser
+  app: the request takes code points and language names only, never a file
+  ([webui.md](webui.md#characters-the-bundled-faces-lack-2026-12-22-g43)).
 - **Spill files** go to `BICRAFT_SPILL_DIR` (else the temp folder): operator-controlled.
 
 ## Command policy
@@ -254,7 +257,8 @@ interaction); the server maps it to the command (`bicraft_engine::view_export_re
 `Session::export_view` on the session the view reads (a reader: the saved state) under the
 view's own state: its slicers, selections and View as, so a reader who chose View as exports
 only the role's rows. The report's Export data setting (`exportDataMode`) holds for every
-role. The file is kept in memory and offered to that view only at `GET
+role. An embed frame gets only what its token allows, `export_data`, `export_pdf` or `print`
+([embedding.md](embedding.md#export-and-print)). The file is kept in memory and offered to that view only at `GET
 …/api/download/<id>?v=<view>` (the view's owner, its token; 10 minutes; at most 8 files and
 128 MB per workspace, the oldest dropped first); nothing is written into the workspace.
 Code: `crates/mcp/src/http/viewer.rs` ("Exports"), `crates/engine/src/export_data.rs`; test
@@ -371,7 +375,8 @@ several processes can serve the same folder at once (read replicas, docs/web-dep
   too (`view.role` `reader`, `view.read_only` with the reason, `view.limits.read_only: true`);
   `POST …/view/api/session` answers `"access": "reader"`;
 - the browser app shows those callers the viewer, not the editing app (the report, its page tabs
-  and the reader's tools; [embedding.md](embedding.md), "The viewer for readers");
+  and the reader's tools; [embedding.md](embedding.md), "The viewer for readers"), and says plainly
+  that access has ended when their sign-in does ("When access ends");
 - a model edit, a save or any other command a reader may not run is refused before anything runs,
   with a message that starts `this server is read-only (bicraft-cli serve --read-only)`; the file
   routes answer 403 to `PUT`, `POST` and `DELETE` with the same reason;

@@ -69,3 +69,7 @@ Import rules:
   characters are reported as `invalid`; a cell set twice is reported in `duplicates` (the last
   wins);
 - every change is one edit: one undo step, nothing written when the preview is asked for.
+
+Power BI Desktop 2.161.851.0 (Store edition, French UI), 2026-12-22: a PBIX whose
+translations came back from an edited CSV, a new `de-DE` culture included, opened with no message;
+the file Desktop saved held every translation and the added culture.

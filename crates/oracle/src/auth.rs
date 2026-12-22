@@ -13,7 +13,7 @@
 //! Role: authenticate connector
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
 /// Verifier types.
 pub const VERIFIER_11G_1: u32 = 0xb152;
@@ -124,7 +124,7 @@ pub fn decrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
 pub fn pbkdf2(secret: &[u8], salt: &[u8], len: usize, iterations: u32) -> Result<Vec<u8>, String> {
     let n = std::num::NonZeroU32::new(iterations).ok_or("an iteration count of 0")?;
     let mut out = vec![0u8; len];
-    ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA512, n, salt, secret, &mut out);
+    aws_lc_rs::pbkdf2::derive(aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA512, n, salt, secret, &mut out);
     Ok(out)
 }
 
@@ -145,14 +145,14 @@ pub fn password_hash(
     match v {
         Verifier::V12c => {
             let key = password_key_12c(password, salt, iterations)?;
-            let mut ctx = ring::digest::Context::new(&ring::digest::SHA512);
+            let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA512);
             ctx.update(&key);
             ctx.update(salt);
             let hash = ctx.finish().as_ref().get(..32).unwrap_or_default().to_vec();
             Ok((hash, Some(key)))
         }
         Verifier::V11g => {
-            let mut ctx = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+            let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY);
             ctx.update(password);
             ctx.update(salt);
             let mut hash = ctx.finish().as_ref().to_vec();

@@ -382,7 +382,12 @@ fn table_ui(
     ui.horizontal(|ui| {
         let label = format!("{} ({have}/{total})", tab.name);
         let r = ui.checkbox(&mut whole, RichText::new(&label).font(theme::bold(13.0)));
-        let a11y = format!("{} {}", l.t("Include table", "Inclure la table"), tab.name);
+        let a11y = crate::tr!(
+            l,
+            "Include table {name}",
+            "Inclure la table {name}",
+            name = tab.name
+        );
         r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, whole, &a11y));
         if r.changed() {
             if whole {
@@ -394,7 +399,7 @@ fn table_ui(
             }
         }
         let is_open = open.contains(&key);
-        let more = format!("{} {}", l.t("Members of", "Membres de"), tab.name);
+        let more = crate::tr!(l, "Members of {name}", "Membres de {name}", name = tab.name);
         let b = ui.small_button(if is_open {
             l.t("Hide members", "Masquer les membres")
         } else {

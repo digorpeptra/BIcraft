@@ -69,6 +69,62 @@ fn every_template_replays_validates_and_saves_in_both_languages() {
     assert!(ran >= 26, "{ran} templates replayed");
 }
 
+/// Desktop draws a chart icon in place of the data of a chart whose box, inside its padding, is
+/// small (`desktop/chart_min_size.json`, observed): every line, bar and column chart of the
+/// templates, whose themes set no padding, is at least as large as a box it drew.
+#[test]
+fn every_template_chart_is_large_enough_for_desktop_to_draw() {
+    let seen: Value = serde_json::from_str(include_str!("../desktop/chart_min_size.json")).unwrap();
+    let mut drawn: Vec<(f64, f64)> = Vec::new();
+    for chart in seen["charts"].as_array().unwrap() {
+        for b in chart["drawn"].as_array().unwrap() {
+            drawn.push((b[0].as_f64().unwrap(), b[1].as_f64().unwrap()));
+        }
+    }
+    let mut charts = 0;
+    let mut small = Vec::new();
+    for id in ids() {
+        let t = bicraft_templates::get(&id, bicraft_templates::Lang::En).unwrap();
+        let mut layouts = vec![None];
+        layouts.extend(t.variants.iter().map(|v| Some(v.clone())));
+        for lang in ["en", "fr"] {
+            for variant in &layouts {
+                let mut s = Session::new();
+                run(
+                    &mut s,
+                    "template.new",
+                    json!({"id": id, "lang": lang, "variant": variant}),
+                );
+                for page in &s.report.as_ref().unwrap().pages {
+                    for v in &page.visuals {
+                        let kind = v.visual_type.as_deref().unwrap_or_default();
+                        if ![
+                            "lineChart",
+                            "areaChart",
+                            "BarChart",
+                            "ColumnChart",
+                            "barChart",
+                            "columnChart",
+                        ]
+                        .iter()
+                        .any(|k| kind.ends_with(k))
+                        {
+                            continue;
+                        }
+                        charts += 1;
+                        let (w, h) = (v.position.width, v.position.height);
+                        if !drawn.iter().any(|&(dw, dh)| w >= dw && h >= dh) {
+                            small.push(format!("{id} {lang} {variant:?}: {kind} {w} x {h}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(charts > 100, "{charts} charts read");
+    assert!(small.is_empty(), "too small for Desktop: {small:#?}");
+}
+
 #[test]
 fn template_list_lists_thirteen_templates_in_each_language() {
     let s = Session::new();

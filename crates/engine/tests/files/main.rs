@@ -33,6 +33,11 @@ mod diff {
     mod diff_tests;
 }
 #[path = "."]
+mod merge {
+    #[path = "merge_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 mod pbix_new {
     #[path = "pbix_new_tests.rs"]
     mod tests;

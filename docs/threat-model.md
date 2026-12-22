@@ -181,13 +181,36 @@ mandatory in server mode (the Helm chart sets one).
   operator's `--embed-origin` origins may frame. Embed tokens are HMAC-signed with the server's
   secret, short-lived, for one file of one workspace with reader access, and reach that view's
   API only, never the MCP endpoint or the file routes; the embed page uses no cookie
-  ([embedding.md](embedding.md)).
+  ([embedding.md](embedding.md)). A frame exports nothing unless its signed token allows the page
+  (PDF) or a visual's data; the server refuses every other export from it, whatever the page asks,
+  and what it does export is made under the token's roles. Issuing, listing and revoking tokens need the owner role, checked
+  by the server on every request. From the app's owner screen they are signed by the session
+  cookie, the id of the owner's own view, its CSRF token and the same origin, so another site
+  cannot use an owner's cookie to mint a token; without a view the cookie is not accepted on them
+  at all. The list holds no token, user name or custom data, is bounded and stays in memory. When a
+  token or a reader's sign-in ends, the page drops the
+  report's data and says so; it is the server that refuses, the page only stops showing.
+- A reader's model roles, user name and `CUSTOMDATA()` text come from the operator's grants or a
+  signed embed token, never from the reader; results are kept per whole set of them, and two grants
+  that give one reader different texts refuse them ([auth.md](auth.md), "Model roles").
+- Behind the workspace controller, model roles travel from its gateway to the workspace's pod, each
+  way around them closed ([kubernetes.md](kubernetes.md#the-gateway)):
+
+  | Attack or accident | What stops it |
+  |---|---|
+  | a client sends the scope header itself, once, repeated or in another case, to gain or drop roles | the gateway removes every copy and writes its own; the pod refuses a repeated header (400) |
+  | another pod, or the pod's own network, sends the pod a scope | `NetworkPolicy` admits the controller only, and the pod takes identity and scope from the gateway's address only (400) |
+  | the header is lost, cut, malformed or too long on the way | a reader without a scope is closed out (404), anything that does not read back whole is a 400; "no roles" is an explicit empty list |
+  | a scope meant for another workspace, or given with editor access | the scope names its workspace; either is closed (404) |
+  | a pod too old to apply roles, during a rollout or with a pinned image | the gateway asks `/readyz` before each such request and refuses (503); the reader is in no access group, so an old pod that is reached anyway has no grant for them (404) |
+  | a grant changes while the access and the roles are computed | both come from one copy of the grants |
+  | a view opened with other roles, or as an editor, is used again | roles hold per request and kept results are keyed by roles, user and custom data; an editor's document view is refused to a reader (403) |
 - Two workspaces never share a session or a folder; the Kubernetes packaging runs non-root with a
   read-only root file system, all capabilities dropped and `NetworkPolicy` objects
   ([kubernetes.md](kubernetes.md)).
 
 **What it does not do.** No per-identity rate limits (left to the ingress); no `owner` level; no
-row-level security enforced by the server (a reader's View as is the reader's own choice); viewer
+row-level security for a reader whose grants name no model roles (View as is their own choice); viewer
 logins are lost on restart and have no logout route ([auth.md](auth.md), "Left for later").
 
 ### Other local programs
@@ -254,3 +277,7 @@ it locally.
 | 2026-12-02 | The M evaluator and the Snowflake and Databricks answer readers are fuzzed (`m_evaluate`, `snowflake_answers`, `databricks_answers`; gap G134 closed). |
 | 2026-12-02 | Privacy levels are kept per user, not in the file; a source with no level blocks combining; a file's option to ignore the levels needs the user's confirmation. |
 | 2026-12-16 | Embedding a report in another site (G162): framing allowed per origin on the embed page only, signed short-lived embed tokens reaching one view's API. |
+| 2026-12-22 | Embed tokens made, listed and revoked from the app (G162): the three owner routes accept the viewer's cookie with the view's CSRF token; a bounded in-memory list without secrets. |
+| 2026-12-22 | A frame's exports (PDF, a visual's data) are off unless the embed token allows them; before, a frame's view answered every export a reader may ask for, a whole-file Convert included when its token had no role. |
+| 2026-12-21 | A frame or a reader's viewer whose access ended drops the report's data; an embed view's event stream ends with its token; `CUSTOMDATA()` from grants and embed tokens; the report in words for screen readers, written as text only (G162). |
+| 2026-12-22 | Model roles through the workspace controller's gateway: the scope header, its checks and the refusal of older pods; an editor's document view closed to its caller once a reader (G162). |

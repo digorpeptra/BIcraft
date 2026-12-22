@@ -262,7 +262,7 @@ fn value_of<'a>(f: &'a Value, card: &str, key: &str) -> Option<&'a Value> {
 /// Sends one edit (refused with the reason in the status bar).
 fn send(app: &mut App, page: &str, card: &str, params: Map<String, Value>) {
     if let Err(why) = ribbon::state(app, CMD) {
-        app.status = format!("{} {why}", app.lang.t("Unavailable:", "Indisponible :"));
+        app.status = crate::tr!(app.lang, "Unavailable: {why}", "Indisponible : {why}", why);
         return;
     }
     let mut p = params;
@@ -422,7 +422,7 @@ pub fn page_cards(app: &mut App, ui: &mut Ui) {
             }
             if let Err(why) = &state {
                 ui.label(
-                    egui::RichText::new(format!("{} {why}", l.t("Read-only:", "Lecture seule :")))
+                    egui::RichText::new(crate::tr!(l, "Read-only: {why}", "Lecture seule : {why}", why))
                         .small()
                         .color(t.text_dim),
                 );

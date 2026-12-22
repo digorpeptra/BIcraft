@@ -13,7 +13,7 @@
 //! 2. `bicraft-cli run --file DIR/cmds.json` writes `DIR/<case>/<case>.pbip` (blank PBIR report).
 //! 3. `cargo xtask layout-oracle install DIR` replaces each project's report with the legacy one
 //!    (`report.json`, resources; the PBIR `definition/` folder removed).
-//! 4. `tools/layout-oracle/run.ps1` opens each project in Desktop, lets it upgrade the report to
+//! 4. `oracles/layout-oracle/run.ps1` opens each project in Desktop, lets it upgrade the report to
 //!    PBIR on save, and copies the project to `%BICRAFT_TESTDATA%\layout-oracle\<case>\`.
 
 use std::path::{Path, PathBuf};

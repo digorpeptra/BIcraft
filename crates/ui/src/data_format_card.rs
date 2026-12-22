@@ -374,9 +374,14 @@ pub fn ui(ui: &mut Ui, l: Lang, v: &Value, visual: &str, st: &Result<(), String>
             .as_deref()
             .unwrap_or_else(|| l.t("the model's", "celui du modèle"));
         ui.label(
-            RichText::new(format!("{} {now}", l.t("Current format:", "Format actuel :")))
-                .small()
-                .color(t.text_dim),
+            RichText::new(crate::tr!(
+                l,
+                "Current format: {now}",
+                "Format actuel : {now}",
+                now
+            ))
+            .small()
+            .color(t.text_dim),
         );
         let apply = l.t("Apply the data format", "Appliquer le format des données");
         let r = ui.button(l.t("Apply", "Appliquer"));
@@ -387,7 +392,7 @@ pub fn ui(ui: &mut Ui, l: Lang, v: &Value, visual: &str, st: &Result<(), String>
     });
     if let Err(why) = st {
         ui.label(
-            RichText::new(format!("{} {}", l.t("Unavailable:", "Indisponible :"), why))
+            RichText::new(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why))
                 .small()
                 .color(t.text_faint),
         );

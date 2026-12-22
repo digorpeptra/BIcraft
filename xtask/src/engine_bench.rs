@@ -12,7 +12,7 @@
 //!   time and the process' peak memory;
 //! - `compare --desktop FILE --bicraft FILE [--markdown FILE]`: results checked cell by cell.
 //!
-//! The reference answers come from `xtask/engine-bench/desktop.ps1` (ADOMD.NET, untimed).
+//! The reference answers come from `oracles/engine-bench/desktop.ps1` (ADOMD.NET, untimed).
 
 use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, BufWriter, Write as _};

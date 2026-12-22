@@ -22,6 +22,7 @@ use std::sync::{Arc, Weak};
 
 use super::super::Fail;
 use super::super::store::Miss;
+use super::tuples::{Inner, Tuples};
 use super::{Ext, Tab, V};
 
 /// Tables smaller than this are not counted one by one (their number is bounded by the
@@ -68,28 +69,40 @@ pub(super) fn tab_bytes(t: &Tab) -> usize {
             }
             b
         }
-        Tab::Tuples { cols, rows, .. } => tuples_bytes(rows, cols.len()),
+        Tab::Tuples { cols, rows, .. } => held_bytes(rows, cols.len()),
     }
 }
 
 /// Bytes of rows of values: their vectors and values (estimated from the width), plus their text.
 pub(super) fn tuples_bytes(rows: &[Vec<V>], width: usize) -> usize {
-    let fixed = rows.len().saturating_mul(row_bytes(width));
+    let text = |i: usize| rows.get(i).map_or(0, |r| r.iter().map(text_bytes).sum());
+    values_bytes(rows.len(), width, text)
+}
+
+/// [`tuples_bytes`] of a table's rows, counted as rows even while they are held by column: what
+/// reads them may build them.
+fn held_bytes(rows: &Tuples, width: usize) -> usize {
+    values_bytes(rows.len(), width, |i| rows.text_bytes(i))
+}
+
+/// Bytes of `len` rows of `width` values, row `i` holding `text_of(i)` bytes of text.
+fn values_bytes(len: usize, width: usize, text_of: impl Fn(usize) -> usize) -> usize {
+    let fixed = len.saturating_mul(row_bytes(width));
     // text: every row of a small table, else one row in `step`, scaled up
-    let text: usize = if rows.len() <= 4096 {
-        rows.iter().flatten().map(text_bytes).sum()
+    let text: usize = if len <= 4096 {
+        (0..len).map(text_of).sum()
     } else {
-        let step = (rows.len() / 1024).max(1);
+        let step = (len / 1024).max(1);
         let (mut sampled, mut n) = (0usize, 0usize);
-        for r in rows.iter().step_by(step) {
-            sampled = sampled.saturating_add(r.iter().map(text_bytes).sum::<usize>());
+        for i in (0..len).step_by(step) {
+            sampled = sampled.saturating_add(text_of(i));
             n = n.saturating_add(1);
         }
         sampled
             .checked_div(n.max(1))
             .unwrap_or(0)
             .saturating_add(1)
-            .saturating_mul(rows.len())
+            .saturating_mul(len)
     };
     fixed.saturating_add(text)
 }
@@ -127,7 +140,7 @@ impl Drop for Charge {
 /// What a held table is: kept alive by others, counted here while it lives.
 enum Alive {
     Rows(Weak<Vec<u32>>),
-    Tuples(Weak<Vec<Vec<V>>>),
+    Tuples(Weak<Inner>),
     Mask(Weak<Vec<bool>>),
     Ext(Weak<Ext>),
 }
@@ -309,7 +322,7 @@ impl QueryMem {
             }
             // the added columns are the bulk: counted by the extension, with the rows it extends
             Tab::Rows { ext: Some(e), .. } => (Arc::as_ptr(e) as usize, Alive::Ext(Arc::downgrade(e))),
-            Tab::Tuples { rows, .. } => (Arc::as_ptr(rows) as usize, Alive::Tuples(Arc::downgrade(rows))),
+            Tab::Tuples { rows, .. } => (rows.address(), Alive::Tuples(rows.downgrade())),
         };
         self.hold_alive(addr, alive, tab_bytes(t), what, local)
     }
@@ -317,7 +330,7 @@ impl QueryMem {
     /// Counts rows of values (a materialized table) while they live.
     pub(super) fn hold_tuples(
         &mut self,
-        rows: &Arc<Vec<Vec<V>>>,
+        rows: &Tuples,
         width: usize,
         what: &dyn Fn() -> String,
         local: &mut dyn FnMut(usize) -> usize,
@@ -325,10 +338,10 @@ impl QueryMem {
         if !self.on() {
             return Ok(());
         }
-        let bytes = tuples_bytes(rows, width);
+        let bytes = held_bytes(rows, width);
         self.hold_alive(
-            Arc::as_ptr(rows) as usize,
-            Alive::Tuples(Arc::downgrade(rows)),
+            rows.address(),
+            Alive::Tuples(rows.downgrade()),
             bytes,
             what,
             local,
@@ -456,7 +469,7 @@ impl super::Engine<'_, '_> {
     /// Counts materialized rows while they live ([`QueryMem::hold_tuples`]).
     pub(super) fn hold_rows(
         &mut self,
-        rows: &Arc<Vec<Vec<V>>>,
+        rows: &Tuples,
         width: usize,
         what: &dyn Fn() -> String,
     ) -> Result<(), Fail> {

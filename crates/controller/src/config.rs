@@ -26,6 +26,10 @@ pub const POD_MARGIN_MIB: u64 = 64;
 pub const USER_HEADER: &str = "X-Bicraft-Gateway-User";
 pub const EMAIL_HEADER: &str = "X-Bicraft-Gateway-Email";
 pub const GROUPS_HEADER: &str = "X-Bicraft-Gateway-Groups";
+/// A reader's model roles, user and custom data ([`bicraft_auth::scope`]). A reader held by roles
+/// is in no access group: this header alone opens the workspace to them, so a pod that does not
+/// read it opens nothing.
+pub const SCOPE_HEADER: &str = "X-Bicraft-Gateway-Scope";
 /// The group the gateway adds for the access it granted; the workspace pod maps it to editor or
 /// reader access. Identity groups with this prefix are dropped by the gateway (no escalation through
 /// a claim or a proxy header).

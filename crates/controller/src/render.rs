@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 
 use crate::config::{
     Config, EDITOR_GROUP, EMAIL_HEADER, GROUPS_HEADER, KIND, MANAGER, OWNER_GROUP, POD_MARGIN_MIB,
-    READER_GROUP, Reclaim, USER_HEADER, VERSION,
+    READER_GROUP, Reclaim, SCOPE_HEADER, USER_HEADER, VERSION,
 };
 use crate::spec::{Workspace, claim_name, object_name, recovery_claim_name};
 
@@ -200,6 +200,10 @@ pub fn deployment(cfg: &Config, w: &Workspace, replicas: u8, trusted: &[String])
         "BICRAFT_AUTH_READER_GRANTS",
         format!("group:{READER_GROUP}={}", w.name),
     ));
+    // Every reader comes with its model roles, or with the word that it has none. A variable, not
+    // a flag: an older image ignores it (and is then sent no reader held by roles) instead of
+    // failing to start.
+    envs.push(env("BICRAFT_GATEWAY_SCOPE_HEADER", SCOPE_HEADER));
     if p.embed_secret.is_some() {
         // owners issue and revoke embed tokens: the gateway then names them in a group of their own
         envs.push(env(
@@ -494,6 +498,10 @@ mod tests {
         assert_eq!(
             env_of(&d, "BICRAFT_TRUSTED_PROXIES").unwrap()["value"],
             "10.0.0.7/32"
+        );
+        assert_eq!(
+            env_of(&d, "BICRAFT_GATEWAY_SCOPE_HEADER").unwrap()["value"],
+            SCOPE_HEADER
         );
         assert_eq!(env_of(&d, "BICRAFT_SERVER_NETWORK").unwrap()["value"], "0");
         assert!(env_of(&d, "BICRAFT_DATABRICKS_TOKEN").is_none());

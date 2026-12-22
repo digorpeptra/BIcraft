@@ -2055,3 +2055,206 @@ fn a_bicraft_chart_visual_has_its_format_cards() {
             .is_some()
     );
 }
+
+/// Several visuals formatted at once (G222): with a column chart and a card selected, the pane
+/// says so and shows the cards they share (General; their Visual cards differ by type), a title
+/// that differs shows as mixed, and the text typed is one `visual.set_title` over both visuals,
+/// which one undo takes back from both.
+#[test]
+fn several_selected_visuals_are_formatted_at_once() {
+    let mut h = open(false);
+    let chart = visual_of(&h, "clusteredColumnChart");
+    let card = visual_of(&h, "card");
+    let card_title = snap_visual(&h, &card)["title"].clone();
+    format_tab(&mut h, &chart, "General cards");
+    h.state_mut().cmd.more = vec![card.visual.clone()];
+    settle(&mut h);
+    assert!(h.query_by_label_contains("2 visuals selected").is_some());
+    open_card(&mut h, "Title");
+    let text = h.get_by_label("Title Text, Mixed");
+    assert_eq!(text.accesskit_node().value().as_deref(), Some(""));
+    text.focus();
+    steps(&mut h, 1);
+    h.event(egui::Event::Text("Both".into()));
+    steps(&mut h, 1);
+    h.key_press(Key::Enter);
+    settle(&mut h);
+    assert_eq!(
+        last_edit(&h),
+        (
+            "visual.set_title",
+            json!({"title": {"text": "Both"}, "visuals": [card.visual]})
+        )
+    );
+    assert_eq!(snap_visual(&h, &chart)["title"], "Both");
+    assert_eq!(snap_visual(&h, &card)["title"], "Both");
+    assert!(h.query_by_label("Title Text, Mixed").is_none(), "no longer mixed");
+    h.state_mut().run(
+        crate::actions::Call {
+            id: "edit.undo",
+            params: json!({}),
+        },
+        crate::app::Then::Nothing,
+    );
+    settle(&mut h);
+    assert_eq!(snap_visual(&h, &chart)["title"], "Sales by category");
+    assert_eq!(snap_visual(&h, &card)["title"], card_title);
+    // their Visual cards differ: the pane says where the shared ones are
+    h.get_by_label("Visual cards").click();
+    settle(&mut h);
+    assert!(h.query_by_label_contains("not all of one type").is_some());
+}
+
+/// Runs `id` on the session as the app does, and waits for it.
+fn run_now(h: &mut Harness<'_, App>, id: &'static str, params: Value) {
+    h.state_mut()
+        .run(crate::actions::Call { id, params }, crate::app::Then::Nothing);
+    settle(h);
+}
+
+/// The rectangle (x, y, width, height) of visual `sel` in the snapshot.
+fn rect(h: &Harness<'_, App>, sel: &VisualSel) -> [f64; 4] {
+    let v = snap_visual(h, sel);
+    ["x", "y", "width", "height"].map(|k| v[k].as_f64().unwrap())
+}
+
+/// Types `text` in the Size and position box named `name` (its text replaced), then presses
+/// `key` (Enter, Tab or Escape).
+fn size_box(h: &mut Harness<'_, App>, name: &str, text: &str, key: Key) {
+    h.get_by_role_and_label(Role::TextInput, name).focus();
+    steps(h, 1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(egui::Event::Text(text.into()));
+    steps(h, 1);
+    h.key_press(key);
+    settle(h);
+}
+
+/// General › Size and position for one visual: X committed by Enter, the width by Tab (which
+/// reaches the next box), Escape restores what was typed; each edit one `visual.move` within
+/// the page, one undo step.
+#[test]
+fn one_visual_is_moved_and_resized_from_the_size_card() {
+    let mut h = open(false);
+    let chart = visual_of(&h, "clusteredColumnChart");
+    format_tab(&mut h, &chart, "General cards");
+    open_card(&mut h, "Size and position");
+    let width = h.get_by_role_and_label(Role::TextInput, "Width");
+    assert_eq!(width.accesskit_node().role(), Role::TextInput);
+    assert_eq!(width.accesskit_node().value().as_deref(), Some("380"));
+    size_box(&mut h, "X position", "100", Key::Enter);
+    assert_eq!(
+        last_edit(&h),
+        (
+            "visual.move",
+            json!({"visuals": [{"visual": chart.visual, "x": 100.0}], "within_page": true})
+        )
+    );
+    assert_eq!(rect(&h, &chart), [100.0, 20.0, 380.0, 220.0]);
+    size_box(&mut h, "Width", "500", Key::Tab);
+    assert_eq!(rect(&h, &chart), [100.0, 20.0, 500.0, 220.0]);
+    assert!(
+        h.get_by_role_and_label(Role::TextInput, "Height").is_focused(),
+        "Tab reaches the next box"
+    );
+    let sent = h.state().sent.len();
+    size_box(&mut h, "Y position", "300", Key::Escape);
+    assert_eq!(h.state().sent.len(), sent, "Escape sends nothing");
+    assert_eq!(
+        h.get_by_role_and_label(Role::TextInput, "Y position")
+            .accesskit_node()
+            .value()
+            .as_deref(),
+        Some("20")
+    );
+    // the lock keeps the aspect ratio: a new height scales the width
+    h.get_by_label("Lock aspect ratio").click();
+    steps(&mut h, 2);
+    size_box(&mut h, "Height", "110", Key::Enter);
+    assert_eq!(rect(&h, &chart), [100.0, 20.0, 250.0, 110.0]);
+    run_now(&mut h, "edit.undo", json!({}));
+    assert_eq!(
+        rect(&h, &chart),
+        [100.0, 20.0, 500.0, 220.0],
+        "one undo step per edit"
+    );
+}
+
+/// Three selected visuals of different widths: the Width box says Mixed (in its name too), the
+/// heights they share show; one width typed gives all three that width in one undo step.
+#[test]
+fn three_visuals_of_different_widths_get_one_width_in_one_step() {
+    let mut h = open(false);
+    let chart = visual_of(&h, "clusteredColumnChart");
+    let card = visual_of(&h, "card");
+    let slicer = visual_of(&h, "slicer");
+    run_now(
+        &mut h,
+        "visual.move",
+        json!({"page": chart.page, "visuals": [{"visual": card.visual, "width": 300},
+                                                {"visual": slicer.visual, "width": 250}]}),
+    );
+    format_tab(&mut h, &chart, "General cards");
+    h.state_mut().cmd.more = vec![card.visual.clone(), slicer.visual.clone()];
+    settle(&mut h);
+    open_card(&mut h, "Size and position");
+    let width = h.get_by_role_and_label(Role::TextInput, "Width, Mixed");
+    assert_eq!(width.accesskit_node().value().as_deref(), Some(""));
+    assert_eq!(
+        h.get_by_role_and_label(Role::TextInput, "Height")
+            .accesskit_node()
+            .value()
+            .as_deref(),
+        Some("220")
+    );
+    size_box(&mut h, "Width, Mixed", "200", Key::Enter);
+    let (id, p) = last_edit(&h);
+    assert_eq!(id, "visual.move");
+    assert_eq!(p["visuals"].as_array().map(Vec::len), Some(3));
+    for v in [&chart, &card, &slicer] {
+        assert_eq!(rect(&h, v)[2], 200.0);
+    }
+    assert!(
+        h.query_by_role_and_label(Role::TextInput, "Width, Mixed")
+            .is_none(),
+        "no longer mixed"
+    );
+    run_now(&mut h, "edit.undo", json!({}));
+    let widths: Vec<f64> = [&chart, &card, &slicer].map(|v| rect(&h, v)[2]).to_vec();
+    assert_eq!(widths, [380.0, 300.0, 250.0], "one undo step for the three");
+}
+
+/// A value the engine refuses (off the page, too large) or that is no number leaves the visuals
+/// where they were, and the card says why.
+#[test]
+fn a_refused_size_leaves_the_visuals_and_says_why() {
+    let mut h = open(false);
+    let chart = visual_of(&h, "clusteredColumnChart");
+    let card = visual_of(&h, "card");
+    format_tab(&mut h, &chart, "General cards");
+    h.state_mut().cmd.more = vec![card.visual.clone()];
+    settle(&mut h);
+    open_card(&mut h, "Size and position");
+    let before = [rect(&h, &chart), rect(&h, &card)];
+    // the card (at x 420) would stick out of the 1280-pixel page; the chart alone would fit
+    size_box(&mut h, "Width", "900", Key::Enter);
+    assert_eq!(last_edit(&h).0, "visual.move");
+    assert!(
+        h.query_by_label_contains("right edge").is_some(),
+        "the card says why"
+    );
+    assert_eq!([rect(&h, &chart), rect(&h, &card)], before, "all or nothing");
+    size_box(&mut h, "X position, Mixed", "-5", Key::Enter);
+    assert!(h.query_by_label_contains("left edge").is_some());
+    size_box(&mut h, "Height", "1e300", Key::Enter);
+    assert!(h.query_by_label_contains("`height` must be").is_some());
+    let sent = h.state().sent.len();
+    size_box(&mut h, "Height", "tall", Key::Enter);
+    assert_eq!(h.state().sent.len(), sent, "no number, no command");
+    assert!(h.query_by_label_contains("type a number").is_some());
+    assert_eq!([rect(&h, &chart), rect(&h, &card)], before);
+    assert!(
+        h.state().error.is_none(),
+        "the refusal is the card's, not the error bar's"
+    );
+}

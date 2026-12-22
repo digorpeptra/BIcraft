@@ -15,11 +15,13 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{
     DrawSettings, Engine, HintingInstance, HintingOptions, OutlinePen, SmoothMode, Target,
 };
-use skrifa::raw::TableProvider;
-use skrifa::raw::tables::cmap::{CmapSubtable, PlatformId};
+use skrifa::raw::tables::cmap::{Cmap, CmapSubtable, PlatformId};
 use skrifa::raw::tables::os2::SelectionFlags;
+use skrifa::raw::{FontData, FontRead, TableProvider};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use tiny_skia::{Path as SkPath, PathBuilder};
+
+use crate::fallback::Fallback;
 
 /// The bundled Selawik faces (SIL OFL 1.1, `crates/render/fonts/OFL-Selawik.txt`), shared with the
 /// app's own text (`crates/ui/src/fonts.rs`) so both use one copy.
@@ -83,11 +85,13 @@ pub const BUNDLED_FALLBACKS: &[(&str, &[u8], u16)] = &[
 const TOFU_ADVANCE: f32 = 0.6;
 /// The face index of a box glyph (no face).
 const TOFU: usize = usize::MAX;
+/// The first index of the faces a [`Fallback`] gave: past every face of the book, below [`TOFU`].
+const FOUND: usize = usize::MAX / 2;
 /// Characters remembered as missing per book.
 const MAX_MISSING: usize = 4096;
 
 /// Largest font file read (bytes).
-const MAX_FONT_FILE: u64 = 64 << 20;
+pub(crate) const MAX_FONT_FILE: u64 = 64 << 20;
 /// Font files indexed per directory tree.
 const MAX_FONT_FILES: usize = 4000;
 /// Directory depth scanned under a font directory.
@@ -120,16 +124,26 @@ enum FaceSource {
 
 /// One indexed face.
 #[derive(Debug, Clone)]
-struct FaceEntry {
+pub(crate) struct FaceEntry {
     /// Lower-cased family names (name IDs 1 and 16).
-    families: Vec<String>,
-    weight: u16,
-    italic: bool,
+    pub families: Vec<String>,
+    pub weight: u16,
+    pub italic: bool,
     source: FaceSource,
 }
 
+impl FaceEntry {
+    /// The file and the face's index in it (`None`: a bundled face).
+    pub fn file(&self) -> Option<(&Path, u32)> {
+        match &self.source {
+            FaceSource::Bundled(_) => None,
+            FaceSource::File(p, i) => Some((p, *i)),
+        }
+    }
+}
+
 /// A loaded face: its bytes plus cached metrics and glyph outlines (font units, y up).
-struct LoadedFace {
+pub(crate) struct LoadedFace {
     data: Arc<Vec<u8>>,
     index: u32,
     upem: f32,
@@ -161,7 +175,7 @@ fn hint_options() -> HintingOptions {
 }
 
 impl LoadedFace {
-    fn new(data: Arc<Vec<u8>>, index: u32) -> Option<Self> {
+    pub fn new(data: Arc<Vec<u8>>, index: u32) -> Option<Self> {
         let face = FontRef::from_index(&data, index).ok()?;
         // the tables every face needs (a face without them is not loaded)
         let head = face.head().ok()?;
@@ -215,12 +229,57 @@ impl LoadedFace {
         })
     }
 
+    /// Whether the face draws `c`: it maps it, shapes it and has an outline for it (none is needed
+    /// for a blank). A face of colour bitmaps does not. May panic on a hostile face.
+    pub fn draws(&self, c: char) -> bool {
+        let Some((g, _)) = self.glyph(c) else {
+            return false;
+        };
+        g != 0
+            && self
+                .shape(c.encode_utf8(&mut [0; 4]))
+                .is_some_and(|s| !s.is_empty())
+            && (c.is_whitespace() || self.outline(g).is_some())
+    }
+
+    /// The face's bytes.
+    pub fn bytes(&self) -> Vec<u8> {
+        self.data.to_vec()
+    }
+
+    /// Every character the face maps, with its glyph.
+    pub fn characters(&self) -> Vec<(char, u16)> {
+        let Some(face) = self.face() else {
+            return Vec::new();
+        };
+        face.charmap()
+            .mappings()
+            .take(usize::from(u16::MAX) * 4)
+            .filter_map(|(c, _)| char::from_u32(c))
+            .filter_map(|c| Some((c, glyph_index(&face, c)?)))
+            .collect()
+    }
+
+    /// Reads the outline of every glyph and drops them: panics where the reader would.
+    pub fn read_outlines(&self) {
+        let Some(face) = self.face() else { return };
+        let outlines = face.outline_glyphs();
+        let count = face.maxp().map_or(0, |m| m.num_glyphs());
+        for g in 0..count {
+            if let Some(glyph) = outlines.get(GlyphId::from(g)) {
+                let unscaled = DrawSettings::unhinted(Size::unscaled(), LocationRef::default());
+                // a glyph that fails to draw is blank, as `outline` has it
+                let _ = glyph.draw(unscaled, &mut Nowhere);
+            }
+        }
+    }
+
     fn face(&self) -> Option<FontRef<'_>> {
         FontRef::from_index(&self.data, self.index).ok()
     }
 
     /// Glyph id and advance (in ems) of `c`, `None` when the face lacks it.
-    fn glyph(&self, c: char) -> Option<(u16, f32)> {
+    pub fn glyph(&self, c: char) -> Option<(u16, f32)> {
         if let Some(x) = self.advances.borrow().get(&c) {
             return *x;
         }
@@ -355,11 +414,26 @@ impl LoadedFace {
 
 struct Outline(PathBuilder);
 
+/// A pen that draws nothing ([`LoadedFace::read_outlines`]).
+struct Nowhere;
+
+impl OutlinePen for Nowhere {
+    fn move_to(&mut self, _: f32, _: f32) {}
+    fn line_to(&mut self, _: f32, _: f32) {}
+    fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+    fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+    fn close(&mut self) {}
+}
+
 /// The glyph of `c` in `face`, read as ttf-parser did: the first Unicode `cmap` subtable (platform
 /// 0, Windows BMP, or a Windows full-repertoire table in format 12 or 13) that maps it, in the
 /// table's order.
 fn glyph_index(face: &FontRef<'_>, c: char) -> Option<u16> {
-    let cmap = face.cmap().ok()?;
+    mapped(&face.cmap().ok()?, c)
+}
+
+/// [`glyph_index`] in a `cmap` table.
+fn mapped(cmap: &Cmap<'_>, c: char) -> Option<u16> {
     let data = cmap.offset_data();
     for rec in cmap.encoding_records() {
         let Ok(sub) = rec.subtable(data) else { continue };
@@ -505,6 +579,11 @@ pub struct FontBook {
     loaded: RefCell<HashMap<usize, Option<Arc<LoadedFace>>>>,
     resolved: RefCell<HashMap<(String, u16, bool), Vec<usize>>>,
     shapes: RefCell<HashMap<ShapeKey, Arc<Shaped>>>,
+    /// Faces for the characters no face of the book has ([`FontBook::with_fallback`]), and those
+    /// it gave so far by name, at the indices from [`FOUND`], of its generation `found_at`.
+    fallback: Option<Arc<Fallback>>,
+    found: RefCell<Vec<(String, Option<Arc<LoadedFace>>)>>,
+    found_at: std::cell::Cell<u64>,
     /// Characters drawn as a box because no face has them (see [`FontBook::missing_glyphs`]).
     missing: RefCell<std::collections::BTreeSet<char>>,
     /// Whether a real DIN face is present (else Segoe UI stands in, see [`DIN_STAND_IN`]).
@@ -543,7 +622,7 @@ struct Shaped {
 /// How far a face of weight `have` is from the `want`ed weight, in CSS Fonts' matching order:
 /// 400–500 try up to 500, then lighter, then heavier; below 400 lighter first, then heavier;
 /// above 500 heavier first, then lighter.
-fn weight_distance(want: u16, have: u16) -> u32 {
+pub(crate) fn weight_distance(want: u16, have: u16) -> u32 {
     let (w, h) = (u32::from(want), u32::from(have));
     if (400..=500).contains(&w) {
         if h >= w && h <= 500 {
@@ -689,7 +768,7 @@ fn index_cache() -> &'static IndexCache {
 }
 
 /// The faces of one directory tree, indexed once per process.
-fn index_dir(dir: &Path) -> Arc<Vec<FaceEntry>> {
+pub(crate) fn index_dir(dir: &Path) -> Arc<Vec<FaceEntry>> {
     if let Ok(c) = index_cache().lock()
         && let Some(v) = c.get(dir)
     {
@@ -783,6 +862,32 @@ fn index_file(path: &Path, out: &mut Vec<FaceEntry>) {
             out.push(e);
         }
     }
+}
+
+/// The characters of `chars` that face `index` of the file at `path` maps to a glyph, reading its
+/// `cmap` table only.
+pub(crate) fn file_maps(path: &Path, index: u32, chars: &[char]) -> Vec<char> {
+    let read = || -> Option<Vec<char>> {
+        let mut f = File::open(path).ok()?;
+        let head = read_at(&mut f, 0, 12)?;
+        let off = if head.get(0..4) == Some(b"ttcf") {
+            let at = u64::from(index).checked_mul(4)?.checked_add(12)?;
+            u64::from(be_u32(&read_at(&mut f, at, 4)?, 0)?)
+        } else {
+            0
+        };
+        let n = usize::from(be_u16(&read_at(&mut f, off, 12)?, 4)?).min(128);
+        let dir = read_at(&mut f, off.checked_add(12)?, n * 16)?;
+        let rec = dir.as_chunks::<16>().0.iter().find(|r| r.starts_with(b"cmap"))?;
+        let table = read_at(&mut f, u64::from(be_u32(rec, 8)?), be_u32(rec, 12)? as usize)?;
+        let cmap = Cmap::read(FontData::new(&table)).ok()?;
+        let has = |c: &char| mapped(&cmap, *c).is_some_and(|g| g != 0);
+        Some(chars.iter().copied().filter(has).collect())
+    };
+    catch_unwind(AssertUnwindSafe(read))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 fn index_face(f: &mut File, off: u64, path: &Path, index: u32) -> Option<FaceEntry> {
@@ -987,9 +1092,49 @@ impl FontBook {
             loaded: RefCell::new(HashMap::new()),
             resolved: RefCell::new(HashMap::new()),
             shapes: RefCell::new(HashMap::new()),
+            fallback: None,
+            found: RefCell::new(Vec::new()),
+            found_at: std::cell::Cell::new(0),
             missing: RefCell::new(std::collections::BTreeSet::new()),
             hinting: std::cell::Cell::new(true),
         }
+    }
+
+    /// This book, taking from `faces` a face for the characters none of its own has. A character
+    /// `faces` has no answer for yet is wanted there and drawn as a box, until the answer comes.
+    pub fn with_fallback(mut self, faces: Arc<Fallback>) -> Self {
+        self.found_at.set(faces.generation());
+        self.fallback = Some(faces);
+        self
+    }
+
+    /// Forgets the lines shaped before the fallback's faces changed.
+    fn follow_fallback(&self) {
+        if let Some(f) = &self.fallback {
+            let now = f.generation();
+            if self.found_at.replace(now) != now {
+                self.shapes.borrow_mut().clear();
+                self.found.borrow_mut().clear();
+                self.missing.borrow_mut().clear();
+            }
+        }
+    }
+
+    /// The fallback's face for `c`, when it has one.
+    fn found_face(&self, c: char) -> Option<usize> {
+        let face = self.fallback.as_ref()?.face(c)?;
+        let mut found = self.found.borrow_mut();
+        let k = found
+            .iter()
+            .position(|(n, _)| *n == face.name)
+            .unwrap_or_else(|| {
+                let loaded = LoadedFace::new(Arc::clone(&face.data), face.index).map(Arc::new);
+                found.push((face.name.clone(), loaded));
+                found.len() - 1
+            });
+        drop(found);
+        let i = FOUND.checked_add(k)?;
+        self.has_glyph(i, c).then_some(i)
     }
 
     /// Turns the hinting of raster text on or off (on by default). Off, glyphs are the unhinted
@@ -1005,6 +1150,9 @@ impl FontBook {
     }
 
     fn load(&self, i: usize) -> Option<Arc<LoadedFace>> {
+        if let Some(k) = i.checked_sub(FOUND) {
+            return self.found.borrow().get(k).and_then(|(_, f)| f.clone());
+        }
         if let Some(x) = self.loaded.borrow().get(&i) {
             return x.clone();
         }
@@ -1150,6 +1298,7 @@ impl FontBook {
 
     /// `text` on one line, shaped and positioned in ems (cached per font and text).
     fn shaped(&self, font: &Font, text: &str) -> Arc<Shaped> {
+        self.follow_fallback();
         let cacheable = text.len() <= MAX_CACHED_TEXT;
         let key = (font.family.clone(), font.weight, font.italic, text.to_string());
         if cacheable && let Some(s) = self.shapes.borrow().get(&key) {
@@ -1213,9 +1362,13 @@ impl FontBook {
             // has them; spaces too
             let face = match cur {
                 Some(f) if (is_mark_like(c) || c == ' ') && self.has_glyph(f, c) => Some(f),
-                _ => *found
-                    .entry(c)
-                    .or_insert_with(|| chain.iter().copied().find(|&i| self.has_glyph(i, c))),
+                _ => *found.entry(c).or_insert_with(|| {
+                    chain
+                        .iter()
+                        .copied()
+                        .find(|&i| self.has_glyph(i, c))
+                        .or_else(|| self.found_face(c))
+                }),
             };
             match runs.last_mut() {
                 Some((f, s)) if *f == face && face.is_some() => s.push(c),
@@ -1295,7 +1448,7 @@ impl FontBook {
             } else {
                 c
             };
-            if !chain.iter().any(|&i| self.has_glyph(i, c)) {
+            if !chain.iter().any(|&i| self.has_glyph(i, c)) && self.found_face(c).is_none() {
                 out.push(c);
             }
         }

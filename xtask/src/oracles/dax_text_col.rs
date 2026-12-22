@@ -359,7 +359,7 @@ fn collect(dir: &Path, out: &Path) -> Result<(), String> {
             .collect()
     };
     let doc = json!({
-        "source": "Power BI Desktop 2.161.732.0 (Store), 2026-12-17: a model we generated (cargo xtask oracle-gen daxcol: table Words: Word, N, the words below; pages Asc and Desc, a table visual of Words[Word] sorted by it), opened in Desktop and its table loaded again by the engine (xtask/interaction-oracle/refresh.ps1); DAX queries we wrote (queries.json) run through the public ADOMD.NET client (xtask/interaction-oracle/replay.ps1) and each visual's Export data (tools/render-oracle/export.mjs). Values are our own record of the answers.",
+        "source": "Power BI Desktop 2.161.732.0 (Store), 2026-12-17: a model we generated (cargo xtask oracle-gen daxcol: table Words: Word, N, the words below; pages Asc and Desc, a table visual of Words[Word] sorted by it), opened in Desktop and its table loaded again by the engine (oracles/interaction-oracle/refresh.ps1); DAX queries we wrote (queries.json) run through the public ADOMD.NET client (oracles/interaction-oracle/replay.ps1) and each visual's Export data (oracles/render-oracle/export.mjs). Values are our own record of the answers.",
         "words": words,
         "orders_note": "Word numbers (1-based; a value stored once for words equal up to ASCII case has the first one's number) in the order each answer gave them.",
         "order_by_asc": column_order(&words, &at(&after, 0)?)?,

@@ -263,7 +263,7 @@ pub fn owns(id: &str, params: &Value) -> bool {
 /// measure in the formula bar, New group in the Groups dialog, Refresh data at once).
 pub fn run(app: &mut App, id: &'static str, params: Value) {
     if let Err(why) = crate::ribbon::state(app, id) {
-        app.status = format!("{} {why}", app.lang.t("Unavailable:", "Indisponible :"));
+        app.status = crate::tr!(app.lang, "Unavailable: {why}", "Indisponible : {why}", why);
         return;
     }
     let text = |k: &str| params.get(k).and_then(Value::as_str).map(str::to_string);

@@ -1,11 +1,12 @@
 //! Remote mode against an in-process `bicraft-cli serve` with API tokens: a reader and an editor
 //! connect, see the saved report and click on it (their views only); a wrong token is a clear
-//! 401; a server restart is survived.
+//! 401; a server restart is survived; a command stopped here stops on the server, alone.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bicraft_auth::tokens::{self, entry_json};
@@ -183,4 +184,57 @@ fn authentication_failures_are_shown() {
     let mut h = harness(app_for(addr, &t.reader), (900.0, 600.0));
     wait(&mut h, "the network error", |a| a.error.is_some());
     assert!(h.state().error.clone().unwrap().contains("cannot reach"));
+}
+
+/// Raising one command's flag closes its connection only: the server stops that preview, and
+/// another user's runs on.
+#[test]
+fn a_stopped_command_stops_on_the_server_alone() {
+    // far longer than the test: only a cancel ends it
+    let long = json!({"timeout_ms": 600_000, "expression":
+        "#table({\"t\"}, {{List.Accumulate(List.Numbers(1, 100000), 0, (s, x) => \
+         s + List.Accumulate(List.Numbers(1, 100000), 0, (t, y) => t + y))}})"});
+    let t = Tokens {
+        editor: tokens::generate().unwrap(),
+        reader: tokens::generate().unwrap(),
+    };
+    let (dir, _) = workspace("remote-stop");
+    let server = start(dir.path(), &t, "127.0.0.1:0");
+    let addr = server.addr();
+    run(addr, &t.editor, "file.open", json!({"path": "shop.pbip"}));
+    let ask = |token: &str| {
+        let flag = Arc::new(AtomicBool::new(false));
+        let (stop, params) = (Arc::clone(&flag), long.clone());
+        let client = crate::remote::Client::new(&Server {
+            url: format!("http://{addr}"),
+            workspace: "a".into(),
+            token: token.into(),
+        });
+        let asked = std::thread::spawn(move || client.command_until("query.preview", &params, &stop));
+        (flag, asked)
+    };
+    let until = |what: &str, line: &str| {
+        let started = std::time::Instant::now();
+        while !server.metrics_text().lines().any(|l| l == line) {
+            assert!(started.elapsed() < Duration::from_secs(60), "never: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let cancelled =
+        |n: usize| format!("bicraft_commands_total{{command=\"query.preview\",outcome=\"cancelled\"}} {n}");
+    let (reader_stop, reader) = ask(&t.reader);
+    // twice: the second one runs beside the reader's only if stopping the first left it running
+    for n in 1..=2 {
+        let (editor_stop, editor) = ask(&t.editor);
+        until("both running", "bicraft_tool_calls_running 2");
+        editor_stop.store(true, Ordering::SeqCst);
+        assert_eq!(editor.join().unwrap(), Err(bicraft_engine::CANCELLED.to_string()));
+        until("only the editor's stopped", &cancelled(n));
+        until("the reader's still running", "bicraft_tool_calls_running 1");
+    }
+    assert!(!reader.is_finished(), "another user's preview was stopped");
+
+    reader_stop.store(true, Ordering::SeqCst);
+    assert_eq!(reader.join().unwrap(), Err(bicraft_engine::CANCELLED.to_string()));
+    until("the reader's stopped", &cancelled(3));
 }

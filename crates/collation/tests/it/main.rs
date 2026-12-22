@@ -3,7 +3,8 @@
 
 use std::cmp::Ordering;
 
-use bicraft_collation::{Collation, desktop};
+use bicraft_collation::Collation;
+use bicraft_collation::desktop::TextOrder;
 use serde_json::Value;
 
 fn doc(name: &str) -> Value {
@@ -32,7 +33,7 @@ fn up_to_ties(order: &[String]) -> Vec<String> {
     for t in order {
         if run
             .last()
-            .is_some_and(|last| desktop::compare_without_case(last, t) != Ordering::Equal)
+            .is_some_and(|last| TextOrder::default().compare_without_case(last, t) != Ordering::Equal)
         {
             run.sort();
             out.append(&mut run);
@@ -70,7 +71,7 @@ fn the_default_order_is_desktops_own_sort_of_a_stored_column() {
     }
     // one order: the DAX evaluator's key sorts as the writer's collation compares
     let mut keyed = desktop_order.clone();
-    keyed.sort_by_key(|t| desktop::sort_key(t));
+    keyed.sort_by_key(|t| TextOrder::default().sort_key(t));
     let mut compared = desktop_order;
     compared.sort_by(|a, b| c.compare(a, b));
     assert_eq!(keyed, compared);

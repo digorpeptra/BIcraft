@@ -237,7 +237,9 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
             }
             Ok(Request::Command { tag, id, params }) => {
                 let before = session.revision;
-                let result = session.execute(&id, &params);
+                // a preview a newer one replaces stops (its own flag, `CallFlags`)
+                let result = session.execute_with_cancel(&id, &params, link.calls.flag(tag));
+                link.calls.done(tag);
                 // a Cancel was for this command (or came after it): the next ones run in full
                 link.cancel.store(false, std::sync::atomic::Ordering::SeqCst);
                 // the session may have moved to another file (Save As, a new project, Open)
@@ -260,6 +262,10 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
             Ok(Request::ListFiles) => link.send(Update::Files(Err(
                 "a local file has no server workspace: use Open".into(),
             ))),
+            Ok(Request::EmbedTokens { tag, .. }) => link.send(Update::Ran {
+                tag,
+                result: Err("embed tokens are a BIcraft server's: connect to one".into()),
+            }),
             // a recovered model has no file to read again until it is saved
             Ok(Request::Reload) if path.as_os_str().is_empty() => {
                 left = publish(&session, &mut seq, link);

@@ -1418,3 +1418,72 @@ fn click_on(h: &mut Harness<'_, App>, pos: Pos2) {
     }
     steps(h, 4);
 }
+
+/// A generated model of 200 tables of 25 columns and 25 measures each (10,000 fields), in display
+/// folders, with one measure `Needle margin` deep in table T123's folders.
+fn large_model() -> Value {
+    let tables: Vec<Value> = (0..200)
+        .map(|t| {
+            let columns: Vec<Value> = (0..25)
+                .map(|k| {
+                    json!({"name": format!("Col {t:03} {k:02}"), "data_type": "string",
+                                "display_folder": "Attributes\\Main"})
+                })
+                .collect();
+            let measures: Vec<Value> = (0..25)
+                .map(|k| {
+                    let name = if t == 123 && k == 7 {
+                        "Needle margin".to_string()
+                    } else {
+                        format!("Measure {t:03} {k:02}")
+                    };
+                    json!({"name": name, "display_folder": "KPIs\\Deep"})
+                })
+                .collect();
+            json!({"name": format!("T{t:03}"), "columns": columns, "measures": measures})
+        })
+        .collect();
+    json!({"revision": 1, "model": {"tables": tables}, "report": {"pages": [{"name": "p", "visuals": []}]}})
+}
+
+/// The Data pane of a large model (G222): frames without a keystroke do no work on its 10,000
+/// fields, a keystroke filters them in one pass (the trees are built once per snapshot), a match
+/// inside display folders opens its folders, and Enter or the Down arrow in the search box takes
+/// the focus to the first match.
+#[test]
+fn the_data_pane_search_of_a_large_model_works_per_keystroke() {
+    const FIELDS: u64 = 10_000;
+    let mut app = App::new("en-US", fixed(Caps::DESKTOP, None));
+    app.loaded = Some(loaded(large_model()));
+    let mut h = harness(app, (1400.0, 900.0));
+    steps(&mut h, 4);
+    let idle = crate::panes::tree_work_done();
+    steps(&mut h, 5);
+    assert_eq!(crate::panes::tree_work_done(), idle, "frames without a keystroke");
+    h.get_by_label("Search the fields").click();
+    steps(&mut h, 2);
+    let mut per_key = Vec::new();
+    for c in "needle".chars() {
+        let before = crate::panes::tree_work_done();
+        h.event(Event::Text(c.to_string()));
+        steps(&mut h, 3);
+        per_key.push(crate::panes::tree_work_done() - before);
+    }
+    assert!(
+        per_key.iter().all(|w| *w > 0 && *w < 2 * FIELDS),
+        "one pass over the fields per keystroke: {per_key:?}"
+    );
+    assert_eq!(h.state().panes.search, "needle");
+    // the match, two folders deep, is shown; the other fields are not
+    assert!(h.query_by_label("Needle margin").is_some());
+    assert!(h.query_by_label("Measure 123 06").is_none());
+    // Enter takes the focus to it, as the Down arrow does
+    h.key_press(Key::Enter);
+    steps(&mut h, 3);
+    assert!(h.get_by_label("Needle margin").is_focused(), "Enter");
+    h.get_by_label("Search the fields").click();
+    steps(&mut h, 2);
+    h.key_press(Key::ArrowDown);
+    steps(&mut h, 3);
+    assert!(h.get_by_label("Needle margin").is_focused(), "Down arrow");
+}

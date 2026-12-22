@@ -88,7 +88,7 @@ fn shop() -> Session {
         ("role.add", json!({"name": "Custom"})),
         (
             "role.set_filter",
-            json!({"role": "Custom", "table": "Region", "filter_expression": "[Manager] = CUSTOMDATA()"}),
+            json!({"role": "Custom", "table": "Region", "filter_expression": "[Manager] = USEROBJECTID()"}),
         ),
         ("report.new", json!({})),
     ];

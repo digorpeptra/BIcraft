@@ -492,6 +492,40 @@ pub fn tmdl_read(data: &[u8]) {
     }
 }
 
+/// Three frames `[base, ours, theirs]` as lossy UTF-8 text.
+fn three_texts(data: &[u8]) -> [String; 3] {
+    let parts = frames(data, 3);
+    let text = |i: usize| String::from_utf8_lossy(parts.get(i).copied().unwrap_or_default()).into_owned();
+    [text(0), text(1), text(2)]
+}
+
+pub fn tmdl_merge(data: &[u8]) {
+    let [b, o, t] = three_texts(data);
+    let readable = [&b, &o, &t]
+        .iter()
+        .all(|t| bicraft_tmdl::parse("x.tmdl", t).is_ok());
+    if let Ok(m) = bicraft_tmdl::merge("x.tmdl", &b, &o, &t)
+        && readable
+        && m.conflicts.is_empty()
+        && let Err(e) = bicraft_tmdl::parse("x.tmdl", &m.text)
+    {
+        panic!("a clean merge must parse: {e}");
+    }
+}
+
+pub fn json_merge(data: &[u8]) {
+    let [b, o, t] = three_texts(data);
+    let valid = [&b, &o, &t]
+        .iter()
+        .all(|t| serde_json::from_str::<Value>(t).is_ok());
+    if let Ok(m) = bicraft_diff::merge::merge_json(&b, &o, &t)
+        && valid
+        && let Err(e) = serde_json::from_str::<Value>(&m.text)
+    {
+        panic!("a merge must be JSON: {e}");
+    }
+}
+
 /// Input: documents (see [`docs`]), paths relative to the report root.
 pub fn pbir_read(data: &[u8]) {
     let docs = docs(data);

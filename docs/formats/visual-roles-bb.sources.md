@@ -4,7 +4,7 @@ The public documentation read and the black-box tests run to establish the per-v
 roles. The facts and their tags are in [visual-roles-bb.md](visual-roles-bb.md).
 
 Desktop opens reports BIcraft generates and the rendered page is observed (DevTools port of its
-WebView2, the render-oracle convention of `tools/render-oracle`). Every test in the first table
+WebView2, the render-oracle convention of `oracles/render-oracle`). Every test in the first table
 ran on Power BI Desktop 2.159.883.0.
 
 ## Roles of the built-in visuals (2026-10-28)

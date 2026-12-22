@@ -69,8 +69,10 @@ finished report, its dates moved to the last complete month, from File › New's
 **Power Query.** BIcraft's own M evaluator in Rust (`crates/data`, [formats/data-sources.md](formats/data-sources.md)):
 the language, a library checked against Desktop's M engine (see [DAX and M engines](#dax-and-m-engines)),
 `#shared`, `#sections` and `Expression.Evaluate` (queries read lazily, inside the firewall; G108),
+common steps run over blocks of columns on every core (G248),
 the privacy firewall, query folding for the database connectors; the Power Query editor (steps,
-transforms, preview, profiling, dependencies, query groups, functions tied to their query; its
+transforms, preview, each step's preview kept once read and renames that evaluate nothing,
+profiling, dependencies, query groups, functions tied to their query; its
 output opened and saved in Desktop 2.161.851.0), the Navigator, `.pbids` files and
 the Advanced editor with formatting, completion and signature help.
 
@@ -93,7 +95,8 @@ bookmarks, view as a role, and export a page to PDF (tagged) or a visual's data 
 
 **Testing a project.** `bicraft-cli test` runs DAX assertions, model and report rules from a
 `bicraft.tests.yaml`, with JUnit or SARIF output ([ci-tests.md](ci-tests.md)); `bicraft-cli diff`
-compares two models and reports ([diff.md](diff.md)); `file.redact` writes a copy without
+compares two models and reports, and `bicraft-cli merge` (also a git merge driver) merges two
+branches of a project file by object ([diff.md](diff.md)); `file.redact` writes a copy without
 connection details, credentials, paths and, on request, text values.
 
 ## Supported formats
@@ -138,7 +141,7 @@ synthetic report: mean similarity 0.981 over 27 visual families ([render.md](ren
 | Table and matrix (totals, subtotals at every level, expand and collapse, data bars, icons, URLs) | supported | supported | Matrix expansion and its saved state agree with Desktop 2.161.851.0 (G51); rows and wide columns scroll in the app and the HTML viewer (#35), a matrix's row headers staying in place; a matrix scrolls through every column group the report gives the visual; a table scrolls through every row of its result in the app, read 1,000 at a time past the first 1,000 (`visual.rows`; with visual calculations or Show value as up to 1,000,000 rows, computed over the whole table), a matrix through every body row of results up to 1,000,000 data rows, with its subtotals and grand total (G165) |
 | Slicers (list, dropdown, tiles, range, relative date, button, text) | supported | supported | A list, new list, button or horizontal tile slicer with more items than fit scrolls in the app and the HTML viewer (up to 1,000 values, G165), and in the app through every value of a one-field slicer (a dropdown's open list and its search too) and every top-level item of a hierarchy slicer, read a window at a time (`visual.rows`); slicer items are in the accessibility tree and reachable from the keyboard in both (G173, G175) |
 | Text boxes, shapes, buttons, images, page navigator | supported | supported | Button looks not compared with Desktop (G52) |
-| Icons (Insert › Icons: 2,177 Lucide icons, EN and FR search, theme or hex colour; `icon.add`) | supported | supported | Stored as an SVG image visual; not opened in Desktop yet, colour fixed at insertion (G147) |
+| Icons (Insert › Icons: 2,177 Lucide icons, EN and FR search, theme or hex colour; `icon.add`) | supported | supported | Stored as an SVG image visual, drawn and kept by Desktop 2.161.851.0; colour fixed at insertion (G147) |
 | Bookmark navigator | supported | not drawn | |
 | Decomposition tree | supported | not drawn | Desktop's horizontal scroll of a tree wider than the visual not observed (G34) |
 | Maps: map, filled map, shape map, Azure Maps | partial | not drawn | Offline only: countries and Natural Earth places, custom TopoJSON or GeoJSON shape maps; no online tiles (G92) |
@@ -147,6 +150,12 @@ synthetic report: mean similarity 0.981 over 27 visual families ([render.md](ren
 | Custom visuals (`.pbiviz`) | partial: a placeholder with the package's icon and name | not drawn | Desktop runs them; BIcraft never runs a custom visual's script (G80) |
 | Q&A, smart narrative | not drawn | not drawn | (G131) |
 | Python and R visuals; Power Apps, Power Automate, paginated report and metrics visuals | out of scope | out of scope | BIcraft never runs a visual's script; the others need a closed service |
+
+**Text in every script.** Latin, Greek and Cyrillic text and common symbols draw with bundled fonts. Chinese,
+Japanese, Korean, Thai, Hindi, Arabic, Hebrew and others draw with a font of the computer, or of the
+server in the browser (`--font-dir`), and as boxes without one, which the app and `report.render` say
+([render.md](render.md#characters-the-bundled-faces-lack-in-the-app-2026-12-22), G43). Hebrew and Arabic
+are not reordered beside numbers or other text (G254).
 
 **BIcraft's own visuals.** Fourteen Power BI custom visuals, written in TypeScript in this
 repository, built by `bicraft_tsbuild` (no Node) and embedded in a report on first use, so
@@ -278,7 +287,7 @@ CSV are loaded whole in memory (G50).
   rows and bytes, the library recorded against Desktop's M engine (every recorded signature
   agrees; the functions Desktop has and BIcraft lacks are counted in
   [dax-oracle.md](dax-oracle.md) "M signatures"), Desktop's number and date conversions per
-  culture (59 cultures, [formats/locales.md](formats/locales.md)), static checks without
+  culture (64 cultures, five of them from CLDR alone, [formats/locales.md](formats/locales.md)), static checks without
   evaluation, a formatter, completion, hover and signature help. M error messages are in English.
 - **Speed**: BIcraft's own numbers on synthetic models from 10 k to 100 M fact rows are in
   [benchmarks.md](benchmarks.md); the 100 M tier was measured once, not against reference results
@@ -290,22 +299,27 @@ CSV are loaded whole in memory (G50).
   browser (WebAssembly, through `bicraft-cli view` or `serve`), drawing the same pixels. Views:
   Report, Data, Model, DAX query, TMDL and Validation; the ribbon, the formula bar, the Data,
   Build, Format, Filters, Selection, Bookmarks and Sync slicers panes, the Power Query editor,
-  canvas editing, the command palette (Ctrl+Shift+P). Every engine command has its button
+  canvas editing (the Format pane formats several selected visuals at once: their shared cards,
+  mixed values, one undo step, a Size and position card with X, Y, width, height and a
+  lock-aspect toggle; the Data pane's search stays a pass per keystroke on a model of
+  10,000 fields, G222), the command palette (Ctrl+Shift+P). Every engine command has its button
   (`every_command_has_a_button`). Light, dark and high-contrast themes; English and French; an
   AccessKit tree with every control named, keyboard navigation to every control and visual
   ([desktop.md](desktop.md), [webui.md](webui.md), [design.md](design.md)). An opt-in control
   channel lets agents drive the running app and take screenshots. The Linux desktop app has not
   been run in a full desktop session; the macOS build is not yet made (AGENTS.md §5).
 - **The CLI** (`bicraft-cli`): `inspect`, `convert`, `new-project`, `run` (any command), `diff`,
-  `import`, `validate-dax`, `validate-model`, `validate-report`, `validate-dax-query`,
-  `validate-m`, `dax-query`, `analyze`, `usage`, `unused`, `test`, `refresh`, `render`,
+  `merge`, `merge-driver`, `import`, `validate-dax`, `validate-model`, `validate-report`,
+  `validate-dax-query`, `validate-m`, `dax-query`, `analyze`, `usage`, `unused`, `test`, `refresh`, `render`,
   `export-pdf`, `vpax`, `redact`, `rdl`, `visual`, `sources`, `env`, `view`, `ui`, `serve`, `controller`,
   `mcp`, `lsp` and `setup`.
 - **Language server** (`bicraft-cli lsp`, stdio): diagnostics with exact ranges, completion,
   hover, signature help, go to definition and formatting for a PBIP project's `.tmdl`, `.dax` and
-  `.m` files, from the checks the formula bar, the Advanced editor and the TMDL view run, against
-  the model with the editor's unsaved TMDL buffers in place ([lsp.md](lsp.md)). No TMDL
-  formatting, and no checks of the M inside TMDL files yet (G214).
+  `.m` files, the M of TMDL partitions and shared expressions included, from the checks the
+  formula bar, the Advanced editor and the TMDL view run, against the model with the editor's
+  unsaved TMDL or `model.bim` buffers in place, with references, rename, document symbols and
+  quick fixes ([lsp.md](lsp.md)). TMDL formatting keeps every entry and gives the same model.
+  Rename and quick fixes need a TMDL model.
 - **MCP** (`bicraft-cli mcp`, stdio): 37 tools, among them `list_commands`, `run_command` and
   `batch`, which reach all 323 engine commands; a `batch` step can use a value an earlier step
   answered (`{"$ref": "0.visual"}`); the same results as the CLI because both run the
@@ -314,11 +328,12 @@ CSV are loaded whole in memory (G50).
 - **Server mode** (`bicraft-cli serve --root DIR`): a confined workspace over HTTP, or HTTPS served
   by the server itself (`--tls-cert`, client certificates optional or required), with editor and reader roles,
   model roles (row-level and object security, the model's metadata included) applied to readers
-  by their grants,
+  by their grants (with `USERPRINCIPALNAME()` and `CUSTOMDATA()` in their filters),
   concurrent sessions, auto-recovery, viewer exports under the role policy, a viewer for readers
   without editing tools, and one report embedded in another site through short-lived signed embed
   tokens, framed only by the origins the operator allows, renewed inside the frame and revocable
-  by an owner (both Helm charts)
+  by an owner (both Helm charts), made, listed and revoked in the app by an owner, exporting (PDF, a visual's data) only when the token allows it, with a plain message in place of the report once access has ended
+  and the report in words for screen readers
   ([server-mode.md](server-mode.md), [auth.md](auth.md), [embedding.md](embedding.md)). OIDC sign-in is tested only against a
   local test provider; the Kubernetes image, Helm charts and controller only in a local kind
   cluster ([kubernetes.md](kubernetes.md)): a preview, **untested** in production. What is

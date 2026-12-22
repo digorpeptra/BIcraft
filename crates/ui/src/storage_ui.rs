@@ -198,11 +198,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                 crate::icons::paint(ui.painter(), r, Icon::Warning, t.text, false);
                 ui.label(
-                    RichText::new(format!(
-                        "{} {}",
-                        l.t("Switch to Import:", "Passer en importation :"),
-                        c.table
-                    ))
+                    RichText::new(crate::tr!(l, "Switch to Import: {table}", "Passer en importation : {table}", table = c.table))
                     .strong(),
                 );
             });

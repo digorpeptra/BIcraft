@@ -542,7 +542,7 @@ pub fn poll_paste(app: &mut App, pad: Pad) {
         }
         Ok(_) => {}
         Err(e) => {
-            app.status = format!("{} {e}", l.t("Paste:", "Coller :"));
+            app.status = crate::tr!(l, "Paste: {error}", "Coller : {error}", error = e);
         }
     }
 }
@@ -674,12 +674,12 @@ fn replace(app: &mut App, pad: Pad, all: bool) {
     let n = f.matches(text).len();
     f.current = if n == 0 { 0 } else { f.current.min(n - 1) };
     let k = picked.len();
-    app.status = match (l, k) {
-        (Lang::En, 1) => "1 match replaced.".to_string(),
-        (Lang::En, _) => format!("{k} matches replaced."),
-        (Lang::Fr, 1) => "1 correspondance remplacée.".to_string(),
-        (Lang::Fr, _) => format!("{k} correspondances remplacées."),
-    };
+    app.status = crate::trn!(
+        l,
+        k,
+        ["{n} match replaced.", "{n} matches replaced."],
+        ["{n} correspondance remplacée.", "{n} correspondances remplacées."]
+    );
 }
 
 /// The marks of the find row's matches in `text`, the current one stronger.
@@ -863,7 +863,13 @@ pub fn find_row(app: &mut App, ui: &mut Ui, pad: Pad) {
         } else if n == 0 {
             l.t("No match", "Aucune correspondance").to_string()
         } else {
-            format!("{} {} {n}", f.current + 1, l.t("of", "sur"))
+            crate::tr!(
+                l,
+                "{current} of {n}",
+                "{current} sur {n}",
+                current = f.current + 1,
+                n
+            )
         };
         ui.label(RichText::new(count).size(12.0).color(t.text_dim));
         prev |= widgets::icon_toggle(

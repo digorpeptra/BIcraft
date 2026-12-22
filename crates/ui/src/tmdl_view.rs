@@ -743,15 +743,20 @@ fn applied_text(v: &Value, l: Lang) -> String {
     };
     let (added, replaced) = (count("added"), count("replaced"));
     let warnings = v.get("warnings").and_then(Value::as_array).map_or(0, Vec::len);
-    let mut s = match l {
-        Lang::En => format!("Script applied: {added} added, {replaced} replaced."),
-        Lang::Fr => format!("Script appliqué : {added} ajouté(s), {replaced} remplacé(s)."),
-    };
+    let mut s = crate::tr!(
+        l,
+        "Script applied: {added} added, {replaced} replaced.",
+        "Script appliqué : {added} ajouté(s), {replaced} remplacé(s).",
+        added,
+        replaced
+    );
     if warnings > 0 {
-        s.push_str(&match l {
-            Lang::En => format!(" {warnings} DAX warning(s)."),
-            Lang::Fr => format!(" {warnings} avertissement(s) DAX."),
-        });
+        s.push_str(&crate::trn!(
+            l,
+            warnings,
+            [" {n} DAX warning.", " {n} DAX warnings."],
+            [" {n} avertissement DAX.", " {n} avertissements DAX."]
+        ));
     }
     s
 }
@@ -990,10 +995,7 @@ fn tool_bar(app: &mut App, ui: &mut Ui, act: &mut Act) {
         if r.on_hover_text(tip).clicked() && can {
             *act = Act::Preview;
         }
-        let label = match l {
-            Lang::En => format!("Problems ({problems})"),
-            Lang::Fr => format!("Problèmes ({problems})"),
-        };
+        let label = crate::tr!(l, "Problems ({problems})", "Problèmes ({problems})", problems);
         let icon = if problems > 0 { Icon::Warning } else { Icon::Check };
         let r = widgets::small_button(ui, icon, &label, true, pane == Some(Pane::Problems));
         if r.on_hover_text(l.t(
@@ -1182,10 +1184,13 @@ fn note_ui(app: &mut App, ui: &mut Ui) {
                 icons::paint(ui.painter(), r, icon, ink, false);
                 ui.label(RichText::new(word).font(theme::bold(13.0)).color(color));
                 if let Some((line, col)) = note.at {
-                    let label = match l {
-                        Lang::En => format!("Go to line {line}, column {col}"),
-                        Lang::Fr => format!("Aller à la ligne {line}, colonne {col}"),
-                    };
+                    let label = crate::tr!(
+                        l,
+                        "Go to line {line}, column {col}",
+                        "Aller à la ligne {line}, colonne {col}",
+                        line,
+                        col
+                    );
                     if ui.link(RichText::new(label).color(color)).clicked() {
                         go = Some((line, col));
                     }
@@ -1267,15 +1272,6 @@ pub fn diff_lines<'a>(before: &'a str, after: &'a str) -> Vec<(DiffSign, &'a str
     out
 }
 
-/// `added`, `replaced`, `renamed` in the window's language.
-fn action_word(action: &str, l: Lang) -> &'static str {
-    match action {
-        "added" => l.t("Added", "Ajouté"),
-        "renamed" => l.t("Renamed", "Renommé"),
-        _ => l.t("Replaced", "Remplacé"),
-    }
-}
-
 /// A change's title: `Added measure Sales[Total]`, `Renamed table Orders (was Sales)`.
 pub fn change_title(c: &Change, l: Lang) -> String {
     let name = match &c.table {
@@ -1283,12 +1279,14 @@ pub fn change_title(c: &Change, l: Lang) -> String {
         Some(t) if c.name.is_empty() => t.clone(),
         _ => c.name.clone(),
     };
-    let mut s = format!("{} {} {name}", action_word(&c.action, l), c.kind);
+    let kind = &c.kind;
+    let mut s = match c.action.as_str() {
+        "added" => crate::tr!(l, "Added {kind} {name}", "Ajouté {kind} {name}", kind, name),
+        "renamed" => crate::tr!(l, "Renamed {kind} {name}", "Renommé {kind} {name}", kind, name),
+        _ => crate::tr!(l, "Replaced {kind} {name}", "Remplacé {kind} {name}", kind, name),
+    };
     if let Some(from) = &c.from {
-        s.push_str(&match l {
-            Lang::En => format!(" (was {from})"),
-            Lang::Fr => format!(" (avant : {from})"),
-        });
+        s.push_str(&crate::tr!(l, " (was {from})", " (avant : {from})", from));
     }
     s
 }
@@ -1309,10 +1307,7 @@ fn pane_ui(app: &mut App, ui: &mut Ui) {
     let mut go = None;
     let mut show = Some(pane);
     ui.horizontal(|ui| {
-        let label = match l {
-            Lang::En => format!("Problems ({count})"),
-            Lang::Fr => format!("Problèmes ({count})"),
-        };
+        let label = crate::tr!(l, "Problems ({count})", "Problèmes ({count})", count);
         if widgets::tab(ui, &label, pane == Pane::Problems, false).clicked() {
             show = Some(Pane::Problems);
         }
@@ -1365,10 +1360,13 @@ fn pane_ui(app: &mut App, ui: &mut Ui) {
                         } else {
                             (Icon::Info, t.warn, l.t("Warning", "Avertissement"))
                         };
-                        let at = match l {
-                            Lang::En => format!("Line {}, column {}", p.line, p.column),
-                            Lang::Fr => format!("Ligne {}, colonne {}", p.line, p.column),
-                        };
+                        let at = crate::tr!(
+                            l,
+                            "Line {line}, column {column}",
+                            "Ligne {line}, colonne {column}",
+                            line = p.line,
+                            column = p.column
+                        );
                         let row = ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                             icons::paint(ui.painter(), r, icon, ink, false);
@@ -1534,10 +1532,7 @@ fn tab_strip(app: &mut App, ui: &mut Ui) {
                         ui.painter().rect_filled(cr, CornerRadius::same(4), t.hover);
                     }
                     icons::paint(ui.painter(), cr.shrink(4.0), Icon::Close, t.text_dim, false);
-                    let tip = match l {
-                        Lang::En => format!("Close {}", q.name),
-                        Lang::Fr => format!("Fermer {}", q.name),
-                    };
+                    let tip = crate::tr!(l, "Close {name}", "Fermer {name}", name = q.name);
                     cresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
                     if cresp.on_hover_text(tip.clone()).clicked() {
                         a.close = Some(q.id);

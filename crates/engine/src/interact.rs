@@ -206,6 +206,9 @@ pub struct ViewAs {
     pub roles: Vec<String>,
     /// "Other user": what `USERPRINCIPALNAME()` and `USERNAME()` return (`None`: empty text).
     pub user: Option<String>,
+    /// What `CUSTOMDATA()` returns (`None`: blank): a server gives it to its reader
+    /// ([`crate::ServedRoles`]), never `view.interact`.
+    pub custom_data: Option<String>,
 }
 
 impl ViewAs {
@@ -1217,7 +1220,11 @@ fn view_as_action(s: &Session, current: &mut Interactions, p: &Value) -> Result<
             return Err("View as: under the server's model roles the user is the signed-in identity".into());
         }
     }
-    let next = (!roles.is_empty() || user.is_some()).then_some(ViewAs { roles, user });
+    let next = (!roles.is_empty() || user.is_some()).then_some(ViewAs {
+        roles,
+        user,
+        custom_data: None,
+    });
     let changed = next != current.view_as;
     if changed {
         if next.is_none() {

@@ -1,5 +1,5 @@
 //! Unit tests: the value decoders on bytes built here, and the databases of
-//! `tools/access-fixtures/make-fixtures.ps1` (`tests/data`) against the rows the script wrote
+//! `oracles/access-fixtures/make-fixtures.ps1` (`tests/data`) against the rows the script wrote
 //! next to them (`items.tsv`).
 
 use crate::row::{date_time, text};

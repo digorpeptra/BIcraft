@@ -1,5 +1,5 @@
 Synthetic Access databases for bicraft-access (G108), created on 2026-12-13 by
-tools/access-fixtures/make-fixtures.ps1 with the Access database engine of Microsoft Access
+oracles/access-fixtures/make-fixtures.ps1 with the Access database engine of Microsoft Access
 16.0.20625.20206 (Microsoft 365), through DAO 12.0 and the ACE OLE DB provider. Every row is
 computed by the script from its number; nothing comes from real data or from Microsoft samples.
 
@@ -19,5 +19,5 @@ computed by the script from its number; nothing comes from real data or from Mic
   Regenerated on 2026-12-13 with the same Access release.
 
 Regenerate with:
-  powershell -NoProfile -File tools/access-fixtures/make-fixtures.ps1 -Out crates/access/tests/data
+  powershell -NoProfile -File oracles/access-fixtures/make-fixtures.ps1 -Out crates/access/tests/data
 (the databases' bytes change at each run: they hold their creation time).

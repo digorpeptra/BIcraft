@@ -244,6 +244,133 @@ or skipped. A revision is capped at 100,000 files and 8 GiB.
 `--git` and the external-diff form run git. They exist only in the CLI: no engine command
 spawns git, so they cannot be reached over MCP or HTTP.
 
+## Merging branches
+
+Git merges text line by line. Two branches of a PBIP project that change different objects of
+one file then conflict: two measures added to the same table's `.tmdl` file, a visual moved on
+one branch and retitled on the other, or a save that only changed the order of objects.
+`bicraft-cli merge` merges one file by object instead (crate `bicraft-tmdl` for TMDL,
+`bicraft-diff` for JSON; engine command `file.merge`).
+
+```sh
+bicraft-cli merge BASE OURS THEIRS                     # the merge on stdout
+bicraft-cli merge BASE OURS THEIRS -o OUT --report conflicts.json
+bicraft-cli merge-driver %O %A %B %P                   # as git's merge driver
+```
+
+`BASE` is the common ancestor and `OURS` and `THEIRS` are the two versions. The format comes from
+the file's name: `--path NAME` gives it when the files are temporary copies. Both commands exit 0
+when the merge is clean and 1 when conflicts are left; usage errors exit 2.
+
+### Set up git
+
+```gitattributes
+# .gitattributes
+*.tmdl merge=bicraft
+*.bim merge=bicraft
+report.json merge=bicraft
+pages.json merge=bicraft
+page.json merge=bicraft
+visual.json merge=bicraft
+bookmarks.json merge=bicraft
+*.bookmark.json merge=bicraft
+```
+
+```sh
+git config merge.bicraft.name "BIcraft merge by object"
+git config merge.bicraft.driver "bicraft-cli merge-driver %O %A %B %P"
+```
+
+Git then calls the driver for each of these files that changed on both branches. The driver
+writes the result into `%A` and lists the conflicts on stderr. When it cannot merge a file by
+object, it merges it line by line with `git merge-file` and says so on stderr. This happens for
+another kind of file, or for a version that does not read. Git always gets a result.
+
+A PBIP project merged from two branches (a measure added on each, a visual moved on one and retitled
+on the other, a page added on one) opened in Power BI Desktop 2.161.851.0 (Store edition, French UI), 2026-12-22
+with no message, every visual drew its data, and the project Desktop saved differed from the
+merged one only by what Desktop adds to any file (its base theme, its linguistic schema).
+
+### What is merged by object
+
+- **TMDL** (`.tmdl`): every entry of the file is matched by kind and name, then by `lineageTag`
+  among the unmatched ones. Entries are tables, columns, measures, hierarchies and their levels,
+  partitions, relationships, roles and their table permissions, perspectives, cultures,
+  annotations, expressions, and `ref` lines. Each entry's expression, description, name and
+  properties merge one by one.
+- **TMSL** (`model.bim`) **and PBIR JSON** (`report.json`, `pages.json`, `page.json`,
+  `visual.json`, `bookmarks.json`, `*.bookmark.json`): objects merge key by key. Arrays whose
+  items all have a `name` merge item by item, matched by name and then by `lineageTag`. This
+  covers tables, columns, measures, partitions, relationships, roles, annotations, filters and
+  bookmarks. `pageOrder` merges as a set of page names. Other arrays of objects with the same
+  length on all three sides merge index by index, such as a visual's formatting objects. Any
+  other array is one value.
+
+The rules, for each value:
+
+| Base → ours | Base → theirs | Result |
+|---|---|---|
+| unchanged | changed | theirs |
+| changed | unchanged | ours |
+| changed | changed the same way | that value |
+| changed | changed another way | conflict |
+| unchanged | deleted | deleted |
+| changed | deleted (or the reverse) | conflict |
+| (absent) | added | added; added on both sides under one name, the two merge with no base |
+
+- A rename recognised by `lineageTag` on one side and an edit on the other both apply. DAX that
+  refers to the old name is not rewritten.
+- Order changes alone are not changes. Objects come in ours' order, and an object theirs added
+  follows the object it follows in theirs.
+- Everything theirs did not change keeps ours' text byte for byte, so the merge's diff against
+  ours shows only theirs' changes. When either side is unchanged, the other side's file is the
+  result as it is.
+- Noise is never a conflict. When `$schema`, the timestamps or the `PBIDesktopVersion` and
+  `PBI_ProTooling` annotations change on both sides, ours' value is kept.
+
+### Conflicts
+
+Each conflict is reported with the object's path, the property, and the base, ours and theirs
+values. The report goes to `--report FILE` (JSON), to the answer's `conflicts`, and to stderr:
+
+```text
+bicraft: CONFLICT (by object) in definition/tables/Sales.tmdl: table Sales / measure Total: expression
+```
+
+The written file keeps ours' value. In a `.tmdl` file, an expression (DAX or M) or a description
+that both sides changed gets git's usual conflict markers around that one object's lines, and
+the rest of the file stays as merged. This shows as:
+
+    table Sales
+    	lineageTag: …
+
+    <<<<<<< ours
+    	measure Total = SUM(Sales[Amount]) * 2
+    =======
+    	measure Total = SUM(Sales[Amount]) + 1
+    >>>>>>> theirs
+    		formatString: 0
+
+Pick one version, remove the markers, then `git add` the file. Other TMDL properties (a format
+string, a data type, a name) and every conflict in a JSON file keep ours' value with no marker,
+because JSON cannot hold them: the report is where these conflicts show.
+
+Over MCP, `file.merge` takes `{base, ours, theirs, path?, out?, report?}`. Without `out`, the
+answer carries the merged `text` and nothing is written, so a reader may run it. In server mode
+every path follows the workspace sandbox.
+
+### Limits
+
+- One file at a time, as git calls drivers. The merge does not check references across files,
+  such as a relationship to a table the other branch deleted. Open the merged project and run
+  `bicraft-cli validate-model` after a merge.
+- Both versions of a `.tmdl` file are expected to use the same indentation (Desktop writes
+  tabs). A merge that would not read back is refused, and the driver then merges the file line
+  by line.
+- A JSON file whose merge differs from ours is pretty-printed again with ours' indentation, line
+  endings and final newline. Key order and array order stay ours'.
+- Each version is at most 64 MiB. Past 64 levels of JSON nesting, values are compared whole.
+
 ## Bounded work on hostile input
 
 - **Metadata only.** A PBIX is opened with its `DataModel` left in the file. Only

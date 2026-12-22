@@ -993,8 +993,11 @@ fn cmp_text_is_the_collation_order_without_case() {
     for a in &words {
         for b in &words {
             assert_eq!(
-                super::cmp_text(a, b),
-                bicraft_locale::collation::compare_without_case(a, b),
+                super::TextOrder::default().compare_without_case(a, b),
+                {
+                    let key = |s| super::TextOrder::default().sort_key_without_case(s);
+                    key(a).cmp(&key(b))
+                },
                 "{a:?} vs {b:?}"
             );
         }
@@ -1032,8 +1035,8 @@ fn text_comparisons_follow_desktops_dax_order() {
     for (i, a) in words.iter().enumerate() {
         for (j, b) in words.iter().enumerate() {
             let want = group[i].cmp(&group[j]);
-            let lt = super::compares("<", &val(a), &val(b));
-            let eq = super::compares("=", &val(a), &val(b));
+            let lt = super::compares(super::TextOrder::default(), "<", &val(a), &val(b));
+            let eq = super::compares(super::TextOrder::default(), "=", &val(a), &val(b));
             if lt != Some(want.is_lt()) || eq != Some(want.is_eq()) {
                 wrong.push(format!("{a:?} {b:?}: Desktop {want:?}, lt {lt:?} eq {eq:?}"));
             }

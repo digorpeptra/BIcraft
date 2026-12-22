@@ -50,6 +50,8 @@ pub struct ServedRoles {
     pub roles: Vec<String>,
     /// The signed-in identity's name.
     pub user: String,
+    /// What `CUSTOMDATA()` returns for the caller (`None`: blank).
+    pub custom_data: Option<String>,
 }
 
 /// Restores the served roles it replaced when dropped ([`served_roles`]).
@@ -113,6 +115,11 @@ pub(crate) fn dax_epoch(epoch: u64) -> Guard {
 /// The epoch the running `dax.evaluate` started at (`None`: no evaluation on this thread).
 pub(crate) fn dax_epoch_now() -> Option<u64> {
     SCOPE.with(|s| s.borrow().dax_epoch)
+}
+
+/// The call's cancel flag, when it has one.
+pub(crate) fn cancel_flag() -> Option<Arc<AtomicBool>> {
+    SCOPE.with(|s| s.borrow().cancel.clone())
 }
 
 /// The call's cancel flag is raised.
@@ -210,6 +217,7 @@ fn effective_roles(
     Ok(crate::interact::ViewAs {
         roles,
         user: Some(served.user.clone()),
+        custom_data: served.custom_data.clone(),
     })
 }
 

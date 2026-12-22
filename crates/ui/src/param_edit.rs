@@ -101,12 +101,17 @@ pub fn answer(app: &mut App, r: Result<Value, String>) {
     };
     if let Some(list) = v.get("parameters").filter(|_| v.get("dry_run").is_some()) {
         let n = list.as_array().map_or(0, Vec::len);
-        app.status = format!(
-            "{n} {}",
-            l.t(
-                "parameters changed: refresh to load the tables with them",
-                "paramètres modifiés : actualisez pour charger les tables avec eux"
-            )
+        app.status = crate::trn!(
+            l,
+            n,
+            [
+                "{n} parameter changed: refresh to load the tables with it",
+                "{n} parameters changed: refresh to load the tables with them"
+            ],
+            [
+                "{n} paramètre modifié : actualisez pour charger les tables avec lui",
+                "{n} paramètres modifiés : actualisez pour charger les tables avec eux"
+            ]
         );
         app.cmd.param_edit = None;
         return;
@@ -168,16 +173,22 @@ fn value_of(row: &Row, l: Lang) -> Result<Value, String> {
     };
     match row.ty.to_ascii_lowercase().as_str() {
         "number" => number().ok_or_else(|| {
-            format!(
-                "{}: {}",
-                row.name,
-                l.t("a number is needed", "un nombre est attendu")
+            crate::tr!(
+                l,
+                "{name}: a number is needed",
+                "{name} : un nombre est attendu",
+                name = row.name
             )
         }),
         "logical" => match t.to_ascii_lowercase().as_str() {
             "true" => Ok(json!(true)),
             "false" => Ok(json!(false)),
-            _ => Err(format!("{}: {}", row.name, l.t("true or false", "true ou false"))),
+            _ => Err(crate::tr!(
+                l,
+                "{name}: true or false",
+                "{name} : true ou false",
+                name = row.name
+            )),
         },
         // an Any parameter that held a number keeps one
         "any" if row.number => Ok(number().unwrap_or_else(|| json!(row.text))),

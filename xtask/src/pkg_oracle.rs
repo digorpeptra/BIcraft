@@ -7,7 +7,7 @@
 //!   resource names are replaced by placeholders, so it is safe on local client files.
 //! - `mutate BASE.pbit BASE.pbix BASE_PROJECT_DIR OUT_DIR`: writes one variant per checked fact
 //!   (each changes one thing of a BIcraft-generated file) and `OUT_DIR/cases.json`
-//!   (`[{id, path, fact, expect}]`), the input of `tools/packaging-oracle/run.ps1`, which opens
+//!   (`[{id, path, fact, expect}]`), the input of `oracles/packaging-oracle/run.ps1`, which opens
 //!   each variant in Power BI Desktop and records whether Desktop accepts it.
 
 use std::collections::BTreeMap;

@@ -99,6 +99,7 @@ mod lineage;
 mod m_assist;
 mod m_error_context;
 mod measure_template;
+mod merge;
 mod model_doc;
 mod model_doc_render;
 mod model_get;
@@ -111,6 +112,7 @@ mod obs;
 mod opensearch;
 mod optimize;
 mod oracle;
+mod packed_rows;
 mod param_values;
 mod parameters;
 mod params;
@@ -697,6 +699,8 @@ pub struct Session {
     server: Option<sandbox::ServerConfig>,
     /// Raised from another thread to stop the running evaluation ([`Session::set_cancel`]).
     cancel: Option<Arc<AtomicBool>>,
+    /// The query steps' tables the previews keep for the next ones (`query_preview.rs`, G221).
+    pub(crate) kept_steps: query_preview::KeptSteps,
     /// The DAX query view's tabs of the open file (`dax_queries.rs`).
     pub(crate) dax_queries: dax_queries::State,
     /// The TMDL view's script tabs of the open file (`dax_queries.rs`).
@@ -739,6 +743,7 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "file.diff",
     "file.textconv",
     "rdl.outline",
+    "file.merge",
     "file.open_in_desktop",
     "model.summary",
     "model.validate",
@@ -975,10 +980,32 @@ impl Session {
 
     /// Sets (or clears) the flag another thread raises to stop the running command. The DAX
     /// evaluator checks it where it checks its time budget (`dax.evaluate` then fails with
-    /// [`CANCELLED`]); other commands run to completion. The MCP HTTP transport raises it when
+    /// [`CANCELLED`]), and so does the M evaluator of `query.preview` and `query.profile`;
+    /// other commands run to completion. The MCP HTTP transport raises it when
     /// the client closes the request's response stream.
     pub fn set_cancel(&mut self, flag: Option<Arc<AtomicBool>>) {
         self.cancel = flag;
+    }
+
+    /// [`Session::execute`] with `cancel` as this run's own cancel flag, beside the session's
+    /// ([`Session::set_cancel`]): raising it stops this run only (a preview a newer one replaces).
+    pub fn execute_with_cancel(
+        &mut self,
+        id: &str,
+        params: &Value,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Value, String> {
+        let _cancel = call_scope::cancel(cancel);
+        self.execute(id, params)
+    }
+
+    /// The flags that stop the running command: the session's and the call's own.
+    pub(crate) fn cancel_flags(&self) -> Vec<Arc<AtomicBool>> {
+        self.cancel
+            .iter()
+            .cloned()
+            .chain(call_scope::cancel_flag())
+            .collect()
     }
 
     /// Whether the cancel flag ([`Session::set_cancel`]) is raised.

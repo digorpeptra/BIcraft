@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
+use bicraft_render::fallback::Fallback;
 use bicraft_render::gantt::View as GanttView;
 use bicraft_render::states::Pointer;
 use bicraft_render::{FontBook, GridDots, PageImage, RenderOptions};
@@ -29,7 +30,8 @@ const MAX_PIXELS: u64 = 40_000_000;
 /// the author's grid drawn under the visuals (View › Gridlines: its step and dot side in
 /// thousandths of a report pixel and its colour; `None` for none), and the reader's today (a
 /// serial day: a Gantt's today line; `None` without a clock), and the tables' rows read past the
-/// snapshot's (`crate::visual_rows::Further::key`: 0 for none).
+/// snapshot's (`crate::visual_rows::Further::key`: 0 for none), and the faces found for the
+/// characters the bundled ones lack (`Fallback::generation`: 0 for none).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Key {
     pub seq: u64,
@@ -43,6 +45,7 @@ pub struct Key {
     pub rows: u64,
     pub grid: Option<(u32, u32, u32, [u8; 4])>,
     pub today: Option<i64>,
+    pub faces: u64,
 }
 
 /// The reader's view of each Gantt, by visual name: the app's view state
@@ -73,6 +76,7 @@ impl Key {
             rows: 0,
             grid: None,
             today: None,
+            faces: 0,
         }
     }
     /// The same page with the Gantts in the reader's views `g`.
@@ -119,6 +123,10 @@ impl Key {
     pub fn with_today(self, today: Option<i64>) -> Key {
         Key { today, ..self }
     }
+    /// The same page with the faces of generation `faces` found.
+    pub fn with_faces(self, faces: u64) -> Key {
+        Key { faces, ..self }
+    }
     /// The same page with the pointer at `p` (`None`: away from every button).
     pub fn with_pointer(self, p: Option<&Pointer>) -> Key {
         let pointer = p.map_or(0, |p| {
@@ -164,6 +172,7 @@ pub type Rendered = (Key, Result<Arc<PageImage>, String>);
 
 struct Job {
     key: Key,
+    turn: u64,
     snap: Arc<serde_json::Value>,
     assets: Arc<Assets>,
     pointer: Option<Pointer>,
@@ -172,11 +181,19 @@ struct Job {
     further: Further,
 }
 
-/// The pages' fonts: the bundled faces only (Selawik), in every shell, so the desktop draws
-/// the pixels the browser draws (decision of 2026-11-04, docs/design.md §3). `bicraft-cli render`
+/// The pages' fonts: the bundled faces (Selawik), in every shell, so the desktop draws the
+/// pixels the browser draws (decision of 2026-11-04, docs/design.md §3). `bicraft-cli render`
 /// keeps the system's fonts, for comparisons with Power BI Desktop.
 pub fn font_book() -> FontBook {
     FontBook::bundled_only()
+}
+
+/// [`font_book`], then `faces` for the characters the bundled faces lack ([`crate::faces`]).
+pub fn font_book_with(faces: Option<Arc<Fallback>>) -> FontBook {
+    match faces {
+        Some(f) => font_book().with_fallback(f),
+        None => font_book(),
+    }
 }
 
 /// Device pixels per report pixel under which the window's pages draw subpixel (LCD) text:
@@ -254,22 +271,33 @@ pub fn render_at(
 /// The render thread and its cache.
 pub struct Pages {
     tx: Option<Sender<Job>>,
-    rx: Option<Receiver<Rendered>>,
-    cache: Vec<Rendered>,
+    rx: Option<Receiver<(u64, Rendered)>>,
+    /// The pages kept, each with the turn it was last asked for in: what stands in for a page
+    /// being drawn is the page asked for last (the one shown, or one drawn since on the way
+    /// there), not the one drawn last.
+    cache: Vec<(u64, Rendered)>,
+    /// The turn of the page asked for now: one more each time another page is asked for.
+    turn: u64,
+    asked: Option<Key>,
     in_flight: Option<Key>,
     /// Renders on the window's thread (tests: deterministic frames).
     sync: Option<FontBook>,
+    /// Tests: no page is drawn, as while a slow one renders.
+    #[cfg(test)]
+    pub(crate) held: bool,
 }
 
 impl Pages {
-    /// A render thread that wakes the window with `notify` when a page is ready.
-    pub fn threaded(notify: Notify) -> Pages {
+    /// A render thread that wakes the window with `notify` when a page is ready, drawing with
+    /// [`font_book_with`] `faces`.
+    pub fn threaded(notify: Notify, faces: Option<Arc<Fallback>>) -> Pages {
+        let own = faces.clone();
         let (tx, jobs) = channel::<Job>();
-        let (done, rx) = channel::<Rendered>();
+        let (done, rx) = channel::<(u64, Rendered)>();
         let spawned = std::thread::Builder::new()
             .name("bicraft-render".into())
             .spawn(move || {
-                let fonts = font_book();
+                let fonts = font_book_with(own);
                 while let Ok(mut job) = jobs.recv() {
                     // only the latest request matters
                     loop {
@@ -292,7 +320,7 @@ impl Pages {
                         )
                     }))
                     .unwrap_or_else(|_| Err("internal error while rendering".into()));
-                    if done.send((job.key, r.map(Arc::new))).is_err() {
+                    if done.send((job.turn, (job.key, r.map(Arc::new)))).is_err() {
                         return;
                     }
                     notify();
@@ -303,8 +331,12 @@ impl Pages {
             tx: spawned.then_some(tx),
             rx: spawned.then_some(rx),
             cache: Vec::new(),
+            turn: 0,
+            asked: None,
             in_flight: None,
-            sync: (!spawned).then(font_book),
+            sync: (!spawned).then(|| font_book_with(faces)),
+            #[cfg(test)]
+            held: false,
         }
     }
 
@@ -314,34 +346,51 @@ impl Pages {
             tx: None,
             rx: None,
             cache: Vec::new(),
+            turn: 0,
+            asked: None,
             in_flight: None,
             sync: Some(fonts),
+            #[cfg(test)]
+            held: false,
         }
     }
 
     fn receive(&mut self) {
-        let got: Vec<Rendered> = match &self.rx {
+        let got: Vec<(u64, Rendered)> = match &self.rx {
             Some(rx) => rx.try_iter().collect(),
             None => return,
         };
-        for r in got {
+        for (turn, r) in got {
             if self.in_flight == Some(r.0) {
                 self.in_flight = None;
             }
-            self.store(r);
+            self.store(turn, r);
         }
     }
 
-    fn store(&mut self, r: Rendered) {
-        self.cache.retain(|c| c.0 != r.0);
-        self.cache.push(r);
-        if self.cache.len() > CACHE {
-            let _ = self.cache.remove(0);
+    /// Keeps page `r`, asked for in turn `turn`; past [`CACHE`] pages the one asked for longest
+    /// ago goes.
+    fn store(&mut self, turn: u64, r: Rendered) {
+        self.cache.retain(|(_, c)| c.0 != r.0);
+        self.cache.push((turn, r));
+        if self.cache.len() > CACHE
+            && let Some(oldest) = (0..self.cache.len()).min_by_key(|i| self.cache.get(*i).map(|c| c.0))
+        {
+            let _ = self.cache.remove(oldest);
         }
     }
 
-    /// The page for `key`, rendering it when missing; while it renders, the closest page already
-    /// drawn of the same snapshot (or an older one of the same page) stands in, scaled.
+    /// The page asked for last among those kept that `of` takes.
+    fn last_asked(&self, of: impl Fn(&Key) -> bool) -> Option<Rendered> {
+        self.cache
+            .iter()
+            .filter(|(_, c)| of(&c.0) && c.1.is_ok())
+            .max_by_key(|(turn, _)| *turn)
+            .map(|(_, c)| c.clone())
+    }
+
+    /// The page for `key`, rendering it when missing; while it renders, the page asked for last of
+    /// the same snapshot (or an older one of the same page) stands in, scaled.
     pub fn get(&mut self, loaded: &Loaded, key: Key) -> Option<Rendered> {
         self.get_at(
             loaded,
@@ -367,8 +416,18 @@ impl Pages {
         further: &Further,
     ) -> Option<Rendered> {
         self.receive();
-        if let Some(r) = self.cache.iter().find(|c| c.0 == key) {
+        if self.asked != Some(key) {
+            self.asked = Some(key);
+            self.turn = self.turn.saturating_add(1);
+        }
+        let turn = self.turn;
+        if let Some((t, r)) = self.cache.iter_mut().find(|(_, c)| c.0 == key) {
+            *t = turn;
             return Some(r.clone());
+        }
+        #[cfg(test)]
+        if self.held {
+            return self.stand_in(key);
         }
         if let Some(fonts) = &self.sync {
             let r = render_at(
@@ -382,14 +441,15 @@ impl Pages {
                 further,
             )
             .map(Arc::new);
-            self.store((key, r));
-            return self.cache.last().cloned();
+            self.store(turn, (key, r.clone()));
+            return Some((key, r));
         }
         if self.in_flight != Some(key)
             && let Some(tx) = &self.tx
         {
             let job = Job {
                 key,
+                turn,
                 snap: Arc::clone(&loaded.snap),
                 assets: Arc::clone(&loaded.assets),
                 pointer: pointer.cloned(),
@@ -401,24 +461,21 @@ impl Pages {
                 self.in_flight = Some(key);
             }
         }
-        self.cache
-            .iter()
-            .rev()
-            .find(|c| c.0.page == key.page && c.0.view == key.view && c.0.seq == key.seq && c.1.is_ok())
-            .or_else(|| {
-                self.cache
-                    .iter()
-                    .rev()
-                    .find(|c| c.0.page == key.page && c.0.view == key.view && c.1.is_ok())
-            })
-            .cloned()
+        self.stand_in(key)
+    }
+
+    /// The page that stands in for `key` while it is drawn.
+    fn stand_in(&self, key: Key) -> Option<Rendered> {
+        let same = |k: &Key| k.page == key.page && k.view == key.view;
+        self.last_asked(|k| same(k) && k.seq == key.seq)
+            .or_else(|| self.last_asked(same))
     }
 
     /// Drops the drawings of page `page` (every snapshot and scale), so it is drawn again: the
     /// Performance analyzer's Refresh visuals measures that drawing.
     pub fn forget(&mut self, page: usize) {
         self.receive();
-        self.cache.retain(|c| c.0.page != page);
+        self.cache.retain(|(_, c)| c.0.page != page);
         if self.in_flight.is_some_and(|k| k.page == page) {
             self.in_flight = None;
         }
@@ -432,5 +489,42 @@ impl Pages {
     /// Pages rendered and kept (tests).
     pub fn cached(&self) -> usize {
         self.cache.len()
+    }
+}
+
+#[cfg(test)]
+mod stand_in_tests {
+    use super::*;
+
+    /// G246: what stands in for a page being drawn is the page asked for last, not the one drawn
+    /// last: a page on the way to a position left since does not come back when it is done.
+    #[test]
+    fn a_page_drawn_late_does_not_replace_the_one_shown_since() {
+        let at = |first: usize| Key::new(1, 0, 1.0).with_scroll(&Scrolls::from([("t".to_string(), first)]));
+        let img = || {
+            Ok(Arc::new(PageImage {
+                page: String::new(),
+                display_name: String::new(),
+                width: 1,
+                height: 1,
+                scale: 1.0,
+                png: Vec::new(),
+                visuals: Vec::new(),
+                texts: Vec::new(),
+                hits: Vec::new(),
+                grids: Vec::new(),
+                rgba: vec![0; 4],
+            }))
+        };
+        let mut p = Pages::synchronous(FontBook::bundled_only());
+        p.store(1, (at(0), img()));
+        // asked for in turn 2, drawn after the reader went back to the first position (turn 3)
+        for (turn, first) in [(3, 0), (2, 500)] {
+            p.store(turn, (at(first), img()));
+        }
+        assert_eq!(p.stand_in(at(3)).map(|r| r.0), Some(at(0)));
+        // drawn on the way to the position asked for now: shown
+        p.store(4, (at(600), img()));
+        assert_eq!(p.stand_in(at(900)).map(|r| r.0), Some(at(600)));
     }
 }

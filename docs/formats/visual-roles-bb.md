@@ -18,7 +18,7 @@ The documentation pages and tests are listed in
 
 BIcraft generates a report (a model with text columns `T1`…`T10`, numeric columns, and measures
 `M1`…`M10`), Desktop opens it with its WebView2 DevTools port (the render-oracle convention of
-`tools/render-oracle`), and the harness observes the rendered page. The port sends mouse and drag
+`oracles/render-oracle`), and the harness observes the rendered page. The port sends mouse and drag
 events and reads the rendered DOM (visible text, element classes and ARIA labels).
 
 Four kinds of tests:

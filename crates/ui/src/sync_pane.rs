@@ -160,8 +160,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     egui::Panel::bottom("bicraft-sync-actions")
         .frame(egui::Frame::NONE)
         .show(ui, |ui| {
+            // above the field, which keeps its width in a language with a longer word
+            ui.label(l.t("Group", "Groupe"));
             ui.horizontal(|ui| {
-                ui.label(l.t("Group", "Groupe"));
                 let group = ui.add(
                     egui::TextEdit::singleline(&mut app.sync.group)
                         .desired_width((ui.available_width() - 40.0).max(60.0))
@@ -256,10 +257,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     }
                     let mut tip = row.label.clone();
                     if let Some(g) = &row.group {
-                        tip = format!(
-                            "{} — {} {g}",
-                            row.label,
-                            l.t("synchronized with", "synchronisé avec")
+                        tip = crate::tr!(
+                            l,
+                            "{label} — synchronized with {g}",
+                            "{label} — synchronisé avec {g}",
+                            label = row.label,
+                            g
                         );
                     }
                     resp.on_hover_text(tip);

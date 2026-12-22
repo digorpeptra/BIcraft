@@ -8,8 +8,8 @@
 //! bytes the report pages use, so nothing more to download), so a measure named `CA Δ N-1`
 //! looks the same in an answer grid and on the page; other glyphs come from the faces egui
 //! embeds (Ubuntu Light, Hack, Noto Emoji, the emoji icon font; listed in
-//! `THIRD_PARTY_CRATES.md`): no font is read from the system, so the desktop and the browser draw
-//! the same pixels.
+//! `THIRD_PARTY_CRATES.md`): no font is read from the system for the characters these have, so the
+//! desktop and the browser draw the same pixels. The others come from [`crate::faces`].
 //!
 //! [`install`] runs on the first frame of [`crate::App`], whichever shell drives it.
 

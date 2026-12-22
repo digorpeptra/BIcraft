@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use bicraft_tmdl::{read_documents, read_folder, write_documents, write_folder};
+use bicraft_tmdl::{format_document, read_documents, read_folder, write_documents, write_folder};
 
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
@@ -268,7 +268,7 @@ fn fixture_like(dir: &Path) -> Vec<(String, String)> {
     out
 }
 
-/// F1 (docs/fuzzing.md, fuzz/artifacts/tmdl_read/roundtrip-fence-in-expression): an expression
+/// F1 (docs/fuzzing.md, found by the `tmdl_read` target): an expression
 /// with a line that is just ``` and whitespace that would ask for a fence is written indented,
 /// since the ``` line would close the fence early. It reads back unchanged.
 #[test]
@@ -457,4 +457,44 @@ fn tom_fixture_reads_like_tom() {
         m.table("Product").unwrap().column("Category").unwrap().extra["stringIndexingBehavior"],
         "full"
     );
+}
+
+#[test]
+fn formatting_the_writers_layout_changes_nothing() {
+    for name in FIXTURES {
+        let mut docs = fixture(name);
+        docs.extend(write_documents(&read_documents(&fixture(name)).unwrap()));
+        for (file, text) in docs {
+            let formatted = format_document(&file, &text, &mut |_, _| None).unwrap();
+            assert_eq!(formatted, text, "{name}/{file}");
+        }
+    }
+}
+
+/// Indentation by spaces, blank lines and spacing that are not the writer's; a description no
+/// entry takes, a property after a child object, fenced expressions, a byte-order mark.
+const UNTIDY: &str = "\u{feff}/// taken by no entry é😀\n\n\ntable   'Été 😀'\n    lineageTag:abc   \n    /// Total é\n    measure   'Total é'   =   SUM ( 'Été 😀'[x] )\n        formatString:    0.00\n\n\n\n        annotation A=1\n    measure F = ```\n            1 +\n              2  \n            ```\n        isHidden\n    column x\n        dataType:int64   \n    partition p = m\n        mode: import\n        source =\n            let a = \"é\" in a\n\n\n\n    annotation PBI_ResultType = Table\n";
+
+#[test]
+fn formatting_keeps_every_entry_in_its_order() {
+    let tidy = "\u{feff}/// taken by no entry é😀\n\ntable 'Été 😀'\n\tlineageTag: abc\n\n\t/// Total é\n\tmeasure 'Total é' = SUM ( 'Été 😀'[x] )\n\t\tformatString: 0.00\n\n\t\tannotation A = 1\n\n\tmeasure F = ```\n\t\t\t1 +\n\t\t\t  2  \n\t\t\t```\n\t\tisHidden\n\n\tcolumn x\n\t\tdataType: int64\n\n\tpartition p = m\n\t\tmode: import\n\t\tsource = let a = \"é\" in a\n\n\tannotation PBI_ResultType = Table\n\n";
+    let once = format_document("t.tmdl", UNTIDY, &mut |_, _| None).unwrap();
+    assert_eq!(once, tidy);
+    assert_eq!(format_document("t.tmdl", &once, &mut |_, _| None).unwrap(), once);
+    // CRLF stays CRLF
+    let crlf = format_document("t.tmdl", &UNTIDY.replace('\n', "\r\n"), &mut |_, _| None).unwrap();
+    assert_eq!(crlf, once.replace('\n', "\r\n"));
+    // a new layout of an expression is written where the writer puts it, and read back
+    let laid_out = format_document("t.tmdl", &once, &mut |_, e| {
+        (e == "let a = \"é\" in a").then(|| "let\n    a = \"é\"\nin\n    a".to_string())
+    })
+    .unwrap();
+    assert!(
+        laid_out.contains("\t\tsource =\n\t\t\t\tlet\n\t\t\t\t    a = \"é\"\n\t\t\t\tin\n\t\t\t\t    a\n\n"),
+        "{laid_out}"
+    );
+    // a layout the file cannot hold formats nothing
+    assert!(format_document("t.tmdl", &once, &mut |_, _| Some("```\n".to_string())).is_err());
+    // a file that does not parse gets an error
+    assert!(format_document("t.tmdl", "table My Table\n", &mut |_, _| None).is_err());
 }

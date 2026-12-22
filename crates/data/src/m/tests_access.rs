@@ -1,4 +1,4 @@
-//! `Access.Database` (G108) over the databases of `tools/access-fixtures/make-fixtures.ps1`
+//! `Access.Database` (G108) over the databases of `oracles/access-fixtures/make-fixtures.ps1`
 //! (`crates/access/tests/data`), read through `File.Contents`. The navigation table's shape is
 //! BIcraft's (the columns of its other database navigation tables); none of these results was
 //! compared with Desktop.

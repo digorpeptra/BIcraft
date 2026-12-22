@@ -265,10 +265,11 @@ pub fn banner(app: &mut App, ui: &mut Ui) {
                 let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
                 icons::paint(ui.painter(), r, Icon::Lock, t.text, false);
                 ui.label(
-                    RichText::new(format!(
-                        "{} {}",
-                        l.t("Now viewing as:", "Affichage en tant que :"),
-                        crate::app::clip(&who, 120)
+                    RichText::new(crate::tr!(
+                        l,
+                        "Now viewing as: {who}",
+                        "Affichage en tant que : {who}",
+                        who = crate::app::clip(&who, 120)
                     ))
                     .font(theme::bold(13.0))
                     .color(t.text),
@@ -297,11 +298,12 @@ pub fn served_roles(app: &App) -> usize {
 /// The served-roles banner's words: a count, not the names, as the reader's model part lists no
 /// role (docs/auth.md, "Model roles").
 pub fn served_text(l: Lang, n: usize) -> String {
-    l.t(
-        "Model roles applied by the server: {}. The report shows only what they allow; they cannot be turned off.",
-        "Rôles du modèle appliqués par le serveur : {}. Le rapport ne montre que ce qu'ils autorisent ; ils ne peuvent pas être désactivés.",
+    crate::tr!(
+        l,
+        "Model roles applied by the server: {n}. The report shows only what they allow; they cannot be turned off.",
+        "Rôles du modèle appliqués par le serveur : {n}. Le rapport ne montre que ce qu'ils autorisent ; ils ne peuvent pas être désactivés.",
+        n
     )
-    .replace("{}", &n.to_string())
 }
 
 /// The banner over the views while the server applies model roles to this reader: an icon and

@@ -763,7 +763,8 @@ fn manage_body(
                         let from = format!("{} ({})", r.from_table, r.from_column);
                         let to = format!("{} ({})", r.to_table, r.to_column);
                         let mut a = r.active;
-                        let label = format!("{} {from} → {to}", l.t("Active:", "Active :"));
+                        let label =
+                            crate::tr!(l, "Active: {from} → {to}", "Active : {from} → {to}", from, to);
                         let resp = ui.checkbox(&mut a, "");
                         resp.widget_info(|| {
                             egui::WidgetInfo::selected(egui::Role::CheckBox, true, a, &label)
@@ -1050,11 +1051,11 @@ fn editor_body(
         }
         (Some(v), true) => {
             for m in &v.errors {
-                ui.label(RichText::new(format!("✕ {} {m}", l.t("Error:", "Erreur :"))).color(t.err_text));
+                ui.label(RichText::new(crate::tr!(l, "✕ Error: {m}", "✕ Erreur : {m}", m)).color(t.err_text));
             }
             for m in &v.warnings {
                 ui.label(
-                    RichText::new(format!("⚠ {} {m}", l.t("Warning:", "Avertissement :"))).color(t.warn),
+                    RichText::new(crate::tr!(l, "⚠ Warning: {m}", "⚠ Avertissement : {m}", m)).color(t.warn),
                 );
             }
         }

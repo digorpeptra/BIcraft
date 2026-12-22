@@ -55,7 +55,7 @@ Power BI Desktop 2.160.1233.0 (Store, French UI), 2026-12-15: a table visual ove
 words (`cargo xtask oracle-gen fluentparts`, page Sort: mixed case, accents, ligatures, digits,
 every ASCII symbol, spaces, an empty text, a blank, Greek, Cyrillic, Hebrew, Arabic, Thai, Hangul
 and Han) sorted ascending by the word, exported with Export data
-(`tools/render-oracle/export.mjs`). The recorded CSV is
+(`oracles/render-oracle/export.mjs`). The recorded CSV is
 `crates/engine/tests/desktop/export_text_order.json`. Desktop's order:
 
 - the blank first, then the empty text;
@@ -78,7 +78,7 @@ CSV and the other places that sort text through the preview engine follow Deskto
 
 Power BI Desktop 2.161.732.0 (Store, French UI; the Store had updated it), 2026-12-15: DAX queries
 written by `cargo xtask oracle-gen fluentchecks` (`queries.json`) run on the engine of the
-report it generates, through the public ADOMD.NET client (`xtask/interaction-oracle/replay.ps1
+report it generates, through the public ADOMD.NET client (`oracles/interaction-oracle/replay.ps1
 -Queries`): `<`, `=` and `==` between every pair of 118 texts of a table constructor (the 90
 words above and 28 more: one letter with two different accents, Greek and Cyrillic in both cases,
 ligatures against their letters, `-`, `'` and a space inside a word, a Latin digraph), `MINX`,
@@ -187,10 +187,10 @@ Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-17, on a fourth model w
 sets of three in every order, each mark after a capital and after no letter, U+034F in several
 places, marks after `-`, `'`, a space and a digit; two pages with a table visual of the column
 sorted ascending and descending). The report was opened in Desktop, the model loaded again by a
-full refresh through the public ADOMD.NET client (`xtask/interaction-oracle/refresh.ps1`), then
+full refresh through the public ADOMD.NET client (`oracles/interaction-oracle/refresh.ps1`), then
 `ORDER BY Words[Word]` both ways, `MIN`, `MAX`, `MINX`, `MAXX`, `TOPN` and a sorted
 `CONCATENATEX` over the column and over twelve pairs of its values ran (`replay.ps1 -Queries`),
-and each page was exported with Export data (`tools/render-oracle/export.mjs`). The answers are
+and each page was exported with Export data (`oracles/render-oracle/export.mjs`). The answers are
 recorded as `crates/engine/tests/desktop/dax_text_col.json`, with the order the same queries gave
 before the refresh.
 
@@ -222,8 +222,8 @@ before the refresh.
   follow that order, ties included: of two values equal under `=`, `MIN` and `MAX` gave
   different ones and `TOPN(1)` one row.
 
-`bicraft_locale::collation::compare_without_case` is that comparison (the sort key without its
-code-point level), and the DAX evaluator's `<`, `=`, `MIN`, `MAX`, `TOPN` and `ORDER BY` use
+`TextOrder::compare_without_case` (`bicraft_locale::collation`) is that comparison (the sort key
+without its code-point level), and the DAX evaluator's `<`, `=`, `MIN`, `MAX`, `TOPN` and `ORDER BY` use
 it. The columns the DAX evaluator builds (a table constructor, `SELECTCOLUMNS` and `ADDCOLUMNS`
 columns that are not a model column's, `UNION`'s), and a calculated column it computes, keep one
 spelling per value as a stored column does (`TextStorage` of the model's culture: en-US, ASCII
@@ -251,15 +251,28 @@ fits; 144 is BIcraft's pick), and a mark after no letter
 weighs above every mark on a letter, more at the start of the text. A stored column's own sort
 (`ORDER BY` a model column, a visual sorted by it, its export, `MIN` and `MAX`, in the storage
 engine and the general evaluator alike)
-is that order with texts equal under `=` ordered by code point (`bicraft_locale::collation::
-sort_key`), where Desktop's order of such texts changed between loads. BIcraft's reading where
+is that order with texts equal under `=` ordered by code point (`TextOrder::sort_key`), where
+Desktop's order of such texts changed between loads. BIcraft's reading where
 nothing was observed: the other combining marks after the observed ones, a `VAR` nested in a
 variable's expression taken as reading data. Left: over a column's values equal under `=`, `TOPN` keeps
 both and `MINX`, `MAXX` and a sorted `CONCATENATEX` keep them in the order met, where Desktop
 ranked them by the column's own order.
 
-BIcraft's PBIX writer stores that same order as a column's sort order (`bicraft_collation`'s
-default collation; the DAX functions above are its sort key), so a file it writes sorts in
+**The model's language.** Everything above was observed on en-US models. Desktop sorts a column of
+a model in another language in that language's order (Power BI Desktop 2.161.851.0, 2026-12-22,
+[vertipaq-system-tables.md](vertipaq-system-tables.md), 5;
+`crates/engine/tests/desktop/text_languages.json`): `cote`, `côte`, `coté` in fr-FR and fr-CA
+(accents compared from the end), `ILIK`, `ışık`, `ilik` in tr-TR; es-ES, pl-PL, en-GB and de-DE
+gave the default order for the accents compared. BIcraft orders every text by the model's
+language (`TextOrder::for_culture`, the collation its PBIX writer stores): `ORDER BY`, `MIN`,
+`MAX`, `TOPN`, ranks and window functions, a visual's rows, legend and matrix columns, visual
+calculations, slicers, the Data view and exports, and the comparisons `<`, `<=`, `>` and `>=`.
+`=`, `==`, `<>`, `IN`, groups and relationships are the same in every language. Not observed:
+`<` and `=` between texts of a model in another language; the visuals of languages other than
+those named here.
+
+BIcraft's PBIX writer stores that same order as a column's sort order (the collation of the
+model's language; the DAX functions above are its sort key), so a file it writes sorts in
 Desktop, before and after a refresh, as Desktop sorts the column itself, up to texts equal under
 `=`. Whether the 2.160 export above came from a refreshed model was not recorded; its 84 texts
 sit in the same order under the writer's earlier order, the earlier DAX order and this one, so

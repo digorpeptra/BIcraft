@@ -11,6 +11,7 @@ use super::V;
 use super::storage_tests::{evaluate, same, star_with};
 use super::tables::sort_cmp;
 use super::topn::{TopKey, bound_with, top_rows};
+use bicraft_locale::collation::TextOrder;
 
 fn splitmix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -24,7 +25,7 @@ fn splitmix(mut x: u64) -> u64 {
 fn naive(rows: &[Vec<V>], take: usize, desc: &[bool]) -> Vec<usize> {
     let cmp = |a: usize, b: usize| -> Ordering {
         for (k, d) in desc.iter().enumerate() {
-            let o = sort_cmp(&rows[a][k], &rows[b][k]);
+            let o = sort_cmp(TextOrder::default(), &rows[a][k], &rows[b][k]);
             let o = if *d { o.reverse() } else { o };
             if o != Ordering::Equal {
                 return o;
@@ -51,7 +52,7 @@ fn fast(rows: &[Vec<V>], take: usize, desc: &[bool]) -> Vec<usize> {
     let take = take.min(len);
     let full = |a: usize, b: usize| -> Ordering {
         for (k, d) in desc.iter().enumerate() {
-            let o = sort_cmp(&rows[a][k], &rows[b][k]);
+            let o = sort_cmp(TextOrder::default(), &rows[a][k], &rows[b][k]);
             let o = if *d { o.reverse() } else { o };
             if o != Ordering::Equal {
                 return o;
@@ -70,7 +71,7 @@ fn fast(rows: &[Vec<V>], take: usize, desc: &[bool]) -> Vec<usize> {
                 let o = if desc[0] { o.reverse() } else { o };
                 o.then_with(|| {
                     for (k, d) in desc.iter().enumerate().skip(1) {
-                        let o = sort_cmp(&rows[a][k], &rows[b][k]);
+                        let o = sort_cmp(TextOrder::default(), &rows[a][k], &rows[b][k]);
                         let o = if *d { o.reverse() } else { o };
                         if o != Ordering::Equal {
                             return o;

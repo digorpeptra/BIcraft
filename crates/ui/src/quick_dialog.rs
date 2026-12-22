@@ -424,10 +424,11 @@ pub fn call(d: &QuickDialog, l: Lang) -> Result<Call, String> {
             Input::Value(k, en, fr) | Input::Column(k, en, fr) | Input::Date(k, en, fr) => {
                 let v = d.fields.get(k).and_then(Value::as_str).unwrap_or_default();
                 if v.is_empty() {
-                    return Err(format!(
-                        "{} {}",
-                        label(l, en, fr),
-                        l.t("is needed.", ": à renseigner.")
+                    return Err(crate::tr!(
+                        l,
+                        "{fr} is needed.",
+                        "{fr} : à renseigner.",
+                        fr = label(l, en, fr)
                     ));
                 }
                 params.insert(k.into(), json!(v));
@@ -436,19 +437,21 @@ pub fn call(d: &QuickDialog, l: Lang) -> Result<Call, String> {
                 let text = d.fields.get(k).and_then(Value::as_str).unwrap_or(default);
                 if text.trim().is_empty() {
                     if default.is_empty() {
-                        return Err(format!(
-                            "{} {}",
-                            label(l, en, fr),
-                            l.t("is needed.", ": à renseigner.")
+                        return Err(crate::tr!(
+                            l,
+                            "{fr} is needed.",
+                            "{fr} : à renseigner.",
+                            fr = label(l, en, fr)
                         ));
                     }
                     continue;
                 }
                 let x = number(text).ok_or_else(|| {
-                    format!(
-                        "{} {}",
-                        label(l, en, fr),
-                        l.t("must be a number.", ": doit être un nombre.")
+                    crate::tr!(
+                        l,
+                        "{fr} must be a number.",
+                        "{fr} : doit être un nombre.",
+                        fr = label(l, en, fr)
                     )
                 })?;
                 params.insert(k.into(), json!(x));

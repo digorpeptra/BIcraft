@@ -137,6 +137,14 @@ item against `ROADMAP.md` before you start on it.
 
 ## P0: blocks a common workflow
 
+### G237. Distinct counts over periods (2026-12-22)
+
+- **Gap.** Distinct counts over sliding or cumulative periods sort every id again (6.5–8.5 s, 0.9–1.4 s in a prototype).
+- **Evidence.** Finding 5 of the [engine review of December 2026](../design-engine-review-2026-12.md): its workload, load, places in the code and risks. BIcraft's own numbers.
+- **Want.** The change that finding describes, with results identical to today's (last digits of doubles only where the review says so), checked against the general path.
+- **Done (2026-12-22).** `count_union` counts with a bitmap from one id per 128 codes, within the query's memory, and sorts otherwise; counts identical (rolling 28 days by day: 0.81–0.88 s, 5.59–6.28 s before). Reusing the bitmap between periods was measured and not kept.
+- **Effort.** S.
+
 ### G1. Structural PBIX edits are not reachable from the CLI or MCP — fixed
 
 - **Status.** Fixed on 2026-10-13. `file.save` / `file.save_as` on a PBIX write structural
@@ -2455,7 +2463,7 @@ checks the same text in its formula bar, its Advanced editor and its TMDL view.
   unsaved TMDL measure seen by a `.dax` file; definition, completion after `Sales[`, hover,
   signature help, formatting; `model.tmdl` and `database.tmdl` reported clean; UTF-16
   positions; malformed headers and bodies answered or dropped), each seen failing without its
-  change, and `crates/lsp/tests/fuzz_smoke.rs` (mutated sessions). What is left is G214.
+  change, and `crates/lsp/tests/fuzz_smoke.rs` (mutated sessions). What was left was G214.
 
 ### G208. `batch` steps reading earlier results (2026-12-21, closed 2026-12-21)
 
@@ -2533,3 +2541,429 @@ authoring, visuals, connectors, server).
   crate a row lists without that row citing it (`engine` and `ui` serve every area and are listed
   by no row). Test: `the_standing_table_follows_the_open_gaps`. No performance comparison.
 
+### G220. Merging PBIP branches by object (2026-12-21, closed 2026-12-21)
+
+Teams that keep a PBIP project in git report merge conflicts when two branches change different
+objects of the same file (two measures added to one table, a visual moved on one branch and
+retitled on the other), and when a save only changes the order of objects (raised in public user
+forums, 2026-12-21). `bicraft-cli diff` and `file.textconv` compare by object; nothing merges by
+object.
+
+- **Want.** A three-way merge by object for `.tmdl` files, `model.bim` and PBIR JSON files: a
+  command, `bicraft-cli merge`, and a git merge-driver form; a property changed on one side takes
+  that side; both sides to different values is a conflict, reported by object and property; a
+  rename recognised by `lineageTag` follows the object; order changes alone are not changes;
+  ours' order and text kept for everything unchanged. The setup lines for git in `docs/diff.md`.
+- **Where.** `crates/diff`, `crates/tmdl`, `crates/tmsl`, `crates/pbir`, `crates/engine`,
+  `apps/bicraft-cli`.
+- **Effort.** M.
+- **Done (2026-12-21).** `file.merge {base, ours, theirs, path?, out?, report?}` (read-only
+  without `out` and `report`; a palette entry), `bicraft-cli merge BASE OURS THEIRS [-o OUT]
+  [--report FILE] [--path NAME]` and `bicraft-cli merge-driver %O %A %B %P`, which writes into
+  `%A`, exits 0 clean and 1 on conflicts, and merges a file it cannot merge by object line by
+  line with `git merge-file`. TMDL merges in `crates/tmdl/src/merge.rs`: each version's entries
+  keep their lines (description, header and expression, blank lines after), are matched by kind
+  and name then by a unique `lineageTag`, and merge value by value (expression, description,
+  name, properties); the result is assembled from ours' lines, theirs' changed entries and
+  theirs' additions after the entry they follow, so unchanged text is ours' byte for byte;
+  conflicting expressions and descriptions get git's markers around that entry's lines only,
+  other conflicts keep ours'; a clean merge that would not read back is refused. JSON
+  (`model.bim`, PBIR `report.json`, `pages.json`, `page.json`, `visual.json`, bookmarks) merges
+  in `crates/diff/src/merge.rs`: key by key, arrays of named items by name then `lineageTag`,
+  `pageOrder` as a set, equal-length arrays of objects index by index; conflicts keep ours'
+  value and are reported; a merge equal to ours returns ours' bytes, otherwise it is written
+  with ours' indentation, line endings and final newline. Tests: `crates/tmdl/src/merge_tests.rs`
+  and `crates/diff/src/merge_tests.rs` (two measures added on both sides, one expression changed
+  on both, a reorder against an edit in ours' order, a rename by lineage tag with an edit,
+  identical sides byte for byte, deletions, descriptions, noise annotations and `$schema`, a
+  visual moved and retitled, `pageOrder`, hostile input), `crates/engine/tests/files/merge_tests.rs`
+  (two branches of a generated project, TMDL and TMSL, edited through commands and merged file
+  by file, then opened with both branches' measures and the card moved and retitled; a conflict
+  with its report; refused files), `apps/bicraft-cli/tests/diff.rs` (the exit codes, the
+  line-merge fallback, and a real `git merge` that conflicts line by line and merges clean
+  through the driver), and the fuzz smoke targets `tmdl_merge` and `json_merge` with their
+  cargo-fuzz targets. Limits in [diff.md](../diff.md#merging-branches).
+
+### G214. Language server, what G207 left (2026-12-21, closed 2026-12-21)
+
+`bicraft-cli lsp` (G207, [lsp.md](../lsp.md)) checks, completes and explains the DAX of TMDL files
+and the `.dax` and `.m` files of a project. Not yet:
+
+- **Want.** The M of a TMDL file's partitions and shared expressions checked, completed and
+  explained in place (`m.validate`, `m.complete`, `m.hover` over the expression's lines, mapped
+  back to the file); DAX completion in a TMDL file reading the whole expression, not only the
+  cursor's line; TMDL formatting of a definition file; rename, references, document symbols and
+  code actions (the fixes `model.analyze` offers); a `model.bim` model following unsaved edits;
+  the saved files re-read when they change outside the editor, not only at the next save.
+- **Done (2026-12-21).** The M of a TMDL file's M partitions (`source`) and shared expressions
+  is checked (`m.validate`), completed (`m.complete`, the partition's table in scope), explained
+  (`m.hover`) and given signature help (`m.signature`) in place, on the entry's line, indented
+  below it or between ``` fences, the positions mapped back to the file's lines and UTF-16
+  columns (`crates/lsp/src/embedded.rs`). DAX completion, hover, signature help and go to
+  definition in a TMDL file read the whole expression the cursor is in, with its table as the
+  home table. Document symbols (a TMDL file's tables, columns, measures, hierarchies, partitions,
+  expressions, functions and roles; a `.m` file's queries and steps, `bicraft_mlang::outline`; a
+  `.dax` query's `DEFINE` items) and references (every use of a table, column or measure in the
+  project's TMDL DAX and open `.dax` files, found by the DAX rename's reference finder,
+  `Renamer::spans`, as `model.usage` resolves them). Rename of a table, column or measure: the
+  engine's rename runs on a copy of the model (its refusals answered), then one workspace edit
+  rewrites the DAX references (`Renamer::edits`), the declaration and the TMDL entries naming the
+  object (`ref table`, relationships, `sortByColumn`, hierarchy levels, row filters,
+  perspectives), checked by reading the edited files back against the engine's result. Quick
+  fixes (code actions) in a TMDL file: the fixes `model.analyze` offers for its model rules'
+  findings that one entry's edit writes (a sort-by cycle's `sortByColumn` removed, a second active
+  relationship made inactive), checked the same way. Files changed outside the editor: on
+  `workspace/didChangeWatchedFiles` the project they belong to is read again from disk (its open
+  buffers in place) and its open files checked again; the server registers for `*.tmdl` and
+  `*.bim` changes when the client allows it.
+- **Done (2026-12-21), the rest.** Formatting of a TMDL file (`bicraft_tmdl::format_document`):
+  the writer's indentation, blank lines and spacing, the DAX and M laid out by `dax.format` and
+  `m.format`, every entry, description, annotation, unknown property, order and line ending kept;
+  the result is read back and must give the same entries as the file, else no edit is returned and
+  the reason is logged; a file that does not parse gets no edit; a second pass changes nothing. A
+  `model.bim` project follows the open `model.bim` buffer (`.dax` and `.m` diagnostics,
+  completion, hover), keeps the last model read while the buffer does not read and says where it
+  breaks, and go to definition answers the object's line in it. A rename rewrites the bodies of a
+  `.dax` query's `DEFINE FUNCTION`s, which the references now list too.
+- **Deliberate limits** ([lsp.md](../lsp.md#limits)). Rename and quick fixes need a TMDL model;
+  the `model.bim` file itself gets diagnostics only; TMDL formatting keeps the DAX of a
+  user-defined function as written.
+- **Where.** `crates/lsp` (`features.rs`, `project.rs`).
+- **Effort.** M.
+### G222. Report authoring frictions (2026-12-21, closed 2026-12-21)
+
+Points users of other tools raise when building reports (public user forums, 2026-12-21), not
+checked in BIcraft.
+
+- **Want.** An audit table in `docs/desktop.md`, then: the Format pane shows the clicked visual's
+  cards wherever it is clicked (its empty space, inside a group); several selected visuals
+  formatted at once (shared cards, mixed values, one undo step, through a command); the Data
+  pane's search staying immediate on a model of 10,000 columns and measures; a list slicer's
+  whole row as its click target, long labels cut with a tooltip, its box at 3:1 contrast in every
+  theme.
+- **Done (2026-12-21, branch `feat/g222-authoring-ease`).** The audit table is in
+  [desktop.md](../desktop.md#report-authoring-frictions-g222-2026-12-21). Several selected visuals
+  are formatted at once: the Format pane shows the cards they share (General, and a type's own
+  cards when they are all of that type), a value that differs as Mixed, and sends each edit once
+  with `visuals` (new on `visual.format`, `visual.set_title`, `visual.axis`,
+  `visual.tooltip_page`: one undo step, all or nothing). A selected group's pane offers Select
+  its visuals. The Data pane builds its field trees once per snapshot and filters them once per
+  keystroke; Enter or Down arrow in its search box focuses the first match. A cut slicer label
+  shows whole in its tooltip, and the partly selected Select all box is outlined at 3:1 in every
+  built-in theme. Already met and now tested: the Format pane follows a click anywhere in a
+  visual, the whole list slicer row is its click target; already met: the keyboard selection,
+  the dropdown list kept inside the window.
+- **Done (2026-12-21, branch `feat/g222-size-position`).** The Format pane's General cards
+  start with Size and position (`crates/ui/src/size_card.rs`), for one visual, several selected
+  ones or a group: width, height, X and Y in report pixels, a box each (the value they share, or
+  Mixed in the box's hint and its accessibility name), and Lock aspect ratio (view state: a new
+  width or height keeps each visual's ratio). Tab reaches every box, Enter or leaving the box
+  commits, Escape restores. An edit is one `visual.move` over all the visuals with the new
+  `within_page` flag (one undo step, all or nothing): a rectangle off the page, a size past the
+  engine's limit or a text that is no number is refused, the visuals stay where they were and
+  the card says why.
+- **Kept as Desktop does.** A click on a visual under another's transparent area selects the
+  topmost one (the Selection pane and Tab reach the one under it).
+- **Where.** `crates/ui`, `crates/render`, `crates/engine`.
+- **Effort.** S.
+### G212. Continuous axes reduced while evaluated (2026-12-21, closed 2026-12-21)
+
+Since 2026-12-20 (G165) a line, area or column chart over a continuous (number or date) axis
+draws its whole range, reduced to at most 3,500 points (`docs/render.md`, "Continuous axes past
+their points"). The reduction runs after the whole result is evaluated: on 1,000,000 categories
+that costs 3.9–4.3 s before the drawing (measured 2026-12-21: release build, one core of a small
+Linux machine, a line of Sum(Y) by a 1,000,000-value number column, three runs; the same range
+read again from the kept result takes 1.7 ms). The first display of that chart took 10.6–10.9 s
+in the same run, most of it the test's own table being generated by Power Query, which is not
+separated from the snapshot's share.
+
+- **Want.** The range reduced while it is evaluated: the axis cut into the intervals the drawing
+  keeps, each series' lowest and highest point (and the first and last category) computed per
+  interval in one pass over the column store, without making one group per category; the
+  points drawn stay the same as today's (a test comparing both on the same data). Then measure
+  again on the same case and on a model whose data is already loaded (a PBIX), separating the
+  snapshot's evaluation from the data load. Target, estimated: under 0.5 s for 1,000,000
+  categories on one core.
+- **Where.** `crates/engine/src/visual_rows.rs` (`reduced`), `crates/render/src/sampling.rs`
+  (`continuous_keep`), the evaluator's grouping over storage (`crates/engine/src/preview_eval_storage.rs`).
+- **Effort.** M.
+- **Done (2026-12-21, branch `perf/g212-continuous-reduce`).** Measured first (release build with
+  the engine at 16 codegen units, one Windows laptop shared with other builds, a line of Sum(Y)
+  by a 1,000,000-value number column, the data loaded from a PBIX saved and reopened): the whole
+  range took 3.6–5.3 s, of which 0.75–1.3 s grouping (1,000,000 categories go past the general
+  evaluator's 20,000 combinations to the row-by-row evaluator), 0.36–0.51 s sorting and writing
+  1,000,000 rows as JSON, and 2.4–3.5 s choosing the points from the JSON (copying the kept
+  result, a text per category for its identity, maps). Now:
+  - the points are chosen while the result is evaluated, from its sorted rows before they are
+    written (`preview::finish_data`, `continuous_kept`, asked by `PreviewLimits::reduce` for a
+    chart's whole result in `visual.rows`); only the rows kept are written and kept for the next
+    windows, and `cut_chart` takes the choice from the result (`visual_rows::REDUCED`). A chart
+    with visual calculations, "Show value as" or anomaly detection is still reduced once
+    written (those read every row), as is a result past 1,000,000 rows (refused as before);
+  - one rule for both (`bicraft_render::keep_points`, `continuous_keep` reads JSON through it):
+    rows in the axis' order are numbered without a lookup, values told apart without writing
+    their text, each line's extremes in a table: 46 ms for 1,000,000 categories where the maps
+    took 0.48 s (release, same machine);
+  - the row-by-row evaluator keeps its groups' values in one vector and finds a group of one
+    table by its place instead of its key's hash.
+
+  `visual.rows` now takes 0.54–1.06 s for the same range (12 runs on the shared machine, most
+  0.6–0.8 s; the snapshot of its first 1,000 rows took 0.43–0.93 s in the same runs), about 5×
+  faster; read again 2–5 ms. The memory kept for the next windows holds the 3,499 rows drawn,
+  not 1,000,000. The points drawn are the same: `a_continuous_axis_reduced_while_evaluated_draws_the_points_reduced_once_written`
+  compares both ways on three series with blanks and a spike, over a date and a number axis,
+  and failed with the values read from the wrong row; `the_points_kept_are_those_of_the_plain_rule_whatever_the_rows_order`
+  compares the rule with a plain writing of it and failed with the series folded together or
+  a tie in place taken for a new category.
+- **Left after the first step.** The target (under 0.5 s, estimated, on one core) was not met:
+  the grouping still made one group per category (0.22–0.36 s of the runs above), the 1,000,000
+  rows were still sorted (0.08–0.13 s) and turned into values for the choice (0.15–0.2 s).
+- **Done, second step (2026-12-21, branch `perf/g212-codes-reduce`).** A line of sums, minimums,
+  maximums, counts (`COUNT`, `COUNTROWS`) or averages of the axis' own table, or of a table
+  related to the axis' many-to-one, with one axis column and at most one legend, sorted by its
+  axis (up or down), takes its points straight from the column store's codes
+  (`crates/engine/src/preview_axis_codes.rs`, tried first by `preview::compute` when
+  `PreviewLimits::reduce` asks): each row reaches its axis and legend codes through the
+  row-by-row evaluator's `Reach` and adds to its slot's accumulators (`Eval::leaf_accs`, the
+  same as the evaluator's, now over any row-to-slot table), the axis' values are sorted once
+  each (not at all when the dictionary is in order), the stretches are cut and searched as
+  `bicraft_render::keep_points` cuts them, over the points listed once in the rows' order, and
+  only the rows of the points kept are made, then sorted. No group per category, no row per
+  category, no JSON value per category. Anything it does not reproduce exactly is chosen from
+  the evaluated rows as before: other aggregations, iterators, a sort by a value, other grouping
+  columns, a sort-by column, two axis values at one place or written alike (dates within one
+  second), dates and numbers on one axis, conditional formatting, measure filters, error bars,
+  anomaly detection, visual calculations, "Show value as", items with no data, more than
+  8,388,608 axis × legend values. The reason shows in the Performance analyzer: `visual.rows`
+  now records the whole result it evaluates (`cause: "window"`, no render time expected), whose
+  detail says `continuous_axis: {points_from: "codes"}` or `{points_from: "rows", reason}`.
+  The rule follows Desktop 2.161.851.0's budget per legend series (G165, commit d32655a9): no
+  reduction up to 3,500 categories × legend series, then the most bins whose categories kept
+  stay within the budget (`bicraft_render::most_bins`, shared by `keep_points` and the codes).
+
+  Measured (release build, BIcraft's own numbers, a Windows laptop at 24–46 % CPU load from
+  other sessions, the PBIX of a 1,000,000-row table saved and reopened, a line of Sum(Y) by a
+  1,000,000-value whole-number column and by a 1,000,000-value date column): the evaluation of
+  the whole range (the Performance analyzer's `evaluation_ms`) took 125–152 ms on the number
+  axis and 121–162 ms on the date axis (12 runs each), 115–139 ms pinned to one core (5 runs
+  each), the data load included (a run without a warm-up took the same). `visual.rows` as a
+  whole (its JSON included, wall time over 9 runs, medians) took 203–221 ms on the number axis
+  and 207–214 ms on the date axis, where the first step's build took 538 ms and 911 ms on the
+  same machine in the same minutes: about ×2.5 and ×4.3 faster, ×17–25 faster than before G212.
+  The points drawn are the same:
+  `a_continuous_axis_reduced_from_its_codes_draws_the_points_of_the_evaluated_rows` compares
+  both paths on three legend series over a date and a number axis, a related axis (dates with
+  a legend; numbers with six values, `COUNTROWS` among them; numbers with a legend and a filter;
+  dates sorted down), with blanks, ties, a spike and keys the axis does not hold; it failed
+  with each line's highest point dropped and with the first point among equal lows not kept.
+  Closed: the target is met with room on one core.
+
+### G221. Power Query editor responsiveness (2026-12-21, closed 2026-12-22)
+
+Users of other tools report that renaming one applied step re-runs the preview for minutes and
+that long queries make the editor sluggish (public user forums, 2026-12-21). BIcraft's editor was
+not measured on such queries.
+
+- **Want.** Measured on a 30-step query over a 1,000,000-row file (BIcraft's own numbers): no
+  evaluation for renaming a step or the query; the cached preview for a step already evaluated;
+  an edit of step k re-evaluating from k only; previews in the background, cancelled by a newer
+  edit, reading only the rows shown where the steps allow; every column action working on many
+  selected columns at once.
+- **Where.** `crates/ui` (the editor), `crates/engine` (`query.*`), `crates/data`.
+- **Effort.** M.
+- **Done (2026-12-21, branch `perf/g221-query-editor`).** Measured by
+  `crates/ui/src/tests/pq_speed_tests.rs`: the editor's window driven as it runs, each command
+  on an engine session and timed, over a generated CSV of 1,000,000 rows and a 30-step query
+  (filters, added columns, a merge, a group by, a sort, renames, type changes). BIcraft's own
+  numbers: one Windows machine (AMD Ryzen AI 9 365, 32 GB), `cargo test --release`
+  (`BICRAFT_PQ_BENCH_ROWS=1000000`), one run each; the run before ran beside another build of
+  this branch, the run after on a quiet machine. Evaluations are the evaluating commands sent
+  (`query.preview`, `query.folding`), time is their time on the session.
+
+  | Action | Before | After | Kept step tables | Keys by structure |
+  |---|---|---|---|---|
+  | Open the editor (last step shown) | preview + folding, 95.0 s | preview 41.1 s + folding 0.007 s | preview 26.0 s + folding 0.002 s | preview 32.3 s + folding 0.002 s |
+  | Select step 20 (not yet shown) | preview, 37.0 s | preview, 39.9 s | preview, 0.003 s | preview, 0.003 s |
+  | Select the last step (already shown) | preview, 38.6 s | none (0.02 s) | none (0.01 s) | none (0.02 s) |
+  | Click five steps in a row | (not measured) | 2 previews, 1.3 s | 2 previews, 1.1 s | 2 previews, 1.3 s |
+  | Rename the step shown | preview + folding, 102.3 s | none (0.04 s) | none (0.13 s) | none (0.04 s) |
+  | Rename the query | none (0.4 s) | none (0.04 s) | none (0.06 s) | none (0.03 s) |
+  | Move step 28 up | preview + folding, 109.0 s | preview 36.6 s + folding 0.008 s | preview 29.1 s + folding 0.001 s | preview 0.003 s + folding 0.002 s |
+  | Add a step at the end | preview + folding, 114.5 s | preview 55.3 s + folding 0.009 s | preview 0.002 s + folding 0.001 s | preview 0.003 s + folding 0.002 s |
+  | Edit a step below the group by | (not measured) | (not measured) | preview 0.003 s + folding 0.001 s | preview 0.003 s + folding 0.002 s |
+  | Edit step 3 | preview + folding, 61.2 s | preview 0.14 s + folding 0.011 s | preview 0.061 s + folding 0.001 s | preview 0.089 s + folding 0.002 s |
+
+  What changed: `query.folding` says every step of a query that calls no connector, with none
+  allowed, is not folded without evaluating it (each step's probe evaluated its sources whole,
+  and the editor sent it after every edit); the editor keeps each step's preview once read
+  (`crates/ui/src/pq_cache.rs`, 32 MiB, least recently used dropped) under a key of the steps up
+  to it, the folder, the connectors and the other queries' drafts, so a step shown again
+  evaluates nothing and an edit drops the previews of the steps from it down; a renamed step or
+  query moves the previews and folding indicators to the new names; one preview is read at a
+  time and steps clicked meanwhile wait, only the one shown last being read next; Home ›
+  Refresh preview forgets the previews kept. Previews were already read on the session's worker
+  thread (the window never waits), and only the first rows of each step where the steps allow
+  (`crates/data/src/m/eval/prefix.rs`: an edit of step 3 reads its first rows). Every column
+  action takes every column picked (none was capped): Remove columns, Change type, Replace
+  values and the header menu's Remove columns on 50 of 60 columns. Tests: the measured run's
+  counts at 20,000 rows, a preview cache unit test and the 50-column test in
+  `pq_speed_tests.rs`, `a_local_query_is_not_folded_without_being_read`; each count seen failing
+  with its change taken out.
+- **Done (2026-12-21, branch `perf/g221-step-reuse`).** The third column of the table above is
+  a release run of the same test on the same machine, beside other sessions' builds (six
+  compiler processes still running when it ended), one run. The session keeps the tables of a
+  query's steps that a preview evaluated whole (`crates/data/src/m/eval/reuse.rs`, 128 MiB per
+  session, one table at most a quarter of it, least recently used dropped), under a key of the
+  step's text and of the steps it reads, the files it read (size and change time, checked again
+  before use), the other queries, the connectors, the privacy levels and the culture. A preview
+  after an edit of step k starts from the kept tables above k; a kept table carries the privacy
+  levels of its data, so the firewall still sees them. Tables holding nested values, steps
+  reading a connector or the clock, and tables read lazily are not kept
+  ([formats/data-sources.md](../formats/data-sources.md), *Step tables kept between previews*).
+  `query.preview` answers `kept_steps` and `evaluated_steps`, takes `refresh` (Home › Refresh
+  preview sends it: the kept tables are dropped). A newer preview for the same editor stops the
+  one being read: the desktop's worker passes a flag per request through
+  `Session::execute_with_cancel` to the evaluator, which checks it where it checks its time
+  budget; a stopped preview answers `cancelled by the client`, keeps nothing and shows nothing.
+  Tests, each seen failing with its change taken out: `pq_speed_tests.rs` (an edit of a step
+  below the group by evaluates none of the steps above it, `Sorted` read from a kept table;
+  `a_newer_step_shown_stops_the_preview_being_read`), and in `crates/data/src/m/tests_reuse.rs`
+  `an_edit_below_a_group_by_starts_from_the_step_above_it`,
+  `a_source_file_changed_on_disk_is_read_again`, `a_cancelled_evaluation_stops_and_keeps_nothing`,
+  `a_kept_table_carries_its_private_data_through_the_firewall`; `hostile_steps_still_fail_with_reuse`
+  guards that a self-referencing step and a 2 MiB step text still give the same errors.
+- **Done (2026-12-22, branch `perf/g221-structure-keys`).** The last column of the table is a
+  release run of the same test on the same machine (built without link-time optimization), beside
+  other sessions' builds, one run: *Move step 28 up*, measured after a step above it was renamed,
+  starts from the kept tables instead of reading the file (29.1 s before).
+  - A step's key is its expression with each step it names replaced by that step's key
+    (`crates/data/src/m/eval/step_keys.rs`), so a rename, or a move that changes nothing a step
+    reads, keeps the tables. The names stay in the key where they are shadowed, for a step naming
+    itself, `@` and cycles, and for what may see more than values (`#shared`, `#sections`,
+    `Expression.Evaluate`, `Value.Metadata`, `Value.Expression` and the expression trees). Fixed
+    with it: a step reading a query through `#shared`, which is null unless the query names it
+    somewhere, could be read from a table kept before another step named it.
+  - A newer preview stops the one being read over the network too: the desktop app gives such a
+    command a connection of its own and closes it (`Client::command_until`), the browser app aborts
+    its `fetch`, and the server raises the flag of that request alone. Closing the tab stops it too.
+    The browser's half is compiled for wasm32 and not run in a browser.
+  - Keeping the large steps above a group by was measured: worth it for the group by's input kept as
+    columns, not done here ([G244](../gaps-open.md#g244-editing-a-large-power-query-step-above-a-group-by-2026-12-22)).
+  - Tests, each seen failing with its change taken out: `a_renamed_or_moved_step_keeps_the_tables_below_it`,
+    `a_step_reading_shared_follows_the_queries_named_elsewhere`,
+    `a_kept_table_equals_the_evaluated_one_on_generated_queries` (`tests_reuse.rs`),
+    `a_long_query_over_a_large_file_evaluates_only_what_changed` (`pq_speed_tests.rs`),
+    `a_driven_source_is_told_which_command_to_stop` (`source.rs`),
+    `a_stopped_command_stops_on_the_server_alone` (`remote_tests.rs`).
+- **Limits kept.** Tables holding nested values (a merge's column before it is expanded, records,
+  lists) and steps that read a connector or the clock are evaluated again each time: the first hold
+  values of the evaluator, the second have no stamp that says they are unchanged. After a query is
+  renamed, the other queries whose M was rewritten read their steps again when shown.
+
+### G145. Date table generator (2026-12-03, closed 2026-12-22)
+
+- **Status.** Closed 2026-12-22. Asked by the
+  maintainers: a date table made in one step, as a standard model object, without hurting
+  interoperability.
+- **Done (2026-12-03).** `model.add_date_table` (Model › Calculations › New date table, the command
+  palette, CLI and MCP; [mcp.md](../mcp.md) "Date table generator") adds a table of one row per day:
+  by default a calculated table `ADDCOLUMNS(CALENDAR(DATE(…), DATE(…)), …)` written as
+  `table.import {dax}` writes one (`calculatedTableColumn`s, [formats/parameters.md](../formats/parameters.md)),
+  or with `source: "m"` an import table whose M query (`List.Dates`, `Table.FromColumns`,
+  `Table.AddColumn`) is written as `table.import {m}` writes one. No new stored shape: the date-table
+  mark (`dataCategory` `Time`, `isKey` on Date), `sortByColumn` and `summarizeBy` are those of
+  [formats/model-objects.md](../formats/model-objects.md), the relationships those of
+  `relationship.add {active: true}`, auto date/time off the `__PBI_TimeIntelligenceEnabled`
+  annotation of the Options page. Bounds typed or from the model's import date columns in whole
+  calendar years, 1900–2200 and at most 100 years; fiscal year named by the year it ends in;
+  week numbering from the chosen first day (`WEEKNUM` return types 1, 2, 12–16; `Date.WeekOfYear`)
+  or ISO weeks (`WEEKNUM(…, 21)`, ISO year from the week's Thursday); month and day names are
+  literals from `bicraft_locale` (DAX `FORMAT`'s names for DAX, Power Query's for M); holidays
+  only from the list given. One undo step, nothing changed on failure. Tests in
+  `crates/engine/tests/model/date_table_tests.rs` (hand-checked fiscal and ISO days from both
+  the DAX and the M table, auto bounds, mark and relationship with one undo, an ambiguous
+  relationship refused, invalid params, a PBIP TMDL round trip whose `model.refresh` and reopened project load every column and one row per day; seen red with a fiscal, ISO-year,
+  relationship or bounds fault put in) and `crates/ui/src/tests/date_table_ui_tests.rs` (the
+  dialog, its live-region result, French, the palette entry); the hostile-params sweep covers the
+  command.
+- **Checked in Desktop (2026-12-22, Power BI Desktop 2.161.851.0, branch `feat/desktop-opens-our-files`).** Date tables in DAX and in M, with English and
+  French names, marked and related, open with no message, show the values BIcraft shows, and are
+  saved with nothing lost. With the DAX source, the mark's date checks are not run on the rows: they
+  are one per day by construction; with the M source they are.
+- **Effort.** S.
+### G246. Scrolling a visual while its page is drawn (2026-12-22, closed 2026-12-22)
+
+Found by the UI speed scenarios ([ui-perf.md](../ui-perf.md), `crates/ui/src/tests/speed_scroll.rs`).
+Done on 2026-12-22 (#35): every move counts from the position the app holds (`App::scroll`), the
+thumb is drawn at that position before the page is, and the page last asked for stands in while
+the next one is drawn ([render.md](../render.md#scrolling-while-a-page-is-drawn-2026-12-22-g246-35),
+tests in `scroll_moves_ui_tests.rs`).
+
+Done the same day, on visuals of 1,000,000 rows: a window after the first only reads its own rows.
+A profile of the waits showed the causes in the windows, not in the evaluator: a table's and a
+matrix's results passed the 256 MiB kept for windows (299 MB, and 227 MB plus the matrix's body
+rows) and were evaluated again at each window; a matrix's and a chart's windows copied the whole
+result and wrote a text key per row (3 to 6 s). Results are now kept with their rows packed and
+their body rows, categories and multiples numbered once (`visual_rows::Held`,
+`crates/engine/src/packed_rows.rs`), and a matrix's members are found by their parent, not by
+reading a level whole for each (`outline`, `crates/render/src/tables.rs`). Rows not read yet are
+pale lines at their place, and after half a second the visual says it is reading them.
+Measures: [ui-perf.md](../ui-perf.md#large-visuals-after-g246-2026-12-22); rules:
+[render.md](../render.md#scrolling-while-a-page-is-drawn-2026-12-22-g246-35). The first window's
+own wait is [G247](../gaps-open.md#g247-the-first-window-of-a-large-visuals-rows-2026-12-22).
+
+### G252. Names resolved by address in the DAX evaluator (2026-12-22, closed 2026-12-22)
+
+- **Status.** Closed 2026-12-22.
+- **Done (2026-12-22).** A resolved reference is kept by the name written: its table, name and
+  variation (`KnownRef`, `Engine::known_ref`, `keep_ref`), which name one column wherever they are
+  written; a reference without its table, or one a measure shares its name with, is resolved each
+  time. `against_constant` is gone: `Engine::column_against_constant` looks at the two expressions'
+  forms first. The other keys by address were read and stay: `once::Parts` and a visual
+  calculation's running sums hold their expressions for as long as the key, the others keep the
+  `Arc` they name. On 200,000 rows evaluated one by one (test build, five
+  runs of each code in turn), arithmetic, two columns compared, a condition over `ADDCOLUMNS` and
+  `CONCATENATEX` take the former time within the runs' spread; a column compared with a constant
+  197 ms against 171 ms. Test:
+  `an_expression_at_the_address_of_a_former_one_is_read_for_itself` (it replaces the sides of one
+  boxed comparison in place), seen failing on the former code (`W[Day].[Year]` read as `W[Day]`).
+- **Gap.** `Engine::refs` and `against_constant` (`crates/engine/src/preview_eval.rs`) are keyed by the address of an expression. An expression freed during an evaluation leaves its address to a later one, which then takes the old answer when its written name is the same. The case where the names differ was wrong and is fixed since 2026-12-22 (`Engine::known_ref`); two unqualified `[c]` of different tables, and a column beside its variation, are still not told apart. No wrong answer is known.
+- **Want.** A key an expression cannot share with another (an id given when it is parsed or built), or no cache where one cannot be given; a test that reuses addresses on purpose; no slower on the engine bench.
+- **Effort.** S.
+
+### G250. Sorting by the model's language (2026-12-22, closed 2026-12-22)
+
+- **Status.** Closed 2026-12-22; the rest is
+  [G253](../gaps-open.md#g253-texts-still-listed-in-another-order-than-the-models-language-2026-12-22).
+- **Done (2026-12-22).** `TextOrder` (`crates/collation/src/desktop.rs`) orders the
+  texts of the engine and the renderer and is made from the model's culture: their comparing
+  functions take it, so no caller can leave the language out. It covers DAX's
+  `<`, `<=`, `>`, `>=`, `ORDER BY`, `START AT`, `MIN`, `MAX`, `MINX`, `MAXX`, `TOPN`, `TOPNSKIP`,
+  `CONCATENATEX`, `RANK` and the window functions, `FIRSTNONBLANK`; a visual's rows, legend,
+  matrix columns, small multiples and sparkline points; visual calculations; range filters; the
+  Data view, a column's values and slicers; exports. `=`, groups, sums and relationships do not
+  take it. A model without a language, or in en-US, keeps its orders. The ranks kept with a
+  decoded column are made again when the model's language changes, and aggregations kept between
+  sessions are looked up by it too (they hold each group's lowest and highest text). Places of
+  2,000,000 different names (test build, nine runs before and after, in turn, beside other builds:
+  5.9 to 7.6 s each): median 6.7 s in en-US and 6.5 s in fr-FR, 6.1 and 6.2 s before. Tests:
+  `a_models_language_groups_texts_as_desktop` now compares the rows in Desktop's order,
+  `dax_orders_texts_by_the_models_language`, `visuals_and_lists_order_texts_by_the_models_language`,
+  `equality_does_not_follow_the_language`, `a_column_already_sorted_follows_a_new_language`,
+  `aggregations_are_kept_between_sessions`, `a_legend_follows_the_models_language`,
+  `a_language_orders_texts_as_the_writer_stores_them`.
+
+Found while opening BIcraft's files in Power BI Desktop 2.161.851.0 (2026-12-22,
+`crates/engine/tests/desktop/text_languages.json`): Desktop sorts a text column in the order of
+the column's language, and so shows a fr-FR model's `cote`, `côte`, `coté` (accents compared from
+the end) and a tr-TR model's `ILIK`, `ışık`, `ilik` (`ı` before `i`). The PBIX writer stores those
+orders; BIcraft's own visuals, exports and `ORDER BY` use the default order for every model
+(`bicraft_collation::desktop::sort_key` has no culture): `cote`, `coté`, `côte` and `ILIK`, `ilik`,
+`ışık`. The rows, groups and sums are the same.
+
+- **Want.** The evaluator's sorts, `MIN`, `MAX`, `TOPN` and the visuals' orders by the model
+  culture's `Collation`, compared with recorded orders of several languages. Whether `<` and `=`
+  between two texts also follow the language was not observed: only en-US models were.
+- **Where.** `crates/collation/src/desktop.rs` and its callers in `crates/engine/src/preview*.rs`,
+  `crates/render/src/data.rs`.
+- **Effort.** M.

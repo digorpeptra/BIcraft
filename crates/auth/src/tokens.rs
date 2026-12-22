@@ -8,7 +8,7 @@
 //! same reason. The presented token is hashed and compared with every stored hash in constant
 //! time, without stopping at the first match.
 
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 
 use crate::b64;
@@ -52,7 +52,7 @@ pub fn random_hex(bytes: usize) -> Result<String, String> {
 
 /// SHA-256 of a token.
 pub fn digest(token: &str) -> [u8; 32] {
-    let d = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, token.as_bytes());
     let mut out = [0u8; 32];
     out.copy_from_slice(d.as_ref());
     out

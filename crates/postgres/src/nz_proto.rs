@@ -187,7 +187,7 @@ pub fn md5_answer(salt: &[u8], password: &str) -> String {
 
 /// The answer to a SHA-256 request: base64 of SHA-256(salt, password) without padding.
 pub fn sha256_answer(salt: &[u8], password: &str) -> String {
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     ctx.update(salt);
     ctx.update(password.as_bytes());
     base64::engine::general_purpose::STANDARD_NO_PAD.encode(ctx.finish().as_ref())

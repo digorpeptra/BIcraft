@@ -9,6 +9,7 @@
 //! no data is needed to know its fields. A filter on it that cannot be read keeps every field and
 //! says so in `filters_ignored_reason`.
 
+use bicraft_locale::collation::TextOrder;
 use bicraft_model::SemanticModel;
 use bicraft_report::{FieldBinding, FieldRef, Visual};
 
@@ -44,6 +45,7 @@ pub(super) fn expand(model: &SemanticModel, v: &Visual, applied: &Applied) -> Op
     if params.is_empty() {
         return None;
     }
+    let lang = TextOrder::for_culture(model.culture.as_deref());
     let mut out = applied.clone();
     out.items.clear();
     let mut conds: Vec<Vec<&Cond>> = vec![Vec::new(); params.len()];
@@ -64,7 +66,7 @@ pub(super) fn expand(model: &SemanticModel, v: &Visual, applied: &Applied) -> Op
             .rows
             .iter()
             .filter(|r| {
-                cs.iter().all(|c| match eval(c, p, r) {
+                cs.iter().all(|c| match eval(lang, c, p, r) {
                     Some(b) => b,
                     None => {
                         unread = true;
@@ -145,16 +147,20 @@ fn same(a: &Val, b: &Val) -> bool {
     }
 }
 
-fn order(a: &Val, b: &Val) -> Option<std::cmp::Ordering> {
+fn order(lang: TextOrder, a: &Val, b: &Val) -> Option<std::cmp::Ordering> {
     match (a, b) {
-        (Val::Text(x), Val::Text(y)) => Some(x.to_lowercase().cmp(&y.to_lowercase())),
+        (Val::Text(x), Val::Text(y)) => Some(if x.to_lowercase() == y.to_lowercase() {
+            std::cmp::Ordering::Equal
+        } else {
+            lang.compare_listed(x, y)
+        }),
         (Val::Num(x), Val::Num(y)) => x.partial_cmp(y),
         _ => None,
     }
 }
 
 /// Whether row `r` passes `c` (`None`: the condition is not one this reads).
-fn eval(c: &Cond, p: &FieldParam, r: &ParamField) -> Option<bool> {
+fn eval(lang: TextOrder, c: &Cond, p: &FieldParam, r: &ParamField) -> Option<bool> {
     match c {
         Cond::In { exprs, rows } => {
             let vals = exprs
@@ -171,7 +177,7 @@ fn eval(c: &Cond, p: &FieldParam, r: &ParamField) -> Option<bool> {
             if *op == CmpOp::Eq {
                 return Some(same(&x, right));
             }
-            let o = order(&x, right)?;
+            let o = order(lang, &x, right)?;
             Some(match op {
                 CmpOp::Gt => o.is_gt(),
                 CmpOp::Ge => o.is_ge(),
@@ -191,8 +197,8 @@ fn eval(c: &Cond, p: &FieldParam, r: &ParamField) -> Option<bool> {
                 TextOp::EndsWith => x.ends_with(&y),
             })
         }
-        Cond::Not(c) => eval(c, p, r).map(|b| !b),
-        Cond::And(a, b) => Some(eval(a, p, r)? && eval(b, p, r)?),
-        Cond::Or(a, b) => Some(eval(a, p, r)? || eval(b, p, r)?),
+        Cond::Not(c) => eval(lang, c, p, r).map(|b| !b),
+        Cond::And(a, b) => Some(eval(lang, a, p, r)? && eval(lang, b, p, r)?),
+        Cond::Or(a, b) => Some(eval(lang, a, p, r)? || eval(lang, b, p, r)?),
     }
 }

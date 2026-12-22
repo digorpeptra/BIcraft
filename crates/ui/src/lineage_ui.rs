@@ -44,71 +44,77 @@ fn children(n: &Value) -> &[Value] {
 /// A node's line: its kind in words, then what it is.
 pub fn node_text(n: &Value, l: Lang) -> String {
     match s(n, "kind") {
-        "visual" => match l {
-            Lang::En => format!("Visual {} on page {}", s(n, "visual"), s(n, "page")),
-            Lang::Fr => format!("Visuel {} de la page {}", s(n, "visual"), s(n, "page")),
-        },
-        "field" => match l {
-            Lang::En => format!("Field {} ({})", s(n, "field"), s(n, "role")),
-            Lang::Fr => format!("Champ {} ({})", s(n, "field"), s(n, "role")),
-        },
-        "measure" => format!("{} {}", l.t("Measure", "Mesure"), s(n, "label")),
+        "visual" => crate::tr!(
+            l,
+            "Visual {visual} on page {page}",
+            "Visuel {visual} de la page {page}",
+            visual = s(n, "visual"),
+            page = s(n, "page")
+        ),
+        "field" => crate::tr!(
+            l,
+            "Field {field} ({role})",
+            "Champ {field} ({role})",
+            field = s(n, "field"),
+            role = s(n, "role")
+        ),
+        "measure" => crate::tr!(l, "Measure {label}", "Mesure {label}", label = s(n, "label")),
         "column" if flag(n, "calculated") => {
-            format!(
-                "{} {}",
-                l.t("Calculated column", "Colonne calculée"),
-                s(n, "label")
+            crate::tr!(
+                l,
+                "Calculated column {label}",
+                "Colonne calculée {label}",
+                label = s(n, "label")
             )
         }
-        "column" => format!("{} {}", l.t("Column", "Colonne"), s(n, "label")),
+        "column" => crate::tr!(l, "Column {label}", "Colonne {label}", label = s(n, "label")),
         "table" if flag(n, "calculated") => {
-            format!("{} {}", l.t("Calculated table", "Table calculée"), s(n, "label"))
+            crate::tr!(
+                l,
+                "Calculated table {label}",
+                "Table calculée {label}",
+                label = s(n, "label")
+            )
         }
-        "table" => format!("{} {}", l.t("Table", "Table"), s(n, "label")),
+        "table" => crate::tr!(l, "Table {label}", "Table {label}", label = s(n, "label")),
         "relationship" => {
             let inactive = if n.get("active").and_then(Value::as_bool) == Some(false) {
                 l.t(", inactive", ", inactive")
             } else {
                 ""
             };
-            match l {
-                Lang::En => format!(
-                    "Relationship {} → {} (crossed by {}{inactive})",
-                    s(n, "from"),
-                    s(n, "to"),
-                    s(n, "function")
-                ),
-                Lang::Fr => format!(
-                    "Relation {} → {} (traversée par {}{inactive})",
-                    s(n, "from"),
-                    s(n, "to"),
-                    s(n, "function")
-                ),
-            }
+            crate::tr!(
+                l,
+                "Relationship {from} → {to} (crossed by {function}{inactive})",
+                "Relation {from} → {to} (traversée par {function}{inactive})",
+                from = s(n, "from"),
+                to = s(n, "to"),
+                function = s(n, "function"),
+                inactive
+            )
         }
-        "query_column" => match l {
-            Lang::En => format!("Query {}, column {}", s(n, "query"), s(n, "column")),
-            Lang::Fr => format!("Requête {}, colonne {}", s(n, "query"), s(n, "column")),
-        },
-        "query" => format!("{} {}", l.t("Query", "Requête"), s(n, "query")),
+        "query_column" => crate::tr!(
+            l,
+            "Query {query}, column {column}",
+            "Requête {query}, colonne {column}",
+            query = s(n, "query"),
+            column = s(n, "column")
+        ),
+        "query" => crate::tr!(l, "Query {query}", "Requête {query}", query = s(n, "query")),
         "computed" => {
             let reads = n
                 .get("reads")
                 .and_then(Value::as_array)
                 .map(|r| r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
                 .unwrap_or_default();
-            match l {
-                Lang::En => format!(
-                    "Computed in step {} ({}), reads: {reads}",
-                    s(n, "step"),
-                    s(n, "function")
-                ),
-                Lang::Fr => format!(
-                    "Calculée à l'étape {} ({}), lit : {reads}",
-                    s(n, "step"),
-                    s(n, "function")
-                ),
-            }
+            crate::tr!(
+                l,
+                "Computed in step {step} ({function}), reads: {reads}",
+                "Calculée à l'étape {step} ({function}), lit : {reads}",
+                step = s(n, "step"),
+                function = s(n, "function"),
+                reads
+            )
         }
         "source" => {
             let labels = n
@@ -122,35 +128,25 @@ pub fn node_text(n: &Value, l: Lang) -> String {
                 })
                 .filter(|x| !x.is_empty())
                 .unwrap_or_else(|| l.t("entered data", "données saisies").to_string());
-            match l {
-                Lang::En => format!(
-                    "Source {labels}: column {}, step {}",
-                    s(n, "column"),
-                    s(n, "step")
-                ),
-                Lang::Fr => format!(
-                    "Source {labels} : colonne {}, étape {}",
-                    s(n, "column"),
-                    s(n, "step")
-                ),
-            }
+            crate::tr!(
+                l,
+                "Source {labels}: column {column}, step {step}",
+                "Source {labels} : colonne {column}, étape {step}",
+                labels,
+                column = s(n, "column"),
+                step = s(n, "step")
+            )
         }
         _ => {
             let what = s(n, "label");
             let reason = s(n, "reason");
             let at = s(n, "step");
-            let mut t = match l {
-                Lang::En => format!("Not known: {reason}"),
-                Lang::Fr => format!("Inconnu : {reason}"),
-            };
+            let mut t = crate::tr!(l, "Not known: {reason}", "Inconnu : {reason}", reason);
             if !what.is_empty() {
                 t = format!("{what}: {t}");
             }
             if !at.is_empty() {
-                t.push_str(&match l {
-                    Lang::En => format!(" (step {at})"),
-                    Lang::Fr => format!(" (étape {at})"),
-                });
+                t.push_str(&crate::tr!(l, " (step {at})", " (étape {at})", at));
             }
             t
         }
@@ -173,21 +169,16 @@ pub fn marks(n: &Value, l: Lang) -> Option<&'static str> {
 /// One applied step of a query column, in words.
 pub fn step_text(h: &Value, l: Lang) -> String {
     let (from, detail) = (s(h, "from"), s(h, "detail"));
-    let what = match (s(h, "action"), l) {
-        ("renamed", Lang::En) => format!("renamed from {from}"),
-        ("renamed", Lang::Fr) => format!("renommée depuis {from}"),
-        ("type", _) => l.t("type changed", "type modifié").to_string(),
-        ("transformed", _) => l.t("transformed", "transformée").to_string(),
-        ("replaced", _) => l.t("values replaced", "valeurs remplacées").to_string(),
-        ("duplicated", Lang::En) => format!("duplicated from {from}"),
-        ("duplicated", Lang::Fr) => format!("dupliquée depuis {from}"),
-        ("expanded", Lang::En) => format!("expanded: {detail}"),
-        ("expanded", Lang::Fr) => format!("développée : {detail}"),
-        ("merged", Lang::En) => format!("merged {detail}"),
-        ("merged", Lang::Fr) => format!("fusionnée {detail}"),
-        ("navigated", Lang::En) => format!("navigation {detail}"),
-        ("navigated", Lang::Fr) => format!("navigation {detail}"),
-        ("promoted_headers", _) => l
+    let what = match s(h, "action") {
+        "renamed" => crate::tr!(l, "renamed from {from}", "renommée depuis {from}", from),
+        "type" => l.t("type changed", "type modifié").to_string(),
+        "transformed" => l.t("transformed", "transformée").to_string(),
+        "replaced" => l.t("values replaced", "valeurs remplacées").to_string(),
+        "duplicated" => crate::tr!(l, "duplicated from {from}", "dupliquée depuis {from}", from),
+        "expanded" => crate::tr!(l, "expanded: {detail}", "développée : {detail}", detail),
+        "merged" => crate::tr!(l, "merged {detail}", "fusionnée {detail}", detail),
+        "navigated" => crate::tr!(l, "navigation {detail}", "navigation {detail}", detail),
+        "promoted_headers" => l
             .t(
                 "headers promoted from the first row",
                 "en-têtes promus depuis la première ligne",
@@ -195,10 +186,13 @@ pub fn step_text(h: &Value, l: Lang) -> String {
             .to_string(),
         _ => l.t("named by the step", "nommée par l'étape").to_string(),
     };
-    match l {
-        Lang::En => format!("Step {}: {what}", s(h, "step")),
-        Lang::Fr => format!("Étape {} : {what}", s(h, "step")),
-    }
+    crate::tr!(
+        l,
+        "Step {step}: {what}",
+        "Étape {step} : {what}",
+        step = s(h, "step"),
+        what
+    )
 }
 
 /// The detail lines under a node: its expression, its query steps.
@@ -250,10 +244,18 @@ fn walk(n: &Value, depth: usize, l: Lang, out: &mut Vec<String>) {
 pub fn show(ui: &mut Ui, v: &Value, l: Lang, t: &Tokens) {
     let count = v.get("nodes").and_then(Value::as_u64).unwrap_or(0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new(match l {
-            Lang::En => format!("{count} steps from the field to its sources"),
-            Lang::Fr => format!("{count} étapes du champ jusqu'à ses sources"),
-        }));
+        ui.label(RichText::new(crate::trn!(
+            l,
+            count,
+            [
+                "{n} step from the field to its sources",
+                "{n} steps from the field to its sources"
+            ],
+            [
+                "{n} étape du champ jusqu'à ses sources",
+                "{n} étapes du champ jusqu'à ses sources"
+            ]
+        )));
         if ui.button(l.t("Copy as text", "Copier en texte")).clicked() {
             ui.ctx().copy_text(lines(v, l).join("\n"));
         }

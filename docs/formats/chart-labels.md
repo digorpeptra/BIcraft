@@ -1,7 +1,7 @@
 # Data labels of bar and column charts: what Desktop honours
 
 Sources: black-box captures of Power BI Desktop 2.160.1151.0 (Store edition, French UI) on
-2026-12-04 (`tools/render-oracle/capture.ps1`), of reports copied from BIcraft's own templates,
+2026-12-04 (`oracles/render-oracle/capture.ps1`), of reports copied from BIcraft's own templates,
 whose data is invented, with one visual drawn in several variants per page; what was read is the
 drawn page and the text nodes of the report canvas (font size, fill, box). The sections dated
 2026-12-08 come from Power BI Desktop 2.160.1233.0 (Store edition, French UI, updated by the Store

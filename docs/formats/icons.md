@@ -74,8 +74,12 @@ marks deprecated are left out of searches and still found by name.
 (measured 2026-12-03, release 1.87.0), inflated once on first use; the French list adds about
 12 kB. The per-icon JSON metadata is read at build time only.
 
-## Not verified
+## What Desktop draws (black-box observation)
 
-A file with icons was **not opened in Power BI Desktop** for this note: the stored form is the one
-`image.add` writes for an SVG, whose Desktop check is the same open question ([gaps.md](../gaps.md)
-G147).
+Power BI Desktop 2.161.851.0 (Store edition, French UI), 2026-12-22: a PBIX BIcraft wrote with
+`icon.add` (icons in a hex colour and in a theme colour, on a report with a custom theme), opened
+and saved with `oracles/packaging-oracle/open-save.ps1`. It opened with no message, every icon was
+drawn in its colour, and the saved file held every image visual and resource as BIcraft wrote
+them. One difference of look: with a theme that gives visuals a white background and padding,
+Desktop drew these image visuals without either, so the icon fills its box, while BIcraft's
+renderer paints the background and insets the icon.

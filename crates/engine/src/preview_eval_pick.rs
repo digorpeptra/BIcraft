@@ -48,7 +48,7 @@ use bicraft_dax::ast::Expr;
 use bicraft_model::DataType;
 
 use super::super::Fail;
-use super::tables::{sort_cmp, stored_row_key};
+use super::tables::{sort_cmp, sort_rows, stored_row_key};
 use super::{
     ColId, Engine, Scope, TCol, Tab, TabId, V, arg, dax_error, keyword, need, num, subset, truth, unsupported,
 };
@@ -170,16 +170,8 @@ impl Engine<'_, '_> {
                 .collect::<Result<Vec<V>, Fail>>()
         })?;
         let at = |row: usize, k: usize| vals.get(row).and_then(|r| r.get(k)).unwrap_or(&V::Blank);
-        order.sort_by(|a, b| {
-            for (k, (_, desc)) in keys.iter().enumerate() {
-                let o = sort_cmp(at(*a, k), at(*b, k));
-                let o = if *desc { o.reverse() } else { o };
-                if o != Ordering::Equal {
-                    return o;
-                }
-            }
-            Ordering::Equal
-        });
+        let directions: Vec<(bool, bool)> = keys.iter().map(|(_, desc)| (*desc, false)).collect();
+        sort_rows(self.lang, &mut order, &directions, &at);
         Ok((order, vals))
     }
 
@@ -258,12 +250,16 @@ impl Engine<'_, '_> {
         let (mut order, kvals) = self.sorted_rows_keyed(&t, &keys, s)?;
         let len = order.len();
         // keys tie as they sort (text without regard to case)
+        let lang = self.lang;
         let same = |a: Option<&usize>, b: Option<&usize>| match (
             a.and_then(|r| kvals.get(*r)),
             b.and_then(|r| kvals.get(*r)),
         ) {
             (Some(a), Some(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| sort_cmp(x, y) == Ordering::Equal)
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(x, y)| sort_cmp(lang, x, y) == Ordering::Equal)
             }
             _ => false,
         };
@@ -508,7 +504,7 @@ impl Engine<'_, '_> {
         let text_keys = self.text_keys();
         let key_of = |v: &V| v.stored_key(&text_keys);
         let width = tcols.len();
-        let mut rows: Vec<Vec<V>> = tvals.as_ref().clone();
+        let mut rows: Vec<Vec<V>> = tvals.to_vec();
         // The levels of each ROLLUPISSUBTOTAL: the detail rows (no subtotal level rolled up),
         // then the rows with its last level rolled up, …, then the rows with every level rolled
         // up (the grand total of the rolled-up columns); its levels from `rolled` on are rolled
@@ -610,7 +606,7 @@ impl Engine<'_, '_> {
                 let domain = self.summarize_columns(&domain_args, s)?;
                 let d = self.tab_values(&domain)?;
                 self.tick(d.len())?;
-                d.as_ref().clone()
+                d.to_vec()
             };
             for combo in combos {
                 let key: Vec<_> = (0..pairs.len()).map(|k| combo.get(k).and_then(key_of)).collect();

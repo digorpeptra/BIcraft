@@ -697,6 +697,8 @@ pub(crate) const BUNDLED_LICENSES: &[(&str, &str)] = &[
     ),
     ("crates/lucide/vendor/LICENSE", "licenses/lucide/LICENSE"),
     ("crates/lucide/vendor/SOURCE.txt", "licenses/lucide/SOURCE.txt"),
+    // the C library under TLS and signatures (crate aws-lc-sys), compiled into the programs
+    ("crates/http/LICENSE-aws-lc", "licenses/aws-lc/LICENSE"),
 ];
 
 /// Highest `GLIBC_x.y` symbol version named in an ELF binary: the oldest glibc it runs on.

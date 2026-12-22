@@ -375,7 +375,7 @@ fn row(ui: &mut egui::Ui, r: &Row, selected: bool, t: &Tokens, l: Lang) -> egui:
     );
     if let Err(why) = &r.state {
         child.label(
-            RichText::new(format!("{} {why}", l.t("Unavailable:", "Indisponible :")))
+            RichText::new(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why))
                 .small()
                 .color(t.text_dim),
         );

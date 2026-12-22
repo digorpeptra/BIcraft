@@ -310,14 +310,13 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 Ok(v) => {
                     let n = v.get("changed").and_then(Value::as_u64).unwrap_or(0);
                     let m = v.get("matches").and_then(Value::as_u64).unwrap_or(0);
-                    match l {
-                        Lang::En => {
-                            format!("Replaced {m} match(es) in {n} object(s). Undo reverts them all.")
-                        }
-                        Lang::Fr => format!(
-                            "{m} occurrence(s) remplacée(s) dans {n} objet(s). Annuler les rétablit toutes."
-                        ),
-                    }
+                    crate::tr!(
+                        l,
+                        "Replaced {m} match(es) in {n} object(s). Undo reverts them all.",
+                        "{m} occurrence(s) remplacée(s) dans {n} objet(s). Annuler les rétablit toutes.",
+                        m,
+                        n
+                    )
                 }
                 Err(e) => format!("✕ {}", clip(e, 600)),
             };
@@ -342,12 +341,13 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
             Ok(v) => {
                 let n = v.get("created").and_then(Value::as_array).map_or(0, Vec::len);
                 let k = v.get("skipped").and_then(Value::as_array).map_or(0, Vec::len);
-                app.status = match l {
-                    Lang::En => format!("Created {n} measure(s), skipped {k}. Undo removes them all."),
-                    Lang::Fr => {
-                        format!("{n} mesure(s) créée(s), {k} ignorée(s). Annuler les supprime toutes.")
-                    }
-                };
+                app.status = crate::tr!(
+                    l,
+                    "Created {n} measure(s), skipped {k}. Undo removes them all.",
+                    "{n} mesure(s) créée(s), {k} ignorée(s). Annuler les supprime toutes.",
+                    n,
+                    k
+                );
                 app.cmd.bulk_template = None;
             }
             Err(e) => {
@@ -566,16 +566,14 @@ fn replace_body(ui: &mut Ui, d: &mut Replace, l: Lang, calls: &mut Vec<(Call, Th
             let list = objects(v);
             let invalid = v.get("invalid").and_then(Value::as_u64).unwrap_or(0);
             let matches = v.get("matches").and_then(Value::as_u64).unwrap_or(0);
-            let summary = match l {
-                Lang::En => format!(
-                    "{matches} match(es) in {} object(s); {invalid} would not validate.",
-                    list.len()
-                ),
-                Lang::Fr => format!(
-                    "{matches} occurrence(s) dans {} objet(s) ; {invalid} ne seraient pas valides.",
-                    list.len()
-                ),
-            };
+            let summary = crate::tr!(
+                l,
+                "{matches} match(es) in {count} object(s); {invalid} would not validate.",
+                "{matches} occurrence(s) dans {count} objet(s) ; {invalid} ne seraient pas valides.",
+                matches,
+                count = list.len(),
+                invalid
+            );
             let r = ui.label(RichText::new(&summary).font(theme::bold(13.0)));
             crate::keyboard::live_region(ui.ctx(), r.id, &summary);
             let mono = egui::TextStyle::Monospace.resolve(ui.style());
@@ -588,7 +586,7 @@ fn replace_body(ui: &mut Ui, d: &mut Replace, l: Lang, calls: &mut Vec<(Call, Th
                         let valid = o.get("valid") != Some(&Value::Bool(false));
                         ui.horizontal(|ui| {
                             let mut on = !d.excluded.contains(&i);
-                            let a11y = format!("{} {label}", l.t("Include", "Inclure"));
+                            let a11y = crate::tr!(l, "Include {label}", "Inclure {label}", label);
                             let r = ui
                                 .checkbox(&mut on, RichText::new(clip(&label, 120)).font(theme::bold(13.0)));
                             r.widget_info(|| {
@@ -612,8 +610,16 @@ fn replace_body(ui: &mut Ui, d: &mut Replace, l: Lang, calls: &mut Vec<(Call, Th
                         });
                         ui.indent(("bicraft-replace-dax-obj", i), |ui| {
                             for (word, key, spans_key) in [
-                                (l.t("Before", "Avant"), "before", "spans_before"),
-                                (l.t("After", "Après"), "after", "spans_after"),
+                                (
+                                    l.t("Before", "Avant##text before the change"),
+                                    "before",
+                                    "spans_before",
+                                ),
+                                (
+                                    l.t("After", "Après##text after the change"),
+                                    "after",
+                                    "spans_after",
+                                ),
                             ] {
                                 let full = s(o, key);
                                 let text = full.get(..MAX_SHOWN).unwrap_or(full);
@@ -714,9 +720,11 @@ fn show_template(app: &mut App, ctx: &egui::Context) {
 fn inherit_row(ui: &mut Ui, l: Lang, label: &str, v: &mut Option<String>) {
     ui.horizontal(|ui| {
         let mut keep = v.is_none();
-        let text = format!(
-            "{label}: {}",
-            l.t("the base measure's", "celui de la mesure de base")
+        let text = crate::tr!(
+            l,
+            "{label}: the base measure's",
+            "{label} : celui de la mesure de base",
+            label
         );
         if ui.checkbox(&mut keep, text).changed() {
             *v = if keep { None } else { Some(String::new()) };
@@ -755,10 +763,7 @@ fn template_fields(ui: &mut Ui, d: &mut Template, all: &[String], l: Lang, t: &T
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
             ui.set_width(260.0);
-            let title = match l {
-                Lang::En => format!("Base measures ({} ticked)", d.measures.len()),
-                Lang::Fr => format!("Mesures de base ({} cochées)", d.measures.len()),
-            };
+            let title = crate::tr!(l, "Base measures ({count} ticked)", "Mesures de base ({count} cochées)", count = d.measures.len());
             ui.label(RichText::new(title).font(theme::bold(13.0)));
             text_row(ui, l.t("Filter", "Filtrer"), &mut d.filter, 160.0);
             let f = d.filter.to_lowercase();
@@ -884,18 +889,13 @@ fn template_actions(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let summary = match l {
-                Lang::En => format!(
-                    "{} measure(s) to create, {} skipped.",
-                    created.len(),
-                    skipped.len()
-                ),
-                Lang::Fr => format!(
-                    "{} mesure(s) à créer, {} ignorée(s).",
-                    created.len(),
-                    skipped.len()
-                ),
-            };
+            let summary = crate::tr!(
+                l,
+                "{count} measure(s) to create, {count2} skipped.",
+                "{count} mesure(s) à créer, {count2} ignorée(s).",
+                count = created.len(),
+                count2 = skipped.len()
+            );
             let r = ui.label(RichText::new(&summary).font(theme::bold(13.0)));
             crate::keyboard::live_region(ui.ctx(), r.id, &summary);
             egui::ScrollArea::vertical()
@@ -917,11 +917,12 @@ fn template_actions(
                     }
                     for k in skipped.iter().take(MAX_LISTED) {
                         ui.label(
-                            RichText::new(format!(
-                                "{} {}: {}",
-                                l.t("Skipped", "Ignorée"),
-                                s(k, "measure"),
-                                clip(s(k, "reason"), 200)
+                            RichText::new(crate::tr!(
+                                l,
+                                "Skipped {measure}: {reason}",
+                                "Ignorée {measure} : {reason}",
+                                measure = s(k, "measure"),
+                                reason = clip(s(k, "reason"), 200)
                             ))
                             .color(t.text_dim),
                         );

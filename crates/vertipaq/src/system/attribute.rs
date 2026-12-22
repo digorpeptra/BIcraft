@@ -127,20 +127,21 @@ pub fn build_attribute_hierarchy_with(
         .sort_by
         .map(|keys| keys.iter().map(|(id, v)| (*id, v)).collect());
 
-    let mut order: Vec<&(u32, CellValue)> = entries.iter().collect();
-    order.sort_by(|a, b| {
-        let by_key = match &sort_keys {
-            Some(keys) => {
-                let ka = keys.get(&a.0).copied().unwrap_or(&CellValue::Null);
-                let kb = keys.get(&b.0).copied().unwrap_or(&CellValue::Null);
-                compare_values(ka, kb, collation)
-            }
-            None => Ordering::Equal,
-        };
-        by_key
-            .then_with(|| compare_values(&a.1, &b.1, collation))
-            .then_with(|| a.0.cmp(&b.0))
+    // each text's key is made once, not at every comparison
+    let own = Ranked::of(entries.iter().map(|(_, v)| v), collation);
+    let by = sort_keys.as_ref().map(|keys| {
+        let key = |(id, _): &(u32, CellValue)| keys.get(id).copied().unwrap_or(&CellValue::Null);
+        Ranked::of(entries.iter().map(key), collation)
     });
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&a, &b| {
+        let id = |i: usize| entries.get(i).map(|e| e.0);
+        by.as_ref()
+            .map_or(Ordering::Equal, |by| by.compare(a, b))
+            .then_with(|| own.compare(a, b))
+            .then_with(|| id(a).cmp(&id(b)))
+    });
+    let order: Vec<&(u32, CellValue)> = order.iter().filter_map(|&i| entries.get(i)).collect();
     let members: Vec<u32> = order.iter().map(|(id, _)| *id).collect();
 
     let non_blank = members.len() - usize::from(has_blank);
@@ -201,6 +202,50 @@ pub fn build_attribute_hierarchy_with(
     })
 }
 
+/// Values to sort, each text with the bytes that order it ([`Collation::sort_bytes`]).
+struct Ranked<'a> {
+    values: Vec<&'a CellValue>,
+    /// The bytes of value `i`: `bytes[ends[i - 1]..ends[i]]`; none for a value that is no text.
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl<'a> Ranked<'a> {
+    fn of(values: impl Iterator<Item = &'a CellValue>, collation: &Collation) -> Self {
+        let mut out = Ranked {
+            values: values.collect(),
+            bytes: Vec::new(),
+            ends: Vec::new(),
+        };
+        for v in &out.values {
+            if let CellValue::Text(t) = v {
+                collation.sort_bytes(t, &mut out.bytes);
+            }
+            out.ends.push(out.bytes.len());
+        }
+        out
+    }
+
+    fn key(&self, i: usize) -> &[u8] {
+        let from = i.checked_sub(1).and_then(|p| self.ends.get(p)).copied();
+        let to = self.ends.get(i).copied().unwrap_or(0);
+        self.bytes.get(from.unwrap_or(0)..to).unwrap_or_default()
+    }
+
+    /// The order [`compare_values`] gives values `a` and `b`.
+    fn compare(&self, a: usize, b: usize) -> Ordering {
+        match (self.values.get(a), self.values.get(b)) {
+            (Some(CellValue::Text(x)), Some(CellValue::Text(y))) => self
+                .key(a)
+                .cmp(self.key(b))
+                .then_with(|| x.encode_utf16().cmp(y.encode_utf16())),
+            // a text beside another value: the kind decides
+            (Some(x), Some(y)) => compare_values(x, y, &Collation::Ordinal),
+            _ => Ordering::Equal,
+        }
+    }
+}
+
 /// Sort order of two cell values in an attribute hierarchy: blank first, then numbers (and
 /// dates) by value, strings by `collation`, booleans `false` < `true`.
 pub fn compare_values(a: &CellValue, b: &CellValue, collation: &Collation) -> Ordering {
@@ -254,6 +299,45 @@ mod tests {
         assert_eq!(h.table.records_per_segment, 3);
         assert_eq!(h.min_value, Some(CellValue::Int(10)));
         assert_eq!(h.max_value, Some(CellValue::Int(30)));
+    }
+
+    /// The members are in the order [`compare_values`] gives, for values of every kind, by their
+    /// own values and by another column's.
+    #[test]
+    fn members_are_in_the_order_of_compare_values() {
+        let words = [
+            "b", "B", "a-b", "ab", "'ab", "é", "e", "ß", "ss", "", "z", "10", "9", "Ω", "ω", "å", "aa",
+        ];
+        let mut entries = vec![(2, CellValue::Null)];
+        for (i, w) in words.iter().enumerate() {
+            entries.push((3 + 3 * i as u32, text(w)));
+            entries.push((4 + 3 * i as u32, CellValue::Int((i as i64 * 7) % 5)));
+            entries.push((5 + 3 * i as u32, CellValue::Bool(i % 2 == 0)));
+        }
+        let sort_by: Vec<(u32, CellValue)> = entries
+            .iter()
+            .map(|(id, _)| (*id, text(words[*id as usize % 4])))
+            .collect();
+        for culture in ["en-US", "fr-FR", "da-DK"] {
+            let c = Collation::for_culture(culture);
+            for by in [None, Some(sort_by.as_slice())] {
+                let options = AttributeHierarchyOptions {
+                    sort_by: by,
+                    id_to_pos: true,
+                };
+                let h = build_attribute_hierarchy_with(&entries, &c, &options).unwrap();
+                let value = |id: u32| &entries.iter().find(|e| e.0 == id).unwrap().1;
+                let key = |id: u32| by.map(|b| &b.iter().find(|e| e.0 == id).unwrap().1);
+                for w in h.members.windows(2) {
+                    let first = match (key(w[0]), key(w[1])) {
+                        (Some(a), Some(b)) => compare_values(a, b, &c),
+                        _ => Ordering::Equal,
+                    };
+                    let o = first.then_with(|| compare_values(value(w[0]), value(w[1]), &c));
+                    assert!(o.then(w[0].cmp(&w[1])).is_lt(), "{culture} {w:?}");
+                }
+            }
+        }
     }
 
     #[test]

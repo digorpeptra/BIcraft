@@ -54,12 +54,21 @@ fn next<'a>(it: &mut impl Iterator<Item = &'a String>, flag: &str) -> Result<&'a
         .ok_or_else(|| usage(format!("{flag} needs a value")))
 }
 
+/// The fonts the browser app gets the characters it lacks from: the folders of `--font-dir`, then
+/// of `BICRAFT_FONT_DIRS`, then the system's.
+pub(crate) fn faces(mut dirs: Vec<PathBuf>) -> Arc<bicraft_render::face_server::FaceServer> {
+    if let Some(env) = bicraft_env::var_os("BICRAFT_FONT_DIRS") {
+        dirs.extend(std::env::split_paths(&env));
+    }
+    Arc::new(bicraft_render::face_server::FaceServer::new(dirs, true))
+}
+
 /// Starts the viewer and announces it on stderr; `open` also launches the browser.
 /// `open_button`: the page's "Open in Power BI Desktop" button (`--no-open-button` turns it off).
 /// `app`: announce (and open) the browser app at `/app/` (`--ui egui`, docs/webui.md) instead of
 /// the HTML page.
 /// `control`: the UI control channel's relay to the app page (`--control`), its token written to
-/// that file.
+/// that file. `font_dirs`: `--font-dir`.
 fn start_viewer(
     port: u16,
     open: bool,
@@ -67,6 +76,7 @@ fn start_viewer(
     interactions: bool,
     app: bool,
     control: Option<&Path>,
+    font_dirs: Vec<PathBuf>,
 ) -> Result<ViewHandle, Failure> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let opener = open_button.then(|| -> bicraft_view::Opener {
@@ -76,6 +86,7 @@ fn start_viewer(
         opener,
         interactions,
         control: control.is_some(),
+        faces: Some(faces(font_dirs)),
     };
     let handle = bicraft_view::start_with(addr, options).map_err(|e| {
         (
@@ -205,7 +216,15 @@ pub(crate) fn mcp(args: &[String]) -> Result<u8, Failure> {
         }
     }
     eprintln!("bicraft {}: MCP server on stdio", env!("CARGO_PKG_VERSION"));
-    let handle = Arc::new(start_viewer(port, open, open_button, interactions, false, None)?);
+    let handle = Arc::new(start_viewer(
+        port,
+        open,
+        open_button,
+        interactions,
+        false,
+        None,
+        Vec::new(),
+    )?);
     let mut first = Session::new();
     first.ui_language = lang.clone();
     publish(&handle, &first);
@@ -263,6 +282,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     let mut as_of = None;
     let mut control = false;
     let mut control_file = None;
+    let mut font_dirs = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -270,6 +290,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
             "--open" => open = true,
             "--no-open-button" => open_button = false,
             "--read-only" => interactions = false,
+            "--font-dir" => font_dirs.push(PathBuf::from(next(&mut it, "--font-dir")?)),
             "--control" => control = true,
             "--control-file" => control_file = Some(PathBuf::from(next(&mut it, "--control-file")?)),
             "--ui" => {
@@ -349,6 +370,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
         interactions,
         app,
         control_file.as_deref(),
+        font_dirs,
     )?;
     // republished until every visual has its data (each snapshot computes for a bounded time)
     let mut data_left = publish(&handle, &session);
@@ -782,7 +804,7 @@ mod tests {
         let (mut s, page, slicer, card) = slicer_and_card();
         let stored = s.report.clone();
 
-        let handle = start_viewer(0, false, false, true, false, None).unwrap();
+        let handle = start_viewer(0, false, false, true, false, None, Vec::new()).unwrap();
         let addr = handle.addr();
         publish(&handle, &s);
         assert_eq!(card_value(addr, &card), json!(155));
@@ -871,7 +893,7 @@ mod tests {
         // page's clicks on the agent's session, which the agent's next call sees
         let (s, page, slicer, card) = slicer_and_card();
         let stored = s.report.clone();
-        let handle = Arc::new(start_viewer(0, false, false, true, false, None).unwrap());
+        let handle = Arc::new(start_viewer(0, false, false, true, false, None, Vec::new()).unwrap());
         let addr = handle.addr();
         let mut server = republishing_server(Arc::clone(&handle));
         *server.session() = s;
@@ -896,7 +918,7 @@ mod tests {
         let reply = server.handle_line(&call.to_string()).unwrap();
         assert!(reply.contains("Toys"), "{reply}");
         // read-only: the hook stops once the data are in
-        let quiet = start_viewer(0, false, false, false, false, None).unwrap();
+        let quiet = start_viewer(0, false, false, false, false, None, Vec::new()).unwrap();
         let mut ro = republishing_server(Arc::new(quiet));
         ro.run_idle();
         assert!(!ro.idle_pending());

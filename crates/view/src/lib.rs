@@ -42,6 +42,10 @@
 //!   SVG opened directly runs no script) and `Cross-Origin-Resource-Policy: same-origin` (other
 //!   sites cannot embed them). Assets are capped per file, in number and in total.
 //!
+//! - `GET /api/font/<languages>/<characters>`: fonts with the glyphs of characters the browser app's
+//!   bundled faces lack, made from the fonts of this computer ([`ViewOptions::faces`],
+//!   `bicraft_render::face_server`). The request names characters and languages, never a file.
+//!
 //! Every request must carry a localhost `Host` header (DNS-rebinding protection). Hostile clients
 //! are bounded by request size, header count, deadlines, write timeouts and connection caps.
 #![deny(
@@ -69,6 +73,7 @@ use bicraft_http::{
     COMMON_HEADERS, Connections, Handler, Limits, ReadError, Slot, Status, finish, host_allowed,
     random_token, respond_status, same_token, write_response,
 };
+use bicraft_render::face_server::FaceServer;
 use serde_json::{Value, json};
 
 mod contrast;
@@ -164,6 +169,29 @@ pub const ASSET_CONTENT_SECURITY_POLICY: &str = ASSET_CSP;
 /// The `Cache-Control` of an asset (content-addressed, immutable).
 pub const ASSET_CACHE_CONTROL: &str = ASSET_CACHE;
 
+/// The route of the fonts made for characters the browser app lacks, relative to the viewer
+/// (`bicraft-cli serve` answers it under `/w/<id>/view/` too).
+pub const FONT_ROUTE: &str = bicraft_render::face_server::ROUTE;
+/// The `Content-Type` and headers of its answers: data for the app, not a document or a font a
+/// page could load.
+pub const FONT_MIME: &str = "application/octet-stream";
+pub const FONT_HEADERS: [(&str, &str); 3] = [
+    ("Cache-Control", "no-store"),
+    ("Content-Security-Policy", ASSET_CSP),
+    ("Cross-Origin-Resource-Policy", "same-origin"),
+];
+
+/// The answer to [`FONT_ROUTE`]'s tail `rest`: 400 when it is malformed, 404 without `faces`.
+pub fn font_answer(faces: Option<&FaceServer>, rest: &str) -> (Status, Arc<Vec<u8>>) {
+    let Some(faces) = faces else {
+        return (Status::NotFound, Arc::default());
+    };
+    match faces.answer(rest) {
+        Some(bytes) => (Status::Ok, bytes),
+        None => (Status::BadRequest, Arc::default()),
+    }
+}
+
 /// The served `Content-Type` of an accepted image type; `None` for anything else.
 pub fn asset_mime(mime: &str) -> Option<&'static str> {
     canonical_mime(mime)
@@ -200,6 +228,8 @@ pub struct ViewOptions {
     /// Enables the UI control channel's relay to the browser app (`/api/control`, [`control`]):
     /// an agent with [`ViewHandle::control_token`] drives the app page.
     pub control: bool,
+    /// Answers `GET /api/font/…` from these fonts (else 404).
+    pub faces: Option<Arc<FaceServer>>,
 }
 
 /// A reader action posted by the page, waiting for the front end's answer.
@@ -319,6 +349,7 @@ struct Shared {
     downloads: Mutex<Vec<Download>>,
     /// The high-contrast pages drawn lately (`GET /api/contrast/<page>`).
     contrast: Mutex<Vec<contrast::Drawn>>,
+    faces: Option<Arc<FaceServer>>,
     changed: Condvar,
     stop: AtomicBool,
     connections: Arc<Connections>,
@@ -708,6 +739,7 @@ pub fn start_with(addr: SocketAddr, options: ViewOptions) -> io::Result<ViewHand
         assets: Mutex::new(Arc::new(HashMap::new())),
         downloads: Mutex::new(Vec::new()),
         contrast: Mutex::new(Vec::new()),
+        faces: options.faces,
         changed: Condvar::new(),
         stop: AtomicBool::new(false),
         connections: Connections::new(MAX_CONNECTIONS, None),
@@ -843,6 +875,10 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
         }
         path if path.starts_with("/api/asset/") => {
             serve_asset(&mut stream, shared, path, request.if_none_match.as_deref());
+        }
+        path if path.starts_with(FONT_ROUTE) => {
+            let (status, body) = font_answer(shared.faces.as_deref(), path.trim_start_matches(FONT_ROUTE));
+            let _ = write_response(&mut stream, status, FONT_MIME, &FONT_HEADERS, &body);
         }
         path if path.starts_with(DOWNLOAD_ROUTE) => serve_download(&mut stream, shared, &request),
         path if path.starts_with(contrast::ROUTE) => {

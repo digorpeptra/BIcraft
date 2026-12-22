@@ -5,9 +5,12 @@
 
 use std::borrow::Cow;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::misc::{binary, decode};
 use super::{Builtin, arg, b, conv_err, names, opt_number};
+use crate::csvscan::{self, Dialect, Quoting, Rec, Scan, Stop};
+use crate::m::cols::{Cells, Col, Rows, moved, span};
 use crate::m::convert::CultureInfo;
 use crate::m::eval::Interp;
 use crate::m::lib::table::{make, promote_all};
@@ -223,37 +226,22 @@ fn csv_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             first_records(interp, bin, encoding, &delim, quote_style == 1.0, n)?
         }
         (_, v) => {
-            let src = source_text(interp, v, encoding)?;
+            let mut src = source_text(interp, v, encoding)?;
+            if max.is_none() && !interp.by_rows {
+                let quoting = if quote_style == 1.0 {
+                    Quoting::MCsv
+                } else {
+                    Quoting::MNone
+                };
+                match csv_columns(interp, src, &delim, quoting, &columns, extra)? {
+                    Ok(table) => return Ok(table),
+                    Err(text) => src = text,
+                }
+            }
             csv_records(interp, &src, &delim, quote_style == 1.0, max)?
         }
     };
-    let cols: Vec<Column> = match &columns {
-        Value::Null => {
-            // Without `Columns`, the first record gives the width (as Desktop does).
-            let n = records.first().map_or(0, Vec::len);
-            crate::m::lib::table::column_count_arg(interp, &Value::num(n as f64))?;
-            default_cols(n)
-        }
-        Value::Number(_) => default_cols(crate::m::lib::table::column_count_arg(interp, &columns)?),
-        Value::List(_) => names(&columns)?
-            .into_iter()
-            .map(|n| Column {
-                name: n,
-                ty: MType::any(),
-            })
-            .collect(),
-        Value::Type(t) => match &t.fields {
-            Some(f) => f
-                .iter()
-                .map(|(n, ty)| Column {
-                    name: n.clone(),
-                    ty: ty.clone(),
-                })
-                .collect(),
-            None => return expr_err("A table type was expected for the columns."),
-        },
-        other => return conv_err(other, "Number"),
-    };
+    let cols = csv_header(interp, &columns, records.first().map_or(0, Vec::len))?;
     let w = cols.len();
     let mut rows = Vec::with_capacity(records.len());
     for (i, r) in records.into_iter().enumerate() {
@@ -292,6 +280,136 @@ fn csv_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         rows.push(row);
     }
     make(interp, cols, rows)
+}
+
+/// The columns of `Csv.Document`, by its `columns` option; `first`: the first record's width.
+fn csv_header(interp: &Interp, columns: &Value, first: usize) -> Res<Vec<Column>> {
+    Ok(match columns {
+        Value::Null => {
+            // Without `Columns`, the first record gives the width (as Desktop does).
+            crate::m::lib::table::column_count_arg(interp, &Value::num(first as f64))?;
+            default_cols(first)
+        }
+        Value::Number(_) => default_cols(crate::m::lib::table::column_count_arg(interp, columns)?),
+        Value::List(_) => names(columns)?
+            .into_iter()
+            .map(|n| Column {
+                name: n,
+                ty: MType::any(),
+            })
+            .collect(),
+        Value::Type(t) => match &t.fields {
+            Some(f) => f
+                .iter()
+                .map(|(n, ty)| Column {
+                    name: n.clone(),
+                    ty: ty.clone(),
+                })
+                .collect(),
+            None => return expr_err("A table type was expected for the columns."),
+        },
+        other => return conv_err(other, "Number"),
+    })
+}
+
+/// `Csv.Document` of the whole of `src`, its records found in parallel ([`csvscan`]) and its
+/// columns slices of the text; the text back for [`csv_records`] when a record, an option or a
+/// limit needs it.
+fn csv_columns(
+    interp: &mut Interp,
+    src: String,
+    delim: &str,
+    quoting: Quoting,
+    columns: &Value,
+    extra: Option<f64>,
+) -> Res<Result<Value, String>> {
+    /// A chunk's records: each column's fields, placed in the text or (`rewritten`) in `text`.
+    struct Part {
+        cols: Vec<Vec<u64>>,
+        rewritten: Vec<(usize, usize)>,
+        text: String,
+        steps: u64,
+        wide: bool,
+    }
+    if !Dialect::valid_delim(delim.as_bytes()) || extra.is_some_and(|e| e as i64 == 0) {
+        return Ok(Err(src));
+    }
+    let d = Dialect {
+        quoting,
+        delim: delim.as_bytes(),
+        max_cell: interp.limits.max_cell_bytes,
+        max_fields: usize::MAX,
+    };
+    let mut first = Rec::new();
+    let Scan::Record(_) = csvscan::scan(&src, 0, true, &d, 0, &mut first) else {
+        return Ok(Err(src));
+    };
+    let Ok(cols) = csv_header(interp, columns, first.count()) else {
+        return Ok(Err(src));
+    };
+    let width = cols.len();
+    let work = |from: usize, nominal_end: usize| {
+        let init = || Part {
+            cols: vec![Vec::new(); width],
+            rewritten: Vec::new(),
+            text: String::new(),
+            steps: 0,
+            wide: false,
+        };
+        csvscan::parse_chunk(&src, from, nominal_end, true, &d, width, init, |p, rec| {
+            p.wide |= rec.count() > width;
+            // the record and, when a line break ends it, reading it
+            p.steps += 1 + u64::from(rec.terminated());
+            for (i, col) in p.cols.iter_mut().enumerate() {
+                let bits = match rec.place(i) {
+                    Some(Ok(r)) => span(r.start, r.len()),
+                    Some(Err(s)) => {
+                        p.rewritten.push((i, col.len()));
+                        p.text.push_str(s);
+                        span(p.text.len() - s.len(), s.len())
+                    }
+                    // missing fields of a short record are empty texts
+                    None => span(0, 0),
+                };
+                match bits {
+                    Some(bits) => col.push(bits),
+                    None => return false,
+                }
+            }
+            true
+        })
+    };
+    let parts = csvscan::run_region(&src, 0, csvscan::threads(), &work);
+    let rows = parts
+        .iter()
+        .map(|p| p.out.cols.first().map_or(0, Vec::len))
+        .sum::<usize>();
+    let whole = parts.last().is_some_and(|p| p.stop == Stop::End);
+    let wide = extra.is_some_and(|e| e as i64 == 1) && parts.iter().any(|p| p.out.wide);
+    if !whole || wide || width == 0 || rows > interp.limits.max_rows {
+        return Ok(Err(src));
+    }
+    interp.tick(parts.iter().map(|p| p.out.steps).sum())?;
+    let mut text = src;
+    let mut out: Vec<Vec<u64>> = (0..width).map(|_| Vec::with_capacity(rows)).collect();
+    for p in parts {
+        let mut p = p.out;
+        for (col, row) in p.rewritten {
+            if let Some(bits) = p.cols.get_mut(col).and_then(|c| c.get_mut(row)) {
+                *bits = moved(*bits, text.len());
+            }
+        }
+        text.push_str(&p.text);
+        for (all, part) in out.iter_mut().zip(p.cols) {
+            all.extend_from_slice(&part);
+        }
+    }
+    let text = Arc::new(text);
+    let made = out
+        .into_iter()
+        .map(|bits| Rc::new(Col::Cells(Cells::texts(Arc::clone(&text), bits))));
+    let made = Rows::of_cols(rows, made.collect());
+    crate::m::lib::table::make_rows(interp, cols, made).map(Ok)
 }
 
 pub(crate) fn default_cols(n: usize) -> Vec<Column> {

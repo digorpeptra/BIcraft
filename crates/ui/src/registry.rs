@@ -207,10 +207,7 @@ pub struct Cmd {
 impl Cmd {
     /// The button's text in `l`.
     pub fn text(&self, l: Lang) -> &'static str {
-        match l {
-            Lang::En => self.button,
-            Lang::Fr => fr(self.id).unwrap_or(self.button),
-        }
+        l.t(self.button, fr(self.id).unwrap_or(self.button))
     }
 
     /// The drawing of its icon (a generic one for a name the UI does not draw).
@@ -388,10 +385,7 @@ fn reason(n: Need) -> &'static str {
 
 /// A ribbon group's caption in `l`.
 pub fn group_text(group: &'static str, l: Lang) -> &'static str {
-    match l {
-        Lang::En => group,
-        Lang::Fr => group_fr(group).unwrap_or(group),
-    }
+    l.t(group, group_fr(group).unwrap_or(group))
 }
 
 /// A ribbon group's French caption.
@@ -736,6 +730,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "session.revision" => "Révision de la session",
         "file.textconv" => "Forme texte d'un fichier",
         "rdl.outline" => "Plan d'un rapport paginé",
+        "file.merge" => "Fusionner deux versions d'un fichier",
         "model.set_annotation" => "Annotation du modèle",
         "table.set_annotation" => "Annotation de la table",
         "column.set_annotation" => "Annotation de la colonne",
@@ -840,7 +835,7 @@ impl Cmd {
             At::Ribbon { tab, group } => format!("{} › {}", tab.caption(l), group_text(group, l)),
             // the Power Query editor is a window, not a right-click menu
             At::Menu(Menu::QueryEditor) => Menu::QueryEditor.caption(l).to_string(),
-            At::Menu(m) => format!("{} ({})", m.caption(l), l.t("menu", "menu")),
+            At::Menu(m) => crate::tr!(l, "{caption} (menu)", "{caption} (menu)", caption = m.caption(l)),
             At::Palette => l.t("Palette", "Palette").to_string(),
         }
     }
@@ -867,10 +862,10 @@ pub fn reason_text(en: &str, l: Lang) -> String {
     }
     for (e, f) in REASONS_FR {
         if en == *e {
-            return (*f).to_string();
+            return l.t(e, f).to_string();
         }
         if let Some(rest) = e.strip_suffix("{}").and_then(|p| en.strip_prefix(p)) {
-            return f.replace("{}", rest);
+            return l.t(e, f).replace("{}", rest);
         }
     }
     en.to_string()

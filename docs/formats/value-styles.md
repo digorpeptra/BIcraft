@@ -9,8 +9,8 @@ formatting in Power BI" (per-category colours); Microsoft Learn, "Display images
 matrix, or slicer in a report" (the Image URL data category); the Lucide icon set as in
 [icons.md](icons.md); Microsoft's report theme schema 2.159 (`crates/visuals/schemas/`, MIT:
 which charts' data colours take conditional formatting, `dataPoint.fillRule`); a black-box
-observation in Power BI Desktop 2.160.1151.0 ("What Desktop draws" below). BIcraft's own design; the colours' output has not yet been opened in Desktop
-(docs/gaps.md G152). Implemented in
+observations in Power BI Desktop 2.160.1151.0 and 2.161.851.0 ("What Desktop draws" below).
+BIcraft's own design. Implemented in
 `crates/engine/src/value_styles.rs`, `value_styles_apply.rs` and
 `crates/ui/src/value_styles_dialog.rs`.
 
@@ -175,7 +175,7 @@ not given images: Desktop showed the URL's text there.
 Power BI Desktop 2.160.1151.0 (Store edition), 2026-12-03, a synthetic report BIcraft wrote
 (a table `Items` of three names; measures returning constant `data:` URLs, data category
 `ImageUrl`; a calculated text column of the same URL, data category `ImageUrl`), opened and
-captured with `tools/render-oracle`:
+captured with `oracles/render-oracle`:
 
 | Where | `data:image/svg+xml;utf8,` (a Lucide SVG, `%23` for `#`) | `data:image/svg+xml;base64,` (the same SVG) | `data:image/png;base64,` (a 16 × 16 PNG) |
 |---|---|---|---|
@@ -196,7 +196,15 @@ field, so they were not part of the test. BIcraft therefore writes SVG icons as 
 URLs, never base64, puts icons only in table cells, and puts images in tables and matrices as an
 Image URL measure of their own.
 
-BIcraft's renderer draws them as that capture shows: an Image URL measure or column in a table or
+The colours, Power BI Desktop 2.161.851.0 (Store edition, French UI), 2026-12-22: a
+PBIX with styles kept on two columns (hex colours, a theme colour, icons, and a column of more
+than 500 values, coloured by a Field value measure), shown by column, bar, pie, funnel, treemap,
+table and matrix visuals, opened and saved with `oracles/packaging-oracle/open-save.ps1`. Every
+value had its colour in every visual, the theme colour included, as BIcraft draws them; the saved
+file lost none of the per-value colours, formats, generated measures or `BIcraft_ValueStyles`
+annotations.
+
+BIcraft's renderer draws the icons and images as the first capture shows: an Image URL measure or column in a table or
 a matrix (its value cells and totals) draws a utf8 SVG or a base64 PNG at its natural size, no
 higher than 75 px, centred across the cell at its top, never the URL's text; a base64 SVG or any
 other value leaves the cell blank. A row holding an image is 78 px high, as measured, and its

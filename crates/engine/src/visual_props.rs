@@ -3291,6 +3291,78 @@ pub(crate) fn edit_visual(
     Ok(out)
 }
 
+/// Most visuals one formatting command changes through `visuals`.
+const MAX_VISUALS_AT_ONCE: usize = 1000;
+
+/// Runs the one-visual command `one` on `visual` and on every visual `visuals` names (same page):
+/// several visuals formatted in one command, so one undo step. All or nothing: when one of them
+/// refuses the edit, the visuals changed before it are put back and the error names it. Without
+/// `visuals`, `one` alone. Returns the first visual's answer with `visuals`, every visual's.
+pub(crate) fn on_each_visual(
+    s: &mut Session,
+    p: &Value,
+    one: fn(&mut Session, &Value) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let Some(list) = p.get("visuals") else {
+        return one(s, p);
+    };
+    let list = list
+        .as_array()
+        .ok_or("`visuals` must be a list of visual names")?;
+    if list.len() >= MAX_VISUALS_AT_ONCE {
+        return Err(format!("`visuals` names more than {MAX_VISUALS_AT_ONCE} visuals"));
+    }
+    let mut keys = vec![str_param(p, "visual")?];
+    for v in list {
+        keys.push(v.as_str().ok_or("`visuals` must be a list of visual names")?);
+    }
+    // every visual is found before any changes, and kept to be put back (each once)
+    let (_, r) = parts(s)?;
+    let pi = page_index(r, str_param(p, "page")?)?;
+    let page = r.pages.get(pi).ok_or("internal: page index out of range")?;
+    let mut kept: Vec<(usize, Visual)> = Vec::with_capacity(keys.len());
+    for k in keys {
+        let vi = visual_index(page, k)?;
+        if kept.iter().any(|(i, _)| *i == vi) {
+            continue;
+        }
+        let v = page
+            .visuals
+            .get(vi)
+            .ok_or("internal: visual index out of range")?;
+        kept.push((vi, v.clone()));
+    }
+    let names: Vec<String> = kept.iter().map(|(_, v)| v.name.clone()).collect();
+    let dirty = s.report_dirty;
+    let mut params = p.as_object().cloned().unwrap_or_default();
+    params.shift_remove("visuals");
+    let mut answers = Vec::with_capacity(names.len());
+    for n in &names {
+        params.insert("visual".into(), json!(n));
+        match one(s, &Value::Object(params.clone())) {
+            Ok(a) => answers.push(a),
+            Err(e) => {
+                if let Ok((_, r)) = parts(s)
+                    && let Ok(page) = page_at_mut(r, pi)
+                {
+                    for (vi, v) in kept {
+                        if let Some(slot) = page.visuals.get_mut(vi) {
+                            *slot = v;
+                        }
+                    }
+                }
+                s.report_dirty = dirty;
+                return Err(format!("`{n}`: {e}"));
+            }
+        }
+    }
+    let mut out = answers.first().cloned().unwrap_or(Value::Null);
+    if let Some(o) = out.as_object_mut() {
+        o.insert("visuals".into(), Value::Array(answers));
+    }
+    Ok(out)
+}
+
 /// The title properties `visual.set_title` also takes flat, beside `title` (its parameters form:
 /// a free text field for the text and one field per property).
 const TITLE_FLAT: &[&str] = &[
@@ -3589,4 +3661,65 @@ pub(crate) fn visual_props(s: &Session, p: &Value) -> Result<Value, String> {
         "layout": "mobile",
         "mobile_objects": objects,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// `visual.format` that refuses its second visual.
+    fn second_refuses(s: &mut Session, p: &Value) -> Result<Value, String> {
+        let n = CALLS.with(|c| {
+            c.set(c.get() + 1);
+            c.get()
+        });
+        let out = visual_format(s, p)?;
+        if n == 2 {
+            return Err("refused".into());
+        }
+        Ok(out)
+    }
+
+    /// A visual that refuses the edit after others took it puts them back (G222).
+    #[test]
+    fn several_visuals_are_formatted_all_or_none() {
+        let mut s = Session::new();
+        s.execute("model.new", &json!({"name": "M"})).unwrap();
+        s.execute("report.new", &json!({})).unwrap();
+        let page = s.report.as_ref().unwrap().pages[0].name.clone();
+        let mut names = Vec::new();
+        for _ in 0..3 {
+            let out = s
+                .execute(
+                    "visual.add",
+                    &json!({"page": page, "visual_type": "card", "x": 0, "y": 0, "width": 100, "height": 100}),
+                )
+                .unwrap();
+            names.push(out["visual"].as_str().unwrap().to_string());
+        }
+        let extras = |s: &Session| -> Vec<Value> {
+            s.report.as_ref().unwrap().pages[0]
+                .visuals
+                .iter()
+                .map(|v| json!(v.visual_extra))
+                .collect()
+        };
+        let before = extras(&s);
+        let dirty = s.report_dirty;
+        let p = json!({"page": page, "visual": names[0], "visuals": [names[1], names[2]],
+                       "border": {"show": true}});
+        let e = on_each_visual(&mut s, &p, second_refuses).unwrap_err();
+        assert!(e.contains(&names[1]), "{e}");
+        assert_eq!(extras(&s), before);
+        assert_eq!(s.report_dirty, dirty);
+        // the same edit without the refusal reaches all three
+        let out = on_each_visual(&mut s, &p, visual_format).unwrap();
+        assert_eq!(out["visuals"].as_array().map(Vec::len), Some(3));
+        assert!(extras(&s).iter().zip(&before).all(|(a, b)| a != b));
+    }
 }

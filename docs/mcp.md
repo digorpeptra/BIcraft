@@ -170,6 +170,7 @@ reach all of them.
 | `import_objects` | `objects.import` | Copy measures, tables, calculated columns, calculation groups, functions, M expressions, roles, pages, visuals, bookmarks or the theme from another file into the open one, with what they use; `on_conflict`: fail, skip, replace or rename; one undoable edit; `dry_run` previews (see "Importing objects from another file") |
 | (`run_command`) | `file.textconv` | `{file}`: the canonical text form of one file (sorted objects, one property per line), as `bicraft-cli diff --textconv` gives git ([diff.md](diff.md)) |
 | (`run_command`) | `rdl.outline` | `{path}`: the outline of a paginated report file (`.rdl`): data sources (connection strings with secrets masked), datasets (query text, fields), report parameters (types, defaults, allowed values) and report items with the dataset and fields each uses; read only, nothing rendered ([formats/rdl.md](formats/rdl.md)); CLI `bicraft-cli rdl PATH` |
+| (`run_command`) | `file.merge` | `{base, ours, theirs, path?, out?, report?}`: a three-way merge by object of one `.tmdl` file, `model.bim` or PBIR JSON file (`report.json`, `pages.json`, `page.json`, `visual.json`, bookmarks), as git's merge driver; objects matched by name then `lineageTag`, a property changed on one side takes that side's, changed on both is a conflict that keeps ours' value (git's markers around a TMDL expression or description); returns `{kind, clean, conflicts: [{path, property, base, ours, theirs}], out?, report?, text?}`; read-only without `out` and `report`; also `bicraft-cli merge` and `bicraft-cli merge-driver` ([diff.md](diff.md#merging-branches)) |
 | (`run_command`) | `file.open_in_desktop` | Open the saved file (the `.pbix`/`.pbit`, or the project's `.pbip`) with the OS default application, normally Power BI Desktop. `{dry_run?}`; never a path from the caller; returns `{path, opened, unsaved, warning?}` (unsaved edits are not in the file: save first). Read-only. Also the live viewer's button |
 | `new_project` | `project.new` | Create `<dir>/<name>.pbip` from the open model and report (or empty ones) and open it |
 | `report_summary` | `report.summary` | Pages (name, display name, size, active) and their visuals (type, position, bound fields); visual type counts; distinct fields |
@@ -277,15 +278,16 @@ Other editing commands, through `run_command` or `batch`:
 | `page.set_active` | `{page}`: the page the report opens on |
 | `page.set_landing` | `{page}` or `{clear: true}`: the landing page, which the report always opens on for every reader (`pages.json` `landingPageName`, pagesMetadata 1.1.0), over the active page; refused on a legacy layout; removing the page clears it. The snapshot's `report.landing_page` names it |
 | `visual.set_position` | `{page, visual, x?, y?, z?, width?, height?}` |
+| `visual.move` | `{page, visuals: [{visual, x?, y?, width?, height?}], within_page?}`: several visuals in one step (a drag on the canvas, the Format pane's Size and position card); a group's members follow it; a rectangle off the page is a warning, refused with `within_page: true` |
 | `visual.place` | `{page, visual, col, row, col_span?, row_span?, grid?: {columns?, rows?, margin?, gutter?}}`: puts a visual on a grid cell (see *Layout*) |
 | `page.arrange` | `{page, layout?, visuals?: [name \| {visual, place?}], dry_run?}`: lays out a page on shelves or a grid (see *Layout*) |
 | `visual.unbind` | `{page, visual, role, field?}`: without `field`, empties the role |
 | `visual.remove` | `{page, visual}`: a group goes with its members |
-| `visual.set_title` | `{page, visual, title}`: `"text"`, `{text?, show?, font_size?, color?, alignment?, bold?, italic?}`, or `null` (see "Visual properties") |
+| `visual.set_title` | `{page, visual, title, visuals?}`: `"text"`, `{text?, show?, font_size?, color?, alignment?, bold?, italic?}`, or `null` (see "Visual properties"); `visuals: [names]` titles those visuals of the page too, in one step |
 | `visual.set_sort` | `{page, visual, field, direction?: "asc"\|"desc"}`: `field: null` removes the sort |
 | `visual.filter` | `{page, visual, field, in \| not_in \| op + value \| conditions + logic? \| top + by + direction?, hidden?, locked?}`: adds the filter, or replaces the one on that field |
 | `visual.clear_filters` | `{page, visual, field?}`: every visual-level filter, or those on one field |
-| `visual.format` | `{page, visual, background?, border?, padding?, shadow?, header?, alt_text?, subtitle?, data_labels?, legend?, x_axis?, y_axis?, objects?}` |
+| `visual.format` | `{page, visual, background?, border?, padding?, shadow?, header?, alt_text?, subtitle?, data_labels?, legend?, x_axis?, y_axis?, objects?, visuals?}`: `visuals: [names]` formats those visuals of the page too, in one step, all or none (the Format pane over several selected visuals) |
 | `visual.props` | `{page, visual}`: read-only; the visual's `props` (title, sort, filters, format, series, conditional) |
 | `visual.copy_format` | `{page, from, to: name \| [names], to_page?}`: the format painter, in one undo step: each target gets the source's formatting objects its type has, but the title and subtitle text, data label display units and decimals, axis start and end, the legend's title text, its fields, filters, size, position, alt text and action; colours and labels set for one field's values only when the target binds that field ([formats/format-painter.md](formats/format-painter.md)). Returns `{page, from, changed, changes: [{visual, objects}]}` |
 | `visual.series` | `{page, visual, target, color?, labels?, line?, objects?, clear?}` or `{page, visual, series?, colors?}`: per-series / per-category formatting (see "Series and conditional formatting") |
@@ -294,10 +296,10 @@ Other editing commands, through `run_command` or `batch`:
 | `visual.add_sparkline` | `{page, visual, y, summarization?, x, chart_type?: line\|column, color?, width?, markers?: [highest, lowest, first, last, all], marker_color?, marker_shape?, marker_size?, apply_calculation_group_to?: point\|sparkline}`: a sparkline in a table or matrix (at most 5), a `SparklineData` projection in Values and an `objects.sparklines` entry selected by its queryRef; the preview gives each row `{"sparkline": [[x, y], …]}` (at most 52 points) ([formats/sparklines.md](formats/sparklines.md)) |
 | `visual.edit_sparkline` | `{page, visual, index?, y?, summarization?, x?, …look}`: changes a sparkline's axes or look, keeping its queryRef; `visual.unbind` removes it |
 | `visual.options` | `{visual_type?, object?}`: read-only; the formatting catalog (see "Visual formatting catalog") |
-| `visual.axis` | `{page, visual, axis: "x"\|"y"\|"y2", show?, title?, title_text?, min?, max?, start_at_zero?, scale?: "linear"\|"log", gridlines?, display_units?, precision?, font_size?, color?, invert?, type?, clear?}` (see "Chart specifics") |
+| `visual.axis` | `{page, visual, axis: "x"\|"y"\|"y2", show?, title?, title_text?, min?, max?, start_at_zero?, scale?: "linear"\|"log", gridlines?, display_units?, precision?, font_size?, color?, invert?, type?, clear?}` (see "Chart specifics"); `visuals: [names]` formats those visuals' axis too, in one step. |
 | `visual.analytics` | `{page, visual, lines: [...] \| null}`: the complete list of constant / average / min / max / median / percentile / trend / forecast lines, error bars, the scatter's ratio line and symmetry shading |
 | `visual.small_multiples` | `{page, visual, field?, rows?, columns?, title?}`; `{field: null}` alone removes them |
-| `visual.tooltip_page` | `{page, visual, tooltip_page: page \| "default" \| "none"}` |
+| `visual.tooltip_page` | `{page, visual, tooltip_page: page \| "default" \| "none", visuals?}`: `visuals` as `visual.format`'s |
 | `page.set_type` | `{page, type: "report"\|"tooltip"\|"drillthrough", fields?, keep_all_filters?, cross_report?, back_button?, width?, height?, hidden?}` |
 | `page.interactions` | `{page, rules: [{source, target, type: "filter"\|"highlight"\|"none"\|"default"}], clear?}` |
 | `report.settings` | `{default_interaction?: "highlight"\|"filter", drill_filters_other_visuals?, export_data?: "AllowSummarized"\|"AllowSummarizedAndUnderlying"\|"None", persistent_filters?, personalize_visuals?, cross_report_drillthrough?, filter_pane_visible?, allow_change_filter_types?}`: Desktop's Report settings of the current file (`docs/formats/pbir.md` "Report settings"): the report's interaction defaults, persistent filters, personalize visuals, cross-report drillthrough, the Filters pane's visibility to readers, whether readers may change filter types, and its Export data setting (`settings.exportDataMode`: what readers may export; a report without one allows summarized data, as Desktop's new reports; `visual.export_data` honours it, the snapshot shows it as `report.export_data_mode` and `report.settings.export_data_mode`); also `hide_visual_header` (a reader's window then has no visual header), `filter_pane_search` (false: the Filters pane has no search box), `comments`, `modern_visual_header`, `enhanced_tooltips`, `scaled_tooltips`, `filter_pane_hidden_in_edit_mode`, `pages_position`, `automated_insights`, `default_aggregate_names`, `developer_mode`, `query_limit`, `custom_memory_limit`, `custom_timeout_limit`, `default_perspective`, `locale`, `display_units_none`, `field_parameter_skip_levels` for the other `ExplorationSettings` keys (G63); no parameters reads them |
@@ -331,7 +333,7 @@ Other editing commands, through `run_command` or `batch`:
 | `translations.export` | `{out?, format?: "csv" \| "xlsx", cultures?: [name], missing_only?}`: read-only without `out`; the translation spreadsheet (see *Translations*) |
 | `translations.import` | `{path \| data, format?, preview?}`: reads the spreadsheet back and sets its translations in one undo step (see *Translations*) |
 | `view.set_culture` | `{culture \| null}`: captions in that culture in the viewer snapshot and `report.render` (which also takes `culture` for one call) |
-| `view.set_language` | `{ui_language}`: the UI language of the text Power BI Desktop generates (auto titles "Total by Region" / "Total par Region", implicit-measure names "Sum of X", "(Blank)", "Total", slicer "All" / "Multiple selections") in the viewer snapshot and `report.render`; a BCP 47 tag, phrase tables for en, fr, de, es, it, nl, pt, ja, other languages use English; default en-US. Desktop uses its own UI language, not the model culture. See [view-snapshot.md](view-snapshot.md) *UI language* |
+| `view.set_language` | `{ui_language}`: the UI language of the text Power BI Desktop generates (auto titles "Total by Region" / "Total par Region", implicit-measure names "Sum of X", "(Blank)", "Total", slicer "All" / "Multiple selections") in the viewer snapshot and `report.render`; a BCP 47 tag, phrase tables for en, fr, de, es, it, nl, pt, ja, zh (simplified characters), other languages use English; default en-US. Desktop uses its own UI language, not the model culture. See [view-snapshot.md](view-snapshot.md) *UI language* |
 | `relationship.list` | `{table?}`: read-only; every relationship with cross filtering, cardinalities, activity and security filtering |
 | `model.storage_stats` | `{table?, columns?, segments?, row_number?}`: read-only; VertiPaq sizes from the stored data (see *Storage statistics and VPAX*) |
 | `model.export_vpax` | `{path, overwrite?, model_bim?}`: writes a VPAX file for VertiPaq Analyzer / DAX Studio; also `bicraft-cli vpax PATH OUT.vpax` |
@@ -1050,7 +1052,9 @@ are never compared with another product's and use no other product's trace forma
 - **`requests`**, in the order they started, each `{kind, function?, table, columns, group_by,
   filters, rows_scanned, rows_returned, ms, cache, level, answered}`: `kind` is `aggregate` (one
   aggregation of a column, `function` `SUM`, `DISTINCTCOUNT`…, grouped by the filters' columns
-  that map to its rows), `sums` (several sums of one table in one pass), `group`
+  that map to its rows), `sums` (several sums of one table in one pass), `terms` (an
+  iterator over a sum of products, such as `SUMX(Sales, Sales[Amount] - Sales[Quantity] *
+  RELATED(Product[Price]))`, added from one aggregation per product, listed inside it), `group`
   (combinations of columns), `values` (distinct values among the visible rows), `rows` (visible
   rows), `all` (`ALL` of columns) or `table` (a `SUMMARIZECOLUMNS` whose items are all
   aggregations, answered whole from the table an earlier query with the same text and filters
@@ -1190,6 +1194,14 @@ is skipped by auto-recovery (`replay: Skip`); readers may run them, except `quer
   fails with an M error answers with no rows and `error: {message, context}` instead of failing
   the call (`message` is the error the call would give). Without it, a call that fails with an
   M error gives the same message, followed by the context as lines of text.
+  The session keeps the table of each step a preview evaluated whole, and a later preview of a
+  query holding that step (same M up to it, whatever its steps' names, same other queries and
+  settings, files unchanged on disk) starts from it (G221, [formats/data-sources.md](formats/data-sources.md), *Step tables
+  kept between previews*): the answer's `kept_steps` lists the steps read from kept tables,
+  `evaluated_steps` those evaluated; `refresh: true` drops every kept table first. A run given
+  its own cancel flag (`Session::execute_with_cancel`; on a server, the request's connection
+  closed; the Power Query editor raises it when a newer step is shown) stops where the evaluator checks its time budget and fails with
+  "cancelled by the client".
 - **M error context** (gap G124; BIcraft's own): `{step, step_index, expression (the step's M,
   cut to 400 characters), span: {start, end (byte offsets of the step's M in the query), line,
   column}, reason, message (the M error's reason and message, never changed: M code matches on
@@ -1214,7 +1226,9 @@ is skipped by auto-recovery (`replay: Skip`); readers may run them, except `quer
   (1 to 1,000, default 1,000), with `data.offset`. It is evaluated as the snapshot evaluates the
   visual, under the reader's state (slicer selections, cross-filters, View as): the whole result
   is read and sorted, so `total_rows`, `truncated` and a table's `totals` are the whole result's
-  in every window; an offset past the last row gives no rows. Since 2026-12-19 every window is cut
+  in every window (`total_rows` null with `total_rows_over`, the number the visual has more rows
+  than, when a table past the evaluators' limits gives its first rows only; its windows then go up
+  to 1,000,000 rows); an offset past the last row gives no rows. Since 2026-12-19 every window is cut
   from the visual's whole result, evaluated once and kept between window reads (at most 4 results
   and 400,000 rows per evaluation state, the least recently used going first), keyed by what it
   depends on (the data, the model, the visual, the filters under the reader's state, the clock;
@@ -2502,7 +2516,8 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   to the source as one request), `partial` (the source runs part of it, BIcraft the rest over the
   rows it returns), `not_folded` (no source that folds) or `unknown` (not evaluated, with
   `reason`), with `connector` and `native_available`. No remote table's rows are read; navigation
-  listings and column lists may be. `connectors` (also in every `query.steps` answer) names the
+  listings and column lists may be. A query that calls no connector and is given none is
+  `not_folded` at every step without being evaluated (its errors are the preview's to show). `connectors` (also in every `query.steps` answer) names the
   `allow_connectors` families the query calls, itself or through the model's queries.
 - **`query.native {…, step?}`** (View native query): `{native, kind: sql|url, folding,
   connector}` for a folded step, the text BIcraft would send (nothing is sent; a Databricks

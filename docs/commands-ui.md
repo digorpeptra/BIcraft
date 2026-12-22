@@ -27,8 +27,8 @@ Needs: `file` an open file; `saved_report_file` a PBIX, PBIT or PBIP file; `proj
 | Menu: Visual |  | 19 |
 | Menu: Model object |  | 35 |
 | Menu: Power Query editor |  | 20 |
-| Palette |  | 111 |
-| **All** | | **357** |
+| Palette |  | 112 |
+| **All** | | **358** |
 
 ## Shortcuts
 
@@ -304,6 +304,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Palette |  | `session.revision` | Session revision | `info` |  |  |
 | Palette |  | `file.textconv` | Text form of a file | `file` |  |  |
 | Palette |  | `rdl.outline` | Paginated report outline | `file` |  |  |
+| Palette |  | `file.merge` | Merge two versions of a file | `compare` |  |  |
 | Palette |  | `template.list` | Report templates | `page` |  |  |
 | Palette |  | `model.set_annotation` | Model annotation | `edit` |  | model |
 | Palette |  | `table.set_annotation` | Table annotation | `edit` |  | model |
@@ -418,4 +419,4 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 
 The icon names the commands use (kebab-case, drawn in code by the UI; docs/design.md §6). A name the UI does not draw yet falls back to a generic icon until it is added.
 
-`align` (1), `button` (1), `calculator` (6), `calendar` (5), `chart` (16), `check` (8), `chevron-right` (1), `chevron-up` (2), `close` (6), `column` (3), `compare` (4), `copy` (2), `cut` (1), `delete` (28), `duplicate` (1), `edit` (23), `export` (14), `eye` (2), `eye-off` (2), `file` (3), `filter` (5), `fit-small` (1), `fit-width` (1), `folder` (6), `format` (10), `grid` (4), `group` (4), `help` (1), `hierarchy` (6), `home` (1), `icons` (2), `image` (3), `import` (5), `info` (8), `language` (3), `layers` (5), `link` (6), `list` (18), `lock` (8), `measure` (9), `minus` (2), `mobile` (2), `model` (4), `move` (1), `open-in-desktop` (1), `page` (6), `palette` (9), `paste` (1), `pin` (2), `play` (6), `plus` (11), `print` (1), `redo` (1), `relationship` (3), `reload` (10), `rename` (11), `save` (3), `save-as` (1), `search` (4), `server` (5), `settings` (13), `shapes` (1), `sort` (5), `table` (9), `text-box` (1), `undo` (1), `ungroup` (2), `validate` (6)
+`align` (1), `button` (1), `calculator` (6), `calendar` (5), `chart` (16), `check` (8), `chevron-right` (1), `chevron-up` (2), `close` (6), `column` (3), `compare` (5), `copy` (2), `cut` (1), `delete` (28), `duplicate` (1), `edit` (23), `export` (14), `eye` (2), `eye-off` (2), `file` (3), `filter` (5), `fit-small` (1), `fit-width` (1), `folder` (6), `format` (10), `grid` (4), `group` (4), `help` (1), `hierarchy` (6), `home` (1), `icons` (2), `image` (3), `import` (5), `info` (8), `language` (3), `layers` (5), `link` (6), `list` (18), `lock` (8), `measure` (9), `minus` (2), `mobile` (2), `model` (4), `move` (1), `open-in-desktop` (1), `page` (6), `palette` (9), `paste` (1), `pin` (2), `play` (6), `plus` (11), `print` (1), `redo` (1), `relationship` (3), `reload` (10), `rename` (11), `save` (3), `save-as` (1), `search` (4), `server` (5), `settings` (13), `shapes` (1), `sort` (5), `table` (9), `text-box` (1), `undo` (1), `ungroup` (2), `validate` (6)

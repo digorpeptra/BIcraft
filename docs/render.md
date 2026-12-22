@@ -77,7 +77,7 @@ the badges.
 culture is one parameter (`RenderOptions::culture`, en-US when empty or unknown): its decimal
 and group separators, minimum grouping (es: `1234`, `12.345`), percent layout, display-unit
 suffixes (`1,2 Mio.`), date order and separator and 12-hour clock come from `bicraft-locale`'s
-display data (59 cultures, roadmap M10.1). French groups with U+00A0, as Desktop 2.158's visuals
+display data (64 cultures, roadmap M10.1). French groups with U+00A0, as Desktop 2.158's visuals
 do (its DOM text), not CLDR's U+202F. Only the separators follow the culture: with a French
 model and a French UI Desktop 2.158 still writes display units as K, M, bn ("912K") and puts
 `%` where the format string does ("0.0%" → "38,0%", "0.0 %" → "38,0 %"), so the renderer
@@ -268,7 +268,8 @@ nothing. **CJK is not bundled** (a full CJK face is 15–20 MB; docs/gaps.md G43
 Japanese and Korean text uses the system's fonts (Microsoft YaHei, Yu Gothic, Malgun Gothic,
 Noto Sans CJK…) or a face given with `--font-dir` / `BICRAFT_FONT_DIRS`, and otherwise draws as
 boxes, listed. `FontBook::missing(font, text)` is the coverage query (the characters of a text
-the chain lacks); `crates/render/tests/glyph_coverage.rs` checks every character of the
+the chain lacks). The app adds a face it finds
+([below](#characters-the-bundled-faces-lack-in-the-app-2026-12-22)). `crates/render/tests/glyph_coverage.rs` checks every character of the
 repository's fixtures (`crates/*/tests/fixtures`) and a list of characters common in reports
 against the bundled faces in every weight.
 
@@ -490,6 +491,43 @@ reports, CFF faces subset (they are embedded whole), a print dialog of BIcraft's
 printer choice), the page background image's tiling options beyond the PNG's, CJK text without
 a CJK system font (drawn as boxes, as in the PNG; G43).
 
+## Characters the bundled faces lack, in the app (2026-12-22)
+
+G43, `crates/render/src/fallback.rs`. The app's pages use the bundled faces, so that the window and
+the browser draw the same pixels. A character none of them has takes a face found when a text
+first needs it, the same for the pages (`FontBook::with_fallback`) and for the app's own text
+(`crates/ui/src/faces.rs`):
+
+- **Drawing never waits.** `Fallback::face` answers from memory. A character it does not know is
+  noted, drawn as a box, and looked for elsewhere: on the desktop by a thread that reads the fonts
+  of `BICRAFT_FONT_DIRS`, then the system's folders (listed under "Fonts" above); in the browser by
+  a request to the server ([webui.md](webui.md#characters-the-bundled-faces-lack-2026-12-22-g43)).
+  Pages and text are drawn again when the answer comes. A report without such a character looks
+  for nothing and keeps its pixels.
+- **The choice.** One Chinese character is written differently in Chinese, Japanese and Korean. Such
+  characters, kana and their punctuation take a face of the first language that writes with them
+  among the model's culture and the app's language, then of simplified Chinese, Japanese,
+  traditional Chinese and Korean, in that order. Hangul takes a Korean face; Thai, the scripts of
+  India, Arabic and Hebrew have their own lists of families; then any upright face that has the
+  character, the closest to the regular weight first.
+- **Bounds.** 256 characters looked for at a time, font files of at most 64 MB, 96 MB of them held
+  for the app. A face past the bound is not taken and its characters stay boxes.
+- **Font files are hostile input.** Each is read whole once, every outline included, before it is
+  used, and passed over when that fails; a panic of the reader is caught on the thread that
+  searches, never met in the window's.
+- **Without a face** the characters stay boxes, and the status line names some, once, with what to
+  do.
+
+`bicraft-cli render`, the images and the PDF keep the fixed order of families of "Text" above: they do
+not choose by language. Bold and italic text in a found face is drawn in its regular weight.
+
+**Scripts whose letters join, stack or reorder.** Within a run of one face, harfrust shapes the text
+for the page, and for egui too: Arabic letters join, Thai and Devanagari marks and vowels take
+their place, and a run of Hebrew or Arabic is laid from right to left. Neither reorders a line
+(the Unicode bidirectional algorithm): on a page, numbers or other text beside Hebrew or Arabic are
+on the wrong side of it; in the app's own text, the words of a phrase are in reverse order too.
+The app says so once in the status line; what was observed is in [G254](gaps-open.md#g254-text-written-from-right-to-left-is-not-reordered-2026-12-22).
+
 ## Decomposition tree (2026-11-04)
 
 `decompositionTreeVisual` is drawn from the snapshot's `data.decomp` (the engine evaluates the
@@ -517,7 +555,7 @@ root, a selected member below the bars shown, a sort by the measure, a ratio mea
 blank member, a slicer and a visual filter, sparse and dense, round connectors, bars scaled to
 the parent, values in thousands, relative AI mode, two AI levels, levels in another order than
 the fields, heights from 300 to 700 px, a visual narrower than its levels);
-`xtask/decomposition-tree-oracle/record.ps1 -Dir DIR` reads what Desktop draws (Desktop lock, its own
+`oracles/decomposition-tree-oracle/record.ps1 -Dir DIR` reads what Desktop draws (Desktop lock, its own
 instance, closed when done); `oracle-gen decomp DIR collect` writes
 `testsupport/decomp_oracle/corpus.json` (values parsed from Desktop's text, positions in report
 pixels; no Desktop UI string). `cargo test -p xtask decomp` (Linux too) builds the same report,
@@ -686,7 +724,7 @@ column combo charts, 300 px wide and 180 to 700 px tall, with columns of 300 000
 line values over 98 ranges (decimal and whole numbers, negative, one value, all equal), plus 16
 combos highlighted from a column chart's click (corpus
 `crates/engine/tests/desktop/combo_secondary_g196.json`; the ticks read from Desktop's page DOM
-with `tools/render-oracle/ticks.mjs` and `highlight-ticks.mjs`). Desktop draws the plot 42,
+with `oracles/render-oracle/ticks.mjs` and `highlight-ticks.mjs`). Desktop draws the plot 42,
 67–69, 130, 185, 265–267 and 495–555 px tall in visuals 180, 220, 280, 340, 420 and 700 px tall.
 
 - **Independent of the columns.** The same line values gave the same secondary ticks over
@@ -827,7 +865,7 @@ compared with a Desktop drawing).
 
 ## Continuous axes past their points (2026-12-20, #35)
 
-`crates/render/src/sampling.rs`, `visual_rows::reduced` (`crates/engine`). A continuous axis
+`crates/render/src/sampling.rs`, `visual_rows::Range` (`crates/engine`). A continuous axis
 (dates, or numbers not set `Categorical`) is not scrolled: Power BI draws its whole range with
 fewer points. Before, a line, area, column or combo chart over such an axis drew the first 400
 categories of the snapshot's rows (1,000 at most), so the axis stopped there.
@@ -847,11 +885,28 @@ categories of the snapshot's rows (1,000 at most), so the axis stopped there.
   it keeps the categories that hold a line's lowest and highest value, and the first and last
   categories of the axis, so the axis spans every category. A category kept keeps every row of
   its (every series, every value), unlike Learn's series-by-series bins: the lines and stacks stay
-  whole at every point drawn. Past 41 lines a line keeps one bin (four points), so the bound is
-  then passed (BIcraft draws 12 series). Columns over a continuous axis are reduced the same way.
+  whole at every point drawn. Since 2026-12-21 the bound counts a category once per legend
+  series, not once per value field, as Desktop drew it (below), and the bins are the most whose
+  categories kept stay within it (at least as many as two categories a line and bin allow): three
+  value fields keep close to 3,500 categories (about 1,166 before), three legend series up to
+  1,166 categories each. Columns over a continuous axis are reduced the same way.
 - *Where.* The engine reduces the whole result (up to 1,000,000 rows, kept for windows as a
   table's): `visual.rows` on such a chart answers its whole range whatever the offset asked
-  (`data.categories`: `all` = `count` the categories kept, `sampled` the whole result's). The app
+  (`data.categories`: `all` = `count` the categories kept, `sampled` the whole result's). Since
+  2026-12-21 (G212) the points are chosen while the result is evaluated, from its sorted rows
+  before they are written as JSON (`preview::finish_data`, `PreviewLimits::reduce`), and the
+  result kept for the next windows holds those rows only; the same rule (`keep_points`) then
+  gives the same rows as choosing them once every row is written, which a chart with visual
+  calculations, "Show value as" or anomaly detection still does (they read every row). Since
+  G212's second step a line of sums, minimums, maximums, counts or averages of the axis' own
+  table (or of a table related to it many-to-one), one axis column and at most one legend,
+  sorted by its axis, takes its points straight from the column store's codes
+  (`preview_axis_codes.rs`): each row's value goes to a slot of its axis (and legend) code, the
+  axis' values are sorted once each (not at all when the dictionary is sorted), and only the rows
+  of the points kept are made; anything else (a sort by a value, other aggregations, two axis
+  values written alike, conditional formatting, measure filters…) is chosen from the rows as
+  before, and the Performance analyzer's detail of the `visual.rows` evaluation (`cause:
+  "window"`) says which (`continuous_axis`: `points_from` `codes` or `rows`, and why). The app
   reads it at once when the snapshot's rows are truncated, as for other charts
   (`crates/ui/src/visual_rows.rs`), and the renderer draws every category of that window
   (`CatWindow::sampled`, up to 3,500). Without a window (an export, or the snapshot's rows not
@@ -860,9 +915,18 @@ categories of the snapshot's rows (1,000 at most), so the axis stopped there.
 - *Tests.* `a_line_over_a_continuous_axis_draws_its_whole_range_from_its_reduced_points`
   (`crates/render/src/tests.rs`: the last point and a spike drawn, at most 3,500 points),
   `a_line_over_a_continuous_axis_gives_its_whole_range_reduced` (`visual_rows_tests.rs`),
-  `a_line_over_a_date_axis_draws_its_whole_range` (`visual_rows_ui_tests.rs`).
-- *Left.* Desktop's drawing of such a chart is not compared (no Desktop in this lot): its bins,
-  whether it keeps the ends, and its tooltips.
+  `a_line_over_a_date_axis_draws_its_whole_range` (`visual_rows_ui_tests.rs`);
+  `a_continuous_axis_reduced_while_evaluated_draws_the_points_reduced_once_written` (the
+  points chosen while evaluated equal those chosen once written: three series, blanks, a spike,
+  a date and a number axis) and `the_points_kept_are_those_of_the_plain_rule_whatever_the_rows_order`
+  (`sampling.rs`: the rule against a plain writing of it, rows in order, reversed, shuffled);
+  `a_continuous_axis_reduced_from_its_codes_draws_the_points_of_the_evaluated_rows` (the points
+  from the codes equal those from the evaluated rows: legend series and several values, blanks,
+  ties, a spike, date and number axes, an axis reached through a relationship with keys it does
+  not hold, a filter, the axis sorted down; a median and a sort by value fall back, reason
+  given).
+- *Left.* Compared with Desktop on 2026-12-21 ("What Desktop drew of overflowing visuals"
+  below); its tooltips over a reduced line are not.
 
 ## Small multiples and expanded axes past the snapshot (2026-12-21, #35)
 
@@ -941,7 +1005,117 @@ idle check waits for pending engine calls); no test covers that path end to end 
   `an_exported_table_keeps_the_readers_scroll_position_past_the_snapshot` (with hostile
   positions refused) in `visual_rows_tests.rs`; each failed before this change (the axis
   stopped near 1,000; the `scroll` parameter was refused).
-- *Left.* Whether Desktop's own Export to PDF keeps a visual's scroll position is not observed.
+- *Desktop.* Desktop 2.161.851.0's File > Export > Export to PDF keeps it too: a table of 300
+  rows scrolled to row 167 printed rows 167 to 176 (below), so this rule is also Desktop's.
+
+## The smallest chart Desktop draws (2026-12-22)
+
+Power BI Desktop 2.161.851.0 (Store edition, French UI), 2026-12-22, a report of
+line, 100 % stacked bar and column charts in 156 boxes each (20 to 140 px wide, 40 to 56 px high),
+with no title, legend, axis or padding, read with `oracles/packaging-oracle/pages.mjs`: a chart drew
+its data only when its box was at least 53 px high and 56 px wide (52 px was too small each way;
+53 to 55 px wide were not tried). In a smaller box Desktop drew a grey chart icon instead of the
+data. With the default theme's padding, charts of 60 px high still showed the icon, so the limit
+is on the area inside the padding. Recorded in `crates/engine/tests/desktop/chart_min_size.json`.
+Not observed: other visual types, and whether a title or an axis counts in it.
+
+BIcraft draws such charts at any size. The report templates keep every line, bar and column
+chart above the limit ([templates.md](templates.md#opened-in-power-bi-desktop)).
+
+## Scrolling while a page is drawn (2026-12-22, G246, #35)
+
+The page image on screen is older than the reader's position for as long as the next one takes to
+draw (a render, plus a `visual.rows` read past the snapshot's rows). The rules, for every visual
+that scrolls, in both directions, in the Report view, focus mode, Reading view and the phone
+canvas (`crates/ui/src/visual_scroll.rs`):
+
+- *Moves count from the position held* (`App::scroll`), never from the image's first item: a drag
+  goes from the item and the point where the thumb was pressed, each part of a wheel turn and
+  each key press (repeated ones within a frame too) from the move before.
+- *The thumb is drawn at the position held at once* (`follow`): the track over the old thumb and
+  the thumb at its new place, both taken from the page image, so any theme's bar keeps its look.
+  The `scroll_view` region says where the thumb runs for this (`track_at`, `track_len`).
+- *What stands in for a page being drawn* is the page asked for last (`Pages`, a turn per page
+  asked for): the one shown, or one drawn since on the way there, not the one drawn last.
+- *The HTML viewer* draws in the page at each move; in high contrast, where the server draws, its
+  bar counts from the position held and shows the thumb there over the older image (`scBar`).
+- *Rows not read yet keep their place*: each row of a table or matrix, card and slicer item past
+  those held is a pale line where its text will be (`bodies::unread`), never an older row; a
+  chart's categories not read yet are blank. After half a second of waiting the visual says
+  "Reading the data…" (`reading_note`, a polite live region); the words stay half a second at
+  least and through the moves made meanwhile, so they do not blink.
+
+*Each window after the first only reads its own rows* (`visual_rows::Held`, `crates/engine`): the
+visual's whole result is kept with its rows packed (`packed_rows.rs`: a value takes its own bytes
+and a tag, where a JSON value takes 72 bytes), and what a window needs from every row is worked out
+once with it: a matrix's body rows and each row's member path, a chart's category of each row, a
+waterfall's steps, the multiples. A result of a million rows of three columns then fits the
+256 MiB kept for windows (`MAX_WHOLE_BYTES`); before, a table's and a matrix's did not and were
+evaluated again at every window, and a chart's was copied whole.
+
+Tests: `scroll_moves_ui_tests.rs` (eleven visuals over a page image held still),
+`a_page_drawn_late_does_not_replace_the_one_shown_since` (`pages.rs`),
+`moves_over_an_older_image_add_up` (`crates/view/tests/page.rs`, under node),
+`rows_not_read_yet_are_drawn_as_lines_at_their_place` (`crates/render`),
+`a_visual_waiting_for_its_rows_says_so_without_blinking` (`visual_rows_ui_tests.rs`),
+`a_million_rows_fit_what_is_kept_for_windows` (`visual_rows_tests.rs`).
+
+## What Desktop drew of overflowing visuals (2026-12-21, #35)
+
+Power BI Desktop 2.161.851.0 (Store, French UI) on a synthetic report of `cargo xtask oracle-gen
+overflow` (data generated by Power Query, computed by BIcraft and saved in the PBIX; Fluent 2
+base theme), read from its report view's DOM with `oracles/render-oracle/overflow.mjs` (SVG paths,
+rects and ticks, scroll bars, grid cells; the category scroll bar dragged with the mouse), on
+2026-12-21. Recorded in `crates/engine/tests/desktop/overflow_g165.json` (lengths in report
+pixels: Desktop drew the page at 103 %).
+
+- *Lines over a continuous axis.* A line of 5,000, 50,000 or 500,000 points over a number or a
+  date axis held 3,500 points (its path's segments), the same on both axes. In each bin it kept
+  the lowest and the highest point (a spike of 1,000,000 and a dip of −1,000,000 among values of
+  0 to 99 drawn at every count), the first point at the axis start and a point at the axis end
+  (on 500,000 points the last bin's extremes, the last about 199 categories before the end: an
+  eighth of a pixel). With three value fields each line held about 3,477 points (3,468 to
+  3,479), the three on the same categories; with three legend series of 16,667 points each held
+  1,154. So the 3,500 points count categories times legend series, not value fields. Columns over
+  a number axis of 5,000 categories drew about 3,500 bars. BIcraft now counts the same way
+  (`sampling::continuous_keep`, "Continuous axes past their points" above); its bins and the
+  first and last categories it keeps differ from Desktop's by points a reader cannot tell apart.
+- *Text categories past the plot's width.* Column charts 240 px wide of 10 to 200 text categories
+  showed 8 (plots of 183 and 176 px), with a scroll bar; 300 px charts of 100 to 5,000 categories
+  showed 11 (236 px plots) or 10 (230 px). That is every category that fits at the least category
+  width (20 px), `⌊len / 20 − 0.6⌋`, the rule the waterfall's steps follow; BIcraft's Fluent 2
+  bands kept one fewer (the classic look of Desktop 2.158 did, 27 at 572 px), and now keep them
+  all under Fluent 2 (`axes::Bands::laid`, the HTML viewer's `mkBands`). Line charts over text
+  categories scroll the same way: 10 or 11 categories and a scroll bar from 100 categories up,
+  where BIcraft fitted up to 400 categories without a bar (its own choice, 2026-12-18); BIcraft's
+  lines and areas over a categorical axis now scroll past the least category width as columns
+  do (`charts::line_chart`, `page.html` `lineChart`), and such a line keeps a column chart's
+  right margin (Desktop drew both plots 236 px wide). BIcraft's Fluent 2 plots are a few pixels
+  wider than Desktop's (6 to 9 px in 240 and 300 px charts), so it may show one category more
+  near a boundary (G227).
+- *The value axis.* Desktop's value axis spans every category it read, not those in view: a chart
+  of 200 categories (values 1 to 200) showing the first 8 drew 0 to 200, and dragged to its last
+  categories it kept 0 to 200. BIcraft does the same (the range of every category read).
+- *Categories read.* A column or line chart of 5,000 text categories read the first 1,000: its
+  scroll bar ended at the 1,000th category, its value axis at 1,000, and nothing more was read
+  when it was dragged to the end. BIcraft keeps reading windows past the snapshot's rows, so its
+  scroll bar reaches the 5,000th category and its value axis spans the categories read (its own
+  choice: every category is reachable).
+- *A wide matrix.* A matrix of 5 rows and 60 column groups, 1,240 px wide, sized each column to
+  the wider of its header, on one line, and its values, the total row's bold values included
+  (44 px for the row header R, 39 px for `c01` over 1,00, 111 px for `c03` over a bold total
+  of 185 185 173,75, 217 px for a 30-character header), and showed the first 12 groups with a
+  scroll bar. BIcraft's widths ("the column window" in gaps-open.md G165: header, total and the
+  first rows) give the same columns in view.
+- *Export to PDF.* File > Export > Export to PDF (no sign-in needed) of the report with its table
+  of 300 rows scrolled to row 167 printed rows 167 to 176 on that page: Desktop's PDF keeps the
+  scroll position of the visual shown, as BIcraft's exports do ("Exports drawn as on screen").
+  Pages visited before kept no scroll position in the PDF (their charts printed their first
+  categories); whether Desktop keeps a page's scroll positions once it is left is not observed.
+- *Not recorded.* The thumb's pixel place and the wheel's step (look, not files or results);
+  the wheel over a chart did not scroll its categories in Desktop (only dragging did). The column
+  charts' 90° category labels where BIcraft draws 45° at 22 px categories are a label rule, left
+  in G227.
 
 ## Drilled visuals and matrix expansion (2026-11-06)
 
@@ -968,7 +1142,7 @@ Power BI Desktop 2.160.1233.0 (Store, French UI), 2026-12-14: a synthetic report
 `cargo xtask oracle-gen fluent2` (a column chart, a line chart, a card, a column chart of eight
 series with a legend, a table, a list slicer and a text box; `themeCollection.baseTheme`
 `Fluent2-CY26SU11`, as `report.new` writes it, with no theme file) opened in Desktop and read with
-`tools/render-oracle/capture.mjs`, `frames.mjs` and `geometry.mjs` (the page DOM's text nodes,
+`oracles/render-oracle/capture.mjs`, `frames.mjs` and `geometry.mjs` (the page DOM's text nodes,
 computed frames and SVG shapes; sizes in page pixels, colours as drawn in sRGB). What Desktop
 drew:
 
@@ -1041,7 +1215,7 @@ otherwise.
 
 The Store updated Desktop to 2.161.732.0 (Store, French UI) before this session. A third synthetic
 report, `cargo xtask oracle-gen fluentchecks` (pages Titles, Widths, Filters, Cross, PageF, Single,
-Radio), on the same base theme, read with the new `tools/render-oracle/checks.mjs` (per visual: its
+Radio), on the same base theme, read with the new `oracles/render-oracle/checks.mjs` (per visual: its
 text nodes, thin lines, SVG paths with their stroke width and the page zoom, buttons and grid rows;
 it can resize the view and click points of the page) in editing view. The values are in
 `crates/render/tests/desktop/fluent2_parts.json` (`title_off`, `lines.width_px`,
@@ -1211,7 +1385,7 @@ single-select slicer took its first item, as Desktop 2.161.732.0 does, and filte
 report turns that slicer's interactions with the rest of its page off, and they show all their
 items.
 
-Capturing it in Desktop: `tools/render-oracle/capture.ps1` opens a PBIX, so save the project as
+Capturing it in Desktop: `oracles/render-oracle/capture.ps1` opens a PBIX, so save the project as
 one first (`bicraft-cli run` with `file.open` of `RenderTest.pbip` and `file.save_as` of
 `render-test.pbix`; for the dark look, `theme.set {"builtin": "dusk"}` then another `file.save_as`),
 then capture its pages (`capture.mjs PORT OUT 1280 PAGE…`; the page-size pages at their own
@@ -1224,7 +1398,7 @@ oracle* below).
 Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-16: the report as `oracle-gen
 rendertest` writes it, saved as a PBIX by `bicraft-cli`, opened as written (its Fluent 2 base
 theme) and with BIcraft's dusk theme set over it (the dark look of the render checks), every page
-captured with `tools/render-oracle/capture.mjs` and read with `checks.mjs` and `geometry.mjs` (text
+captured with `oracles/render-oracle/capture.mjs` and read with `checks.mjs` and `geometry.mjs` (text
 nodes, their colours, the SVG shapes' fills). The captures stay outside the repository; this
 section is our reading of them, and the values the tests use are in
 `crates/render/tests/desktop/rendertest.json`. The classic look (the report without its base
@@ -1399,7 +1573,7 @@ Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-16: the render test rep
 and donuts and three extra pages of our own (not committed: pies and donuts of 3 to 10 slices of
 one-table data, 200 to 970 px wide and 200 to 430 px tall, legend at the right or off, labels in
 the base theme's "Data value, percent of total" style, the category style and all details),
-saved as a PBIX by `bicraft-cli`, captured with `tools/render-oracle/capture.mjs` and read from
+saved as a PBIX by `bicraft-cli`, captured with `oracles/render-oracle/capture.mjs` and read from
 the page's DOM (label texts and boxes, the leader polylines, the slices' paths). 23 pies and 137
 labels are recorded with the pie's centre, radius and label box in `rendertest.json`
 (`fluent2_layout.pie_labels`). In our words:
@@ -1483,7 +1657,7 @@ Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-16: the render test rep
 extra pages of our own (not committed: pies of 3, 5 and 10 slices at six sizes, inside labels
 on pies of 5 and 10 slices and a donut of 3, waterfalls with a breakdown and `maxBreakdowns`
 unset, 2 and 10, and new cards of 1 to 3 values at four sizes), saved as a PBIX by
-`bicraft-cli`, captured with `tools/render-oracle/capture.mjs` and read from the page's DOM
+`bicraft-cli`, captured with `oracles/render-oracle/capture.mjs` and read from the page's DOM
 (boxes, computed styles, the SVG paths). Sizes are page pixels; the values the tests read are in
 `rendertest.json` (`fluent2_layout`: `new_card`, `multi_row_card`, `kpi_goal`, `pie_radius`,
 `pie_inside`, `small_multiples_rules`, `gradient_legend_bar`, `treemap_group_label`,
@@ -1561,7 +1735,7 @@ unset, 2 and 10, and new cards of 1 to 3 values at four sizes), saved as a PBIX 
 Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-17: a synthetic report of our own (not
 committed: six pages on the Fluent 2 base theme, a table of regions, long region names,
 categories, products, an 8-item field, month codes and month names), saved as a PBIX by
-`bicraft-cli`, captured with `tools/render-oracle/capture.mjs` and read from the page's DOM
+`bicraft-cli`, captured with `oracles/render-oracle/capture.mjs` and read from the page's DOM
 (text boxes and rotations, SVG shapes, strokes and fills). Sizes are page pixels; the values the
 tests read are in `rendertest.json` (`fluent2_layout`: `waterfall_labels`, `kpi_goal.title_lines`,
 `fluent2_details`). In our words:
@@ -1616,7 +1790,7 @@ tests read are in `rendertest.json` (`fluent2_layout`: `waterfall_labels`, `kpi_
 
 ## Fidelity oracle (Power BI Desktop)
 
-`tools/render-oracle/` compares the renderer with Desktop's own rendering:
+`oracles/render-oracle/` compares the renderer with Desktop's own rendering:
 
 1. `cargo xtask oracle-gen synth` writes a synthetic report (one page per family: cards/KPI/gauge, bars and columns,
    lines/areas/combo, pie/donut/treemap/funnel/waterfall/scatter, table/matrix/slicer/shape/button,

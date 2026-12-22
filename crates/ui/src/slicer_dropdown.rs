@@ -91,12 +91,11 @@ pub fn list(
     });
     if engine && reads.held_search != Some(query.as_str()) {
         match reads.refused {
-            Some(why) => ui.label(format!(
-                "{} {why}",
-                l.t(
-                    "The values could not be searched:",
-                    "Les valeurs n'ont pas pu être recherchées :"
-                )
+            Some(why) => ui.label(crate::tr!(
+                l,
+                "The values could not be searched: {why}",
+                "Les valeurs n'ont pas pu être recherchées : {why}",
+                why
             )),
             None => ui.label(l.t("Searching every value…", "Recherche parmi toutes les valeurs…")),
         };

@@ -551,6 +551,47 @@ fn argument_counts_follow_the_signature_corpus() {
     );
 }
 
+/// A Thai text's year is of the Buddhist era (its 29 February is a leap year's of ours), a
+/// Gregorian one stays Gregorian, and the ISO 8601 forms are Gregorian both ways.
+#[test]
+fn thai_dates_read_and_write_the_buddhist_era() {
+    let th = |text: &str| format!("Date.FromText(\"{text}\", [Culture = \"th-TH\"])");
+    for text in [
+        "29/2/2567",
+        "29/2/2024",
+        "29 กุมภาพันธ์ 2567",
+        "29-กุมภาพันธ์-67",
+        "2024-02-29",
+    ] {
+        eq(&th(text), "#date(2024, 2, 29)");
+    }
+    eq(
+        "Date.FromText(\"29.02.67\", [Format = \"dd.MM.yy\", Culture = \"th-TH\"])",
+        "#date(2024, 2, 29)",
+    );
+    eq(
+        "Date.FromText(\"25670229\", [Format = \"yyyyMMdd\", Culture = \"th-TH\"])",
+        "#date(2024, 2, 29)",
+    );
+    eq(
+        "Table.TransformColumnTypes(#table({\"D\"}, {{\"29/2/2567\"}}), {{\"D\", type date}}, \"th-TH\"){0}[D]",
+        "#date(2024, 2, 29)",
+    );
+    eq(
+        "Date.ToText(#date(2024, 2, 29), [Culture = \"th-TH\"])",
+        "\"29/2/2567\"",
+    );
+    eq(
+        "DateTime.ToText(#datetime(2024, 2, 29, 0, 0, 0), [Format = \"o\", Culture = \"th-TH\"])",
+        "\"2024-02-29T00:00:00.0000000\"",
+    );
+    // the same digits in a Gregorian culture
+    eq(
+        "Date.FromText(\"28/2/2567\", [Culture = \"en-GB\"])",
+        "#date(2567, 2, 28)",
+    );
+}
+
 /// G21: the right, full, anti and semi kinds of `Table.Join` and `Table.NestedJoin` (the kinds of
 /// the public `JoinKind` reference). Rows matched from the left come first, in the left table's
 /// order; the right rows no left row matched follow, in the right table's order (not compared

@@ -555,9 +555,9 @@ impl AthenaSource {
 /// A `ClientRequestToken` (32 hex digits from the system's random source): Athena asks callers
 /// that are not AWS's SDKs to give one.
 fn request_token() -> Result<String, ConnectError> {
-    use ring::rand::SecureRandom;
+    use aws_lc_rs::rand::SecureRandom;
     let mut b = [0u8; 16];
-    ring::rand::SystemRandom::new()
+    aws_lc_rs::rand::SystemRandom::new()
         .fill(&mut b)
         .map_err(|_| net(format!("{PRODUCT}: no random bytes for the request token")))?;
     Ok(bicraft_sigv4::hex(&b))

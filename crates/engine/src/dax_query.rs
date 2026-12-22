@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 
 use bicraft_dax::ast::{Define, EvaluateStatement, Expr};
 use bicraft_dax::{Context, Severity};
+use bicraft_locale::collation::TextOrder;
 use bicraft_model::{DataType, Measure, SemanticModel};
 use bicraft_vertipaq::CellValue;
 use serde_json::{Map, Value, json};
@@ -139,8 +140,8 @@ fn data_source(s: &Session, allow_abf: bool) -> &'static str {
 }
 
 /// DAX sort order: blank first, then numbers (and dates; NaN before the others), text (without
-/// case), booleans.
-fn sort_cmp(a: &V, b: &V) -> Ordering {
+/// case, in the order of the model's language), booleans.
+fn sort_cmp(lang: TextOrder, a: &V, b: &V) -> Ordering {
     let rank = |v: &V| match v {
         V::Blank => 0,
         V::Num(_) | V::Cur(_) | V::Date(_) => 1,
@@ -148,17 +149,17 @@ fn sort_cmp(a: &V, b: &V) -> Ordering {
         V::Bool(_) => 3,
     };
     match rank(a).cmp(&rank(b)) {
-        Ordering::Equal => order_vals(a, b).unwrap_or(Ordering::Equal),
+        Ordering::Equal => order_vals(lang, a, b).unwrap_or(Ordering::Equal),
         o => o,
     }
 }
 
 /// [`sort_cmp`] for an `ORDER BY` key that is a model column (`stored`): texts in the column's own
-/// sort ([`super::stored_text_cmp`]), as Desktop 2.161.732.0 ordered `VALUES(Words[Word])`.
-fn order_cmp(stored: bool, a: &V, b: &V) -> Ordering {
+/// sort ([`TextOrder::compare`]), as Desktop 2.161.732.0 ordered `VALUES(Words[Word])`.
+fn order_cmp(lang: TextOrder, stored: bool, a: &V, b: &V) -> Ordering {
     match (a, b) {
-        (V::Text(x), V::Text(y)) if stored => super::stored_text_cmp(x, y),
-        _ => sort_cmp(a, b),
+        (V::Text(x), V::Text(y)) if stored => lang.compare(x, y),
+        _ => sort_cmp(lang, a, b),
     }
 }
 
@@ -501,6 +502,7 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
         rows_per_visual: max_rows,
         top_rows: false,
         offset: 0,
+        reduce: false,
         table_rows: MAX_TABLE_ROWS,
         fallback_rows: MAX_TABLE_ROWS,
         budget: timeout,
@@ -820,15 +822,10 @@ fn result_column_key(eng: &mut Engine<'_, '_>, tab: &Tab, key: &Expr) -> Option<
             cols.get(i).filter(|c| c.lin.is_none()).map(|_| i)
         }
         Some(t) => {
-            let c = match eng.refs.get(&(key as *const Expr as usize)).copied() {
-                Some(c) => c,
-                None => {
-                    if eng.measure_def(Some(t), name).is_some() {
-                        return None;
-                    }
-                    eng.col_id(t, name)?
-                }
-            };
+            if eng.measure_def(Some(t), name).is_some() {
+                return None;
+            }
+            let c = eng.col_id(t, name)?;
             cols.iter().position(|x| x.lin == Some(c))
         }
     }
@@ -955,19 +952,12 @@ fn evaluate_statement(
             }
         };
         let rows_known = |i: usize| i < rows.len() && (keys.is_empty() || i < keys.len());
-        order.sort_by(|a, b| {
-            // a row without keys (none expected) sorts as having no keys: equal to every row
-            if !rows_known(*a) || !rows_known(*b) {
-                return Ordering::Equal;
-            }
-            for k in 0..slots.len() {
-                let o = desc_cmp(k, order_cmp(stored_at(k), key_of(*a, k), key_of(*b, k)));
-                if o != Ordering::Equal {
-                    return o;
-                }
-            }
-            Ordering::Equal
-        });
+        let directions: Vec<(bool, bool)> = slots
+            .iter()
+            .enumerate()
+            .map(|(k, s)| (s.0, stored_at(k)))
+            .collect();
+        super::tables::sort_rows(eng.lang, &mut order, &directions, &key_of);
         // START AT: the first row whose keys are not before the given values.
         if !stmt.start_at.is_empty() {
             if stmt.start_at.len() > stmt.order_by.len() {
@@ -989,7 +979,7 @@ fn evaluate_statement(
                         return true;
                     }
                     for (k, s) in start.iter().enumerate() {
-                        let o = desc_cmp(k, order_cmp(stored_at(k), key_of(*i, k), s));
+                        let o = desc_cmp(k, order_cmp(eng.lang, stored_at(k), key_of(*i, k), s));
                         if o != Ordering::Equal {
                             return o != Ordering::Less;
                         }

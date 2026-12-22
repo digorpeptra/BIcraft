@@ -24,9 +24,9 @@ serde_json.workspace = true
 # Dates and timestamps of the files' values and partition values, and a profile's expiration
 # time, as crates/azstorage reads dates.
 jiff.workspace = true
-# The same blocking HTTP(S) client as crates/azstorage and crates/amazons3 (rustls with ring,
+# The same blocking HTTP(S) client as crates/azstorage and crates/amazons3 (rustls with aws-lc-rs,
 # webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 bicraft-deltasharing = { path = ".", features = ["fake-server"] }

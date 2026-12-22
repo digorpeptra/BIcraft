@@ -451,6 +451,7 @@ impl Issuer {
             groups,
             roles,
             scopes: jwt::scopes(claims),
+            scope: None,
         }
     }
 }

@@ -49,7 +49,7 @@ the value:
 2. `DB` (2) with the database as a C string; `N` or `E`.
 3. `SSL_NEGOTIATE` (11) with the level: 3 (secured only) when TLS is on, 1 (unsecured only) when
    `BICRAFT_POSTGRESQL_ENCRYPT=0` turns it off. `S` then `SSL_CONNECT` (12), the TLS handshake
-   (rustls with ring; bundled roots, `BICRAFT_POSTGRESQL_CA_FILE` and
+   (rustls with aws-lc-rs; bundled roots, `BICRAFT_POSTGRESQL_CA_FILE` and
    `BICRAFT_POSTGRESQL_TRUST_SERVER_CERTIFICATE`, the PostgreSQL connector's settings) and an
    `N` read inside TLS. A server that answers `N` or `E` to a secured request is refused: the
    client never falls back to clear text.

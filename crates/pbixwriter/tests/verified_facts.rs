@@ -1,7 +1,7 @@
 //! The packaging facts re-established from public and black-box evidence
 //! (docs/formats/packaging-verification.md), encoded as structure checks on generated packages.
 //! Each test names the fact ids of that note. None needs Power BI Desktop: the Desktop runs that
-//! back them are `tools/packaging-oracle` (manual oracle steps).
+//! back them are `oracles/packaging-oracle` (manual oracle steps).
 
 use bicraft_model::SemanticModel;
 use bicraft_opc::{Encoding, Package, decode_text};
@@ -192,7 +192,7 @@ fn edit_json16(p: &mut Package, name: &str, f: impl Fn(&mut serde_json::Value)) 
 
 type Edit = Box<dyn Fn(&mut Package)>;
 
-/// Each package Desktop refused in tools/packaging-oracle (case ids of packaging-verification.md)
+/// Each package Desktop refused in oracles/packaging-oracle (case ids of packaging-verification.md)
 /// gets the matching `check_package` message, and each one Desktop accepted gets none. A check
 /// removed from `check_package` makes its refusal case fail here.
 #[test]

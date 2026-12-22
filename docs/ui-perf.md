@@ -47,6 +47,14 @@ result on screen. Scenarios:
 | DAX formula bar | 19 characters typed, two frames each | frames as above |
 | Data view | switch to the first rows; 60 wheel events over the whole table; the rows scrolled to read | as above |
 | Transform data | click to the Power Query editor's preview | 10 s / 60 s |
+| Scroll a table, a matrix, a column chart, a list slicer | past the snapshot's 1,000 rows: the thumb dragged to six tenths of its track (in one move), then a turn of the wheel of 500 rows, then End on the scroll bar, each from the input to the rows drawn; the frames while waiting | frames as above; 10 s / 60 s |
+| Line over every row | click on its page to the line over a continuous axis of every row drawn | 10 s / 60 s |
+| Sort by text | `visual.set_sort` of the large table by a text column to the sorted rows drawn | 10 s / 60 s |
+| 20 visuals | click on the page to its 20 visuals drawn; then `report.export_pdf` of that page | 10 s / 60 s |
+
+The last four lines run on a second report over the same data (`speed_scroll.rs`: a column of one
+value per row, one large visual a page, then the page of 20), so the first report, and the
+measures made on it, stay as they were.
 
 The budgets are bounds, not targets: the gate's are 10 to 40 times the medians below. The
 frame bounds were first set to 50 ms and 1 s; with `cargo test` running the crate's 330 tests
@@ -60,6 +68,24 @@ figure) and 2 s. Under nextest, `.config/nextest.toml` gives these tests every t
 
 `cargo test -p bicraft-ui --lib speed_ui_tests -- --nocapture --test-threads 1` prints the
 table of every measure.
+
+## Comparing two builds
+
+Run it before each release, on an idle machine ([releasing.md](releasing.md)):
+
+```text
+cargo xtask ui-speed --base REV [--runs 3]
+cargo xtask ui-speed --clean
+```
+
+It builds the suite in release for `REV` and for the working tree, each in its own folder under
+`<target>/ui-speed` (reused by the next run), runs every speed test of both, the builds taking
+turns, and prints for each measure the median and range on both sides and the ratio of the
+medians. A measure is marked `SLOWER` or `faster` only when the two ranges do not overlap and the
+medians are more than 10 % apart; with one run nothing is marked. A measure `REV` lacks is `new`,
+one only it has is `gone`. The table and every run's output are kept in
+`<target>/ui-speed/runs`. A comparison is meaningful for the measures the two suites make the same
+way. With some 200 measures, a few marks can come from chance alone: confirm one with `--runs 5`.
 
 ## Measured
 
@@ -340,6 +366,54 @@ given back after the evaluation), so a visual makes as many groups as the limit 
 group numbers' range; over it the reason names the limit
 (`under_a_memory_limit_the_fallback_makes_the_groups_it_admits`, seen failing with the old cap).
 A top N kept while grouping would not lift the cap: every group's aggregate needs every row.
+
+## Measured on 2026-12-22: large visuals
+
+**Measured** with `cargo xtask ui-speed --base f647fa12 --runs 3` on the laptop above (release
+profile), medians of three runs; other sessions were using the machine (processor 2–63 % at the
+samples taken during the runs). BIcraft's own numbers only.
+
+| Measure | 100,000 rows | 1,000,000 rows |
+|---|---|---|
+| Table: thumb drag; wheel; End, to drawn | 1.3 s; 0.36 s; 0.15 s | 4.7 s; 0.45 s; 3.5 s |
+| Matrix | 0.42 s; 0.34 s; 0.32 s | 11.0 s; 0.61 s; 12.6 s |
+| Column chart | 0.36 s; 0.37 s; 0.39 s | 3.0 s; 0.87 s; 2.9 s |
+| List slicer | 0.40 s; 0.21 s; 0.08 s | 3.3 s; 0.78 s; 0.22 s |
+| Sort the table by text | 1.1 s | 3.6 s |
+| Line over every row | 0.59 s | 0.87 s |
+| Page of 20 visuals; its PDF export | 0.29 s; 0.47 s | 0.44 s; 0.31 s |
+
+The window keeps drawing while it waits (median frame about 2 ms; the slowest frames of the
+table and matrix scrolls at 1,000,000 rows reached 0.3–0.45 s). The waits are spent off the
+window's thread, reading the rows (`visual.rows`) and rendering the page; they were not profiled
+apart. Against `f647fa12`, for the measures both have, nothing was marked slower.
+
+### Large visuals after G246 (2026-12-22)
+
+**Measured** with `cargo xtask ui-speed --base 9769939e` (three runs of each build in turns, release
+profile) on the same laptop, little else running (processor at 14 and 17 % in the samples just
+before and just after the runs). Medians, before and after, 1,000,000 rows:
+
+| Measure, to drawn | Before | After |
+|---|---|---|
+| Table: thumb drag; wheel; End | 1.72 s; 0.14 s; 1.05 s | 1.69 s; 0.22 s; 0.09 s |
+| Matrix | 4.85 s; 0.15 s; 5.01 s | 0.08 s; 0.16 s; 0.08 s |
+| Column chart | 1.83 s; 0.21 s; 1.78 s | 0.16 s; 0.18 s; 0.18 s |
+| List slicer | 1.75 s; 0.10 s; 0.05 s | 1.67 s; 0.10 s; 0.05 s |
+
+The drag of the table and of the slicer is their first window: their whole result is evaluated then
+([G247](gaps-open.md#g247-the-first-window-of-a-large-visuals-rows-2026-12-22)). At 100,000 rows
+the chart's drag and End went from 0.19 s to 0.05 s and the matrix's from 0.15 and 0.13 s to 0.09
+and 0.08 s. One measure is marked slower: the matrix's wheel at 100,000 rows, 142 ms (135–152)
+to 170 ms (161–336); its cause was not looked for. The table's wheel at 1,000,000 rows has a higher
+median too, but its ranges overlap (133–215 and 141–218 ms).
+
+## Measured on 2026-12-22: the interface's languages
+
+English and French are in the code: their phrases cost nothing to find. A language from a catalogue
+file ([translating.md](translating.md)) is a table read once, at its first use: 4,250 texts in 2.4 ms;
+finding a phrase in it then takes about 80 ns, so a frame that shows 500 phrases spends 0.04 ms on
+them (a program of its own around the same table, one Windows machine shared with other builds).
 
 ## Not covered
 

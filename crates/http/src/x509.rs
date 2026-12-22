@@ -1,5 +1,5 @@
 //! The few DER fields of X.509 certificates (RFC 5280) that the OCSP check of client certificates
-//! reads, and the signatures it verifies with ring: a bounded reader over hostile bytes.
+//! reads, and the signatures it verifies with aws-lc-rs: a bounded reader over hostile bytes.
 //! Role: parse token (server)
 //!
 //! Only what [`crate::ocsp`] needs: the signed part, the serial number, the issuer and subject
@@ -7,7 +7,7 @@
 //! Information Access extension and whether the extended key usage allows OCSP signing. The
 //! reader never recurses on input-controlled depth and refuses lengths past the input.
 
-use ring::signature;
+use aws_lc_rs::signature;
 
 /// Why bytes are not the DER expected.
 pub(crate) type Bad = &'static str;
@@ -314,7 +314,7 @@ fn digits(b: &[u8]) -> Option<i32> {
 
 /// Checks that `key` signed `message` with `signature` under the signature algorithm `alg` (an
 /// OID): ECDSA P-256 or P-384 with SHA-256 or SHA-384, RSA PKCS#1 v1.5 with SHA-256, SHA-384 or
-/// SHA-512 (2048 to 8192 bits), or Ed25519; ring verifies.
+/// SHA-512 (2048 to 8192 bits), or Ed25519; aws-lc-rs verifies.
 pub(crate) fn verify(key: &PublicKey<'_>, alg: &[u8], message: &[u8], signature: &[u8]) -> Result<(), Bad> {
     let ring_alg: &dyn signature::VerificationAlgorithm = match (key.alg, key.curve, alg) {
         (OID_EC_PUBLIC_KEY, Some(OID_P256), OID_ECDSA_SHA256) => &signature::ECDSA_P256_SHA256_ASN1,

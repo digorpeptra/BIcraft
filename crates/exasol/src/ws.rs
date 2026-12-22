@@ -16,9 +16,9 @@
 
 use std::io::{BufRead, Read, Write};
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use ring::rand::{SecureRandom, SystemRandom};
 
 /// Longest handshake answer read (status line and headers).
 pub const MAX_HANDSHAKE: usize = 16 << 10;
@@ -54,8 +54,8 @@ pub enum Message {
 
 /// `Sec-WebSocket-Accept` for `key` (§4.2.2): base64 of the SHA-1 of the key and [`GUID`].
 pub fn accept_of(key: &str) -> String {
-    let d = ring::digest::digest(
-        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+    let d = aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
         format!("{key}{GUID}").as_bytes(),
     );
     B64.encode(d.as_ref())

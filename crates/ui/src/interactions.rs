@@ -228,7 +228,7 @@ pub fn toggle(app: &mut App) {
         return;
     }
     if let Err(why) = ribbon::state(app, COMMAND) {
-        app.status = format!("{} {why}", app.lang.t("Unavailable:", "Indisponible :"));
+        app.status = crate::tr!(app.lang, "Unavailable: {why}", "Indisponible : {why}", why);
         return;
     }
     app.cmd.edit_interactions = true;
@@ -413,17 +413,16 @@ pub fn overlay(app: &mut App, ui: &Ui, rect: Rect, zoom: f32) {
             let label = icon_label(*m, &target_title, l);
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, marked, &label));
             let mut tip = if c.shared_default && *m == c.default {
-                format!("{} {}", l.t("Default:", "Par défaut :"), m.label(l))
+                crate::tr!(l, "Default: {label}", "Par défaut : {label}", label = m.label(l))
             } else {
                 m.label(l).to_string()
             };
             if c.mixed {
-                tip = format!(
-                    "{tip} ({})",
-                    l.t(
-                        "the group's visuals differ here",
-                        "les visuels du groupe diffèrent ici"
-                    )
+                tip = crate::tr!(
+                    l,
+                    "{tip} (the group's visuals differ here)",
+                    "{tip} (les visuels du groupe diffèrent ici)",
+                    tip
                 );
             }
             let clicked = resp.clicked();

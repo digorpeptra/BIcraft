@@ -81,6 +81,10 @@ pub fn shell_with(prefs: Option<PathBuf>, recovery: Option<PathBuf>) -> Shell {
         })
     });
     set_dialogs(&mut s);
+    s.find_faces = Some(bicraft_ui::shell::FindFaces {
+        find: Box::new(find_faces),
+        on_server: false,
+    });
     s.now = Some(Box::new(now));
     s.local_offset = Some(Box::new(bicraft_locale::calendar::machine_offset_minutes));
     s.prefs = prefs.map(|p| Box::new(prefs::FileStore(p)) as Box<dyn PrefsStore>);
@@ -114,6 +118,23 @@ pub fn app(lang_tag: &str, prefs: Option<PathBuf>) -> App {
 /// [`app`] with an explicit recovery folder.
 pub fn app_with(lang_tag: &str, prefs: Option<PathBuf>, recovery: Option<PathBuf>) -> App {
     App::new(lang_tag, shell_with(prefs, recovery))
+}
+
+/// Looks for the characters the bundled faces lack among the fonts of `BICRAFT_FONT_DIRS`, then
+/// this computer's, on a thread of its own.
+fn find_faces(ask: bicraft_render::fallback::Ask, found: bicraft_ui::shell::FacesFound) {
+    let search = move || {
+        let dirs: Vec<PathBuf> = bicraft_env::var_os("BICRAFT_FONT_DIRS")
+            .map(|d| std::env::split_paths(&d).collect())
+            .unwrap_or_default();
+        // the search guards each file; whatever else fails, the characters stay boxes
+        let answer = std::panic::catch_unwind(|| bicraft_render::fallback::search(&ask, &dirs, true));
+        found(answer.unwrap_or_default());
+    };
+    // without a thread the characters stay boxes
+    let _ = std::thread::Builder::new()
+        .name("bicraft-fonts".into())
+        .spawn(search);
 }
 
 /// The language tag of the operating system's user interface (`fr-FR`), when it says.

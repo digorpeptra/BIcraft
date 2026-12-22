@@ -372,7 +372,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             egui::TextEdit::singleline(&mut text)
                                 .desired_width((ui.available_width() - 34.0).max(60.0)),
                         );
-                        let edit_label = format!("{} {}", l.t("Rename", "Renommer"), row.label);
+                        let edit_label =
+                            crate::tr!(l, "Rename {label}", "Renommer {label}", label = row.label);
                         edit.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::Role::TextInput, true, &edit_label)
                         });
@@ -426,9 +427,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let tip = if row.hidden {
-                            format!("{} {}", l.t("Show", "Afficher"), row.label)
+                            crate::tr!(l, "Show {label}", "Afficher {label}", label = row.label)
                         } else {
-                            format!("{} {}", l.t("Hide", "Masquer"), row.label)
+                            crate::tr!(l, "Hide {label}", "Masquer {label}", label = row.label)
                         };
                         let icon = if row.hidden { Icon::EyeOff } else { Icon::Eye };
                         if widgets::icon_toggle(ui, icon, &tip, edit, false).clicked() {

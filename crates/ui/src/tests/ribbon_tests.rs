@@ -62,7 +62,7 @@ fn rich_app(lang: &str) -> Harness<'static, App> {
     rich_app_at(lang, (1280.0, 800.0))
 }
 
-fn rich_app_at(lang: &str, size: (f32, f32)) -> Harness<'static, App> {
+pub(super) fn rich_app_at(lang: &str, size: (f32, f32)) -> Harness<'static, App> {
     let mut app = App::new(lang, engine_shell(Caps::DESKTOP, rich_session)).with_sync_render();
     app.open_path(Path::new("shop.pbip"));
     let mut h = harness(app, size);
@@ -129,7 +129,7 @@ fn click_at(h: &mut Harness<'_, App>, pos: Pos2) {
     h.step();
 }
 
-fn show_ribbon(h: &mut Harness<'_, App>, tab: RTab) {
+pub(super) fn show_ribbon(h: &mut Harness<'_, App>, tab: RTab) {
     if let Some(v) = ribbon::view_of(tab) {
         h.state_mut().show_tab(v);
     }
@@ -138,7 +138,7 @@ fn show_ribbon(h: &mut Harness<'_, App>, tab: RTab) {
 }
 
 /// Selects what the contextual `tab` needs: the card on the canvas, the table or its measure.
-fn select_for(h: &mut Harness<'_, App>, tab: RTab) {
+pub(super) fn select_for(h: &mut Harness<'_, App>, tab: RTab) {
     let page = h.state().page_names()[0].0.clone();
     let card = h
         .state()

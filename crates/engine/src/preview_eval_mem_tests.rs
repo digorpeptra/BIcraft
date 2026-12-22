@@ -377,3 +377,60 @@ fn bad_query_budgets_are_refused() {
     let m = query_budget(&mut s, Value::Null);
     assert_eq!(m["query"]["cap_source"], "none");
 }
+
+/// `SUMMARIZE` groupings of the star's sales: own and related columns, a key without its row, a
+/// filtered table, columns added to the rows, a relationship cut or swapped, `ROLLUP`.
+const GROUPINGS: &[&str] = &[
+    "SUMMARIZE(Ventes, Ventes[ClientKey], Calendrier[Annee])",
+    "SUMMARIZE(Ventes, Produit[Produit], Magasin[Region])",
+    "SUMMARIZE(Ventes, Produit[Categorie], Ventes[Montant], Calendrier[AnneeMois])",
+    "SUMMARIZE(FILTER(Ventes, Ventes[Quantite] > 5), Ventes[ClientKey], Produit[SousCategorie])",
+    "SUMMARIZE(ADDCOLUMNS(Ventes, \"k\", Ventes[Quantite] * 2), [k], Ventes[ClientKey], Magasin[Magasin])",
+    "CALCULATETABLE(SUMMARIZE(Ventes, Ventes[ClientKey], Calendrier[MoisNum]), Produit[Categorie] = \"Cat03\")",
+    "SUMMARIZE(Ventes, ROLLUP(Ventes[ClientKey], Produit[Categorie]))",
+];
+
+/// Runs `q` with the rows of a table capped at `cap`.
+fn capped(s: &mut Session, q: &str, cap: usize) -> Result<Value, String> {
+    super::tables::set_table_rows_cap(Some(cap));
+    let r = evaluate(s, q, true);
+    super::tables::set_table_rows_cap(None);
+    r
+}
+
+#[test]
+fn a_grouping_is_refused_exactly_past_its_rows() {
+    for (dirty, packed) in [(true, true), (false, false)] {
+        let mut s = star_with(4_000, dirty, packed);
+        for g in GROUPINGS {
+            let q = format!("EVALUATE {g}");
+            let all = evaluate(&mut s, &q, true).unwrap();
+            let n = all["results"][0]["row_count"].as_u64().unwrap() as usize;
+            assert!(n > 100 && n < 6_000, "{g}: {n} groups");
+            assert_eq!(capped(&mut s, &q, n).as_ref(), Ok(&all), "{g}");
+            let e = capped(&mut s, &q, n - 1).unwrap_err();
+            assert!(
+                e.contains("SUMMARIZE() builds more than 2000000 rows"),
+                "{g}: {e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_grouping_past_its_limit_is_refused_before_its_rows_are_read() {
+    // the rows as values would not fit this budget: the refusal comes before they are made
+    let mut s = star_with(20_000, true, true);
+    let whole = |g: &&&str| !g.contains("ADDCOLUMNS") && !g.contains("CALCULATETABLE");
+    for g in GROUPINGS.iter().filter(whole) {
+        query_budget(&mut s, json!("1M"));
+        let q = format!("EVALUATE {g}");
+        let e = evaluate(&mut s, &q, true).unwrap_err();
+        assert!(e.contains("as values"), "{g}: {e}");
+        let e = capped(&mut s, &q, 100).unwrap_err();
+        assert!(
+            e.contains("SUMMARIZE() builds more than 2000000 rows"),
+            "{g}: {e}"
+        );
+    }
+}

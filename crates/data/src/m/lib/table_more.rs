@@ -709,7 +709,7 @@ fn transform_column_names(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             other => return conv_err(&other, "Text"),
         };
     }
-    make(interp, cols, t.rows.clone())
+    super::table::make_rows(interp, cols, t.rows.clone())
 }
 
 // ---------------------------------------------------------------------------------------------

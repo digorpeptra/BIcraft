@@ -37,6 +37,16 @@ fn seeds() -> Vec<Vec<u8>> {
             "untitled:t.tmdl",
             "table Sales\n\n\tmeasure Total = SUM(Sales[Amount])\n\n\tcolumn Amount\n\t\tdataType: decimal\n",
         ),
+        // the layout: descriptions, fences, a partition's M, grouped objects, a JSON annotation
+        (
+            "untitled:f.tmdl",
+            "/// é\n\ntable 'É'\n    /// d\n    measure M =   ```\n            SUM ( 'É'[x] )  \n            ```\n        formatString:0\n    partition p = m\n        source =\n            let a = 1 in a\n    annotation A =\n            {\n              \"k\": 1\n            }\n\nrole R\n\tmember 'a@b' = activeDirectory\n\tmember c\n",
+        ),
+        // a model of its own, read from its buffer
+        (
+            "file:///bicraft-lsp-smoke/model.bim",
+            "{\n \"model\": {\"tables\": [{\"name\": \"é\", \"columns\": [{\"name\": \"c\"}], \"measures\": [{\"name\": \"m\", \"expression\": \"1\"}]}]}\n}\n",
+        ),
     ] {
         out.push(framed(&[
             init.clone(),

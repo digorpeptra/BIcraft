@@ -2,7 +2,7 @@
 #
 # The `bicraft-cli serve` image: one static musl binary on an empty base (docs/kubernetes.md).
 #
-#   docker build -f deploy/docker/Dockerfile -t bicraft:0.11.1 .
+#   docker build -f deploy/docker/Dockerfile -t bicraft:0.12.0 .
 #
 # builds the binary from the checked-out sources (`cargo build --profile dist --locked`, the
 # profile of the release archives, docs/releasing.md). To package a static `bicraft-cli` built
@@ -11,7 +11,7 @@
 # does not run on this empty base), pass the folder holding it as a named build context:
 #
 #   docker build -f deploy/docker/Dockerfile --build-arg BINARY_SOURCE=prebuilt \
-#     --build-context prebuilt=/path/to/folder -t bicraft:0.11.1 .
+#     --build-context prebuilt=/path/to/folder -t bicraft:0.12.0 .
 #
 # The final image holds the binary, its licence notices (/usr/share/doc/bicraft: LICENSE-MIT,
 # LICENSE-APACHE, NOTICE, THIRD_PARTY_NOTICES.md and licenses/, as in the release archives; `bicraft
@@ -27,7 +27,8 @@ ARG BINARY_SOURCE=source
 # ---------------------------------------------------------------------------------------------
 # Build from source: Alpine's Rust targets musl natively on amd64 and arm64, and links statically.
 FROM rust:1.99.1-alpine3.22@sha256:731f64e16c12af70970d9a3655eecb1eecab4898352f09688a8e5ca2ab8b77c5 AS build-source
-# ring (rustls) compiles a little C and assembly.
+# AWS-LC (crate aws-lc-sys, under rustls) compiles C and assembly with the C compiler alone
+# (its cc build and prebuilt bindings: no cmake, perl or bindgen).
 RUN apk add --no-cache musl-dev gcc
 # The browser app (docs/webui.md) is part of every release binary: the wasm32 target and the
 # wasm-bindgen CLI of exactly the version in Cargo.lock (`cargo xtask deploy check` compares them).

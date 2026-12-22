@@ -356,7 +356,7 @@ fn value_box(
     );
     let resp = child.add_sized(rect.size(), edit);
     let hovered = resp.hovered();
-    let label = l.t("{}, value", "{}, valeur").replace("{}", name);
+    let label = crate::tr!(l, "{name}, value", "{name}, valeur", name);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &label));
     if resp.has_focus() {
         ui.painter().rect_stroke(
@@ -400,15 +400,18 @@ fn refusal(why: &Refused, l: crate::i18n::Lang) -> String {
     };
     match why {
         Refused::NotANumber => l.t("Type a number", "Tapez un nombre").to_string(),
-        Refused::OutOfRange(lo, hi) => l
-            .t(
-                "Type a value from {lo} to {hi}",
-                "Tapez une valeur de {lo} à {hi}",
-            )
-            .replace("{lo}", &n(*lo))
-            .replace("{hi}", &n(*hi)),
-        Refused::NotAStep(d) => l
-            .t("Type a value in steps of {}", "Tapez une valeur par pas de {}")
-            .replace("{}", &n(*d)),
+        Refused::OutOfRange(lo, hi) => crate::tr!(
+            l,
+            "Type a value from {lo} to {hi}",
+            "Tapez une valeur de {lo} à {hi}",
+            lo = n(*lo),
+            hi = n(*hi)
+        ),
+        Refused::NotAStep(d) => crate::tr!(
+            l,
+            "Type a value in steps of {step}",
+            "Tapez une valeur par pas de {step}",
+            step = n(*d)
+        ),
     }
 }

@@ -296,7 +296,7 @@ fn render_on(
                 r["path"] = json!(path.display().to_string());
                 r["bytes"] = json!(img.png.len());
                 if let Some(t) = texts {
-                    // next to the PNG, as the render oracle reads it (tools/render-oracle)
+                    // next to the PNG, as the render oracle reads it (oracles/render-oracle)
                     let tp = path.with_extension("json");
                     let doc = json!({"page": img.page, "texts": t});
                     write_png(&tp, doc.to_string().as_bytes())?;

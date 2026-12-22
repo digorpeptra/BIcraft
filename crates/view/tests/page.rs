@@ -379,9 +379,10 @@ fn value_axes_follow_the_renderer() {
             "{chart} uses its own ticks"
         );
     }
-    // bands: d3 rangeBands with a 0.4 outer padding, Desktop's minimum category width and scroll bar
+    // bands: d3 rangeBands with a 0.4 outer padding, Desktop's minimum category width and scroll
+    // bar; Fluent 2 shows every category that fits, the classic theme one fewer
     assert!(js.contains("const OUTER_PAD = 0.4, INNER_PAD = 0.2, BAR_SLOT = 0.966, MIN_CATEGORY = 20, MAX_MARGIN = 0.25, SCROLL = 9;"));
-    assert!(function(js, "mkBands").contains("Math.floor(len / minW - pad) - 1"));
+    assert!(function(js, "mkBands").contains("Math.floor(len / minW - pad) - (fluent2 ? 0 : 1)"));
 }
 
 #[test]
@@ -465,11 +466,11 @@ fn continuous_axes_follow_the_renderer() {
     );
     assert!(line.contains("for (const i of order) {"));
     let bar = function(js, "barChart");
-    assert!(
-        bar.contains("bands = ca ? contBands(ca, r - l, ip) : scrolledBands(mkBands(n, r - l, ip, minw));")
-    );
     assert!(bar.contains(
-        "const bands = ca ? contBands(ca, bb - t0, ip) : scrolledBands(mkBands(n, bb - t0, ip, minw))"
+        "bands = ca ? contBands(ca, r - l, ip) : scrolledBands(mkBands(n, r - l, ip, minw, ctx.fluent2));"
+    ));
+    assert!(bar.contains(
+        "const bands = ca ? contBands(ca, bb - t0, ip) : scrolledBands(mkBands(n, bb - t0, ip, minw, ctx.fluent2))"
     ));
     for chart in ["barChart", "lineChart"] {
         assert!(
@@ -1133,6 +1134,58 @@ fn the_servers_model_roles_show_in_a_live_banner() {
     assert!(PAGE.contains(".roles:empty { padding: 0; border: 0; }"));
 }
 
+/// A reader whose sign-in ended, or whose workspace is closed to them, sees no data any more but
+/// a plain sentence in a live region; an unreachable or busy server is retried.
+#[test]
+fn a_readers_ended_access_takes_the_report_away() {
+    let js = script();
+    let end = function(js, "endAccess");
+    for want in [
+        "es.close()",
+        "clearTimeout(retryTimer)",
+        "S.snap = null",
+        "document.body.replaceChildren(box)",
+        "role: 'status', 'aria-live': 'polite'",
+        "Your access to this report has ended",
+        "Votre accès à ce rapport a pris fin",
+    ] {
+        assert!(end.contains(want), "{want} not in endAccess");
+    }
+    // nothing draws or asks again afterwards
+    for f in ["render", "connect", "layout", "setConn"] {
+        assert!(function(js, f).contains("if (ENDED) return;"), "{f}");
+    }
+    // every answer of the state route goes through the check
+    assert_eq!(
+        js.matches("fetch('api/state'").count(),
+        js.matches(".then(stateAnswer)").count()
+    );
+    let Some(rule) = js
+        .split_once("const accessOver = ")
+        .and_then(|(_, r)| r.split_once("\nfunction"))
+        .map(|(r, _)| r)
+    else {
+        panic!("no accessOver");
+    };
+    let checks = "const e = (r, s, c) => f(r, s, c === undefined ? null : { error: { code: c } });
+        console.log(JSON.stringify([e('reader', 401), e('reader', 404, -31002), e('editor', 401),
+          e('reader', 404, -31010), e('reader', 503, 1), e('reader', 429), e('', 401)]));";
+    let Ok(o) = std::process::Command::new("node")
+        .arg("-e")
+        .arg(format!("const f = {rule}\n{checks}"))
+        .output()
+    else {
+        eprintln!("note: node is not on the PATH; the rule is not run (development check)");
+        return;
+    };
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        "[true,true,false,false,false,false,false]",
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
 #[test]
 fn exports_go_through_the_interaction_route_and_the_download_route() {
     let js = script();
@@ -1343,12 +1396,29 @@ class SVGElement extends Element {}
 const document = { createElement: t => new Element(t), createElementNS: (ns, t) => new SVGElement(t), createTextNode: t => new Text(t),
   addEventListener() {}, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
   body: new Element('body'), documentElement: new Element('html'), activeElement: null };
-const window = { addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }), location: { search: '', pathname: '/', href: 'http://localhost/' } };
+const WINDOW = {}, window = { addEventListener(k, f) { WINDOW[k] = f; }, matchMedia: () => ({ matches: false, addEventListener() {} }), location: { search: '', pathname: '/', href: 'http://localhost/' } };
 Object.assign(globalThis, { Node, Text, Element, SVGElement, document, window, location: window.location, matchMedia: window.matchMedia, requestAnimationFrame: () => 0 });
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true });
 eval(fs.readFileSync(process.argv[2], 'utf8'));
 const out = [];
 for (const c of JSON.parse(fs.readFileSync(process.argv[3], 'utf8'))) {
+  // the scroll bar over a server's image, moved while that image stays: the position after each move
+  if (c.drawing) {
+    P.S.snap = { revision: 1, report: { pages: [{ name: 'p1', visuals: [] }] } };
+    P.SCROLLED.clear();
+    const root = P.ownDrawing(c, 'p1'), bar = root.all().find(e => e.attrs.role === 'scrollbar'), at = [], ev = { button: 0, preventDefault() {}, stopPropagation() {} };
+    for (const [kind, x] of c.moves) {
+      if (kind === 'wheel') root.onwheel.call(root, { ...ev, clientX: 5, clientY: 5, deltaX: 0, deltaY: x, deltaMode: 1 });
+      if (kind === 'key') bar.onkeydown({ ...ev, key: x });
+      if (kind === 'down') bar.onpointerdown({ ...ev, clientX: 0, clientY: x });
+      if (kind === 'move') WINDOW.pointermove({ clientX: 0, clientY: x });
+      if (kind === 'up') WINDOW.pointerup();
+      at.push(P.SCROLLED.get('p1/c') || 0);
+    }
+    const again = P.ownDrawing(c, 'p1').all(), thumb = again.find(e => e.attrs.class === 'sct');
+    out.push({ at, now: Number(again.find(e => e.attrs.role === 'scrollbar').attrs['aria-valuenow']), thumb: thumb ? parseFloat(thumb.style.top) : null });
+    continue;
+  }
   P.S.snap = { revision: 1, model: { culture: 'en-US', tables: [] }, report: { theme: c.theme || null, pages: [{ name: 'p1', visuals: [c.visual] }] } };
   P.SCROLLED.clear();
   if (c.scroll) P.SCROLLED.set('p1/' + c.visual.name, c.scroll);
@@ -1382,7 +1452,7 @@ fn draw_with_node(cases: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
     );
     let js = script().replace(
         anchor,
-        "globalThis.P = { S, buildRendered, renderCtx, SCROLLED, SM_WIN };",
+        "globalThis.P = { S, buildRendered, renderCtx, SCROLLED, SM_WIN, ownDrawing };",
     );
     let dir = std::env::temp_dir().join(format!(
         "bicraft-view-page-{}-{:?}",
@@ -1506,6 +1576,47 @@ fn column_bar_and_combo_charts_scroll_to_their_last_category() {
             ticks(top)
         );
     }
+}
+
+/// G246: the page drawn by the server (high contrast) shows an older position until its next image
+/// comes: every move made meanwhile counts from the position held, and the thumb is drawn there.
+#[test]
+fn moves_over_an_older_image_add_up() {
+    // 100 rows of 10 px, 10 in view; the thumb 20 px of a 100 px strip, at the top
+    let scroll = serde_json::json!({"visual": "c", "key": "c", "unit": "rows", "first": 0, "shown": 10,
+        "count": 100, "all": 100, "step": 10, "per": 1, "thumb_at": 0, "thumb_len": 20,
+        "area_x": -90, "area_y": 0, "area_w": 100, "area_h": 100});
+    let case = |moves: serde_json::Value| {
+        serde_json::json!({"name": "", "width": 100, "height": 100, "moves": moves,
+            "drawing": {"asset": "a", "hits": [{"shape": {"rect": [90, 0, 10, 100]}, "scroll": scroll}]}})
+    };
+    let cases = serde_json::json!([
+        case(serde_json::json!([
+            ["wheel", 3],
+            ["wheel", 3],
+            ["key", "PageDown"],
+            ["wheel", -1]
+        ])),
+        // the thumb: 80 px of free track for 90 rows
+        case(serde_json::json!([
+            ["down", 5],
+            ["move", 25],
+            ["move", 45],
+            ["up", 0],
+            ["wheel", 1]
+        ])),
+        // a second drag, from where the first one left the thumb (40 px down)
+        case(serde_json::json!([["down", 5], ["move", 45], ["up", 0]])),
+    ]);
+    let Some(out) = draw_with_node(&cases) else { return };
+    assert_eq!(out[0]["at"], serde_json::json!([3, 6, 16, 15]), "{}", out[0]);
+    assert_eq!(out[0]["now"], 15, "{}", out[0]);
+    let at = |k: usize| out[1]["at"][k].as_u64().unwrap_or(0);
+    assert!(at(1) > 0 && at(1) < at(2), "{}", out[1]);
+    assert_eq!(at(4), at(2) + 1, "{}", out[1]);
+    // the thumb is drawn where the pointer left it
+    let thumb = out[2]["thumb"].as_f64().unwrap_or(f64::NAN);
+    assert!((thumb - 40.0).abs() < 1.0, "{}", out[2]);
 }
 
 #[test]

@@ -26,7 +26,7 @@ fn points_are_grouped_sorted_and_capped() {
         rows.push(json!(["C", i, i]));
     }
     let d = json!({"status": "ok", "rows": rows});
-    let (pts, cut) = points_by_group(&d, &flat(1, 1)).unwrap();
+    let (pts, cut) = points_by_group(&d, &flat(1, 1), Default::default()).unwrap();
     assert!(cut);
     assert_eq!(
         pts.get(&key_of([json!("A")].iter())).cloned(),
@@ -47,12 +47,18 @@ fn points_are_grouped_sorted_and_capped() {
     );
     assert!(xs.windows(2).all(|w| (1..=2).contains(&(w[1] - w[0]))), "{xs:?}");
     // a failed evaluation is the reason
-    let e = points_by_group(&json!({"status": "unsupported", "reason": "why"}), &flat(1, 1)).unwrap_err();
+    let e = points_by_group(
+        &json!({"status": "unsupported", "reason": "why"}),
+        &flat(1, 1),
+        Default::default(),
+    )
+    .unwrap_err();
     assert_eq!(e, "why");
     // hostile shapes are no rows
     let (pts, _) = points_by_group(
         &json!({"status": "ok", "rows": [1, "x", null, [], [[]]]}),
         &flat(3, 2),
+        Default::default(),
     )
     .unwrap();
     assert!(pts.values().all(|p| p.len() <= 2));

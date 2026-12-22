@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use bicraft_locale::collation::TextOrder;
 use bicraft_model::{SemanticModel, Table};
 use bicraft_sqlite::Value as Sql;
 use bicraft_vertipaq::{
@@ -399,33 +400,61 @@ impl Derived {
     /// drops its caches; the tables of the dictionary (value index, sort ranks, per-code values),
     /// part of a column as the engine keeps it in memory, stay.
     pub fn clear(&self) {
+        self.replace(|old| DerivedSet {
+            counts: OnceLock::new(),
+            firsts: OnceLock::new(),
+            rows_of: OnceLock::new(),
+            ..old
+        });
+    }
+
+    /// Replaces the first value's code (`last`: the last one's) (the model's language changed).
+    pub fn set_end(&self, last: bool, end: End) {
+        self.replace(|mut old| {
+            let at = if last { &mut old.ends.1 } else { &mut old.ends.0 };
+            *at = OnceLock::from(end);
+            old
+        });
+    }
+
+    /// Replaces the sort ranks (the model's language changed).
+    pub fn set_ranks(&self, ranks: Ranks) {
+        self.replace(|old| DerivedSet {
+            ranks: OnceLock::from(ranks),
+            ..old
+        });
+    }
+
+    fn replace(&self, with: impl FnOnce(DerivedSet) -> DerivedSet) {
         if let Ok(mut g) = self.0.write() {
-            let old = Arc::clone(&g);
-            *g = Arc::new(DerivedSet {
-                index: old.index.clone(),
-                nums: old.nums.clone(),
-                ranks: old.ranks.clone(),
-                currency: old.currency.clone(),
-                ints: old.ints.clone(),
-                counts: OnceLock::new(),
-                nonblank: old.nonblank.clone(),
-                kinds: old.kinds.clone(),
-                firsts: OnceLock::new(),
-                rows_of: OnceLock::new(),
-            });
+            *g = Arc::new(with(DerivedSet::clone(&g)));
         }
     }
 }
 
+/// The place of each code of a column in the order of its values, and the code at each place.
+pub(crate) type Places = Arc<(Vec<u32>, Vec<u32>)>;
+
+/// A column's [`Places`] and ranks under the order of a model's language.
+pub(crate) type Ranks = (TextOrder, Places, Option<Arc<Vec<u32>>>);
+
+/// The code at one end of a column's order under a model's language; `None`: only blanks.
+pub(crate) type End = (TextOrder, Option<u32>);
+
 /// See [`Derived`].
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct DerivedSet {
     /// Value key → code.
     pub index: OnceLock<Arc<HashMap<Key, u32>>>,
     /// Numeric value per code.
     pub nums: OnceLock<Arc<Vec<Option<f64>>>>,
-    /// Sort rank per code, and the code of each rank.
-    pub ranks: OnceLock<Arc<(Vec<u32>, Vec<u32>)>>,
+    /// Sort rank per code, and the code of each rank; and, when some values sort as equal, the
+    /// rank of each code among the different ones ([`super::column_places`]), under the order
+    /// given first.
+    pub ranks: OnceLock<Ranks>,
+    /// Codes of the first and of the last value in the ranks' order (`preview_eval_ranks.rs`),
+    /// under the order given first.
+    pub ends: (OnceLock<End>, OnceLock<End>),
     /// Currency value per code (`None`: not a Currency column, or a value does not convert).
     pub currency: OnceLock<Option<Arc<Vec<Option<i64>>>>>,
     /// Whole-number value per code when every number is whole and a sum over every row stays
@@ -581,6 +610,14 @@ impl ColData {
         self.codes.len()
     }
 
+    /// The values row by row when the column's dictionary holds them so: a compressed column
+    /// without a blank row and of as many values as rows (each on one row, and the codes numbered
+    /// as the rows meet them). `None`: some row is blank or repeats a value, or it is not known.
+    pub fn all_distinct(&self) -> Option<&[CellValue]> {
+        let values = self.values.get(1..)?;
+        (self.codes.known_blank() == Some(false) && values.len() == self.rows()).then_some(values)
+    }
+
     /// Builds a column from per-row values, deduplicating them (texts case-insensitively).
     #[cfg(test)]
     pub fn from_values(values: Vec<CellValue>) -> Result<Self, Miss> {
@@ -690,7 +727,7 @@ pub(crate) enum Key {
     Bool(bool),
     /// A relationship key: the stored-text identity of the model's culture.
     Related(bicraft_vertipaq::system::EquivalenceKey),
-    /// A text as DAX's `=` compares it (`collation::sort_key_without_case`).
+    /// A text as DAX's `=` compares it (`collation::equality_key`).
     Equal(Vec<u32>),
 }
 
@@ -1996,5 +2033,52 @@ mod coded_tests {
             assert_eq!(by_codes.values, by_rows.values, "{rows:?}");
             assert_eq!(by_codes.codes.plain(), by_rows.codes.plain(), "{rows:?}");
         }
+    }
+
+    /// G236: a compressed column whose dictionary is given for its rows holds exactly them, and
+    /// the "one" side check says the same of both; a column with a blank or repeated row never is.
+    #[test]
+    fn a_dictionary_given_for_the_rows_is_the_rows() {
+        use crate::relationship_set::check_unique;
+        let keys = crate::datasrc::member_keys(None);
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut given, mut read) = (0, 0);
+        for round in 0..2_000 {
+            let pool = 1 + next(60);
+            let rows: Vec<CellValue> = (0..next(9))
+                .map(|_| match (round % 3, next(pool)) {
+                    (0, k) => CellValue::Int(k as i64 * 7),
+                    (_, 0) => CellValue::Null,
+                    // `a…` and `A…`: apart in the dictionary, one key of a relationship
+                    (1, k) => CellValue::Text(format!("{}{}", if k % 2 == 0 { "a" } else { "A" }, k / 2)),
+                    (_, k) => CellValue::Decimal(k as i64),
+                })
+                .collect();
+            let plain = ColData::from_stored(rows.clone()).unwrap();
+            assert!(plain.all_distinct().is_none());
+            let packed = ColData {
+                codes: Codes::pack(&plain, 3),
+                values: plain.values.clone(),
+                derived: Derived::default(),
+            };
+            match packed.all_distinct() {
+                Some(values) => {
+                    assert_eq!(values, rows, "{rows:?}");
+                    assert_eq!(check_unique(values, &keys), check_unique(&rows, &keys));
+                    given += 1;
+                }
+                None => {
+                    assert!(plain.values.len() <= rows.len(), "{rows:?}");
+                    read += 1;
+                }
+            }
+        }
+        assert!(given > 300 && read > 300, "{given} given, {read} read");
     }
 }

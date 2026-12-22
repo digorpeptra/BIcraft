@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::column::CellValue;
+use crate::system::TextStorage;
 
 /// The rows of one column: its distinct values in first-occurrence order and the code of each
 /// row (an index into them; code 0 is blank). Values are kept exactly as given: reals by their
@@ -18,6 +19,9 @@ pub struct CodedColumn {
     values: Vec<CellValue>,
     codes: Vec<u32>,
     index: Index,
+    /// The storage [`CodedColumn::canonicalize`] made the texts canonical for; lost when a value
+    /// is added ([`CodedColumn::insert`]).
+    canonical: Option<TextStorage>,
 }
 
 /// Distinct values by hash: the first code of each hash, the next code of the same hash in
@@ -29,6 +33,106 @@ struct Index {
 }
 
 const NONE: u32 = u32::MAX;
+
+/// A [`CellValue`] whose text is borrowed.
+#[derive(Debug, Clone, Copy)]
+pub enum CellRef<'t> {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(&'t str),
+    Bool(bool),
+    DateTime(f64),
+    Decimal(i64),
+}
+
+impl<'t> From<&'t CellValue> for CellRef<'t> {
+    fn from(v: &'t CellValue) -> Self {
+        match v {
+            CellValue::Null => CellRef::Null,
+            CellValue::Int(n) => CellRef::Int(*n),
+            CellValue::Real(x) => CellRef::Real(*x),
+            CellValue::Text(s) => CellRef::Text(s),
+            CellValue::Bool(b) => CellRef::Bool(*b),
+            CellValue::DateTime(x) => CellRef::DateTime(*x),
+            CellValue::Decimal(n) => CellRef::Decimal(*n),
+        }
+    }
+}
+
+impl From<CellRef<'_>> for CellValue {
+    fn from(v: CellRef<'_>) -> Self {
+        match v {
+            CellRef::Null => CellValue::Null,
+            CellRef::Int(n) => CellValue::Int(n),
+            CellRef::Real(x) => CellValue::Real(x),
+            CellRef::Text(s) => CellValue::Text(s.to_string()),
+            CellRef::Bool(b) => CellValue::Bool(b),
+            CellRef::DateTime(x) => CellValue::DateTime(x),
+            CellRef::Decimal(n) => CellValue::Decimal(n),
+        }
+    }
+}
+
+/// Consecutive rows of a column coded apart from the others, on any thread, their texts borrowed:
+/// [`CodedColumn::append_block`] puts the blocks together in row order.
+#[derive(Debug, Default)]
+pub struct CodedBlock<'t> {
+    /// The distinct values (none blank), with their hashes, in first-occurrence order.
+    values: Vec<(u64, CellRef<'t>)>,
+    /// Per row: 0 for a blank, else 1 + the value's place.
+    codes: Vec<u32>,
+    index: Index,
+}
+
+impl<'t> CodedBlock<'t> {
+    pub fn with_capacity(rows: usize) -> Self {
+        CodedBlock {
+            codes: Vec::with_capacity(rows),
+            ..CodedBlock::default()
+        }
+    }
+
+    /// Appends a row.
+    pub fn push(&mut self, v: CellRef<'t>) {
+        if matches!(v, CellRef::Null) {
+            self.codes.push(0);
+            return;
+        }
+        let value = |code: u32| self.values.get((code as usize).wrapping_sub(1));
+        // A run of equal values skips the index.
+        if let Some(&code) = self.codes.last()
+            && value(code).is_some_and(|(_, l)| same_ref(*l, v))
+        {
+            self.codes.push(code);
+            return;
+        }
+        let h = hash_ref(v);
+        let mut at = self.index.heads.get(&h).copied().unwrap_or(NONE);
+        while at != NONE {
+            if self.values.get(at as usize).is_some_and(|(_, x)| same_ref(*x, v)) {
+                self.codes.push(at.saturating_add(1));
+                return;
+            }
+            at = self.index.next.get(at as usize).copied().unwrap_or(NONE);
+        }
+        // a block's rows are far fewer than the codes there are
+        let place = u32::try_from(self.values.len()).unwrap_or(NONE);
+        let previous = self.index.heads.insert(h, place).unwrap_or(NONE);
+        self.index.next.push(previous);
+        self.values.push((h, v));
+        self.codes.push(place.saturating_add(1));
+    }
+
+    /// Rows.
+    pub fn len(&self) -> usize {
+        self.codes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.codes.is_empty()
+    }
+}
 
 /// Most distinct values of one column: codes are 32-bit and `u32::MAX` ends a chain.
 pub const MAX_CODED_DISTINCT: usize = (u32::MAX - 1) as usize;
@@ -42,6 +146,7 @@ impl Default for CodedColumn {
                 heads: HashMap::default(),
                 next: vec![NONE],
             },
+            canonical: None,
         }
     }
 }
@@ -142,6 +247,25 @@ impl CodedColumn {
         Ok(())
     }
 
+    /// Appends the rows of `block`: the column pushing each of them makes.
+    pub fn append_block(&mut self, block: &CodedBlock<'_>) -> Result<(), crate::Error> {
+        let mut codes: Vec<u32> = Vec::with_capacity(block.values.len().saturating_add(1));
+        codes.push(0);
+        for (h, v) in &block.values {
+            codes.push(match self.find_ref(*h, *v) {
+                Some(code) => code,
+                None => self.insert(*h, (*v).into())?,
+            });
+        }
+        self.codes.extend(
+            block
+                .codes
+                .iter()
+                .map(|&c| codes.get(c as usize).copied().unwrap_or(0)),
+        );
+        Ok(())
+    }
+
     /// Appends every row of `values`.
     pub fn extend(&mut self, values: impl IntoIterator<Item = CellValue>) -> Result<(), crate::Error> {
         for v in values {
@@ -162,9 +286,17 @@ impl CodedColumn {
     }
 
     fn find(&self, h: u64, v: &CellValue) -> Option<u32> {
+        self.find_ref(h, v.into())
+    }
+
+    fn find_ref(&self, h: u64, v: CellRef<'_>) -> Option<u32> {
         let mut at = *self.index.heads.get(&h)?;
         while at != NONE {
-            if self.values.get(at as usize).is_some_and(|x| same(x, v)) {
+            if self
+                .values
+                .get(at as usize)
+                .is_some_and(|x| same_ref(x.into(), v))
+            {
                 return Some(at);
             }
             at = self.index.next.get(at as usize).copied().unwrap_or(NONE);
@@ -183,6 +315,7 @@ impl CodedColumn {
         let previous = self.index.heads.insert(h, code).unwrap_or(NONE);
         self.index.next.push(previous);
         self.values.push(v);
+        self.canonical = None;
         Ok(code)
     }
 
@@ -341,6 +474,28 @@ impl CodedColumn {
         Ok(out)
     }
 
+    /// The column with its texts as `storage` stores them ([`TextStorage::canonicalize`] of its
+    /// distinct values), marked so: done once, however many stages ask for it
+    /// ([`CodedColumn::is_canonical`]). A column already in that form is kept, not copied.
+    pub fn canonicalize(self, storage: &TextStorage) -> Result<CodedColumn, crate::Error> {
+        if self.is_canonical(storage) {
+            return Ok(self);
+        }
+        let mut out = match storage.changed(&self.values) {
+            None => self,
+            Some(values) => self.map_distinct(|_| values)?,
+        };
+        out.canonical = Some(*storage);
+        Ok(out)
+    }
+
+    /// Whether [`CodedColumn::canonicalize`] made the texts canonical for `storage` (or for one
+    /// that asks for more) and no value was added since. Never true of values only read or pushed,
+    /// whatever they hold.
+    pub fn is_canonical(&self, storage: &TextStorage) -> bool {
+        self.canonical.is_some_and(|c| c.covers(storage))
+    }
+
     /// Bytes this column holds in memory, about (codes, values, their text, the index).
     pub fn heap_bytes(&self) -> usize {
         let text: usize = self
@@ -369,40 +524,43 @@ impl CodedColumn {
 
 /// Exactly the same value (reals by bits).
 fn same(a: &CellValue, b: &CellValue) -> bool {
+    same_ref(a.into(), b.into())
+}
+
+fn same_ref(a: CellRef<'_>, b: CellRef<'_>) -> bool {
     match (a, b) {
-        (CellValue::Real(x), CellValue::Real(y)) | (CellValue::DateTime(x), CellValue::DateTime(y)) => {
+        (CellRef::Null, CellRef::Null) => true,
+        (CellRef::Int(x), CellRef::Int(y)) | (CellRef::Decimal(x), CellRef::Decimal(y)) => x == y,
+        (CellRef::Real(x), CellRef::Real(y)) | (CellRef::DateTime(x), CellRef::DateTime(y)) => {
             x.to_bits() == y.to_bits()
         }
-        _ => a == b,
+        (CellRef::Text(x), CellRef::Text(y)) => x == y,
+        (CellRef::Bool(x), CellRef::Bool(y)) => x == y,
+        _ => false,
     }
 }
 
 fn hash_of(v: &CellValue) -> u64 {
+    hash_ref(v.into())
+}
+
+fn hash_ref(v: CellRef<'_>) -> u64 {
+    let (kind, bits) = match v {
+        CellRef::Null => {
+            let mut h = Fx(0);
+            h.add(0);
+            return h.finish();
+        }
+        CellRef::Text(s) => return hash_text(s),
+        CellRef::Int(n) => (1, n as u64),
+        CellRef::Real(x) => (2, x.to_bits()),
+        CellRef::Bool(b) => (4, u64::from(b)),
+        CellRef::DateTime(x) => (5, x.to_bits()),
+        CellRef::Decimal(n) => (6, n as u64),
+    };
     let mut h = Fx(0);
-    match v {
-        CellValue::Null => h.add(0),
-        CellValue::Int(n) => {
-            h.add(1);
-            h.add(*n as u64);
-        }
-        CellValue::Real(x) => {
-            h.add(2);
-            h.add(x.to_bits());
-        }
-        CellValue::Text(s) => return hash_text(s),
-        CellValue::Bool(b) => {
-            h.add(4);
-            h.add(u64::from(*b));
-        }
-        CellValue::DateTime(x) => {
-            h.add(5);
-            h.add(x.to_bits());
-        }
-        CellValue::Decimal(n) => {
-            h.add(6);
-            h.add(*n as u64);
-        }
-    }
+    h.add(kind);
+    h.add(bits);
     h.finish()
 }
 
@@ -500,6 +658,54 @@ mod tests {
         assert_eq!(CodedColumn::from_slice(&values).unwrap().codes(), c.codes());
     }
 
+    /// Blocks coded apart and put together are the column their rows make one by one: the same
+    /// distinct values in the same order, the same codes.
+    #[test]
+    fn blocks_put_together_are_the_rows_pushed() {
+        let texts = ["", "a", "A", "b", "a longer text", "a longer texT", "é"];
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        for rows in [0usize, 1, 40, 500] {
+            let values: Vec<CellValue> = (0..rows)
+                .map(|_| {
+                    let n = next(5) as i64 - 2;
+                    match next(9) {
+                        0 => CellValue::Null,
+                        1 => CellValue::Int(n),
+                        2 => CellValue::Real(n as f64 * -0.0),
+                        3 => CellValue::Decimal(n),
+                        4 => CellValue::DateTime(n as f64),
+                        5 => CellValue::Bool(n > 0),
+                        _ => CellValue::Text(texts[next(7) as usize].into()),
+                    }
+                })
+                .collect();
+            let whole = CodedColumn::from_values(values.clone()).unwrap();
+            for size in [1usize, 7, 600] {
+                let mut out = CodedColumn::default();
+                for part in values.chunks(size) {
+                    let mut b = CodedBlock::with_capacity(part.len());
+                    part.iter().for_each(|v| b.push(v.into()));
+                    assert_eq!(b.len(), part.len());
+                    out.append_block(&b).unwrap();
+                }
+                assert_eq!(out.codes(), whole.codes());
+                let bits = |c: &CodedColumn| format!("{:?}", c.distinct());
+                assert_eq!(bits(&out), bits(&whole));
+                // the index is whole: a value pushed next is found
+                for v in &values {
+                    out.push(v.clone()).unwrap();
+                }
+                assert_eq!(out.distinct().len(), whole.distinct().len());
+            }
+        }
+    }
+
     #[test]
     fn ranges_and_mappings_recode_in_first_occurrence_order() {
         let t = |s: &str| CellValue::Text(s.into());
@@ -566,5 +772,106 @@ mod tests {
         assert_eq!(mixed.codes(), by_value.codes());
         assert_eq!(mixed.distinct(), by_value.distinct());
         assert_eq!(mixed.to_vec(), by_value.to_vec());
+    }
+
+    /// Cultures whose identity differs: en-US (ASCII case), the plain collation, French accents,
+    /// tailored alphabets.
+    const CULTURES: [&str; 7] = ["en-US", "en-GB", "fr-FR", "tr-TR", "sv-SE", "cs-CZ", "ja-JP"];
+
+    fn next(seed: &mut u64, n: usize) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed % n as u64) as usize
+    }
+
+    /// G236: a column made canonical is, value for value and code for code, the one mapping its
+    /// distinct values gives, in every culture, imported or not; and once marked, making it
+    /// canonical again for what the mark covers would change nothing.
+    #[test]
+    fn a_canonical_column_is_the_mapped_one() {
+        let texts = [
+            "a", "A", "a ", "A\t", "b", "\u{1}b", "é", "É", "e\u{301}", "E", "Ω", "ω", "ı", "i", "I", "İ",
+            "ch", "CH", "Ａ", "ア", "ｱ", "あ", "", " ", "\u{1}", "co-op", "coop", "ß", "ss", "å", "Å",
+            "x\r\n",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let (mut kept, mut changed) = (0, 0);
+        for round in 0..600 {
+            let storage = TextStorage::for_culture(CULTURES[round % CULTURES.len()], round % 2 == 0);
+            let pool = 1 + next(&mut seed, texts.len());
+            let from = next(&mut seed, texts.len());
+            let rows: Vec<CellValue> = (0..next(&mut seed, 30))
+                .map(|_| match next(&mut seed, 12) {
+                    0 => CellValue::Null,
+                    1 => CellValue::Int(1),
+                    2 => CellValue::Real(f64::NAN),
+                    _ => CellValue::Text(texts[(from + next(&mut seed, pool)) % texts.len()].into()),
+                })
+                .collect();
+            let c = CodedColumn::from_values(rows).unwrap();
+            assert!(!c.is_canonical(&storage));
+            let want = c.map_distinct(|d| storage.canonicalize(d)).unwrap();
+            if want.distinct().len() == c.distinct().len() && want == c {
+                kept += 1;
+            } else {
+                changed += 1;
+            }
+            let got = c.canonicalize(&storage).unwrap();
+            assert_eq!(got.codes(), want.codes());
+            assert_eq!(format!("{:?}", got.distinct()), format!("{:?}", want.distinct()));
+            // the mark says for which storages nothing is left to do
+            for culture in CULTURES {
+                for imported in [false, true] {
+                    let other = TextStorage::for_culture(culture, imported);
+                    if got.is_canonical(&other) {
+                        let again = got.map_distinct(|d| other.canonicalize(d)).unwrap();
+                        assert_eq!(again.codes(), got.codes());
+                        assert_eq!(format!("{:?}", again.distinct()), format!("{:?}", got.distinct()));
+                    }
+                }
+            }
+        }
+        assert!(kept > 50 && changed > 50, "{kept} kept, {changed} changed");
+    }
+
+    /// G236: the mark goes with any value added, does not pass to another collation or to import
+    /// trimming not done, and is never on values only read, pushed, cut or mapped.
+    #[test]
+    fn the_canonical_mark_follows_the_texts() {
+        let t = |s: &str| CellValue::Text(s.into());
+        let us = TextStorage::for_culture("en-US", false);
+        let us_import = TextStorage::for_culture("en-US", true);
+        let fr = TextStorage::for_culture("fr-FR", false);
+        let plain = CodedColumn::from_values(vec![t("a"), t("b"), t("a")]).unwrap();
+        assert!(!plain.is_canonical(&us) && !CodedColumn::default().is_canonical(&us));
+        let c = plain.clone().canonicalize(&us).unwrap();
+        assert!(c.is_canonical(&us) && c.clone().is_canonical(&us));
+        assert!(!c.is_canonical(&us_import) && !c.is_canonical(&fr));
+        assert!(!c.is_canonical(&TextStorage::exact()));
+        assert!(c.clone().canonicalize(&us_import).unwrap().is_canonical(&us));
+        // a row of a known value adds no text; a new value does, whichever way it comes
+        let mut same = c.clone();
+        same.push_str("b").unwrap();
+        assert!(same.is_canonical(&us));
+        type Add<'a> = &'a dyn Fn(&mut CodedColumn);
+        let adds: [Add<'_>; 5] = [
+            &|c| c.push(t("B")).unwrap(),
+            &|c| c.push_str("B").unwrap(),
+            &|c| c.extend([t("a"), t("B")]).unwrap(),
+            &|c| {
+                let more = CodedColumn::from_values(vec![t("B")]).unwrap();
+                c.append(&more.canonicalize(&us).unwrap()).unwrap();
+            },
+            &|c| c.extend_dictionary(vec![t("B")], [Some(0)]).unwrap(),
+        ];
+        for add in adds {
+            let mut more = c.clone();
+            add(&mut more);
+            assert!(!more.is_canonical(&us));
+            assert_eq!(more.canonicalize(&us).unwrap().distinct().len(), 3);
+        }
+        assert!(!c.range(0, 2).unwrap().is_canonical(&us));
+        assert!(!c.map_distinct(<[CellValue]>::to_vec).unwrap().is_canonical(&us));
     }
 }

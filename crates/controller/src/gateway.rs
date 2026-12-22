@@ -14,6 +14,11 @@
 //! the identity the gateway checked is sent in the `X-Bicraft-Gateway-*` headers, which the pod
 //! accepts from the gateway's address only.
 //!
+//! **Model roles** (docs/auth.md, "Model roles"). A reader goes with its scope: the model roles,
+//! user name and custom data of the grants that match it ([`bicraft_auth::scope`]), computed for each
+//! request. A reader held by roles is sent only to a pod whose `/readyz` says it applies them, and in
+//! no access group, so a pod too old to read the scope opens nothing even if it answers in between.
+//!
 //! **Embedding** (docs/embedding.md), when the workspace pods take it (`pod.embedOrigins` or
 //! `pod.embedSecret`): the embed page `/w/<id>/view/embed/` and its files go to the pod without
 //! credentials, and a view request carrying an embed token (`Authorization: Bearer bce_…`) goes
@@ -30,7 +35,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bicraft_auth::acl::{Access, Acl};
-use bicraft_auth::{Authenticator, Denial, Identity};
+use bicraft_auth::scope::{ENFORCES_HEADER, ENFORCES_SCOPE};
+use bicraft_auth::{Authenticator, Denial, GatewayScope, Identity};
 use bicraft_http::{
     Connections, Handler, Head, Limits, ReadError, Status, accept_loop, finish, head_end, parse_head,
     read_body, respond_status, write_response,
@@ -39,7 +45,7 @@ use serde_json::{Value, json};
 
 use crate::config::{
     ACCESS_GROUP_PREFIX, EDITOR_GROUP, EMAIL_HEADER, GROUPS_HEADER, KIND, OWNER_GROUP, READER_GROUP, Reclaim,
-    USER_HEADER, VERSION,
+    SCOPE_HEADER, USER_HEADER, VERSION,
 };
 use crate::kube::Resource;
 use crate::reconcile::{Controller, Phase};
@@ -452,15 +458,48 @@ fn is_admin(ctx: &Ctx, id: &Identity) -> bool {
 /// The access `id` has on workspace `ws`: editor for an admin, else the highest of the
 /// controller-wide grants and the workspace's own `grants` (editor) and `readers` (reader).
 fn access(ctx: &Ctx, id: &Identity, ws: &str) -> Option<Access> {
+    access_under(ctx, &grants(ctx, ws), id, ws)
+}
+
+/// The grants that decide on `ws` now: the controller-wide ones and the workspace's own.
+fn grants(ctx: &Ctx, ws: &str) -> Acl {
+    let mut acl = ctx.cfg.auth.acl().clone();
+    if let Some(info) = ctx.ctl.workspace(ws).and_then(|w| w.info) {
+        acl.grants.extend(info.grants);
+    }
+    acl
+}
+
+/// [`access`] under `acl` ([`grants`]).
+fn access_under(ctx: &Ctx, acl: &Acl, id: &Identity, ws: &str) -> Option<Access> {
     if is_admin(ctx, id) {
         return Some(Access::Editor);
     }
-    let own = ctx
-        .ctl
-        .workspace(ws)
-        .and_then(|w| w.info)
-        .and_then(|i| Acl { grants: i.grants }.access(id, ws));
-    ctx.cfg.auth.access(id, ws).max(own)
+    acl.access(id, ws)
+}
+
+/// The scope a reader `id` goes to the pod with, under the grants its access came from; `Err`: why
+/// nothing is shown (naming no role and no text).
+fn reader_scope(acl: &Acl, id: &Identity, ws: &str) -> Result<Scope, &'static str> {
+    let roles = acl.model_roles(id, ws);
+    let custom_data = acl.custom_data(id, ws).map_err(|_| {
+        "two of your grants on this workspace give different custom data, so nothing is shown: ask the server's administrator"
+    })?;
+    let restricted = !roles.is_empty();
+    let scope = GatewayScope {
+        workspace: ws.to_string(),
+        user: if restricted {
+            id.user_name().to_string()
+        } else {
+            String::new()
+        },
+        roles,
+        custom_data,
+    };
+    let header = scope.encode().ok_or(
+        "your model roles, user name or custom data cannot be passed on to this workspace (too long, or not plain text), so nothing is shown: ask the server's administrator",
+    )?;
+    Ok(Scope { header, restricted })
 }
 
 fn can_open(ctx: &Ctx, id: &Identity, ws: &str) -> bool {
@@ -663,31 +702,49 @@ fn resolve_addr(addr: &str) -> Option<SocketAddr> {
     addr.to_socket_addrs().ok()?.next()
 }
 
-/// Whether the workspace pod answers `/readyz` with 200.
-fn upstream_ready(addr: &str) -> bool {
+/// Longest `/readyz` answer head read.
+const MAX_READY_HEAD: usize = 4096;
+
+/// What a workspace pod's `/readyz` answers (nothing: `false` for both).
+#[derive(Debug, Clone, Copy, Default)]
+struct Ready {
+    /// 200.
+    ok: bool,
+    /// It applies the scope of readers held by model roles.
+    scope: bool,
+}
+
+/// Asks the workspace pod's `/readyz`.
+fn upstream_ready(addr: &str) -> Ready {
     let Some(sa) = resolve_addr(addr) else {
-        return false;
+        return Ready::default();
     };
     let Ok(mut s) = TcpStream::connect_timeout(&sa, Duration::from_secs(2)) else {
-        return false;
+        return Ready::default();
     };
     let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
     if s.write_all(format!("GET /readyz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes())
         .is_err()
     {
-        return false;
+        return Ready::default();
     }
-    let mut buf = [0u8; 64];
-    let mut n = 0;
-    while n < 12 {
-        match s.read(buf.get_mut(n..).unwrap_or_default()) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 512];
+    while head_end(&buf).is_none() && buf.len() < MAX_READY_HEAD {
+        match s.read(&mut chunk) {
             Ok(0) | Err(_) => break,
-            Ok(k) => n = n.saturating_add(k),
+            Ok(n) => buf.extend_from_slice(chunk.get(..n).unwrap_or_default()),
         }
     }
-    let head = buf.get(..n).unwrap_or_default();
-    head.starts_with(b"HTTP/1.1 200") || head.starts_with(b"HTTP/1.0 200")
+    let head = buf.get(..head_end(&buf).unwrap_or(0)).unwrap_or_default();
+    Ready {
+        ok: buf.starts_with(b"HTTP/1.1 200") || buf.starts_with(b"HTTP/1.0 200"),
+        scope: String::from_utf8_lossy(head)
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .any(|(n, v)| n.eq_ignore_ascii_case(ENFORCES_HEADER) && v.trim() == ENFORCES_SCOPE),
+    }
 }
 
 /// Waits for the workspace's pod to be ready, within the configured wake timeout.
@@ -696,7 +753,7 @@ fn wait_ready(ctx: &Ctx, ws: &str) -> bool {
     let limit = Duration::from_secs(ctx.ctl.cfg.wake_timeout_seconds);
     let start = Instant::now();
     loop {
-        if upstream_ready(&addr) {
+        if upstream_ready(&addr).ok {
             return true;
         }
         if start.elapsed() >= limit || ctx.draining.load(Ordering::SeqCst) {
@@ -711,15 +768,23 @@ fn clean(v: &str) -> String {
     v.chars().filter(|c| !c.is_control()).take(4096).collect()
 }
 
-/// Who a request reaches the pod as: the identity and its access, or no one (embedding).
-#[derive(Clone, Copy)]
+/// A reader's scope, as its header's value.
+struct Scope {
+    header: String,
+    /// It names model roles.
+    restricted: bool,
+}
+
+/// Who a request reaches the pod as: the identity and its access (a reader with its scope), or no
+/// one (embedding).
 enum Who<'a> {
-    As(&'a Identity, Access),
+    Editor(&'a Identity, Access),
+    Reader(&'a Identity, Scope),
     Embed { bearer: bool },
 }
 
 /// The request head sent to the pod.
-fn upstream_head(ctx: &Ctx, raw: &[u8], who: Who<'_>, host: &str) -> Vec<u8> {
+fn upstream_head(ctx: &Ctx, raw: &[u8], who: &Who<'_>, host: &str) -> Vec<u8> {
     let text = String::from_utf8_lossy(raw);
     let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
     let request_line = lines.next().unwrap_or_default();
@@ -733,6 +798,7 @@ fn upstream_head(ctx: &Ctx, raw: &[u8], who: Who<'_>, host: &str) -> Vec<u8> {
         USER_HEADER,
         EMAIL_HEADER,
         GROUPS_HEADER,
+        SCOPE_HEADER,
         "x-forwarded-user",
         "x-forwarded-email",
         "x-forwarded-groups",
@@ -759,17 +825,29 @@ fn upstream_head(ctx: &Ctx, raw: &[u8], who: Who<'_>, host: &str) -> Vec<u8> {
         out.push_str(line);
         out.push_str("\r\n");
     }
-    let Who::As(id, level) = who else {
-        // no identity: the pod's embed page and embed tokens need none
-        out.push_str("\r\n");
-        return out.into_bytes();
+    let (id, group) = match who {
+        Who::Embed { .. } => {
+            // no identity: the pod's embed page and embed tokens need none
+            out.push_str("\r\n");
+            return out.into_bytes();
+        }
+        // an owner issues and revokes embed tokens on the pod (docs/embedding.md)
+        Who::Editor(id, Access::Owner) if ctx.ctl.cfg.pod.embed_secret.is_some() => (id, Some(OWNER_GROUP)),
+        // otherwise the pod behind the gateway sees no browser login to manage: an owner is
+        // an editor there
+        Who::Editor(id, _) => (id, Some(EDITOR_GROUP)),
+        Who::Reader(id, scope) => {
+            out.push_str(&format!("{SCOPE_HEADER}: {}\r\n", scope.header));
+            // held by model roles: no access group, the scope alone opens the workspace
+            (id, (!scope.restricted).then_some(READER_GROUP))
+        }
     };
     out.push_str(&format!("{USER_HEADER}: {}\r\n", clean(&id.label())));
     if let Some(e) = &id.email {
         out.push_str(&format!("{EMAIL_HEADER}: {}\r\n", clean(e)));
     }
     // The identity's groups, minus any that could pose as the gateway's access group, then the
-    // access group the pod maps to editor or reader.
+    // access group the pod maps to editor or reader (none for a reader held by model roles).
     let mut groups: Vec<String> = id
         .groups
         .iter()
@@ -777,17 +855,7 @@ fn upstream_head(ctx: &Ctx, raw: &[u8], who: Who<'_>, host: &str) -> Vec<u8> {
         .map(|g| clean(g))
         .filter(|g| !g.is_empty() && !g.trim().to_ascii_lowercase().starts_with(ACCESS_GROUP_PREFIX))
         .collect();
-    groups.push(
-        match level {
-            // an owner issues and revokes embed tokens on the pod (docs/embedding.md)
-            Access::Owner if ctx.ctl.cfg.pod.embed_secret.is_some() => OWNER_GROUP,
-            // otherwise the pod behind the gateway sees no browser login to manage: an owner is
-            // an editor there
-            Access::Editor | Access::Owner => EDITOR_GROUP,
-            Access::Reader => READER_GROUP,
-        }
-        .to_string(),
-    );
+    groups.extend(group.map(str::to_string));
     out.push_str(&format!("{GROUPS_HEADER}: {}\r\n", groups.join(",")));
     out.push_str("\r\n");
     out.into_bytes()
@@ -795,14 +863,27 @@ fn upstream_head(ctx: &Ctx, raw: &[u8], who: Who<'_>, host: &str) -> Vec<u8> {
 
 fn proxy(ctx: &Arc<Ctx>, mut stream: TcpStream, raw: &[u8], rest: Vec<u8>, forward: Forward<'_>, ws: &str) {
     let who = match forward {
-        Forward::As(id) => match access(ctx, id, ws) {
-            Some(level) => Who::As(id, level),
-            None => {
-                error(&mut stream, Status::NotFound, "no such workspace");
-                finish(stream);
-                return;
+        Forward::As(id) => {
+            // the access and the scope from the same grants: a change between the two would give a
+            // reader the scope of the editor it is becoming
+            let acl = grants(ctx, ws);
+            match access_under(ctx, &acl, id, ws) {
+                Some(Access::Reader) => match reader_scope(&acl, id, ws) {
+                    Ok(scope) => Who::Reader(id, scope),
+                    Err(why) => {
+                        error(&mut stream, Status::Forbidden, why);
+                        finish(stream);
+                        return;
+                    }
+                },
+                Some(level) => Who::Editor(id, level),
+                None => {
+                    error(&mut stream, Status::NotFound, "no such workspace");
+                    finish(stream);
+                    return;
+                }
             }
-        },
+        }
         Forward::Embed { bearer } => Who::Embed { bearer },
     };
     // Counted as activity from now on (before the state is read): the idle stop never races a
@@ -855,11 +936,21 @@ fn proxy(ctx: &Arc<Ctx>, mut stream: TcpStream, raw: &[u8], rest: Vec<u8>, forwa
             return;
         }
     };
+    if matches!(&who, Who::Reader(_, scope) if scope.restricted) && !upstream_ready(&addr).scope {
+        json_response(
+            &mut stream,
+            Status::Unavailable,
+            &json!({"error": "this workspace's server does not apply model roles yet, so nothing is shown: it is being updated, or its image is older than the controller's"}),
+            &[("Retry-After", "10")],
+        );
+        finish(stream);
+        return;
+    }
     let host = render::upstream_host(&ctx.ctl.cfg, ws);
     let mut up = upstream;
     let _ = up.set_nodelay(true);
     let _ = up.set_write_timeout(Some(ctx.cfg.upstream_idle));
-    let new_head = upstream_head(ctx, raw, who, &host);
+    let new_head = upstream_head(ctx, raw, &who, &host);
     if up
         .write_all(&new_head)
         .and_then(|()| up.write_all(&rest))
@@ -948,10 +1039,12 @@ mod tests {
         }
     }
 
-    /// A fake pod: answers /readyz when `ready`, echoes what it received otherwise.
+    /// A fake pod: answers /readyz when `ready` (saying it applies scopes with `scope`, as a pod
+    /// of this version does), echoes what it received otherwise.
     struct FakePod {
         addr: SocketAddr,
         ready: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
         seen: Arc<Mutex<Vec<String>>>,
     }
 
@@ -959,12 +1052,13 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let ready = Arc::new(AtomicBool::new(false));
+        let scope = Arc::new(AtomicBool::new(true));
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let (r, s) = (ready.clone(), seen.clone());
+        let (r, sc, s) = (ready.clone(), scope.clone(), seen.clone());
         thread::spawn(move || {
             for c in l.incoming() {
                 let Ok(mut c) = c else { continue };
-                let (r, s) = (r.clone(), s.clone());
+                let (r, sc, s) = (r.clone(), sc.clone(), s.clone());
                 thread::spawn(move || {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -989,13 +1083,25 @@ mod tests {
                         }
                     }
                     let text = String::from_utf8_lossy(&buf).to_string();
+                    if text.is_empty() {
+                        // connected, then nothing sent: the gateway refused the request
+                        return;
+                    }
                     if text.starts_with("GET /readyz") {
-                        let ok = r.load(Ordering::SeqCst);
-                        let _ = c.write_all(if ok {
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n" as &[u8]
+                        let enforces = if sc.load(Ordering::SeqCst) {
+                            format!("{ENFORCES_HEADER}: {ENFORCES_SCOPE}\r\n")
                         } else {
-                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        });
+                            String::new()
+                        };
+                        let status = if r.load(Ordering::SeqCst) {
+                            "200 OK"
+                        } else {
+                            "503 Service Unavailable"
+                        };
+                        let _ = c.write_all(
+                            format!("HTTP/1.1 {status}\r\n{enforces}Content-Length: 0\r\nConnection: close\r\n\r\n")
+                                .as_bytes(),
+                        );
                         return;
                     }
                     s.lock().unwrap().push(text.clone());
@@ -1010,7 +1116,12 @@ mod tests {
                 });
             }
         });
-        FakePod { addr, ready, seen }
+        FakePod {
+            addr,
+            ready,
+            scope,
+            seen,
+        }
     }
 
     struct Env {
@@ -1362,6 +1473,8 @@ mod tests {
                 file: "a.pbip".into(),
                 roles: Vec::new(),
                 user: None,
+                custom_data: None,
+                exports: Default::default(),
                 ttl_secs: 600,
             };
             bicraft_auth::embed::issue(key, &r).unwrap().token
@@ -1443,6 +1556,140 @@ mod tests {
             "{req}"
         );
         assert!(!req.contains("Authorization"), "{req}");
+    }
+
+    /// An awake workspace `sales` with editor `token:agent`, and controller-wide grants `grants`.
+    fn roles_env(grants: Vec<Value>) -> Env {
+        let e = env_with(|_, ac| {
+            for g in &grants {
+                ac.acl.grants.push(Grant::parse_json(g).unwrap());
+            }
+        });
+        e.kube
+            .create(
+                Resource::Workspace,
+                &json!({"metadata": {"name": "sales"}, "spec": {"grants": ["token:agent"]}}),
+            )
+            .unwrap();
+        e.ctl.reconcile_all(Instant::now(), 0).unwrap();
+        e.pod.ready.store(true, Ordering::SeqCst);
+        e
+    }
+
+    fn reader(subject: &str, roles: Value, custom_data: Option<&str>) -> Value {
+        let mut g =
+            json!({"subject": subject, "workspaces": ["sales"], "access": "reader", "model_roles": roles});
+        if let Some(d) = custom_data {
+            g["custom_data"] = json!(d);
+        }
+        g
+    }
+
+    /// The values of header `name` in a request the pod received.
+    fn values<'a>(req: &'a str, name: &str) -> Vec<&'a str> {
+        req.lines()
+            .filter_map(|l| l.split_once(':'))
+            .filter(|(n, _)| n.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+            .collect()
+    }
+
+    #[test]
+    fn a_reader_goes_with_its_model_roles_and_cannot_set_them() {
+        let e = roles_env(vec![
+            reader("token:other", json!(["West", "Nord, Est"]), Some("t7")),
+            // united with the other grant's; a grant without roles lifts none
+            reader("token:other", json!(["North"]), None),
+            json!({"subject": "*", "workspaces": "*", "access": "reader"}),
+        ]);
+        let last = || e.pod.seen.lock().unwrap().last().cloned().unwrap_or_default();
+        let forged = GatewayScope {
+            workspace: "sales".into(),
+            roles: vec!["Everything".into()],
+            user: "boss".into(),
+            custom_data: None,
+        }
+        .encode()
+        .unwrap();
+        for extra in [
+            String::new(),
+            format!("{SCOPE_HEADER}: {forged}\r\n"),
+            format!("x-bicraft-gateway-scope: {forged}\r\nX-BICRAFT-GATEWAY-SCOPE:{forged}\r\n"),
+            format!("{SCOPE_HEADER}:\r\n"),
+        ] {
+            let (s, b) = send(&e.gw, "POST", "/w/sales/mcp", Some(OTHER), &extra, "{}");
+            assert_eq!(s, 200, "{extra}: {b}");
+            let req = last();
+            let got = values(&req, SCOPE_HEADER);
+            assert_eq!(got.len(), 1, "{req}");
+            assert_eq!(
+                GatewayScope::decode(got[0]),
+                Some(GatewayScope {
+                    workspace: "sales".into(),
+                    roles: vec!["West".into(), "Nord, Est".into(), "North".into()],
+                    user: "other".into(),
+                    custom_data: Some("t7".into()),
+                }),
+            );
+            // in no access group: a pod that ignores the scope has no grant for it
+            assert!(!req.contains(ACCESS_GROUP_PREFIX), "{req}");
+            // an editor has no scope, a reader without roles says so
+            let (s, _) = send(&e.gw, "POST", "/w/sales/mcp", Some(AGENT), &extra, "{}");
+            assert_eq!(s, 200);
+            let req = last();
+            assert!(values(&req, SCOPE_HEADER).is_empty(), "{req}");
+            assert_eq!(values(&req, GROUPS_HEADER), [EDITOR_GROUP]);
+            let (s, _) = send(&e.gw, "POST", "/w/sales/mcp", Some(VIEWER), &extra, "{}");
+            assert_eq!(s, 200);
+            let req = last();
+            assert_eq!(values(&req, GROUPS_HEADER), [READER_GROUP]);
+            let scope = GatewayScope::decode(values(&req, SCOPE_HEADER)[0]).unwrap();
+            assert!(scope.roles.is_empty() && scope.workspace == "sales");
+        }
+    }
+
+    /// A rollout: the pod answers from the old version, then the new one, then the old one again.
+    #[test]
+    fn a_pod_that_does_not_apply_roles_gets_no_reader_held_by_them() {
+        let e = roles_env(vec![
+            reader("token:other", json!(["West"]), None),
+            json!({"subject": "token:viewer", "workspaces": "*", "access": "reader"}),
+        ]);
+        let seen = || e.pod.seen.lock().unwrap().len();
+        for applies in [false, true, false] {
+            e.pod.scope.store(applies, Ordering::SeqCst);
+            for path in ["/w/sales/mcp", "/w/sales/view/api/state?v=x", "/w/sales/files/"] {
+                let before = seen();
+                let (s, b) = send(&e.gw, "GET", path, Some(OTHER), "", "");
+                if applies {
+                    assert_eq!((s, seen()), (200, before + 1), "{path}: {b}");
+                } else {
+                    assert_eq!((s, seen()), (503, before), "{path}: {b}");
+                    assert!(b.contains("model roles") && !b.contains("West"), "{b}");
+                }
+            }
+            // everyone else is served by either version
+            for token in [AGENT, VIEWER] {
+                assert_eq!(send(&e.gw, "GET", "/w/sales/mcp", Some(token), "", "").0, 200);
+            }
+        }
+    }
+
+    #[test]
+    fn roles_that_cannot_be_told_whole_are_a_refusal_that_wakes_nothing() {
+        let long: Vec<String> = (0..60).map(|i| format!("{i}{}", "r".repeat(200))).collect();
+        let e = roles_env(vec![
+            reader("token:other", json!(["Tenant"]), Some("t1")),
+            reader("token:other", json!(["Tenant"]), Some("t2")),
+            reader("token:viewer", json!(long), None),
+        ]);
+        for (token, why) in [(OTHER, "different custom data"), (VIEWER, "cannot be passed on")] {
+            let (s, b) = send(&e.gw, "GET", "/w/sales/view/", Some(token), "", "");
+            assert_eq!(s, 403, "{b}");
+            assert!(b.contains(why) && !b.contains("t1") && !b.contains("rrr"), "{b}");
+        }
+        assert!(e.pod.seen.lock().unwrap().is_empty());
+        assert!(!e.ctl.workspace("sales").unwrap().awake);
     }
 
     #[test]

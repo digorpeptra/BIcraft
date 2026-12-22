@@ -2393,6 +2393,7 @@ fn run_job(i: JobIn) -> Option<JobOut> {
         rows_per_visual: 0,
         top_rows: false,
         offset: 0,
+        reduce: false,
         table_rows: usize::MAX,
         fallback_rows: usize::MAX,
         budget: std::time::Duration::from_secs(3600),
@@ -2587,12 +2588,17 @@ impl Engine<'_, '_> {
 
 /// What of the model the aggregations depend on, for those kept between sessions: the tables
 /// (names, partitions), their columns (names, types, expressions, sources) and the
-/// relationships (columns, activity, direction, cardinalities). Measures, formats and names of
-/// objects that hold no data change nothing: aggregations are data. Each kept column is also
-/// checked against the dictionary it was built with when it is read back.
-fn structure_hash(m: &bicraft_model::SemanticModel) -> u64 {
+/// relationships (columns, activity, direction, cardinalities), and the language that orders the
+/// texts (the lowest and highest of a column are kept). Measures, formats and names of objects
+/// that hold no data change nothing: aggregations are data. Each kept column is also checked
+/// against the dictionary it was built with when it is read back.
+pub(in crate::preview) fn structure_hash(m: &bicraft_model::SemanticModel) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    let culture = m.culture.as_deref();
+    if !bicraft_locale::collation::TextOrder::for_culture(culture).is_default() {
+        culture.hash(&mut h);
+    }
     for t in &m.tables {
         t.name.hash(&mut h);
         for p in &t.partitions {

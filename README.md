@@ -107,6 +107,10 @@ BIcraft is pre-1.0 and under active development (see the [roadmap](ROADMAP.md)).
   Icons, `icon.add`), inserted as standard image visuals in a theme or hex colour; 13 ready
   report templates in English and French, with synthetic data dated to the last complete month
   (File › New, `template.new`, [docs/templates.md](docs/templates.md)).
+- **An interface in seven languages**: English, French, German, Spanish, Brazilian Portuguese,
+  Japanese and Simplified Chinese. All but the English are automatic translations that no native
+  speaker has reviewed yet; reviewers are welcome, and credited if they wish. Each language is one
+  file, edited on GitHub without building anything ([docs/translating.md](docs/translating.md)).
 - **Validate DAX**: measures, calculated columns and tables, row filters and DAX queries
   (`DEFINE` / `EVALUATE`), with a typed catalog of 472 functions, type and context checks and
   circular-reference detection. Its verdicts are calibrated against the Analysis Services engine.
@@ -230,6 +234,9 @@ validated edits, each one undo step:
   16.7 M rows has not been opened in Desktop, sources other than CSV are loaded whole in memory,
   and the 100 M-row bench file BIcraft builds itself was measured once, not checked against
   reference results (G31, G50).
+- **Translations to review.** Six of the seven interface languages wait for a native speaker
+  (G257). Japanese and Chinese need a font of the computer, or of the server for the browser app
+  (G258), and Hebrew and Arabic text is drawn but not in right-to-left order yet (G254, G256).
 - **Unsigned binaries.** The release archives are not code-signed (Windows SmartScreen may warn on
   first run; the macOS programs are not notarized, see [Downloads](#downloads)), and the Linux
   desktop app has not been run in a full desktop session.
@@ -268,6 +275,7 @@ bicraft-cli test out/Sales.pbip --format junit --output bicraft-junit.xml   # CI
 bicraft-cli convert Sales.pbix out/Sales.pbip --format pbip-tmdl
 bicraft-cli diff Sales.pbix out/Sales.pbip            # semantic diff across formats (docs/diff.md)
 bicraft-cli diff --git main HEAD out/Sales.pbip --markdown   # a project between git revisions, for a PR
+bicraft-cli merge base.tmdl ours.tmdl theirs.tmdl -o merged.tmdl   # 3-way merge by object (also a git merge driver)
 bicraft-cli dax-query Sales.pbix "EVALUATE SUMMARIZECOLUMNS(Sales[Region], \"Total\", [Total Amount])"
 bicraft-cli view out/Sales.pbip --open                 # live viewer in the browser
 bicraft out/Sales.pbip                             # native desktop app, no browser (docs/desktop.md)
@@ -402,10 +410,10 @@ ranked; [CHANGELOG.md](CHANGELOG.md) has the changes by release and
 
 ## Downloads
 
-The current release is **v0.11.1** (2026-12-22), fixes of v0.11.0 (2026-12-21), with matrices, charts, cards and slicers that
-scroll through all their content and exported pages that show them as on screen (#35), a
-language server for a project's DAX, M and TMDL files, model and report checks in a live
-Problems pane, user-defined aggregation tables and more DuckDB types (#30) (v0.1.0 came out on 2026-11-28,
+The current release is **v0.12.0** (2026-12-23), with the interface in German, Spanish,
+Brazilian Portuguese, Japanese and Simplified Chinese, a faster engine and Power Query, a
+three-way merge of project files, several visuals formatted at once, and exports and an owner's
+screen for embedded reports (v0.1.0 came out on 2026-11-28,
 v0.2.0 and v0.3.0, the first with macOS archives, on 2026-12-02, v0.4.0, with the report
 templates, on 2026-12-04, v0.5.0, with faster loads and a portable mode, on 2026-12-09, v0.6.0,
 with server access levels and an IBM Db2 connector, on 2026-12-12, v0.7.0, with fourteen more
@@ -414,7 +422,9 @@ connectors and SQLite database files, on 2026-12-15, v0.9.0, with 32 more connec
 database files, embedding, a viewer for the server's readers and a Linux AppImage, on
 2026-12-16, v0.10.0, with tables that scroll through all their rows, right-click menus where
 Power BI Desktop has one, ten more connectors and SQL over local SQLite and DuckDB files, on
-2026-12-18). Its archives are
+2026-12-18, v0.11.0, with matrices, charts, cards and slicers that scroll through all their
+content, a language server and a Problems pane, on 2026-12-21, and its fixes, v0.11.1, on
+2026-12-22). Its archives are
 on the [releases page](https://github.com/digorpeptra/BIcraft/releases), with `SHA256SUMS`, one
 checksum per archive, and, since v0.6.0, a CycloneDX bill of materials of both programs
 (`bicraft-<version>.cdx.json`). Each archive holds both programs: `bicraft`, the desktop app, and
@@ -422,10 +432,10 @@ checksum per archive, and, since v0.6.0, a CycloneDX bill of materials of both p
 
 | Platform | Archive | Holds |
 |---|---|---|
-| Windows x64 (Windows 10 or later) | `bicraft-0.11.1-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
-| Linux x64 (glibc) | `bicraft-0.11.1-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
-| Linux x64 (glibc), no install | `bicraft-0.11.1-x86_64.AppImage` | the Linux archive's two programs, menu entry and icons in one file that runs as it is (see below) |
-| macOS, Apple silicon or Intel | `bicraft-0.11.1-macos-arm64.tar.gz`, `bicraft-0.11.1-macos-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| Windows x64 (Windows 10 or later) | `bicraft-0.12.0-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
+| Linux x64 (glibc) | `bicraft-0.12.0-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| Linux x64 (glibc), no install | `bicraft-0.12.0-x86_64.AppImage` | the Linux archive's two programs, menu entry and icons in one file that runs as it is (see below) |
+| macOS, Apple silicon or Intel | `bicraft-0.12.0-macos-arm64.tar.gz`, `bicraft-0.12.0-macos-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
 
 Both run from the extracted folder. `install.ps1` copies the two programs to
 `%LOCALAPPDATA%\bicraft\bin`; `install.sh` copies `bin/` and `share/` under `~/.local` (or a
@@ -451,9 +461,9 @@ render of a project, `bicraft FILE --render`), but not yet run in a full Linux d
 archive, is the same two programs and desktop files in one file that runs without installing:
 
 ```sh
-chmod +x bicraft-0.11.1-x86_64.AppImage
-./bicraft-0.11.1-x86_64.AppImage Sales.pbix        # the desktop app
-./bicraft-0.11.1-x86_64.AppImage cli --version     # the CLI: `cli` first, or a link named bicraft-cli
+chmod +x bicraft-0.12.0-x86_64.AppImage
+./bicraft-0.12.0-x86_64.AppImage Sales.pbix        # the desktop app
+./bicraft-0.12.0-x86_64.AppImage cli --version     # the CLI: `cli` first, or a link named bicraft-cli
 ```
 
 It mounts itself with FUSE (`fusermount3` or `fusermount`, from the `fuse3` or `fuse` package).

@@ -189,7 +189,7 @@ Desktop's save and never drawn.
 Sources: (1) the published report theme schema (
 `visualStyles.<type>.*.<object>.items.properties.$id`):
 the objects whose theme entries take a state `$id`, and the state names; (2) render captures
-(`tools/render-oracle/capture.ps1`) of our own reports setting one striking property per object
+(`oracles/render-oracle/capture.ps1`) of our own reports setting one striking property per object
 (a colour, a margin) in four forms: without selector, in the `default` state, `show` without
 selector plus the rest in `default`, and both entries (Desktop's own form: its files repeat the
 default state's properties in the entry without selector).

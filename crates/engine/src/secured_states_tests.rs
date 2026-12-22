@@ -50,6 +50,7 @@ fn total(s: &mut Session, role: &str, user: &str) -> (i64, i64) {
     let _scope = served_roles(Some(ServedRoles {
         roles: vec![role.to_string()],
         user: user.to_string(),
+        custom_data: None,
     }));
     let r = run(
         s,
@@ -103,6 +104,54 @@ fn readers_with_two_roles_taking_turns_keep_their_states() {
     assert_eq!(states, 2);
     assert_eq!(evictions, 0);
     assert!(bytes > 0, "the filtered copies are counted");
+}
+
+/// `CUSTOMDATA()` under a server's roles: in a role's filter and in a measure, blank when the
+/// server gives no text, and two texts never share a state, a kept result or a row, however the
+/// readers take turns.
+#[test]
+fn custom_data_filters_and_never_shares_results() {
+    let mut s = shop();
+    let (east, west) = expected(&mut s);
+    run(&mut s, "role.add", json!({"name": "Tenant"}));
+    run(
+        &mut s,
+        "role.set_filter",
+        json!({"role": "Tenant", "table": "Sales", "filter_expression": "Sales[Region] = CUSTOMDATA()"}),
+    );
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Tenant", "expression": "IF(ISBLANK(CUSTOMDATA()), \"none\", CUSTOMDATA())"}),
+    );
+    // the same roles and user each time: only the text differs
+    let ask = |s: &mut Session, data: Option<&str>| {
+        let _scope = served_roles(Some(ServedRoles {
+            roles: vec!["Tenant".into()],
+            user: "portal".into(),
+            custom_data: data.map(str::to_string),
+        }));
+        let r = run(
+            s,
+            "dax.evaluate",
+            json!({"query": "EVALUATE ROW(\"a\", SUM(Sales[Amount]), \"t\", [Tenant])"}),
+        );
+        let row = r.pointer("/results/0/rows/0").cloned().unwrap_or(Value::Null);
+        (row["[a]"].as_i64(), row["[t]"].as_str().map(str::to_string))
+    };
+    for _ in 0..2 {
+        assert_eq!(ask(&mut s, Some("East")), (Some(east.0), Some("East".into())));
+        assert_eq!(ask(&mut s, Some("West")), (Some(west.0), Some("West".into())));
+        assert_eq!(ask(&mut s, None), (None, Some("none".into())));
+        assert_eq!(ask(&mut s, Some("Nowhere")), (None, Some("Nowhere".into())));
+    }
+    // outside a server's roles there is no text
+    let r = run(
+        &mut s,
+        "dax.evaluate",
+        json!({"query": "EVALUATE ROW(\"t\", [Tenant])"}),
+    );
+    assert_eq!(r["results"][0]["rows"][0]["[t]"], "none", "{r}");
 }
 
 #[test]

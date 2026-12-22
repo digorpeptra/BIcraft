@@ -2158,34 +2158,22 @@ fn visuals_over_a_dimension_of_the_same_source_send_one_joined_query() {
     );
 }
 
+/// A relationship filtering both ways is joined at the source, filtered on the dimension or not,
+/// with the values the rows give ([`compare_paths`]).
 #[test]
-fn a_dimension_that_cannot_be_joined_leaves_the_visual_on_the_rows() {
-    let dir = TempDir::new("engine-dq-agg-nojoin");
+fn a_dimension_related_both_ways_is_joined_with_the_rows_values() {
+    let dir = TempDir::new("engine-dq-agg-both");
     let server = FakeServer::start(join_account());
     let (mut s, names) = join_session(&dir, &server);
-    // a relationship filtering both ways: the visual without a filter is joined, with the rows'
-    // values; the visuals filtered on Customers[REGION] read the rows and send no join
     run(
         &mut s,
         "relationship.set",
         json!({"from": "Orders[CUST]", "to": "Customers[CID]", "cross_filter": "both"}),
     );
-    let got = compare_paths(&mut s, "snowflake", &names[..1]);
-    assert_eq!(path(&got[0]), "aggregate", "{}", got[0]);
-    let joins = || {
-        server
-            .statements()
-            .iter()
-            .filter(|q| q.contains(" JOIN "))
-            .count()
-    };
-    let before = joins();
-    for v in &names[1..] {
-        let d = data(&s, v);
+    for d in compare_paths(&mut s, "snowflake", &names) {
         assert_eq!(d["status"], "ok", "{d}");
-        assert_eq!(path(&d), "rows", "{d}");
+        assert_eq!(path(&d), "aggregate", "{d}");
     }
-    assert_eq!(joins(), before, "{:?}", server.statements());
 }
 
 mod sqlserver_text {

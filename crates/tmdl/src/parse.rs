@@ -101,17 +101,19 @@ impl Document {
     }
 }
 
-enum Rhs<'a> {
+pub(crate) enum Rhs<'a> {
     None,
     Colon(&'a str),
     Equals(&'a str),
 }
 
-struct Header<'a> {
-    is_ref: bool,
-    keyword: &'a str,
+pub(crate) struct Header<'a> {
+    pub(crate) is_ref: bool,
+    pub(crate) keyword: &'a str,
     name: Option<String>,
-    rhs: Rhs<'a>,
+    /// The name as the line writes it, its quotes included.
+    pub(crate) raw_name: Option<&'a str>,
+    pub(crate) rhs: Rhs<'a>,
 }
 
 /// Keywords of nameless *objects* whose default property is written after `=`
@@ -136,7 +138,7 @@ pub(crate) fn is_nameless_object(kind: &str) -> bool {
 }
 
 /// The indentation level of a multi-line expression's lines, given its entry's level.
-fn expression_base(level: usize, named: bool, kind: &str) -> usize {
+pub(crate) fn expression_base(level: usize, named: bool, kind: &str) -> usize {
     if named || is_nameless_object(kind) {
         level.saturating_add(2)
     } else {
@@ -250,7 +252,7 @@ pub fn parse(file: &str, text: &str) -> Result<Document, Error> {
 }
 
 /// Splits an entry line into `[ref] kind [name] [= value | : value]`.
-fn header(content: &str) -> Result<Header<'_>, String> {
+pub(crate) fn header(content: &str) -> Result<Header<'_>, String> {
     let (word, mut rest) = identifier(content)?;
     let mut is_ref = false;
     let mut keyword = word;
@@ -270,6 +272,7 @@ fn header(content: &str) -> Result<Header<'_>, String> {
             is_ref,
             keyword,
             name: None,
+            raw_name: None,
             rhs,
         })
     };
@@ -291,6 +294,7 @@ fn header(content: &str) -> Result<Header<'_>, String> {
         return Err(format!("unexpected `{trimmed}` after `{keyword}`"));
     }
     let (name, after) = object_name(trimmed)?;
+    let raw_name = trimmed.get(..trimmed.len().saturating_sub(after.len()));
     let after = after.trim_start();
     let rhs = if after.is_empty() {
         Rhs::None
@@ -305,6 +309,7 @@ fn header(content: &str) -> Result<Header<'_>, String> {
         is_ref,
         keyword,
         name: Some(name),
+        raw_name,
         rhs,
     })
 }
@@ -320,7 +325,7 @@ pub(crate) fn is_keyword(s: &str) -> bool {
     !s.is_empty() && s.chars().all(keyword_char)
 }
 
-fn identifier(s: &str) -> Result<(&str, &str), String> {
+pub(crate) fn identifier(s: &str) -> Result<(&str, &str), String> {
     let end = s
         .char_indices()
         .find(|&(_, c)| !keyword_char(c))
@@ -381,7 +386,7 @@ fn text_value(v: &str) -> (String, bool) {
 /// the expression while they are blank or indented at least `base` levels; that many levels are
 /// stripped. With `lenient`, a first line indented less than `base` (but deeper than the entry's
 /// `level`) lowers the base: nothing else can follow a nameless object's `=` at that depth.
-fn indented(
+pub(crate) fn indented(
     lines: &[&str],
     start: usize,
     (level, base, lenient): (usize, usize, bool),
@@ -423,7 +428,7 @@ fn indented(
 /// Collects a ``` fenced expression whose body starts at line index `start`. The closing
 /// delimiter (a line that is exactly ``` apart from indentation) sets the left margin removed
 /// from each line. Returns `None` when unterminated.
-fn fenced(lines: &[&str], start: usize) -> Option<(String, usize)> {
+pub(crate) fn fenced(lines: &[&str], start: usize) -> Option<(String, usize)> {
     let mut j = start;
     loop {
         let line = lines.get(j)?;
@@ -453,7 +458,7 @@ fn strip_whitespace(line: &str, n: usize) -> &str {
 }
 
 /// Indentation level: each tab is one level, each `unit` spaces are one level.
-fn indent_level(line: &str, unit: usize) -> usize {
+pub(crate) fn indent_level(line: &str, unit: usize) -> usize {
     let mut tabs = 0usize;
     let mut spaces = 0usize;
     for b in line.bytes() {
@@ -498,7 +503,7 @@ fn strip_levels(line: &str, levels: usize, unit: usize) -> &str {
 /// indented only with spaces. Fenced bodies (verbatim) and the bodies of multi-line expressions
 /// (indented relative to their entry, two levels for objects) are not entries; when the entries
 /// give no hint, the expression bodies do: (body indentation - entry indentation) / levels.
-fn space_unit(lines: &[&str]) -> usize {
+pub(crate) fn space_unit(lines: &[&str]) -> usize {
     fn smaller(a: Option<usize>, b: usize) -> Option<usize> {
         Some(a.map_or(b, |a| a.min(b)))
     }

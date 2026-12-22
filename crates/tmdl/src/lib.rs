@@ -20,7 +20,9 @@
 )]
 
 mod folder;
+mod format;
 mod map;
+mod merge;
 mod par;
 mod parse;
 mod schema;
@@ -31,10 +33,13 @@ use std::path::{Path, PathBuf};
 
 use bicraft_model::SemanticModel;
 
+pub use format::format_document;
+pub use merge::{Conflict as MergeConflict, MARKER_OURS, MARKER_SPLIT, MARKER_THEIRS, Merged, merge};
 pub use parse::{Document, Node, ValueKind, parse};
 pub use script::{
     CREATE_OR_REPLACE, Script, ScriptEntry, ScriptMember, Scripted, format_script, read_script, script,
 };
+pub use write::quote_name;
 
 /// Largest single `.tmdl` file read. Input is hostile.
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
