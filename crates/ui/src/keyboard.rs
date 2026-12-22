@@ -182,7 +182,7 @@ fn section_name(app: &App, i: usize) -> &'static str {
 /// Says through the live region (the status bar) that the focus moved into section `i`.
 fn announce_section(app: &mut App, i: usize) {
     let name = section_name(app, i);
-    app.status = app.lang.t("Focus: {}", "Focus : {}").replace("{}", name);
+    app.status = crate::tr!(app.lang, "Focus: {name}", "Focus : {name}", name);
 }
 
 /// Where Shift+F10 opens a menu in this frame, and where the menu it opened stays: kept in the
@@ -448,6 +448,14 @@ pub fn finish(app: &mut App, ctx: &Context) {
     }
     ring(app, ctx);
     app.keyboard.last_focus = ctx.memory(|m| m.focused());
+}
+
+/// Whether a text box had the focus at the end of the previous frame (egui drops it on Escape
+/// before this frame's widgets run, so a key handler cannot ask the focus of this frame).
+pub fn text_had_focus(app: &App, ctx: &Context) -> bool {
+    app.keyboard
+        .last_focus
+        .is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some())
 }
 
 /// The rectangle and layer of widget `id` drawn in this frame.

@@ -8,11 +8,14 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use bicraft_render::face_server;
+use bicraft_render::fallback::Ask;
 use bicraft_ui::App;
 use bicraft_ui::control::{Job, Ticket};
+use bicraft_ui::outline::{Follower, Outline};
 use bicraft_ui::remote::{Failure, asset_ids};
 use bicraft_ui::shell::{Caps, PrefsStore, Shell, SignOutSlot};
-use bicraft_ui::source::{Assets, Driver, Link, Loaded, Origin, Request, Running, Server, Update};
+use bicraft_ui::source::{Assets, Driver, EmbedCall, Link, Loaded, Origin, Request, Running, Server, Update};
 use serde_json::Value;
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::JsValue;
@@ -132,7 +135,7 @@ pub fn start() {
                     if let Some(c) = &control {
                         *c.ctx.borrow_mut() = Some(cc.egui_ctx.clone());
                     }
-                    Ok(Box::new(Runner(app, control)))
+                    Ok(Box::new(Runner(app, control, Follower::default())))
                 }),
             )
             .await;
@@ -147,7 +150,7 @@ pub fn start() {
     });
 }
 
-struct Runner(App, Option<Rc<Relay>>);
+struct Runner(App, Option<Rc<Relay>>, Follower);
 
 impl eframe::App for Runner {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -158,7 +161,66 @@ impl eframe::App for Runner {
     }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.0.ui(ui);
+        if let Some(o) = self.2.changed(&self.0) {
+            write_words(&o);
+        }
     }
+}
+
+/// Writes the report in words in the page's visually hidden copy (`webui/app.html`), which screen
+/// readers read in place of the canvas (docs/webui.md, "Screen readers"). Every word of the report
+/// goes in as text, never as HTML.
+fn write_words(o: &Outline) -> Option<()> {
+    let doc = web_sys::window()?.document()?;
+    let add = |to: &web_sys::Element, tag: &str, text: &str| -> Option<web_sys::Element> {
+        let e = doc.create_element(tag).ok()?;
+        e.set_text_content(Some(text));
+        to.append_child(&e).ok()?;
+        Some(e)
+    };
+    let _ = doc
+        .get_element_by_id(protocol::WORDS_ID)?
+        .set_attribute("lang", o.lang);
+    // eframe's hidden input, which holds the page's keyboard focus, has no name of its own
+    if let Some(input) = doc
+        .query_selector(&format!("#{CANVAS_ID} ~ input"))
+        .ok()
+        .flatten()
+    {
+        let _ = input.set_attribute("aria-label", &o.title);
+    }
+    let status = doc.get_element_by_id(protocol::WORDS_STATUS_ID)?;
+    // the same words are not announced again
+    if status.text_content().unwrap_or_default() != o.message {
+        status.set_text_content(Some(&o.message));
+    }
+    let report = doc.get_element_by_id(protocol::WORDS_REPORT_ID)?;
+    report.set_text_content(None);
+    if o.title.is_empty() {
+        return None;
+    }
+    add(&report, "h1", &o.title)?;
+    for v in &o.visuals {
+        add(&report, "h2", &v.label)?;
+        for text in [&v.alt, &v.text].into_iter().flatten() {
+            add(&report, "p", text)?;
+        }
+        let Some(t) = &v.values else { continue };
+        let table = add(&report, "table", "")?;
+        add(&table, "caption", v.cut.as_deref().unwrap_or(&v.label))?;
+        let head = add(&add(&table, "thead", "")?, "tr", "")?;
+        for c in &t.columns {
+            add(&head, "th", c)?.set_attribute("scope", "col").ok()?;
+        }
+        let body = add(&table, "tbody", "")?;
+        for r in &t.rows {
+            let row = add(&body, "tr", "")?;
+            for c in r {
+                add(&row, "td", c)?;
+            }
+        }
+    }
+    Some(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -301,9 +363,17 @@ struct State {
     events: Option<web_sys::EventSource>,
     /// The embed page's event stream, read with `fetch` (cancelled with it).
     abort: Option<web_sys::AbortController>,
+    /// The commands being asked that the window may stop ([`CallFlags`](bicraft_ui::source::CallFlags)),
+    /// by tag: aborting one closes its request, and the server stops it.
+    running: Vec<(u64, web_sys::AbortController)>,
     /// The event stream's listeners, kept alive with it.
     listeners: Vec<Closure<dyn FnMut(web_sys::Event)>>,
     failures: u32,
+    /// The caller is a server's reader.
+    reader: bool,
+    /// The caller's access ended ([`Browser::end`]): nothing is asked of the server any more,
+    /// until an embedding page hands the frame a new token ([`Browser::resume`]).
+    ended: bool,
 }
 
 struct BrowserDriver(Rc<Browser>);
@@ -318,8 +388,16 @@ impl Driver for BrowserDriver {
             }
             Request::Export { tag, action } => spawn_local(async move { b.export(tag, action).await }),
             Request::ListFiles => spawn_local(async move { b.files().await }),
+            Request::EmbedTokens { tag, call } => spawn_local(async move { b.embed(tag, call).await }),
             Request::Reload | Request::Changed => b.changed(None),
             Request::Stop => b.stop(),
+        }
+    }
+
+    fn cancel(&self, tag: u64) {
+        let st = self.0.st.borrow();
+        if let Some((_, a)) = st.running.iter().find(|(t, _)| *t == tag) {
+            a.abort();
         }
     }
 }
@@ -408,6 +486,11 @@ fn shell() -> Shell {
             s.sign_out = Some(Box::new(sign_out));
         }
     }
+    // characters the bundled faces lack: fonts the server makes from its own
+    s.find_faces = Some(bicraft_ui::shell::FindFaces {
+        find: Box::new(find_faces),
+        on_server: true,
+    });
     // Import a visual from a file: the browser's file input, the file read in the page
     s.upload = Some(Box::new(upload));
     s.now = Some(Box::new(|| {
@@ -529,12 +612,25 @@ async fn fetch_with(
     body: Option<&str>,
     limit: u64,
 ) -> Result<(u16, Vec<u8>), Failure> {
+    fetch_until(url, method, headers, body, limit, None).await
+}
+
+/// [`fetch_with`], given up (its connection closed) when `signal` is aborted.
+async fn fetch_until(
+    url: &str,
+    method: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+    limit: u64,
+    signal: Option<&web_sys::AbortSignal>,
+) -> Result<(u16, Vec<u8>), Failure> {
     let net = |e: JsValue| Failure::Network(e.as_string().unwrap_or_else(|| format!("{e:?}")));
     let window = web_sys::window().ok_or_else(|| Failure::Network("no window".into()))?;
     let init = web_sys::RequestInit::new();
     init.set_cache(web_sys::RequestCache::NoStore);
     init.set_credentials(web_sys::RequestCredentials::SameOrigin);
     init.set_method(method);
+    init.set_signal(signal);
     if let Some(b) = body {
         init.set_body(&JsValue::from_str(b));
     }
@@ -588,6 +684,9 @@ fn start_source(origin: Origin, link: Link) -> Box<dyn Driver> {
         st: RefCell::new(State::default()),
     });
     b.link.send(Update::Status(format!("{}…", b.host)));
+    if embedded() {
+        FRAME.with(|f| *f.borrow_mut() = Rc::downgrade(&b));
+    }
     match file {
         Some(file) => {
             let d = Rc::clone(&b);
@@ -646,6 +745,7 @@ impl Browser {
     /// is read. A refusal (the server's caps, its memory, a busy workspace) closes the tab with
     /// the message in the tab strip.
     async fn open_doc(self: Rc<Self>, file: String) {
+        let asked_with = EMBED.with(|e| e.borrow().clone());
         // the page's own view names the page that holds this document view (the control channel)
         let url = protocol::session_url(&self.root, Config::from_meta(meta).view.as_deref());
         let answer = if file.is_empty() {
@@ -685,11 +785,23 @@ impl Browser {
             Ok(d) => {
                 HELD.with(|h| h.borrow_mut().hold(&self.root, &d.cfg));
                 *self.cfg.borrow_mut() = d.cfg;
+                self.st.borrow_mut().reader = d.access == "reader";
                 self.link.send(Update::Connected { access: d.access });
                 self.changed(None);
                 Browser::connect(&self);
             }
             Err(protocol::Refusal::Limit(why)) => self.link.send(Update::Refused(why)),
+            Err(protocol::Refusal::Unauthorized) if embedded() => {
+                self.end();
+                // renewed while this was asked
+                if EMBED.with(|e| *e.borrow() != asked_with) {
+                    spawn_local(self.resume());
+                }
+            }
+            Err(protocol::Refusal::Unauthorized) => {
+                let why = protocol::wording(&Failure::Unauthorized);
+                self.link.send(Update::Error(format!("{}: {why}", self.host)));
+            }
             Err(protocol::Refusal::Error(why)) => {
                 self.link.send(Update::Error(format!("{}: {why}", self.host)));
             }
@@ -701,7 +813,7 @@ impl Browser {
     fn changed(self: &Rc<Self>, inline: Option<Value>) {
         let start = {
             let mut st = self.st.borrow_mut();
-            if st.stopped {
+            if st.stopped || st.ended {
                 return;
             }
             if inline.is_some() {
@@ -715,8 +827,58 @@ impl Browser {
         }
     }
 
+    /// The caller's access has ended: the streams close, no request follows, what was read is
+    /// dropped and the window says so.
+    fn end(&self) {
+        {
+            let mut st = self.st.borrow_mut();
+            st.ended = true;
+            st.connected = false;
+            st.inline = None;
+            st.assets = Arc::default();
+            if let Some(es) = st.events.take() {
+                es.close();
+            }
+            if let Some(a) = st.abort.take() {
+                a.abort();
+            }
+        }
+        self.link.send(Update::Ended);
+    }
+
+    /// A renewed embed token after the access ended: the frame's view again when the server
+    /// still has it (its page, slicers and selections), else a new one (a revocation closed it).
+    async fn resume(self: Rc<Self>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.ended || st.stopped {
+                return;
+            }
+            st.ended = false;
+            st.failures = 0;
+            st.refetch = Refetch::default();
+        }
+        let kept = if self.cfg.borrow().view.is_some() {
+            let route = Route::State;
+            match fetch(&self.url(&route), None, protocol::limit(&route)).await {
+                Ok((status, body)) => !matches!(protocol::read_state(status, &body), Err(Failure::ViewGone)),
+                Err(_) => true,
+            }
+        } else {
+            false
+        };
+        if kept {
+            self.changed(None);
+            Browser::connect(&self);
+        } else {
+            *self.cfg.borrow_mut() = Config::default();
+            self.open_doc(String::new()).await;
+        }
+    }
+
     async fn refresh_loop(self: Rc<Self>) {
         loop {
+            let token = EMBED.with(|e| e.borrow().clone());
             let inline = self.st.borrow_mut().inline.take();
             let r = match inline {
                 Some(snap) => Ok(snap),
@@ -730,6 +892,12 @@ impl Browser {
             };
             match r {
                 Ok(snap) => self.publish(snap).await,
+                // refused with a token the embedding page renewed meanwhile: asked again
+                Err(Failure::Unauthorized) if EMBED.with(|e| *e.borrow() != token) => continue,
+                Err(e) if protocol::access_ended(&e, embedded() || self.st.borrow().reader) => {
+                    self.end();
+                    return;
+                }
                 Err(e) => {
                     self.st.borrow_mut().connected = false;
                     self.link
@@ -771,6 +939,7 @@ impl Browser {
             (st.seq, first)
         };
         if first && let Some(access) = protocol::role(&snap) {
+            self.st.borrow_mut().reader = access == "reader";
             self.link.send(Update::Connected { access });
         }
         if first && let Some(views_per_user) = protocol::views_per_user(&snap) {
@@ -794,11 +963,13 @@ impl Browser {
         };
         let route = Route::Interact;
         let body = action.to_string();
-        let r = match fetch(&self.url(&route), Some((&token, &body)), protocol::limit(&route)).await {
-            Ok((status, bytes)) => protocol::read_interaction(status, &bytes),
-            Err(e) => Err(protocol::wording(&e)),
-        };
-        if r.is_ok() {
+        let (r, refused) =
+            match fetch(&self.url(&route), Some((&token, &body)), protocol::limit(&route)).await {
+                Ok((status, bytes)) => (protocol::read_interaction(status, &bytes), status == 401),
+                Err(e) => (Err(protocol::wording(&e)), false),
+            };
+        // refused credentials too: the snapshot asked again says whether the access ended
+        if r.is_ok() || refused {
             self.changed(None);
         }
         self.link.send(Update::Interacted(r));
@@ -901,23 +1072,70 @@ impl Browser {
                 if self.doc {
                     headers.push((TOKEN_HEADER, &token));
                 }
-                match fetch_with(
-                    &url,
-                    "POST",
-                    &headers,
-                    Some(&body),
-                    bicraft_ui::remote::MAX_ANSWER_BYTES,
-                )
-                .await
-                {
-                    Ok((status, bytes)) => bicraft_ui::remote::command_answer(status, &bytes),
-                    Err(e) => Err(protocol::wording(&e)),
+                // a command the window may stop: its flag raised before it is asked, nothing is
+                // asked; raised later, the request is aborted ([`Driver::cancel`])
+                let flag = self.link.calls.flag(tag);
+                let raised = || {
+                    flag.as_ref()
+                        .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+                };
+                let abort = flag.as_ref().and_then(|_| web_sys::AbortController::new().ok());
+                let signal = abort.as_ref().map(web_sys::AbortController::signal);
+                if let Some(a) = abort {
+                    self.st.borrow_mut().running.push((tag, a));
                 }
+                let answer = if raised() {
+                    Err(bicraft_ui::dax_query::CANCELLED.to_string())
+                } else {
+                    match fetch_until(
+                        &url,
+                        "POST",
+                        &headers,
+                        Some(&body),
+                        bicraft_ui::remote::MAX_ANSWER_BYTES,
+                        signal.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok((status, bytes)) => bicraft_ui::remote::command_answer(status, &bytes),
+                        Err(_) if raised() => Err(bicraft_ui::dax_query::CANCELLED.to_string()),
+                        Err(e) => Err(protocol::wording(&e)),
+                    }
+                };
+                self.st.borrow_mut().running.retain(|(t, _)| *t != tag);
+                self.link.calls.done(tag);
+                answer
             }
         };
         if result.is_ok() {
             self.changed(None);
         }
+        self.link.send(Update::Ran { tag, result });
+    }
+
+    /// An owner's embed tokens call (docs/embedding.md, "The owner's screen"), signed with this
+    /// view and its token.
+    async fn embed(self: Rc<Self>, tag: u64, call: EmbedCall) {
+        let (view, token) = {
+            let cfg = self.cfg.borrow();
+            (cfg.view.clone(), cfg.interact_token.clone())
+        };
+        let result = match (self.workspace(), view, token) {
+            (Some(_), Some(view), Some(token)) => {
+                let (route, body) = bicraft_ui::remote::embed_request(&call);
+                let url = format!("{}{route}?v={view}", self.root);
+                let limit = bicraft_ui::remote::MAX_EMBED_BYTES;
+                let answer = match &body {
+                    Some(body) => fetch(&url, Some((&token, body)), limit).await,
+                    None => fetch_with(&url, "GET", &[(TOKEN_HEADER, &token)], None, limit).await,
+                };
+                match answer {
+                    Ok((status, bytes)) => bicraft_ui::remote::embed_answer(status, &bytes),
+                    Err(e) => Err(protocol::wording(&e)),
+                }
+            }
+            _ => Err("this page has no server view".to_string()),
+        };
         self.link.send(Update::Ran { tag, result });
     }
 
@@ -940,8 +1158,18 @@ impl Browser {
 
     /// Opens the event stream; on an error it is closed and opened again after a back-off.
     fn connect(b: &Rc<Self>) {
-        if b.st.borrow().stopped {
-            return;
+        {
+            let mut st = b.st.borrow_mut();
+            if st.stopped || st.ended {
+                return;
+            }
+            // one stream at a time (a renewed token may connect before a retry's turn)
+            if let Some(es) = st.events.take() {
+                es.close();
+            }
+            if let Some(a) = st.abort.take() {
+                a.abort();
+            }
         }
         if embedded() {
             Browser::stream(b);
@@ -1114,6 +1342,8 @@ thread_local! {
     /// The embed page's token (`#token=` of its address, docs/embedding.md), sent as
     /// `Authorization: Bearer` on every request of the page; `None` on other pages.
     static EMBED: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The embed page's source, which a renewed token brings back ([`Browser::resume`]).
+    static FRAME: RefCell<std::rc::Weak<Browser>> = const { RefCell::new(std::rc::Weak::new()) };
 }
 
 /// Whether this page is an embed page with its token.
@@ -1153,6 +1383,9 @@ fn listen_for_renewals(window: &web_sys::Window) {
             Ok(None) => return,
             Ok(Some(token)) => {
                 EMBED.with(|x| *x.borrow_mut() = Some(token));
+                if let Some(b) = FRAME.with(|f| f.borrow().upgrade()) {
+                    spawn_local(b.resume());
+                }
                 serde_json::json!({"type": protocol::RENEW_RESULT, "accepted": true})
             }
             Err(why) => serde_json::json!({"type": protocol::RENEW_RESULT, "accepted": false, "reason": why}),
@@ -1280,6 +1513,26 @@ fn save_bytes(bytes: &[u8], name: &str) -> Option<()> {
     });
     let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(revoke.unchecked_ref(), 60_000);
     Some(())
+}
+
+/// Asks the server for the glyphs of the characters `ask` names (`GET …/api/font/…`) and hands them
+/// to `found`; nothing when it has none.
+fn find_faces(ask: Ask, found: bicraft_ui::shell::FacesFound) {
+    let pathname = web_sys::window()
+        .and_then(|w| w.location().pathname().ok())
+        .unwrap_or_default();
+    let chars = face_server::path(&ask);
+    let route = Route::Font(&chars);
+    let url = protocol::url(&protocol::api_root(&pathname), &route, &Config::from_meta(meta));
+    let limit = protocol::limit(&route);
+    spawn_local(async move {
+        // a server that cannot answer leaves the characters as boxes
+        let answer = match fetch(&url, None, limit).await {
+            Ok((200, body)) => face_server::decode(&body).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        found(answer);
+    });
 }
 
 /// Downloads workspace file `rel` (`GET /w/<ws>/files/<rel>`, which answers it as an

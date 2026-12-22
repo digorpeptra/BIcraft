@@ -18,12 +18,12 @@ bicraft-data = { workspace = true, features = ["tls"] }
 bicraft-env.workspace = true
 bicraft-locale.workspace = true
 # TLS without an async runtime and without OpenSSL, configured as crates/hana does: rustls with
-# ring and the bundled Mozilla roots. ring also gives the sign-in its SHA-1, SHA-512, PBKDF2 and
-# random keys. Licences: Apache-2.0/ISC/MIT (rustls), Apache-2.0 AND ISC (ring);
+# aws-lc-rs and the bundled Mozilla roots. aws-lc-rs also gives the sign-in its SHA-1, SHA-512, PBKDF2 and
+# random keys. Licences: Apache-2.0/ISC/MIT (rustls), ISC AND Apache-2.0 (aws-lc-rs);
 # THIRD_PARTY_NOTICES.md.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-ring = "0.17"
-# The AES block cipher of the O5LOGON sign-in (ring does not expose AES in CBC mode), and the MD5
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+aws-lc-rs.workspace = true
+# The AES block cipher of the O5LOGON sign-in (RustCrypto's, with unpadded CBC), and the MD5
 # of its 11g session key, already in the build (bicraft-postgres). Licences: MIT OR Apache-2.0;
 # THIRD_PARTY_NOTICES.md.
 aes = "0.8"

@@ -8,6 +8,9 @@ aggregation scanned its whole table in its own filter context, so a `SUMMARIZECO
 cells × rows; now one grouped scan answers every cell. Results are identical to the per-cell
 path (the reference), which stays in the code and runs whenever a request cannot be split exactly.
 
+What is still worth optimizing, ranked and measured in December 2026:
+[design-engine-review-2026-12.md](design-engine-review-2026-12.md).
+
 ## Design decisions
 
 - **Our own engine, not DuckDB or DataFusion at its core.** Both were considered and refused:
@@ -303,7 +306,14 @@ vectorize, so it brings ~10–20 % on the scans, mostly from unpacking.
   or folds the groups of its code sets (sums, counts, min / max, bitmap unions, histogram sums).
   Exactness: the filters are a conjunction, and through a many-to-one path a fact row is visible
   under `code ∈ S` exactly when its related row's code is in `S` (unmatched rows: the blank row,
-  code 0). Aggregations reproduce `aggregate` exactly: Currency and whole-number sums are exact
+  code 0). A filter on the **rows** of another table (`FILTER(ALL('Date'), …)`, a running total) is
+  a set of codes of that table's key too (`row_codes`): the column a relationship finds its rows
+  by, when it holds one value per row and no blank, at most 8,192 rows, the virtual blank row being
+  code 0. It is read so once a table has met more than 16 different row filters in the
+  evaluation, so the few filters a visual repeats in every cell keep the scans without the key's
+  groups, and only where folding a group per row of the small table reads fewer bytes than the
+  facts have rows (`fold_bytes`): a running distinct count of 2 M customers keeps one scan per
+  cell. Aggregations reproduce `aggregate` exactly: Currency and whole-number sums are exact
   integers (whole numbers only when every sum stays exact in a double); real-number sums and
   `MEDIAN` / `STDEV` / `VAR` use per-group histograms (the reference's own arithmetic) when they
   fit in 4 Mi slots, else real-number sums are compensated (within a few ulps of the reference,
@@ -400,18 +410,19 @@ cell by one grouped scan:
   `Produit[Produit]` and `RELATED(Produit[PrixCatalogue])` both read `Ventes[ProduitKey]`, so the
   key has 1,000 groups instead of 1,000 × 1,000. Every part's code is then a lookup from the
   foreign key's code: no hashing per row.
-- **Exact products** (`grouped_products`). `SUMX`, `AVERAGEX` and `COUNTX` of a product of columns
-  of the table and `RELATED` columns holding whole numbers or Currency, with at most one Currency
-  factor (Currency × Currency is a double). It applies when n × the product of the factors'
-  largest absolute values stays under 2^52 units, so every product and partial sum is exact.
-  One factor of the table is summed by the grouped sum kernel (cached as any grouped scan, see
-  "Caches between queries"); with no such factor, the rows are counted. The other factors are
-  read once per group, and each cell adds its groups' sums times their factors in `i128`. The
-  reference multiplies and adds the same integers exactly (doubles under 2^53, or Currency
-  units), so the values are the same: Currency stays Currency, AVERAGEX of Currency rounds half
-  away from zero, a blank factor (a blank value, or a missing related row) makes the product
-  blank and it is skipped, and a cell with no product is blank. Past the bound, the next path
-  runs. Overflows are then reported by the cells one by one, as the reference reports them.
+- **Sums of exact products** (`grouped_terms`, `preview_eval_linear.rs`). `SUMX`, `AVERAGEX` and
+  `COUNTX` of an expression made of `+`, `-`, `*` and parentheses over whole-number constants,
+  columns of the table and `RELATED` columns holding whole numbers or Currency: it is expanded to
+  terms, each a constant times columns, with at most one Currency factor (Currency × Currency is a
+  double). See "Sums of products" below for when the sum of the terms is the row-by-row result.
+  One factor of a term's columns of the table is summed by the grouped sum kernel (cached as any
+  grouped scan, see "Caches between queries"); with no such factor, the rows are counted. The
+  other factors are read once per group, and each cell adds its groups' sums times their factors
+  in `i128`. The reference multiplies and adds the same integers exactly (doubles under 2^53, or
+  Currency units), so the values are the same: Currency stays Currency, AVERAGEX of Currency
+  rounds half away from zero, a blank factor (a blank value, or a missing related row) makes the
+  product blank and it is skipped, and a cell with no product is blank. Past the bound, the next
+  path runs. Overflows are then reported by the cells one by one, as the reference reports them.
 - **Any other row expression** (`grouped_weighted`). One tally gives the rows and the first row
   of each (cell, body combination). The body is evaluated once per combination met. Each cell
   aggregates its combinations, weighted by their rows, in the order of their first rows,
@@ -460,6 +471,132 @@ overflow as the reference does (`grouped_iterators_overflow_as_the_reference`), 
 dimension data, `dax.clear_cache` and a relationship made inactive give fresh results
 (`grouped_iterators_follow_new_data_and_model_edits`). No new cache was added: the path reads the
 grouped scans and lookup tables the session already keeps.
+
+### Sums of products (`preview_eval_linear.rs`, 2026-12-22, G234)
+
+A margin, `SUMX(Sales, Sales[Amount] - Sales[Quantity] * RELATED(Product[Price]))`, was evaluated
+once per combination of the amounts, quantities and prices met, or once per row when those were
+too many. It is now one grouped scan per term, added in exact integers. The sum of the parts is
+the row-by-row result under these conditions, and any other expression takes the paths it took:
+
+- **Exact.** The largest magnitude a row's value can have, and any value on the way to it (the sum
+  over the terms of the constant times the columns' largest absolute values), stays under 2^52
+  units; for whole numbers, so does that times the number of rows. No row overflows then, and no
+  partial sum rounds. A total too large for Currency is the error the reference gives.
+- **Blanks.** A product is blank when a factor is, a difference when both sides are: a row has a
+  value when one of its terms does, and a blank term adds nothing. A constant term has a value in
+  every row, so it counts the rows.
+- **Types.** With Currency and whole-number terms, a row whose Currency terms are all blank is a
+  whole number, and the evaluator adds rows of both types as doubles. A cell is given only when a
+  Currency term has a value in every row, or no whole-number term has one.
+- **Averages and counts** need the number of rows with a value. It is known when a term has a value
+  in every row of the cell, or when a single term has any.
+- **Not taken**: doubles, `/` and any other function, `VAR` inside the expression, more than 8 terms
+  or 8 columns in one.
+
+The items of a grouping get it for every cell at once (above). A cell evaluated on its own (a
+visual's measure, `CALCULATE`) gets it too (`terms_total`): the filters on columns of few values
+become grouping columns of the scans, as for a plain aggregation, so the first cell of a visual
+computes the sums of all of them. The sums are kept with the grouped scans, under their terms; the
+keys they are known not to answer are remembered, so that the next cell does not try again. The
+query detail (`dax.evaluate {detail: true}`, the Performance analyzer) lists such a sum as a
+`terms` request, its scans inside it. DirectQuery tables are computed from the rows read, or
+folded to the source, as before.
+
+Measures: [benchmarks.md](benchmarks.md#margins-and-running-totals-2026-12-22).
+
+### Conditions of a `FILTER` (`preview_eval_once.rs`, 2026-12-22, G235)
+
+A running total, `CALCULATE([Sales], FILTER(ALL('Date'), 'Date'[Date] <= MAX('Date'[Date])))`,
+evaluated `MAX('Date'[Date])` for every date of every cell, although it has one value per cell.
+
+- **Parts evaluated once.** When a `FILTER` (or a boolean filter of `CALCULATE`) starts, the
+  largest parts of its condition that read no row are listed: literals, scalar variables,
+  operators and pure functions, aggregations of a model column (`MAX`, `SUM`, `DISTINCTCOUNT`…),
+  `SELECTEDVALUE`, `HASONEVALUE`, `ISFILTERED` and the like, `COUNTROWS`, `ISEMPTY` and the
+  iterators over model tables, `VALUES`, `DISTINCT`, `ALL` and `FILTER` of them. Their value depends
+  only on the filter context the condition runs in, which no row changes (a row context filters
+  nothing until a context transition). A part is evaluated when a row first reaches it and kept
+  until the filter ends, so a part behind an `&&`, `||` or `IF` no row passes is never evaluated
+  and its error stays unseen; a part that fails is not kept. A measure, `CALCULATE`, `EARLIER`,
+  `RELATED`, `ALLSELECTED`, `NOW` and `TODAY`, a column outside an aggregation and a nested `VAR`
+  are evaluated for each row, as before.
+- **The paths by distinct value take such conditions**: `FILTER` over a table's rows evaluates the
+  condition once per combination of the columns it reads (`filter_by_codes`), and over one
+  column's values it is compiled (`preview_eval_pred.rs`), the part's value a constant of both. A
+  text column is compared with it, or with a variable's value computed from data (G243), by `=`
+  (case ignored), not as a literal is.
+- **Comparisons through the dictionary** (`filter_by_order`). Over a table's rows (`ALL('Date')`,
+  `ALLSELECTED('Date')`), a condition made of comparisons (`<`, `<=`, `>`, `>=`, `=`, `==`, `<>`) of
+  its columns with such values or constants, joined by `&&` and `||`, evaluates no row: each
+  comparison keeps a range of the column's sorted values, found by bisection with the evaluator's
+  own comparison (texts in the model's order), and the rows are kept by their codes. The right
+  side of `&&` and `||` is looked at only if a row reaches it. A column holding NaN, values of
+  several types or a type the value does not compare with takes the paths above, as does a table
+  with more than 64 rows per combination of the columns' values, where one evaluation per
+  combination costs less than a look at every row.
+
+Measures: [benchmarks.md](benchmarks.md#margins-and-running-totals-2026-12-22).
+
+### Composite measures (`preview_eval_cells.rs`, 2026-12-22, G238)
+
+A plain aggregation over the cells of a grouping has long been one grouped scan read cell by
+cell. A measure made of several, `DIVIDE([Sales], [Units])`, `[Sales] - [Cost]`, last year's
+sales beside this year's, went cell by cell instead: a filter context per cell, in which each
+aggregation found its cached scan again.
+
+- **A tree over the cells.** The measure becomes a small tree whose leaves hold their grouped
+  scans, evaluated per cell with the evaluator's own operators, in its order and as lazily: `IF`,
+  `SWITCH`, `COALESCE`, `DIVIDE`'s third argument and the right side of `&&` and `||` are made
+  into trees only when a cell reaches them, so an error in a branch no cell takes stays unseen.
+- **`CALCULATE`** evaluates its filter arguments with the evaluator itself, once per different
+  context they can see. The cells that share it are found from the tables the arguments read
+  (every table a name, a function or a measure mentions, more rather than less) and the
+  relationships that reach them. The contexts differing only by the codes of a few columns, such
+  as last year's dates of each month, read one scan grouped by those columns as well.
+- **Anything else** (`MAX('Date'[Date])` in a variable, `SELECTEDVALUE`) is evaluated by the
+  evaluator once per context it can see, when each is seen by at least two cells on average.
+- **The whole measure or nothing.** What the tree does not cover (`RANKX`, table functions read by
+  every cell, calculation groups, calendars), an evaluation error in any cell, scans past what
+  the scan cache holds: the cells are evaluated one by one, which gives the value or the error it
+  gave before. Only the time allowed and a cancellation stop the evaluation. Under 64 cells
+  nothing changes, nor over DirectQuery tables: the tree may look for filters in a table the
+  cells never read, and there each table read is a statement sent to the source.
+- **Where it applies.** The columns of `SUMMARIZECOLUMNS` in `dax.evaluate`, and visuals. A visual
+  is refused past 20,000 combinations of its grouping columns because each one costs a filter
+  context; when every value of the visual can be computed this way, or is a plain aggregation,
+  the limit is 5,000,000 combinations, within the same 5 seconds. A visual with one value that
+  cannot keeps the limit of 20,000.
+
+Measures: [benchmarks.md](benchmarks.md#composite-measures-and-detail-tables-2026-12-22).
+
+### First rows of a large table (2026-12-22, G238)
+
+A table, a multi-row card or a one-field slicer with more groups than the evaluators hold
+(2,000,000 without a memory limit) used to be refused on the canvas while its export wrote its
+first rows. The canvas now takes the export's path (`first_rows` in `preview.rs`, over
+`Eval::top_rows`, `first_groups` and `best_rows`): the grouping columns' values are ranked in the
+visual's order, and only the first groups are kept while the rows stream by.
+
+- The rows, their order, the total row and `visual.rows`' windows are those the export writes.
+  Windows are cut from the first 100,000 rows, kept as any table's result is; one past them is
+  evaluated on its own, up to row 1,000,000, and refused after it.
+- The places of a column's values in their order (its sort ranks) are kept with the column, as
+  `MIN`, `MAX` and `TOPN` keep them, so only the first read ranks 2,000,000 names. They are
+  computed on the scan pool; a column with a sort-by column is ranked at each read.
+- `total_rows` is the number of rows when it is known: always when the table is sorted by a
+  value, up to 2,000,000 rows when it holds grouping columns only. Otherwise it is null and
+  `total_rows_over` says how many rows there are more than; the scroll bar then spans those.
+- A table of grouping columns only is read this way whatever its size: the same rows and count,
+  without a row per group.
+- What reads every row keeps the refusal: measure filters, conditional formatting of cells, "Show
+  value as", visual calculations, items with no data. So do measures only the general evaluator
+  computes, and an order in which two values of a grouping column sort as equal (it depends on
+  every row), unless the table's values aggregate one table. Sorted by a value, every group is
+  made before the first rows are known: up to 8,000,000 groups, refused past them as its export is.
+- Under a memory limit the rows wanted are counted against it first (512 bytes each).
+
+Measures: [benchmarks.md](benchmarks.md#composite-measures-and-detail-tables-2026-12-22).
 
 ## Caches between queries
 
@@ -581,11 +718,31 @@ construction and checked against the reference evaluator:
   bound to such a `FILTER` is left unevaluated until used (DAX variables are lazy); used as a
   filter, it is read from codes in the context it is defined in. Any evaluation error falls back
   to the reference, which reports it (or not, when it stops earlier) as before.
-- **Tables of values remember their codes.** `VALUES(c)`, `ALL(c)` and a `FILTER` of them are
-  built from codes; for a column whose values all have their own key, the evaluation records
-  those codes with the table (by the address of its rows, kept alive, for the evaluation only;
-  the `ALL` tables kept between queries keep theirs), and turning the table into a filter or a
-  context transition over it reads them instead of looking each value up by key.
+- **Sets of customers** (`preview_eval_tuples.rs`, G240). `VALUES(c)`, `DISTINCT(c)`,
+  `ALL(columns)`, `ALLSELECTED(c)` and `FILTERS(c)` are held by column, as the codes of the model
+  column, and so are the rows `FILTER`, `EXCEPT` and `INTERSECT` keep of them; `ADDCOLUMNS` puts
+  one list of values per new column beside them. The rows of values are built once, when
+  something reads them all; the memory cap counts them as rows from the start. For a column whose
+  values all have their own key (`tuple_codes`, 64 rows or more), the codes answer directly:
+  - used as a filter or iterated with a context transition, no value is looked up by key;
+  - `EXCEPT` and `INTERSECT` mark the second table's codes and read the marks
+    (`preview_eval_sets.rs`); a second table that is not codes has its values looked up;
+  - `FILTER` compiles its predicate over the column, the added columns (`[x]`, which hides a
+    measure of that name) and what the next item computes for every row (`filter_values`).
+- **One value per customer** (`preview_eval_manyrows.rs`, G240). Over such a table, each row's
+  context differs from the others by its own code only. Besides a direct aggregation, these are
+  one grouped scan for all rows (`each_composed`), inline or through measures:
+  - `CALCULATE(aggregation, filters)` whose filters read no row (`ALL`, `REMOVEFILTERS`,
+    `ALLEXCEPT`, a column compared with a constant or a variable): a first purchase date whatever
+    the period. The contexts of the first and the last row are built by the general code; both
+    must filter the column by the row's own code alone and be the same otherwise, else every row
+    is evaluated on its own (a filter that replaces or removes the row's);
+  - `RANKX(ALL(columns), aggregation)` when the iterated columns, or the grouping's in
+    `SUMMARIZECOLUMNS` (`vector_rank`), are among those of `ALL`: every row ranks among the same
+    sorted values (`rank_values`).
+
+  An evaluation error, a calculation group, an outer row context or any other form takes the
+  general path.
 - **One code of a column visible.** `HASONEVALUE(Produit[Produit])` or `VALUES` in each cell of
   a grouping by that column scanned the table once per cell (the cell's filter is one code): with
   100,000 products, 100,000 scans. When every filter of the context is one code of the column
@@ -601,7 +758,10 @@ construction and checked against the reference evaluator:
   kept as sorted lists built from the (group, code) pairs met (`scan::DistinctPairs`,
   deduplicated while the scan runs, appended by range for radix-partitioned scans), whose size
   follows the rows, not groups × codes; counts, unions of groups and coarser groupings read them
-  as they read the bitmaps.
+  as they read the bitmaps. A union of groups (a period of many days) marks their codes in one
+  bitmap of the column's codes when they are at least one per 128 codes of the column and the
+  bitmap fits what the query may still use, and sorts them together otherwise
+  (`SparseDistinct::count_union`, G237; [benchmarks.md](benchmarks.md#distinct-counts-over-periods-2026-12-22)).
 - **The first query on a big dimension.** It built the relationship map of 2 M keys by hashing
   every key of both ends (~1.3 s at 10 M sales): whole-number keys within ±2^53 in a dense range
   (surrogate keys) now use a table indexed by key (`build_ints`, the same map as the hash: a test
@@ -611,6 +771,29 @@ construction and checked against the reference evaluator:
   the sort keys are now computed once and sorted with ties by position (the stable sort's order):
   `MAX(Ventes[ClientKey])` over 2 M keys 2.4 s → 0.39 s, over the standard 10 M file's 1 M keys
   0.97 s → 0.18 s.
+- **Sorting many rows** (`preview_sort.rs`, G233). A visual's rows, `ORDER BY`, `SAMPLE`,
+  `TOPNSKIP`, `SUBSTITUTEWITHINDEX`, the Data view's sort and a filter's value list made both
+  rows' collation keys at every comparison. They now go through one sort: keys sampled from the
+  rows part them into blocks of about 4,096 that follow one another, then each block is sorted on
+  the scan pool. A row's keys are made at most twice (to find its block, to sort the block) and
+  only the blocks being sorted hold theirs, so memory follows the threads, not the rows. Ties go
+  by position, the stable sort's order. A NaN has no place among the numbers: a sort that meets one
+  is done by comparisons as before.
+- **Ranks and ends of a large column** (`preview_eval_ranks.rs`, G233). A column's ranks
+  (`rank_table`, and `rank_classes` for a visual's order) are sorted the same way: keys made by
+  blocks, never all held. What needs only an end of the order does not rank the column.
+  `MIN` and `MAX` over a whole text column read its dictionary once on the scan pool, each block
+  keeping its best key (`end_code`), and the code found is kept with the column.
+  `FIRSTNONBLANK` and `LASTNONBLANK` order the first 64 values, tied ones included, and the
+  others only when none of those answers (`InOrder`). A `TOPN` whose first key is a text compares
+  only the rows whose key is not after the last one kept (`first_texts`), when the rows kept are
+  few beside the table: each thread holds at most twice as many keys as rows are kept.
+- **A `SUMMARIZE` past its limit** (`groups_past`, G233). The 2,000,000 rows a table may hold were
+  checked once every row was read as values and grouped. When the grouping's columns could make
+  more, its groups are first counted from the columns' codes (through the relationships for
+  related columns), as distinct 64-bit hashes of the values: a hash collision or a column left
+  out only lowers the count, so nothing that fits is refused. The rows are read as before when
+  the count stays within the limit.
 - **Per query, on a large model** (200 extra tables of 20 columns, 2,000 measures,
   `query_overhead_micro`): the query was validated against a copy of the model holding the
   query's result and variable tables (2.6 ms for the copy alone), then parsed a second time,
@@ -1030,6 +1213,14 @@ exactly (reals by their bits, each kind apart), so a column reads back cell for 
   first-occurrence order, the order a row-by-row pass gives) and maps the codes to them, so the
   output bytes are those of `encode_column` over the same rows. Text canonicalization and
   redaction map the distinct values only. A partition is a range of codes, re-coded.
+- **Canonical text, once.** A text column mapped to the texts the model stores (its culture's
+  comparison, and the trimming of imported text) keeps the mapping it was given
+  (`CodedColumn::canonicalize`, a private field), so loading, the calculated columns and the
+  encoder do not compare its texts again (G236). A value added to the column clears it, another
+  culture or a trimming it did not have is not covered (`TextStorage::covers`), and nothing read
+  from a file sets it.
+- **The "one" side of a relationship** is checked on the column's distinct values: without a blank
+  and with as many values as rows, they are the rows. Rows are read only to name the one at fault.
 - **Memory.** The rows reserved against `BICRAFT_MEMORY_LIMIT` are the coded columns' heap (codes,
   distinct values, their text) and the encoder's data ids (4 bytes a cell). Measured in
   `docs/benchmarks.md` (*Tables over 16.7 M rows*): about half the peak at 30 M rows.
@@ -1178,6 +1369,7 @@ in `docs/benchmarks.md`.
 | Limit | Value |
 |---|---|
 | Grouping combinations of one `SUMMARIZECOLUMNS` (`dax.evaluate`) | 50 M |
+| Grouping combinations of a visual | 20,000; 5 M when all its values are computed over its cells at once |
 | Row visits of one query (`dax.evaluate`; a scan counts its rows once) | 2 × 10^11 |
 | Groups of one grouped scan | 2^26, and 512 MiB of state |
 | Histogram slots | 4 Mi |

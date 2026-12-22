@@ -433,7 +433,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             egui::TextEdit::singleline(&mut text)
                                 .desired_width((ui.available_width() - 34.0).max(60.0)),
                         );
-                        let edit_label = format!("{} {}", l.t("Rename", "Renommer"), row.label);
+                        let edit_label =
+                            crate::tr!(l, "Rename {label}", "Renommer {label}", label = row.label);
                         edit.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::Role::TextInput, true, &edit_label)
                         });
@@ -500,10 +501,20 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let mut notes = Vec::new();
                             if row.hidden > 0 {
-                                notes.push(format!("{} {}", row.hidden, l.t("hidden", "masqué(s)")));
+                                notes.push(crate::trn!(
+                                    l,
+                                    row.hidden,
+                                    ["{n} hidden", "{n} hidden"],
+                                    ["{n} masqué", "{n} masqués"]
+                                ));
                             }
                             if row.filters > 0 {
-                                notes.push(format!("{} {}", row.filters, l.t("filters", "filtres")));
+                                notes.push(crate::trn!(
+                                    l,
+                                    row.filters,
+                                    ["{n} filter", "{n} filters"],
+                                    ["{n} filtre", "{n} filtres"]
+                                ));
                             }
                             if !notes.is_empty() {
                                 ui.label(RichText::new(notes.join(" · ")).color(t.text_dim).small());
@@ -678,7 +689,7 @@ fn option_items(
         let mut now = on;
         let r = ui.add_enabled(st.is_ok(), egui::Checkbox::new(&mut now, text));
         if let Err(why) = &st {
-            r.on_disabled_hover_text(format!("{} {why}", l.t("Unavailable:", "Indisponible :")));
+            r.on_disabled_hover_text(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why));
         } else if r.clicked() {
             picked = Some(Pick::Run("bookmark.set", json!({"bookmark": row.name, key: !on})));
         }
@@ -690,7 +701,7 @@ fn option_items(
         egui::RadioButton::new(all, l.t("All visuals", "Tous les visuels")),
     );
     if let Err(why) = &st {
-        r.on_disabled_hover_text(format!("{} {why}", l.t("Unavailable:", "Indisponible :")));
+        r.on_disabled_hover_text(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why));
     } else if r.clicked() && !all {
         picked = Some(Pick::Run(
             "bookmark.set",
@@ -711,7 +722,7 @@ fn option_items(
         egui::RadioButton::new(!all, l.t("Selected visuals", "Visuels sélectionnés")),
     );
     if let Err(why) = &some {
-        r.on_disabled_hover_text(format!("{} {why}", l.t("Unavailable:", "Indisponible :")));
+        r.on_disabled_hover_text(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why));
     } else if r.clicked() && row.targets != m.visuals {
         picked = Some(Pick::Run(
             "bookmark.set",

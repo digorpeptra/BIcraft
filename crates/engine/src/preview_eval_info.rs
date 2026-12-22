@@ -31,7 +31,7 @@ use serde_json::Value;
 
 use super::super::Fail;
 use super::tables::parse_date_text;
-use super::{Engine, Scope, TCol, Tab, V, arg, compare_vals, dax_error, text_of};
+use super::{Engine, Scope, TCol, Tab, V, arg, dax_error, equal_vals, text_of};
 use crate::refresh_info::{RefreshInfo, TableRefresh};
 
 /// Most rows an INFO function returns (one per object of the model).
@@ -729,7 +729,7 @@ fn restriction_matches(cell: &V, want: &V) -> bool {
         (V::Bool(a), V::Text(t)) => t.eq_ignore_ascii_case(if *a { "true" } else { "false" }),
         (V::Num(a), V::Text(t)) => t.trim().parse::<f64>().is_ok_and(|x| x == *a),
         (V::Blank, w) => w.is_blank(),
-        (a, b) => compare_vals(a, b).is_ok_and(|o| o == std::cmp::Ordering::Equal),
+        (a, b) => equal_vals(a, b).unwrap_or(false),
     }
 }
 

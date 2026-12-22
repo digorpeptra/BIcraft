@@ -242,10 +242,15 @@ pub fn read_model(project: &Project) -> Result<SemanticModel, Error> {
 
 /// Reads a standalone `model.bim` file.
 pub fn read_bim(path: &Path) -> Result<SemanticModel, Error> {
+    bicraft_tmsl::read(&read_bim_text(path)?).map_err(|e| Error::Tmsl(path.into(), e))
+}
+
+/// The text of a `model.bim` file, as [`read_bim`] reads it.
+pub fn read_bim_text(path: &Path) -> Result<String, Error> {
     let bytes = read_capped(path)?;
     let (text, _) =
         bicraft_opc::decode_text(&path.to_string_lossy(), &bytes).map_err(|e| Error::Text(path.into(), e))?;
-    bicraft_tmsl::read(&text).map_err(|e| Error::Tmsl(path.into(), e))
+    Ok(text)
 }
 
 pub(crate) fn read_capped(path: &Path) -> Result<Vec<u8>, Error> {

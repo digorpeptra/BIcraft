@@ -117,6 +117,113 @@ pub struct PanesUi {
     pub folder_dialog: Option<crate::folder_menu::Dialog>,
     /// The Build pane's sub-tab and its Format visual tab (`crate::format_pane`).
     pub format: crate::format_pane::FormatUi,
+    /// The Data pane's field trees and what the search keeps of them ([`DataTrees`]).
+    trees: DataTrees,
+}
+
+/// The Data pane's field trees, built once per snapshot (and per hidden-objects toggle), and
+/// what the search keeps of them, worked out once per search text: a keystroke filters the trees
+/// built, a frame without one does no work on them (a model of 10,000 columns and measures).
+#[derive(Debug, Default)]
+struct DataTrees {
+    /// The snapshot they were built from, and the hidden-objects toggle then.
+    snap: Option<std::sync::Arc<Value>>,
+    show_hidden: bool,
+    /// Each table, by its name: (index in the snapshot's tables, name, tree).
+    tables: Vec<(usize, String, Vec<Node>)>,
+    /// The search text `shown` is for (folded), and per table shown, its index in `tables` and
+    /// the nodes the search keeps (the whole tree when its name matches or nothing is searched).
+    query: Option<String>,
+    shown: Vec<(usize, Vec<Node>)>,
+}
+
+std::thread_local! {
+    /// The Data pane's tree work: nodes built or compared with the search (the tests count it).
+    static TREE_WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn tree_work(n: usize) {
+    TREE_WORK.with(|c| c.set(c.get().saturating_add(n as u64)));
+}
+
+/// The Data pane's tree work done on this thread so far.
+#[cfg(test)]
+pub(crate) fn tree_work_done() -> u64 {
+    TREE_WORK.with(std::cell::Cell::get)
+}
+
+impl DataTrees {
+    /// Brings the trees up to snapshot `snap` and the search `query` (folded).
+    fn update(&mut self, snap: &std::sync::Arc<Value>, show_hidden: bool, query: &str) {
+        let fresh = self
+            .snap
+            .as_ref()
+            .is_some_and(|x| std::sync::Arc::ptr_eq(x, snap))
+            && self.show_hidden == show_hidden;
+        if !fresh {
+            let mut tables: Vec<(usize, String, Vec<Node>)> = arr(snap.pointer("/model/tables"))
+                .iter()
+                .take(MAX_ITEMS)
+                .enumerate()
+                .map(|(i, tv)| (i, s(tv, "name").unwrap_or_default(), table_tree(tv, show_hidden)))
+                .collect();
+            tables.sort_by_key(|x| x.1.to_lowercase());
+            self.tables = tables;
+            self.snap = Some(snap.clone());
+            self.show_hidden = show_hidden;
+            self.query = None;
+        }
+        if self.query.as_deref() == Some(query) {
+            return;
+        }
+        self.shown = self
+            .tables
+            .iter()
+            .enumerate()
+            .filter_map(|(k, (_, name, tree))| {
+                tree_work(1);
+                if query.is_empty() || name.to_lowercase().contains(query) {
+                    return Some((k, tree.clone()));
+                }
+                let kept = kept(tree, query);
+                (!kept.is_empty()).then_some((k, kept))
+            })
+            .collect();
+        self.query = Some(query.to_string());
+    }
+}
+
+/// The nodes of `nodes` search `q` (folded) keeps: the fields whose name has it, the folders and
+/// hierarchies whose name (or a level's) has it whole, the folders holding a match with only
+/// those. Each node is compared once.
+fn kept(nodes: &[Node], q: &str) -> Vec<Node> {
+    let mut out = Vec::new();
+    for n in nodes {
+        tree_work(1);
+        match n {
+            Node::Folder(name, kids) => {
+                if name.to_lowercase().contains(q) {
+                    out.push(n.clone());
+                } else {
+                    let inner = kept(kids, q);
+                    if !inner.is_empty() {
+                        out.push(Node::Folder(name.clone(), inner));
+                    }
+                }
+            }
+            Node::Field(f, _) => {
+                if f.name.to_lowercase().contains(q) {
+                    out.push(n.clone());
+                }
+            }
+            Node::Hierarchy { .. } => {
+                if n.matches(q) {
+                    out.push(n.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A display folder of the Data pane being renamed: its table, its path (`\`-separated), the
@@ -528,7 +635,7 @@ fn aggregation_text(code: Option<&str>, l: Lang) -> &'static str {
 /// status bar when the session cannot run it.
 pub(crate) fn exec(app: &mut App, id: &'static str, params: Value) -> bool {
     if let Err(why) = ribbon::state(app, id) {
-        app.status = format!("{} {why}", app.lang.t("Unavailable:", "Indisponible :"));
+        app.status = crate::tr!(app.lang, "Unavailable: {why}", "Indisponible : {why}", why);
         return false;
     }
     app.run(Call { id, params }, Then::Nothing)
@@ -861,6 +968,7 @@ pub(crate) fn title_row(ui: &mut Ui, title: &str, collapse_tip: &str) -> bool {
 // ----- Data pane -----
 
 /// One node of a table's field tree.
+#[derive(Debug, Clone)]
 enum Node {
     Folder(String, Vec<Node>),
     Field(Field, bool),
@@ -938,6 +1046,7 @@ fn table_tree(t: &Value, show_hidden: bool) -> Vec<Node> {
     let hidden = |v: &Value| v.get("hidden").and_then(Value::as_bool) == Some(true);
     let numeric = |dt: Option<&str>| matches!(dt, Some("int64" | "double" | "decimal"));
     for c in arr(t.get("columns")).iter().take(MAX_ITEMS) {
+        tree_work(1);
         let Some(name) = s(c, "name") else { continue };
         if hidden(c) && !show_hidden {
             continue;
@@ -958,6 +1067,7 @@ fn table_tree(t: &Value, show_hidden: bool) -> Vec<Node> {
         );
     }
     for m in arr(t.get("measures")).iter().take(MAX_ITEMS) {
+        tree_work(1);
         let Some(name) = s(m, "name") else { continue };
         if hidden(m) && !show_hidden {
             continue;
@@ -1034,6 +1144,8 @@ struct DataCx {
     page: Option<String>,
     /// The pages a column can be added to as a drillthrough field ([`drill_pages`]).
     drill: Vec<DrillPage>,
+    /// The first field drawn takes the focus (Enter or Down arrow in the search box).
+    focus_first: std::cell::Cell<bool>,
 }
 
 /// A page a field's Add to drillthrough offers.
@@ -1126,6 +1238,7 @@ fn all_keys(snap: &Value, show_hidden: bool) -> BTreeSet<String> {
 
 fn data_pane(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
+    let mut focus_first = false;
     let t = Tokens::of(app.prefs.theme);
     if title_row(
         ui,
@@ -1139,12 +1252,18 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
         let w = (ui.available_width() - 30.0).max(40.0);
         let name = l.t("Search the fields", "Rechercher dans les champs");
-        ui.add(
+        let r = ui.add(
             egui::TextEdit::singleline(&mut app.panes.search)
                 .hint_text(l.t("Search", "Rechercher"))
                 .desired_width(w),
-        )
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
+        );
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
+        // Enter or Down arrow goes to the first match
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let down = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
+        if (enter || down) && !app.panes.search.trim().is_empty() {
+            focus_first = true;
+        }
         let tip = if app.panes.show_hidden {
             l.t("Hide hidden fields", "Masquer les champs masqués")
         } else {
@@ -1163,12 +1282,10 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
     let Some(snap) = app.loaded.as_ref().map(|x| x.snap.clone()) else {
         return;
     };
-    let mut tables: Vec<&Value> = arr(snap.pointer("/model/tables"))
-        .iter()
-        .take(MAX_ITEMS)
-        .collect();
-    tables.sort_by_key(|x| x.get("name").and_then(Value::as_str).unwrap_or("").to_lowercase());
-    if tables.is_empty() {
+    let query = app.panes.search.trim().to_lowercase();
+    app.panes.trees.update(&snap, app.panes.show_hidden, &query);
+    let all_tables = arr(snap.pointer("/model/tables"));
+    if app.panes.trees.tables.is_empty() {
         ui.label(
             egui::RichText::new(l.t("The model has no tables.", "Le modèle n'a pas de table."))
                 .color(t.text_dim),
@@ -1179,10 +1296,11 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
     let cx = DataCx {
         sel: selected(app),
         bind: ribbon::state(app, "visual.bind"),
-        query: app.panes.search.trim().to_lowercase(),
+        query,
         lang: l,
         drill: drill_pages(&snap, page.as_deref()),
         page,
+        focus_first: std::cell::Cell::new(focus_first),
     };
     let menu_states: Vec<(&'static str, Result<(), String>)> =
         COMMANDS.iter().map(|id| (*id, ribbon::state(app, id))).collect();
@@ -1190,6 +1308,7 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
     let show_hidden = app.panes.show_hidden;
     let open = &mut app.panes.open;
     let folder_edit = &mut app.panes.folder_edit;
+    let trees = &app.panes.trees;
     // tables left out because they are hidden or show no field (as in Desktop's Data pane)
     let mut left_out = 0usize;
     let mut reveal = false;
@@ -1198,8 +1317,9 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            for tv in tables {
-                let table = s(tv, "name").unwrap_or_default();
+            let mut at = trees.shown.iter().peekable();
+            for (k, (i, table, whole)) in trees.tables.iter().enumerate() {
+                let Some(tv) = all_tables.get(*i) else { continue };
                 let hidden = tv.get("hidden").and_then(Value::as_bool) == Some(true);
                 let entered = tv.get("entered_data").and_then(Value::as_bool) == Some(true);
                 let calculated = tv.get("calculated").and_then(Value::as_bool) == Some(true);
@@ -1207,19 +1327,17 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
                     left_out += 1;
                     continue;
                 }
-                let tree = table_tree(tv, show_hidden);
-                if tree.is_empty() && !show_hidden {
+                if whole.is_empty() && !show_hidden {
                     // every column and measure hidden: nothing to unroll
                     left_out += 1;
                     continue;
                 }
-                let q = &cx.query;
-                if !q.is_empty()
-                    && !table.to_lowercase().contains(q.as_str())
-                    && !tree.iter().any(|n| n.matches(q))
-                {
+                // what the search keeps of the table (`shown` follows `tables`' order)
+                let Some((_, tree)) = at.next_if(|(j, _)| *j == k) else {
                     continue;
-                }
+                };
+                let table = table.clone();
+                let q = &cx.query;
                 let key = format!("t:{table}");
                 let expanded = open.contains(&key) || !q.is_empty();
                 let r = tree_row(ui, 0, Icon::Table, &table, expanded, hidden, true, false);
@@ -1245,14 +1363,16 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
                         cx: &cx,
                         states: &menu_states,
                     };
-                    nodes_ui(ui, &tree, 1, "", &tree_cx, open, folder_edit, &mut acts);
+                    nodes_ui(ui, tree, 1, "", &tree_cx, open, folder_edit, &mut acts);
                 }
             }
             if left_out > 0 && cx.query.is_empty() {
                 ui.add_space(8.0);
-                let text = format!(
-                    "{} ({left_out})",
-                    cx.lang.t("Show hidden tables", "Afficher les tables masquées")
+                let text = crate::tr!(
+                    cx.lang,
+                    "Show hidden tables ({left_out})",
+                    "Afficher les tables masquées ({left_out})",
+                    left_out
                 );
                 reveal = ui
                     .add(egui::Button::new(egui::RichText::new(text).color(t.text_dim)).frame(false))
@@ -1365,11 +1485,9 @@ fn nodes_ui(
     let (cx, states) = (tcx.cx, tcx.states);
     let table_name = s(tcx.tv, "name").unwrap_or_default();
     let table = table_name.as_str();
+    // the nodes are those the search keeps (`DataTrees`): with a search, every folder is open
     let q = cx.query.as_str();
     for n in nodes {
-        if !q.is_empty() && !n.matches(q) {
-            continue;
-        }
         match n {
             Node::Folder(name, kids) => {
                 let path = if parent.is_empty() {
@@ -1634,6 +1752,10 @@ fn field_row(
         Sense::click()
     };
     let resp = ui.interact(rect, id, sense);
+    if cx.focus_first.replace(false) {
+        resp.request_focus();
+        resp.scroll_to_me(None);
+    }
     if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(4), t.hover);
     }
@@ -1668,7 +1790,12 @@ fn field_row(
         DragAndDrop::set_payload(ui.ctx(), Drag::Field(f.clone()));
     }
     let resp = match (&cx.bind, cx.sel.is_some()) {
-        (Err(why), _) => resp.on_hover_text(format!("{} {why}", cx.lang.t("Read-only:", "Lecture seule :"))),
+        (Err(why), _) => resp.on_hover_text(crate::tr!(
+            cx.lang,
+            "Read-only: {why}",
+            "Lecture seule : {why}",
+            why
+        )),
         (Ok(()), false) => resp.on_hover_text(cx.lang.t(
             "Check it to make a new visual, or drag it onto the page, a visual or a well.",
             "Cochez-le pour créer un visuel, ou glissez-le sur la page, un visuel ou un emplacement.",
@@ -1987,7 +2114,7 @@ fn add_to_menus(
         ui.set_min_width(170.0);
         for d in &cx.drill {
             let text = if d.current {
-                format!("{} ({})", d.label, l.t("this page", "cette page"))
+                crate::tr!(l, "{label} (this page)", "{label} (cette page)", label = d.label)
             } else {
                 d.label.clone()
             };
@@ -2064,7 +2191,7 @@ fn menu_act(app: &mut App, id: &'static str, params: Value) {
         // Edit query: the Power Query editor on the table's query
         let query = params.get("query").and_then(Value::as_str).map(str::to_string);
         if let Err(why) = ribbon::state(app, id) {
-            app.status = format!("{} {why}", app.lang.t("Unavailable:", "Indisponible :"));
+            app.status = crate::tr!(app.lang, "Unavailable: {why}", "Indisponible : {why}", why);
         } else {
             crate::pq_editor::open_on(app, query);
         }
@@ -2075,6 +2202,39 @@ fn menu_act(app: &mut App, id: &'static str, params: Value) {
     } else {
         ribbon::invoke(app, id, params);
     }
+}
+
+/// The Format pane over a selected group: a click on one of its visuals formats that visual,
+/// **Select its visuals** selects them all to format them at once.
+fn group_note(app: &mut App, ui: &mut Ui, sel: &VisualSel) {
+    let l = app.lang;
+    let t = Tokens::of(app.prefs.theme);
+    ui.label(
+        egui::RichText::new(l.t(
+            "A group is selected. Click one of its visuals to format that visual, or select them \
+             all to format them at once.",
+            "Un groupe est sélectionné. Cliquez sur l'un de ses visuels pour le mettre en forme, \
+             ou sélectionnez-les tous pour les mettre en forme ensemble.",
+        ))
+        .small()
+        .color(t.text_dim),
+    );
+    let members = crate::canvas::page_items(app)
+        .map(|(_, _, items)| crate::canvas::members(&items, &sel.visual))
+        .unwrap_or_default();
+    let name = l.t("Select its visuals", "Sélectionner ses visuels");
+    let r = ui.add_enabled(!members.is_empty(), egui::Button::new(name));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !members.is_empty(), name));
+    if r.clicked() {
+        crate::canvas::select(app, &sel.page, &members);
+        app.status = crate::trn!(
+            l,
+            members.len(),
+            ["{n} visual selected", "{n} visuals selected"],
+            ["{n} visuel sélectionné", "{n} visuels sélectionnés"]
+        );
+    }
+    ui.add_space(4.0);
 }
 
 /// The box of field `f` with the selected visual: bound → unbound from every role it is in, else
@@ -2148,7 +2308,24 @@ fn build_pane(app: &mut App, ui: &mut Ui) {
         return;
     };
     if tab == crate::format_pane::Tab::Format {
-        crate::format_pane::pane(app, ui, &sel, &v);
+        // a group: its visuals are formatted by clicking one of them, or all at once
+        if s(&v, "type").is_none() {
+            group_note(app, ui, &sel);
+        }
+        // the other visuals selected with it are formatted with it
+        let more: Vec<(String, Value)> = crate::canvas::selection(app)
+            .into_iter()
+            .skip(1)
+            .take(crate::format_pane::MAX_MORE)
+            .filter_map(|name| {
+                let other = VisualSel {
+                    page: sel.page.clone(),
+                    visual: name.clone(),
+                };
+                visual_value(app, &other).map(|x| (name, x))
+            })
+            .collect();
+        crate::format_pane::pane(app, ui, &sel, &v, &more);
         return;
     }
     if tab == crate::format_pane::Tab::Analytics {
@@ -2386,9 +2563,11 @@ fn gallery(app: &mut App, ui: &mut Ui, sel: Option<&VisualSel>, current: &str) {
                                 picked = Some(n.clone());
                             }
                         } else if let Err(why) = &state {
-                            resp.on_disabled_hover_text(format!(
-                                "{} {why}",
-                                l.t("Unavailable:", "Indisponible :")
+                            resp.on_disabled_hover_text(crate::tr!(
+                                l,
+                                "Unavailable: {why}",
+                                "Indisponible : {why}",
+                                why
                             ));
                         }
                         if (i + 1) % cols == 0 {
@@ -2460,9 +2639,11 @@ fn gallery(app: &mut App, ui: &mut Ui, sel: Option<&VisualSel>, current: &str) {
                                 picked = Some(c.name.clone());
                             }
                         } else if let Err(why) = &state {
-                            resp.on_disabled_hover_text(format!(
-                                "{} {why}",
-                                l.t("Unavailable:", "Indisponible :")
+                            resp.on_disabled_hover_text(crate::tr!(
+                                l,
+                                "Unavailable: {why}",
+                                "Indisponible : {why}",
+                                why
                             ));
                         }
                         i += 1;
@@ -2509,7 +2690,7 @@ fn gallery(app: &mut App, ui: &mut Ui, sel: Option<&VisualSel>, current: &str) {
 /// of the page shown, then selects it.
 fn add_visual(app: &mut App, ty: &str) {
     if let Err(why) = ribbon::state(app, "visual.add") {
-        app.status = format!("{} {why}", app.lang.t("Unavailable:", "Indisponible :"));
+        app.status = crate::tr!(app.lang, "Unavailable: {why}", "Indisponible : {why}", why);
         return;
     }
     let Some(page) = app.loaded.as_ref().and_then(|l| {
@@ -2687,10 +2868,11 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                     .font(theme::font(12.0))
                     .margin(egui::Margin::symmetric(2, 2)),
             );
-            let rl = format!(
-                "{} {}",
-                l.t("Rename for this visual:", "Renommer pour ce visuel :"),
-                it.label
+            let rl = crate::tr!(
+                l,
+                "Rename for this visual: {label}",
+                "Renommer pour ce visuel : {label}",
+                label = it.label
             );
             te.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &rl));
             if !r.focused {
@@ -2722,7 +2904,13 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                 t.text,
             );
         }
-        let full = format!("{} {} {}", it.label, l.t("in", "dans"), w.cap);
+        let full = crate::tr!(
+            l,
+            "{label} in {cap}",
+            "{label} dans {cap}",
+            label = it.label,
+            cap = w.cap
+        );
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, w.edit.is_ok(), &full));
         let resp = if cut { resp.on_hover_text(&it.label) } else { resp };
         let start_rename = |rename: &mut Option<Rename>| {
@@ -2925,12 +3113,12 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                     }),
                 );
             }
-            let remove_tip = format!(
-                "{} {} {} {}",
-                l.t("Remove", "Retirer"),
-                it.label,
-                l.t("from", "de"),
-                w.cap
+            let remove_tip = crate::tr!(
+                l,
+                "Remove {label} from {cap}",
+                "Retirer {label} de {cap}",
+                label = it.label,
+                cap = w.cap
             );
             let xr = ui
                 .interact(x_rect, id.with("x"), Sense::click())
@@ -2977,7 +3165,7 @@ fn well_ui(ui: &mut Ui, w: &Well<'_>, rename: &mut Option<Rename>) -> Option<(&'
                         }
                     }
                 });
-                let label = format!("{} {}", l.t("Summarize", "Synthétiser"), it.label);
+                let label = crate::tr!(l, "Summarize {label}", "Synthétiser {label}", label = it.label);
                 mb.response
                     .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, &label));
             });
@@ -3266,7 +3454,7 @@ pub fn free_spot(page: &Value, w: f32, h: f32) -> (f32, f32) {
 /// shown, at `at` (report pixels) or the first free spot; it is selected once made.
 fn new_visual(app: &mut App, f: &Field, at: Option<(f32, f32)>) {
     if let Err(why) = ribbon::state(app, "visual.add") {
-        app.status = format!("{} {why}", app.lang.t("Unavailable:", "Indisponible :"));
+        app.status = crate::tr!(app.lang, "Unavailable: {why}", "Indisponible : {why}", why);
         return;
     }
     let Some(page) = app.loaded.as_ref().and_then(|l| {

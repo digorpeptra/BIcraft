@@ -230,7 +230,10 @@ Colors resolve literals and `ThemeDataColor` (`ColorId` 0 = background, 1 = fore
   ascending (Desktop 2.158 queries a bar, column, pie, funnel, waterfall chart or treemap without
   a sort definition in category order). A grouping column with a model `sortByColumn` sorts by that column's
   value (as Desktop does: months by month number). `rows` holds at most `SnapshotLimits::data_rows_per_visual` (1000) rows;
-  `total_rows` is the full count.
+  `total_rows` is the full count. A table, a multi-row card or a one-field slicer with more groups
+  than the evaluators hold gives its first rows (2026-12-22, G238,
+  [storage-engine.md](storage-engine.md#first-rows-of-a-large-table-2026-12-22-g238)); when its rows
+  are not counted, `total_rows` is null and `total_rows_over` the number it has more rows than.
 - Table data, per table, first match wins: the PBIX `DataModel` (or the PBIP `.pbi/cache.abf`),
   decompressed once and decoded column by column on first use; then literal partitions (M
   `#table`, DAX `DATATABLE`/`{…}`/`ROW`/`CALENDAR`); else `unavailable`. Calculated columns of
@@ -806,7 +809,7 @@ session's UI language, so the viewer and the PNG renderer only draw it.
 - `ui.language` is the session's UI language (`view.set_language {ui_language}`, `report.render
   {ui_language}` for one call, `bicraft-cli view|render|mcp --view --lang TAG`; default `en-US`). Tags
   are BCP 47 (`fr`, `fr-CA`, `pt_BR` → `pt-BR`); a language without a table uses the English one
-  and sets `fallback`. Phrase tables: en, fr, de, es, it, nl, pt, ja (de to ja are BIcraft's own
+  and sets `fallback`. Phrase tables: en, fr, de, es, it, nl, pt, ja, zh in simplified characters (de to zh are BIcraft's own
   translations of the English, [locales.md](formats/locales.md) "UI phrases").
 - `fields[].label`: the caption Desktop shows for the field: the visual's rename (projection
   `displayName`), else the measure or column name, the implicit-measure name for an aggregation

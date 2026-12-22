@@ -33,6 +33,7 @@ use serde_json::Value;
 pub mod dump;
 pub mod json;
 pub mod lines;
+pub mod merge;
 mod model;
 pub mod norm;
 mod pair;

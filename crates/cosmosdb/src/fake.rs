@@ -179,9 +179,9 @@ fn authorized(script: &Script, method: &str, raw_path: &str, headers: &[(String,
         link,
         date.to_lowercase()
     );
-    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
+    let k = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &key);
     let want =
-        base64::engine::general_purpose::STANDARD.encode(ring::hmac::sign(&k, sts.as_bytes()).as_ref());
+        base64::engine::general_purpose::STANDARD.encode(aws_lc_rs::hmac::sign(&k, sts.as_bytes()).as_ref());
     get("x-ms-version").is_some() && sig == want
 }
 

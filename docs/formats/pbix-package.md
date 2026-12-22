@@ -803,7 +803,7 @@ Every packaging fact above that the code relies on points to public or black-box
 [packaging-verification.md](packaging-verification.md): fact ids PK-* (container, `/Version`,
 encodings, JSON parts, loader rules) and P-* (projects), each with its source (Microsoft Learn,
 ECMA-376 Part 2, the vendored schemas, the structure of Desktop-saved files, and the
-`tools/packaging-oracle` Desktop cases). Facts that check settled:
+`oracles/packaging-oracle` Desktop cases). Facts that check settled:
 
 - §11 "Zip layout": Desktop's local headers carry a 28-byte padding field (tag `0xA220`); the
   central headers carry none. BIcraft writes none, and Desktop accepts that (PK-ZIP).

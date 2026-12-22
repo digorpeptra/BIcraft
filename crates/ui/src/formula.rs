@@ -717,9 +717,11 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                     bar.original = bar.text.clone();
                     bar.loaded_rev = None;
                     bar.error = bar.saved_error.take().map(|m| {
-                        format!(
-                            "{} {m}",
-                            lang.t("Saved with an error:", "Enregistré avec une erreur :")
+                        crate::tr!(
+                            lang,
+                            "Saved with an error: {m}",
+                            "Enregistré avec une erreur : {m}",
+                            m
                         )
                     });
                 }
@@ -1328,7 +1330,12 @@ fn find_replace(app: &mut App, ctx: &egui::Context, all: bool) {
     bar.error = None;
     let l = app.lang;
     app.status = if all {
-        format!("{} {}", picked.len(), l.t("replaced", "remplacé(s)"))
+        crate::trn!(
+            l,
+            picked.len(),
+            ["{n} replaced", "{n} replaced"],
+            ["{n} remplacé", "{n} remplacés"]
+        )
     } else {
         l.t("Replaced", "Remplacé").to_string()
     };
@@ -1401,7 +1408,13 @@ fn find_ui(app: &mut App, ui: &mut Ui, read_only: bool, t: &Tokens) {
         } else if n == 0 {
             l.t("No match", "Aucune correspondance").to_string()
         } else {
-            format!("{} {} {n}", f.current + 1, l.t("of", "sur"))
+            crate::tr!(
+                l,
+                "{current} of {n}",
+                "{current} sur {n}",
+                current = f.current + 1,
+                n
+            )
         };
         ui.label(RichText::new(count).size(12.0).color(t.text_dim));
         prev |= icon_button(
@@ -1549,7 +1562,7 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
                 let what = match target.kind {
                     Kind::Measure => app.formula.format.as_deref().map_or_else(
                         || l.t("No format", "Sans format").to_string(),
-                        |f| format!("{} {}", l.t("Format", "Format"), crate::app::clip(f, 24)),
+                        |f| crate::tr!(l, "Format {f}", "Format {f}", f = crate::app::clip(f, 24)),
                     ),
                     Kind::Column => l.t("Calculated column", "Colonne calculée").to_string(),
                     Kind::Table => l.t("Calculated table", "Table calculée").to_string(),
@@ -1609,7 +1622,7 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
             });
             if let Err(why) = &editable {
                 ui.label(
-                    RichText::new(format!("{} {why}", l.t("Read-only:", "Lecture seule :")))
+                    RichText::new(crate::tr!(l, "Read-only: {why}", "Lecture seule : {why}", why))
                         .size(11.0)
                         .color(t.text_dim),
                 );
@@ -1627,13 +1640,13 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
             .iter()
             .find(|d| d.error)
             .or(app.formula.diagnostics.first())?;
-        Some(format!(
-            "{} ({} {}, {} {})",
-            d.message,
-            l.t("line", "ligne"),
-            d.line,
-            l.t("column", "colonne"),
-            d.column
+        Some(crate::tr!(
+            l,
+            "{message} (line {line}, column {column})",
+            "{message} (ligne {line}, colonne {column})",
+            message = d.message,
+            line = d.line,
+            column = d.column
         ))
     });
     if let Some(m) = msg {
@@ -2007,13 +2020,10 @@ pub(crate) fn list_ui(
 /// A function's signature and BIcraft's description of it in `l` (the description alone when
 /// the signature is unknown).
 pub(crate) fn function_detail(f: &Func, l: Lang) -> String {
-    let d = match l {
-        Lang::En => &f.description.0,
-        Lang::Fr if f.description.1.is_empty() => &f.description.0,
-        Lang::Fr => &f.description.1,
-    };
+    let (en, fr) = &f.description;
+    let d = l.t(en, if fr.is_empty() { en } else { fr });
     match (f.signature.is_empty(), d.is_empty()) {
-        (true, _) => d.clone(),
+        (true, _) => d.to_string(),
         (false, true) => f.signature.clone(),
         (false, false) => format!("{}\n{d}", f.signature),
     }

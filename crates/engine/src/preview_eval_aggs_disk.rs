@@ -2,7 +2,7 @@
 //! sessions"): the aggregations built for one fact are written to one file of a per-user cache
 //! folder, named by the identity of the data (the `DataModel` part's size and CRC-32, or the
 //! project's data files), the model's structure (tables, columns, relationships: not its
-//! measures), the fact and this build of BIcraft; a later session over the same data and
+//! measures) and language, the fact and this build of BIcraft; a later session over the same data and
 //! structure reads them back instead of building them again.
 //!
 //! The file is ours and written whole (to a temporary name, then renamed); it is read as hostile

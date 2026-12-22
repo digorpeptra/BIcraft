@@ -4,7 +4,7 @@
 //! relative date), the new list slicer (`listSlicer`), the button slicer
 //! (`advancedSlicerVisual`) and the text slicer (`textSlicer`).
 //!
-//! Geometry and colours were measured on Desktop's own rendering (`tools/render-oracle`, the
+//! Geometry and colours were measured on Desktop's own rendering (`oracles/render-oracle`, the
 //! slicer pages of `docs/render.md`); positions are in body pixels, the body being the visual
 //! inside its container padding (5 px for slicers).
 
@@ -12,6 +12,7 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
+use crate::bodies::unread;
 use crate::canvas::{Anchor, Base, Canvas, Rgb, Text, poly, svg_path};
 use crate::charts::Bx;
 use crate::data::{Ctx, Dataset, Fmt, PT, arr, clampf, cmp_raw, fin, get, key_of, sel_key, sk};
@@ -234,7 +235,7 @@ fn distinct(rows: &[Vec<Value>], c: usize) -> Vec<Value> {
 /// A slicer's items: the values held (`vals`, with their `labels`), from place `offset` among
 /// `all`. The snapshot's values, or a window of them read past those (`data.offset`,
 /// `visual.rows`), among every value of the result when the app reads them as the reader
-/// scrolls (#35): an item not held yet is left blank until it comes.
+/// scrolls (#35): an item not held yet is a pale line until it comes.
 struct Items<'a> {
     vals: &'a [Value],
     labels: &'a [String],
@@ -439,6 +440,7 @@ fn scrolled(
         per: 1,
         bar: (b.w - BAR_W, top, BAR_W, track),
         thumb: (thumb_y, len),
+        track: (0.0, track),
     };
     crate::hits::scroll_view(cv, ctx, (0.0, top, b.w, track), v);
     cv.rect(
@@ -454,8 +456,21 @@ fn scrolled(
 
 // --- classic list --------------------------------------------------------------------------
 
-/// A check box: empty, filled (selected) or partial (some selected, for "Select all").
-fn check_box(cv: &mut Canvas, x: f32, y: f32, s: f32, state: u8, p: Pal) {
+/// The tooltip of an item whose label `shown` was cut from `label`: the whole label (none when it
+/// shows whole).
+fn cut_tip(label: &str, shown: &str) -> Vec<(String, String)> {
+    if label == shown {
+        Vec::new()
+    } else {
+        vec![(String::new(), crate::data::clip(label, 500))]
+    }
+}
+
+/// A check box: empty, filled (selected) or partial (some selected, for "Select all"). The
+/// partial box's outline is Desktop's light grey in the classic look (a report without a theme),
+/// else the items' box colour, so it reads at 3:1 as the other boxes do (G222).
+fn check_box(cv: &mut Canvas, x: f32, y: f32, s: f32, state: u8, p: Pal, classic: bool) {
+    let edge = box_edge(state, p, classic);
     match state {
         1 => cv.rect(x, y, s, s, p.on, 1.0),
         2 => {
@@ -466,7 +481,7 @@ fn check_box(cv: &mut Canvas, x: f32, y: f32, s: f32, state: u8, p: Pal) {
                 s - 1.0,
                 0.0,
                 None,
-                Some((PARTIAL_C, 1.0, None)),
+                Some((edge, 1.0, None)),
             );
             let i = s * 0.25;
             cv.rect(x + i, y + i, s - 2.0 * i, s - 2.0 * i, PARTIAL_C, 1.0);
@@ -478,8 +493,17 @@ fn check_box(cv: &mut Canvas, x: f32, y: f32, s: f32, state: u8, p: Pal) {
             s - 1.0,
             0.0,
             None,
-            Some((p.item_box, 1.0, None)),
+            Some((edge, 1.0, None)),
         ),
+    }
+}
+
+/// The outline of a check box in `state` (0 empty, 1 selected, 2 partial).
+fn box_edge(state: u8, p: Pal, classic: bool) -> Rgb {
+    match state {
+        1 => p.on,
+        2 if classic => PARTIAL_C,
+        _ => p.item_box,
     }
 }
 
@@ -587,6 +611,8 @@ fn list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &Ite
             count: n,
             per_row: 1,
         };
+        // the whole row, box and label, is the click target; a cut label shows whole in its tooltip
+        let t = ctx.fonts.fit(&fnt, s, (w_items - tx - 2.0).max(0.0));
         cv.hit(
             ctx.ix
                 .hit(
@@ -597,7 +623,7 @@ fn list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &Ite
                         h: pitch,
                     },
                     act,
-                    Vec::new(),
+                    cut_tip(s, &t),
                 )
                 .map(|h| h.checked(check)),
         );
@@ -607,9 +633,8 @@ fn list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &Ite
         if fluent && st.strict {
             radio(cv, cx, y, bs, state == 1, p.item_box, p.on);
         } else {
-            check_box(cv, cx, y, bs, state, p);
+            check_box(cv, cx, y, bs, state, p, ctx.classic);
         }
-        let t = ctx.fonts.fit(&fnt, s, (w_items - tx - 2.0).max(0.0));
         base_text(cv, ctx, &t, fnt.clone(), p.item, tx, y + base, Anchor::Start);
     };
     for k in (first..n).take(MAX_ITEMS) {
@@ -629,7 +654,8 @@ fn list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &Ite
         } else {
             let i = k.saturating_sub(usize::from(select_all));
             let Some((x, s)) = items.get(i) else {
-                // not held yet (#35): blank until it comes
+                // not held yet (#35)
+                unread(cv, ctx, tx, y + bs / 2.0, (w_items - tx) * 0.6);
                 y += pitch;
                 continue;
             };
@@ -711,6 +737,7 @@ fn tiles(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, items: &It
             per: 1,
             bar: (x0, y0 + th, track, BAR_W),
             thumb: (thumb_x, len),
+            track: (0.0, track),
         };
         crate::hits::scroll_view(cv, ctx, (x0, y0, track, th + BAR_W), v);
         cv.rect(
@@ -853,7 +880,7 @@ fn range(
 ) {
     let p = pal(ctx, st);
     let mut sorted: Vec<Value> = vals.to_vec();
-    sorted.sort_by(cmp_raw);
+    sorted.sort_by(|a, b| cmp_raw(ctx.order, a, b));
     // the column's exact bounds when the snapshot gives them, else those of the rows it holds
     let lo_v = match st.domain.get("min") {
         Some(x) if !x.is_null() => x.clone(),
@@ -1018,7 +1045,7 @@ fn single(
             }
         }
     }
-    vals.sort_by(cmp_raw);
+    vals.sort_by(|a, b| cmp_raw(ctx.order, a, b));
     let num = |x: &Value| x.as_f64().filter(|x| x.is_finite());
     let lo = num(get(&st.domain, "min")).or_else(|| vals.first().and_then(num));
     let hi = num(get(&st.domain, "max")).or_else(|| vals.last().and_then(num));
@@ -1268,7 +1295,8 @@ fn new_list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, items: &Items<'_>
             break;
         }
         let Some((x, s)) = items.get(k) else {
-            // not held yet (#35): blank until it comes
+            // not held yet (#35)
+            unread(cv, ctx, 25.0, y + d / 2.0, (w_items - 30.0) * 0.6);
             y += pitch;
             continue;
         };
@@ -1287,9 +1315,10 @@ fn new_list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, items: &Items<'_>
             count: items.len(),
             per_row: 1,
         };
+        let t = ctx.fonts.fit(&fnt, s, (w_items - 30.0).max(0.0));
         cv.hit(
             ctx.ix
-                .hit(shape, ctx.ix.slicer("slicer_toggle", Some(x)), Vec::new())
+                .hit(shape, ctx.ix.slicer("slicer_toggle", Some(x)), cut_tip(s, &t))
                 .map(|h| h.checked(check)),
         );
         if radio {
@@ -1316,7 +1345,6 @@ fn new_list(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, items: &Items<'_>
                 Some((text_c, 1.0, None)),
             );
         }
-        let t = ctx.fonts.fit(&fnt, s, (w_items - 30.0).max(0.0));
         base_text(
             cv,
             ctx,
@@ -1355,7 +1383,8 @@ fn buttons(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, items: &Items<'_>)
             break;
         }
         let Some((x, s)) = items.get(index) else {
-            // not held yet (#35): blank until it comes
+            // not held yet (#35)
+            unread(cv, ctx, cx + 13.0, cy + bh / 2.0, (bw - 26.0) * 0.6);
             continue;
         };
         let shape = HitShape::Rect {
@@ -1373,9 +1402,10 @@ fn buttons(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, items: &Items<'_>)
             count: items.len(),
             per_row: cols,
         };
+        let t = ctx.fonts.fit(&fnt, s, (bw - 26.0).max(0.0));
         cv.hit(
             ctx.ix
-                .hit(shape, ctx.ix.slicer("slicer_toggle", Some(x)), Vec::new())
+                .hit(shape, ctx.ix.slicer("slicer_toggle", Some(x)), cut_tip(s, &t))
                 .map(|h| h.checked(check)),
         );
         let fill = if on { Some((TILE_ON_C, 1.0)) } else { None };
@@ -1388,7 +1418,6 @@ fn buttons(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, st: &State, items: &Items<'_>)
             fill,
             Some((BUTTON_BORDER_C, 1.0, None)),
         );
-        let t = ctx.fonts.fit(&fnt, s, (bw - 26.0).max(0.0));
         let c = if on { Rgb::WHITE } else { text_c };
         base_text(
             cv,
@@ -1616,6 +1645,74 @@ mod tests {
                 assert_eq!(corner > 230, strict, "item {k}, strict {strict}: corner {corner}");
             }
             assert_eq!((filled, empty), (1, 2), "strict {strict}");
+        }
+    }
+
+    /// A list slicer's boxes, empty or partly selected ("Select all"), are outlined at 3:1 at
+    /// least on the background of every built-in theme, light and dark (G222; WCAG 1.4.11).
+    #[test]
+    fn list_boxes_read_at_three_to_one_in_every_built_in_theme() {
+        let fonts = FontBook::bundled_only();
+        let v = visual(
+            "slicer",
+            text_col(),
+            regions(),
+            json!({"mode": "list", "selected": ["North"], "select_all": true}),
+        );
+        for t in bicraft_visuals::BUILTIN_THEMES {
+            let theme: Value = serde_json::from_str(t.json).unwrap();
+            let bg = theme["background"].as_str().unwrap();
+            let snap = json!({"report": {"theme": theme, "pages": []}});
+            let ctx = Ctx::new(&snap, &fonts, None);
+            let st = state(&v, "list");
+            let p = pal(&ctx, &st);
+            for box_state in [0u8, 2] {
+                let Rgb(r, g, b) = box_edge(box_state, p, ctx.classic);
+                let edge = format!("#{r:02X}{g:02X}{b:02X}");
+                let c = crate::look::contrast(&edge, bg);
+                assert!(c >= 3.0, "{}: box {box_state} {edge} on {bg} is {c:.2}:1", t.id);
+            }
+        }
+    }
+
+    /// A list slicer row's whole width is its click target, and a label cut with an ellipsis
+    /// shows whole in the row's tooltip (G222).
+    #[test]
+    fn a_cut_list_label_shows_whole_in_its_tooltip() {
+        let long = "A region whose name is far too long for the slicer";
+        for ty in ["slicer", "listSlicer"] {
+            let v = visual(
+                ty,
+                text_col(),
+                json!([["North"], [long]]),
+                json!({"mode": "list"}),
+            );
+            let fonts = FontBook::bundled_only();
+            let snap = json!({"report": {"theme": Value::Null, "pages": []}});
+            let mut ctx = Ctx::new(&snap, &fonts, None);
+            ctx.ix = crate::hits::Ix::new(true);
+            ctx.ix.enter("p", &v);
+            let kind = if ty == "listSlicer" { "list" } else { "slicer" };
+            let ds = dataset(&v, "slicer", &ctx);
+            let f = vis_format(&v, "slicer", &ctx);
+            let mut cv = Canvas::new(120.0, 200.0, 1.0).unwrap();
+            slicer_v2(&mut cv, &ds, Bx { w: 120.0, h: 200.0 }, &f, &ctx, &v, kind);
+            let rows: Vec<_> = cv.hits.iter().filter(|h| h.check.is_some()).collect();
+            let label = |h: &crate::hits::Hit| h.check.as_ref().unwrap().label.clone();
+            let north = rows.iter().find(|h| label(h) == "North").expect("North's row");
+            let cut = rows.iter().find(|h| label(h) == long).expect("the long row");
+            assert!(north.tip.is_empty(), "{ty}: {:?}", north.tip);
+            assert_eq!(cut.tip, vec![(String::new(), long.to_string())], "{ty}");
+            // the row's target spans the box and the label
+            let HitShape::Rect { x, w, .. } = cut.shape else {
+                panic!("{ty}: {:?}", cut.shape)
+            };
+            assert!(x <= 1.0 && x + w >= 100.0, "{ty}: {:?}", cut.shape);
+            assert!(
+                cv.texts.iter().any(|t| t.text.ends_with('…')),
+                "{ty}: {:?}",
+                cv.texts
+            );
         }
     }
 

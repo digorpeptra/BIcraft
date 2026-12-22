@@ -350,16 +350,40 @@ fn quoted_name(text: &str, t: &Tok) -> String {
     inner.replace("\"\"", "\"")
 }
 
+/// A name an M text defines: a member of a section document (`shared Query1 = …;`) or a step of
+/// a `let`, with the bytes of its name as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    pub name: String,
+    pub range: Range<usize>,
+    /// A section document's member, not a step.
+    pub member: bool,
+}
+
 /// The names `let` defines in `text` (its steps), in order, each once. A record's fields and a
 /// function's parameters are not steps.
 pub fn bindings(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for n in outline(text) {
+        if !n.member && !out.contains(&n.name) {
+            out.push(n.name);
+        }
+    }
+    out
+}
+
+/// The members of a section document and the steps of every `let` in `text`, in order (a name
+/// defined twice is listed twice). A record's fields and a function's parameters are neither.
+pub fn outline(text: &str) -> Vec<Named> {
     let toks: Vec<Tok> = scan(text, text.len()).into_iter().filter(significant).collect();
     // the open brackets, `l` for a let
     let mut stack: Vec<u8> = Vec::new();
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<Named> = Vec::new();
+    let mut section = false;
     for (i, t) in toks.iter().enumerate() {
         let s = slice(text, t);
         match (t.k, s) {
+            (K::Ident, "section") if stack.is_empty() => section = true,
             (K::Ident, "let") => stack.push(b'l'),
             (K::Ident, "in") => {
                 if let Some(p) = stack.iter().rposition(|c| *c == b'l') {
@@ -377,23 +401,36 @@ pub fn bindings(text: &str) -> Vec<String> {
                     stack.truncate(p);
                 }
             }
-            (K::Ident | K::Quoted { closed: true }, _) if stack.last() == Some(&b'l') => {
+            (K::Punct, ";") if section => stack.clear(),
+            (K::Ident | K::Quoted { closed: true }, _) if stack.is_empty() || stack.last() == Some(&b'l') => {
                 let before = i.checked_sub(1).and_then(|j| toks.get(j));
-                let after_let_or_comma = before.is_some_and(|b| {
-                    let bs = slice(text, b);
-                    (b.k == K::Ident && bs == "let") || (b.k == K::Punct && bs == ",")
-                });
+                let after = |words: &[&str], puncts: &[&str]| {
+                    before.is_some_and(|b| {
+                        let bs = slice(text, b);
+                        (b.k == K::Ident && words.contains(&bs)) || (b.k == K::Punct && puncts.contains(&bs))
+                    })
+                };
+                let member = stack.is_empty();
+                let starts = if member {
+                    section && after(&["shared"], &[";"])
+                } else {
+                    after(&["let"], &[","])
+                };
                 let then_equals = toks
                     .get(i + 1)
                     .is_some_and(|n| n.k == K::Punct && slice(text, n) == "=");
-                if after_let_or_comma && then_equals {
+                if starts && then_equals {
                     let name = if t.k == K::Ident {
                         s.to_string()
                     } else {
                         quoted_name(text, t)
                     };
-                    if !name.is_empty() && !out.contains(&name) {
-                        out.push(name);
+                    if !name.is_empty() {
+                        out.push(Named {
+                            name,
+                            range: t.start..t.end,
+                            member,
+                        });
                     }
                 }
             }

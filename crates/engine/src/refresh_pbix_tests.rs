@@ -648,6 +648,35 @@ fn a_parallel_pbix_load_writes_the_serial_bytes() {
     assert!(parallel == serial, "the parallel load wrote other bytes");
 }
 
+/// Every text column a refresh hands the encoder is marked canonical for how the encoder stores
+/// it, so that it is not made canonical again there (G236).
+#[test]
+fn a_pbix_refresh_hands_over_canonical_text() {
+    let dir = TempDir::new("pbix-refresh-canonical");
+    let (_s, path, data) = fixture(&dir);
+    let (_, _, g) = gather_fixture(&path, &data, 1, None).unwrap();
+    let mut texts = 0;
+    for values in &g.data.tables {
+        let t = g.model.table(&values.name).unwrap();
+        let calculated = t.partitions.iter().any(|p| p.source_type == "calculated");
+        for c in &values.columns {
+            if !c
+                .values
+                .distinct()
+                .iter()
+                .any(|v| matches!(v, CellValue::Text(_)))
+            {
+                continue;
+            }
+            let imported = !calculated && t.column(&c.name).unwrap().expression.is_none();
+            let storage = crate::datasrc::text_storage(&g.model, imported);
+            assert!(c.values.is_canonical(&storage), "'{}'[{}]", values.name, c.name);
+            texts += 1;
+        }
+    }
+    assert!(texts > 0);
+}
+
 /// A panic while a table loads on a worker is that table's error only: the others load, the
 /// gather fails naming it (G106).
 #[test]

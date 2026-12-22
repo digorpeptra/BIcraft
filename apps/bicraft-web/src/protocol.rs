@@ -251,6 +251,8 @@ pub enum Route<'a> {
     Events,
     Interact,
     Asset(&'a str),
+    /// Fonts for characters (`bicraft_render::face_server::path`).
+    Font(&'a str),
     /// The control channel's request stream and replies (`bicraft-cli view --control`).
     ControlEvents,
     ControlReply,
@@ -284,6 +286,7 @@ pub fn url(root: &str, route: &Route<'_>, cfg: &Config) -> String {
         Route::Events => "api/events".to_string(),
         Route::Interact => "api/interact".to_string(),
         Route::Asset(id) => format!("api/asset/{id}"),
+        Route::Font(ask) => format!("api/font/{ask}"),
         Route::ControlEvents => "api/control/events".to_string(),
         Route::ControlReply => "api/control/reply".to_string(),
         Route::Download(id) => format!("api/download/{id}"),
@@ -300,14 +303,44 @@ pub fn limit(route: &Route<'_>) -> u64 {
         Route::State => MAX_SNAPSHOT_BYTES,
         Route::Asset(_) => MAX_ASSET_BYTES,
         Route::Download(_) => MAX_EXPORT_BYTES,
+        Route::Font(_) => bicraft_render::face_server::MAX_ANSWER as u64 + (1 << 20),
         Route::Events | Route::Interact | Route::ControlEvents | Route::ControlReply => 1 << 20,
     }
 }
 
-/// A snapshot answer: the JSON, or the failure (a 404 is the view gone).
+/// The parts of the app page (`bicraft-view`'s `webui/app.html`) that hold the report in words for
+/// screen readers: the hidden copy, its live region and the report (docs/webui.md, "Screen
+/// readers").
+pub const WORDS_ID: &str = "bicraft_words";
+pub const WORDS_STATUS_ID: &str = "bicraft_words_status";
+pub const WORDS_REPORT_ID: &str = "bicraft_words_report";
+
+/// The server's error code for a workspace that is missing, or closed to the caller
+/// (`bicraft_mcp::http::WORKSPACE_NOT_FOUND`).
+const WORKSPACE_NOT_FOUND: i64 = -31002;
+
+/// A snapshot answer: the JSON, or the failure (a 404 is the view gone, or the workspace closed
+/// to the caller by the server's code).
 pub fn read_state(status: u16, body: &[u8]) -> Result<Value, Failure> {
+    if status == 404 && error_code(body) == Some(WORKSPACE_NOT_FOUND) {
+        return Err(Failure::NoWorkspace);
+    }
     classify(status, body, true)?;
     serde_json::from_slice(body).map_err(|e| Failure::Protocol(e.to_string()))
+}
+
+fn error_code(body: &[u8]) -> Option<i64> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    v.pointer("/error/code")?.as_i64()
+}
+
+/// Whether a refused snapshot means that the caller's access to the report has ended, so the page
+/// stops asking and says so (docs/embedding.md, "When access ends"): an embed token or a reader's
+/// sign-in refused, or the workspace closed to them. `reader`: the page is an embed page, or its
+/// caller a reader (an editor keeps the window, with its unsaved input, and an error). A server
+/// that cannot be reached, is busy or forgot the view is not an end: those are retried.
+pub fn access_ended(f: &Failure, reader: bool) -> bool {
+    reader && matches!(f, Failure::Unauthorized | Failure::NoWorkspace)
 }
 
 /// An interaction's answer as the window takes it: the action's result, or the reason it was
@@ -379,6 +412,7 @@ pub fn role(snap: &Value) -> Option<String> {
 pub fn wording(f: &Failure) -> String {
     match f {
         Failure::ViewGone => "the server forgot this view (a restart?): reload the page".into(),
+        Failure::Unauthorized => "your sign-in has ended: reload the page to sign in again".into(),
         other => other.to_string(),
     }
 }
@@ -412,7 +446,9 @@ pub enum Refusal {
     /// The server's limit or a 503 (its caps on open views, its memory, a busy workspace): the
     /// tab closes and the tab strip shows the message.
     Limit(String),
-    /// Anything else (the file cannot be opened, credentials): an error in the tab.
+    /// The credentials are refused (an embed token expired or revoked).
+    Unauthorized,
+    /// Anything else (the file cannot be opened): an error in the tab.
     Error(String),
 }
 
@@ -421,7 +457,10 @@ pub fn read_session(status: u16, body: &[u8]) -> Result<DocView, Refusal> {
     if status == 429 || status == 503 {
         return Err(Refusal::Limit(message(body)));
     }
-    classify(status, body, false).map_err(|e| Refusal::Error(wording(&e)))?;
+    classify(status, body, false).map_err(|e| match e {
+        Failure::Unauthorized => Refusal::Unauthorized,
+        e => Refusal::Error(wording(&e)),
+    })?;
     let v: Value = serde_json::from_slice(body)
         .map_err(|e| Refusal::Error(Failure::Protocol(e.to_string()).to_string()))?;
     let get = |k: &str| v.get(k).and_then(Value::as_str).and_then(hex32);
@@ -612,6 +651,56 @@ mod tests {
         assert_eq!(
             url("/w/s/view/", &Route::Download(V), &server),
             format!("/w/s/view/api/download/{V}?v={V}")
+        );
+    }
+
+    /// The page and the app agree on where the report's words go, in a live region and a part that
+    /// is hidden from sight only: `display: none` or `aria-hidden` would hide it from a screen
+    /// reader too.
+    #[test]
+    fn the_app_page_has_room_for_the_report_in_words() {
+        let page = include_str!("../../../crates/view/src/webui/app.html");
+        let tag = |id: &str| {
+            let at = page.find(&format!("id=\"{id}\"")).unwrap();
+            let start = page[..at].rfind('<').unwrap();
+            &page[start..at + page[at..].find('>').unwrap()]
+        };
+        for id in [WORDS_ID, WORDS_STATUS_ID, WORDS_REPORT_ID] {
+            assert!(
+                !tag(id).contains("aria-hidden") && !tag(id).contains("hidden"),
+                "{id}"
+            );
+        }
+        assert!(tag(WORDS_STATUS_ID).contains("aria-live=\"polite\""));
+        let style = page.split_once(&format!("#{WORDS_ID} {{")).unwrap().1;
+        let style = style.split_once('}').unwrap().0;
+        assert!(
+            !style.contains("display") && !style.contains("visibility"),
+            "{style}"
+        );
+    }
+
+    #[test]
+    fn a_readers_refused_credentials_end_the_access_and_failures_do_not() {
+        let refused = |status, body: Value| read_state(status, body.to_string().as_bytes()).unwrap_err();
+        let gone = json!({"error": {"code": -31010, "message": "this view expired: reload the page"}});
+        let closed = json!({"error": {"code": WORKSPACE_NOT_FOUND, "message": "no such workspace"}});
+        let revoked = json!({"error": {"code": -31001, "message": "embed token revoked"}});
+        for f in [refused(401, revoked.clone()), refused(404, closed)] {
+            assert!(access_ended(&f, true), "{f}");
+            assert!(!access_ended(&f, false), "an editor keeps the window: {f}");
+        }
+        for f in [
+            refused(404, gone),
+            refused(503, json!({"error": "busy"})),
+            refused(429, json!({"error": "too many requests"})),
+            Failure::Network("offline".into()),
+        ] {
+            assert!(!access_ended(&f, true), "{f}");
+        }
+        assert_eq!(
+            read_session(401, revoked.to_string().as_bytes()),
+            Err(Refusal::Unauthorized)
         );
     }
 
@@ -842,7 +931,7 @@ mod tests {
         assert!(
             matches!(read_session(409, br#"{"error":{"message":"the file cannot be opened"}}"#), Err(Refusal::Error(m)) if m.contains("cannot be opened"))
         );
-        assert!(matches!(read_session(401, b""), Err(Refusal::Error(_))));
+        assert_eq!(read_session(401, b""), Err(Refusal::Unauthorized));
         assert!(matches!(
             read_session(200, br#"{"view":"x","token":"y"}"#),
             Err(Refusal::Error(_))

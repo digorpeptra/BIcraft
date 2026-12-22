@@ -16,3 +16,5 @@ testsupport/rendertest/** -text
 *.der binary
 *.rda binary
 *.rds binary
+# the maintainers' development scripts stay out of the public tree, which is made with `git archive`
+/oracles export-ignore

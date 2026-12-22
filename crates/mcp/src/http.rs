@@ -190,6 +190,9 @@ pub struct HttpConfig {
     pub log_sink: Option<LogSink>,
     /// Serve the live viewer of each workspace at `/w/<id>/view/` ([`viewer`]). Default on.
     pub viewer: bool,
+    /// The fonts the browser app gets the characters it lacks from (`GET …/view/api/font/…`):
+    /// `--font-dir`, `BICRAFT_FONT_DIRS` and the system's on the command line. Default none.
+    pub faces: Arc<bicraft_render::face_server::FaceServer>,
     /// Read-only copies of saved files kept for readers at most (one per file; [`readview`]).
     /// Default 1.
     pub viewer_copies: usize,
@@ -325,6 +328,7 @@ impl Default for HttpConfig {
             log_format: LogFormat::Text,
             log_sink: None,
             viewer: true,
+            faces: Arc::default(),
             viewer_copies: 1,
             max_viewers: 256,
             max_concurrent_reads: 4,
@@ -450,6 +454,8 @@ struct State {
     /// The embed tokens an owner revoked (docs/embedding.md), kept beside the logins when they
     /// are kept on disk.
     embed_revoked: Mutex<bicraft_auth::embed::RevokedIds>,
+    /// The embed tokens this process issued, for the owners' list (never the tokens).
+    embed_issued: Mutex<bicraft_auth::embed::IssuedTokens>,
     /// Viewer event streams open now.
     viewer_streams: AtomicUsize,
     /// The last revision of each workspace's closed sessions ([`State::revision_floor`]).
@@ -572,6 +578,7 @@ impl HttpServer {
             views: Mutex::new(HashMap::new()),
             logins: Mutex::new(logins),
             embed_revoked: Mutex::new(embed_revoked),
+            embed_issued: Mutex::new(Default::default()),
             rate: config.rate_limit.map(ratelimit::Buckets::new),
             failures: config.auth_failure_limit.map(ratelimit::Buckets::new),
             viewer_streams: AtomicUsize::new(0),
@@ -1614,10 +1621,11 @@ fn authorize(
     });
     let key = readview::identity_key(&identity);
     state.admit_identity(&key)?;
-    let roles = viewer::served_roles(auth, &identity, id);
-    auth.access(&identity, id)
-        .map(|a| Some((a, key, roles)))
-        .ok_or_else(|| Reject::new(Status::NotFound, None, WORKSPACE_NOT_FOUND, "no such workspace"))
+    let access = auth
+        .access(&identity, id)
+        .ok_or_else(|| Reject::new(Status::NotFound, None, WORKSPACE_NOT_FOUND, "no such workspace"))?;
+    let roles = viewer::served_roles(auth, &identity, id)?;
+    Ok(Some((access, key, roles)))
 }
 
 fn valid_id(id: &Value) -> bool {

@@ -175,14 +175,13 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         .get("cultures_added")
                         .and_then(Value::as_array)
                         .map_or(0, Vec::len);
-                    match l {
-                        Lang::En => format!(
-                            "Set {n} translation(s), added {added} culture(s). Undo reverts the import."
-                        ),
-                        Lang::Fr => format!(
-                            "{n} traduction(s) définie(s), {added} culture(s) ajoutée(s). Annuler rétablit l'état d'avant l'import."
-                        ),
-                    }
+                    crate::tr!(
+                        l,
+                        "Set {n} translation(s), added {added} culture(s). Undo reverts the import.",
+                        "{n} traduction(s) définie(s), {added} culture(s) ajoutée(s). Annuler rétablit l'état d'avant l'import.",
+                        n,
+                        added
+                    )
                 }
                 Err(e) => format!("✕ {}", clip(e, 600)),
             };
@@ -209,13 +208,12 @@ fn poll(app: &mut App) {
         Picked::Cancelled => {}
         Picked::Failed(e) => d.preview = Some(Err(e)),
         Picked::File { name, bytes } if bytes.len() > MAX_FILE_BYTES => {
-            d.preview = Some(Err(format!(
-                "{name}: {} ({} MB)",
-                l.t(
-                    "the file is larger than the limit",
-                    "le fichier dépasse la limite"
-                ),
-                MAX_FILE_BYTES >> 20
+            d.preview = Some(Err(crate::tr!(
+                l,
+                "{name}: the file is larger than the limit ({max} MB)",
+                "{name} : le fichier dépasse la limite ({max} MB)",
+                name,
+                max = MAX_FILE_BYTES >> 20
             )));
         }
         Picked::File { name, bytes } => {
@@ -393,11 +391,12 @@ fn export_body(app: &mut App, ui: &mut Ui, d: &mut Export, l: Lang, close: &mut 
             Some(Ok(v)) => {
                 let rows = v.get("rows").and_then(Value::as_u64).unwrap_or(0);
                 let path = v.get("path").and_then(Value::as_str).unwrap_or("");
-                format!(
-                    "✓ {} {} ({rows} {})",
-                    l.t("Written:", "Écrit :"),
-                    clip(path, 200),
-                    l.t("rows", "lignes")
+                crate::tr!(
+                    l,
+                    "✓ Written: {path} ({rows} rows)",
+                    "✓ Écrit : {path} ({rows} lignes)",
+                    path = clip(path, 200),
+                    rows
                 )
             }
         };
@@ -559,23 +558,24 @@ fn preview_list(ui: &mut Ui, v: &Value, l: Lang, t: &Tokens) {
         count(v, "stale_count"),
         count(v, "invalid_count"),
     );
-    let summary = match l {
-        Lang::En => format!(
-            "{changed} translation(s) to set, {} culture(s) to add; {unknown} row(s) for objects no longer in the model, {stale} stale, {invalid} unusable.",
-            added.len()
-        ),
-        Lang::Fr => format!(
-            "{changed} traduction(s) à définir, {} culture(s) à ajouter ; {unknown} ligne(s) d'objets absents du modèle, {stale} périmée(s), {invalid} inutilisable(s).",
-            added.len()
-        ),
-    };
+    let summary = crate::tr!(
+        l,
+        "{changed} translation(s) to set, {count} culture(s) to add; {unknown} row(s) for objects no longer in the model, {stale} stale, {invalid} unusable.",
+        "{changed} traduction(s) à définir, {count} culture(s) à ajouter ; {unknown} ligne(s) d'objets absents du modèle, {stale} périmée(s), {invalid} inutilisable(s).",
+        changed,
+        count = added.len(),
+        unknown,
+        stale,
+        invalid
+    );
     let r = ui.label(RichText::new(&summary).font(theme::bold(13.0)));
     crate::keyboard::live_region(ui.ctx(), r.id, &summary);
     if !added.is_empty() {
-        ui.label(format!(
-            "{} {}",
-            l.t("Cultures added:", "Cultures ajoutées :"),
-            added.join(", ")
+        ui.label(crate::tr!(
+            l,
+            "Cultures added: {added}",
+            "Cultures ajoutées : {added}",
+            added = added.join(", ")
         ));
     }
     let list = |k: &str| -> Vec<Value> {
@@ -617,12 +617,15 @@ fn preview_list(ui: &mut Ui, v: &Value, l: Lang, t: &Tokens) {
                         clip(s(&x, "reason"), 160)
                     };
                     ui.label(
-                        RichText::new(format!(
-                            "⚠ {} {row} · {}: {} {} · {why}",
-                            l.t("row", "ligne"),
-                            l.t(en, fr),
-                            s(&x, "kind"),
-                            clip(s(&x, "object"), 80)
+                        RichText::new(crate::tr!(
+                            l,
+                            "⚠ row {row} · {what}: {kind} {object} · {why}",
+                            "⚠ ligne {row} · {what} : {kind} {object} · {why}",
+                            row,
+                            what = l.t(en, fr),
+                            kind = s(&x, "kind"),
+                            object = clip(s(&x, "object"), 80),
+                            why
                         ))
                         .color(t.text),
                     );

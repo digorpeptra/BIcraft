@@ -490,6 +490,12 @@ impl Rules {
         Rules { rules }
     }
 
+    /// Whether a rule formats rows or cells, not only the whole visual: its colours read every
+    /// row (a scale's ends).
+    pub(super) fn reads_rows(&self) -> bool {
+        self.rules.iter().any(|r| !matches!(r.slot, Slot::Visual(_)))
+    }
+
     /// The fields the rules read.
     pub(super) fn fields(&self) -> impl Iterator<Item = &FieldRef> {
         self.rules

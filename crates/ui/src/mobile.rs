@@ -333,7 +333,7 @@ pub fn view_group(app: &mut App, ui: &mut Ui) {
                 let r = widgets::small_button(ui, icon, label, state.is_ok(), false);
                 let r = match &state {
                     Ok(()) => r.on_hover_text(tip),
-                    Err(why) => r.on_disabled_hover_text(format!("{} {why}", l.t("Unavailable:", "Indisponible :"))),
+                    Err(why) => r.on_disabled_hover_text(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why)),
                 };
                 if r.clicked() {
                     run_page(app, id);
@@ -347,7 +347,7 @@ pub fn view_group(app: &mut App, ui: &mut Ui) {
 /// step; the selection is cleared.
 pub fn run_page(app: &mut App, id: &'static str) {
     if let Err(why) = ribbon::state(app, id) {
-        app.status = format!("{} {why}", app.lang.t("Unavailable:", "Indisponible :"));
+        app.status = crate::tr!(app.lang, "Unavailable: {why}", "Indisponible : {why}", why);
         return;
     }
     let Some(page) = app.page_names().get(app.active_page()).map(|p| p.0.clone()) else {
@@ -713,7 +713,7 @@ fn drop_target(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
 /// selects it.
 fn place(app: &mut App, visual: &str, r: Rect) {
     if let Err(why) = ribbon::state(app, "visual.mobile") {
-        app.status = format!("{} {why}", app.lang.t("Unavailable:", "Indisponible :"));
+        app.status = crate::tr!(app.lang, "Unavailable: {why}", "Indisponible : {why}", why);
         return;
     }
     let Some(page) = app.page_names().get(app.active_page()).map(|p| p.0.clone()) else {
@@ -923,7 +923,7 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
                     pick = Some(r.name.clone());
                 }
                 if let Err(why) = &can {
-                    resp.on_hover_text(format!("{} {why}", l.t("Read-only:", "Lecture seule :")));
+                    resp.on_hover_text(crate::tr!(l, "Read-only: {why}", "Lecture seule : {why}", why));
                 }
             }
         });

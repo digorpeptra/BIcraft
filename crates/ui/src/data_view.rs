@@ -593,12 +593,18 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         let skipped = arr(v.get("not_applied")).len();
                         let mut note = format!("{what} · {applied}");
                         if skipped > 0 {
-                            note.push_str(&format!(
-                                " · {skipped} {}",
-                                l.t(
-                                    "filter(s) not applied to the rows",
-                                    "filtre(s) non appliqué(s) aux lignes"
-                                )
+                            note.push_str(" · ");
+                            note.push_str(&crate::trn!(
+                                l,
+                                skipped,
+                                [
+                                    "{n} filter not applied to the rows",
+                                    "{n} filters not applied to the rows"
+                                ],
+                                [
+                                    "{n} filtre non appliqué aux lignes",
+                                    "{n} filtres non appliqués aux lignes"
+                                ]
                             ));
                         }
                         note
@@ -770,16 +776,21 @@ pub fn status(app: &App) -> Option<String> {
     }
     let table = dv.table.as_deref()?;
     let n = dv.row_count?;
-    let mut t = format!("{} {table} · {}", l.t("Table:", "Table :"), rows(n));
-    if let Some(total) = dv.total_rows.filter(|t| *t != n) {
-        t.push_str(&format!(
-            " {} {}",
-            l.t("of", "sur"),
-            crate::answer::count(total, l)
-        ));
-    }
+    let mut t = crate::tr!(l, "Table: {table}", "Table : {table}", table);
+    t.push_str(" · ");
+    t.push_str(&match dv.total_rows.filter(|t| *t != n) {
+        Some(total) => crate::tr!(
+            l,
+            "{rows} of {total}",
+            "{rows} sur {total}",
+            rows = rows(n),
+            total = crate::answer::count(total, l)
+        ),
+        None => rows(n),
+    });
     if let Some(c) = &dv.column {
-        t.push_str(&format!(" · {} {c}", l.t("column", "colonne")));
+        t.push_str(" · ");
+        t.push_str(&crate::tr!(l, "column {c}", "colonne {c}", c));
     }
     Some(t)
 }
@@ -990,7 +1001,8 @@ fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                                 16.0 + 14.0 * depth as f32,
                                 &t,
                             );
-                            let label = format!("{} {leaf}", l.t("Display folder", "Dossier d'affichage"));
+                            let label =
+                                crate::tr!(l, "Display folder {leaf}", "Dossier d'affichage {leaf}", leaf);
                             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
                             crate::keyboard::context_menu(&r, |ui| {
                                 let st = |id: &str| crate::object_menus::state_in(&states, id);
@@ -1007,7 +1019,7 @@ fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                         let con = shown_col.as_deref() == Some(c.as_str());
                         let icon = if calc { Icon::Calculator } else { Icon::Column };
                         let r = row(ui, icon, c, con, false, indent, &t);
-                        let label = format!("{} {name}[{c}]", l.t("Column", "Colonne"));
+                        let label = crate::tr!(l, "Column {name}[{c}]", "Colonne {name}[{c}]", name, c);
                         r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, con, &label));
                         if r.clicked() {
                             pick_column = Some((name.clone(), c.clone()));
@@ -1044,7 +1056,7 @@ fn pane_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                         continue;
                     }
                     let r = row(ui, Icon::List, name, false, false, 0.0, &t);
-                    let label = format!("{} {name}", l.t("Preview query", "Aperçu de la requête"));
+                    let label = crate::tr!(l, "Preview query {name}", "Aperçu de la requête {name}", name);
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
                     if r.on_hover_text(l.t(
                         "Preview the query's first rows",
@@ -1177,10 +1189,11 @@ fn grid_ui(app: &mut App, ui: &mut Ui) {
         && app.cmd.data.stat.is_none()
     {
         ui.label(
-            RichText::new(format!(
-                "{} {}",
-                l.t("No data to show:", "Aucune donnée à afficher :"),
-                clip(&r, 400)
+            RichText::new(crate::tr!(
+                l,
+                "No data to show: {r}",
+                "Aucune donnée à afficher : {r}",
+                r = clip(&r, 400)
             ))
             .color(t.text_dim),
         );
@@ -1267,11 +1280,11 @@ fn copy_selection(app: &mut App, ctx: &egui::Context) {
     ctx.copy_text(text);
     let l = app.lang;
     app.status = if missing > 0 {
-        format!(
-            "{} ({} {})",
-            l.t("Copied", "Copié"),
-            crate::answer::count(missing, l),
-            l.t("rows not read yet left out", "lignes pas encore lues omises")
+        crate::tr!(
+            l,
+            "Copied ({missing} rows not read yet left out)",
+            "Copié ({missing} lignes pas encore lues omises)",
+            missing = crate::answer::count(missing, l)
         )
     } else {
         l.t(
@@ -1984,10 +1997,7 @@ const CATEGORIES: &[(&str, &str, &str)] = &[
 fn label_of<'a>(list: &[(&str, &'a str, &'a str)], code: &'a str, l: Lang) -> &'a str {
     list.iter()
         .find(|(c, _, _)| *c == code)
-        .map_or(code, |(_, en, fr)| match l {
-            Lang::En => en,
-            Lang::Fr => fr,
-        })
+        .map_or(code, |(_, en, fr)| l.t(en, fr))
 }
 
 /// A picker of the Column tools: its label, the current choice, the choices; returns the code
@@ -2010,10 +2020,7 @@ fn picker(
                 .width(150.0)
                 .show_ui(ui, |ui| {
                     for (code, en, fr) in list {
-                        let text = match l {
-                            Lang::En => *en,
-                            Lang::Fr => *fr,
-                        };
+                        let text = l.t(en, fr);
                         if ui.selectable_label(*code == current, text).clicked() && *code != current {
                             picked = Some((*code).to_string());
                         }
@@ -2224,10 +2231,5 @@ pub fn point_at(app: &App, pos: egui::Pos2) -> Option<(Value, Option<Value>, Opt
 
 /// `1 row`, `3,000 rows` in the chrome's language.
 pub fn rows_text(n: usize, l: Lang) -> String {
-    let word = if n == 1 {
-        l.t("row", "ligne")
-    } else {
-        l.t("rows", "lignes")
-    };
-    format!("{} {word}", crate::answer::count(n, l))
+    crate::answer::rows_text(n, l)
 }

@@ -46,7 +46,7 @@ fn up_to_ties(words: &[Option<String>], order: &[u64]) -> Vec<u64> {
     let mut run: Vec<u64> = Vec::new();
     for &n in order {
         if let Some(&last) = run.last()
-            && super::compares("=", &val(last), &val(n)) != Some(true)
+            && super::compares(super::TextOrder::default(), "=", &val(last), &val(n)) != Some(true)
         {
             run.sort_by_key(|n| words[*n as usize - 1].clone());
             out.append(&mut run);
@@ -285,7 +285,12 @@ fn min_max_and_topn_of_a_stored_column_follow_desktop() {
             let [a, b] = raw[..] else {
                 continue;
             };
-            let tie = super::compares("=", &V::Text(a.into()), &V::Text(b.into())) == Some(true);
+            let tie = super::compares(
+                super::TextOrder::default(),
+                "=",
+                &V::Text(a.into()),
+                &V::Text(b.into()),
+            ) == Some(true);
             let filter = format!(", Words[Word] IN {{{}}}", vals.join(", "));
             let t = format!("CALCULATETABLE(VALUES(Words[Word]){filter})");
             let q = format!(
@@ -414,8 +419,8 @@ fn assert_order_follows(doc: &Value) {
     for (i, a) in words.iter().enumerate() {
         for (j, b) in words.iter().enumerate() {
             let want = group[i].cmp(&group[j]);
-            let lt = super::compares("<", &val(a), &val(b));
-            let eq = super::compares("=", &val(a), &val(b));
+            let lt = super::compares(super::TextOrder::default(), "<", &val(a), &val(b));
+            let eq = super::compares(super::TextOrder::default(), "=", &val(a), &val(b));
             if lt != Some(want.is_lt()) || eq != Some(want.is_eq()) {
                 wrong.push(format!("{a:?} {b:?}: Desktop {want:?}, lt {lt:?} eq {eq:?}"));
             }

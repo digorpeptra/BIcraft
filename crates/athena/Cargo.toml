@@ -20,12 +20,12 @@ bicraft-sigv4.workspace = true
 # x-amz-date (ISO 8601 basic), as crates/amazons3 writes it.
 jiff.workspace = true
 # The client request token of StartQueryExecution (SystemRandom), and the fake endpoint's own
-# signature check (HMAC-SHA256, SHA-256): the ring rustls and crates/sigv4 already use.
-ring = "0.17"
+# signature check (HMAC-SHA256, SHA-256): the aws-lc-rs rustls and crates/sigv4 already use.
+aws-lc-rs.workspace = true
 serde_json.workspace = true
-# The same blocking HTTP(S) client as crates/amazons3 (rustls with ring, webpki-roots): no async
+# The same blocking HTTP(S) client as crates/amazons3 (rustls with aws-lc-rs, webpki-roots): no async
 # runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
 # The DSN's settings under ODBC.INI in the registry, read only (MIT OR Apache-2.0, safe API;

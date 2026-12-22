@@ -159,13 +159,12 @@ pub fn apply_start_page(app: &mut App) {
         }
         Some(_) => {}
         None => {
-            app.status = app
-                .lang
-                .t(
-                    "No page named {}: the report's own page is shown",
-                    "Aucune page nommée {} : la page du rapport est affichée",
-                )
-                .replace("{}", &wanted);
+            app.status = crate::tr!(
+                app.lang,
+                "No page named {name}: the report's own page is shown",
+                "Aucune page nommée {name} : la page du rapport est affichée",
+                name = wanted
+            );
         }
     }
 }
@@ -308,6 +307,100 @@ enum Act {
     Task(crate::backstage::Task),
 }
 
+/// What the server says a frame's token lets it export (`view.embed_export`, docs/embedding.md,
+/// "Export and print"); `None` outside a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameExports {
+    pub pdf: bool,
+    pub data: bool,
+}
+
+pub fn frame_exports(app: &App) -> Option<FrameExports> {
+    let v = app.loaded.as_ref()?.snap.pointer("/view/embed_export")?;
+    let on = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
+    Some(FrameExports {
+        pdf: on("pdf"),
+        data: on("data"),
+    })
+}
+
+/// Why command `id` is not available in a frame whose token does not allow that export (the
+/// server refuses it whatever the window shows).
+pub fn frame_refusal(app: &App, id: &str) -> Option<&'static str> {
+    let x = frame_exports(app)?;
+    let refused = match id {
+        "visual.export_data" => !x.data,
+        "report.export_pdf" | "report.print" => !x.pdf,
+        _ => false,
+    };
+    refused.then(|| {
+        app.lang.t(
+            "this frame does not allow this export",
+            "ce cadre n'autorise pas cet export",
+        )
+    })
+}
+
+/// A frame whose token allows it: Export to PDF and Print of the page shown, above the report
+/// (the reading views' toolbar has its own).
+pub fn frame_toolbar(app: &mut App, ui: &mut Ui) {
+    if !app.report_loaded() || frame_exports(app).is_none_or(|x| !x.pdf) {
+        return;
+    }
+    let l = app.lang;
+    let t = Tokens::of(app.prefs.theme);
+    // one export at a time
+    let idle = !app.cmd.frame_export;
+    let mut action = None;
+    let r = egui::Panel::top("bicraft-frame-toolbar")
+        .exact_size(30.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(t.chrome)
+                .inner_margin(egui::Margin::symmetric(10, 0)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let label = l.t("Export to PDF", "Exporter en PDF");
+                let r = widgets::small_button(ui, Icon::Export, label, idle, false).on_hover_text(l.t(
+                    "Export the page shown to a PDF file",
+                    "Exporter la page affichée dans un fichier PDF",
+                ));
+                if r.clicked() && idle {
+                    action = Some(crate::actions::view_export_pdf(
+                        json!("current"),
+                        false,
+                        false,
+                        false,
+                    ));
+                }
+                let r = widgets::small_button(ui, Icon::Print, l.t("Print", "Imprimer"), idle, false)
+                    .on_hover_text(l.t("Print the page shown", "Imprimer la page affichée"));
+                if r.clicked() && idle {
+                    action = Some(crate::actions::view_print(json!("current"), false));
+                }
+            });
+        });
+    crate::keyboard::section(app, ui, Section::Ribbon, r.response.rect);
+    if let Some(mut action) = action {
+        crate::actions::put_scroll(&mut action, &app.scroll);
+        app.cmd.frame_export = app.send_then(
+            "report.export_pdf",
+            |tag| crate::source::Request::Export { tag, action },
+            crate::app::Then::FrameExport,
+        );
+    }
+}
+
+/// The server answered a frame's Export to PDF or Print (the browser saved or printed the file).
+pub fn frame_exported(app: &mut App, result: Result<Value, String>) {
+    app.cmd.frame_export = false;
+    match result {
+        Ok(_) => app.error = None,
+        Err(e) => app.error = Some(format!("✕ {}", crate::export_dialog::reason(app.lang, &e))),
+    }
+}
+
 /// The reading views' page tabs: the report's pages a reader sees (hidden pages left out, the
 /// page on screen kept), selected by a click, Enter or Space; nothing that edits pages.
 pub fn page_tabs(app: &mut App, ui: &mut Ui) {
@@ -420,6 +513,45 @@ pub fn exit_control(app: &mut App, ui: &mut Ui) {
         };
         set(app, back);
     }
+}
+
+/// The words of [`ended_view`]: what happened, and what to do.
+pub fn ended_words(l: crate::i18n::Lang) -> (&'static str, &'static str) {
+    (
+        l.t(
+            "Your access to this report has ended",
+            "Votre accès à ce rapport a pris fin",
+        ),
+        l.t(
+            "Reload the page, or ask the owner of the report for access.",
+            "Rechargez la page ou demandez l'accès au propriétaire du rapport.",
+        ),
+    )
+}
+
+/// What the window shows once the caller's access to the report has ended (`App::ended`: an
+/// embed token or a sign-in revoked or expired), alone: no data, a plain sentence and what to do,
+/// announced through a polite live region.
+pub fn ended_view(app: &App, ui: &mut Ui) {
+    let t = Tokens::of(app.prefs.theme);
+    let (title, what) = ended_words(app.lang);
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::NONE
+                .fill(t.canvas)
+                .inner_margin(egui::Margin::same(24)),
+        )
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.35).max(0.0));
+                let text =
+                    |s: &str, font| egui::Label::new(egui::RichText::new(s).font(font).color(t.text)).wrap();
+                let r = ui.add(text(title, theme::bold(18.0)));
+                crate::keyboard::live_region(ui.ctx(), r.id, &format!("{title}. {what}"));
+                ui.add_space(8.0);
+                ui.add(text(what, theme::font(14.0)));
+            });
+        });
 }
 
 #[cfg(test)]

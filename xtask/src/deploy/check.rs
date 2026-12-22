@@ -875,6 +875,14 @@ fn check_controller_templates(deployment: &str, rbac: &str, crd: &str, errors: &
             errors.push(format!("{CTL}/templates/deployment.yaml: `{needed}` missing"));
         }
     }
+    // a reader grant's model roles are separated by commas (docs/auth.md "Model roles")
+    if !deployment.contains(
+        "{{- with .Values.auth.readerGrants }}\n            - name: BICRAFT_AUTH_READER_GRANTS\n              value: {{ join \";\" . | quote }}",
+    ) {
+        errors.push(format!(
+            "{CTL}/templates/deployment.yaml: auth.readerGrants must reach BICRAFT_AUTH_READER_GRANTS joined by `;`: a grant's workspaces and model roles hold commas"
+        ));
+    }
     if deployment.matches("runAsNonRoot: true").count() < 2
         || deployment.matches("type: RuntimeDefault").count() < 2
     {
@@ -1192,7 +1200,8 @@ pub fn check_manifest(
     for w in &workspaces {
         let granted = grants.split([';', ' ']).any(|g| {
             g.rsplit_once('=')
-                .is_some_and(|(_, ws)| ws.split(',').any(|x| x == "*" || x == *w))
+                .map(|(_, ws)| ws.split_once(':').map_or(ws, |(ws, _roles)| ws))
+                .is_some_and(|ws| ws.split(',').any(|x| x == "*" || x == *w))
         });
         if !granted {
             err(format!("no grant opens the workspace {w}"));
@@ -1391,6 +1400,11 @@ mod tests {
         assert!(e.iter().any(|m| m.contains("delete")), "{e:?}");
         let mut e = Vec::new();
         check_controller_templates(&d.replace("readOnlyRootFilesystem: true", ""), &r, &c, &mut e);
+        assert_eq!(e.len(), 1, "{e:?}");
+        e.clear();
+        let joined = "READER_GRANTS\n              value: {{ join \";\"";
+        assert!(d.contains(joined));
+        check_controller_templates(&d.replace(joined, &joined.replace(';', ",")), &r, &c, &mut e);
         assert!(!e.is_empty());
     }
 
@@ -1437,6 +1451,10 @@ mod tests {
         assert!(manifest_errors("replicas: 1", "replicas: 1").is_empty());
         // a reader grant opens the workspace too
         assert!(manifest_errors("name: BICRAFT_AUTH_GRANTS", "name: BICRAFT_AUTH_READER_GRANTS").is_empty());
+        // and one that names model roles after its workspaces
+        let grant = "GRANTS\n              value: token:agent=main";
+        assert!(manifest_errors(grant, &format!("{grant}:West,North%20West")).is_empty());
+        assert!(!manifest_errors(grant, "GRANTS\n              value: token:agent=other:main").is_empty());
         for (from, to, why) in [
             ("replicas: 1", "replicas: 2", "replicas"),
             ("type: Recreate", "type: RollingUpdate", "Recreate"),

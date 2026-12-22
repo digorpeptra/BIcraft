@@ -31,6 +31,7 @@ bicraft-model = { path = "../crates/model" }
 bicraft-dax = { path = "../crates/dax" }
 bicraft-tmsl = { path = "../crates/tmsl" }
 bicraft-tmdl = { path = "../crates/tmdl" }
+bicraft-diff = { path = "../crates/diff" }
 bicraft-metadata = { path = "../crates/metadata" }
 bicraft-pbir = { path = "../crates/pbir" }
 bicraft-layout = { path = "../crates/layout-bb" }
@@ -201,6 +202,20 @@ bench = false
 [[bin]]
 name = "tmdl_read"
 path = "fuzz_targets/tmdl_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tmdl_merge"
+path = "fuzz_targets/tmdl_merge.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_merge"
+path = "fuzz_targets/json_merge.rs"
 test = false
 doc = false
 bench = false

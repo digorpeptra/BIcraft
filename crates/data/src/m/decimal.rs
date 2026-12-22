@@ -251,6 +251,19 @@ impl Dec {
         (mant < LIMIT).then_some(Dec::raw(mant, 0, v < 0))
     }
 
+    /// The signed mantissa and scale of a decimal of at most 63 bits not read from text (what a
+    /// conversion to a whole number or a currency gives); [`Dec::of_small`] gives it back.
+    pub fn small(&self) -> Option<(i64, u8)> {
+        let m = i64::try_from(self.lo).ok()?;
+        (self.hi == 0 && !self.parsed && !(self.neg && m == 0))
+            .then_some((if self.neg { -m } else { m }, self.scale))
+    }
+
+    /// The decimal of a signed mantissa and a scale (at most 28), as [`Dec::small`] gives them.
+    pub fn of_small(m: i64, scale: u8) -> Dec {
+        Dec::raw(u128::from(m.unsigned_abs()), scale.min(28), m < 0)
+    }
+
     pub fn is_zero(&self) -> bool {
         self.mant() == 0
     }

@@ -2,7 +2,7 @@
 //!
 //! Each oracle case holds `legacy/` (a generated legacy PBIP project, `cargo xtask layout-oracle`)
 //! and `desktop/definition/` (the PBIR folder Desktop wrote when it upgraded that project on save,
-//! `tools/layout-oracle/run.ps1`). Two cases are committed under `tests/fixtures/layout-oracle/`
+//! `oracles/layout-oracle/run.ps1`). Two cases are committed under `tests/fixtures/layout-oracle/`
 //! (Desktop 2.159.883.0) and always run; the eight local ones under
 //! `%BICRAFT_TESTDATA%\layout-oracle\` (Desktop 2.158) run when that folder exists. Each legacy
 //! project is converted with `file.convert` (`report_format: "pbir"`) and every PBIR document is
@@ -222,7 +222,7 @@ fn local_pairs_match_desktop() {
     let oracle = root.join("layout-oracle");
     if !oracle.is_dir() {
         eprintln!(
-            "note: {} is missing (tools/layout-oracle/run.ps1); skipped",
+            "note: {} is missing (oracles/layout-oracle/run.ps1); skipped",
             oracle.display()
         );
         return;

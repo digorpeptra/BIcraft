@@ -741,8 +741,16 @@ The snapshot gives each column's mapping as `model.tables[].columns[].aggregatio
 TMSL and PBIX round trips (a new PBIX and an opened one) are in
 `crates/engine/tests/model/aggregations_tests.rs`.
 
-**Unchecked**: the files were not opened in Power BI Desktop; the dialog's wording, the order of
-its summarization list and whether Desktop allows a Dual detail table were not compared.
+Power BI Desktop 2.161.851.0 (Store edition, French UI), 2026-12-22: a PBIX with a DirectQuery
+detail table (a server that does not exist) and an Import aggregation table mapped by
+`table.set_aggregations` (`groupBy`, `sum`, `countTableRows`, precedence 5). Desktop first shows
+the prompt it shows for any model of several data sources, then opens the file; the file it saves
+holds the mappings and the precedence unchanged. It asked how to connect to the detail table's
+server before it drew any visual, also one the aggregation table could answer alone, so which
+queries it answers from the aggregation table was not observed.
+
+**Unchecked**: the dialog's wording, the order of its summarization list and whether Desktop
+allows a Dual detail table were not compared.
 
 ### Aggregation hits (2026-12-20)
 

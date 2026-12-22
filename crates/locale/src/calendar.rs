@@ -90,6 +90,16 @@ fn carry_month(y: i64, m: i64) -> (i64, i64) {
     (y.saturating_add(k.div_euclid(12)), k.rem_euclid(12) + 1)
 }
 
+/// The Gregorian year of `year` as a culture whose years run `offset` ahead writes it
+/// ([`crate::Locale::gregorian_year`]).
+pub fn gregorian_year(year: i64, offset: i64) -> i64 {
+    if offset > 0 && (2400..3000).contains(&year) {
+        year.saturating_sub(offset)
+    } else {
+        year
+    }
+}
+
 /// (year, month 1–12, day 1–31) of a serial's day.
 pub fn civil_from_serial(x: i64) -> (i64, i64, i64) {
     civil_from_days(x.saturating_add(SERIAL_EPOCH))

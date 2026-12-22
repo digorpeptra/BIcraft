@@ -134,6 +134,18 @@ pub type SignOutSlot = std::rc::Rc<std::cell::RefCell<Option<Result<u64, String>
 /// Ends the window's sign-in on its server ([`Shell::sign_out`]).
 pub type SignOut = Box<dyn Fn(SignOutSlot)>;
 
+/// Takes the faces found for characters the bundled ones lack, from any thread.
+pub type FacesFound = Box<dyn FnOnce(bicraft_render::fallback::Answer) + Send>;
+
+/// Looks for faces with the characters the app's bundled faces lack (Chinese, Japanese, Korean,
+/// Thai, Hindi, Arabic, Hebrew…), away from the window's thread ([`crate::faces`]).
+pub struct FindFaces {
+    pub find: Box<dyn Fn(bicraft_render::fallback::Ask, FacesFound)>,
+    /// The faces come from the server the page is on (else from this computer): what the message
+    /// for characters without a face says to do.
+    pub on_server: bool,
+}
+
 /// Most documents open at once in one window (each holds a source: an engine session on the
 /// desktop, with its model and data). Opening one more is refused with a message.
 pub const MAX_DOCS: usize = 8;
@@ -206,6 +218,11 @@ pub struct Shell {
     /// `POST /w/<id>/view/api/logout`, docs/auth.md, "Signing out"), offered beside the role in
     /// the status bar; none: no sign-out (the desktop's token is its own to drop).
     pub sign_out: Option<SignOut>,
+    /// The language given to [`crate::App::new`] was asked for (the desktop's `--lang`), not the
+    /// system's: it is used whatever the settings say.
+    pub lang_given: bool,
+    /// Finds faces for the characters the bundled ones lack; none: they draw as boxes.
+    pub find_faces: Option<FindFaces>,
     /// The operating system asks for high contrast (the browser: `forced-colors: active` or
     /// `prefers-contrast: more`): a window without a theme preference starts in the
     /// high-contrast theme with the report pages in high contrast. The desktop sets it from
@@ -249,6 +266,8 @@ impl Shell {
             print: None,
             view_exports: false,
             sign_out: None,
+            lang_given: false,
+            find_faces: None,
             system_high_contrast: false,
             system_contrast: None,
             placement: bicraft_env::Placement::PerUser,

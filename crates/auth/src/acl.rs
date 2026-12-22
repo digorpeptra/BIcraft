@@ -105,11 +105,21 @@ pub struct Grant {
     /// The semantic model's roles this grant gives a reader (`model_roles`; empty: none). Only
     /// on reader grants: an editor can change the model's roles, so roles would not hold for one.
     pub model_roles: Vec<String>,
+    /// What `CUSTOMDATA()` returns for this grant's readers under those roles (`custom_data` in
+    /// the configuration file; needs `model_roles`).
+    pub custom_data: Option<String>,
 }
 
 /// Most model roles one grant names, and the longest role name.
 const MAX_MODEL_ROLES: usize = 64;
-const MAX_ROLE_NAME: usize = 256;
+pub(crate) const MAX_ROLE_NAME: usize = 256;
+/// The longest `CUSTOMDATA()` text of a grant or an embed token, in characters.
+pub const MAX_CUSTOM_DATA: usize = 1024;
+
+/// Whether `s` can be a `CUSTOMDATA()` text: 1 to [`MAX_CUSTOM_DATA`] characters, no control one.
+pub fn valid_custom_data(s: &str) -> bool {
+    !s.is_empty() && s.chars().count() <= MAX_CUSTOM_DATA && !s.chars().any(char::is_control)
+}
 
 fn parse_model_roles(v: &Value) -> Result<Vec<String>, String> {
     let list = v
@@ -136,6 +146,31 @@ fn parse_model_roles(v: &Value) -> Result<Vec<String>, String> {
         }
     }
     Ok(out)
+}
+
+/// The model roles of a grant's text: names separated by commas, each percent-encoded where it
+/// holds a separator (`%20` a space, `%2C` a comma, `%3B` a semicolon, `%3D` an equals sign, `%25`
+/// a percent sign). Checked as the file's `model_roles`: an empty list or name is an error, never
+/// a grant without roles.
+fn role_names(text: &str) -> Result<Vec<String>, String> {
+    let names = text
+        .split(',')
+        .map(|n| percent_decode(n).map(Value::String))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("a model role name has a broken `%` escape (`%25` is a percent sign)")?;
+    parse_model_roles(&Value::Array(names))
+}
+
+/// `%XX` decoded; `None` for a broken escape or text that is not UTF-8.
+fn percent_decode(s: &str) -> Option<String> {
+    let mut parts = s.split('%');
+    let mut out = parts.next()?.as_bytes().to_vec();
+    for p in parts {
+        let hex = p.get(..2).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        out.push(u8::from_str_radix(hex, 16).ok()?);
+        out.extend_from_slice(p.get(2..)?.as_bytes());
+    }
+    String::from_utf8(out).ok()
 }
 
 fn parse_access(s: &str) -> Result<Access, String> {
@@ -176,28 +211,39 @@ impl Grant {
     }
 
     /// [`Grant::parse_text`] with an explicit access level (`--reader-grant`,
-    /// `BICRAFT_AUTH_READER_GRANTS`).
+    /// `BICRAFT_AUTH_READER_GRANTS`). A reader grant may name the model's roles after its
+    /// workspaces, `SUBJECT=WORKSPACES:ROLES` (`group:west=sales:West,North%20West`): no workspace
+    /// id holds a `:`, so a grant without roles reads as it always did.
     pub fn parse_text_as(s: &str, access: Access) -> Result<Grant, String> {
-        let (subject, ws) = s.rsplit_once('=').ok_or(format!(
+        let (subject, rest) = s.rsplit_once('=').ok_or(format!(
             "`{s}`: a grant is SUBJECT=WORKSPACES (e.g. group:bi-team=*)"
         ))?;
+        let (ws, model_roles) = match rest.split_once(':') {
+            None => (rest, Vec::new()),
+            Some(_) if access != Access::Reader => {
+                return Err(format!("`{s}`: only a reader grant names model roles"));
+            }
+            Some((ws, roles)) => (ws, role_names(roles).map_err(|e| format!("`{s}`: {e}"))?),
+        };
         let list: Vec<&str> = ws.split(',').map(str::trim).filter(|w| !w.is_empty()).collect();
         Ok(Grant {
             subject: Subject::parse(subject)?,
             workspaces: parse_workspaces(&list)?,
             access,
-            model_roles: Vec::new(),
+            model_roles,
+            custom_data: None,
         })
     }
 
     /// `{"subject": "group:bi-team", "workspaces": "*" | ["sales"], "access": "editor",
-    /// "model_roles": ["West"]}` (`model_roles` on a reader grant only).
+    /// "model_roles": ["West"], "custom_data": "tenant-7"}` (`model_roles` on a reader grant only,
+    /// `custom_data` with `model_roles` only).
     pub fn parse_json(v: &Value) -> Result<Grant, String> {
         let o = v.as_object().ok_or("an ACL entry is an object")?;
         for k in o.keys() {
             if !matches!(
                 k.as_str(),
-                "subject" | "workspaces" | "access" | "model_roles" | "comment"
+                "subject" | "workspaces" | "access" | "model_roles" | "custom_data" | "comment"
             ) {
                 return Err(format!("ACL entry: unknown field `{k}`"));
             }
@@ -231,11 +277,24 @@ impl Grant {
                     .into(),
             );
         }
+        let custom_data = match o.get("custom_data") {
+            None => None,
+            Some(Value::String(s)) if valid_custom_data(s) => Some(s.clone()),
+            Some(_) => {
+                return Err(format!(
+                    "ACL entry: `custom_data` is a text of 1 to {MAX_CUSTOM_DATA} characters, no control character"
+                ));
+            }
+        };
+        if custom_data.is_some() && model_roles.is_empty() {
+            return Err("ACL entry: `custom_data` needs `model_roles`, which apply it".into());
+        }
         Ok(Grant {
             subject: Subject::parse(subject)?,
             workspaces: parse_workspaces(&list)?,
             access,
             model_roles,
+            custom_data,
         })
     }
 }
@@ -277,4 +336,30 @@ impl Acl {
         }
         out
     }
+
+    /// The text `CUSTOMDATA()` returns for `id` on `workspace` under [`Acl::model_roles`]: the one
+    /// the matching grants give (`None`: none does, it is blank). `Err` when two of them give
+    /// different texts: neither may be chosen for the reader, so nothing is shown.
+    pub fn custom_data(&self, id: &Identity, workspace: &str) -> Result<Option<String>, CustomDataConflict> {
+        if self.access(id, workspace) != Some(Access::Reader) {
+            return Ok(None);
+        }
+        let mut found: Option<&String> = None;
+        for d in self
+            .grants
+            .iter()
+            .filter(|g| g.workspaces.contains(workspace) && g.subject.matches(id))
+            .filter_map(|g| g.custom_data.as_ref())
+        {
+            if found.is_some_and(|f| f != d) {
+                return Err(CustomDataConflict);
+            }
+            found = Some(d);
+        }
+        Ok(found.cloned())
+    }
 }
+
+/// Two grants of one reader give different `CUSTOMDATA()` texts ([`Acl::custom_data`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustomDataConflict;

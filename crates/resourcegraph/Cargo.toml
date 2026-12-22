@@ -20,9 +20,9 @@ bicraft-env.workspace = true
 serde_json.workspace = true
 # datetime columns (ISO 8601, UTC), as crates/azstorage reads them.
 jiff.workspace = true
-# The same blocking HTTP(S) client as crates/kusto and crates/cosmosdb (rustls with ring,
+# The same blocking HTTP(S) client as crates/kusto and crates/cosmosdb (rustls with aws-lc-rs,
 # webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 bicraft-resourcegraph = { path = ".", features = ["fake-server"] }

@@ -1,0 +1,15 @@
+What Power BI Desktop drew, answered or wrote for synthetic reports and models we generated
+with BIcraft's own commands, recorded as our own data. Each JSON file states its source in its
+`source` field: the Desktop version, the date, what was opened and how it was read. No Desktop
+file, image, text of Microsoft's or timing is kept.
+
+overflow_g165.json: Power BI Desktop 2.161.851.0 (Microsoft Store, French UI), 2026-12-21; the
+report written by `cargo xtask oracle-gen overflow` and `bicraft-cli run`, read from Desktop's
+report view DOM with oracles/render-oracle/overflow.mjs (G165, docs/render.md "What Desktop drew of
+overflowing visuals").
+
+chart_min_size.json: Power BI Desktop 2.161.851.0, 2026-12-22; charts of 156 sizes, which of them
+drew their data (docs/render.md "The smallest chart Desktop draws").
+
+text_languages.json: Power BI Desktop 2.161.851.0, 2026-12-22; the texts of a French, a Turkish
+and a German model, grouped and matched by its engine (docs/formats/vertipaq-system-tables.md §5).

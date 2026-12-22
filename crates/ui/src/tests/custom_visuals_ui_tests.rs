@@ -204,7 +204,7 @@ fn remove_a_custom_visual_asks_when_visuals_use_it() {
     steps(&mut h, 3);
     // a visual uses it: nothing sent before the confirmation
     assert_ne!(h.state().sent.last().unwrap().id, "visual.remove_custom");
-    assert!(h.query_by_label_contains("drawn as placeholders").is_some());
+    assert!(h.query_by_label_contains("drawn as a placeholder").is_some());
     h.get_by_label("Remove it, keep the visuals").click();
     until(&mut h, "the removal", |a| customs(a).is_empty());
     let c = h.state().sent.last().unwrap();

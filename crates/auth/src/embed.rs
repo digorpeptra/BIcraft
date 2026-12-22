@@ -15,6 +15,8 @@
 //! | `iat`, `exp` | issued and expiry times (Unix seconds); at most [`MAX_TTL_SECS`] apart |
 //! | `roles` | the model roles the viewer reads the data through (may be empty) |
 //! | `user` | the name `USERPRINCIPALNAME()` returns under those roles (needs `roles`) |
+//! | `custom_data` | the text `CUSTOMDATA()` returns under those roles (needs `roles`; absent: blank) |
+//! | `export` | what the frame's reader may export, of `pdf` and `data` ([`Exports`]; absent: nothing) |
 //! | `jti` | the token's id: 128 random bits, so two tokens are never equal |
 //!
 //! A token is valid while its signature and times hold, so changing the secret invalidates every
@@ -29,6 +31,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use crate::acl::{MAX_CUSTOM_DATA, valid_custom_data};
 use crate::{Secret, b64, tokens};
 
 /// The prefix of an embed token.
@@ -51,6 +54,9 @@ const MAX_NAME: usize = 256;
 const MAX_ID: usize = 64;
 /// Revoked token ids a server keeps at most (each until its token's expiry, 24 h at most).
 pub const MAX_REVOKED: usize = 4096;
+/// Issued tokens a server lists per workspace at most, and the most bytes of their names.
+pub const MAX_ISSUED: usize = 256;
+pub const MAX_ISSUED_BYTES: usize = 256 * 1024;
 /// What the signature covers before the payload.
 const CONTEXT: &str = "bicraft-embed-v1.";
 
@@ -93,19 +99,62 @@ impl EmbedKey {
     }
 
     fn sign(&self, payload_b64: &str) -> Vec<u8> {
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.0.0);
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &self.0.0);
         let mut msg = String::with_capacity(CONTEXT.len().saturating_add(payload_b64.len()));
         msg.push_str(CONTEXT);
         msg.push_str(payload_b64);
-        ring::hmac::sign(&key, msg.as_bytes()).as_ref().to_vec()
+        aws_lc_rs::hmac::sign(&key, msg.as_bytes()).as_ref().to_vec()
     }
 
     fn verify(&self, payload_b64: &str, sig: &[u8]) -> bool {
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.0.0);
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &self.0.0);
         let mut msg = String::with_capacity(CONTEXT.len().saturating_add(payload_b64.len()));
         msg.push_str(CONTEXT);
         msg.push_str(payload_b64);
-        ring::hmac::verify(&key, msg.as_bytes(), sig).is_ok()
+        aws_lc_rs::hmac::verify(&key, msg.as_bytes(), sig).is_ok()
+    }
+}
+
+/// What a frame's reader may export (docs/embedding.md, "Export and print"): nothing unless the
+/// token says so.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Exports {
+    /// The report's pages to a PDF file, and Print.
+    pub pdf: bool,
+    /// A visual's data (Export data), as the report's export setting allows.
+    pub data: bool,
+}
+
+impl Exports {
+    /// The permissions by name, as a token carries them.
+    pub fn names(self) -> Vec<&'static str> {
+        [(self.pdf, "pdf"), (self.data, "data")]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect()
+    }
+
+    /// The permissions named (`None`: an unknown name).
+    pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<Exports> {
+        let mut out = Exports::default();
+        for name in names {
+            match name {
+                "pdf" => out.pdf = true,
+                "data" => out.data = true,
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// Whether the viewer export `action` (`export_pdf`, `print`, `export_data`) is allowed.
+    /// Every other export is not, whatever the permissions.
+    pub fn allows(self, action: &str) -> bool {
+        match action {
+            "export_pdf" | "print" => self.pdf,
+            "export_data" => self.data,
+            _ => false,
+        }
     }
 }
 
@@ -116,6 +165,9 @@ pub struct EmbedGrant {
     pub file: String,
     pub roles: Vec<String>,
     pub user: Option<String>,
+    /// What `CUSTOMDATA()` returns (`None`: blank).
+    pub custom_data: Option<String>,
+    pub exports: Exports,
     /// Expiry (Unix seconds).
     pub expires: u64,
     /// The token's id (`jti`), by which an owner revokes it.
@@ -124,10 +176,19 @@ pub struct EmbedGrant {
 
 impl EmbedGrant {
     /// What the token grants, as a short stable key (hex SHA-256 of the workspace, the file, the
-    /// roles and the user): two tokens with the same scope open the same report the same way, so
-    /// a frame handed a renewed token keeps its view (docs/embedding.md, "Renewal in the frame").
+    /// roles, the user, the custom data and the exports): two tokens with the same scope open the same report
+    /// the same way, so a frame handed a renewed token keeps its view (docs/embedding.md, "Renewal
+    /// in the frame").
     pub fn scope(&self) -> String {
-        let doc = json!([self.workspace, self.file, self.roles, self.user]).to_string();
+        let doc = json!([
+            self.workspace,
+            self.file,
+            self.roles,
+            self.user,
+            self.custom_data,
+            self.exports.names()
+        ])
+        .to_string();
         b64::hex(&tokens::digest(&doc))
     }
 }
@@ -149,6 +210,9 @@ pub struct EmbedRequest {
     pub file: String,
     pub roles: Vec<String>,
     pub user: Option<String>,
+    /// What `CUSTOMDATA()` returns for the token's reader (`None`: blank).
+    pub custom_data: Option<String>,
+    pub exports: Exports,
     /// The token's life in seconds ([`MIN_TTL_SECS`] to [`MAX_TTL_SECS`]).
     pub ttl_secs: u64,
 }
@@ -253,6 +317,16 @@ pub fn check_request(r: &EmbedRequest) -> Result<(), String> {
             return Err("an effective user needs model roles (`--role`), which apply it".into());
         }
     }
+    if let Some(d) = &r.custom_data {
+        if !valid_custom_data(d) {
+            return Err(format!(
+                "the custom data is a text of 1 to {MAX_CUSTOM_DATA} characters, no control character"
+            ));
+        }
+        if r.roles.is_empty() {
+            return Err("custom data needs model roles (`--role`), which apply it".into());
+        }
+    }
     Ok(())
 }
 
@@ -266,7 +340,7 @@ pub fn issue_at(key: &EmbedKey, r: &EmbedRequest, now: u64) -> Result<Issued, St
     check_request(r)?;
     let exp = now.saturating_add(r.ttl_secs);
     let jti = tokens::random_hex(16)?;
-    let payload = json!({
+    let mut payload = json!({
         "v": 1,
         "ws": r.workspace,
         "file": r.file,
@@ -277,8 +351,18 @@ pub fn issue_at(key: &EmbedKey, r: &EmbedRequest, now: u64) -> Result<Issued, St
         "user": r.user,
         "jti": jti,
     });
+    if let Some(d) = &r.custom_data {
+        payload["custom_data"] = json!(d);
+    }
+    if r.exports != Exports::default() {
+        payload["export"] = json!(r.exports.names());
+    }
+    let token = sign_payload(key, &payload);
+    if token.len() > MAX_TOKEN_BYTES {
+        return Err("the roles, the user and the custom data are too long for one embed token".into());
+    }
     Ok(Issued {
-        token: sign_payload(key, &payload),
+        token,
         expires_at: exp,
         id: jti,
     })
@@ -351,12 +435,29 @@ pub fn verify_at(key: &EmbedKey, token: &str, workspace: &str, now: u64) -> Resu
         Some(Value::String(u)) if valid_name(u) && !roles.is_empty() => Some(u.clone()),
         Some(_) => return Err(Invalid),
     };
+    let custom_data = match o.get("custom_data") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(d)) if valid_custom_data(d) && !roles.is_empty() => Some(d.clone()),
+        Some(_) => return Err(Invalid),
+    };
+    let exports = match o.get("export") {
+        None | Some(Value::Null) => Exports::default(),
+        Some(Value::Array(a)) if a.len() <= 8 => a
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()
+            .and_then(Exports::from_names)
+            .ok_or(Invalid)?,
+        Some(_) => return Err(Invalid),
+    };
     let id = text("jti").filter(|j| valid_id(j)).ok_or(Invalid)?;
     Ok(EmbedGrant {
         workspace: ws.to_string(),
         file: file.to_string(),
         roles,
         user,
+        custom_data,
+        exports,
         expires: exp,
         id: id.to_string(),
     })
@@ -446,6 +547,82 @@ impl RevokedIds {
     }
 }
 
+/// A token a server process issued, as an owner lists it: never the token itself, nor its user
+/// name or custom data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedToken {
+    /// Its id (`jti`), by which an owner revokes it.
+    pub id: String,
+    pub file: String,
+    pub roles: Vec<String>,
+    pub exports: Exports,
+    /// Expiry (Unix seconds).
+    pub expires: u64,
+}
+
+impl IssuedToken {
+    fn bytes(&self) -> usize {
+        self.roles
+            .iter()
+            .fold(self.id.len().saturating_add(self.file.len()), |n, r| {
+                n.saturating_add(r.len())
+            })
+    }
+}
+
+/// The tokens a server process issued, by workspace, newest last, for the owner's list: kept
+/// in memory until each expires or is revoked, at most [`MAX_ISSUED`] and [`MAX_ISSUED_BYTES`]
+/// a workspace (past that the one that expires first is left out of the list, which says so).
+#[derive(Debug, Default)]
+pub struct IssuedTokens {
+    by_workspace: HashMap<String, Listed>,
+}
+
+#[derive(Debug, Default)]
+struct Listed {
+    tokens: Vec<IssuedToken>,
+    /// The latest expiry of a token left out: the list is complete again after it.
+    left_out_until: u64,
+}
+
+impl IssuedTokens {
+    /// Remembers a token just issued for `workspace` at `now`.
+    pub fn add(&mut self, workspace: &str, token: IssuedToken, now: u64) {
+        let listed = self.by_workspace.entry(workspace.to_string()).or_default();
+        listed.tokens.retain(|t| now < t.expires);
+        listed.tokens.push(token);
+        let mut bytes = listed
+            .tokens
+            .iter()
+            .fold(0usize, |n, t| n.saturating_add(t.bytes()));
+        while listed.tokens.len() > MAX_ISSUED || bytes > MAX_ISSUED_BYTES {
+            let Some((i, _)) = listed.tokens.iter().enumerate().min_by_key(|(_, t)| t.expires) else {
+                break;
+            };
+            let gone = listed.tokens.remove(i);
+            bytes = bytes.saturating_sub(gone.bytes());
+            listed.left_out_until = listed.left_out_until.max(gone.expires);
+        }
+    }
+
+    /// The tokens of `workspace` still valid at `now`, newest first, and whether none was left
+    /// out.
+    pub fn list(&self, workspace: &str, now: u64) -> (Vec<&IssuedToken>, bool) {
+        let Some(listed) = self.by_workspace.get(workspace) else {
+            return (Vec::new(), true);
+        };
+        let tokens = listed.tokens.iter().rev().filter(|t| now < t.expires).collect();
+        (tokens, listed.left_out_until <= now)
+    }
+
+    /// Forgets token `id` of `workspace` (revoked).
+    pub fn remove(&mut self, workspace: &str, id: &str) {
+        if let Some(listed) = self.by_workspace.get_mut(workspace) {
+            listed.tokens.retain(|t| t.id != id);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,6 +637,8 @@ mod tests {
             file: "Sales.pbix".into(),
             roles: vec!["West".into()],
             user: Some("ana@example.com".into()),
+            custom_data: None,
+            exports: Exports::default(),
             ttl_secs: 3600,
         }
     }
@@ -481,6 +660,119 @@ mod tests {
         // two tokens for the same request differ
         assert_ne!(issue_at(&key(), &request(), 1_000_000).unwrap().token, t);
         assert!(!format!("{:?}", key()).contains("7"));
+    }
+
+    /// The custom data is signed with the rest, capped, needs roles to apply it, and is part of
+    /// the scope: a token with another text never takes over a view.
+    #[test]
+    fn custom_data_is_signed_capped_and_part_of_the_scope() {
+        let with = |d: Option<&str>| EmbedRequest {
+            custom_data: d.map(str::to_string),
+            ..request()
+        };
+        let grant = |d: Option<&str>| {
+            let t = issue_at(&key(), &with(d), 1_000_000).unwrap().token;
+            (verify_at(&key(), &t, "sales", 1_000_100).unwrap(), t)
+        };
+        let ((one, token), (two, _), (none, _)) =
+            (grant(Some("tenant-1")), grant(Some("tenant-2")), grant(None));
+        assert_eq!(one.custom_data.as_deref(), Some("tenant-1"));
+        assert_eq!(none.custom_data, None);
+        assert_ne!(one.scope(), two.scope());
+        assert_ne!(one.scope(), none.scope());
+        // another text under the same signature
+        let (p, s) = token.trim_start_matches(PREFIX).split_once('.').unwrap();
+        let doc: Value = serde_json::from_slice(&b64::decode(p).unwrap()).unwrap();
+        let mut other = doc.clone();
+        other["custom_data"] = json!("tenant-2");
+        let forged = format!("{PREFIX}{}.{s}", b64::encode(other.to_string().as_bytes()));
+        assert_eq!(
+            verify_at(&key(), &forged, "sales", 1_000_100),
+            Err(EmbedDenial::Invalid)
+        );
+        // never issued, nor taken when signed: empty, too long, a control character, another
+        // type, or with no roles to apply it
+        let long = "x".repeat(MAX_CUSTOM_DATA + 1);
+        for bad in ["", "a\nb", &long] {
+            assert!(issue_at(&key(), &with(Some(bad)), 1_000_000).is_err());
+        }
+        let no_roles = EmbedRequest {
+            roles: Vec::new(),
+            user: None,
+            ..with(Some("tenant-1"))
+        };
+        assert!(issue_at(&key(), &no_roles, 1_000_000).is_err());
+        for (k, v) in [
+            ("custom_data", json!("")),
+            ("custom_data", json!(long)),
+            ("custom_data", json!(["tenant-1"])),
+            ("roles", json!([])),
+        ] {
+            let mut bad = doc.clone();
+            bad["user"] = Value::Null;
+            bad[k] = v;
+            assert_eq!(
+                verify_at(&key(), &sign_payload(&key(), &bad), "sales", 1_000_100),
+                Err(EmbedDenial::Invalid),
+                "{k}"
+            );
+        }
+        // what is issued is always short enough to be taken
+        let widest = EmbedRequest {
+            roles: (0..64).map(|i| format!("{i:0>250}")).collect(),
+            ..with(Some("tenant-1"))
+        };
+        assert!(issue_at(&key(), &widest, 1_000_000).is_err());
+    }
+
+    /// Nothing is exported unless the token says so; what it says is signed, checked and part of
+    /// the scope.
+    #[test]
+    fn exports_are_off_unless_signed_into_the_token() {
+        let with = |exports: Exports| {
+            let r = EmbedRequest { exports, ..request() };
+            let t = issue_at(&key(), &r, 1_000_000).unwrap().token;
+            (verify_at(&key(), &t, "sales", 1_000_100).unwrap(), t)
+        };
+        let (none, token) = with(Exports::default());
+        assert_eq!(none.exports, Exports::default());
+        for action in ["export_pdf", "print", "export_data"] {
+            assert!(!none.exports.allows(action), "{action}");
+        }
+        let pdf = Exports {
+            pdf: true,
+            data: false,
+        };
+        let (g, _) = with(pdf);
+        assert_eq!(g.exports, pdf);
+        assert!(g.exports.allows("export_pdf") && g.exports.allows("print"));
+        assert!(!g.exports.allows("export_data"));
+        assert_ne!(g.scope(), none.scope());
+        // every other export stays refused, whatever the token says
+        let (all, _) = with(Exports {
+            pdf: true,
+            data: true,
+        });
+        assert!(all.exports.allows("export_data"));
+        for action in ["export_png", "document", "convert", "redact", ""] {
+            assert!(!all.exports.allows(action), "{action}");
+        }
+        let p = token.trim_start_matches(PREFIX).split_once('.').unwrap().0;
+        let doc: Value = serde_json::from_slice(&b64::decode(p).unwrap()).unwrap();
+        for bad in [
+            json!("pdf"),
+            json!(["pdf", "all"]),
+            json!([1]),
+            json!(vec!["pdf"; 9]),
+        ] {
+            let mut d = doc.clone();
+            d["export"] = bad.clone();
+            assert_eq!(
+                verify_at(&key(), &sign_payload(&key(), &d), "sales", 1_000_100),
+                Err(EmbedDenial::Invalid),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -571,6 +863,53 @@ mod tests {
         full.revoke("sales", "one-more", 9_000, 3_000).unwrap();
         assert_eq!(full.len(), 2);
         assert!(r.clone().revoke("sales", "not an id", 9, 1).is_err());
+    }
+
+    #[test]
+    fn issued_tokens_are_listed_newest_first_until_they_expire_within_their_caps() {
+        let token = |id: &str, expires: u64| IssuedToken {
+            id: id.into(),
+            file: "Sales.pbix".into(),
+            roles: vec!["West".into()],
+            exports: Exports::default(),
+            expires,
+        };
+        let mut l = IssuedTokens::default();
+        l.add("sales", token("a", 2_000), 1_000);
+        l.add("sales", token("b", 3_000), 1_000);
+        l.add("hr", token("c", 3_000), 1_000);
+        let ids = |l: &IssuedTokens, ws: &str, now| -> (Vec<String>, bool) {
+            let (t, complete) = l.list(ws, now);
+            (t.iter().map(|t| t.id.clone()).collect(), complete)
+        };
+        // per workspace, newest first, expired ones gone
+        assert_eq!(ids(&l, "sales", 1_500), (vec!["b".into(), "a".into()], true));
+        assert_eq!(ids(&l, "sales", 2_000).0, vec!["b".to_string()]);
+        assert!(ids(&l, "other", 1_500).0.is_empty());
+        // revoked: gone
+        l.remove("sales", "b");
+        assert_eq!(ids(&l, "sales", 1_500).0, vec!["a".to_string()]);
+        // full: the one that expires first is left out, and the list says so until it would
+        // have expired anyway
+        for i in 0..MAX_ISSUED {
+            l.add("sales", token(&format!("t{i}"), 5_000 + i as u64), 1_000);
+        }
+        let (all, complete) = ids(&l, "sales", 1_500);
+        assert_eq!(all.len(), MAX_ISSUED);
+        assert!(!complete && !all.contains(&"a".to_string()));
+        assert!(ids(&l, "sales", 2_000).1, "the token left out has expired");
+        // the names' bytes are capped too
+        let big = IssuedToken {
+            file: "f".repeat(1024),
+            roles: vec!["r".repeat(1000); 64],
+            ..token("big", 9_000)
+        };
+        let mut l = IssuedTokens::default();
+        for _ in 0..8 {
+            l.add("sales", big.clone(), 1_000);
+        }
+        let (t, complete) = l.list("sales", 1_500);
+        assert!(t.len() < 8 && !t.is_empty() && !complete, "{}", t.len());
     }
 
     #[test]

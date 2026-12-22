@@ -271,7 +271,7 @@ mod tests {
                 vec![Val::Text("y".into()), Val::Num(2.0)],
             ],
         };
-        let cc = CCond::compile(&list, &pos, &|_| None).unwrap();
+        let cc = CCond::compile(&list, &pos, &|_| None, Default::default()).unwrap();
         let doms = vec![None, Some(Arc::new(vec![V::Num(1.0), V::Num(2.0), V::Num(3.0)]))];
         let mut budget = 100;
         assert_eq!(
@@ -295,7 +295,7 @@ mod tests {
                 right: Val::Num(1.0),
             }),
         );
-        let not = CCond::compile(&Cond::Not(Box::new(both)), &pos, &|_| None).unwrap();
+        let not = CCond::compile(&Cond::Not(Box::new(both)), &pos, &|_| None, Default::default()).unwrap();
         let mut vals = [text("x"), V::Blank];
         assert_eq!(not.exists(&mut vals, &doms, &mut budget), Some(true));
         assert_eq!(vals[1], V::Blank, "the values given back");

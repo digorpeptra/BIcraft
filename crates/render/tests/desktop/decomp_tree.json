@@ -1,5 +1,5 @@
 {
-  "source": "Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-17: a report we generated (cargo xtask oracle-gen decomp's model and data, our own trees) opened and read through the report page's DOM (xtask/decomposition-tree-oracle/read.mjs, extended to click the scroll arrows and hover a bar). Lengths in report-page pixels; the bar is 130 px wide.",
+  "source": "Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-17: a report we generated (cargo xtask oracle-gen decomp's model and data, our own trees) opened and read through the report page's DOM (oracles/decomposition-tree-oracle/read.mjs, extended to click the scroll arrows and hover a bar). Lengths in report-page pixels; the bar is 130 px wide.",
   "bar_width": 130,
   "negative_bars": {
     "note": "Net = SUM(Amount) - 1.7 * SUM(Cost) by Product from the root (X01) and under West (X13): a level holding a negative value puts zero in the middle of the bar; positive bars grow right from it, negative ones left, both scaled so the largest absolute value fills half the bar. A level without a negative (the regions of X13) keeps zero at the left. Negative bars take #12239E with no negativeBarColor set; the values show with their minus sign.",

@@ -1,5 +1,5 @@
 //! Compares `FORMAT` and `VALUE` with what the engine of Power BI Desktop returned for the corpus
-//! of tools/locale-oracle/gen_cases.mjs (tests/oracle/cases.json → tests/oracle/expected.json),
+//! of oracles/locale-oracle/gen_cases.mjs (tests/oracle/cases.json → tests/oracle/expected.json),
 //! culture by culture. The agreement rates are recorded in docs/formats/locales.md.
 
 use bicraft_locale::{Locale, parse, vb};

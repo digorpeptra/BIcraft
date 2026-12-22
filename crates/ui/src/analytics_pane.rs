@@ -798,14 +798,11 @@ fn add_ui(
             let name = l.t(en, fr);
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(l.t(
-                        if upper { "Upper bound" } else { "Lower bound" },
-                        if upper {
-                            "Borne supérieure"
-                        } else {
-                            "Borne inférieure"
-                        },
-                    ))
+                    egui::RichText::new(if upper {
+                        l.t("Upper bound", "Borne supérieure")
+                    } else {
+                        l.t("Lower bound", "Borne inférieure")
+                    })
                     .small(),
                 );
                 if let Some(p) = measure_combo(ui, &cx.measures, cur.as_deref(), name) {
@@ -820,11 +817,13 @@ fn add_ui(
         ready = new_bounds.1.is_some() || new_bounds.2.is_some();
     }
     let ok = cx.enabled.is_ok() && ready;
-    let label = format!("{} {title}", l.t("Add", "Ajouter"));
+    let label = crate::tr!(l, "Add {title}", "Ajouter {title}", title);
     let r = ui.add_enabled(ok, egui::Button::new(format!("+ {}", l.t("Add", "Ajouter"))));
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ok, &label));
     let r = match (&cx.enabled, ready) {
-        (Err(why), _) => r.on_disabled_hover_text(format!("{} {why}", l.t("Unavailable:", "Indisponible :"))),
+        (Err(why), _) => {
+            r.on_disabled_hover_text(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why))
+        }
         (_, false) => r.on_disabled_hover_text(l.t(
             "Pick an upper or a lower bound first.",
             "Choisissez d'abord une borne supérieure ou inférieure.",
@@ -863,7 +862,7 @@ fn item_ui(ui: &mut Ui, cx: &mut Cx<'_>, k: &KindSpec, i: usize, n: usize) {
             .map_or_else(|| head.clone(), |s| clip(s, 40));
         ui.label(egui::RichText::new(shown).strong().color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let name = format!("{} {head}", l.t("Remove", "Supprimer"));
+            let name = crate::tr!(l, "Remove {head}", "Supprimer {head}", head);
             if remove_button(ui, l, &name, cx.enabled.is_ok()) {
                 cx.send = Some(without(&cx.list, i));
             }
@@ -873,7 +872,7 @@ fn item_ui(ui: &mut Ui, cx: &mut Cx<'_>, k: &KindSpec, i: usize, n: usize) {
     let on = item.get("show").and_then(Value::as_bool).unwrap_or(true);
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(l.t("Show", "Afficher")).small());
-        let name = format!("{head} {}", l.t("Show", "Afficher"));
+        let name = crate::tr!(l, "{head} Show", "{head} Afficher", head);
         let r = widgets::switch(ui, on, cx.enabled.is_ok(), &name);
         if r.clicked() && cx.enabled.is_ok() {
             cx.send = Some(with_option(
@@ -1084,7 +1083,13 @@ fn raw_card(ui: &mut Ui, cx: &mut Cx<'_>, raw: &[usize]) {
                     .to_string();
                 ui.horizontal(|ui| {
                     ui.label(format!("{} {}", n + 1, clip(&object, 40)));
-                    let name = format!("{} {object} {}", l.t("Remove", "Supprimer"), n + 1);
+                    let name = crate::tr!(
+                        l,
+                        "Remove {object} {n}",
+                        "Supprimer {object} {n}",
+                        object,
+                        n = n + 1
+                    );
                     if remove_button(ui, l, &name, cx.enabled.is_ok()) {
                         cx.send = Some(without(&cx.list, *i));
                     }

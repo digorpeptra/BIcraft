@@ -150,7 +150,7 @@ bicraft-webdata = { workspace = true, features = ["fake-server"] }
 # the local OAuth 2.0 provider of the sign-in tests
 bicraft-auth = { workspace = true, features = ["fake-provider"] }
 # SHA-256 of the corpus files (tests/corpus.rs; already in the tree through rustls)
-ring = "0.17"
+aws-lc-rs.workspace = true
 # gzip partitions of the fake Snowflake account (testsupport/fake_snowflake.rs; already in the tree)
 flate2.workspace = true
 

@@ -2120,7 +2120,7 @@ fn values_written_by_column_load_as_rows_do() {
                     }
                     format!("{all:?}")
                 }
-                Ok(Chunked::Whole(t)) => format!("{:?}", shape(&t)),
+                Ok(Chunked::Whole(t)) => format!("{:?}", shape(&t.into_table().unwrap())),
                 Err(e) => format!("error {e}"),
             };
             assert_eq!(

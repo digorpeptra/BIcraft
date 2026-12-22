@@ -24,6 +24,8 @@ pub struct Names<'a> {
     pub pm: &'a str,
     pub date_separator: &'a str,
     pub time_separator: &'a str,
+    /// Added to the Gregorian year a pattern prints ([`Locale::year_offset`]).
+    pub year_offset: i64,
 }
 
 /// A date and time broken into fields.
@@ -204,10 +206,11 @@ pub fn format_pattern(p: &DateParts, pattern: &str, names: &Names) -> String {
                 }
             }
             'y' => {
+                let year = p.year.saturating_add(names.year_offset);
                 if n <= 2 {
-                    pad(&mut out, p.year.rem_euclid(100), n);
+                    pad(&mut out, year.rem_euclid(100), n);
                 } else {
-                    pad(&mut out, p.year, n.min(9));
+                    pad(&mut out, year, n.min(9));
                 }
             }
             'h' => pad(&mut out, i64::from(h12), n.min(2)),
@@ -323,7 +326,11 @@ pub fn standard_pattern(spec: &str, loc: &Locale) -> Option<String> {
 
 /// Formats with a standard (one letter) or custom .NET pattern in culture `loc`.
 pub fn format(p: &DateParts, spec: &str, loc: &Locale) -> String {
-    let names = loc.names();
+    let mut names = loc.names();
+    if matches!(spec, "s" | "u") {
+        // the sortable formats are the invariant culture's: Gregorian years
+        names.year_offset = 0;
+    }
     match standard_pattern(spec, loc) {
         Some(pattern) => format_pattern(p, &pattern, &names),
         None => format_pattern(p, spec, &names),

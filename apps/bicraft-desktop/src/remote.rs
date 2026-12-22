@@ -20,16 +20,22 @@
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, Sender};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bicraft_ui::remote::{
-    COMMAND_HEADERS, Failure, MAX_ANSWER_BYTES, MAX_ASSET_BYTES, MAX_SNAPSHOT_BYTES, asset_ids, classify,
-    command_answer, command_body, read_files, valid_workspace, view_base, workspace_base,
+    COMMAND_HEADERS, Failure, MAX_ANSWER_BYTES, MAX_ASSET_BYTES, MAX_EMBED_BYTES, MAX_SNAPSHOT_BYTES,
+    asset_ids, classify, command_answer, command_body, embed_answer, embed_request, read_files,
+    valid_workspace, view_base, workspace_base,
 };
-use bicraft_ui::source::{Assets, Link, Loaded, Request, Server, Update, WsFile};
+use bicraft_ui::source::{Assets, EmbedCall, Link, Loaded, Request, Server, Update, WsFile};
 use serde_json::Value;
+
+/// How often a running command's cancel flag is looked at ([`Client::command_until`]).
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+/// Longest wait for an answer.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The client of one workspace's viewer.
 pub struct Client {
@@ -57,7 +63,7 @@ impl Client {
     pub fn new(server: &Server) -> Client {
         let token = server.token.trim();
         Client {
-            agent: agent(Some(Duration::from_secs(120))),
+            agent: agent(Some(ANSWER_TIMEOUT)),
             base: view_base(&server.url, &server.workspace),
             ws_base: workspace_base(&server.url, &server.workspace),
             auth: (!token.is_empty()).then(|| format!("Bearer {token}")),
@@ -75,7 +81,11 @@ impl Client {
     }
 
     fn post(&self, url: &str) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
-        let r = self.agent.post(url);
+        self.post_on(&self.agent, url)
+    }
+
+    fn post_on(&self, agent: &ureq::Agent, url: &str) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
+        let r = agent.post(url);
         match &self.auth {
             Some(a) => r.header("Authorization", a),
             None => r,
@@ -101,7 +111,43 @@ impl Client {
     /// Runs an engine command on the workspace's session through its MCP endpoint
     /// (`run_command`): editors only, under the server's policy (docs/server-mode.md).
     pub fn command(&self, id: &str, params: &Value) -> Result<Value, String> {
-        let mut r = self.post(&format!("{}/mcp", self.ws_base));
+        self.command_on(&self.agent, id, params)
+    }
+
+    /// [`Client::command`], stopped when `stop` is raised: its connection, its own, is closed, the
+    /// server stops that command (docs/web-deployment.md, "Cancellation") and the answer is
+    /// [`bicraft_engine::CANCELLED`].
+    pub fn command_until(&self, id: &str, params: &Value, stop: &AtomicBool) -> Result<Value, String> {
+        let stopped = || Err(bicraft_engine::CANCELLED.to_string());
+        if stop.load(Ordering::SeqCst) {
+            return stopped();
+        }
+        let own = agent(Some(ANSWER_TIMEOUT));
+        let result = std::thread::scope(|scope| {
+            // dropped once the command answered: the watcher ends at once
+            let (_answered, answered) = channel::<()>();
+            let watched = own.clone();
+            // without a thread (none left), the command still runs; it cannot be stopped
+            let _ = std::thread::Builder::new()
+                .name("bicraft-cancel".into())
+                .spawn_scoped(scope, move || {
+                    while let Err(RecvTimeoutError::Timeout) = answered.recv_timeout(CANCEL_POLL) {
+                        if stop.load(Ordering::SeqCst) {
+                            watched.shutdown();
+                            return;
+                        }
+                    }
+                });
+            self.command_on(&own, id, params)
+        });
+        match result {
+            Err(_) if stop.load(Ordering::SeqCst) => stopped(),
+            r => r,
+        }
+    }
+
+    fn command_on(&self, agent: &ureq::Agent, id: &str, params: &Value) -> Result<Value, String> {
+        let mut r = self.post_on(agent, &format!("{}/mcp", self.ws_base));
         for (k, v) in COMMAND_HEADERS {
             r = r.header(k, v);
         }
@@ -123,6 +169,33 @@ impl Client {
         let url = format!("{}/files/", self.ws_base);
         let body = Self::check(self.get(&url).call(), 32 << 20, false).map_err(|e| e.to_string())?;
         read_files(&body)
+    }
+
+    /// An owner's embed tokens call (docs/embedding.md, "The owner's screen"), with this view.
+    pub fn embed(&mut self, call: &EmbedCall) -> Result<Value, String> {
+        if self.view.is_none() {
+            self.open_view().map_err(|e| e.to_string())?;
+        }
+        let (v, t) = self.view.clone().unwrap_or_default();
+        let (route, body) = embed_request(call);
+        let url = format!("{}/{route}?v={v}", self.base);
+        let resp = match body {
+            None => self.get(&url).header("X-Bicraft-Token", &t).call(),
+            Some(body) => self
+                .post(&url)
+                .header("X-Bicraft-Token", &t)
+                .header("Content-Type", "application/json")
+                .send(body.as_bytes()),
+        };
+        let mut resp = resp.map_err(|e| Failure::Network(e.to_string()).to_string())?;
+        let status = resp.status().as_u16();
+        let answer = resp
+            .body_mut()
+            .with_config()
+            .limit(MAX_EMBED_BYTES)
+            .read_to_vec()
+            .map_err(|e| Failure::Network(e.to_string()).to_string())?;
+        embed_answer(status, &answer)
     }
 
     /// Opens a new private view.
@@ -191,8 +264,14 @@ impl Client {
     /// Runs engine command `id`: a read under the view's own state (`visual.rows`,
     /// `visual.records`, [`bicraft_ui::remote::view_read`]) on the view, under the reader's own
     /// slicers and selections (#35), else on the session ([`Client::command`]). With whether it
-    /// was such a read: it changes nothing, so no snapshot is fetched again.
-    pub fn run_command(&mut self, id: &str, params: &Value) -> (Result<Value, String>, bool) {
+    /// was such a read: it changes nothing, so no snapshot is fetched again. `stop`: the command's
+    /// own cancel flag, when the window may stop it ([`Client::command_until`]).
+    pub fn run_command(
+        &mut self,
+        id: &str,
+        params: &Value,
+        stop: Option<&AtomicBool>,
+    ) -> (Result<Value, String>, bool) {
         match bicraft_ui::remote::view_read(id, params) {
             Some((action, key)) => (
                 self.interact_within(&action, MAX_ANSWER_BYTES)
@@ -200,7 +279,10 @@ impl Client {
                     .map_err(|e| e.to_string()),
                 true,
             ),
-            None => (self.command(id, params), false),
+            None => match stop {
+                Some(stop) => (self.command_until(id, params, stop), false),
+                None => (self.command(id, params), false),
+            },
         }
     }
 
@@ -376,14 +458,20 @@ pub fn run(server: &Server, link: &Link) {
                             return;
                         }
                         Request::Interact(a) => answers.push(client.interact(&a).map_err(|e| e.to_string())),
-                        Request::Command { tag, id, params } => ran.push(Update::Ran {
-                            tag,
-                            result: client.run_command(&id, &params).0,
-                        }),
+                        Request::Command { tag, id, params } => {
+                            let stop = link.calls.flag(tag);
+                            let result = client.run_command(&id, &params, stop.as_deref()).0;
+                            link.calls.done(tag);
+                            ran.push(Update::Ran { tag, result });
+                        }
                         Request::ListFiles => ran.push(Update::Files(client.files())),
                         Request::Export { tag, .. } => ran.push(Update::Ran {
                             tag,
                             result: Err(bicraft_ui::source::NO_VIEW_EXPORT.into()),
+                        }),
+                        Request::EmbedTokens { tag, call } => ran.push(Update::Ran {
+                            tag,
+                            result: client.embed(&call),
                         }),
                         Request::Reload => {}
                     }
@@ -397,13 +485,20 @@ pub fn run(server: &Server, link: &Link) {
                 }
             }
             Ok(Request::Command { tag, id, params }) => {
-                let (result, read) = client.run_command(&id, &params);
+                // a preview a newer one replaces stops (its own flag, `CallFlags`)
+                let stop = link.calls.flag(tag);
+                let (result, read) = client.run_command(&id, &params, stop.as_deref());
+                link.calls.done(tag);
                 if result.is_ok() && !read {
                     refresh(&mut client, &mut assets, &mut connected);
                 }
                 link.send(Update::Ran { tag, result });
             }
             Ok(Request::ListFiles) => link.send(Update::Files(client.files())),
+            Ok(Request::EmbedTokens { tag, call }) => {
+                let result = client.embed(&call);
+                link.send(Update::Ran { tag, result });
+            }
             Ok(Request::Export { tag, .. }) => link.send(Update::Ran {
                 tag,
                 result: Err(bicraft_ui::source::NO_VIEW_EXPORT.into()),

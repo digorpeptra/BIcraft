@@ -275,18 +275,13 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
         }
         (Step::Save, Ok(v)) => {
             let n = |k: &str| v.get(k).and_then(Value::as_array).map_or(0, Vec::len);
-            app.status = match l {
-                Lang::En => format!(
-                    "Value styles saved: applied to {} visual(s), {} skipped. Undo reverts it.",
-                    n("applied"),
-                    n("skipped")
-                ),
-                Lang::Fr => format!(
-                    "Styles des valeurs enregistrés : appliqués à {} visuel(s), {} ignoré(s). Annuler rétablit l'état d'avant.",
-                    n("applied"),
-                    n("skipped")
-                ),
-            };
+            app.status = crate::tr!(
+                l,
+                "Value styles saved: applied to {applied} visual(s), {skipped} skipped. Undo reverts it.",
+                "Styles des valeurs enregistrés : appliqués à {applied} visuel(s), {skipped} ignoré(s). Annuler rétablit l'état d'avant.",
+                applied = n("applied"),
+                skipped = n("skipped")
+            );
             app.cmd.value_styles = None;
         }
     }
@@ -357,11 +352,16 @@ fn typed(text: &str, kind: &str, l: Lang) -> Result<Value, String> {
             .ok()
             .filter(|x| x.is_finite())
             .map(|x| json!(x))
-            .ok_or_else(|| format!("`{t}`: {}", l.t("not a number", "pas un nombre"))),
+            .ok_or_else(|| crate::tr!(l, "`{t}`: not a number", "`{t}` : pas un nombre", t)),
         "boolean" => match t.to_lowercase().as_str() {
             "true" | "vrai" => Ok(json!(true)),
             "false" | "faux" => Ok(json!(false)),
-            _ => Err(format!("`{t}`: {}", l.t("not true or false", "ni vrai ni faux"))),
+            _ => Err(crate::tr!(
+                l,
+                "`{t}`: not true or false",
+                "`{t}` : ni vrai ni faux",
+                t
+            )),
         },
         _ => Ok(json!(t)),
     }
@@ -382,10 +382,11 @@ pub fn styles(d: &Dialog, l: Lang) -> Result<Value, String> {
                     .map(|x| typed(x, &d.kind, l))
                     .collect::<Result<_, _>>()?;
                 if values.is_empty() {
-                    return Err(format!(
-                        "{} {n}: {}",
-                        l.t("Rule", "Règle"),
-                        l.t("type a value.", "saisissez une valeur.")
+                    return Err(crate::tr!(
+                        l,
+                        "Rule {n}: type a value.",
+                        "Règle {n} : saisissez une valeur.",
+                        n
                     ));
                 }
                 let mut o = json!({"equals": values});
@@ -396,10 +397,11 @@ pub fn styles(d: &Dialog, l: Lang) -> Result<Value, String> {
             }
             Op::StartsWith | Op::Contains => {
                 if r.text.is_empty() {
-                    return Err(format!(
-                        "{} {n}: {}",
-                        l.t("Rule", "Règle"),
-                        l.t("type a text.", "saisissez un texte.")
+                    return Err(crate::tr!(
+                        l,
+                        "Rule {n}: type a text.",
+                        "Règle {n} : saisissez un texte.",
+                        n
                     ));
                 }
                 let key = if r.op == Op::StartsWith {
@@ -428,13 +430,11 @@ pub fn styles(d: &Dialog, l: Lang) -> Result<Value, String> {
                     );
                 }
                 if o.is_empty() {
-                    return Err(format!(
-                        "{} {n}: {}",
-                        l.t("Rule", "Règle"),
-                        l.t(
-                            "give a lower or an upper bound.",
-                            "donnez une borne basse ou haute."
-                        )
+                    return Err(crate::tr!(
+                        l,
+                        "Rule {n}: give a lower or an upper bound.",
+                        "Règle {n} : donnez une borne basse ou haute.",
+                        n
                     ));
                 }
                 Value::Object(o)
@@ -442,10 +442,11 @@ pub fn styles(d: &Dialog, l: Lang) -> Result<Value, String> {
         };
         let style = style_json(r);
         if style.is_empty() {
-            return Err(format!(
-                "{} {n}: {}",
-                l.t("Rule", "Règle"),
-                l.t("pick a colour.", "choisissez une couleur.")
+            return Err(crate::tr!(
+                l,
+                "Rule {n}: pick a colour.",
+                "Règle {n} : choisissez une couleur.",
+                n
             ));
         }
         rules.push(json!({"when": when, "style": style}));
@@ -601,7 +602,7 @@ fn color_slot(
         ui.label(RichText::new(value.as_str()).small());
     }
     if !value.is_empty() {
-        let clear = format!("{name}: {}", l.t("clear", "effacer"));
+        let clear = crate::tr!(l, "{name}: clear", "{name} : effacer", name);
         let r = ui.small_button("×").on_hover_text(&clear);
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &clear));
         if r.clicked() {
@@ -624,7 +625,7 @@ fn icon_slot(
     row: &mut Row,
     prefix: &str,
 ) {
-    let name = format!("{prefix}: {}", l.t("icon", "icône"));
+    let name = crate::tr!(l, "{prefix}: icon", "{prefix} : icône", prefix);
     ui.label(l.t("Icon", "Icône"));
     let r = ui.add(
         egui::TextEdit::singleline(&mut row.icon)
@@ -644,7 +645,12 @@ fn icon_slot(
         }
     }
     if !row.icon.trim().is_empty() {
-        let cname = format!("{prefix}: {}", l.t("Icon colour", "Couleur de l'icône"));
+        let cname = crate::tr!(
+            l,
+            "{prefix}: Icon colour",
+            "{prefix} : Couleur de l'icône",
+            prefix
+        );
         ui.label(l.t("Icon colour", "Couleur de l'icône"));
         color_slot(ui, l, sw, drafts, key, &mut row.icon_color, &cname);
     }
@@ -653,7 +659,7 @@ fn icon_slot(
 /// A rule's image: its URL typed or pasted, and, where the shell has a file dialog, Choose file;
 /// true when Choose file was clicked.
 fn image_slot(ui: &mut Ui, l: Lang, row: &mut Row, prefix: &str, can_pick: bool) -> bool {
-    let name = format!("{prefix}: {}", l.t("image URL", "URL de l'image"));
+    let name = crate::tr!(l, "{prefix}: image URL", "{prefix} : URL de l'image", prefix);
     ui.label(l.t("Image", "Image"));
     let r = ui.add(
         egui::TextEdit::singleline(&mut row.image)
@@ -664,9 +670,11 @@ fn image_slot(ui: &mut Ui, l: Lang, row: &mut Row, prefix: &str, can_pick: bool)
     if !can_pick {
         return false;
     }
-    let choose = format!(
-        "{prefix}: {}",
-        l.t("choose an image file", "choisir un fichier image")
+    let choose = crate::tr!(
+        l,
+        "{prefix}: choose an image file",
+        "{prefix} : choisir un fichier image",
+        prefix
     );
     let b = ui
         .small_button(l.t("Choose file…", "Choisir un fichier…"))
@@ -739,11 +747,10 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new(format!("{} {n}", l.t("Rule", "Règle")))
+                                RichText::new(crate::tr!(l, "Rule {n}", "Règle {n}", n))
                                     .font(theme::bold(13.0)),
                             );
-                            let cond =
-                                format!("{} {n}: {}", l.t("Rule", "Règle"), l.t("condition", "condition"));
+                            let cond = crate::tr!(l, "Rule {n}: condition", "Règle {n} : condition", n);
                             egui::ComboBox::from_id_salt(("bicraft-vs-op", i))
                                 .selected_text(op_text(r.op, l))
                                 .width(130.0)
@@ -756,8 +763,7 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
                                 .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &cond));
                             match r.op {
                                 Op::Equals if kind == "boolean" => {
-                                    let a =
-                                        format!("{} {n}: {}", l.t("Rule", "Règle"), l.t("value", "valeur"));
+                                    let a = crate::tr!(l, "Rule {n}: value", "Règle {n} : valeur", n);
                                     let shown = if r.text.trim() == "false" {
                                         l.t("false", "faux")
                                     } else {
@@ -794,10 +800,11 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
                                     }
                                 }
                                 Op::Equals => {
-                                    let a = format!(
-                                        "{} {n}: {}",
-                                        l.t("Rule", "Règle"),
-                                        l.t("values, one per line", "valeurs, une par ligne")
+                                    let a = crate::tr!(
+                                        l,
+                                        "Rule {n}: values, one per line",
+                                        "Règle {n} : valeurs, une par ligne",
+                                        n
                                     );
                                     let e = ui.add(
                                         egui::TextEdit::multiline(&mut r.text)
@@ -810,7 +817,7 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
                                     });
                                 }
                                 Op::StartsWith | Op::Contains => {
-                                    let a = format!("{} {n}: {}", l.t("Rule", "Règle"), l.t("text", "texte"));
+                                    let a = crate::tr!(l, "Rule {n}: text", "Règle {n} : texte", n);
                                     let e =
                                         ui.add(egui::TextEdit::singleline(&mut r.text).desired_width(160.0));
                                     e.widget_info(|| {
@@ -819,7 +826,15 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
                                 }
                                 Op::Range => {
                                     let hint = if kind == "date" { "2024-01-31" } else { "0" };
-                                    let lo = format!("{} {n}: {}", l.t("Rule", "Règle"), l.t("from", "de"));
+                                    let ([from, to], end) = crate::i18n::around!(
+                                        l,
+                                        "{low} to {high}",
+                                        "{low} à {high}",
+                                        low,
+                                        high
+                                    );
+                                    let lo = crate::tr!(l, "Rule {n}: from", "Règle {n} : de", n);
+                                    widgets::words(ui, from);
                                     ui.add(
                                         egui::TextEdit::singleline(&mut r.low)
                                             .desired_width(90.0)
@@ -829,8 +844,8 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
                                         egui::WidgetInfo::labeled(egui::Role::TextInput, true, &lo)
                                     });
                                     ui.checkbox(&mut r.low_inc, l.t("included", "inclus"));
-                                    let hi = format!("{} {n}: {}", l.t("Rule", "Règle"), l.t("to", "à"));
-                                    ui.label(l.t("to", "à"));
+                                    let hi = crate::tr!(l, "Rule {n}: to", "Règle {n} : à", n);
+                                    widgets::words(ui, to);
                                     ui.add(
                                         egui::TextEdit::singleline(&mut r.high)
                                             .desired_width(90.0)
@@ -840,14 +855,16 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
                                         egui::WidgetInfo::labeled(egui::Role::TextInput, true, &hi)
                                     });
                                     ui.checkbox(&mut r.high_inc, l.t("included", "inclus"));
+                                    widgets::words(ui, end);
                                 }
                                 Op::Blank => {}
                             }
                             if matches!(r.op, Op::Equals | Op::StartsWith | Op::Contains) && kind == "text" {
-                                let ic = format!(
-                                    "{} ({} {n})",
-                                    l.t("Ignore case", "Ignorer la casse"),
-                                    l.t("rule", "règle")
+                                let ic = crate::tr!(
+                                    l,
+                                    "Ignore case (rule {n})",
+                                    "Ignorer la casse (règle {n})",
+                                    n
                                 );
                                 ui.checkbox(&mut r.ignore_case, l.t("Ignore case", "Ignorer la casse"))
                                     .widget_info(|| {
@@ -866,20 +883,25 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
                                 ("b", "Background", "Fond", &mut r.background),
                                 ("f", "Font colour", "Couleur de police", &mut r.font),
                             ] {
-                                let name = format!("{} {n}: {}", l.t("Rule", "Règle"), l.t(en, fr));
+                                let name = crate::tr!(
+                                    l,
+                                    "Rule {n}: {what}",
+                                    "Règle {n} : {what}",
+                                    n,
+                                    what = l.t(en, fr)
+                                );
                                 ui.label(l.t(en, fr));
                                 color_slot(ui, l, &sw, &mut d.drafts, &format!("{i}{slot}"), value, &name);
                                 ui.add_space(8.0);
                             }
-                            let prefix = format!("{} {n}", l.t("Rule", "Règle"));
+                            let prefix = crate::tr!(l, "Rule {n}", "Règle {n}", n);
                             icon_slot(ui, l, &sw, &mut d.drafts, &format!("{i}i"), r, &prefix);
                             ui.add_space(8.0);
                             if image_slot(ui, l, r, &prefix, can_pick) {
                                 choose = Some(Some(i));
                             }
                             ui.add_space(8.0);
-                            let up_name =
-                                format!("{} {n}: {}", l.t("Rule", "Règle"), l.t("move up", "monter"));
+                            let up_name = crate::tr!(l, "Rule {n}: move up", "Règle {n} : monter", n);
                             let ur = ui
                                 .add_enabled(i > 0, egui::Button::new("↑"))
                                 .on_hover_text(&up_name);
@@ -887,7 +909,7 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
                             if ur.clicked() {
                                 up = Some(i);
                             }
-                            let rm = format!("{} {n}: {}", l.t("Rule", "Règle"), l.t("remove", "supprimer"));
+                            let rm = crate::tr!(l, "Rule {n}: remove", "Règle {n} : supprimer", n);
                             let rr = ui.button(l.t("Remove", "Supprimer")).on_hover_text(&rm);
                             rr.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &rm));
                             if rr.clicked() {
@@ -927,7 +949,12 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) {
                 ("b", "Background", "Fond"),
                 ("f", "Font colour", "Couleur de police"),
             ] {
-                let name = format!("{}: {}", l.t("Other values", "Autres valeurs"), l.t(en, fr));
+                let name = crate::tr!(
+                    l,
+                    "Other values: {what}",
+                    "Autres valeurs : {what}",
+                    what = l.t(en, fr)
+                );
                 ui.label(l.t(en, fr));
                 let value = match slot {
                     "c" => &mut d.fallback.color,
@@ -1078,10 +1105,12 @@ fn preview_ui(ui: &mut Ui, d: &Dialog, l: Lang, t: &Tokens) {
     if p.get("sampled") == Some(&Value::Bool(true)) {
         let count = p.get("count").and_then(Value::as_u64).unwrap_or(0);
         ui.label(
-            RichText::new(match l {
-                Lang::En => format!("A sample of the column's {count} values."),
-                Lang::Fr => format!("Un échantillon des {count} valeurs de la colonne."),
-            })
+            RichText::new(crate::tr!(
+                l,
+                "A sample of the column's {count} values.",
+                "Un échantillon des {count} valeurs de la colonne.",
+                count
+            ))
             .color(t.text_dim),
         );
     }
@@ -1103,7 +1132,7 @@ fn preview_ui(ui: &mut Ui, d: &Dialog, l: Lang, t: &Tokens) {
                         ui.label(crate::app::clip(&shown, 60));
                         let rule = match v.get("rule") {
                             Some(Value::Number(n)) => {
-                                format!("{} {}", l.t("Rule", "Règle"), n.as_u64().unwrap_or(0) + 1)
+                                crate::tr!(l, "Rule {n}", "Règle {n}", n = n.as_u64().unwrap_or(0) + 1)
                             }
                             Some(Value::String(_)) => l.t("Other values", "Autres valeurs").to_string(),
                             _ => "—".into(),
@@ -1134,7 +1163,7 @@ fn preview_ui(ui: &mut Ui, d: &Dialog, l: Lang, t: &Tokens) {
                             }
                             let kind = v.get("image").and_then(|i| i.get("kind")).and_then(Value::as_str);
                             if let Some(k) = kind {
-                                ui.label(format!("{} ({k})", l.t("image", "image")));
+                                ui.label(crate::tr!(l, "image ({k})", "image ({k})", k));
                             }
                         });
                         ui.end_row();

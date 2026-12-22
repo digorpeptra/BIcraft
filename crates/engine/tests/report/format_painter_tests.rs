@@ -224,3 +224,53 @@ fn painted_formatting_round_trips_through_pbip_and_pbix() {
         assert_eq!((extra(&back, &col), extra(&back, &card)), want, "{ext}");
     }
 }
+
+/// The Format pane over several selected visuals (G222): `visuals` formats them all in one
+/// command, so one undo step takes the edit back from all of them; a visual that refuses the
+/// edit (a missing one) leaves every visual as it was.
+#[test]
+fn one_format_command_formats_several_visuals_in_one_undo_step() {
+    let (mut s, src, col, card) = painted();
+    let p = page(&s);
+    let before = (extra(&s, &col), extra(&s, &card), extra(&s, &src));
+    let border = |s: &Session, v: &str| prop(&extra(s, v), "container", "border", "show").cloned();
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": col, "visuals": [card, col], "border": {"show": true}}),
+    );
+    assert!(border(&s, &col).is_some() && border(&s, &card).is_some());
+    assert_ne!(
+        (extra(&s, &col), extra(&s, &card)),
+        (before.0.clone(), before.1.clone())
+    );
+    // the source, not named, is not changed
+    assert_eq!(extra(&s, &src), before.2);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((extra(&s, &col), extra(&s, &card), extra(&s, &src)), before);
+    // the title too, through visual.set_title
+    run(
+        &mut s,
+        "visual.set_title",
+        json!({"page": p, "visual": col, "visuals": [card], "title": {"bold": true}}),
+    );
+    assert_ne!(
+        (extra(&s, &col), extra(&s, &card)),
+        (before.0.clone(), before.1.clone())
+    );
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(
+        (extra(&s, &col), extra(&s, &card)),
+        (before.0.clone(), before.1.clone())
+    );
+    // all or nothing
+    let bad = json!({"page": p, "visual": col, "visuals": [card, "missing"], "border": {"show": true}});
+    assert!(s.execute("visual.format", &bad).is_err());
+    assert_eq!((extra(&s, &col), extra(&s, &card)), (before.0, before.1));
+    for bad in [
+        json!({"page": p, "visual": col, "visuals": "x", "header": true}),
+        json!({"page": p, "visual": col, "visuals": [3], "header": true}),
+    ] {
+        assert!(s.execute("visual.format", &bad).is_err(), "{bad}");
+    }
+}

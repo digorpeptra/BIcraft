@@ -7,9 +7,11 @@ the rules that keep BIcraft safe to run on hostile files and clean to distribute
 ## Development setup
 
 - **Rust:** stable, 1.95 or newer (the MSRV in `Cargo.toml`, set by egui), with `rustfmt` and `clippy`.
-- **C compiler:** the SQLite tests use real SQLite as an oracle through the `rusqlite`
-  dev-dependency, which compiles SQLite's bundled source (MSVC Build Tools on Windows, `cc` on
-  Linux). It is a test-only dependency; BIcraft itself does not link SQLite.
+- **C compiler:** MSVC Build Tools on Windows, `cc` on Linux and macOS. TLS and signatures use
+  AWS-LC (the crate `aws-lc-sys`), whose C and assembly the compiler alone builds: no CMake, and
+  no NASM on Windows (the crate's prebuilt objects). The SQLite tests also use real SQLite as an
+  oracle through the `rusqlite` dev-dependency, which compiles SQLite's bundled source; BIcraft
+  itself does not link SQLite.
 - **Linux:** a change must build and pass its tests on Linux as well as on Windows. On Windows,
   use WSL (an Ubuntu distro with `cargo` installed) and run `cargo xtask wsl ci`.
 - **Build output:** if your checkout lives in a synced folder (OneDrive, Dropbox…), set
@@ -25,13 +27,14 @@ cargo test -p bicraft-dax some_test_name     # one test
 ## Checks
 
 ```bash
-cargo xtask ci        # fmt --check, layers, docs, assets, profiles, clippy -D warnings, tests, doctests, wasm check
+cargo xtask ci        # fmt --check, layers, docs, assets, lang, profiles, clippy -D warnings, tests, doctests, wasm check
 cargo xtask ci lint   # one group: lint, test or webui (the GitHub jobs run them side by side)
 cargo xtask heavy     # the nightly path: heavy tests and long fuzz loops (docs/ci.md)
 cargo xtask wsl ci    # the same inside WSL Ubuntu (target dir ~/target/bicraft); runs locally on Linux
 cargo xtask layers    # the layering check alone
 cargo xtask docs      # no Desktop timing in committed Markdown; licenses/ up to date
-cargo xtask assets    # every file under assets/, the bundled fonts and the UI's icons in ATTRIBUTION.md
+cargo xtask lang      # the interface's phrases in crates/ui/lang/ (after changing one); --check in the gate
+cargo xtask assets    # every file under assets/, the bundled fonts and the UI's icons in ATTRIBUTION.md; no stray script
 cargo xtask deny      # cargo deny check (deny.toml): licences, sources, advisories; skipped if not installed
 cargo xtask bench     # performance benchmarks (docs/benchmarks.md); not part of the gate
 ```
@@ -49,6 +52,13 @@ warnings); CI runs it in its own job, and `cargo xtask deny` runs it locally onc
 (`cargo install cargo-deny --version 0.20.2 --locked`). Dependabot opens grouped update pull
 requests weekly for crates and GitHub Actions; actions are pinned by commit SHA with the tag in a
 comment.
+
+## Translations
+
+The interface's languages are files under `crates/ui/lang/`, edited on GitHub without building
+anything: [docs/translating.md](docs/translating.md) says how, and how a file becomes reviewed by a
+native speaker. In the code a phrase is written whole, in English and French, with `l.t`, `tr!` or
+`trn!`; run `cargo xtask lang` afterwards and commit the files it changes.
 
 ## Architecture rules
 
@@ -81,9 +91,9 @@ Every input file is treated as hostile.
 
 ## Test data
 
-- **Committed fixtures are files we generate ourselves**, with our own code or with scripts in
-  the repo. Do not commit Microsoft assets, or `.pbix` / `.pbit` / `.abf` files authored by
-  anyone else.
+- **Committed fixtures are files we generate ourselves**, with our own code or with the
+  maintainers' scripts ([docs/interoperability.md](docs/interoperability.md#black-box-testing)).
+  Do not commit Microsoft assets, or `.pbix` / `.pbit` / `.abf` files authored by anyone else.
 - **Real Power BI files stay local.** Keep them outside the repository and point the tests at
   them with the `BICRAFT_TESTDATA` environment variable. Tests that need them print a note and
   skip when the variable is unset or a file is missing, so CI never depends on them.

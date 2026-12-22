@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use bicraft_dax::ast::Expr;
 
 use super::super::{Fail, number_order};
-use super::tables::sort_cmp;
+use super::ranks::InOrder;
 use super::{
     ColId, Dir, Engine, FCtx, RowB, Scope, TCol, Tab, TabId, V, arg, dax_error, need, num, strictly_equal,
     unsupported,
@@ -187,16 +187,26 @@ impl Engine<'_, '_> {
             self.transitioned(s.fc, s.rc)?
         };
         let codes = self.values_codes(&fc, c, true)?;
-        let mut vals = codes
-            .iter()
-            .map(|code| self.value_of_code(c, *code))
-            .collect::<Result<Vec<V>, Fail>>()?;
-        vals.sort_by(sort_cmp);
-        if up.starts_with("LAST") {
-            vals.reverse();
-        }
+        let d = self.col(c)?;
+        let value = |i: usize| {
+            let code = codes.get(i).copied().unwrap_or(0);
+            d.values.get(code as usize).map_or(V::Blank, V::of_cell)
+        };
+        // the first ones, then the others: most often one of the first answers
+        let order = InOrder::new(self.lang, codes.len(), up.starts_with("LAST"), value);
+        let mut tried = 0usize;
+        let mut turn = order.next(tried).into_iter();
         let cols = std::sync::Arc::new(vec![TCol::of(c)]);
-        for v in vals {
+        loop {
+            let Some(i) = turn.next() else {
+                turn = order.next(tried).into_iter();
+                if turn.len() == 0 {
+                    break;
+                }
+                continue;
+            };
+            tried = tried.saturating_add(1);
+            let v = value(i);
             let mut rc: Vec<RowB> = s.rc.to_vec();
             rc.push(RowB::Tuple {
                 cols: std::sync::Arc::clone(&cols),
@@ -228,11 +238,7 @@ impl Engine<'_, '_> {
                 let c = self.col_arg(need(args, 0, up)?, s.rc, up)?;
                 let sub = Self::direct_filters(s.fc, c);
                 let codes = self.values_codes(&sub, c, true)?;
-                let rows = codes
-                    .iter()
-                    .map(|code| self.value_of_code(c, *code).map(|v| vec![v]))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Tab::tuples(vec![TCol::of(c)], rows)
+                Tab::of_codes(c, self.col(c)?, codes)
             }
             "FIRSTNONBLANK" | "LASTNONBLANK" => match self.non_blank(up, args, s)? {
                 Some((c, v, _)) => Tab::tuples(vec![TCol::of(c)], vec![vec![v]]),

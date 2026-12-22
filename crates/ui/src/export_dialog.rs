@@ -357,10 +357,13 @@ fn body(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang, close: &mut bo
                     ),
                 };
                 ui.label(
-                    RichText::new(format!(
-                        "✓ {done} {} ({rows} {})",
-                        clip(file, 200),
-                        l.t("rows", "lignes")
+                    RichText::new(crate::tr!(
+                        l,
+                        "✓ {done} {file} ({rows} rows)",
+                        "✓ {done} {file} ({rows} lignes)",
+                        done,
+                        file = clip(file, 200),
+                        rows
                     ))
                     .color(t.ok),
                 );

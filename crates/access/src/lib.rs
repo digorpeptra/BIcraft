@@ -5,7 +5,7 @@
 //!
 //! Its knowledge of the file layout comes from the Apache-2.0 Jackcess library (read, not ported;
 //! the files and commit are cited in `docs/formats/access.md`) and from databases BIcraft's own
-//! script created with the Access database engine (`tools/access-fixtures`). What it reads: the
+//! script created with the Access database engine (`oracles/access-fixtures`). What it reads: the
 //! header and format version, pages, usage maps, the system catalog (`MSysObjects`) for the user
 //! tables and saved queries, table definitions, and the rows of data pages (deleted rows skipped,
 //! overflow rows followed) for the column types text (with Unicode compression), memo (inline or

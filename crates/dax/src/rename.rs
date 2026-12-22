@@ -109,6 +109,29 @@ enum HitKind {
     Bracket,
 }
 
+impl Hit {
+    /// Whether the token names `target` (named as it is before a rename): a table's name, or the
+    /// `[name]` of a column or measure of its table.
+    fn denotes(&self, target: &ObjectRef) -> bool {
+        match (&self.what, target, &self.object) {
+            (HitKind::Table { .. }, ObjectRef::Table { name: old }, ObjectRef::Table { name }) => {
+                name.eq_ignore_ascii_case(old)
+            }
+            (
+                HitKind::Bracket,
+                ObjectRef::Column { table: tt, name: tn },
+                ObjectRef::Column { table, name },
+            )
+            | (
+                HitKind::Bracket,
+                ObjectRef::Measure { table: tt, name: tn },
+                ObjectRef::Measure { table, name },
+            ) => table.eq_ignore_ascii_case(tt) && name.eq_ignore_ascii_case(tn),
+            _ => false,
+        }
+    }
+}
+
 impl<'m> Renamer<'m> {
     pub fn new(model: &'m SemanticModel) -> Self {
         Renamer {
@@ -119,46 +142,63 @@ impl<'m> Renamer<'m> {
     /// Rewrites the references to `target` (a table, column or measure of the model, named as it
     /// is before the rename) in `text` so that they use `new_name`.
     pub fn rewrite(&self, text: &str, site: Site<'_>, target: &ObjectRef, new_name: &str) -> Rewrite {
+        match self.edits(text, site, target, new_name) {
+            Some((edits, captured)) => splice(text, edits, captured),
+            None => Rewrite::Unparsable,
+        }
+    }
+
+    /// The replacements [`Renamer::rewrite`] makes in `text`, not applied: the bytes of each
+    /// reference to `target` with its new text, in order, and how many references were left as
+    /// they are because a variable named like the new table name would capture them. `None` when
+    /// the text does not parse.
+    pub fn edits(
+        &self,
+        text: &str,
+        site: Site<'_>,
+        target: &ObjectRef,
+        new_name: &str,
+    ) -> Option<(Vec<(Span, String)>, usize)> {
         let avoid = matches!(target, ObjectRef::Table { .. }).then(|| new_name.to_ascii_uppercase());
-        let Some(hits) = self.hits(text, site, avoid.as_deref()) else {
-            return Rewrite::Unparsable;
-        };
+        let hits = self.hits(text, site, avoid.as_deref())?;
         let mut edits: Vec<(Span, String)> = Vec::new();
         let mut captured = 0usize;
-        for h in &hits {
-            let replacement = match (&h.what, target, &h.object) {
-                (
-                    HitKind::Table {
-                        quoted,
-                        qualifier,
-                        new_name_shadowed,
-                    },
-                    ObjectRef::Table { name: old },
-                    ObjectRef::Table { name },
-                ) if name.eq_ignore_ascii_case(old) => {
+        for h in hits.iter().filter(|h| h.denotes(target)) {
+            let replacement = match h.what {
+                HitKind::Table {
+                    quoted,
+                    qualifier,
+                    new_name_shadowed,
+                } => {
                     // `x[Column]` resolves against tables only, so a variable cannot capture a
                     // qualifier.
-                    if *new_name_shadowed && !*qualifier {
+                    if new_name_shadowed && !qualifier {
                         captured = captured.saturating_add(1);
                         continue;
                     }
-                    table_reference(new_name, *quoted, *qualifier)
+                    table_reference(new_name, quoted, qualifier)
                 }
-                (
-                    HitKind::Bracket,
-                    ObjectRef::Column { table: tt, name: tn },
-                    ObjectRef::Column { table, name },
-                )
-                | (
-                    HitKind::Bracket,
-                    ObjectRef::Measure { table: tt, name: tn },
-                    ObjectRef::Measure { table, name },
-                ) if table.eq_ignore_ascii_case(tt) && name.eq_ignore_ascii_case(tn) => bracket(new_name),
-                _ => continue,
+                HitKind::Bracket => bracket(new_name),
             };
             edits.push((h.span, replacement));
         }
-        splice(text, edits, captured)
+        edits.sort_by_key(|(s, _)| s.start);
+        Some((edits, captured))
+    }
+
+    /// The bytes of every reference to `target` (a table, column or measure of the model) in
+    /// `text`, in order: the tokens [`Renamer::rewrite`] replaces (a table's name, a column's or
+    /// measure's `[name]`), resolved the same way; `None` when the text does not parse.
+    pub fn spans(&self, text: &str, site: Site<'_>, target: &ObjectRef) -> Option<Vec<Span>> {
+        let hits = self.hits(text, site, None)?;
+        let mut out: Vec<Span> = hits
+            .iter()
+            .filter(|h| h.denotes(target))
+            .map(|h| h.span)
+            .collect();
+        out.sort_by_key(|s| (s.start, s.end));
+        out.dedup();
+        Some(out)
     }
 
     /// Rewrites the table qualifier of every `T[Measure]` reference to `target` (a measure of the

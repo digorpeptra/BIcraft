@@ -976,7 +976,7 @@ fn translation_keys(m: &Obj, depth: usize) -> bool {
 /// Whether an expression needs a ``` fence to survive the reader's trimming: its first
 /// non-empty line starts with whitespace, a line ends with whitespace, or it ends with a line
 /// break.
-fn needs_fence(lines: &[&str]) -> bool {
+pub(crate) fn needs_fence(lines: &[&str]) -> bool {
     let leading = lines
         .iter()
         .find(|l| !l.is_empty())
@@ -988,7 +988,7 @@ fn needs_fence(lines: &[&str]) -> bool {
 
 /// Whether a body line would end a ``` fence: the reader closes on any line that is ``` apart
 /// from surrounding whitespace.
-fn closes_fence(lines: &[&str]) -> bool {
+pub(crate) fn closes_fence(lines: &[&str]) -> bool {
     lines.iter().any(|l| l.trim() == FENCE)
 }
 
@@ -1056,7 +1056,7 @@ fn dotted(key: &str, m: &Obj) -> Option<String> {
 /// An object name as Desktop writes it: in single quotes (with `''` for `'`) when it is empty,
 /// contains whitespace, `.`, `=` or `'`. bicraft also quotes a leading `:`, which Desktop
 /// writes bare but then fails to read back.
-pub(crate) fn quote_name(name: &str) -> String {
+pub fn quote_name(name: &str) -> String {
     let needs = name.is_empty()
         || name.starts_with(':')
         || name

@@ -241,12 +241,12 @@ fn an_image_file_becomes_a_data_url_and_is_saved_with_the_rule() {
 fn the_dialog_speaks_french() {
     let mut h = app("fr-FR");
     open(&mut h);
-    h.get_by_label("Règle 1: condition");
+    h.get_by_label("Règle 1 : condition");
     h.get_by_label("Ajouter une règle");
     h.get_by_label("Appliquer au rapport");
     h.get_by_label("Appliquer automatiquement");
     h.get_by_label("Supprimer les styles");
     h.get_by_label("Aperçu");
-    h.get_by_label("Règle 1: icône");
+    h.get_by_label("Règle 1 : icône");
     h.get_by_label_contains("Les règles s'appliquent dans l'ordre");
 }

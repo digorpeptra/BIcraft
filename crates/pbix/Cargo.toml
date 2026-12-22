@@ -22,6 +22,7 @@ bicraft-model.workspace = true
 bicraft-opc.workspace = true
 bicraft-pbir.workspace = true
 bicraft-report.workspace = true
+bicraft-scan.workspace = true
 bicraft-sqlite.workspace = true
 bicraft-tmsl.workspace = true
 bicraft-vertipaq.workspace = true

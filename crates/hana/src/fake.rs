@@ -484,7 +484,7 @@ fn error<S: Write>(
 /// docs/formats/hana.md rather than with the client's [`auth`] functions, so a change of the
 /// client's side shows.
 fn keys(script: &Script, d: &ServerData) -> io::Result<(Vec<u8>, Vec<u8>)> {
-    use ring::{digest, hmac, pbkdf2};
+    use aws_lc_rs::{digest, hmac, pbkdf2};
     let password = script.password.as_bytes();
     let salted: Vec<u8> = match d.iterations {
         Some(n) => {
@@ -504,7 +504,7 @@ fn keys(script: &Script, d: &ServerData) -> io::Result<(Vec<u8>, Vec<u8>)> {
 /// The proof field list the server expects: a count of 1 written big-endian, the length 32, the
 /// proof.
 fn expected_proof(script: &Script, d: &ServerData, client_challenge: &[u8]) -> io::Result<Vec<u8>> {
-    use ring::{digest, hmac};
+    use aws_lc_rs::{digest, hmac};
     let (_, key) = keys(script, d)?;
     let stored = digest::digest(&digest::SHA256, &key);
     let mut message = d.salt.clone();
@@ -519,7 +519,7 @@ fn expected_proof(script: &Script, d: &ServerData, client_challenge: &[u8]) -> i
 /// The server's own proof: `HMAC(HMAC(salted password, salt), client challenge ‖ salt ‖ server
 /// challenge)`.
 fn own_proof(script: &Script, d: &ServerData, client_challenge: &[u8]) -> io::Result<Vec<u8>> {
-    use ring::hmac;
+    use aws_lc_rs::hmac;
     let (salted, _) = keys(script, d)?;
     let server_key = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &salted), &d.salt);
     let mut message = client_challenge.to_vec();

@@ -1125,7 +1125,11 @@ fn sparse_distinct_counts_as_the_bitmaps() {
         assert_eq!(sparse.count(g), dense.count(g), "group {g}");
     }
     for set in [vec![], vec![3], vec![1, 7, 299], (0..groups).collect::<Vec<_>>()] {
-        assert_eq!(sparse.count_union(&set), dense.count_union(&set), "{set:?}");
+        assert_eq!(
+            sparse.count_union(&set, usize::MAX),
+            dense.count_union(&set),
+            "{set:?}"
+        );
     }
     // by range: the second sink's groups follow the first's
     let mut lo = DistinctPairs::new(2, 10);
@@ -1147,4 +1151,70 @@ fn sparse_distinct_counts_as_the_bitmaps() {
         assert_eq!(coarse.count(g), dense.count_union(&[g, g + 150]));
     }
     assert!(sparse.coarsen(&map, 10).is_none());
+}
+
+/// G237: a union counted with a bitmap is the union counted by sorting its codes, whatever the
+/// groups hold: nothing, one code, every code, repeated groups, codes at both ends only, few or
+/// many of them, columns whose last bitmap word is full or not.
+#[test]
+fn a_union_counts_the_same_by_bitmap_and_by_sorting() {
+    let mut seed = 7u64;
+    let mut next = |n: usize| {
+        seed = splitmix(seed);
+        (seed % n.max(1) as u64) as usize
+    };
+    let (mut marked, mut sorted) = (0, 0);
+    for round in 0..400 {
+        let card = [1, 2, 63, 64, 65, 128, 1_000, 40_000][round % 8];
+        let groups = 12;
+        let mut p = DistinctPairs::new(groups, card);
+        for g in 0..groups {
+            let last = card as u32 - 1;
+            match g {
+                0 => {}
+                1 => p.add(g, next(card) as u32, 0),
+                2 => (0..card).for_each(|c| p.add(g, c as u32, 0)),
+                3 => p.add(g, 0, 0),
+                4 => p.add(g, last, 0),
+                5 => [0, 1.min(last), last.saturating_sub(1), last]
+                    .iter()
+                    .for_each(|c| p.add(g, *c, 0)),
+                // a code past the column's, clamped to the last one
+                6 => p.add(g, card as u32 + 5, 0),
+                _ => (0..next(card / (1 << (g - 6)) + 2)).for_each(|_| p.add(g, next(card) as u32, 0)),
+            }
+        }
+        let s = p.finish();
+        let words = card.div_ceil(64);
+        for _ in 0..30 {
+            // the full group in a few sets only; a group may come twice
+            let set: Vec<usize> = (0..next(6))
+                .map(|_| next(groups))
+                .filter(|g| *g != 2 || round % 5 == 0)
+                .collect();
+            let want = s.count_sorted(&set);
+            let mut codes: Vec<u32> = set.iter().flat_map(|g| s.group(*g)).copied().collect();
+            codes.sort_unstable();
+            codes.dedup();
+            assert_eq!(
+                want,
+                (codes.len() as u64, codes.first() == Some(&0)),
+                "{card} {set:?}"
+            );
+            assert_eq!(s.count_marked(&set, words), Some(want), "{card} {set:?}");
+            assert_eq!(s.count_union(&set, usize::MAX), want, "{card} {set:?}");
+            // no room for the bitmap
+            assert_eq!(s.count_union(&set, words * 8 - 1), want, "{card} {set:?}");
+            let n: usize = set.iter().map(|g| s.group(*g).len()).sum();
+            if n * BITMAP_UNION >= card {
+                marked += 1
+            } else {
+                sorted += 1
+            }
+        }
+    }
+    assert!(
+        marked > 100 && sorted > 100,
+        "{marked} by bitmap, {sorted} by sorting"
+    );
 }

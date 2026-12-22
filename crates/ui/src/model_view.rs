@@ -887,14 +887,29 @@ impl ModelView {
             ui.label(
                 RichText::new(
                     [
-                        plural(l, tables.len(), ("table", "tables"), ("table", "tables")),
-                        plural(l, n_cols, ("column", "columns"), ("colonne", "colonnes")),
-                        plural(l, n_meas, ("measure", "measures"), ("mesure", "mesures")),
-                        plural(
+                        crate::trn!(
+                            l,
+                            tables.len(),
+                            ["{n} table", "{n} tables"],
+                            ["{n} table", "{n} tables"]
+                        ),
+                        crate::trn!(
+                            l,
+                            n_cols,
+                            ["{n} column", "{n} columns"],
+                            ["{n} colonne", "{n} colonnes"]
+                        ),
+                        crate::trn!(
+                            l,
+                            n_meas,
+                            ["{n} measure", "{n} measures"],
+                            ["{n} mesure", "{n} mesures"]
+                        ),
+                        crate::trn!(
                             l,
                             n_rels,
-                            ("relationship", "relationships"),
-                            ("relation", "relations"),
+                            ["{n} relationship", "{n} relationships"],
+                            ["{n} relation", "{n} relations"]
                         ),
                     ]
                     .join(" · "),
@@ -904,11 +919,11 @@ impl ModelView {
             if n_bad > 0 {
                 pill(
                     ui,
-                    &plural(
+                    &crate::trn!(
                         l,
                         n_bad,
-                        ("invalid measure", "invalid measures"),
-                        ("mesure non valide", "mesures non valides"),
+                        ["{n} invalid measure", "{n} invalid measures"],
+                        ["{n} mesure non valide", "{n} mesures non valides"]
                     ),
                     pal.err,
                     pal.err_soft,
@@ -916,11 +931,11 @@ impl ModelView {
             }
             if d.total_tables > diagram::MAX_TABLES {
                 ui.label(
-                    RichText::new(format!(
-                        "{} {} {}",
-                        l.t("drawing the first", "seules les"),
-                        diagram::MAX_TABLES,
-                        l.t("tables", "premières tables sont dessinées")
+                    RichText::new(crate::tr!(
+                        l,
+                        "drawing the first {max} tables",
+                        "seules les {max} premières tables sont dessinées",
+                        max = diagram::MAX_TABLES
                     ))
                     .italics()
                     .color(pal.muted),
@@ -992,7 +1007,7 @@ impl ModelView {
                 self.pan = Vec2::ZERO;
             }
             if ui
-                .small_button(l.t("Fit", "Ajuster"))
+                .small_button(l.t("Fit", "Ajuster##zoom to fit"))
                 .on_hover_text(l.t(
                     "The whole diagram in the window",
                     "Tout le diagramme dans la fenêtre",
@@ -1625,11 +1640,22 @@ impl ModelView {
             let label = if card.expanded {
                 l.t("Show less", "Afficher moins").to_string()
             } else {
-                format!(
-                    "{} ({}, {})",
-                    l.t("Show all", "Tout afficher"),
-                    plural(l, card.n_columns, ("column", "columns"), ("colonne", "colonnes")),
-                    plural(l, card.n_measures, ("measure", "measures"), ("mesure", "mesures"))
+                crate::tr!(
+                    l,
+                    "Show all ({column}, {measure})",
+                    "Tout afficher ({column}, {measure})",
+                    column = crate::trn!(
+                        l,
+                        card.n_columns,
+                        ["{n} column", "{n} columns"],
+                        ["{n} colonne", "{n} colonnes"]
+                    ),
+                    measure = crate::trn!(
+                        l,
+                        card.n_measures,
+                        ["{n} measure", "{n} measures"],
+                        ["{n} mesure", "{n} mesures"]
+                    )
                 )
             };
             text(
@@ -1952,31 +1978,29 @@ pub(crate) fn rel_values(r: &Value) -> Value {
 
 fn rel_tip(r: &Value, l: Lang) -> String {
     let mut t = format!(
-        "{}[{}] {} → {} {}[{}]\n{}: {}",
+        "{}[{}] {} → {} {}[{}]\n{}",
         s(r, "from_table"),
         s(r, "from_column"),
         card_mark(s(r, "from_cardinality")),
         card_mark(s(r, "to_cardinality")),
         s(r, "to_table"),
         s(r, "to_column"),
-        l.t("cross filter", "filtrage croisé"),
-        if s(r, "cross_filter").is_empty() {
-            "?"
-        } else {
-            s(r, "cross_filter")
-        },
+        crate::tr!(
+            l,
+            "cross filter: {how}",
+            "filtrage croisé : {how}",
+            how = if s(r, "cross_filter").is_empty() {
+                "?"
+            } else {
+                s(r, "cross_filter")
+            }
+        ),
     );
     if r.get("active").and_then(Value::as_bool) == Some(false) {
         t.push('\n');
         t.push_str(l.t("inactive", "inactive"));
     }
     clip(&t, 600)
-}
-
-/// `n word(s)` in the chrome's language.
-fn plural(l: Lang, n: usize, en: (&str, &str), fr: (&str, &str)) -> String {
-    let (one, many) = if l == Lang::Fr { fr } else { en };
-    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// The face of diagram text: the viewer's `font-family` and `font-weight`.
@@ -2235,10 +2259,12 @@ fn multi_panel(
 ) {
     use crate::props_pane::ObjKind;
     let n = objs.len();
-    let title = match l {
-        Lang::En => format!("{n} objects selected"),
-        Lang::Fr => format!("{n} objets sélectionnés"),
-    };
+    let title = crate::trn!(
+        l,
+        n,
+        ["{n} object selected", "{n} objects selected"],
+        ["{n} objet sélectionné", "{n} objets sélectionnés"]
+    );
     let sub = crate::chord_label::label(
         l.t(
             "Ctrl+click adds or removes one",
@@ -2257,10 +2283,7 @@ fn multi_panel(
     }
     if n > MAX_NAMED {
         let more = n.saturating_sub(MAX_NAMED);
-        let text = match l {
-            Lang::En => format!("and {more} more"),
-            Lang::Fr => format!("et {more} de plus"),
-        };
+        let text = crate::tr!(l, "and {more} more", "et {more} de plus", more);
         ui.label(RichText::new(text).small().color(pal.muted));
     }
     section(ui, l.t("Properties", "Propriétés"), pal);
@@ -2431,7 +2454,15 @@ fn table_panel(
     }
     let total = cols.len().saturating_add(meas.len());
     if total > shown {
-        ui.label(RichText::new(format!("… {} {}", total - shown, l.t("more", "de plus"))).color(pal.muted));
+        ui.label(
+            RichText::new(crate::tr!(
+                l,
+                "… {count} more",
+                "… {count} de plus",
+                count = total - shown
+            ))
+            .color(pal.muted),
+        );
     }
     raw_json(ui, "table-raw", t, l);
 }
@@ -2688,10 +2719,11 @@ fn summary_panel(
     }
     if tables.len() > MAX_LIST {
         ui.label(
-            RichText::new(format!(
-                "… {} {}",
-                tables.len() - MAX_LIST,
-                l.t("more", "de plus")
+            RichText::new(crate::tr!(
+                l,
+                "… {count} more",
+                "… {count} de plus",
+                count = tables.len() - MAX_LIST
             ))
             .color(pal.muted),
         );
@@ -2719,23 +2751,18 @@ pub fn thin_note(snap: &Value, l: Lang) -> Option<String> {
         via.push(d);
     }
     if let Some(c) = s("catalog") {
-        via.push(format!("{} {c}", l.t("model", "modèle")));
+        via.push(crate::tr!(l, "model {c}", "modèle {c}", c));
     }
     let via = if via.is_empty() {
         String::new()
     } else {
         format!(" ({})", via.join(", "))
     };
-    Some(format!(
-        "{}{via}. {}",
-        l.t(
-            "A thin report: its semantic model is published in the Power BI service, reached through a live connection",
-            "Un rapport léger : son modèle sémantique est publié dans le service Power BI, atteint par une connexion active",
-        ),
-        l.t(
-            "BIcraft reads and edits the report but does not sign in to Power BI, so the model is not opened. This is a known limitation, not pursued by the maintainers' decision.",
-            "BIcraft lit et modifie le rapport mais ne se connecte pas à Power BI : le modèle n'est donc pas ouvert. C'est une limite connue, non traitée par décision des mainteneurs.",
-        )
+    Some(crate::tr!(
+        l,
+        "A thin report: its semantic model is published in the Power BI service, reached through a live connection{via}. BIcraft reads and edits the report but does not sign in to Power BI, so the model is not opened. This is a known limitation, not pursued by the maintainers' decision.",
+        "Un rapport léger : son modèle sémantique est publié dans le service Power BI, atteint par une connexion active{via}. BIcraft lit et modifie le rapport mais ne se connecte pas à Power BI : le modèle n'est donc pas ouvert. C'est une limite connue, non traitée par décision des mainteneurs.",
+        via
     ))
 }
 

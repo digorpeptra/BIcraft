@@ -34,6 +34,8 @@ pub struct Culture {
     /// Currency symbol accepted before or after a number (`$2.675`, `2,675 €`); empty for
     /// none.
     pub currency_symbol: &'static str,
+    /// What the culture's calendar adds to a Gregorian year (`Locale::year_offset`): 543 in Thai.
+    pub year_offset: i64,
 }
 
 impl Default for Culture {
@@ -48,6 +50,7 @@ impl Culture {
         decimal_separator: '.',
         date_order: DateOrder::Mdy,
         currency_symbol: "",
+        year_offset: 0,
     };
 
     /// en-US: `1.5`, `12/31/2026`, `$2.675`.
@@ -64,6 +67,7 @@ impl Culture {
             decimal_separator: ',',
             date_order: DateOrder::Dmy,
             currency_symbol: "€",
+            year_offset: 0,
         }
     }
 
@@ -87,6 +91,7 @@ impl Culture {
             decimal_separator: loc.decimal,
             date_order,
             currency_symbol: loc.pq.currency.symbol,
+            year_offset: loc.year_offset(),
         }
     }
 
@@ -461,8 +466,9 @@ pub(crate) fn parse_iso_datetime(s: &str) -> Option<f64> {
 }
 
 /// Parses a culture short date (`31/12/2026`, `12-31-2026`, `31.12.2026`,
-/// `2026/12/31`) with an optional time (`13:45[:00]`, or `1:45 PM`).
-pub(crate) fn parse_culture_datetime(s: &str, order: DateOrder) -> Option<f64> {
+/// `2026/12/31`) with an optional time (`13:45[:00]`, or `1:45 PM`); its year is of the culture's
+/// calendar.
+pub(crate) fn parse_culture_datetime(s: &str, culture: Culture) -> Option<f64> {
     let (date, time) = match s.split_once(' ') {
         Some((d, t)) => (d, Some(t.trim())),
         None => (s, None),
@@ -472,12 +478,12 @@ pub(crate) fn parse_culture_datetime(s: &str, order: DateOrder) -> Option<f64> {
     let [a, b, c] = parts.as_slice() else {
         return None;
     };
-    let (y, m, d) = match order {
+    let (y, m, d) = match culture.date_order {
         DateOrder::Dmy => (digits(c, 4, 4)?, digits(b, 1, 2)?, digits(a, 1, 2)?),
         DateOrder::Mdy => (digits(c, 4, 4)?, digits(a, 1, 2)?, digits(b, 1, 2)?),
         DateOrder::Ymd => (digits(a, 4, 4)?, digits(b, 1, 2)?, digits(c, 1, 2)?),
     };
-    let day = ole_date(y, m, d).ok()?;
+    let day = ole_date(calendar::gregorian_year(y, culture.year_offset), m, d).ok()?;
     let ms = match time {
         None => 0,
         Some(t) => {
@@ -508,7 +514,7 @@ pub(crate) fn parse_culture_datetime(s: &str, order: DateOrder) -> Option<f64> {
 
 /// ISO first, then the culture's short date.
 pub(crate) fn parse_datetime(s: &str, culture: Culture) -> Option<f64> {
-    parse_iso_datetime(s).or_else(|| parse_culture_datetime(s, culture.date_order))
+    parse_iso_datetime(s).or_else(|| parse_culture_datetime(s, culture))
 }
 
 /// Parses `text` as a value of type `to` under `culture`.
@@ -740,15 +746,31 @@ fn kind(v: &CellValue) -> Option<DataType> {
 pub(crate) fn infer_from_values(values: &[CellValue]) -> DataType {
     let mut acc: Option<DataType> = None;
     for v in values {
-        let Some(k) = kind(v) else { continue };
-        acc = Some(match acc {
-            None => k,
-            Some(a) if a == k => a,
-            Some(a) if is_numeric(a) && is_numeric(k) => DataType::Double,
-            Some(_) => return DataType::String,
-        });
+        acc = with_value(acc, v);
+        if acc == Some(DataType::String) {
+            break;
+        }
     }
     acc.unwrap_or(DataType::String)
+}
+
+/// The type of values of type `acc` (`None`: all blank) and `v`.
+pub(crate) fn with_value(acc: Option<DataType>, v: &CellValue) -> Option<DataType> {
+    match kind(v) {
+        Some(k) => with_kind(acc, k),
+        None => acc,
+    }
+}
+
+/// The type of values of type `acc` (`None`: all blank) and others of type `k`, whatever the
+/// order they are taken in.
+pub(crate) fn with_kind(acc: Option<DataType>, k: DataType) -> Option<DataType> {
+    Some(match acc {
+        None => k,
+        Some(a) if a == k => a,
+        Some(a) if is_numeric(a) && is_numeric(k) => DataType::Double,
+        Some(_) => DataType::String,
+    })
 }
 
 fn is_numeric(t: DataType) -> bool {
@@ -798,6 +820,14 @@ pub(crate) fn coerce(v: CellValue, to: DataType, mode: Coercion) -> Result<CellV
 mod tests {
     use super::*;
 
+    /// The invariant culture with another date order.
+    fn in_order(date_order: DateOrder) -> Culture {
+        Culture {
+            date_order,
+            ..Culture::INVARIANT
+        }
+    }
+
     #[test]
     fn ole_epoch_and_known_dates() {
         assert_eq!(days_from_civil(1899, 12, 30), OLE_EPOCH);
@@ -844,23 +874,35 @@ mod tests {
         assert_eq!(parse_iso_datetime("2026-01-05X"), None);
         assert_eq!(parse_iso_datetime("2026-01-05T25:00"), None);
         assert_eq!(parse_iso_datetime("é"), None);
-        assert_eq!(parse_culture_datetime("05/01/2026", DateOrder::Dmy), Some(d));
-        assert_eq!(parse_culture_datetime("1/5/2026", DateOrder::Mdy), Some(d));
         assert_eq!(
-            parse_culture_datetime("5.1.2026 12:00", DateOrder::Dmy),
-            Some(d + 0.5)
-        );
-        assert_eq!(
-            parse_culture_datetime("1/5/2026 12:00 PM", DateOrder::Mdy),
-            Some(d + 0.5)
-        );
-        assert_eq!(
-            parse_culture_datetime("1/5/2026 12:00 AM", DateOrder::Mdy),
+            parse_culture_datetime("05/01/2026", in_order(DateOrder::Dmy)),
             Some(d)
         );
-        assert_eq!(parse_culture_datetime("2026/01/05", DateOrder::Ymd), Some(d));
-        assert_eq!(parse_culture_datetime("13/13/2026", DateOrder::Dmy), None);
-        assert_eq!(parse_culture_datetime("1/5/26", DateOrder::Mdy), None);
+        assert_eq!(
+            parse_culture_datetime("1/5/2026", in_order(DateOrder::Mdy)),
+            Some(d)
+        );
+        assert_eq!(
+            parse_culture_datetime("5.1.2026 12:00", in_order(DateOrder::Dmy)),
+            Some(d + 0.5)
+        );
+        assert_eq!(
+            parse_culture_datetime("1/5/2026 12:00 PM", in_order(DateOrder::Mdy)),
+            Some(d + 0.5)
+        );
+        assert_eq!(
+            parse_culture_datetime("1/5/2026 12:00 AM", in_order(DateOrder::Mdy)),
+            Some(d)
+        );
+        assert_eq!(
+            parse_culture_datetime("2026/01/05", in_order(DateOrder::Ymd)),
+            Some(d)
+        );
+        assert_eq!(
+            parse_culture_datetime("13/13/2026", in_order(DateOrder::Dmy)),
+            None
+        );
+        assert_eq!(parse_culture_datetime("1/5/26", in_order(DateOrder::Mdy)), None);
     }
 
     #[test]

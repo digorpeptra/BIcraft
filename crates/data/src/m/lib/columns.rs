@@ -1,0 +1,862 @@
+//! The table steps run on columns (G248; docs/formats/data-sources.md, *Steps by blocks*).
+//!
+//! Role: evaluate table step (fast-path)
+//!
+//! Each function is the columnar form of the step of the same name in [`super::table`], which
+//! tries it first and runs row by row when it returns `None`: a small table held as values, nested
+//! or odd values where the step compares cells, an option without a columnar form. Values, errors,
+//! the row that raises one first and the steps counted are those of the row form, which the
+//! differential tests (`m::tests_columns`) compare.
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::hash::{BuildHasher as _, Hasher as _};
+use std::rc::Rc;
+
+use bicraft_scan::pool;
+
+use super::table::Key;
+use crate::m::cols::{Cell, Cells, Col, Cols, Joined, NONE, Nested, Rows, View, gather, tag};
+use crate::m::convert::{self, CultureInfo};
+use crate::m::eval::Interp;
+use crate::m::eval::blocks::{BLOCK, Input, Stop, Worker, fields_read, row_of};
+use crate::m::eval::{MS_PER_DAY, cmp_text};
+use crate::m::value::{Facet, Func, Kind, MType, Res, Table, Value, expr_err};
+use crate::value as cv;
+
+/// The columns `src` names of `t`, in its order; `None` in it is a column of nulls.
+pub(super) fn select(interp: &Interp, t: &Table, src: &[Option<usize>]) -> Option<Rows> {
+    let cols = interp.cols(t)?;
+    let mut nulls = None;
+    let mut out = Vec::with_capacity(src.len());
+    for s in src {
+        out.push(match s {
+            Some(i) => Rc::clone(cols.get(*i)?),
+            None => Rc::clone(nulls.get_or_insert_with(|| Rc::new(Col::Cells(Cells::nulls(t.rows.len()))))),
+        });
+    }
+    Some(Rows::of_cols(t.rows.len(), out))
+}
+
+/// `t` with a last column whose value in row `i` is `at(i)`.
+pub(super) fn push(interp: &Interp, t: &Table, at: impl Fn(usize) -> Value) -> Option<Rows> {
+    let cols = interp.cols(t)?;
+    let mut out = Joined::with_capacity(t.rows.len());
+    for i in 0..t.rows.len() {
+        out.push(&at(i));
+    }
+    let mut cols = cols.to_vec();
+    cols.push(Rc::new(Col::Cells(out.finish())));
+    Some(Rows::of_cols(t.rows.len(), cols))
+}
+
+/// `Table.SelectRows(t, f)`.
+pub(super) fn filter(interp: &mut Interp, t: &Table, f: &Value) -> Res<Option<Rows>> {
+    let Some(cols) = interp.cols(t) else {
+        return Ok(None);
+    };
+    let (names, used) = (t.names(), fields_read(f, t));
+    let mut slow = |i: &mut Interp, row: usize| {
+        i.tick(1)?;
+        let r = i.call(f, vec![row_of(t, &names, used.as_deref(), row)]);
+        super::table::truthy(r).map(Value::Logical)
+    };
+    let of: Vec<&Col> = cols.iter().map(|c| &**c).collect();
+    let kept = interp.each_column(f, Input::Row(t), &of, t.rows.len(), true, &mut slow)?;
+    let v = kept.view();
+    let pick: Vec<u32> = (0..t.rows.len())
+        .filter(|&i| v.tag(i) == tag::LOGICAL && v.bits(i) != 0)
+        .map(|i| i as u32)
+        .collect();
+    if pick.len() == t.rows.len() {
+        return Ok(Some(Rows::of_cols(t.rows.len(), cols.to_vec())));
+    }
+    Ok(Some(Rows::of_cols(pick.len(), gather(cols, &pick))))
+}
+
+/// `Table.AddColumn(t, _, f)`.
+pub(super) fn add(interp: &mut Interp, t: &Table, f: &Value) -> Res<Option<Rows>> {
+    let Some(cols) = interp.cols(t) else {
+        return Ok(None);
+    };
+    let (names, used) = (t.names(), fields_read(f, t));
+    let mut slow = |i: &mut Interp, row: usize| {
+        i.tick(1)?;
+        Value::store(i.call(f, vec![row_of(t, &names, used.as_deref(), row)]))
+    };
+    let of: Vec<&Col> = cols.iter().map(|c| &**c).collect();
+    let made = interp.each_column(f, Input::Row(t), &of, t.rows.len(), false, &mut slow)?;
+    let mut out = cols.to_vec();
+    out.push(Rc::new(Col::Cells(made)));
+    Ok(Some(Rows::of_cols(t.rows.len(), out)))
+}
+
+/// `Table.TransformColumns` of the columns `ops` names, by their functions, and of the others by
+/// `default`.
+pub(super) fn transform(
+    interp: &mut Interp,
+    t: &Table,
+    ops: &[(usize, Value)],
+    default: Option<&Value>,
+) -> Res<Option<Rows>> {
+    let Some(cols) = interp.cols(t) else {
+        return Ok(None);
+    };
+    let mut todo = Vec::new();
+    for i in 0..cols.len() {
+        // the first of a column named twice, as the evaluator takes it
+        if let Some(f) = ops.iter().find(|(j, _)| *j == i).map(|(_, f)| f).or(default) {
+            todo.push((i, f));
+        }
+    }
+    // a function the workers do not run may be anything: its calls stay in row order
+    if todo.len() > 1 && !todo.iter().all(|(_, f)| interp.runs_by_blocks(f)) {
+        return Ok(None);
+    }
+    let before = interp.steps();
+    let mut out = cols.to_vec();
+    for &(i, f) in &todo {
+        let Some(col) = cols.get(i) else { return Ok(None) };
+        let mut slow = |interp: &mut Interp, row: usize| {
+            interp.tick(1)?;
+            match col.value(row) {
+                e @ Value::Error(_) => Ok(e),
+                v => Value::store(interp.call(f, vec![v])),
+            }
+        };
+        match interp.each_column(f, Input::Cell, &[col], t.rows.len(), false, &mut slow) {
+            Ok(made) => {
+                if let Some(o) = out.get_mut(i) {
+                    *o = Rc::new(Col::Cells(made));
+                }
+            }
+            Err(e) if todo.len() > 1 => return interp.back_to_rows(before, e).map(|()| None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(Rows::of_cols(t.rows.len(), out)))
+}
+
+/// What `Table.TransformColumnTypes` converts a column to, as a worker needs it.
+#[derive(Clone, Copy)]
+struct To<'a> {
+    kind: Kind,
+    nullable: bool,
+    facet: Facet,
+    culture: &'a CultureInfo,
+    /// The culture's decimal separator, when it is ASCII.
+    sep: Option<u8>,
+}
+
+/// Longest text of digits, a sign and a separator that is always at most 15 digits, so a double.
+const SHORT: usize = 15;
+
+impl To<'_> {
+    /// `c` converted ([`convert::convert_to`]): the usual texts here, the others by it.
+    fn convert<'c>(&self, w: &mut Worker<'_>, c: Cell<'c>) -> Result<Cell<'c>, Stop> {
+        let fast = match (&c, self.kind, self.facet) {
+            (Cell::Null, ..) => Some(Cell::Null),
+            (Cell::Text(_), Kind::Text, _) => return Ok(c),
+            (Cell::Text(s), Kind::Number, Facet::Int64) => cv::fast_int(s).map(|i| Cell::Decimal(i, 0)),
+            (Cell::Text(s), Kind::Number, Facet::Currency) if s.len() <= SHORT => {
+                self.sep.and_then(|sep| cv::fast_fixed(s, sep)).map(|v| {
+                    // the decimal of the double read: no zero at its end
+                    let (mut v, mut scale) = (v, 4);
+                    while scale > 0 && v % 10 == 0 {
+                        v /= 10;
+                        scale -= 1;
+                    }
+                    Cell::Decimal(v, scale)
+                })
+            }
+            (Cell::Text(s), Kind::Number, Facet::None | Facet::Double) if s.len() <= SHORT => self
+                .sep
+                .and_then(|sep| cv::fast_plain_number(s, sep, &mut w.buf))
+                .and_then(|n| n.parse().ok())
+                .map(Cell::Double),
+            (Cell::Text(s), Kind::Date, _) => cv::fast_iso_day(s).map(Cell::Date),
+            (Cell::Text(s), Kind::DateTime, _) => cv::fast_iso_day(s)
+                .and_then(|d| d.checked_mul(MS_PER_DAY))
+                .map(Cell::DateTime),
+            _ => None,
+        };
+        if let Some(c) = fast {
+            return Ok(c);
+        }
+        let v = c.value();
+        w.general(|_| convert::convert_to(&v, &self.ty(), self.culture))
+    }
+
+    fn ty(&self) -> MType {
+        MType {
+            nullable: self.nullable,
+            ..MType::facet(self.kind, self.facet)
+        }
+    }
+}
+
+/// `Table.TransformColumnTypes`: the columns `ops` names converted to its types.
+pub(super) fn convert(
+    interp: &mut Interp,
+    t: &Table,
+    ops: &[(usize, MType)],
+    culture: &CultureInfo,
+) -> Res<Option<Rows>> {
+    let Some(cols) = interp.cols(t) else {
+        return Ok(None);
+    };
+    let twice = |i: usize| {
+        ops.iter()
+            .skip(i + 1)
+            .any(|(c, _)| ops.get(i).is_some_and(|o| o.0 == *c))
+    };
+    let plain = |ty: &MType| ty.fields.is_none() && ty.ext.is_none();
+    if !ops
+        .iter()
+        .enumerate()
+        .all(|(i, (_, ty))| plain(ty) && crate::m::fastcsv::supported(ty) && !twice(i))
+    {
+        return Ok(None);
+    }
+    let before = interp.steps();
+    let rows = t.rows.len();
+    let mut out = cols.to_vec();
+    if ops
+        .iter()
+        .any(|(i, _)| cols.get(*i).is_none_or(|c| c.is_nested()))
+    {
+        return Ok(None);
+    }
+    for (i, ty) in ops {
+        let (Some(cells), Some(made)) = (cols.get(*i).and_then(|c| c.cells()), out.get_mut(*i)) else {
+            continue;
+        };
+        let same = matches!(ty.kind, Kind::Any | Kind::AnyNonNull)
+            || cells.is_all(tag::NULL)
+            || (ty.kind == Kind::Text && cells.is_all(tag::TEXT));
+        if same {
+            interp.tick(rows as u64)?;
+            continue;
+        }
+        let to = To {
+            kind: ty.kind,
+            nullable: ty.nullable,
+            facet: ty.facet,
+            culture,
+            sep: u8::try_from(culture.decimal).ok().filter(u8::is_ascii),
+        };
+        let view = cells.view();
+        let kernel = |w: &mut Worker<'_>, row: usize| {
+            w.steps += 1;
+            to.convert(w, view.cell(row).ok_or(Stop::Slow)?)
+        };
+        let mut slow = |interp: &mut Interp, row: usize| {
+            interp.tick(1)?;
+            match cells.value(row) {
+                e @ Value::Error(_) => Ok(e),
+                v => Value::store(convert::convert_to(&v, ty, culture)),
+            }
+        };
+        match interp.column_by_blocks(rows, &kernel, &mut slow) {
+            Ok(c) => *made = Rc::new(Col::Cells(c)),
+            Err(e) => return interp.back_to_rows(before, e).map(|()| None),
+        }
+    }
+    Ok(Some(Rows::of_cols(rows, out)))
+}
+
+/// `Table.ReplaceValue` of `old` by `new` in the columns `at`, by a replacer of the library.
+pub(super) fn replace(
+    interp: &mut Interp,
+    t: &Table,
+    at: &[usize],
+    replacer: &Value,
+    old: &Value,
+    new: &Value,
+) -> Res<Option<Rows>> {
+    let Value::Function(f) = replacer else {
+        return Ok(None);
+    };
+    let Func::Builtin(b) = **f else { return Ok(None) };
+    let (Some(o), Some(n)) = (Cell::of(old), Cell::of(new)) else {
+        return Ok(None);
+    };
+    let Some(cols) = interp.cols(t).filter(|_| b.name.starts_with("Replacer.")) else {
+        return Ok(None);
+    };
+    let nested = |i: &usize| cols.get(*i).is_none_or(|c| c.is_nested());
+    // a column named twice is replaced twice
+    if at.iter().any(nested)
+        || at
+            .iter()
+            .enumerate()
+            .any(|(i, c)| at.iter().skip(i + 1).any(|d| d == c))
+    {
+        return Ok(None);
+    }
+    let before = interp.steps();
+    let mut out = cols.to_vec();
+    for &c in at {
+        let (Some(cells), Some(made)) = (cols.get(c).and_then(|c| c.cells()), out.get_mut(c)) else {
+            continue;
+        };
+        let view = cells.view();
+        let kernel = |w: &mut Worker<'_>, row: usize| {
+            // the cell, and calling the replacer
+            w.steps += 2;
+            let args = [view.cell(row).ok_or(Stop::Slow)?.value(), o.value(), n.value()];
+            w.general(|i| (b.f)(i, &args))
+        };
+        let mut slow = |interp: &mut Interp, row: usize| {
+            interp.tick(1)?;
+            match cells.value(row) {
+                e @ Value::Error(_) => Ok(e),
+                v => Value::store(interp.call(replacer, vec![v, old.clone(), new.clone()])),
+            }
+        };
+        match interp.column_by_blocks(t.rows.len(), &kernel, &mut slow) {
+            Ok(c) => *made = Rc::new(Col::Cells(c)),
+            Err(e) => return interp.back_to_rows(before, e).map(|()| None),
+        }
+    }
+    Ok(Some(Rows::of_cols(t.rows.len(), out)))
+}
+
+/// `Table.FillDown` (`up`: `Table.FillUp`) of the columns `at`: a null row takes the row of the last
+/// value before it.
+pub(super) fn fill(interp: &mut Interp, t: &Table, at: &[usize], up: bool) -> Res<Option<Rows>> {
+    let Some(cols) = interp.cols(t) else {
+        return Ok(None);
+    };
+    let rows = t.rows.len();
+    let mut out = cols.to_vec();
+    for &c in at {
+        interp.tick(rows as u64)?;
+        // nested tables are never null
+        let Some(col) = out.get(c).cloned() else { continue };
+        let Some(cells) = col.cells() else { continue };
+        let view = cells.view();
+        let mut last = None;
+        let mut take = |row: usize| {
+            if view.tag(row) != tag::NULL {
+                last = Some(row);
+            }
+            last.unwrap_or(row) as u32
+        };
+        let pick: Vec<u32> = if up {
+            let mut p: Vec<u32> = (0..rows).rev().map(&mut take).collect();
+            p.reverse();
+            p
+        } else {
+            (0..rows).map(&mut take).collect()
+        };
+        if let Some(o) = out.get_mut(c) {
+            *o = Rc::new(col.gather(&pick));
+        }
+    }
+    Ok(Some(Rows::of_cols(rows, out)))
+}
+
+/// The rows of `t` that hold an error in one of the columns `at` (`with`), or in none.
+pub(super) fn error_rows(interp: &Interp, t: &Table, at: &[usize], with: bool) -> Option<Vec<usize>> {
+    let cols = interp.cols(t)?;
+    let cells: Vec<Cow<'_, Cells>> = at.iter().filter_map(|&c| cols.get(c)?.cells()).collect();
+    let error = |row: usize| {
+        cells
+            .iter()
+            .any(|c| matches!(c.odd_at(row), Some(Value::Error(_))))
+    };
+    Some((0..t.rows.len()).filter(|&row| error(row) == with).collect())
+}
+
+/// The order `compare_values` puts two cells of a key column in; neither is odd.
+pub(super) fn compare(v: View<'_>, x: usize, y: usize) -> Ordering {
+    match (v.cell(x), v.cell(y)) {
+        (Some(Cell::Text(a)), Some(Cell::Text(b))) => cmp_text(&a, &b, false),
+        (Some(a), Some(b)) => match (a.double(), b.double()) {
+            (Some(a), Some(b)) => a.total_cmp(&b),
+            // a null first, then the kinds in their order
+            _ if v.tag(x) != v.tag(y) => {
+                (!matches!(a, Cell::Null), a.kind() as u8).cmp(&(!matches!(b, Cell::Null), b.kind() as u8))
+            }
+            _ => (v.bits(x) as i64).cmp(&(v.bits(y) as i64)),
+        },
+        _ => Ordering::Equal,
+    }
+}
+
+/// The rows of `t` by the sort criteria `crit`, ties in row order ([`super::table::sorted_rows`]):
+/// blocks sorted on the workers, then merged two by two.
+pub(super) fn order(interp: &mut Interp, t: &Table, crit: &[(Key, bool)]) -> Res<Option<Vec<usize>>> {
+    let Some(cols) = interp.cols(t) else {
+        return Ok(None);
+    };
+    let on: Option<Vec<usize>> = crit
+        .iter()
+        .map(|(k, _)| match k {
+            Key::Col(i) => Some(*i),
+            Key::Fn(_) => None,
+        })
+        .collect();
+    let Some(keys) = on.and_then(|on| Keys::of(cols, &on)) else {
+        return Ok(None);
+    };
+    let n = t.rows.len() as u64;
+    interp.tick(n.saturating_mul(crit.len() as u64))?;
+    interp.tick(n.saturating_mul(64 - u64::from(n.leading_zeros())))?;
+    let by: Vec<(View<'_>, bool)> = keys.views().into_iter().zip(crit.iter().map(|c| c.1)).collect();
+    let cmp = |x: &u32, y: &u32| {
+        let mut by_key = by.iter().map(|(v, desc)| {
+            let o = compare(*v, *x as usize, *y as usize);
+            if *desc { o.reverse() } else { o }
+        });
+        by_key.find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+    };
+    let rows = t.rows.len();
+    let sort = |b: usize| {
+        let from = b.saturating_mul(BLOCK);
+        let mut part: Vec<u32> = (from..from.saturating_add(BLOCK).min(rows))
+            .map(|i| i as u32)
+            .collect();
+        part.sort_by(cmp);
+        part
+    };
+    let mut parts = on_pool(rows.div_ceil(BLOCK), sort);
+    while parts.len() > 1 {
+        interp.check_stop()?;
+        parts = on_pool(parts.len().div_ceil(2), |i| {
+            let run = |i: usize| parts.get(i).map(Vec::as_slice).unwrap_or_default();
+            merge(
+                run(i.saturating_mul(2)),
+                run(i.saturating_mul(2).saturating_add(1)),
+                cmp,
+            )
+        });
+    }
+    let sorted = parts.pop().unwrap_or_default();
+    Ok(Some(sorted.into_iter().map(|i| i as usize).collect()))
+}
+
+/// Two sorted runs as one, the first one's rows before their equals of the second.
+fn merge(a: &[u32], b: &[u32], cmp: impl Fn(&u32, &u32) -> Ordering) -> Vec<u32> {
+    let mut out = Vec::with_capacity(a.len().saturating_add(b.len()));
+    let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
+    loop {
+        let first = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) => cmp(x, y).is_le(),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => return out,
+        };
+        out.extend(if first { a.next() } else { b.next() });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keys: grouping, joins and sorting.
+
+/// The key columns of a table; the classes of equal keys are those of [`super::table::hash_key`].
+struct Keys<'a>(Vec<Cow<'a, Cells>>);
+
+impl<'a> Keys<'a> {
+    /// `None` when a key may be a value only the evaluator compares.
+    fn of(cols: &'a [Rc<Col>], keys: &[usize]) -> Option<Self> {
+        let cells = keys
+            .iter()
+            .map(|&c| cols.get(c)?.cells().filter(|c| c.odd().is_empty()));
+        cells.collect::<Option<Vec<_>>>().map(Keys)
+    }
+
+    fn views(&self) -> Vec<View<'_>> {
+        self.0.iter().map(|c| c.view()).collect()
+    }
+}
+
+/// A number as keys compare it: by the bits of its double, the two zeros alike.
+fn number_bits(c: &Cell<'_>) -> Option<u64> {
+    c.double().map(|x| if x == 0.0 { 0 } else { x.to_bits() })
+}
+
+pub(super) fn hash(keys: &[View<'_>], row: usize, by: &std::hash::RandomState) -> u64 {
+    let mut h = by.build_hasher();
+    for k in keys {
+        match k.cell(row) {
+            Some(Cell::Text(s)) => {
+                h.write(s.as_bytes());
+                h.write_u8(0xff);
+            }
+            Some(c) => match number_bits(&c) {
+                Some(bits) => h.write_u64(bits),
+                None => {
+                    h.write_u8(k.tag(row));
+                    h.write_u64(k.bits(row));
+                }
+            },
+            None => {}
+        }
+    }
+    h.finish()
+}
+
+/// Whether row `i` of `a` and row `j` of `b` have equal keys.
+pub(super) fn same_key(a: &[View<'_>], i: usize, b: &[View<'_>], j: usize) -> bool {
+    a.iter().zip(b).all(|(a, b)| match (a.cell(i), b.cell(j)) {
+        (Some(Cell::Text(x)), Some(Cell::Text(y))) => x == y,
+        (Some(x), Some(y)) => match (number_bits(&x), number_bits(&y)) {
+            (Some(x), Some(y)) => x == y,
+            (None, None) => a.tag(i) == b.tag(j) && a.bits(i) == b.bits(j),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+/// The distinct keys of a table, each a group numbered by first appearance.
+pub(super) struct Dict {
+    /// Group numbers by hash, open addressing; [`NONE`] is free.
+    slots: Vec<u32>,
+    /// Each group's hash and first row.
+    groups: Vec<(u64, u32)>,
+}
+
+impl Dict {
+    /// Room for the keys of `rows` rows.
+    pub fn new(rows: usize) -> Self {
+        Self {
+            slots: vec![NONE; rows.saturating_mul(2).max(2).next_power_of_two()],
+            groups: Vec::new(),
+        }
+    }
+
+    /// The group of a key of hash `hash`, `same(first row)` telling an equal key; or the free slot
+    /// where it goes.
+    fn find(&self, hash: u64, same: impl Fn(usize) -> bool) -> Result<u32, usize> {
+        let mask = self.slots.len().saturating_sub(1);
+        let mut at = hash as usize & mask;
+        loop {
+            match self.slots.get(at) {
+                Some(&g) if g != NONE => {
+                    if self
+                        .groups
+                        .get(g as usize)
+                        .is_some_and(|&(h, row)| h == hash && same(row as usize))
+                    {
+                        return Ok(g);
+                    }
+                }
+                _ => return Err(at),
+            }
+            at = at.wrapping_add(1) & mask;
+        }
+    }
+
+    /// The group of row `row`'s key ([`Self::find`]), the next one when the key is new.
+    pub fn number(&mut self, hash: u64, row: u32, same: impl Fn(usize) -> bool) -> u32 {
+        match self.find(hash, same) {
+            Ok(g) => g,
+            Err(slot) => {
+                let g = self.groups.len() as u32;
+                if let Some(s) = self.slots.get_mut(slot) {
+                    *s = g;
+                }
+                self.groups.push((hash, row));
+                g
+            }
+        }
+    }
+
+    /// How many groups there are.
+    pub fn len(&self) -> usize {
+        self.groups.len()
+    }
+}
+
+/// The rows of a table by group of equal keys, the groups by first appearance.
+pub(super) struct Groups {
+    /// Group `g` is `rows[starts[g]..starts[g + 1]]`, in row order.
+    starts: Vec<u32>,
+    rows: Vec<u32>,
+}
+
+/// `make(i)` for every `i` in `0..n`, on the workers (here when one of them failed).
+pub(super) fn on_pool<T: Send>(n: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    pool::map(n, &make).unwrap_or_else(|| (0..n).map(&make).collect())
+}
+
+/// `make(row)` for every row of `0..rows`, by blocks on the workers.
+fn by_blocks<T: Send + Copy>(rows: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let parts = on_pool(rows.div_ceil(BLOCK), |b| {
+        let from = b.saturating_mul(BLOCK);
+        let to = from.saturating_add(BLOCK).min(rows);
+        (from..to).map(&make).collect::<Vec<T>>()
+    });
+    parts.concat()
+}
+
+fn dictionary(keys: &[View<'_>], rows: usize, by: &std::hash::RandomState) -> (Dict, Groups) {
+    let hashes = by_blocks(rows, |row| hash(keys, row, by));
+    let mut dict = Dict::new(rows);
+    let mut of_row = Vec::with_capacity(rows);
+    let mut sizes: Vec<u32> = Vec::new();
+    for (row, &h) in hashes.iter().enumerate() {
+        let g = dict.number(h, row as u32, |first| same_key(keys, first, keys, row));
+        if g as usize == sizes.len() {
+            sizes.push(0);
+        }
+        if let Some(n) = sizes.get_mut(g as usize) {
+            *n += 1;
+        }
+        of_row.push(g);
+    }
+    let mut starts = Vec::with_capacity(sizes.len().saturating_add(1));
+    let mut at = 0u32;
+    starts.push(0);
+    for n in sizes {
+        at = at.saturating_add(n);
+        starts.push(at);
+    }
+    let mut next = starts.clone();
+    let mut out = vec![0; rows];
+    for (row, g) in of_row.into_iter().enumerate() {
+        if let Some(n) = next.get_mut(g as usize) {
+            if let Some(o) = out.get_mut(*n as usize) {
+                *o = row as u32;
+            }
+            *n = n.saturating_add(1);
+        }
+    }
+    (dict, Groups { starts, rows: out })
+}
+
+/// The rows of `t` grouped by the columns `keys` ([`super::table::group_rows`]).
+pub(super) fn groups(
+    interp: &mut Interp,
+    t: &Table,
+    keys: &[usize],
+    ignore_case: bool,
+) -> Res<Option<Groups>> {
+    let Some(cols) = interp.cols(t).filter(|_| !ignore_case) else {
+        return Ok(None);
+    };
+    let Some(keys) = Keys::of(cols, keys) else {
+        return Ok(None);
+    };
+    interp.tick(t.rows.len() as u64)?;
+    let (_, groups) = dictionary(&keys.views(), t.rows.len(), &std::hash::RandomState::new());
+    Ok(Some(groups))
+}
+
+impl Groups {
+    pub fn len(&self) -> usize {
+        self.starts.len().saturating_sub(1)
+    }
+
+    /// The rows of group `g`.
+    pub fn rows(&self, g: usize) -> &[u32] {
+        let at = |g: usize| self.starts.get(g).map(|&s| s as usize);
+        match (at(g), at(g.saturating_add(1))) {
+            (Some(a), Some(z)) => self.rows.get(a..z).unwrap_or_default(),
+            _ => &[],
+        }
+    }
+
+    /// The first row of each group.
+    pub fn first_rows(&self) -> Vec<u32> {
+        (0..self.len())
+            .filter_map(|g| self.rows(g).first().copied())
+            .collect()
+    }
+
+    /// The table of group `g`'s rows of `t`, whose columns `cols` are only read where they are used.
+    pub fn table(&self, t: &Table, cols: &[Rc<Col>], g: usize) -> Table {
+        let rows = Rc::new(self.rows(g).to_vec());
+        let cols = cols
+            .iter()
+            .map(|c| Rc::new(Col::Pick(Rc::clone(c), Rc::clone(&rows))))
+            .collect();
+        super::table::with_rows(t, Rows::of_cols(rows.len(), cols))
+    }
+}
+
+/// The left rows of a join matched to the right ones.
+pub(super) struct Matched {
+    /// Each left row's group of right rows; [`NONE`]: no match.
+    pub group: Vec<u32>,
+    /// The right rows by key.
+    pub groups: Groups,
+    pub cols: Cols,
+    pub right: Cols,
+}
+
+/// The rows of `left` and `right` whose keys `lk` and `rk` are equal; `None` when the evaluator
+/// matches them.
+pub(super) fn matched(
+    interp: &Interp,
+    left: &Table,
+    lk: &[usize],
+    right: &Table,
+    rk: &[usize],
+) -> Option<Matched> {
+    if lk.len() != rk.len() {
+        return None;
+    }
+    let (cols, right_cols) = (interp.cols(left)?, interp.all_cols(right)?);
+    let (l, r) = (Keys::of(cols, lk)?, Keys::of(right_cols, rk)?);
+    let (l, r) = (l.views(), r.views());
+    let by = std::hash::RandomState::new();
+    let (dict, groups) = dictionary(&r, right.rows.len(), &by);
+    let group = by_blocks(left.rows.len(), |row| {
+        dict.find(hash(&l, row, &by), |first| same_key(&r, first, &l, row))
+            .unwrap_or(NONE)
+    });
+    Some(Matched {
+        group,
+        groups,
+        cols: Rc::clone(cols),
+        right: Rc::clone(right_cols),
+    })
+}
+
+/// The steps the evaluator counts to match the rows of `left` and `right`.
+pub(super) fn match_steps(left: &Table, right: &Table) -> u64 {
+    (right.rows.len() as u64).saturating_add(left.rows.len() as u64)
+}
+
+/// Which of `n` groups some row of `group` has.
+pub(super) fn seen(group: &[u32], n: usize) -> Vec<bool> {
+    let mut seen = vec![false; n];
+    for &g in group {
+        if let Some(s) = seen.get_mut(g as usize) {
+            *s = true;
+        }
+    }
+    seen
+}
+
+/// `Table.NestedJoin` (`kind` a [`super::table::join_kind`]): the left columns, and the matching
+/// right rows as a nested column; then a row for each key of the right rows the right and full
+/// kinds add, its left columns null.
+pub(super) fn nested_join(
+    interp: &mut Interp,
+    left: &Table,
+    lk: &[usize],
+    right: &Rc<Table>,
+    rk: &[usize],
+    kind: u8,
+) -> Res<Option<Rows>> {
+    let Some(m) = matched(interp, left, lk, right, rk) else {
+        return Ok(None);
+    };
+    let added: Vec<u32> = match kind {
+        2 | 3 | 5 | 7 => {
+            let seen = seen(&m.group, m.groups.len());
+            (0u32..)
+                .zip(seen)
+                .filter(|(_, s)| *s == (kind == 7))
+                .map(|(g, _)| g)
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    if !added.is_empty() && m.cols.iter().any(|c| c.is_nested()) {
+        return Ok(None);
+    }
+    // the rows matched, the left rows again to make theirs, the right rows added by key
+    interp.tick(match_steps(left, right))?;
+    interp.tick(left.rows.len() as u64)?;
+    interp.tick(
+        added
+            .iter()
+            .map(|&g| m.groups.rows(g as usize).len() as u64)
+            .sum(),
+    )?;
+    let keep = |g: u32| match kind {
+        0 | 2 | 6 => g != NONE,
+        4 => g == NONE,
+        1 | 3 => true,
+        _ => false,
+    };
+    let mut group = m.group;
+    let mut out = if matches!(kind, 1 | 3) && added.is_empty() {
+        m.cols.to_vec()
+    } else {
+        let mut pick: Vec<u32> = (0u32..)
+            .zip(&group)
+            .filter(|(_, g)| keep(**g))
+            .map(|(i, _)| i)
+            .collect();
+        pick.extend(added.iter().map(|_| NONE));
+        group.retain(|g| keep(*g));
+        group.extend(added);
+        gather(&m.cols, &pick)
+    };
+    let rows = group.len();
+    out.push(Rc::new(Col::Nested(Nested {
+        right: Rc::clone(right),
+        group,
+        starts: Rc::new(m.groups.starts),
+        rows: Rc::new(m.groups.rows),
+    })));
+    Ok(Some(Rows::of_cols(rows, out)))
+}
+
+/// `Table.ExpandTableColumn` of the column `c` that `Table.NestedJoin` made: its right rows' columns
+/// `fields` in its place.
+pub(super) fn expand(interp: &mut Interp, t: &Table, c: usize, fields: &[Rc<str>]) -> Res<Option<Rows>> {
+    let Some(cols) = interp.cols(t) else {
+        return Ok(None);
+    };
+    let Some(Col::Nested(n)) = cols.get(c).map(|c| &**c) else {
+        return Ok(None);
+    };
+    let Some(right) = interp.all_cols(&n.right) else {
+        return Ok(None);
+    };
+    let mut wanted = Vec::with_capacity(fields.len());
+    for f in fields {
+        match n.right.index(f).and_then(|i| right.get(i)) {
+            Some(c) => wanted.push(Rc::clone(c)),
+            None if t.rows.is_empty() => return Ok(None),
+            None => {
+                interp.tick(1)?;
+                return expr_err(format!("The column '{f}' of the table wasn't found."));
+            }
+        }
+    }
+    // a row without a match has nulls, which a column of nested tables cannot hold
+    if wanted.iter().any(|c| c.is_nested()) {
+        return Ok(None);
+    }
+    let rows = (0..t.rows.len()).fold(0usize, |sum, i| sum.saturating_add(n.hits(i).len().max(1)));
+    interp.tick(t.rows.len() as u64)?;
+    interp.check_rows(rows)?;
+    if rows >= NONE as usize {
+        return Ok(None);
+    }
+    let (mut left_rows, mut right_rows) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
+    for i in 0..t.rows.len() {
+        let hits = n.hits(i);
+        if hits.is_empty() {
+            left_rows.push(i as u32);
+            right_rows.push(NONE);
+        }
+        for &r in hits {
+            left_rows.push(i as u32);
+            right_rows.push(r);
+        }
+    }
+    let others: Vec<Rc<Col>> = (0..)
+        .zip(cols.iter())
+        .filter(|(i, _)| *i != c)
+        .map(|(_, c)| Rc::clone(c))
+        .collect();
+    // each left row once, in order: its columns stay
+    let mut out = if rows == t.rows.len() {
+        others
+    } else {
+        gather(&others, &left_rows)
+    };
+    let made = gather(&wanted, &right_rows);
+    out.splice(c..c, made);
+    Ok(Some(Rows::of_cols(rows, out)))
+}

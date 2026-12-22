@@ -1,6 +1,6 @@
-//! JSON Web Keys (RFC 7517/7518/8037) and JWS signature checks (RFC 7515) with `ring`.
+//! JSON Web Keys (RFC 7517/7518/8037) and JWS signature checks (RFC 7515) with `aws-lc-rs`.
 
-use ring::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey};
+use aws_lc_rs::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey};
 use serde_json::Value;
 
 use crate::b64;
@@ -96,7 +96,7 @@ pub struct Jwk {
     pub material: KeyMaterial,
 }
 
-/// Largest RSA modulus accepted (bytes): 8192 bits, as `ring` checks at most.
+/// Largest RSA modulus accepted (bytes): 8192 bits, as `aws-lc-rs` checks at most.
 const MAX_RSA_BYTES: usize = 1024;
 
 impl Jwk {
@@ -212,13 +212,13 @@ impl Jwk {
 /// Checks an HMAC signature (HS256/384/512) with a configured shared secret, in constant time.
 pub fn verify_hmac(alg: Alg, secret: &[u8], message: &[u8], sig: &[u8]) -> bool {
     let a = match alg {
-        Alg::HS256 => ring::hmac::HMAC_SHA256,
-        Alg::HS384 => ring::hmac::HMAC_SHA384,
-        Alg::HS512 => ring::hmac::HMAC_SHA512,
+        Alg::HS256 => aws_lc_rs::hmac::HMAC_SHA256,
+        Alg::HS384 => aws_lc_rs::hmac::HMAC_SHA384,
+        Alg::HS512 => aws_lc_rs::hmac::HMAC_SHA512,
         _ => return false,
     };
-    let key = ring::hmac::Key::new(a, secret);
-    ring::hmac::verify(&key, message, sig).is_ok()
+    let key = aws_lc_rs::hmac::Key::new(a, secret);
+    aws_lc_rs::hmac::verify(&key, message, sig).is_ok()
 }
 
 fn strip_zeros(mut v: Vec<u8>) -> Vec<u8> {

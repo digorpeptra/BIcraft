@@ -7,6 +7,7 @@ mod tempdir;
 use std::collections::HashMap;
 use std::net::IpAddr;
 
+use bicraft_auth::acl::{Subject, Workspaces};
 use bicraft_auth::tokens::{self, entry_json};
 use bicraft_auth::{
     Access, AuthConfig, Authenticator, Cidr, Denial, Grant, Identity, IssuerConfig, ProxyConfig, Source,
@@ -167,6 +168,7 @@ fn acl_subjects_and_parsing() {
         groups: vec!["cn=bi,ou=groups".into()],
         roles: vec!["editor".into()],
         scopes: vec![],
+        scope: None,
     };
     let acl = grants(&[
         "user:u1=a",
@@ -223,6 +225,92 @@ fn acl_subjects_and_parsing() {
     assert_eq!(g.access, Access::Editor);
 }
 
+/// `SUBJECT=WORKSPACES:ROLES`: a reader grant's text names model roles as the file's
+/// `model_roles` does; every text without them reads as before, and a text that means to name
+/// roles never gives a grant without them.
+#[test]
+fn a_reader_grants_text_names_model_roles() {
+    let reader = |s: &str| Grant::parse_text_as(s, Access::Reader);
+    let g = reader("group:cn=west,ou=bi=sales,hr:West,North%20West,west,A%2CB%25%3D%C3%A9:x").unwrap();
+    assert_eq!(g.subject, Subject::Group("cn=west,ou=bi".into()));
+    assert_eq!(g.workspaces, Workspaces::List(vec!["sales".into(), "hr".into()]));
+    assert_eq!(g.model_roles, ["West", "North West", "A,B%=é:x"]);
+    // the same grant as the file's
+    let file = Grant::parse_json(&json!({"subject": "issuer:https://id.example", "workspaces": "*",
+        "access": "reader", "model_roles": ["West"]}));
+    assert_eq!(reader("issuer:https://id.example=*:West"), file);
+    // without roles, as before
+    let plain = reader("issuer:https://id.example=*").unwrap();
+    assert!(plain.model_roles.is_empty() && plain.workspaces == Workspaces::All);
+    for bad in [
+        "group:g=sales:",
+        "group:g=sales: ",
+        "group:g=sales:West,",
+        "group:g=sales:,West",
+        "group:g=sales:%",
+        "group:g=sales:We%2",
+        "group:g=sales:%FF",
+        "group:g=sales:%+1",
+        "group:g=:West",
+    ] {
+        assert!(reader(bad).is_err(), "{bad}");
+    }
+    // roles do not hold for whoever can edit the model
+    for access in [Access::Editor, Access::Owner] {
+        assert!(Grant::parse_text_as("group:g=sales:West", access).is_err());
+    }
+}
+
+/// A grant's `custom_data` needs model roles, is capped, and two grants of one reader that give
+/// different texts give none: the reader is refused, never given one of them.
+#[test]
+fn a_grants_custom_data_is_checked_and_never_chosen_between_two() {
+    let entry = |subject: &str, data: serde_json::Value| {
+        Grant::parse_json(
+            &json!({"subject": subject, "workspaces": ["a"], "access": "reader",
+            "model_roles": ["Tenant"], "custom_data": data}),
+        )
+    };
+    let long = "x".repeat(bicraft_auth::acl::MAX_CUSTOM_DATA + 1);
+    for bad in [json!(""), json!(7), json!(null), json!("a\nb"), json!(long)] {
+        assert!(entry("*", bad.clone()).is_err(), "{bad}");
+    }
+    for (access, roles) in [("reader", None), ("editor", Some(json!(["Tenant"])))] {
+        let mut g = json!({"subject": "*", "workspaces": "*", "access": access, "custom_data": "t"});
+        if let Some(r) = roles {
+            g["model_roles"] = r;
+        }
+        assert!(Grant::parse_json(&g).is_err(), "{g}");
+    }
+    let id = |groups: &[&str]| Identity {
+        groups: groups.iter().map(|g| (*g).to_string()).collect(),
+        source: Source::Proxy,
+        subject: "ana".into(),
+        email: None,
+        roles: vec![],
+        scopes: vec![],
+        scope: None,
+    };
+    let acl = bicraft_auth::acl::Acl {
+        grants: vec![
+            entry("group:one", json!("t1")).unwrap(),
+            entry("group:uno", json!("t1")).unwrap(),
+            entry("group:two", json!("t2")).unwrap(),
+            Grant::parse_text_as("group:all=a:Tenant", Access::Reader).unwrap(),
+            Grant::parse_text("group:ed=a").unwrap(),
+        ],
+    };
+    assert_eq!(acl.custom_data(&id(&["all"]), "a"), Ok(None));
+    assert_eq!(
+        acl.custom_data(&id(&["one", "uno", "all"]), "a"),
+        Ok(Some("t1".into()))
+    );
+    assert_eq!(acl.custom_data(&id(&["one"]), "b"), Ok(None));
+    assert!(acl.custom_data(&id(&["one", "two"]), "a").is_err());
+    // an editor is held by no roles, so by no text
+    assert_eq!(acl.custom_data(&id(&["one", "two", "ed"]), "a"), Ok(None));
+}
+
 #[test]
 fn model_roles_unite_on_reader_grants_only() {
     let id = Identity {
@@ -232,6 +320,7 @@ fn model_roles_unite_on_reader_grants_only() {
         groups: vec!["west".into(), "north".into()],
         roles: vec![],
         scopes: vec![],
+        scope: None,
     };
     let g = |v| Grant::parse_json(&v).unwrap();
     let acl = bicraft_auth::Acl {
@@ -465,6 +554,7 @@ fn owner_grants_rank_above_editors() {
         groups: vec!["bi".into(), "leads".into()],
         roles: Vec::new(),
         scopes: Vec::new(),
+        scope: None,
     };
     // the highest matching grant wins, whatever the order
     assert_eq!(acl.access(&lead, "sales"), Some(Access::Owner));
@@ -725,4 +815,99 @@ fn introspected_tokens_honour_their_certificate_binding() {
             .unwrap();
         assert_eq!(c.proxy.unwrap().cert_header.as_deref(), header);
     }
+}
+
+/// Behind BIcraft's gateway a reader's roles come from its scope alone, and whatever is missing,
+/// for another workspace or at odds with this server's grants closes the workspace.
+#[test]
+fn a_gateway_scope_opens_a_reader_or_nothing() {
+    use bicraft_auth::GatewayScope;
+    let auth = |grants: &[(&str, Access)], scope_header: Option<&str>| {
+        let mut p = bicraft_auth::ProxyConfig::new(vec![bicraft_auth::Cidr::parse("10.0.0.7").unwrap()]);
+        p.scope_header = scope_header.map(str::to_string);
+        Authenticator::new(AuthConfig {
+            proxy: Some(p),
+            acl: bicraft_auth::Acl {
+                grants: grants
+                    .iter()
+                    .map(|(g, a)| Grant::parse_text_as(g, *a).unwrap())
+                    .collect(),
+            },
+            ..AuthConfig::default()
+        })
+        .unwrap()
+    };
+    let west = GatewayScope {
+        workspace: "a".into(),
+        roles: vec!["West".into()],
+        user: "ana@example.com".into(),
+        custom_data: Some("t7".into()),
+    };
+    let free = GatewayScope {
+        roles: vec![],
+        user: String::new(),
+        custom_data: None,
+        ..west.clone()
+    };
+    let id = |group: &str, scope: Option<&GatewayScope>| Identity {
+        source: Source::Proxy,
+        subject: "token:ana".into(),
+        email: None,
+        groups: vec![group.into()],
+        roles: vec![],
+        scopes: vec![],
+        scope: scope.cloned(),
+    };
+    let pod = auth(
+        &[("group:ed=a", Access::Editor), ("group:rd=a,b", Access::Reader)],
+        Some("X-Scope"),
+    );
+    // a scope with roles is the reader's grant, and says the user and the custom data
+    let ana = id("none", Some(&west));
+    assert_eq!(pod.access(&ana, "a"), Some(Access::Reader));
+    assert_eq!(pod.model_roles(&ana, "a"), ["West"]);
+    assert_eq!(pod.custom_data(&ana, "a"), Ok(Some("t7".into())));
+    assert_eq!(ana.user_name(), "ana@example.com");
+    // a scope without roles adds nothing to the grants
+    assert_eq!(pod.access(&id("rd", Some(&free)), "a"), Some(Access::Reader));
+    assert_eq!(pod.access(&id("none", Some(&free)), "a"), None);
+    assert_eq!(pod.access(&id("ed", None), "a"), Some(Access::Editor));
+    for (why, closed, ws) in [
+        ("a reader without a scope", id("rd", None), "a"),
+        ("another workspace's scope", id("rd", Some(&west)), "b"),
+        ("an editor given roles", id("ed", Some(&west)), "a"),
+        ("an editor given a reader's scope", id("ed", Some(&free)), "a"),
+    ] {
+        assert_eq!(pod.access(&closed, ws), None, "{why}");
+    }
+    // grants of this server's own naming roles: neither set can be chosen
+    let own = auth(&[("group:rd=a:East", Access::Reader)], Some("X-Scope"));
+    assert_eq!(own.access(&id("rd", Some(&west)), "a"), None);
+    // a server that does not read the scope opens nothing to a reader held by roles
+    let old = auth(&[("group:rd=a", Access::Reader)], None);
+    assert_eq!(old.access(&id("none", None), "a"), None);
+
+    // the header is read from the gateway only, and only beside the identity
+    let value = west.encode().unwrap();
+    let ask = |peer: &str, user: Option<&'static str>, scope: &str| {
+        pod.authenticate(
+            peer.parse().unwrap(),
+            |n| match n {
+                "X-Forwarded-User" => user,
+                "X-Scope" => Some(scope),
+                _ => None,
+            },
+            &[],
+        )
+    };
+    assert_eq!(ask("10.0.0.7", Some("ana"), &value).unwrap().scope, Some(west));
+    for r in [
+        ask("10.0.0.8", Some("ana"), &value),
+        ask("10.0.0.7", None, &value),
+        ask("10.0.0.7", Some("ana"), "West"),
+        ask("10.0.0.7", Some("ana"), ""),
+    ] {
+        assert!(matches!(r, Err(bicraft_auth::Denial::InvalidRequest(_))), "{r:?}");
+    }
+    assert!(pod.unique_headers().contains(&"x-scope".to_string()));
 }

@@ -235,10 +235,11 @@ pub fn call(d: &ParamDialog, page: Option<&str>, l: Lang) -> Result<Call, String
                 ("increment", &d.increment, "Increment", "Incrément"),
             ] {
                 let x = number(text).ok_or_else(|| {
-                    format!(
-                        "{} {}",
-                        l.t(en, fr),
-                        l.t("must be a number.", "doit être un nombre.")
+                    crate::tr!(
+                        l,
+                        "{what} must be a number.",
+                        "{what} doit être un nombre.",
+                        what = l.t(en, fr)
                     )
                 })?;
                 p.insert(key.into(), json!(x));
@@ -285,16 +286,21 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let title = registry::find(id).map_or(id, |c| c.text(l));
     let mut open = true;
     let mut close = false;
-    egui::Window::new(format!("{} › {title}", l.t("New parameter", "Nouveau paramètre")))
-        .id(egui::Id::unique("bicraft-new-parameter"))
-        .collapsible(false)
-        .resizable(false)
-        .open(&mut open)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            ui.set_width(460.0);
-            body(app, ui, &mut d, l, &mut close);
-        });
+    egui::Window::new(crate::tr!(
+        l,
+        "New parameter › {title}",
+        "Nouveau paramètre › {title}",
+        title
+    ))
+    .id(egui::Id::unique("bicraft-new-parameter"))
+    .collapsible(false)
+    .resizable(false)
+    .open(&mut open)
+    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+    .show(ctx, |ui| {
+        ui.set_width(460.0);
+        body(app, ui, &mut d, l, &mut close);
+    });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
     }

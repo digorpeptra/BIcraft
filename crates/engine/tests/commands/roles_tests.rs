@@ -103,6 +103,7 @@ const READ_UNLESS: &[(&str, &[&str])] = &[
     ("visual.export_data", &["out"]),
     ("translations.export", &["out"]),
     ("model.document", &["out"]),
+    ("file.merge", &["out", "report"]),
     ("query.preview", &["allow_connectors"]),
     ("query.folding", &["allow_connectors"]),
     ("query.native", &["allow_connectors"]),

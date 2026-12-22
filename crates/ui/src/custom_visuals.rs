@@ -195,7 +195,7 @@ pub fn icon(app: &mut App, ctx: &egui::Context, id: &str) -> Option<TextureId> {
 pub fn import(app: &mut App) {
     let l = app.lang;
     if let Err(why) = crate::ribbon::state(app, IMPORT) {
-        app.status = format!("{} {why}", l.t("Unavailable:", "Indisponible :"));
+        app.status = crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why);
         return;
     }
     let Some(upload) = &app.shell.upload else {
@@ -235,13 +235,12 @@ fn poll(app: &mut App) {
         Picked::Cancelled => {}
         Picked::Failed(e) => app.error = Some(format!("✕ {e}")),
         Picked::File { name, bytes } if bytes.len() > MAX_PBIVIZ_BYTES => {
-            app.error = Some(format!(
-                "✕ {name}: {} ({} MB)",
-                l.t(
-                    "the file is larger than the limit",
-                    "le fichier dépasse la limite"
-                ),
-                MAX_PBIVIZ_BYTES >> 20
+            app.error = Some(crate::tr!(
+                l,
+                "✕ {name}: the file is larger than the limit ({max} MB)",
+                "✕ {name} : le fichier dépasse la limite ({max} MB)",
+                name,
+                max = MAX_PBIVIZ_BYTES >> 20
             ));
         }
         Picked::File { bytes, .. } => {
@@ -349,7 +348,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ui.label(egui::RichText::new(used_text(l, *n)).small().color(t.text_dim));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = format!("{} {}", l.t("Remove", "Supprimer"), e.label);
+                        let label = crate::tr!(l, "Remove {label}", "Supprimer {label}", label = e.label);
                         let b = ui.button(l.t("Remove", "Supprimer"));
                         b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
                         if b.clicked() {
@@ -424,19 +423,25 @@ fn no_visual(l: Lang) -> &'static str {
 }
 
 fn used_text(l: Lang, n: usize) -> String {
-    match (l, n) {
-        (Lang::Fr, 1) => "utilisé par 1 visuel".into(),
-        (Lang::Fr, n) => format!("utilisé par {n} visuels"),
-        (_, 1) => "used by 1 visual".into(),
-        (_, n) => format!("used by {n} visuals"),
-    }
+    crate::trn!(
+        l,
+        n,
+        ["used by {n} visual", "used by {n} visuals"],
+        ["utilisé par {n} visuel", "utilisé par {n} visuels"]
+    )
 }
 
 fn confirm_text(l: Lang, n: usize) -> String {
-    match l {
-        Lang::Fr => format!(
-            "{n} visuel(s) du rapport l'utilisent : ils restent sur leurs pages, dessinés comme des espaces réservés."
-        ),
-        _ => format!("{n} visual(s) of the report use it: they stay on their pages, drawn as placeholders."),
-    }
+    crate::trn!(
+        l,
+        n,
+        [
+            "{n} visual of the report uses it: it stays on its page, drawn as a placeholder.",
+            "{n} visuals of the report use it: they stay on their pages, drawn as placeholders."
+        ],
+        [
+            "{n} visuel du rapport l'utilise : il reste sur sa page, dessiné comme un espace réservé.",
+            "{n} visuels du rapport l'utilisent : ils restent sur leurs pages, dessinés comme des espaces réservés."
+        ]
+    )
 }

@@ -18,6 +18,8 @@
 mod ast;
 mod catalog;
 mod check;
+mod coded;
+mod cols;
 mod coltypes;
 mod convert;
 mod decimal;
@@ -60,6 +62,7 @@ use std::rc::Rc;
 
 pub use catalog::{LibraryName, identifier, library_name};
 pub use check::{Analysis, Reference, SyntaxError, analyze, analyze_all};
+pub use eval::reuse::{CANCELLED, Cancel, Report as StepReport, StepReuse, StepStore};
 pub use format::{FormatError, FormatOptions, MAX_INDENT_WIDTH, format};
 
 use crate::value::{self as cv, Coercion};
@@ -196,8 +199,9 @@ pub enum Chunked {
     /// row group by row group): the table's columns without rows, and how many rows the chunks
     /// held.
     Streamed { columns: TableData, rows: usize },
-    /// The query was evaluated whole: its table. Any chunk the sink received before is void.
-    Whole(TableData),
+    /// The query was evaluated whole: its table, whose columns are packed as
+    /// [`load_m_chunks`] says. Any chunk the sink received before is void.
+    Whole(crate::Chunk),
 }
 
 /// [`load_m_with`] that hands the rows to `sink` in chunks of consecutive rows (one table of
@@ -222,13 +226,14 @@ pub type ChunkSink<'s> = &'s mut (dyn FnMut(crate::Chunk) -> Result<(), Error> +
 
 /// [`load_m_chunked`] whose chunks may hold packed columns: the Parquet fast path hands a text
 /// column read as a dictionary as its distinct values and codes, and whole numbers, currency,
-/// doubles and dates as one machine number per row, built on its worker threads. Everything
-/// else is [`load_m_chunked`]'s.
+/// doubles and dates as one machine number per row, built on its worker threads. A query evaluated
+/// whole gives the columns its steps hold as distinct values and codes. Everything else is
+/// [`load_m_chunked`]'s.
 pub fn load_m_chunks(expression: &str, opts: &SourceOptions, sink: ChunkSink<'_>) -> Result<Chunked, Error> {
     chunked(expression, opts, true, sink)
 }
 
-/// [`load_m_chunks`]; `packed`: whether the Parquet fast path may pack its columns.
+/// [`load_m_chunks`]; `packed`: whether the columns may be packed.
 fn chunked(
     expression: &str,
     opts: &SourceOptions,
@@ -259,7 +264,7 @@ fn chunked(
                 match fastremote::evaluate(&main, &mut interp, !opts.strict_errors, Some(&mut counted))? {
                     fastremote::Outcome::Streamed(columns, rows) => Ok(Chunked::Streamed { columns, rows }),
                     fastremote::Outcome::Whole(t) => {
-                        to_table_data(&t, !opts.strict_errors).map(Chunked::Whole)
+                        to_chunk(&t, !opts.strict_errors, packed && !opts.by_rows).map(Chunked::Whole)
                     }
                 }
             });
@@ -393,6 +398,15 @@ fn without_rows(d: &TableData) -> Result<TableData, Error> {
 
 /// The error values of each column of `t`.
 fn error_counts(t: &Table) -> Vec<usize> {
+    if let Some(cols) = t.rows.held_cols() {
+        let errors = |c: &cols::Cells| {
+            let odd = c.odd().iter().zip(c.odd_rows());
+            odd.filter(|(v, _)| matches!(v, Value::Error(_)))
+                .map(|(_, n)| n)
+                .sum()
+        };
+        return cols.iter().map(|c| c.cells().map_or(0, |c| errors(&c))).collect();
+    }
     (0..t.columns.len())
         .map(|ci| {
             t.rows
@@ -685,13 +699,17 @@ fn evaluate_parsed(
     opts: &SourceOptions,
 ) -> Result<Rc<Table>, Error> {
     let mut interp = eval::Interp::new(opts, shared);
+    interp.arm_reuse(main, opts);
     let r = interp
         .eval(main, &None)
         .and_then(|v| remote::force_value(&mut interp, v));
-    finish_table(r)
+    let t = finish_table(r)?;
+    interp.keep_steps();
+    Ok(t)
 }
 
-/// [`evaluate`], with or without the CSV fast path (`fastcsv`; the tests compare both).
+/// [`evaluate`], with or without the fast paths (`fastcsv` and the others, the steps on columns);
+/// the tests compare both.
 fn evaluate_with(expression: &str, opts: &SourceOptions, fast: bool) -> Result<TableData, Error> {
     let (main, shared) = parsed(expression, opts)?;
     if fast {
@@ -701,12 +719,19 @@ fn evaluate_with(expression: &str, opts: &SourceOptions, fast: bool) -> Result<T
         }
         drop(interp);
         let mut interp = eval::Interp::new(opts, shared);
-        return match fastremote::evaluate(&main, &mut interp, !opts.strict_errors, None)? {
+        interp.arm_reuse(&main, opts);
+        let out = fastremote::evaluate(&main, &mut interp, !opts.strict_errors, None)?;
+        interp.keep_steps();
+        return match out {
             fastremote::Outcome::Streamed(t, _) => Ok(t),
             fastremote::Outcome::Whole(t) => to_table_data(&t, !opts.strict_errors),
         };
     }
-    let t = evaluate_parsed(&main, shared, opts)?;
+    let by_rows = SourceOptions {
+        by_rows: true,
+        ..opts.clone()
+    };
+    let t = evaluate_parsed(&main, shared, &by_rows)?;
     to_table_data(&t, !opts.strict_errors)
 }
 
@@ -731,6 +756,50 @@ fn column_type(t: &MType) -> Result<Option<DataType>, String> {
             ));
         }
     }))
+}
+
+/// The rows of `cells` as VertiPaq cells ([`cell`]), by blocks on the scan pool; the first row that
+/// cannot be one, and why.
+fn loaded_cells(
+    cells: &cols::Cells,
+    declared: Option<DataType>,
+    errors_as_null: bool,
+) -> Result<Vec<CellValue>, (usize, String)> {
+    use eval::blocks::BLOCK;
+    let (view, rows) = (cells.view(), cells.len());
+    // `None`: an odd value, left to this thread
+    let block = |b: usize| -> Result<Vec<Option<CellValue>>, (usize, String)> {
+        let from = b.saturating_mul(BLOCK);
+        let one = |row: usize| match view.cell(row) {
+            None => Ok(None),
+            Some(cols::Cell::Text(t)) => Ok(Some(CellValue::Text(t.into_owned()))),
+            Some(c) => cell(&c.value(), declared, errors_as_null)
+                .map(Some)
+                .map_err(|m| (row, m)),
+        };
+        (from..from.saturating_add(BLOCK).min(rows)).map(one).collect()
+    };
+    let blocks = rows.div_ceil(BLOCK);
+    let parts = bicraft_scan::pool::map(blocks, block).unwrap_or_else(|| (0..blocks).map(block).collect());
+    let mut out = Vec::with_capacity(rows);
+    for part in parts {
+        // the odd values before the row a worker stopped at come first
+        let (part, stopped) = match part {
+            Ok(p) => (p, None),
+            Err((row, m)) => ((out.len()..row).map(|_| None).collect(), Some((row, m))),
+        };
+        for v in part {
+            let row = out.len();
+            out.push(match v {
+                Some(v) => v,
+                None => cell(&cells.value(row), declared, errors_as_null).map_err(|m| (row, m))?,
+            });
+        }
+        if let Some(e) = stopped {
+            return Err(e);
+        }
+    }
+    Ok(out)
 }
 
 /// One M value as a VertiPaq cell (before conversion to the column type).
@@ -796,80 +865,151 @@ fn cell(v: &Value, declared: Option<DataType>, errors_as_null: bool) -> Result<C
 }
 
 fn to_table_data(t: &Table, errors_as_null: bool) -> Result<TableData, Error> {
+    let shape = Shape::of(t)?;
     let mut columns = Vec::with_capacity(t.columns.len());
-    // a connector's structured columns (OData navigation, complex, collection, duration
-    // properties) are left out, unread
-    let structured = |c: &value::Column| c.ty.ext.as_ref().is_some_and(|e| e.structured);
-    let left_out: Vec<String> = t
-        .columns
-        .iter()
-        .filter(|c| structured(c))
-        .map(|c| c.name.to_string())
-        .collect();
-    if !left_out.is_empty() && left_out.len() == t.columns.len() {
-        return Err(remote::only_structured(&left_out));
+    for (ci, c) in t.columns.iter().enumerate().filter(|(_, c)| !structured(c)) {
+        let declared = column_type(&c.ty).map_err(Error::UnsupportedSource)?;
+        columns.push(column_data(t, ci, c, declared, errors_as_null)?);
     }
-    let kinds = t
+    let mut data = TableData::new(columns)?;
+    data.set_date_kinds(shape.kinds);
+    data.set_left_out(shape.left_out);
+    Ok(data)
+}
+
+/// [`to_table_data`] as a chunk; `coded`: the columns held as cells are coded straight from them
+/// ([`coded::columns`]).
+fn to_chunk(t: &Table, errors_as_null: bool, coded: bool) -> Result<crate::Chunk, Error> {
+    if !coded {
+        return to_table_data(t, errors_as_null).map(crate::Chunk::from);
+    }
+    let shape = Shape::of(t)?;
+    let types: Vec<_> = t
         .columns
         .iter()
-        .filter(|c| !structured(c))
-        .map(|c| match c.ty.kind {
-            Kind::Date => Some(crate::DateKind::Date),
-            Kind::Time => Some(crate::DateKind::Time),
-            Kind::DateTime => Some(crate::DateKind::DateTime),
-            Kind::DateTimeZone => Some(crate::DateKind::DateTimeZone),
-            Kind::Duration => Some(crate::DateKind::Duration),
-            _ => None,
-        })
+        .map(|c| column_type(&c.ty).ok().filter(|_| !structured(c)))
         .collect();
+    let mut done = coded::columns(t, &types, errors_as_null).into_iter();
+    let mut columns = Vec::with_capacity(t.columns.len());
     for (ci, c) in t.columns.iter().enumerate() {
+        let done = done.next().flatten();
         if structured(c) {
             continue;
         }
         let declared = column_type(&c.ty).map_err(Error::UnsupportedSource)?;
-        let mut values = Vec::with_capacity(t.rows.len());
-        for (ri, row) in t.rows.iter().enumerate() {
-            let v = row.get(ci).unwrap_or(&Value::Null);
-            values.push(cell(v, declared, errors_as_null).map_err(|message| Error::Value {
-                row: ri + 1,
-                column: c.name.to_string(),
-                message,
-            })?);
-        }
-        let (data_type, mode) = match declared {
-            Some(t) => (
-                t,
-                Coercion {
-                    parse_text: false,
-                    format_text: false,
-                },
-            ),
-            None => (
-                cv::infer_from_values(&values),
-                Coercion {
-                    parse_text: false,
-                    format_text: true,
-                },
-            ),
-        };
-        let mut out = Vec::with_capacity(values.len());
-        for (i, v) in values.into_iter().enumerate() {
-            out.push(cv::coerce(v, data_type, mode).map_err(|message| Error::Value {
-                row: i + 1,
-                column: c.name.to_string(),
-                message,
-            })?);
-        }
-        columns.push(ColumnData {
-            name: c.name.to_string(),
-            data_type,
-            values: out,
+        columns.push(match done {
+            Some((data_type, values)) => crate::ChunkColumn {
+                name: c.name.to_string(),
+                data_type,
+                values: crate::Values::Coded(values),
+            },
+            None => {
+                let c = column_data(t, ci, c, declared, errors_as_null)?;
+                crate::ChunkColumn {
+                    name: c.name,
+                    data_type: c.data_type,
+                    values: crate::Values::Cells(c.values),
+                }
+            }
         });
     }
-    let mut data = TableData::new(columns)?;
-    data.set_date_kinds(kinds);
-    data.set_left_out(left_out);
+    let mut data = crate::Chunk::new(columns)?;
+    data.set_date_kinds(shape.kinds);
     Ok(data)
+}
+
+/// Whether `c` holds a connector's structured values (OData navigation, complex, collection,
+/// duration properties): it is left out of the load, unread.
+fn structured(c: &value::Column) -> bool {
+    c.ty.ext.as_ref().is_some_and(|e| e.structured)
+}
+
+/// What a loaded table says beside its values: the M type of its date and time columns, and the
+/// columns left out.
+struct Shape {
+    kinds: Vec<Option<crate::DateKind>>,
+    left_out: Vec<String>,
+}
+
+impl Shape {
+    /// An error when every column of `t` would be left out.
+    fn of(t: &Table) -> Result<Self, Error> {
+        let left_out: Vec<String> = t
+            .columns
+            .iter()
+            .filter(|c| structured(c))
+            .map(|c| c.name.to_string())
+            .collect();
+        if !left_out.is_empty() && left_out.len() == t.columns.len() {
+            return Err(remote::only_structured(&left_out));
+        }
+        let kinds = t
+            .columns
+            .iter()
+            .filter(|c| !structured(c))
+            .map(|c| match c.ty.kind {
+                Kind::Date => Some(crate::DateKind::Date),
+                Kind::Time => Some(crate::DateKind::Time),
+                Kind::DateTime => Some(crate::DateKind::DateTime),
+                Kind::DateTimeZone => Some(crate::DateKind::DateTimeZone),
+                Kind::Duration => Some(crate::DateKind::Duration),
+                _ => None,
+            })
+            .collect();
+        Ok(Self { kinds, left_out })
+    }
+}
+
+/// Column `ci` of `t`, one cell per row, in its `declared` type or the one its values have.
+fn column_data(
+    t: &Table,
+    ci: usize,
+    c: &value::Column,
+    declared: Option<DataType>,
+    errors_as_null: bool,
+) -> Result<ColumnData, Error> {
+    let failed = |(row, message): (usize, String)| Error::Value {
+        row: row + 1,
+        column: c.name.to_string(),
+        message,
+    };
+    let held = t
+        .rows
+        .held_cols()
+        .and_then(|cols| cols.get(ci))
+        .and_then(|c| c.cells());
+    let values = match held {
+        Some(cells) => loaded_cells(&cells, declared, errors_as_null).map_err(failed)?,
+        None => (0..t.rows.len())
+            .map(|row| cell(&t.rows.value(row, ci), declared, errors_as_null).map_err(|m| (row, m)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(failed)?,
+    };
+    let (data_type, mode) = match declared {
+        Some(t) => (
+            t,
+            Coercion {
+                parse_text: false,
+                format_text: false,
+            },
+        ),
+        None => (
+            cv::infer_from_values(&values),
+            Coercion {
+                parse_text: false,
+                format_text: true,
+            },
+        ),
+    };
+    let mut out = Vec::with_capacity(values.len());
+    for (i, v) in values.into_iter().enumerate() {
+        out.push(cv::coerce(v, data_type, mode).map_err(|m| failed((i, m)))?);
+    }
+    Ok(ColumnData {
+        name: c.name.to_string(),
+        data_type,
+        values: out,
+    })
 }
 
 #[cfg(test)]
@@ -878,6 +1018,8 @@ mod tests;
 mod tests_access;
 #[cfg(test)]
 mod tests_check;
+#[cfg(test)]
+mod tests_columns;
 #[cfg(test)]
 mod tests_connect;
 #[cfg(test)]
@@ -930,6 +1072,8 @@ mod tests_parquet;
 mod tests_prefix;
 #[cfg(test)]
 mod tests_rdata;
+#[cfg(test)]
+mod tests_reuse;
 #[cfg(test)]
 mod tests_safety;
 #[cfg(test)]

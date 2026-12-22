@@ -383,8 +383,13 @@ impl Bands {
         let mut n = total;
         let mut step = len.max(1.0) / (n as f32 + pad);
         if step < min_w && n > 1 {
-            // Desktop 2.158 keeps one category fewer than fit (572 px: 27 at 20 px, not 28)
-            n = (((len / min_w - pad).floor() - 1.0).max(1.0) as usize).min(total);
+            // the classic look of Desktop 2.158 keeps one category fewer than fit (572 px: 27 at
+            // 20 px, not 28); under Fluent 2, Desktop 2.161.851.0 keeps every one that fits
+            // (183 px: 8, 230 px: 10, 236 px: 11;
+            // `crates/engine/tests/desktop/overflow_g165.json`), as a
+            // waterfall's steps ([`Bands::stepped`])
+            let fewer = if fluent2 { 0.0 } else { 1.0 };
+            n = (((len / min_w - pad).floor() - fewer).max(1.0) as usize).min(total);
             step = len.max(1.0) / (n as f32 + pad);
         }
         let bar = if fluent2 {
@@ -402,15 +407,6 @@ impl Bands {
             half: step * (1.0 - inner) / 2.0,
             at: Vec::new(),
         }
-    }
-    /// [`Bands::laid`] without a least category width, showing at most `most` categories: a line
-    /// or area chart over a categorical axis fits its categories up to `most`, and scrolls past
-    /// them (#35).
-    pub(crate) fn at_most(total: usize, len: f32, inner: f32, most: usize, fluent2: bool) -> Bands {
-        let total = total.max(1);
-        let mut b = Bands::laid(total.min(most.max(1)), len, inner, 0.0, fluent2);
-        b.total = total;
-        b
     }
     /// A waterfall breakdown's steps, as Power BI Desktop 2.161.732.0 laid them (thirteen
     /// waterfalls of 10 to 45 steps on 179 to 1,203 px plots, docs/render.md *Waterfall breakdown
@@ -604,6 +600,7 @@ fn scroll_region(
         per: 1,
         bar: strip,
         thumb,
+        track: (0.0, if across { strip.2 } else { strip.3 }),
     };
     crate::hits::scroll_view(cv, ctx, area, v);
 }
@@ -1447,5 +1444,19 @@ mod tests {
         assert_eq!(Bands::new(36, 274.0, 0.2, 20.0).n, 12);
         let b = Bands::new(0, -5.0, 9.0, 0.0);
         assert!(b.step.is_finite() && b.n >= 1);
+    }
+
+    #[test]
+    fn fluent_2_bands_show_every_category_that_fits_as_desktop_did() {
+        // Power BI Desktop 2.161.851.0 under Fluent 2: the categories shown before scrolling at
+        // the plot lengths it drew (`plot_px` and `shown` of
+        // crates/engine/tests/desktop/overflow_g165.json)
+        for (len, shown) in [(183.0, 8), (176.0, 8), (236.0, 11), (230.0, 10)] {
+            let b = Bands::laid(200, len, INNER_PAD, MIN_CATEGORY, true);
+            assert_eq!(b.n, shown, "{len} px");
+            assert!(b.scrolls());
+        }
+        // the classic look keeps one fewer (Desktop 2.158)
+        assert_eq!(Bands::laid(200, 183.0, INNER_PAD, MIN_CATEGORY, false).n, 7);
     }
 }

@@ -5609,7 +5609,11 @@ fn service_fields(
                     [110.0, 20.0],
                     egui::Label::new(l.t("Column view", "Affichage des colonnes")),
                 );
-                ui.radio_value(&mut f.all_columns, false, l.t("Basic", "De base"));
+                ui.radio_value(
+                    &mut f.all_columns,
+                    false,
+                    l.t("Basic", "De base##basic columns"),
+                );
                 ui.radio_value(&mut f.all_columns, true, l.t("All", "Toutes"));
             });
             l.t(
@@ -6085,7 +6089,7 @@ fn history_days(ui: &mut Ui, days: &mut Option<u32>, l: Lang) {
             )
             .to_string(),
         Some(1) => l.t("1 day", "1 jour").to_string(),
-        Some(n) => format!("{n} {}", l.t("days", "jours")),
+        Some(n) => crate::trn!(l, n, ["{n} day", "{n} days"], ["{n} jour", "{n} jours"]),
     };
     ui.horizontal(|ui| {
         let r = ui.add_sized(
@@ -6384,7 +6388,7 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
                             // a container loads nothing itself: it opens
                             let ok = it.error.is_none() && it.open.is_none();
                             let check = ui.add_enabled(ok, egui::Checkbox::without_text(&mut on));
-                            let label = format!("{} {}", l.t("Load", "Charger"), it.name);
+                            let label = crate::tr!(l, "Load {name}", "Charger {name}", name = it.name);
                             check.widget_info(|| {
                                 egui::WidgetInfo::selected(egui::Role::CheckBox, ok, on, &label)
                             });
@@ -6459,14 +6463,7 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
                             // a FHIR type's records, lists and arrays of elements: said before Load
                             let nested = nested_columns(p);
                             if n.connectors.iter().any(|c| c == "fhir") && !nested.is_empty() {
-                                let text = format!(
-                                    "⚠ {} {}",
-                                    nested.join(", "),
-                                    l.t(
-                                        "hold records, lists or nested tables, which a column of the model cannot hold: expand or remove these columns with Transform data before loading this table.",
-                                        "contiennent des enregistrements, des listes ou des tables imbriquées, qu'une colonne du modèle ne peut pas contenir : développez ou supprimez ces colonnes avec Transformer les données avant de charger cette table.",
-                                    )
-                                );
+                                let text = crate::tr!(l, "⚠ {nested} hold records, lists or nested tables, which a column of the model cannot hold: expand or remove these columns with Transform data before loading this table.", "⚠ {nested} contiennent des enregistrements, des listes ou des tables imbriquées, qu'une colonne du modèle ne peut pas contenir : développez ou supprimez ces colonnes avec Transformer les données avant de charger cette table.", nested = nested.join(", "));
                                 let r = ui.label(RichText::new(&text).color(t.warn));
                                 crate::keyboard::live_region(ui.ctx(), r.id, &text);
                             }
@@ -6517,7 +6514,13 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
         }
         if checked > 0 {
             ui.label(
-                RichText::new(format!("{checked} {}", l.t("selected", "sélectionné(s)"))).color(t.text_dim),
+                RichText::new(crate::trn!(
+                    l,
+                    checked,
+                    ["{n} selected", "{n} selected"],
+                    ["{n} sélectionné", "{n} sélectionnés"]
+                ))
+                .color(t.text_dim),
             );
         }
     });
@@ -6605,10 +6608,11 @@ fn preview_grid(ui: &mut Ui, p: &Preview, l: Lang, t: &Tokens) {
         });
     if p.truncated {
         ui.label(
-            RichText::new(format!(
-                "{} {PREVIEW_ROWS} {}",
-                l.t("The first", "Les"),
-                l.t("rows.", "premières lignes.")
+            RichText::new(crate::tr!(
+                l,
+                "The first {max} rows.",
+                "Les {max} premières lignes.",
+                max = PREVIEW_ROWS
             ))
             .color(t.text_dim),
         );

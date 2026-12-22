@@ -773,7 +773,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
 
 /// The engine's text of a cancelled evaluation (`bicraft_engine::CANCELLED`; the UI does not
 /// link the engine).
-const CANCELLED: &str = "cancelled by the client";
+pub const CANCELLED: &str = "cancelled by the client";
 
 /// `dax.validate_query`'s diagnostics (the first 50).
 fn diagnostics(v: &Value) -> Vec<crate::formula::Diag> {
@@ -847,52 +847,43 @@ fn applied_text(v: &Value, l: Lang) -> String {
     let added = added.saturating_sub(functions);
     let mut parts = Vec::new();
     if functions > 0 {
-        parts.push(match l {
-            Lang::En => format!(
-                "{functions} {} added",
-                if functions == 1 { "function" } else { "functions" }
-            ),
-            Lang::Fr => format!(
-                "{functions} {} ajoutée{}",
-                if functions == 1 { "fonction" } else { "fonctions" },
-                if functions == 1 { "" } else { "s" }
-            ),
-        });
+        parts.push(crate::trn!(
+            l,
+            functions,
+            ["{n} function added", "{n} functions added"],
+            ["{n} fonction ajoutée", "{n} fonctions ajoutées"]
+        ));
     }
     if added > 0 {
-        parts.push(match l {
-            Lang::En => format!(
-                "{added} {} added",
-                if added == 1 { "measure" } else { "measures" }
-            ),
-            Lang::Fr => format!(
-                "{added} {} ajoutée{}",
-                if added == 1 { "mesure" } else { "mesures" },
-                if added == 1 { "" } else { "s" }
-            ),
-        });
+        parts.push(crate::trn!(
+            l,
+            added,
+            ["{n} measure added", "{n} measures added"],
+            ["{n} mesure ajoutée", "{n} mesures ajoutées"]
+        ));
     }
     if updated > 0 {
-        parts.push(match l {
-            Lang::En => format!("{updated} overwritten"),
-            Lang::Fr => format!("{updated} remplacée{}", if updated == 1 { "" } else { "s" }),
-        });
+        parts.push(crate::trn!(
+            l,
+            updated,
+            ["{n} overwritten", "{n} overwritten"],
+            ["{n} remplacée", "{n} remplacées"]
+        ));
     }
     if unchanged > 0 {
-        parts.push(match l {
-            Lang::En => format!("{unchanged} already in the model"),
-            Lang::Fr => format!("{unchanged} déjà dans le modèle"),
-        });
+        parts.push(crate::tr!(
+            l,
+            "{unchanged} already in the model",
+            "{unchanged} déjà dans le modèle",
+            unchanged
+        ));
     }
     if parts.is_empty() {
         return l.t("Nothing to update.", "Rien à mettre à jour.").to_string();
     }
     let mut s = parts.join(", ");
     s.push('.');
-    match l {
-        Lang::En => format!("Model updated: {s}"),
-        Lang::Fr => format!("Modèle mis à jour : {s}"),
-    }
+    crate::tr!(l, "Model updated: {s}", "Modèle mis à jour : {s}", s)
 }
 
 /// The editor's id for tab `tab_id`.
@@ -1378,10 +1369,14 @@ fn results_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
         && tab.checked == Some(hash_of(&tab.text))
         && let Some(d) = tab.diagnostics.iter().find(|d| d.error)
     {
-        let text = match l {
-            Lang::En => format!("Line {}, column {}: {}", d.line, d.column, d.message),
-            Lang::Fr => format!("Ligne {}, colonne {} : {}", d.line, d.column, d.message),
-        };
+        let text = crate::tr!(
+            l,
+            "Line {line}, column {column}: {message}",
+            "Ligne {line}, colonne {column} : {message}",
+            line = d.line,
+            column = d.column,
+            message = d.message
+        );
         status_line(ui, &t, false, &text, l);
         ui.add_space(6.0);
     }
@@ -1449,7 +1444,7 @@ fn results_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
     if results.len() > 1 {
         ui.horizontal(|ui| {
             for k in 0..results.len() {
-                let name = format!("{} {}", l.t("Result", "Résultat"), k + 1);
+                let name = crate::tr!(l, "Result {k}", "Résultat {k}", k = k + 1);
                 if ui.selectable_label(tab.shown == k, name).clicked() {
                     tab.shown = k;
                 }
@@ -1479,19 +1474,15 @@ fn results_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
 
 /// `12 rows` (with how many are shown when the result was cut).
 pub fn row_summary(rows: usize, truncated: bool, shown: usize, l: Lang) -> String {
-    let n = answer::count(rows, l);
-    let mut s = match (l, rows) {
-        (Lang::En, 1) => "1 row".to_string(),
-        (Lang::En, _) => format!("{n} rows"),
-        (Lang::Fr, 0 | 1) => format!("{n} ligne"),
-        (Lang::Fr, _) => format!("{n} lignes"),
-    };
+    let mut s = answer::rows_text(rows, l);
     if truncated {
         let k = answer::count(shown, l);
-        s.push_str(&match l {
-            Lang::En => format!(", the first {k} shown"),
-            Lang::Fr => format!(", les {k} premières affichées"),
-        });
+        s.push_str(&crate::tr!(
+            l,
+            ", the first {k} shown",
+            ", les {k} premières affichées",
+            k
+        ));
     }
     s
 }
@@ -1598,10 +1589,7 @@ fn tab_strip(app: &mut App, ui: &mut Ui) {
                         ui.painter().rect_filled(cr, CornerRadius::same(4), t.hover);
                     }
                     icons::paint(ui.painter(), cr.shrink(4.0), Icon::Close, t.text_dim, false);
-                    let tip = match l {
-                        Lang::En => format!("Close {}", q.name),
-                        Lang::Fr => format!("Fermer {}", q.name),
-                    };
+                    let tip = crate::tr!(l, "Close {name}", "Fermer {name}", name = q.name);
                     cresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
                     if cresp.on_hover_text(tip.clone()).clicked() {
                         a.close = Some(q.id);

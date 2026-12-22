@@ -4,7 +4,7 @@
 //! and when the reader scrolls past the rows the app holds, the app reads the rows around the
 //! scroll position from the engine (`visual.rows`, a window of [`WINDOW`] rows from a little
 //! above the first row in view), which the renderer draws instead of the snapshot's
-//! (`bicraft_render::RenderOptions::windows`); the rows not there yet are blank until they come.
+//! (`bicraft_render::RenderOptions::windows`); the rows not there yet are pale lines until they come.
 //! A matrix with row fields whose result has more rows than the snapshot gives reads its body
 //! rows (members, subtotal rows, leaves) in windows from its first one, so its scroll range
 //! counts every body row (`data.body`). The app keeps one window per visual of the page shown,
@@ -84,6 +84,9 @@ pub struct Rows {
     /// The visuals whose rows past the snapshot's could not be read (their data's stamp, the
     /// search asked, why): not asked again until their data or the search changes.
     refused: HashMap<String, (u64, String, String)>,
+    /// Tests: windows are asked for and never come, as while a slow one is read.
+    #[cfg(test)]
+    pub(crate) stalled: bool,
 }
 
 /// The renderer's view of the rows read further: the visuals whose scroll range spans their
@@ -122,6 +125,26 @@ impl Rows {
     /// The search the window held for visual `visual` matches (empty: every row), if it has one.
     pub fn held_search(&self, visual: &str) -> Option<&str> {
         self.held.get(visual).map(|h| h.search.as_str())
+    }
+
+    /// Whether the first window of visual `visual` is being read: its scroll range is not known.
+    pub fn waits_for_first(&self, visual: &str) -> bool {
+        self.pending.contains_key(visual) && !self.held.contains_key(visual)
+    }
+
+    /// Whether visual `visual`, scrolled to item `first`, waits for it: the reader scrolled there
+    /// and neither the snapshot nor the window held has it yet.
+    pub fn waits_for(&self, visual: &str, first: usize) -> bool {
+        first > 0
+            && self.pending.contains_key(visual)
+            && self
+                .tables
+                .iter()
+                .any(|t| t.name == visual && t.reads.window_from(first).is_some())
+            && !self
+                .held
+                .get(visual)
+                .is_some_and(|h| h.offset <= first && first < h.offset.saturating_add(h.rows))
     }
 
     /// Whether visual `visual` of the page shown has rows past those the snapshot gives.
@@ -274,6 +297,11 @@ pub fn update(app: &mut App, page: usize) -> Further {
         if !q.is_empty() {
             params["search"] = json!(q);
         }
+        #[cfg(test)]
+        if app.rows.stalled {
+            app.rows.pending.insert(t.name.clone(), step);
+            continue;
+        }
         let call = Call { id: COMMAND, params };
         if app.run(call, Then::Rows(step.clone())) {
             app.rows.pending.insert(t.name.clone(), step);
@@ -344,12 +372,11 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
     };
     if let Some(why) = refused {
         let l = app.lang;
-        app.status = format!(
-            "{} {why}",
-            l.t(
-                "The visual's rows past those shown first could not be read:",
-                "Les lignes du visuel au-delà des premières n'ont pas pu être lues :"
-            )
+        app.status = crate::tr!(
+            l,
+            "The visual's rows past those shown first could not be read: {why}",
+            "Les lignes du visuel au-delà des premières n'ont pas pu être lues : {why}",
+            why
         );
         app.rows
             .refused

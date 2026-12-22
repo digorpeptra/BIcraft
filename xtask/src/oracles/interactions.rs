@@ -16,7 +16,7 @@
 //! bicraft-cli run --file DIR/cmds1.json               -> DIR/proj/Interactions.pbip
 //! cargo xtask oracle-gen interactions DIR patch    -> slicer selections, interactions, sync groups
 //! bicraft-cli run --file DIR/cmds2.json               -> DIR/interactions.pbix
-//! xtask/interaction-oracle/record.ps1 -Dir DIR     -> DIR/raw/ (Desktop: trace, readings, results)
+//! oracles/interaction-oracle/record.ps1 -Dir DIR     -> DIR/raw/ (Desktop: trace, readings, results)
 //! cargo xtask oracle-gen interactions DIR collect  -> testsupport/interaction_oracle/corpus.json
 //! ```
 //! The model is made of DAX calculated tables only (no data source); culture en-US.

@@ -17,8 +17,8 @@ fake-server = ["bicraft-data/fake-server"]
 bicraft-data = { workspace = true, features = ["tls"] }
 bicraft-env.workspace = true
 # TLS without an async runtime and without OpenSSL, configured as crates/mysql does: rustls with
-# ring and the bundled Mozilla roots. Licences: Apache-2.0/ISC/MIT (rustls); THIRD_PARTY_NOTICES.md.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# aws-lc-rs and the bundled Mozilla roots. Licences: Apache-2.0/ISC/MIT (rustls); THIRD_PARTY_NOTICES.md.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 [dev-dependencies]
 bicraft-db2 = { path = ".", features = ["fake-server"] }

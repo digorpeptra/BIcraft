@@ -46,6 +46,7 @@ static SHARED: &[Entry] = &[
     ("file.diff", crate::diff::file_diff, &[]),
     ("file.textconv", crate::diff::file_textconv, &[]),
     ("rdl.outline", crate::rdl_outline::rdl_outline, &[]),
+    ("file.merge", crate::merge::file_merge, &[]),
     ("model.summary", crate::commands::model_summary, &[]),
     ("model.get", crate::model_get::model_get, &[]),
     ("tmdl.script", crate::tmdl_script::tmdl_script, &[]),

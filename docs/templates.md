@@ -276,6 +276,20 @@ batches' (read when one is created). They add 2,502,229 bytes to each binary tha
 (measured 2026-12-03: 2,298,104 for the batches and images, 204,125 for the metadata and
 thumbnails, from 13.6 MB of files).
 
+## Opened in Power BI Desktop
+
+Power BI Desktop 2.161.851.0 (Store edition, French UI), 2026-12-22: a PBIX of each of the
+13 templates in English and French, and Care's phone layout, opened with no message and no visual
+in error; the files Desktop saved kept everything but one property. Desktop dropped `legend.show`
+from Energy's bullet chart, a BIcraft visual that does not declare it: nothing changes on the
+page. Dates and numbers follow Desktop's own display language, as in any report.
+
+Fixed after that check: the small trend lines and share bars of Charity, Energy, People analytics,
+SaaS metrics and Supply chain were 20 to 44 px high, a size at which Desktop shows a grey chart
+icon instead of the data ([render.md](render.md#the-smallest-chart-desktop-draws-2026-12-22)). They are now 54 px
+or more; the engine test `every_template_chart_is_large_enough_for_desktop_to_draw` keeps
+every template's charts above the limit.
+
 ## Creating one
 
 `template.new {id, lang?, name?, variant?, as_of?}` replaces the session's model and report with

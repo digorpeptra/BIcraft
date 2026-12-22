@@ -114,7 +114,20 @@ pub(super) fn probe(stream: &mut bicraft_http::Conn, state: &State, head: &Head)
         Ok(()) => (Status::Ok, "ok\n".to_string()),
         Err(why) => (Status::Unavailable, format!("{why}\n")),
     };
-    let headers = [("Cache-Control", "no-store")];
+    let mut headers = vec![("Cache-Control", "no-store")];
+    // the controller's gateway sends readers held by model roles only to a server that says so
+    if ready.is_some()
+        && state
+            .config
+            .auth
+            .as_ref()
+            .is_some_and(|a| a.takes_gateway_scope())
+    {
+        headers.push((
+            bicraft_auth::scope::ENFORCES_HEADER,
+            bicraft_auth::scope::ENFORCES_SCOPE,
+        ));
+    }
     if head.method == "HEAD" {
         let len = u64::try_from(body.len()).unwrap_or(0);
         let _ = bicraft_http::write_head(stream, status, "text/plain; charset=utf-8", len, &headers);

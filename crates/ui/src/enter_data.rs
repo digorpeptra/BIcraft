@@ -388,10 +388,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut close = false;
     let mut acts = Vec::new();
     let title = match &g.edit {
-        Some(table) => format!(
-            "{} › {}",
-            l.t("Edit data", "Modifier les données"),
-            clip(table, 60)
+        Some(table) => crate::tr!(
+            l,
+            "Edit data › {table}",
+            "Modifier les données › {table}",
+            table = clip(table, 60)
         ),
         None => l.t("Enter data", "Entrer des données").to_string(),
     };
@@ -532,10 +533,9 @@ fn body(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, acts: &mut Vec<Act>, clo
         let n = g.rows.iter().filter(|r| r.iter().any(|c| !c.is_empty())).count();
         ui.label(
             RichText::new(format!(
-                "{n} {} · {} {}",
-                l.t("rows", "lignes"),
-                g.columns.len(),
-                l.t("columns", "colonnes")
+                "{} · {}",
+                crate::answer::rows_text(n, l),
+                crate::answer::columns_text(g.columns.len(), l)
             ))
             .color(t.text_dim),
         );
@@ -560,11 +560,11 @@ fn grid(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, editing: bool, acts: &mu
                     labelled(
                         r,
                         egui::Role::TextInput,
-                        &format!("{} {} {}", l.t("Column", "Colonne"), c + 1, l.t("name", "nom")),
+                        &crate::tr!(l, "Column {c} name", "Colonne {c} nom", c = c + 1),
                     );
                     ui.horizontal(|ui| {
                         let current = TYPES.iter().find(|x| x.0 == col.ty).map_or("", |x| l.t(x.1, x.2));
-                        let label = format!("{} {} {}", l.t("Column", "Colonne"), c + 1, l.t("type", "type"));
+                        let label = crate::tr!(l, "Column {c} type", "Colonne {c} type", c = c + 1);
                         let r = egui::ComboBox::from_id_salt(("bicraft-enter-data-type", c))
                             .selected_text(current)
                             .width(100.0)
@@ -576,7 +576,12 @@ fn grid(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, editing: bool, acts: &mu
                             .response;
                         labelled(r, egui::Role::ComboBox, &label);
                         let r = ui.add_enabled(editing, egui::Button::new("✕").small());
-                        let label = format!("{} {}", l.t("Remove column", "Supprimer la colonne"), col.name);
+                        let label = crate::tr!(
+                            l,
+                            "Remove column {name}",
+                            "Supprimer la colonne {name}",
+                            name = col.name
+                        );
                         let r = labelled(r, egui::Role::Button, &label).on_hover_text(&label);
                         if r.clicked() {
                             acts.push(Act::RemoveColumn(c));
@@ -589,7 +594,7 @@ fn grid(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, editing: bool, acts: &mu
             let mut focus = None;
             for (ri, row) in g.rows.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
-                    let label = format!("{} {}", l.t("Remove row", "Supprimer la ligne"), ri + 1);
+                    let label = crate::tr!(l, "Remove row {row}", "Supprimer la ligne {row}", row = ri + 1);
                     let r = ui.add_enabled(editing, egui::Button::new("✕").small());
                     let r = labelled(r, egui::Role::Button, &label).on_hover_text(&label);
                     if r.clicked() {
@@ -605,7 +610,7 @@ fn grid(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, editing: bool, acts: &mu
                             .desired_width(130.0),
                     );
                     let name = names.get(ci).map_or("", String::as_str);
-                    let label = format!("{} {}, {name}", l.t("Row", "Ligne"), ri + 1);
+                    let label = crate::tr!(l, "Row {row}, {name}", "Ligne {row}, {name}", row = ri + 1, name);
                     let r = labelled(r, egui::Role::TextInput, &label);
                     if r.has_focus() {
                         focus = Some((ri, ci));

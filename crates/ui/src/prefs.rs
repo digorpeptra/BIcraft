@@ -22,7 +22,7 @@ pub const MAX_SERVERS: usize = 10;
 
 /// The keys of the UI preferences: the only ones a browser keeps (`recent` there holds
 /// workspace-relative names only, see [`ui_only`]).
-pub const UI_KEYS: [&str; 13] = [
+pub const UI_KEYS: [&str; 14] = [
     "theme",
     "ribbon",
     "tab",
@@ -36,6 +36,7 @@ pub const UI_KEYS: [&str; 13] = [
     "guides",
     "phone",
     "detect_types",
+    "language",
 ];
 
 /// Privacy levels kept (as many as a session keeps).
@@ -244,6 +245,8 @@ pub struct Prefs {
     pub commands: Vec<String>,
     /// Save PBIP projects automatically (off by default).
     pub autosave: Autosave,
+    /// The tag of the interface's language; empty: the system's.
+    pub language: String,
     /// The Report view's task panes: open or collapsed, and their widths.
     pub panes: PanePrefs,
     /// The canvas shows its grid (View › Gridlines, `crate::canvas`).
@@ -389,6 +392,7 @@ pub fn ui_only(v: &Value) -> Value {
         "guides": if p.hide_guides { "off" } else { "on" },
         "phone": if p.mobile_narrow { "narrow" } else { "off" },
         "detect_types": !p.no_type_detection,
+        "language": p.language,
     })
 }
 
@@ -444,6 +448,12 @@ impl Prefs {
             lock_objects: v.get("lock").and_then(Value::as_bool) == Some(true),
             hide_guides: v.get("guides").and_then(Value::as_str) == Some("off"),
             mobile_narrow: v.get("phone").and_then(Value::as_str) == Some("narrow"),
+            language: v
+                .get("language")
+                .and_then(Value::as_str)
+                .filter(|t| t.len() <= 40)
+                .unwrap_or("")
+                .to_string(),
             no_type_detection: v.get("detect_types").and_then(Value::as_bool) == Some(false),
             privacy: v
                 .get("privacy")
@@ -473,6 +483,7 @@ impl Prefs {
             "guides": if self.hide_guides { "off" } else { "on" },
             "phone": if self.mobile_narrow { "narrow" } else { "off" },
             "detect_types": !self.no_type_detection,
+            "language": self.language,
             "privacy": self.privacy.iter().map(PrivacyLevel::to_json).collect::<Vec<_>>(),
         })
     }

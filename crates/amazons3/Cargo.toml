@@ -19,14 +19,14 @@ bicraft-env.workspace = true
 bicraft-sigv4.workspace = true
 # x-amz-date (ISO 8601 basic) and the listings' dates (ISO 8601), as crates/azstorage reads dates.
 jiff.workspace = true
-# The fake server's own signature check (HMAC-SHA256, SHA-256), from the ring rustls already uses.
-ring = "0.17"
+# The fake server's own signature check (HMAC-SHA256, SHA-256), from the aws-lc-rs rustls already uses.
+aws-lc-rs.workspace = true
 # The XML listings and errors of S3, read-only, no DTD (as crates/azstorage reads the Blob
 # service's).
 roxmltree = "0.21"
-# The same blocking HTTP(S) client as crates/azstorage and crates/cosmosdb (rustls with ring,
+# The same blocking HTTP(S) client as crates/azstorage and crates/cosmosdb (rustls with aws-lc-rs,
 # webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 bicraft-amazons3 = { path = ".", features = ["fake-server"] }

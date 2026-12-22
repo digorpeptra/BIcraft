@@ -215,3 +215,142 @@ fn git_revisions_of_a_project() {
     // the repository is untouched
     assert_eq!(git(&dir, &["status", "--porcelain"]).unwrap(), status);
 }
+
+/// A table document, with `extra` measures after `Total` and `total` as its expression.
+fn sales_tmdl(total: &str, extra: &[&str]) -> String {
+    let mut s = format!("table Sales\n\tlineageTag: t1\n\n\tmeasure Total = {total}\n\t\tlineageTag: m1\n\n");
+    for m in extra {
+        s.push_str(&format!("\tmeasure {m} = 1\n\t\tlineageTag: {m}\n\n"));
+    }
+    s.push_str("\tcolumn Amount\n\t\tdataType: double\n\t\tlineageTag: c1\n\t\tsourceColumn: Amount\n");
+    s
+}
+
+#[test]
+fn merge_and_its_driver_exit_codes() {
+    let dir = TempDir::new("cli-merge-forms");
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_str().unwrap().to_string()
+    };
+    let base = write("base.tmdl", &sales_tmdl("SUM(Sales[Amount])", &[]));
+    let ours = write("ours.tmdl", &sales_tmdl("SUM(Sales[Amount])", &["Margin"]));
+    let theirs = write("theirs.tmdl", &sales_tmdl("SUM(Sales[Amount])", &["Profit"]));
+    // to stdout, clean
+    let o = bicraft(None, &["merge", &base, &ours, &theirs]);
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = stdout(&o);
+    assert!(
+        text.contains("\tmeasure Margin = 1") && text.contains("\tmeasure Profit = 1"),
+        "{text}"
+    );
+    // a conflict: exit 1, listed on stderr, the report written
+    let ours2 = write("ours2.tmdl", &sales_tmdl("1", &[]));
+    let theirs2 = write("theirs2.tmdl", &sales_tmdl("2", &[]));
+    let report = dir.join("report.json");
+    let out = dir.join("out.tmdl");
+    let o = bicraft(
+        None,
+        &[
+            "merge",
+            &base,
+            &ours2,
+            &theirs2,
+            "-o",
+            out.to_str().unwrap(),
+            "--report",
+            report.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("CONFLICT (by object) in") && err.contains("measure Total: expression"),
+        "{err}"
+    );
+    let r: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert_eq!(r["conflicts"][0]["theirs"], "2");
+    assert!(stdout(&o).is_empty());
+    // the driver writes into %A and names the file by %P
+    let a = write("merge_file_a", &sales_tmdl("SUM(Sales[Amount])", &["Margin"]));
+    let o = bicraft(None, &["merge-driver", &base, &a, &theirs, "tables/Sales.tmdl"]);
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    let merged = std::fs::read_to_string(&a).unwrap();
+    assert!(merged.contains("\tmeasure Profit = 1"), "{merged}");
+    let a = write("merge_file_b", &sales_tmdl("1", &[]));
+    let o = bicraft(None, &["merge-driver", &base, &a, &theirs2, "tables/Sales.tmdl"]);
+    assert_eq!(o.status.code(), Some(1));
+    // usage errors exit 2
+    assert_eq!(bicraft(None, &["merge", &base]).status.code(), Some(2));
+    assert_eq!(bicraft(None, &["merge-driver", &base]).status.code(), Some(2));
+    // a file not merged by object: refused by `merge`, merged line by line by the driver
+    let (nb, na, nt) = (
+        write("b.txt", "a\nb\nc\n"),
+        write("a.txt", "A\nb\nc\n"),
+        write("t.txt", "a\nb\nC\n"),
+    );
+    assert_eq!(bicraft(None, &["merge", &nb, &na, &nt]).status.code(), Some(2));
+    if git(&dir, &["--version"]).is_some() {
+        let o = bicraft(None, &["merge-driver", &nb, &na, &nt, "notes.txt"]);
+        assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(std::fs::read_to_string(&na).unwrap(), "A\nb\nC\n");
+    }
+}
+
+#[test]
+fn git_merges_two_branches_of_a_table_through_the_driver() {
+    let dir = TempDir::new("cli-merge-git");
+    if git(&dir, &["init", "-q", "-b", "main"]).is_none() {
+        eprintln!("note: git is not available, skipped");
+        return;
+    }
+    let table = dir.join("Sales.tmdl");
+    std::fs::write(dir.join(".gitattributes"), "*.tmdl merge=bicraft\n").unwrap();
+    std::fs::write(&table, sales_tmdl("SUM(Sales[Amount])", &[])).unwrap();
+    git(&dir, &["add", "-A"]).unwrap();
+    git(&dir, &["commit", "-q", "-m", "base"]).unwrap();
+    git(&dir, &["checkout", "-q", "-b", "side"]).unwrap();
+    std::fs::write(&table, sales_tmdl("SUM(Sales[Amount])", &["Profit"])).unwrap();
+    git(&dir, &["commit", "-q", "-a", "-m", "profit"]).unwrap();
+    git(&dir, &["checkout", "-q", "main"]).unwrap();
+    std::fs::write(&table, sales_tmdl("SUM(Sales[Amount])", &["Margin"])).unwrap();
+    git(&dir, &["commit", "-q", "-a", "-m", "margin"]).unwrap();
+    // git's line merge conflicts on two measures added at the same place
+    assert!(git(&dir, &["merge", "-q", "side", "-m", "m"]).is_none());
+    git(&dir, &["merge", "--abort"]).unwrap();
+    // the driver merges them by object
+    let exe = env!("CARGO_BIN_EXE_bicraft-cli").replace('\\', "/");
+    git(
+        &dir,
+        &[
+            "config",
+            "merge.bicraft.driver",
+            &format!("\"{exe}\" merge-driver %O %A %B %P"),
+        ],
+    )
+    .unwrap();
+    assert!(git(&dir, &["merge", "-q", "side", "-m", "m"]).is_some());
+    let merged = std::fs::read_to_string(&table).unwrap();
+    assert!(
+        merged.contains("\tmeasure Margin = 1") && merged.contains("\tmeasure Profit = 1"),
+        "{merged}"
+    );
+    assert_eq!(git(&dir, &["status", "--porcelain"]).as_deref(), Some(""));
+    // a conflict stops the merge, with markers inside that measure only
+    git(&dir, &["checkout", "-q", "side"]).unwrap();
+    std::fs::write(&table, sales_tmdl("2", &["Profit"])).unwrap();
+    git(&dir, &["commit", "-q", "-a", "-m", "two"]).unwrap();
+    git(&dir, &["checkout", "-q", "main"]).unwrap();
+    let main_text = std::fs::read_to_string(&table)
+        .unwrap()
+        .replace("measure Total = SUM(Sales[Amount])", "measure Total = 1");
+    std::fs::write(&table, main_text).unwrap();
+    git(&dir, &["commit", "-q", "-a", "-m", "one"]).unwrap();
+    assert!(git(&dir, &["merge", "-q", "side", "-m", "m"]).is_none());
+    let text = std::fs::read_to_string(&table).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let open = lines.iter().position(|l| l.starts_with("<<<<<<<")).unwrap();
+    assert_eq!(lines.get(open + 1), Some(&"\tmeasure Total = 1"), "{text}");
+    assert_eq!(lines.get(open + 3), Some(&"\tmeasure Total = 2"), "{text}");
+}

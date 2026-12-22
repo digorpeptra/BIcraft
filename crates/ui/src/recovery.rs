@@ -71,12 +71,12 @@ pub fn offers(app: &App) -> Vec<Value> {
 }
 
 fn edits_text(l: Lang, n: u64) -> String {
-    match (l, n) {
-        (Lang::En, 1) => "1 edit".into(),
-        (Lang::En, n) => format!("{n} edits"),
-        (Lang::Fr, 1) => "1 modification".into(),
-        (Lang::Fr, n) => format!("{n} modifications"),
-    }
+    crate::trn!(
+        l,
+        n,
+        ["{n} edit", "{n} edits"],
+        ["{n} modification", "{n} modifications"]
+    )
 }
 
 /// `12 edits · 2026-11-05`, plus "and a recovery copy".
@@ -84,14 +84,16 @@ fn offer_detail(l: Lang, o: &Value) -> String {
     let n = o.get("edits").and_then(Value::as_u64).unwrap_or(0);
     let at = o.get("at_ms").and_then(Value::as_u64).unwrap_or(0) / 1000;
     let copy = o.get("copy").and_then(Value::as_bool) == Some(true);
-    let mut s = if n == 0 && copy {
-        l.t("a recovery copy", "une copie de récupération").to_string()
-    } else {
-        edits_text(l, n)
+    let s = match (n, copy) {
+        (0, true) => l.t("a recovery copy", "une copie de récupération").to_string(),
+        (_, true) => crate::tr!(
+            l,
+            "{edits} after a recovery copy",
+            "{edits} après une copie de récupération",
+            edits = edits_text(l, n)
+        ),
+        (_, false) => edits_text(l, n),
     };
-    if copy && n > 0 {
-        s.push_str(l.t(" after a recovery copy", " après une copie de récupération"));
-    }
     format!("{s} · {}", fmt_date(at))
 }
 
@@ -147,18 +149,12 @@ fn held_text(l: Lang, h: &Value) -> String {
     }
     let pid = h.get("pid").and_then(Value::as_u64).unwrap_or(0);
     let started = h.get("started_ms").and_then(Value::as_u64).unwrap_or(0) / 1000;
-    format!(
-        "{} {pid}, {} {}{}",
-        l.t(
-            "Open in another running BIcraft (process",
-            "Ouvert dans un autre BIcraft en cours d'exécution (processus"
-        ),
-        l.t("started", "démarré le"),
-        fmt_date(started),
-        l.t(
-            "): save or close it there.",
-            ") : enregistrez-le ou fermez-le là-bas."
-        )
+    crate::tr!(
+        l,
+        "Open in another running BIcraft (process {pid}, started {started}): save or close it there.",
+        "Ouvert dans un autre BIcraft en cours d'exécution (processus {pid}, démarré le {started}) : enregistrez-le ou fermez-le là-bas.",
+        pid,
+        started = fmt_date(started)
     )
 }
 
@@ -194,15 +190,7 @@ pub fn prompt(app: &mut App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, -40.0))
         .show(ctx, |ui| {
             ui.set_max_width(440.0);
-            ui.label(format!(
-                "{} “{}” {}",
-                l.t("BIcraft kept edits to", "BIcraft a gardé des modifications de"),
-                clip(&label, 80),
-                l.t(
-                    "that were not saved (the app or the tab closed before a save).",
-                    "qui n'ont pas été enregistrées (l'application ou l'onglet s'est fermé avant un enregistrement).",
-                )
-            ));
+            ui.label(crate::tr!(l, "BIcraft kept edits to “{label}” that were not saved (the app or the tab closed before a save).", "BIcraft a gardé des modifications de “{label}” qui n'ont pas été enregistrées (l'application ou l'onglet s'est fermé avant un enregistrement).", label = clip(&label, 80)));
             ui.add_space(4.0);
             ui.label(RichText::new(offer_detail(l, &offer)).color(t.text_dim));
             if let Some(note) = offer_note(l, &offer) {
@@ -290,30 +278,29 @@ pub fn answer(app: &mut App, what: &'static str, r: Result<Value, String>) {
                 })
                 .unwrap_or_default();
             if v.get("complete").and_then(Value::as_bool) == Some(true) && !data_errors.is_empty() {
-                app.error = Some(format!(
-                    "⚠ {} {}; {}: {}",
-                    l.t("Recovered", "Récupéré :"),
-                    edits_text(l, n("applied")),
-                    l.t(
-                        "some tables will show no data",
-                        "certaines tables n'afficheront pas de données"
-                    ),
-                    clip(&data_errors.join("; "), 400)
+                app.error = Some(crate::tr!(
+                    l,
+                    "⚠ Recovered {changes}; some tables will show no data: {data_errors}",
+                    "⚠ Récupéré : {changes} ; certaines tables n'afficheront pas de données : {data_errors}",
+                    changes = edits_text(l, n("applied")),
+                    data_errors = clip(&data_errors.join("; "), 400)
                 ));
             } else if v.get("complete").and_then(Value::as_bool) == Some(true) {
-                app.status = format!(
-                    "{} {}",
-                    l.t("Recovered", "Récupéré :"),
-                    edits_text(l, n("applied"))
+                app.status = crate::tr!(
+                    l,
+                    "Recovered {changes}",
+                    "Récupéré : {changes}",
+                    changes = edits_text(l, n("applied"))
                 );
             } else {
                 let why = v.pointer("/failed/error").and_then(Value::as_str).unwrap_or("");
-                app.error = Some(format!(
-                    "✕ {} {} / {}: {}",
-                    l.t("Recovery stopped after", "La récupération s'est arrêtée après"),
-                    n("applied"),
-                    n("total"),
-                    clip(why, 400)
+                app.error = Some(crate::tr!(
+                    l,
+                    "✕ Recovery stopped after {applied} / {total}: {why}",
+                    "✕ La récupération s'est arrêtée après {applied} / {total} : {why}",
+                    applied = n("applied"),
+                    total = n("total"),
+                    why = clip(why, 400)
                 ));
             }
             app.recovery.all = None;
@@ -334,10 +321,11 @@ pub fn answer(app: &mut App, what: &'static str, r: Result<Value, String>) {
                         .to_string();
                 }
                 Err(e) => {
-                    app.error = Some(format!(
-                        "✕ {}: {}",
-                        l.t("Automatic save", "Enregistrement automatique"),
-                        clip(&e, 500)
+                    app.error = Some(crate::tr!(
+                        l,
+                        "✕ Automatic save: {error}",
+                        "✕ Enregistrement automatique : {error}",
+                        error = clip(&e, 500)
                     ));
                 }
             }
@@ -521,7 +509,7 @@ pub fn status_pill(app: &App) -> Option<(String, Color32, String)> {
         return None;
     }
     Some((
-        format!("{} {}", l.t("Recovery:", "Récupération :"), edits_text(l, n.max(1))),
+        crate::tr!(l, "Recovery: {changes}", "Récupération : {changes}", changes = edits_text(l, n.max(1))),
         t.ok,
         l.t(
             "Unsaved edits are journaled on this machine: after a crash, opening the file offers them back.",
@@ -557,6 +545,19 @@ pub fn autosave_refusal(app: &App) -> Option<&'static str> {
     }
 }
 
+/// The words of "Save automatically", around its minutes and its seconds: each choice's name, then
+/// the text after its number.
+pub fn autosave_words(l: Lang) -> [(&'static str, &'static str); 2] {
+    let ([every], min) = crate::i18n::around!(l, "Every {n} min", "Toutes les {n} min", n);
+    let ([after], idle) = crate::i18n::around!(
+        l,
+        "After {n} s without an edit",
+        "Après {n} s sans modification",
+        n
+    );
+    [(every, min), (after, idle)]
+}
+
 /// The File view's Info section: "Save automatically" and the journal's state.
 pub fn info_section(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
@@ -569,6 +570,7 @@ pub fn info_section(app: &mut App, ui: &mut Ui) {
     );
     let mut mode = app.prefs.autosave;
     let (mut every, mut idle) = (AUTOSAVE_EVERY_SECS / 60, AUTOSAVE_IDLE_SECS);
+    let [(every_word, min), (after_word, idle_words)] = autosave_words(l);
     match mode {
         Autosave::Every(s) => every = (s / 60).max(1),
         Autosave::Idle(s) => idle = s,
@@ -581,31 +583,25 @@ pub fn info_section(app: &mut App, ui: &mut Ui) {
         {
             mode = Autosave::Off;
         }
-        if ui
-            .radio(matches!(mode, Autosave::Every(_)), l.t("Every", "Toutes les"))
-            .clicked()
-        {
+        if ui.radio(matches!(mode, Autosave::Every(_)), every_word).clicked() {
             mode = Autosave::Every(every.saturating_mul(60));
         }
         let max_min = AUTOSAVE_MAX_SECS / 60;
         if ui
-            .add(egui::DragValue::new(&mut every).range(1..=max_min).suffix(" min"))
+            .add(egui::DragValue::new(&mut every).range(1..=max_min).suffix(min))
             .changed()
             && matches!(mode, Autosave::Every(_))
         {
             mode = Autosave::Every(every.saturating_mul(60));
         }
-        if ui
-            .radio(matches!(mode, Autosave::Idle(_)), l.t("After", "Après"))
-            .clicked()
-        {
+        if ui.radio(matches!(mode, Autosave::Idle(_)), after_word).clicked() {
             mode = Autosave::Idle(idle);
         }
         if ui
             .add(
                 egui::DragValue::new(&mut idle)
                     .range(AUTOSAVE_MIN_SECS..=AUTOSAVE_MAX_SECS)
-                    .suffix(l.t(" s without an edit", " s sans modification")),
+                    .suffix(idle_words),
             )
             .changed()
             && matches!(mode, Autosave::Idle(_))
@@ -639,14 +635,7 @@ pub fn journal_text(app: &App) -> String {
             .to_string(),
         Some(r) => {
             let n = r.get("edits").and_then(Value::as_u64).unwrap_or(0);
-            format!(
-                "{} ({})",
-                l.t(
-                    "Unsaved edits are journaled for recovery",
-                    "Les modifications non enregistrées sont journalisées pour la récupération",
-                ),
-                edits_text(l, n)
-            )
+            crate::tr!(l, "Unsaved edits are journaled for recovery ({changes})", "Les modifications non enregistrées sont journalisées pour la récupération ({changes})", changes = edits_text(l, n))
         }
     }
 }

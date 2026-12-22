@@ -15,6 +15,8 @@
 //! - scrolling the Data view's grid over the whole table;
 //! - Home › Transform data: the Power Query editor's preview;
 //! - the process's memory after opening and at the end (working set and its peak);
+//! - on a second report over the same data, the scenarios of [`super::speed_scroll`]: scrolling
+//!   far past the snapshot's rows, a line over every row, sorting, 20 visuals, a PDF export;
 //! - the Model view's diagram over a model of [`DIAGRAM_TABLES`] tables (drawing it, panning,
 //!   zooming, dragging a card);
 //! - a soak of seeded random input (clicks, drags, keys, typing, wheel, page tabs, views) with a
@@ -75,15 +77,15 @@ const WAIT: Duration = Duration::from_secs(180);
 
 /// Budgets: generous bounds (the test profile on a loaded machine), each several times what
 /// docs/ui-perf.md measured.
-struct Budget {
+pub(super) struct Budget {
     /// From the first frame to the first page drawn with its data.
-    open: Duration,
+    pub(super) open: Duration,
     /// Median frame while nothing happens, while dragging, typing and scrolling.
     frame: Duration,
     /// Slowest single frame of those (one frame may lay out a new page or a new grid).
     worst_frame: Duration,
     /// From an input (page tab, drag release, Format visual, Transform data) to its result drawn.
-    latency: Duration,
+    pub(super) latency: Duration,
 }
 
 const GATE: Budget = Budget {
@@ -103,14 +105,25 @@ const HEAVY: Budget = Budget {
 /// Sales(Id, Product, Region, Amount, Qty, Margin = Amount * 0.3) of `rows` rows made by M,
 /// measures Total, Units, Average; [`PAGES`] pages `P1`… of [`page_visuals`].
 fn session(rows: usize) -> Session {
+    pages_of_report(model(rows, false))
+}
+
+/// The model of [`session`] with an empty report; `item` adds a text column `Item` with one
+/// value per row ("Item 1"…).
+pub(super) fn model(rows: usize, item: bool) -> Session {
     let mut s = Session::new();
+    let (item_list, item_name) = if item {
+        (", List.Transform(n, each \"Item \" & Text.From(_))", ", \"Item\"")
+    } else {
+        ("", "")
+    };
     let sales = format!(
         "let n = List.Numbers(1, {rows}), t = Table.FromColumns({{n, \
          List.Transform(n, each \"Product \" & Text.From(Number.Mod(_ * 7, 500))), \
          List.Transform(n, each \"Region \" & Text.From(Number.Mod(_, 12))), \
          List.Transform(n, each Number.Mod(_ * 37, 1000) / 10), \
-         List.Transform(n, each Number.Mod(_, 9) + 1)}}, \
-         {{\"Id\", \"Product\", \"Region\", \"Amount\", \"Qty\"}}) in t"
+         List.Transform(n, each Number.Mod(_, 9) + 1){item_list}}}, \
+         {{\"Id\", \"Product\", \"Region\", \"Amount\", \"Qty\"{item_name}}}) in t"
     );
     let mut steps = vec![
         ("model.new", json!({"name": "Speed"})),
@@ -125,7 +138,10 @@ fn session(rows: usize) -> Session {
         ("Region", "string"),
         ("Amount", "double"),
         ("Qty", "int64"),
-    ] {
+    ]
+    .into_iter()
+    .chain(item.then_some(("Item", "string")))
+    {
         steps.push((
             "column.add",
             json!({"table": "Sales", "name": name, "data_type": ty}),
@@ -153,6 +169,11 @@ fn session(rows: usize) -> Session {
     for (id, p) in steps {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
     }
+    s
+}
+
+/// [`PAGES`] pages `P1`… of [`page_visuals`] added to `s`'s empty report.
+fn pages_of_report(mut s: Session) -> Session {
     let first = s.report.as_ref().unwrap().pages[0].name.clone();
     s.execute("page.rename", &json!({"page": first, "display_name": "P1"}))
         .unwrap();
@@ -184,7 +205,7 @@ fn session(rows: usize) -> Session {
 }
 
 /// The visuals of every page: (type, [x, y, width, height], fields), filling a 1280 × 720 page.
-fn page_visuals() -> Vec<(&'static str, [i64; 4], Value)> {
+pub(super) fn page_visuals() -> Vec<(&'static str, [i64; 4], Value)> {
     let by = |cat: &str, val: &str| json!([{"role": "Category", "field": cat}, {"role": "Y", "field": val}]);
     vec![
         (
@@ -312,7 +333,7 @@ fn threaded_shell(rows: usize) -> Shell {
 }
 
 /// A desktop shell whose source is [`serve`] over the session `make` builds, on a worker thread.
-fn shell_of(make: impl Fn() -> Session + Send + Sync + 'static) -> Shell {
+pub(super) fn shell_of(make: impl Fn() -> Session + Send + Sync + 'static) -> Shell {
     let make = Arc::new(make);
     Shell::new(Caps::DESKTOP, move |_origin, link| {
         let make = Arc::clone(&make);
@@ -322,7 +343,7 @@ fn shell_of(make: impl Fn() -> Session + Send + Sync + 'static) -> Shell {
 
 /// Frame times of one scenario.
 #[derive(Default)]
-struct Frames(Vec<Duration>);
+pub(super) struct Frames(pub(super) Vec<Duration>);
 
 impl Frames {
     fn sorted(&self) -> Vec<Duration> {
@@ -348,7 +369,7 @@ impl Frames {
 /// What a run measured, printed as one table; each measure also by name, in milliseconds (or
 /// MiB for memory), for [`Report::save_and_compare`].
 #[derive(Default)]
-struct Report {
+pub(super) struct Report {
     lines: Vec<String>,
     values: Vec<(String, f64)>,
 }
@@ -401,7 +422,7 @@ impl Report {
         }
     }
 
-    fn frames(&mut self, what: &str, f: &Frames, b: &Budget) {
+    pub(super) fn frames(&mut self, what: &str, f: &Frames, b: &Budget) {
         let line = format!(
             "{what:<34} {:>4} frames  median {:>7.2} ms  p95 {:>7.2} ms  max {:>7.2} ms",
             f.0.len(),
@@ -421,7 +442,7 @@ impl Report {
             b.worst_frame
         );
     }
-    fn latency(&mut self, what: &str, d: Duration, budget: Duration) {
+    pub(super) fn latency(&mut self, what: &str, d: Duration, budget: Duration) {
         let line = format!("{what:<34} {:>10.1} ms", ms(d));
         println!("{line}");
         self.lines.push(line.clone());
@@ -475,13 +496,13 @@ fn memory_mib() -> Option<(f64, f64)> {
     Some((it.next()? / MIB, it.next()? / MIB))
 }
 
-fn ms(d: Duration) -> f64 {
+pub(super) fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
 /// One frame as the window draws it, without the GPU: egui's pass, then the tessellation of its
 /// shapes into meshes.
-fn frame(h: &mut Harness<'_, App>) -> Duration {
+pub(super) fn frame(h: &mut Harness<'_, App>) -> Duration {
     let t = Instant::now();
     h.step();
     let out = h.output();
@@ -492,7 +513,7 @@ fn frame(h: &mut Harness<'_, App>) -> Duration {
 
 /// Frames until `done` holds, with a short pause between them (the worker and render threads
 /// answer in their own time, as in the window); the wall time it took, and the frames drawn.
-fn until(h: &mut Harness<'_, App>, what: &str, done: impl Fn(&App) -> bool) -> (Duration, Frames) {
+pub(super) fn until(h: &mut Harness<'_, App>, what: &str, done: impl Fn(&App) -> bool) -> (Duration, Frames) {
     let t = Instant::now();
     let mut frames = Frames::default();
     while !done(h.state()) {
@@ -509,19 +530,19 @@ fn until(h: &mut Harness<'_, App>, what: &str, done: impl Fn(&App) -> bool) -> (
 }
 
 /// `n` frames without input.
-fn idle(h: &mut Harness<'_, App>, n: usize) -> Frames {
+pub(super) fn idle(h: &mut Harness<'_, App>, n: usize) -> Frames {
     Frames((0..n).map(|_| frame(h)).collect())
 }
 
 /// Whether the page on screen is page `page` of the latest snapshot, drawn with all its data.
-fn drawn(a: &App, page: usize) -> bool {
+pub(super) fn drawn(a: &App, page: usize) -> bool {
     let (Some(l), Some((key, Ok(_)))) = (&a.loaded, &a.shown) else {
         return false;
     };
     key.page == page && key.seq == l.seq && !data_pending(&l.snap) && a.active_page() == page
 }
 
-fn press(h: &mut Harness<'_, App>, pos: Pos2, pressed: bool) {
+pub(super) fn press(h: &mut Harness<'_, App>, pos: Pos2, pressed: bool) {
     h.event(Event::PointerButton {
         pos,
         button: PointerButton::Primary,
@@ -939,6 +960,8 @@ fn run(rows: usize, b: &Budget) -> Report {
         .count();
     println!("Power Query editor: {shown} nodes");
     r.memory("memory at the end");
+    drop(h);
+    super::speed_scroll::run(rows, b, &mut r);
     r
 }
 
@@ -988,7 +1011,7 @@ fn big_model(n: usize) -> Session {
 }
 
 /// A window of 1600 x 960 at 60 frames a second, drawing `app`.
-fn window(app: App) -> Harness<'static, App> {
+pub(super) fn window(app: App) -> Harness<'static, App> {
     Harness::builder()
         .with_size(vec2(1600.0, 960.0))
         .with_step_dt(1.0 / 60.0)

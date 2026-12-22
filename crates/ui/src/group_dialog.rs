@@ -121,9 +121,9 @@ pub fn open(app: &mut App, table: &str, column: &str) {
         name: if edit {
             column.to_string()
         } else if binnable {
-            format!("{source} {}", l.t("(bins)", "(bins)"))
+            crate::tr!(l, "{source} (bins)", "{source} (bins)", source)
         } else {
-            format!("{source} {}", l.t("(groups)", "(groupes)"))
+            crate::tr!(l, "{source} (groups)", "{source} (groupes)", source)
         },
         kind: if binnable { Kind::Bin } else { Kind::List },
         values: None,

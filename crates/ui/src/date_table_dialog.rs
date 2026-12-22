@@ -204,14 +204,11 @@ fn holidays(text: &str, l: Lang) -> Result<Vec<Value>, String> {
         }
         let (date, name) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         if name.trim().is_empty() {
-            return Err(format!(
-                "{} {}: {}",
-                l.t("Holidays, line", "Jours fériés, ligne"),
-                i + 1,
-                l.t(
-                    "write the date (YYYY-MM-DD), a space, then the name.",
-                    "écrivez la date (AAAA-MM-JJ), une espace, puis le nom."
-                )
+            return Err(crate::tr!(
+                l,
+                "Holidays, line {i}: write the date (YYYY-MM-DD), a space, then the name.",
+                "Jours fériés, ligne {i} : écrivez la date (AAAA-MM-JJ), une espace, puis le nom.",
+                i = i + 1
             ));
         }
         out.push(json!({"date": date, "name": name.trim()}));
@@ -294,23 +291,24 @@ pub fn answer(app: &mut App, r: Result<Value, String>) {
         Ok(v) => {
             let n = |k: &str| v.get(k).and_then(Value::as_array).map_or(0, Vec::len);
             let rows = v.get("rows").and_then(Value::as_u64).unwrap_or(0);
-            app.status = format!(
-                "{} {}: {rows} {}, {} {}, {} {}",
-                l.t("Date table created", "Table de dates créée"),
-                v.get("table").and_then(Value::as_str).unwrap_or_default(),
-                l.t("days", "jours"),
-                n("columns"),
-                l.t("columns", "colonnes"),
-                n("relationships"),
-                l.t("relationships", "relations"),
+            app.status = crate::tr!(
+                l,
+                "Date table created {table}: {rows} days, {columns} columns, {relationships} relationships",
+                "Table de dates créée {table} : {rows} jours, {columns} colonnes, {relationships} relations",
+                table = v.get("table").and_then(Value::as_str).unwrap_or_default(),
+                rows,
+                columns = n("columns"),
+                relationships = n("relationships")
             );
             app.cmd.date_table = None;
         }
         Err(e) => {
             let e = crate::app::clip(&e, 600);
-            app.status = format!(
-                "{} {e}",
-                l.t("Date table not created:", "Table de dates non créée :")
+            app.status = crate::tr!(
+                l,
+                "Date table not created: {error}",
+                "Table de dates non créée : {error}",
+                error = e
             );
             match app.cmd.date_table.as_mut() {
                 Some(d) => d.problem = Some(e),

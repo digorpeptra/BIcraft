@@ -117,10 +117,7 @@ pub fn further(v: &Value) -> Option<Further> {
         return None;
     }
     let given = d.get("rows").and_then(Value::as_array).map_or(0, Vec::len);
-    let all = d
-        .get("total_rows")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok());
+    let all = crate::data::whole_rows(d);
     // a chart sorted by its values counts no rows past those it gives: it says it has more
     // (`truncated`)
     let more = match all {

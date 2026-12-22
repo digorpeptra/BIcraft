@@ -67,6 +67,26 @@ fn bindings_are_the_lets_steps_only() {
 }
 
 #[test]
+fn an_outline_has_a_section_documents_members_and_their_steps_where_written() {
+    let text = "section Section1;\nshared #\"Ventes é\" = let a = 1 in a;\nshared Total = 2;";
+    let names = outline(text);
+    let found: Vec<(&str, &str, bool)> = names
+        .iter()
+        .map(|n| (n.name.as_str(), &text[n.range.clone()], n.member))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("Ventes é", "#\"Ventes é\"", true),
+            ("a", "a", false),
+            ("Total", "Total", true)
+        ]
+    );
+    // outside a section document, a top-level `x = 1` is not a member
+    assert!(outline("[x = 1]").is_empty());
+}
+
+#[test]
 fn completion_offers_functions_steps_queries_and_keywords() {
     let queries = vec!["Cities".to_string(), "Sales Data".to_string()];
     let scope = Scope {

@@ -168,6 +168,9 @@ fn the_review_sentences_follow_the_settings() {
             "Obtenir les dernières données en temps réel avec DirectQuery".to_string(),
         ]
     );
+    // the unit agrees with the sentence around it: a dative after the German "ab"
+    let de = crate::refresh_policy_dialog::summary(&d, crate::i18n::Lang::of_file("de"));
+    assert!(de[1].contains("3 Monaten"), "{}", de[1]);
     let call = crate::refresh_policy_dialog::apply_call(&d).unwrap();
     assert_eq!(
         call.params,

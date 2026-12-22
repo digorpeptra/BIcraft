@@ -1,4 +1,4 @@
-//! TLS of the wire-protocol SQL connectors (feature `tls`): rustls with ring, without an async
+//! TLS of the wire-protocol SQL connectors (feature `tls`): rustls with aws-lc-rs, without an async
 //! runtime or OpenSSL. The server certificate is checked against the bundled Mozilla roots
 //! (`webpki-roots`) and the connector's extra roots, for the host name of the server; trusting
 //! any certificate skips that check (a self-signed certificate) while still checking the
@@ -49,7 +49,7 @@ impl Product {
         extra_roots: &[Vec<u8>],
         trust_any: bool,
     ) -> Result<Arc<ClientConfig>, ConnectError> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .map_err(|e| self.tls_error(&e))?;

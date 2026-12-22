@@ -27,7 +27,7 @@ use crate::privacy::{Level, Privacy, followed, may_send};
 const MAX_TRACKED: usize = 64;
 
 /// A data source a request goes to, with its level.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Target {
     pub kind: String,
     /// The set source that covers it, else its own normalized name.
@@ -175,10 +175,19 @@ impl Firewall {
         if !followed(from.level) {
             return Ok(());
         }
-        let i = match self.tracked.iter().position(|t| **t == **from) {
+        let bit = self.track(from)?;
+        if let Some(m) = self.stack.last_mut() {
+            m.own |= bit;
+        }
+        Ok(())
+    }
+
+    /// The bit of the protected source `from` (followed from now on).
+    pub fn track(&mut self, from: &Target) -> Result<u64, Error> {
+        let i = match self.tracked.iter().position(|t| **t == *from) {
             Some(i) => i,
             None if self.tracked.len() < MAX_TRACKED => {
-                self.tracked.push(Rc::clone(from));
+                self.tracked.push(Rc::new(from.clone()));
                 self.tracked.len() - 1
             }
             None => {
@@ -187,10 +196,17 @@ impl Firewall {
                 )));
             }
         };
-        if let Some(m) = self.stack.last_mut() {
-            m.own |= 1u64 << i;
-        }
-        Ok(())
+        Ok(1u64 << i)
+    }
+
+    /// The protected sources of the bits of `carried`.
+    pub fn targets(&self, carried: u64) -> Vec<Target> {
+        self.tracked
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| carried & (1u64 << i) != 0)
+            .map(|(_, t)| (**t).clone())
+            .collect()
     }
 }
 

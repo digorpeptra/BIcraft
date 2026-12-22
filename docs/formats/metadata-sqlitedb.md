@@ -704,7 +704,7 @@ Then the row-number column (position 0) and every model column in order, as belo
 | | `StoragePosition` | 0 row number, then 1, 2, … in model order; a column added to an existing table takes max + 1 |
 | | `Settings` | 2049 for calculated columns, 1 otherwise (obs.) |
 | | `ColumnFlags` | bit sum (inf. from the observed 0, 8, 11, 15, 27, 31): 16 row number, 8 materialized attribute hierarchy, 4 `IsKey`, 3 unique (`IsUnique`, or the "one" end of a relationship) |
-| | `Locale` | the most common non-zero `Locale` of the base's columns (all 1036 on the fr-FR sample), else 1033 |
+| | `Locale` | the language identifier ([MS-LCID]) of the model's culture (`bicraft_locale::lcid`; all 1036 on the fr-FR sample), whose rules the column's dictionary follows ([vertipaq-system-tables.md](vertipaq-system-tables.md) §5); for a culture without a known one, the most common non-zero `Locale` of the base's columns, else 1033 |
 | | `Collation`, `OrderByColumn`, `BinaryCharacters` | NULL, NULL, 0 (obs.) |
 | | `Statistics_DistinctStates`, `_MinDataID`, `_MaxDataID`, `_OriginalMinSegmentDataID`, `_RLESortOrder`, `_RowCount`, `_HasNulls`, `_RLERuns`, `_OthersRLERuns`, `_DBType`, `_XMType`, `_CompressionType`, `_CompressionParam` | encoder |
 | | `Statistics_Usage` | 0 on the "one" end of a relationship, else 3 (obs.) |
@@ -884,7 +884,7 @@ deploys), 2026-10-14:
 | A variation's target table without `showAsVariationsOnly` | refused at deploy | (Desktop's auto date tables have it) |
 
 Visual check in Desktop 2.158 (2026-10-14, WebView2 capture of the report canvas with the
-screen locked, `tools/render-oracle/capture.mjs`): a PBIX BIcraft built from scratch with a
+screen locked, `oracles/render-oracle/capture.mjs`): a PBIX BIcraft built from scratch with a
 measure whose dynamic format string switches on its value, `sort_by_column` (month name by
 month number), `data_category` `WebUrl` and `City`, `is_key`, `discourage_implicit_measures` and
 annotations opens with every property live: the card and the table total show the large-value

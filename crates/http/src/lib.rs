@@ -1,7 +1,7 @@
 //! L0: the hardened `std` HTTP/1.1 plumbing shared by the live viewer (`bicraft-view`) and the
 //! MCP Streamable HTTP endpoint (`bicraft-mcp`).
 //!
-//! No async runtime, and no dependency but rustls (and its ring) for the optional TLS
+//! No async runtime, and no dependency but rustls (and its aws-lc-rs) for the optional TLS
 //! ([`TlsAcceptor`], with OCSP for client certificates, whose answers' dates jiff reads): one
 //! accept thread blocking on the [`TcpListener`], woken
 //! to stop by a connection of its own ([`accept_loop`]), one short-lived thread per connection
@@ -1354,7 +1354,7 @@ mod x509;
 #[doc(hidden)]
 pub use ocsp::check_answer;
 pub use ocsp::{CertStatus, MAX_CACHED, OCSP_TIMEOUT, OcspMode};
-pub use tls::{HANDSHAKE_TIMEOUT, PemError, TlsAcceptor};
+pub use tls::{HANDSHAKE_TIMEOUT, PemError, TlsAcceptor, install_crypto_provider};
 
 #[cfg(test)]
 mod tests;

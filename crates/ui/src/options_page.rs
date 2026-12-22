@@ -62,7 +62,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
     if let Err(why) = can {
         ui.label(
-            RichText::new(format!("{} {why}", l.t("Unavailable:", "Indisponible :")))
+            RichText::new(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why))
                 .font(theme::font(12.0))
                 .color(t.text_dim),
         );

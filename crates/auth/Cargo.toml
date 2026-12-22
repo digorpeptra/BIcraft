@@ -19,10 +19,10 @@ bicraft-env.workspace = true
 serde_json.workspace = true
 # Signature checks (RSA PKCS#1 v1.5 and PSS, ECDSA P-256/P-384, Ed25519, HMAC), SHA-256 and the
 # OS random generator. Already in the build through rustls (Apache-2.0 AND ISC): no new crate.
-ring = "0.17"
+aws-lc-rs.workspace = true
 # Blocking HTTPS client for OIDC discovery and JWKS, configured like crates/databricks: rustls
-# (ring) with the bundled Mozilla roots, no async runtime, no OpenSSL, static on musl.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+# (aws-lc-rs) with the bundled Mozilla roots, no async runtime, no OpenSSL, static on musl.
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
 # Remembered sign-ins in the Windows Credential Manager (src/signin_store.rs): safe wrappers over

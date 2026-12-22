@@ -33,6 +33,15 @@ fn text_w(ui: &Ui, s: &str, font: egui::FontId) -> f32 {
     ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font, Color32::WHITE).size().x)
 }
 
+/// A text of a sentence cut at its controls ([`crate::i18n::around!`]); nothing where the language
+/// has no word there.
+pub fn words(ui: &mut Ui, text: &str) {
+    let text = text.trim();
+    if !text.is_empty() {
+        ui.label(text);
+    }
+}
+
 /// A large ribbon button: a 32 px icon over a one- or two-line label.
 pub fn big_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> Response {
     big(ui, icon, label, enabled, None)

@@ -69,6 +69,10 @@ pub struct ProxyConfig {
     /// TLS with client certificates (default `X-Client-Cert-S256`; RFC 8705 bound tokens,
     /// [`crate::binding`]).
     pub cert_header: Option<String>,
+    /// The header in which BIcraft's own gateway (the workspace controller) gives a reader's model
+    /// roles, user and custom data ([`crate::scope`]). Set: every reader the proxy names must
+    /// carry it, and it alone says the reader's roles ([`crate::Authenticator::access`]).
+    pub scope_header: Option<String>,
 }
 
 impl ProxyConfig {
@@ -80,6 +84,7 @@ impl ProxyConfig {
             groups_header: Some("X-Forwarded-Groups".into()),
             groups_separator: ",".into(),
             cert_header: Some("X-Client-Cert-S256".into()),
+            scope_header: None,
         }
     }
 
@@ -105,12 +110,13 @@ impl ProxyConfig {
         Ok(())
     }
 
-    /// Every header name the proxy sets (identity and client certificate).
+    /// Every header name the proxy sets (identity, client certificate and scope).
     pub fn header_names(&self) -> Vec<&str> {
         let mut v = vec![self.user_header.as_str()];
         v.extend(self.email_header.as_deref());
         v.extend(self.groups_header.as_deref());
         v.extend(self.cert_header.as_deref());
+        v.extend(self.scope_header.as_deref());
         v
     }
 

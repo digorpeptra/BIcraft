@@ -38,10 +38,15 @@ use bicraft_dax::ast::Expr;
 #[path = "preview_eval_aggs.rs"]
 pub(in crate::preview) mod aggs;
 
+#[path = "preview_eval_cells.rs"]
+pub(in crate::preview) mod cells;
 #[path = "preview_eval_iterx.rs"]
 pub(super) mod iterx;
+#[path = "preview_eval_linear.rs"]
+pub(super) mod linear;
 
 use super::trace;
+use super::tuples::{Held, Tuples};
 use super::{
     Agg, ColId, Combos, Dir, Engine, Env, FCtx, FKind, Fail, Filter, MAX_FILTER_HOPS, MeasureDef, NONE,
     Scope, Tab, TabId, V, agg_function, as_num, currency, internal, overflow,
@@ -82,6 +87,9 @@ fn dense_distinct_limit() -> usize {
 const MAX_CACHE_BYTES: usize = 2 << 30;
 /// Most codes of a column whose filters (sets of codes) become grouping columns.
 const MAX_SET_CARD: usize = 1 << 13;
+/// Different row filters on one small table whose aggregations are scanned one by one: with more,
+/// they share a scan grouped by the table's key ([`Engine::row_codes`]).
+pub(super) const ROW_FILTERS: usize = 16;
 /// Most groups one aggregation folds together.
 const MAX_FOLD: usize = 1 << 14;
 
@@ -101,8 +109,9 @@ const MAX_BY_GROUP_ENTRY: usize = 64 << 20;
 /// Most bytes of the grouped distinct-values bitmaps kept before they are emptied.
 const MAX_BY_GROUP_BYTES: usize = 256 << 20;
 
-/// An iteration's results key: (rows address, aggregation and column, base filters, overrides).
-type EachKey = (usize, usize, Vec<u64>, RelKey);
+/// An iteration's results key: (rows address, the model columns their values are read as,
+/// aggregation and column, base filters, overrides).
+type EachKey = (usize, Vec<ColId>, usize, Vec<u64>, RelKey);
 
 /// A relationship override as a cache key: (relationship, active, direction).
 /// The values `RANKX` ranks among, sorted, and the same without repeats (`DENSE`).
@@ -166,8 +175,22 @@ impl PredSet {
     }
 }
 
-/// The rows of a one-column table of values (kept alive), its column, and the codes of its rows.
-type TupleCodes = (Arc<Vec<Vec<V>>>, ColId, Arc<Vec<u32>>);
+/// The code of each row's value in one column of a table of values.
+enum RowCodes {
+    /// Held as codes ([`Engine::tuple_codes`]).
+    Known(Arc<Vec<u32>>),
+    /// Looked up by key; `None`: a value the column does not have.
+    Found(Vec<Option<u32>>),
+}
+
+impl RowCodes {
+    fn of(&self, row: usize) -> Option<u32> {
+        match self {
+            RowCodes::Known(codes) => codes.get(row).copied(),
+            RowCodes::Found(codes) => codes.get(row).copied().flatten(),
+        }
+    }
+}
 
 /// A column an iterator's body reads, its data, and the lookup table its codes are grouped by
 /// (`None`: its own codes).
@@ -311,6 +334,52 @@ impl Entry {
         }
         Some(g)
     }
+
+    /// The groups of every combination of the codes `sets` allows of each grouping column.
+    fn groups_of(&self, sets: &[Vec<u32>]) -> Vec<usize> {
+        let mut groups: Vec<usize> = Vec::new();
+        let mut combo = vec![0u32; sets.len()];
+        let mut at = vec![0usize; sets.len()];
+        if sets.iter().any(Vec::is_empty) {
+            return groups;
+        }
+        loop {
+            for (i, s) in sets.iter().enumerate() {
+                if let (Some(slot), Some(code)) = (combo.get_mut(i), at.get(i).and_then(|k| s.get(*k))) {
+                    *slot = *code;
+                }
+            }
+            if let Some(g) = self.group(&combo) {
+                groups.push(g);
+            }
+            // next combination (the last key varies fastest)
+            let mut i = sets.len();
+            loop {
+                if i == 0 {
+                    return groups;
+                }
+                i -= 1;
+                let (Some(k), Some(len)) = (at.get_mut(i), sets.get(i).map(Vec::len)) else {
+                    return groups;
+                };
+                *k += 1;
+                if *k < len {
+                    break;
+                }
+                *k = 0;
+            }
+        }
+    }
+}
+
+/// Most keys of [`Store::refused`].
+const MAX_REFUSED: usize = 4096;
+
+/// Whether the groups `keys` select are few enough to fold.
+fn folds(keys: &[AggKey]) -> bool {
+    keys.iter()
+        .try_fold(1usize, |a, (_, set, _, _)| a.checked_mul(set.len().max(1)))
+        .is_some_and(|f| f <= MAX_FOLD)
 }
 
 /// Most bytes `sum_by_id` holds over `groups` groups on `threads` workers: per worker and group a
@@ -485,6 +554,9 @@ struct EntryKey {
     rels: RelKey,
     /// The [`Wanted`] groupings of its grouping columns (their fingerprints, 0: by code).
     wanted: Vec<u64>,
+    /// The terms of a row expression summed as grouped scans (`preview_eval_linear.rs`); empty:
+    /// the aggregation of `col`.
+    terms: Vec<linear::TermKey>,
 }
 
 /// What the storage engine keeps: for one evaluation, and (aggregations, lookup tables, `ALL`
@@ -499,21 +571,19 @@ pub(in crate::preview) struct Store {
     /// Fingerprint of this evaluation's measures, in the keys of results kept by text.
     pub(super) measures: u64,
     entries: HashMap<EntryKey, Arc<Entry>>,
+    /// Sums of terms the grouped scans do not surely give ([`Engine::terms_entry`]).
+    refused: std::collections::HashSet<EntryKey>,
     bytes: usize,
     luts: HashMap<(TabId, ColId, RelKey), Option<Arc<Lut>>>,
     reach: HashMap<(TabId, RelKey), Arc<Vec<bool>>>,
-    /// `ALL(columns)` tables, by columns.
-    all: HashMap<Vec<ColId>, Tab>,
-    /// The codes of the rows of the one-column `ALL` tables of `all`.
-    all_codes: HashMap<ColId, Arc<Vec<u32>>>,
+    /// `ALL(columns)` tables, by columns: the codes of their rows in each column.
+    all: HashMap<Vec<ColId>, Vec<Arc<Vec<u32>>>>,
+    /// The same as table values, for this evaluation only: they hold the columns' data, which a
+    /// memory budget must be able to release between queries.
+    all_tabs: HashMap<Vec<ColId>, Tab>,
     /// [`Engine::each_direct`] results: (rows, body, base filters, overrides) → values; the
     /// rows are kept alive so that their address stays theirs.
     each: HashMap<EachKey, (Tab, Arc<Vec<V>>)>,
-    /// Codes of the rows of one-column tables of values built from codes (`VALUES(c)`, `ALL(c)`,
-    /// a `FILTER` of them), by the address of their rows (kept alive here): what a lookup of each
-    /// value by its key would give, for a column whose values all have their own key. For this
-    /// evaluation only.
-    tuple_codes: HashMap<usize, TupleCodes>,
     /// Tables of `SUMMARIZECOLUMNS` whose items are all aggregations: (text, base filters,
     /// overrides) → table, with their cells counted.
     tables: HashMap<(String, Vec<u64>, RelKey), Tab>,
@@ -540,23 +610,6 @@ pub(in crate::preview) struct Store {
 }
 
 impl Store {
-    /// See [`Engine::note_tuple_codes`].
-    pub(super) fn note_tuple_codes(&mut self, rows: &Arc<Vec<Vec<V>>>, c: ColId, codes: Vec<u32>) {
-        if self.tuple_codes.len() > 4096 {
-            self.tuple_codes.clear();
-        }
-        self.tuple_codes
-            .insert(Arc::as_ptr(rows) as usize, (Arc::clone(rows), c, Arc::new(codes)));
-    }
-
-    /// See [`Engine::tuple_codes`].
-    pub(super) fn tuple_codes_of(&self, rows: &Arc<Vec<Vec<V>>>, c: ColId) -> Option<Arc<Vec<u32>>> {
-        let (_, col, codes) = self.tuple_codes.get(&(Arc::as_ptr(rows) as usize))?;
-        (*col == c).then(|| Arc::clone(codes))
-    }
-}
-
-impl Store {
     fn cap(&self) -> usize {
         if self.cap == 0 {
             MAX_CACHE_BYTES
@@ -567,7 +620,7 @@ impl Store {
 
     /// Bytes it holds, roughly: the cached aggregations and the kept tables' cells.
     pub(in crate::preview) fn approx_bytes(&self) -> usize {
-        let codes: usize = self.all_codes.values().map(|c| c.len()).sum();
+        let codes: usize = self.all.values().flatten().map(|c| c.len()).sum();
         self.bytes
             .saturating_add(self.table_cells.saturating_mul(std::mem::size_of::<V>()))
             .saturating_add(codes.saturating_mul(4))
@@ -584,8 +637,6 @@ impl Store {
     ) -> Store {
         match kept {
             Some(mut s) if s.key == key && !s.private => {
-                s.each.clear();
-                s.tuple_codes.clear();
                 s.fps.clear();
                 s
             }
@@ -595,6 +646,12 @@ impl Store {
                 ..Store::default()
             },
         }
+    }
+
+    /// Drops what this evaluation's table values key: they go with it.
+    pub(super) fn end_evaluation(&mut self) {
+        self.each.clear();
+        self.all_tabs.clear();
     }
 
     /// The reservation follows the bytes kept; what does not fit under the memory limit is dropped
@@ -614,9 +671,10 @@ impl Store {
     pub(in crate::preview) fn drop_caches(&mut self) -> usize {
         let before = self.res.bytes();
         self.entries.clear();
+        self.refused.clear();
         self.bytes = 0;
         self.all.clear();
-        self.all_codes.clear();
+        self.all_tabs.clear();
         self.tables.clear();
         self.table_cells = 0;
         self.values.clear();
@@ -1714,6 +1772,42 @@ impl Engine<'_, '_> {
         let t = self.col_table(c)?;
         let n = self.rows(t)?;
         let d = self.col(c)?;
+        let (mut keys, mut base) = self.split_filters(fc, t, Self::fold_bytes(agg, d.values.len()))?;
+        // a grouping too large for one scan, or too many groups to fold: its largest columns
+        // go back to the base
+        let per_group = Self::group_bytes(agg, d.values.len());
+        loop {
+            let groups = keys
+                .iter()
+                .try_fold(1usize, |a, (_, _, l, _)| a.checked_mul(l.card.max(1)));
+            if groups.is_some_and(|g| {
+                g <= scan::MAX_GROUPS && g.saturating_mul(per_group) <= MAX_ENTRY_BYTES && folds(&keys)
+            }) {
+                break;
+            }
+            if !self.drop_largest(&mut keys, &mut base) {
+                return Ok(None);
+            }
+        }
+        let sets: Vec<Vec<u32>> = keys.iter().map(|(_, s, _, _)| s.clone()).collect();
+        let luts: Vec<(ColId, Arc<Lut>)> = keys.into_iter().map(|(g, _, l, _)| (g, l)).collect();
+        let Some(entry) = self.entry(agg, c, &d, t, n, fc, base, &luts)? else {
+            return Ok(None);
+        };
+        let groups = entry.groups_of(&sets);
+        self.tick(groups.len().max(1))?;
+        self.fold(agg, c, &d, &entry, &groups).map(Some)
+    }
+
+    /// The filters of `fc` that reach `t`, as the grouping columns of a scan shared by the
+    /// contexts that differ only in their codes, and the others (its base). `fold`: the bytes
+    /// folding one group reads ([`Engine::fold_bytes`]).
+    fn split_filters(
+        &mut self,
+        fc: &FCtx,
+        t: TabId,
+        fold: usize,
+    ) -> Result<(Vec<AggKey>, Vec<Filter>), Fail> {
         let reach = self.reach(fc, t)?;
         // the filters that become grouping columns (one code, or a set of codes of a column with
         // few values: time intelligence, slicers), each with its filters; the rest is the base.
@@ -1728,29 +1822,32 @@ impl Engine<'_, '_> {
                 // a filter that does not reach the table changes nothing
                 continue;
             }
-            if let [g] = f.cols.as_slice() {
-                let set: Option<Vec<u32>> = match &f.kind {
-                    FKind::Code(x) => Some(vec![*x]),
-                    FKind::Codes(a) if a.len() <= MAX_SET_CARD => Some(
-                        a.iter()
-                            .enumerate()
-                            .filter(|(_, ok)| **ok)
-                            .filter_map(|(i, _)| u32::try_from(i).ok())
-                            .collect(),
-                    ),
-                    _ => None,
-                };
-                if let Some(set) = set {
-                    match sets.iter_mut().find(|(k, _, _)| k == g) {
-                        Some((_, kept, fs)) => {
-                            // both ascending
-                            kept.retain(|code| set.binary_search(code).is_ok());
-                            fs.push(f.clone());
-                        }
-                        None => sets.push((*g, set, vec![f.clone()])),
-                    }
-                    continue;
+            let set: Option<(ColId, Vec<u32>)> = match (&f.kind, f.cols.as_slice()) {
+                (FKind::Code(x), [g]) => Some((*g, vec![*x])),
+                (FKind::Codes(a), [g]) if a.len() <= MAX_SET_CARD => Some((
+                    *g,
+                    a.iter()
+                        .enumerate()
+                        .filter(|(_, ok)| **ok)
+                        .filter_map(|(i, _)| u32::try_from(i).ok())
+                        .collect(),
+                )),
+                // (folding a value per row of the small table must cost less than a scan)
+                (FKind::Rows(m), _) if f.table != t && fold.saturating_mul(m.len()) <= self.rows(t)? => {
+                    self.row_codes(f, m)?
                 }
+                _ => None,
+            };
+            if let Some((g, set)) = set {
+                match sets.iter_mut().find(|(k, _, _)| *k == g) {
+                    Some((_, kept, fs)) => {
+                        // both ascending
+                        kept.retain(|code| set.binary_search(code).is_ok());
+                        fs.push(f.clone());
+                    }
+                    None => sets.push((g, set, vec![f.clone()])),
+                }
+                continue;
             }
             base.push(f.clone());
         }
@@ -1764,76 +1861,79 @@ impl Engine<'_, '_> {
                 None => base.extend(fs),
             }
         }
-        // a grouping too large for one scan, or too many groups to fold: its largest columns
-        // go back to the base
-        let per_group = Self::group_bytes(agg, d.values.len());
-        loop {
-            let groups = keys
-                .iter()
-                .try_fold(1usize, |a, (_, _, l, _)| a.checked_mul(l.card.max(1)));
-            let folds = keys
-                .iter()
-                .try_fold(1usize, |a, (_, set, _, _)| a.checked_mul(set.len().max(1)));
-            match (groups, folds) {
-                (Some(g), Some(f))
-                    if g <= scan::MAX_GROUPS
-                        && g.saturating_mul(per_group) <= MAX_ENTRY_BYTES
-                        && f <= MAX_FOLD =>
-                {
-                    break;
-                }
-                _ => {}
-            }
-            let Some(i) = keys
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, (k, set, l, _))| (set.len() > 1, self.slow.contains(k), l.card))
-                .map(|(i, _)| i)
-            else {
-                return Ok(None);
-            };
-            let (_, _, _, fs) = keys.remove(i);
-            base.extend(fs);
-        }
-        let sets: Vec<Vec<u32>> = keys.iter().map(|(_, s, _, _)| s.clone()).collect();
-        let luts: Vec<(ColId, Arc<Lut>)> = keys.into_iter().map(|(g, _, l, _)| (g, l)).collect();
-        let Some(entry) = self.entry(agg, c, &d, t, n, fc, base, &luts)? else {
+        Ok((keys, base))
+    }
+
+    /// The filter `f` on the rows `m` of a small table (`FILTER(ALL('Date'), …)`, a running total)
+    /// as a set of codes, ascending, of the table's key: a column a relationship finds its rows by
+    /// that holds one value per row, none blank, so each row is one code and the virtual blank row,
+    /// the last of `m`, code 0. `None`: no such key, or few different filters met on the table so
+    /// far ([`ROW_FILTERS`]): one filter in every cell keeps a scan without the key's groups.
+    fn row_codes(&mut self, f: &Filter, m: &Arc<Vec<bool>>) -> Result<Option<(ColId, Vec<u32>)>, Fail> {
+        let n = m.len().saturating_sub(1);
+        if n == 0 || n > MAX_SET_CARD {
             return Ok(None);
-        };
-        // every combination of the allowed codes
-        let mut groups: Vec<usize> = Vec::new();
-        let mut combo = vec![0u32; sets.len()];
-        let mut at = vec![0usize; sets.len()];
-        if sets.iter().all(|s| !s.is_empty()) {
-            'combos: loop {
-                for (i, s) in sets.iter().enumerate() {
-                    if let (Some(slot), Some(code)) = (combo.get_mut(i), at.get(i).and_then(|k| s.get(*k))) {
-                        *slot = *code;
-                    }
+        }
+        let fp = self.filter_fp(f)?;
+        let met = self.row_filters.entry(f.table).or_default();
+        if met.len() < ROW_FILTERS && !met.contains(&fp) {
+            met.push(fp);
+        }
+        if met.contains(&fp) {
+            return Ok(None);
+        }
+        let keys: Vec<ColId> = self
+            .rels
+            .iter()
+            .filter_map(|r| {
+                if r.to_t == f.table && r.to_one {
+                    Some(r.to)
+                } else if r.from_t == f.table && r.from_one {
+                    Some(r.from)
+                } else {
+                    None
                 }
-                if let Some(g) = entry.group(&combo) {
-                    groups.push(g);
+            })
+            .collect();
+        for k in keys {
+            let d = self.col(k)?;
+            if d.codes.len() != n {
+                continue;
+            }
+            let mut set: Vec<u32> = Vec::new();
+            if m.last() == Some(&true) {
+                set.push(0);
+            }
+            // (codes are numbered in the order the rows first hold them: they ascend when each row
+            // holds a value of its own, none blank)
+            let mut last = 0u32;
+            let one_each = d.codes.iter().zip(m.iter()).all(|(code, kept)| {
+                if *kept {
+                    set.push(*code);
                 }
-                // next combination (the last key varies fastest)
-                let mut i = sets.len();
-                loop {
-                    if i == 0 {
-                        break 'combos;
-                    }
-                    i -= 1;
-                    let (Some(k), Some(len)) = (at.get_mut(i), sets.get(i).map(Vec::len)) else {
-                        break 'combos;
-                    };
-                    *k += 1;
-                    if *k < len {
-                        break;
-                    }
-                    *k = 0;
-                }
+                *code > std::mem::replace(&mut last, *code)
+            });
+            if one_each {
+                return Ok(Some((k, set)));
             }
         }
-        self.tick(groups.len().max(1))?;
-        self.fold(agg, c, &d, &entry, &groups).map(Some)
+        Ok(None)
+    }
+
+    /// Moves the largest grouping column of `keys` (one filtered to several codes first) back to
+    /// the base; `false`: there is none.
+    fn drop_largest(&self, keys: &mut Vec<AggKey>, base: &mut Vec<Filter>) -> bool {
+        let Some(i) = keys
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, (k, set, l, _))| (set.len() > 1, self.slow.contains(k), l.card))
+            .map(|(i, _)| i)
+        else {
+            return false;
+        };
+        let (_, _, _, fs) = keys.remove(i);
+        base.extend(fs);
+        true
     }
 
     /// The grouping by `g` through `l` of an aggregation filtered to `set` (codes of `g`): by the
@@ -1887,7 +1987,7 @@ impl Engine<'_, '_> {
                 _ => blank_or(sum(&b.nonblank)),
             },
             Acc::Sparse(s) => {
-                let (n, blank) = s.count_union(groups);
+                let (n, blank) = s.count_union(groups, self.mem.room());
                 match agg {
                     Agg::DistinctNoBlank => blank_or(n.saturating_sub(u64::from(blank))),
                     _ => blank_or(n),
@@ -2023,7 +2123,23 @@ impl Engine<'_, '_> {
             base: fps,
             rels: rel_key(fc),
             wanted: self.wanted_fps(keys),
+            terms: Vec::new(),
         };
+        let base_fc = FCtx {
+            filters: base,
+            rels: fc.rels.clone(),
+            applied: fc.applied,
+            memo: Default::default(),
+        };
+        self.cached_entry(key, |eng| eng.compute(agg, c, d, t, n, &base_fc, keys))
+    }
+
+    /// The entry of `key`: kept, folded from a finer one, or computed by `make` and kept.
+    fn cached_entry(
+        &mut self,
+        key: EntryKey,
+        make: impl FnOnce(&mut Self) -> Result<Option<Entry>, Fail>,
+    ) -> Result<Option<Arc<Entry>>, Fail> {
         if let Some(e) = self.store_mut()?.entries.get(&key) {
             let e = Arc::clone(e);
             self.trace_cache(trace::Cache::Hit);
@@ -2041,14 +2157,15 @@ impl Engine<'_, '_> {
             store.entries.insert(key, Arc::clone(&e));
             return Ok(Some(e));
         }
-        let base_fc = FCtx {
-            filters: base,
-            rels: fc.rels.clone(),
-            applied: fc.applied,
-            memo: Default::default(),
-        };
         self.trace_cache(trace::Cache::Miss);
-        let Some(e) = self.compute(agg, c, d, t, n, &base_fc, keys)? else {
+        let Some(e) = make(self)? else {
+            if !key.terms.is_empty() {
+                let refused = &mut self.store_mut()?.refused;
+                if refused.len() >= MAX_REFUSED {
+                    refused.clear();
+                }
+                refused.insert(key);
+            }
             return Ok(None);
         };
         let e = Arc::new(e);
@@ -2076,6 +2193,7 @@ impl Engine<'_, '_> {
             .filter(|(k, _)| {
                 k.agg == key.agg
                     && k.col == key.col
+                    && k.terms == key.terms
                     && k.base == key.base
                     && k.rels == key.rels
                     && k.groups.len() > key.groups.len()
@@ -2221,6 +2339,16 @@ impl Engine<'_, '_> {
         }
     }
 
+    /// Bytes read to fold one group of `agg` over a column of `card` codes, beyond a few numbers:
+    /// its bitmap of values, or its count of each.
+    fn fold_bytes(agg: Agg, card: usize) -> usize {
+        match agg {
+            Agg::Distinct | Agg::DistinctNoBlank => card.div_ceil(8),
+            Agg::Median | Agg::StdDev | Agg::Var | Agg::StdDevP | Agg::VarP => card.saturating_mul(8),
+            _ => 0,
+        }
+    }
+
     /// `e` as one aggregation that only its filter context decides: `AGG(T[c])`,
     /// `COUNTROWS(T)`, or a measure whose expression is one of those (the model has no
     /// calculation group, which could change a measure's expression).
@@ -2266,9 +2394,6 @@ impl Engine<'_, '_> {
                 variation: None,
                 ..
             } => {
-                if self.refs.contains_key(&(e as *const Expr as usize)) {
-                    return None;
-                }
                 let def = self.measure_def(table.as_deref(), name)?;
                 let body = def.expr.as_ref()?;
                 self.direct_agg(body, &Env::new(), depth.saturating_add(1))
@@ -2385,6 +2510,7 @@ impl Engine<'_, '_> {
                 base: fps.clone(),
                 rels: rel_key(fc),
                 wanted: vec![0; keys.len()],
+                terms: Vec::new(),
             };
             if self.store_mut()?.entries.contains_key(&key) {
                 continue;
@@ -2519,6 +2645,7 @@ impl Engine<'_, '_> {
                 base: fps.clone(),
                 rels: rel_key(fc),
                 wanted: vec![0; keys.len()],
+                terms: Vec::new(),
             };
             let bytes = entry_bytes(&e);
             self.keep_charge(&|| "a grouped scan's result".into(), bytes)?;
@@ -2744,27 +2871,32 @@ impl Engine<'_, '_> {
         }
     }
 
-    /// The measure `body` for each row of `t` (context transition), when it is one aggregation
-    /// ([`Engine::direct_agg`]) and `t` a table of values whose columns all come from the model:
-    /// the rows' filters replace those of `s` on the same columns, then one grouped scan.
+    /// `body` for each row of `t`: a column added to `t`, or a measure (context transition) that
+    /// is one aggregation ([`Engine::direct_agg`]) or made of one ([`Engine::each_composed`])
+    /// over a table of values of model columns: the rows' filters replace those of `s` on the
+    /// same columns, then one grouped scan.
     pub(super) fn each_direct(&mut self, t: &Tab, body: &Expr, s: &Scope) -> Result<Option<Vec<V>>, Fail> {
+        if self.store.is_none() {
+            return Ok(None);
+        }
+        if let Some(v) = self.added_values(t, body) {
+            self.tick(v.len())?;
+            return Ok(Some(v.as_ref().clone()));
+        }
         let Some(cols) = self.direct_rows(t, s)? else {
             return Ok(None);
         };
-        let Expr::Column { table, name, .. } = body else {
-            return Ok(None);
-        };
-        if self.measure_def(table.as_deref(), name).is_none() {
-            return Ok(None);
+        if let Expr::Column { table, name, .. } = body
+            && self.measure_def(table.as_deref(), name).is_some()
+            && let Some((agg, c)) = self.direct_agg(body, s.env, 0)
+        {
+            return self.each_agg(t, &cols, agg, c, s);
         }
-        let Some((agg, c)) = self.direct_agg(body, s.env, 0) else {
-            return Ok(None);
-        };
-        self.each_agg(t, &cols, agg, c, s)
+        self.each_composed(t, &cols, body, s, 0)
     }
 
-    /// [`Engine::each_direct`] for the items of `ADDCOLUMNS`: rows of values, `None` unless every
-    /// item is a direct measure.
+    /// [`Engine::each_direct`] for the items of `ADDCOLUMNS`: the values of each item, `None`
+    /// unless every one has them.
     pub(super) fn each_direct_items(
         &mut self,
         t: &Tab,
@@ -2781,18 +2913,12 @@ impl Engine<'_, '_> {
                 None => return Ok(None),
             }
         }
-        let mut rows: Vec<Vec<V>> = (0..t.len()).map(|_| Vec::with_capacity(items.len())).collect();
-        for col in cols_out {
-            for (r, v) in rows.iter_mut().zip(col) {
-                r.push(v);
-            }
-        }
-        Ok(Some(rows))
+        Ok(Some(cols_out))
     }
 
     /// The lineage columns of a table of values iterated with context transition from `s`, when
-    /// the storage engine can take it: no outer row context, no calculation group, every column
-    /// from a distinct model column.
+    /// the storage engine can take it: no outer row context, no calculation group, each from a
+    /// distinct model column (the columns an iterator added filter nothing).
     fn direct_rows(&mut self, t: &Tab, s: &Scope) -> Result<Option<Vec<ColId>>, Fail> {
         if self.store.is_none() || !self.groups.is_empty() || !s.rc.is_empty() {
             return Ok(None);
@@ -2804,10 +2930,11 @@ impl Engine<'_, '_> {
         for c in cols.iter() {
             match c.lin {
                 Some(l) if !lin.contains(&l) => lin.push(l),
-                _ => return Ok(None),
+                Some(_) => return Ok(None),
+                None => {}
             }
         }
-        Ok(Some(lin))
+        Ok((!lin.is_empty()).then_some(lin))
     }
 
     /// For the context transition over the values of `k`, a column with one row per value (a
@@ -2821,7 +2948,7 @@ impl Engine<'_, '_> {
         if !fc.filters.iter().any(|f| f.table == dt) {
             return Ok(());
         }
-        let Some(codes) = self.tuple_codes(t, k) else {
+        let Some(codes) = self.tuple_codes(t, k)? else {
             return Ok(());
         };
         if codes.contains(&0) {
@@ -2854,7 +2981,7 @@ impl Engine<'_, '_> {
         Ok(())
     }
 
-    fn each_agg(
+    pub(super) fn each_agg(
         &mut self,
         t: &Tab,
         cols: &[ColId],
@@ -2862,7 +2989,7 @@ impl Engine<'_, '_> {
         c: ColId,
         s: &Scope,
     ) -> Result<Option<Vec<V>>, Fail> {
-        let Tab::Tuples { rows, .. } = t else {
+        let Tab::Tuples { cols: held, rows, .. } = t else {
             return Ok(None);
         };
         // the context of every row: the filters of `s` without those on the iterated columns
@@ -2873,45 +3000,30 @@ impl Engine<'_, '_> {
         if let [k] = cols {
             self.drop_implied_filters(t, *k, &mut fc)?;
         }
-        let mut fps = Vec::with_capacity(fc.filters.len());
-        for f in &fc.filters.clone() {
-            fps.push(self.filter_fp(f)?);
-        }
-        fps.sort_unstable();
-        let memo = (
-            Arc::as_ptr(rows) as usize,
-            (agg as usize) << 32 ^ c,
-            fps,
-            rel_key(&fc),
-        );
+        let (fps, rels) = self.context_fps(&fc)?;
+        let memo = (rows.address(), cols.to_vec(), (agg as usize) << 32 ^ c, fps, rels);
         if let Some((_, v)) = self.store_mut()?.each.get(&memo) {
             let v = Arc::clone(v);
             self.tick(v.len())?;
             return Ok(Some(v.as_ref().clone()));
         }
-        let mut codes: Vec<Vec<Option<u32>>> = Vec::with_capacity(rows.len());
-        // a table of one column's values built from its codes: the codes the lookups give
-        let known = match cols {
-            [c1] => self.tuple_codes(t, *c1),
-            _ => None,
-        };
-        if let Some(known) = known {
-            codes.extend(known.iter().map(|x| vec![Some(*x)]));
-        } else {
-            for r in rows.iter() {
-                let mut k = Vec::with_capacity(cols.len());
-                for (col, v) in cols.iter().zip(r) {
-                    k.push(self.code_of(*col, v)?);
+        let mut codes: Vec<RowCodes> = Vec::with_capacity(cols.len());
+        for col in cols {
+            codes.push(match self.tuple_codes(t, *col)? {
+                Some(known) => RowCodes::Known(known),
+                None => {
+                    let at = held.iter().position(|x| x.lin == Some(*col)).unwrap_or(0);
+                    let mut found = Vec::with_capacity(rows.len());
+                    for r in rows.iter() {
+                        found.push(self.code_of(*col, r.get(at).unwrap_or(&V::Blank))?);
+                    }
+                    RowCodes::Found(found)
                 }
-                codes.push(k);
-            }
+            });
         }
         let out = self.vector_rows(agg, c, &fc, cols, rows.len(), |i, pos, out| {
-            let Some(k) = codes.get(i) else {
-                return false;
-            };
             for (o, p) in out.iter_mut().zip(pos) {
-                match k.get(*p).copied().flatten() {
+                match codes.get(*p).and_then(|k| k.of(i)) {
                     Some(x) => *o = x,
                     None => return false,
                 }
@@ -2926,6 +3038,17 @@ impl Engine<'_, '_> {
             store.each.insert(memo, (t.clone(), Arc::new(v.clone())));
         }
         Ok(out)
+    }
+
+    /// What tells a filter context from another in the caches: its filters' fingerprints, in
+    /// order, and its relationship overrides.
+    pub(super) fn context_fps(&mut self, fc: &FCtx) -> Result<(Vec<u64>, RelKey), Fail> {
+        let mut fps = Vec::with_capacity(fc.filters.len());
+        for f in &fc.filters {
+            fps.push(self.filter_fp(f)?);
+        }
+        fps.sort_unstable();
+        Ok((fps, rel_key(fc)))
     }
 
     /// `ALL(cols)` (columns of one table) by one parallel scan, kept for the evaluation (the same
@@ -2957,18 +3080,14 @@ impl Engine<'_, '_> {
                 return Ok(None);
             }
         }
-        if let Some(t) = self.store_mut()?.all.get(cols) {
+        if let Some(t) = self.store_mut()?.all_tabs.get(cols) {
             let t = t.clone();
             self.trace_cache(trace::Cache::Hit);
-            // its codes, for this evaluation's lookups of its values
-            if let [c] = cols
-                && let Some(codes) = self.store_mut()?.all_codes.get(c).cloned()
-                && let Tab::Tuples { rows, .. } = &t
-            {
-                self.store_mut()?
-                    .note_tuple_codes(rows, *c, codes.as_ref().clone());
-            }
             return Ok(Some(t));
+        }
+        if let Some(codes) = self.store_mut()?.all.get(cols).cloned() {
+            self.trace_cache(trace::Cache::Hit);
+            return self.all_tab(cols, codes).map(Some);
         }
         let Some(first) = cols.first().copied() else {
             return Ok(None);
@@ -2983,30 +3102,31 @@ impl Engine<'_, '_> {
         let Some(keys) = self.combos_storage(&FCtx::default(), t, cols)? else {
             return Ok(None);
         };
-        let datas = cols.iter().map(|c| self.col(*c)).collect::<Result<Vec<_>, _>>()?;
-        let rows: Vec<Vec<V>> = keys
-            .iter()
-            .map(|k: &[u32]| {
-                datas
-                    .iter()
-                    .zip(k)
-                    .map(|(d, code)| d.values.get(*code as usize).map_or(V::Blank, V::of_cell))
-                    .collect()
-            })
+        let code = |i: usize| move |k: &[u32]| k.get(i).copied().unwrap_or(0);
+        let codes: Vec<Arc<Vec<u32>>> = (0..cols.len())
+            .map(|i| Arc::new(keys.iter().map(code(i)).collect()))
             .collect();
-        let tab = Tab::tuples(cols.iter().map(|c| super::TCol::of(*c)).collect(), rows);
-        self.store_mut()?.all.insert(cols.to_vec(), tab.clone());
-        if let [c] = cols
-            && self.own_keys(*c)?
-        {
-            let codes: Vec<u32> = keys
-                .iter()
-                .map(|k: &[u32]| k.first().copied().unwrap_or(0))
-                .collect();
-            self.store_mut()?.all_codes.insert(*c, Arc::new(codes.clone()));
-            self.note_tuple_codes(&tab, *c, codes)?;
+        self.store_mut()?.all.insert(cols.to_vec(), codes.clone());
+        self.all_tab(cols, codes).map(Some)
+    }
+
+    /// The table of `ALL(cols)` whose rows are `codes`, the same one for the whole evaluation.
+    fn all_tab(&mut self, cols: &[ColId], codes: Vec<Arc<Vec<u32>>>) -> Result<Tab, Fail> {
+        let mut held = Vec::with_capacity(cols.len());
+        for (c, codes) in cols.iter().zip(codes) {
+            held.push(Held::Codes {
+                col: *c,
+                data: self.col(*c)?,
+                codes,
+            });
         }
-        Ok(Some(tab))
+        let tab = Tab::Tuples {
+            cols: Arc::new(cols.iter().map(|c| super::TCol::of(*c)).collect()),
+            rows: Tuples::of_cols(held),
+            levels: None,
+        };
+        self.store_mut()?.all_tabs.insert(cols.to_vec(), tab.clone());
+        Ok(tab)
     }
 
     /// The columns of `t` an expression reads in a row context of `t` (for `RELATED`, the column
@@ -3025,6 +3145,10 @@ impl Engine<'_, '_> {
         if depth > 64 {
             return Ok(false);
         }
+        // a part of the running `FILTER` condition that reads no row
+        if self.is_part(e, fc, env) {
+            return Ok(true);
+        }
         let d = depth.saturating_add(1);
         Ok(match e {
             Expr::Number { .. } | Expr::Str { .. } | Expr::Bool { .. } => true,
@@ -3041,9 +3165,7 @@ impl Engine<'_, '_> {
                 variation: None,
                 ..
             } => {
-                if !self.refs.contains_key(&(e as *const Expr as usize))
-                    && self.measure_def(table.as_deref(), name).is_some()
-                {
+                if self.measure_def(table.as_deref(), name).is_some() {
                     return Ok(false);
                 }
                 let c = match table {
@@ -3114,32 +3236,7 @@ impl Engine<'_, '_> {
                     }
                     return Ok(true);
                 }
-                let pure = matches!(
-                    up.as_str(),
-                    "IF" | "DIVIDE"
-                        | "ABS"
-                        | "ROUND"
-                        | "INT"
-                        | "SIGN"
-                        | "AND"
-                        | "OR"
-                        | "NOT"
-                        | "ISBLANK"
-                        | "COALESCE"
-                        | "BLANK"
-                        | "TRUE"
-                        | "FALSE"
-                        | "SWITCH"
-                        | "YEAR"
-                        | "MONTH"
-                        | "DAY"
-                        | "QUARTER"
-                        | "DATE"
-                        | "CURRENCY"
-                ) || (up == "MIN" || up == "MAX") && args.len() == 2
-                    || super::math::handles(&up)
-                    || super::text::handles(&up);
-                if !pure {
+                if !pure_function(&up, args.len()) {
                     return Ok(false);
                 }
                 for a in args.iter().flatten() {
@@ -3545,12 +3642,9 @@ impl Engine<'_, '_> {
         let (Some(Some(src)), Some(Some(body))) = (args.first(), args.get(1)) else {
             return Ok(None);
         };
-        let Expr::Call { name, args: all, .. } = src else {
+        let Some(cols) = self.all_columns(src) else {
             return Ok(None);
         };
-        if !name.eq_ignore_ascii_case("ALL") || all.is_empty() {
-            return Ok(None);
-        }
         // a body that transitions the row context into filters (a measure, CALCULATE): without
         // it the filters on the ranked columns would still apply to each row
         let transitions = match body {
@@ -3568,20 +3662,6 @@ impl Engine<'_, '_> {
         };
         if !transitions {
             return Ok(None);
-        }
-        let mut cols: Vec<ColId> = Vec::new();
-        for a in all {
-            match a {
-                Some(c @ Expr::Column { .. }) => match self.col_arg(c, &[], "ALL") {
-                    Ok(c) => cols.push(c),
-                    Err(_) => return Ok(None),
-                },
-                Some(Expr::Name { name, .. }) if all.len() == 1 => match self.table_id(name) {
-                    Some(t) => cols.extend(self.tabs.get(t).map(|i| i.cols.clone()).unwrap_or_default()),
-                    None => return Ok(None),
-                },
-                _ => return Ok(None),
-            }
         }
         let m = self.cache_tag()?;
         let mut fps = Vec::with_capacity(s.fc.filters.len());
@@ -3699,6 +3779,13 @@ impl Engine<'_, '_> {
             && (!self.row_deps(s.fc, p, t, s.env, &mut pred_deps, 0)? || pred_deps.len() > 1)
         {
             return Ok(None);
+        }
+        // a sum of exact products: its terms' grouped scans, shared with the other cells
+        if pred.is_none() || pred_deps.len() == 1 {
+            let pred = pred.zip(pred_deps.first().copied());
+            if let Some(v) = self.terms_total(f, body, pred, t, s)? {
+                return Ok(Some(v));
+            }
         }
         let n = self.rows(t)?;
         let mut p = self.pred(s.fc, t)?.unwrap_or_else(|| PredSet::all(n));
@@ -3907,7 +3994,7 @@ impl Engine<'_, '_> {
     }
 
     /// A column of `t` named by `e` (not a measure), or `None`.
-    fn own_column(&mut self, e: &Expr, t: TabId) -> Option<ColId> {
+    pub(super) fn own_column(&mut self, e: &Expr, t: TabId) -> Option<ColId> {
         let Expr::Column {
             table,
             name,
@@ -4201,7 +4288,7 @@ impl Engine<'_, '_> {
                     let better = match &best {
                         None => true,
                         Some(b) => {
-                            let o = super::order_vals(&v, b)?;
+                            let o = super::order_vals(self.lang, &v, b)?;
                             if f == "MINX" {
                                 o == std::cmp::Ordering::Less
                             } else {
@@ -4250,7 +4337,8 @@ impl Engine<'_, '_> {
     }
 
     /// `FILTER` over the rows of a model table whose predicate reads only some of its columns:
-    /// the predicate once per combination of their codes. `None`: the reference path.
+    /// comparisons through the columns' order ([`Engine::filter_by_order`]), or the predicate
+    /// once per combination of their codes. `None`: the reference path.
     pub(super) fn filter_by_codes(&mut self, t: &Tab, pred: &Expr, s: &Scope) -> Result<Option<Tab>, Fail> {
         let Tab::Rows {
             table,
@@ -4266,6 +4354,9 @@ impl Engine<'_, '_> {
         let mut deps = Vec::new();
         if !self.row_deps(s.fc, pred, *table, s.env, &mut deps, 0)? {
             return Ok(None);
+        }
+        if let Some(kept) = self.filter_by_order(*table, rows, pred, s)? {
+            return Ok(Some(Tab::rows_of(*table, kept)));
         }
         let n = self.rows(*table)?;
         let datas = deps.iter().map(|c| self.col(*c)).collect::<Result<Vec<_>, _>>()?;
@@ -4451,16 +4542,8 @@ impl Engine<'_, '_> {
                     Some(match agg {
                         Agg::Min | Agg::Max => {
                             // the first (last) value in sort order that some row holds
-                            let ranks = self.rank_table(d);
-                            let held = |code: &&u32| {
-                                **code != 0 && d.values.get(**code as usize).is_some_and(present)
-                            };
-                            let code = if agg == Agg::Min {
-                                ranks.1.iter().find(held)
-                            } else {
-                                ranks.1.iter().rev().find(held)
-                            };
-                            code.and_then(|k| d.values.get(*k as usize))
+                            self.end_code(d, agg == Agg::Max)
+                                .and_then(|k| d.values.get(k as usize))
                                 .map_or(V::Blank, V::of_cell)
                         }
                         _ => {
@@ -4953,4 +5036,33 @@ fn entry_bytes(e: &Entry) -> usize {
         Acc::Hist(h) => h.counts.len() * 8,
         Acc::Value(_) => 0,
     }
+}
+
+/// Whether function `up` with `n` arguments is a pure function of their values.
+pub(super) fn pure_function(up: &str, n: usize) -> bool {
+    matches!(
+        up,
+        "IF" | "DIVIDE"
+            | "ABS"
+            | "ROUND"
+            | "INT"
+            | "SIGN"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "ISBLANK"
+            | "COALESCE"
+            | "BLANK"
+            | "TRUE"
+            | "FALSE"
+            | "SWITCH"
+            | "YEAR"
+            | "MONTH"
+            | "DAY"
+            | "QUARTER"
+            | "DATE"
+            | "CURRENCY"
+    ) || (up == "MIN" || up == "MAX") && n == 2
+        || super::math::handles(up)
+        || super::text::handles(up)
 }

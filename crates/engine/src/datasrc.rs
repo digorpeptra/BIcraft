@@ -212,6 +212,9 @@ pub(crate) fn source_options(
         // once the user confirmed it
         privacy: crate::source_settings::privacy_of(model, privacy, table),
         trace: None,
+        reuse: None,
+        cancel: None,
+        by_rows: false,
     }
 }
 
@@ -234,14 +237,18 @@ pub(crate) fn stored_values(model: &SemanticModel, imported: bool, values: &[Cel
     if !values.iter().any(|v| matches!(v, CellValue::Text(_))) {
         return values.to_vec();
     }
-    let culture = model.culture.as_deref().unwrap_or("en-US");
-    TextStorage::for_culture(culture, imported).canonicalize(values)
+    text_storage(model, imported).canonicalize(values)
+}
+
+/// How a column of `model` stores its texts; `imported`: they come from an import partition.
+pub(crate) fn text_storage(model: &SemanticModel, imported: bool) -> TextStorage {
+    TextStorage::for_culture(model.culture.as_deref().unwrap_or("en-US"), imported)
 }
 
 /// How relationship ends of `model` match text keys: the stored-text identity of its culture,
 /// applied to stored values (so without import trimming, already done).
 pub(crate) fn relationship_keys(model: &SemanticModel) -> TextStorage {
-    TextStorage::for_culture(model.culture.as_deref().unwrap_or("en-US"), false)
+    text_storage(model, false)
 }
 
 /// How values a view names (a selected point, a slicer's items) match the ones it shows: as the

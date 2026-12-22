@@ -10,6 +10,7 @@
 
 use std::time::Instant;
 
+use bicraft_locale::collation::TextOrder;
 use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
@@ -124,13 +125,13 @@ fn full(cols: &[(&str, Vec<CellValue>)], sort: Option<(&str, bool)>, filter: &Va
                 .iter()
                 .position(|n| n.eq_ignore_ascii_case(&c.column))
                 .unwrap();
-            matches(&r[i], c)
+            matches(TextOrder::default(), &r[i], c)
         })
     });
     if let Some((col, desc)) = sort {
         let i = names.iter().position(|n| *n == col).unwrap();
         rows.sort_by(|a, b| {
-            let o = compare(&a[i], &b[i]);
+            let o = compare(TextOrder::default(), &a[i], &b[i]);
             if desc { o.reverse() } else { o }
         });
     }
@@ -396,7 +397,7 @@ fn naive_page(
         .map(|i| (i, cols.iter().map(|c| super::super::cell_json(&c.1[i])).collect()))
         .collect();
     if let Some(k) = sort {
-        rows.sort_by(|a, b| compare(&cols[k].1[a.0], &cols[k].1[b.0]));
+        rows.sort_by(|a, b| compare(TextOrder::default(), &cols[k].1[a.0], &cols[k].1[b.0]));
     }
     rows.into_iter().skip(offset).take(limit).map(|r| r.1).collect()
 }
@@ -457,4 +458,36 @@ fn table_rows_bench() {
         x(warm, plain_sorted),
         x(filtered, plain_sorted)
     );
+}
+
+#[test]
+fn a_columns_ranks_are_its_values_order_with_ties() {
+    for culture in [None, Some("fr-FR"), Some("tr-TR")] {
+        ranks_are_the_order_of(TextOrder::for_culture(culture));
+    }
+}
+
+fn ranks_are_the_order_of(lang: TextOrder) {
+    // texts equal but for case, numbers and blanks, more values than one sorted block
+    let values: Vec<CellValue> = (0..1_500u64)
+        .map(|k| match splitmix(k) % 10 {
+            0 => CellValue::Null,
+            1 => CellValue::Int((splitmix(k) >> 8) as i64 % 50),
+            2 => CellValue::Decimal((splitmix(k) >> 8) as i64 % 50 * 10_000),
+            n if n % 2 == 0 => CellValue::Text(format!("Élan {}", splitmix(k) % 300)),
+            _ => CellValue::Text(format!("élan {}", splitmix(k) % 300)),
+        })
+        .collect();
+    let c = ColData::from_stored(values).unwrap();
+    let (got, card) = super::ranks(lang, &c);
+    let mut sorted: Vec<&CellValue> = c.values.iter().collect();
+    sorted.sort_by(|a, b| compare(lang, a, b));
+    sorted.dedup_by(|a, b| compare(lang, a, b).is_eq());
+    assert_eq!(card, sorted.len());
+    for (v, rank) in c.values.iter().zip(got) {
+        assert!(
+            compare(lang, sorted[rank as usize], v).is_eq(),
+            "{v:?}: rank {rank}"
+        );
+    }
 }

@@ -41,6 +41,8 @@ other.
 | `metadata_rows` | metadata | `build_model` then `apply_model_at` on the fixture rows edited by a byte script (6-byte ops: set int/text/real/blob/null, remove or duplicate a row) | script |
 | `tmsl_read` | tmsl | `read`; a model that reads must `write` and read back | JSON (lossy UTF-8) |
 | `tmdl_read` | tmdl | `parse` per file, `read_documents`; a model that reads must `write_documents` and read back | documents |
+| `tmdl_merge` | tmdl | `merge` (the three-way merge by object, `file.merge`); a merge of three readable versions without conflicts must parse | frames `[base, ours, theirs]` (lossy UTF-8) |
+| `json_merge` | diff | `merge::merge_json` (`file.merge` of `model.bim` and PBIR files); a merge of three valid JSON versions must be JSON | frames `[base, ours, theirs]` (lossy UTF-8) |
 | `pbir_read` | pbir | `validate_documents`, `read_documents`, `check_names`; a report that reads must write and read back | documents |
 | `layout_read` | layout | `read_layout`, `read_layout_with_summary` | JSON (lossy UTF-8) |
 | `dax_expression` | dax | `parse_expression`, `validate` (no model), `validate_as` against a model, kind chosen by input length | text (lossy UTF-8) |
@@ -74,7 +76,7 @@ other.
 | `amazons3_answers` | amazons3 | `read_buckets`, `read_objects`, `read_error`: S3's XML answers (no DTD, a node cap): a ListBuckets page (`Name`, `CreationDate`, `BucketRegion`, `ContinuationToken`), a ListObjectsV2 page (`Contents` with `Key`, `LastModified`, `Size`, `StorageClass`; `CommonPrefixes`; `IsTruncated` with or without `NextContinuationToken`), the item cap, an `Error` body (`Code`, `Message`, `Region`, `Endpoint`) |
 | `athena_answers` | athena | `read_catalogs`, `read_databases`, `read_tables`, `read_status`, `read_started`, `read_results`, `types::value`, `read_error`: Athena's JSON answers (serde_json's nesting limit, an item cap of 1 000): a page of ListDataCatalogs, ListDatabases or ListTableMetadata (columns and partition keys, `NextToken`), a GetQueryExecution status (`State`, `StateChangeReason`, `AthenaError`), a GetQueryResults page (`ColumnInfo`, rows of optional `VarCharValue`s, each read as every mapped column type), a JSON 1.1 error body (`__type`, `message`) | an HTTP answer body |
 | `deltasharing_answers` | deltasharing | `read_answer`, `read_list`, `read_error`, `read_profile`, `read_schema`: the newline-delimited JSON of a table query (a `protocol` line, a `metaData` line with its Delta schema and partition columns, `file` lines with pre-signed URLs and partition values; Delta-format, change-data-feed and asynchronous lines refused), a listing page (`items`, `nextPageToken`), an error body (`errorCode`, `message`), a profile file, a Delta schema |
-| `ocsp_answer` | http | `check_answer`: the OCSP answer a responder sent about a client certificate, checked as the server checks it (response status, basic response, responder id, nonce, the delegated responder's certificate, every single response with its CertID, status and dates, the signature with ring) against the client certificate and its issuer's certificate, both parsed from the input too | three frames: the DER answer, the client certificate, the issuer's certificate |
+| `ocsp_answer` | http | `check_answer`: the OCSP answer a responder sent about a client certificate, checked as the server checks it (response status, basic response, responder id, nonce, the delegated responder's certificate, every single response with its CertID, status and dates, the signature with aws-lc-rs) against the client certificate and its issuer's certificate, both parsed from the input too | three frames: the DER answer, the client certificate, the issuer's certificate |
 
 Encodings (implemented in `fuzz/src/lib.rs` and in each smoke test's `smoke` module):
 
@@ -212,7 +214,7 @@ Only our own committed material: the crates' fixtures (`crates/sqlite/tests/fixt
 `crates/layout-bb/tests/fixtures/shop_layout.json`, `crates/xpress9/tests/vectors/*.x9`, the DAX oracle corpus),
 plus files built in the smoke tests (synthetic ABF backups, VertiPaq column files from the layouts in
 `docs/formats/vertipaq.md`, `bicraft_pbix::synthetic::pbix`, ZIP packages, MCP sessions). **Never put files
-from `$BICRAFT_TESTDATA` (client material) in `fuzz/corpus` or `fuzz/artifacts`.**
+from `$BICRAFT_TESTDATA` (client material) in `fuzz/corpus`.**
 
 `fuzz/corpus/<target>/` holds the seeds (5.4 MB, measured 2026-12-17). The corpus libFuzzer grows during a campaign goes to a
 separate directory outside the repo (see below), never into `fuzz/corpus`.
@@ -254,8 +256,8 @@ cargo +nightly fuzz run --target-dir ~/target/bicraft-fuzz tmdl_read \
 - Run several targets in parallel (one process each, `xargs -P`); 11 at a time fit in 20 cores / 16 GB.
 
 A crash, timeout or OOM writes `crash-*`, `timeout-*` or `oom-*` into the artifact prefix. Minimize it with
-`cargo +nightly fuzz tmin <target> <file>`, copy the minimized file to `fuzz/artifacts/<target>/` with a
-descriptive name, list it below, and add a regression test in the crate with the fix.
+`cargo +nightly fuzz tmin <target> <file>`, list the finding below, and add a regression test holding the
+minimized input in the crate with the fix (or, for a binary input, a seed in `fuzz/corpus/<target>/`).
 
 ## Campaign results
 
@@ -303,7 +305,7 @@ and deserve longer campaigns.
 
 | Id | Target | Kind | Reproducer | Location | Status |
 |---|---|---|---|---|---|
-| F1 | tmdl_read | round trip (not a crash) | `fuzz/artifacts/tmdl_read/roundtrip-fence-in-expression` | `crates/tmdl/src/write.rs`, `Writer::expression` / `needs_fence` | fixed (M7.3) |
+| F1 | tmdl_read | round trip (not a crash) | `expression_with_a_fence_line_round_trips` (`crates/tmdl/tests/round_trip.rs`) | `crates/tmdl/src/write.rs`, `Writer::expression` / `needs_fence` | fixed (M7.3) |
 | F2 | (probe) vertipaq | memory amplification within the cap | see below | `crates/vertipaq/src/lib.rs`, `DEFAULT_MAX_ROWS` | fixed (M7.3) |
 | F3 | (probe) xpress9 / pbix | memory amplification within the cap | see below | `crates/pbix/src/lib.rs`, `MAX_DATA_MODEL_BYTES` | fixed (M7.3) |
 | F4 | (code reading) opc | no aggregate cap | — | `crates/opc/src/package.rs`, `Package::read` | fixed (M7.3) |
@@ -319,7 +321,7 @@ early and the output fails to read: `tables/T.tmdl:9: expected an object type or
 ```````. Minimal model: table `T`, column `C`, property `e` = `"a\n```\nb"`. Fix idea: never fence an expression
 that contains a ```` ``` ```` line (or choose a representation the reader round-trips). The smoke test and the
 fuzz target skip the round-trip check for inputs containing ```` ``` ```` (`has_fence`); remove that skip with
-the fix. To replay: `BICRAFT_FUZZ_REPLAY=$PWD/fuzz/artifacts/tmdl_read/roundtrip-fence-in-expression cargo test -p bicraft-tmdl --test fuzz_smoke`.
+the fix. The reproducer is the text of the regression test.
 
 *Fixed in M7.3 (fuzz findings).* TMDL has no escape inside a fence, so the writer never fences a body
 with a line that is ```` ``` ```` apart from whitespace (`closes_fence`); it writes the indented form,
@@ -422,5 +424,4 @@ first; the declared-count archive is a `zip_extract` seed.
 | `fuzz/src/lib.rs` | what each target does, input encodings, MCP filter, metadata script |
 | `fuzz/fuzz_targets/<target>.rs` | one-line libFuzzer entry points |
 | `fuzz/corpus/<target>/` | seeds (regenerate with `BICRAFT_FUZZ_SEED_DIR`) |
-| `fuzz/artifacts/<target>/` | minimized reproducers of findings |
 | `crates/*/tests/fuzz_smoke.rs` | the stable smoke tests |

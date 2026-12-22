@@ -3,7 +3,7 @@
 //! revocation lists, and the handshake on the connection's own thread under a deadline.
 //! Role: serve http (server)
 //!
-//! rustls with the ring provider, TLS 1.2 and 1.3. The handshake runs in [`TlsAcceptor::accept`],
+//! rustls with the aws-lc-rs provider ([`install_crypto_provider`]), TLS 1.2 and 1.3. The handshake runs in [`TlsAcceptor::accept`],
 //! which a connection handler calls on its own thread, never on the accept thread: a client that
 //! stalls its handshake holds only its own connection, until the handshake deadline closes it.
 //!
@@ -33,6 +33,13 @@ use rustls::{RootCertStore, ServerConfig, ServerConnection};
 
 use crate::Conn;
 use crate::ocsp::{Checker, OcspMode, OcspVerifier};
+
+/// Installs aws-lc-rs, the one cryptography provider of the build, as the process default of
+/// rustls, which the HTTPS clients (ureq) take; each program calls it once, at start.
+pub fn install_crypto_provider() {
+    // the only error is a default installed already, and no other provider is compiled in
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
 
 /// How long a client gets to finish its TLS handshake unless [`TlsAcceptor::handshake_timeout`]
 /// says otherwise.
@@ -190,7 +197,7 @@ impl TlsAcceptor {
         }
         let key = PrivateKeyDer::from_pem_slice(key)
             .map_err(|e| PemError::Key(format!("not a PEM private key ({e:?})")))?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let builder = || {
             ServerConfig::builder_with_provider(Arc::clone(&provider))
                 .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
@@ -495,7 +502,7 @@ fn parse_crl(bytes: &[u8]) -> Result<Vec<CertificateRevocationListDer<'static>>,
 
 /// The SHA-256 of `parts`, each preceded by its length.
 pub(crate) fn sha256(parts: &[&[u8]]) -> [u8; 32] {
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     for p in parts {
         ctx.update(&u64::try_from(p.len()).unwrap_or(u64::MAX).to_le_bytes());
         ctx.update(p);

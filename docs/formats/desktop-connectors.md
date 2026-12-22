@@ -22,7 +22,7 @@ three rows) and a view `v_sales` in the default schema, and for SQL Server and S
 `--cred` file, which the oracle script types into Desktop's credentials dialog; the launcher's
 log masks it wherever it would appear. The launcher logs each statement or call the server
 saw and, when a connection closes, the client's last bytes, so a message the server does not
-answer shows in the log. Desktop was driven through its dialogs (`tools/packaging-oracle`:
+answer shows in the log. Desktop was driven through its dialogs (`oracles/packaging-oracle`:
 `get-db.ps1` opens Get data › More…, picks the connector and fills its dialog; `ie-dom.ps1`
 fills the credentials, ticks the Navigator's items and presses Load; `-Roles … -Key 40` opens a
 drop-down such as Spark's protocol, `-Key 39` expands a Navigator folder); the report was then

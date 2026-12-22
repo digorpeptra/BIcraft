@@ -294,7 +294,7 @@ fn text_sorts_in_the_order_desktop_exported() {
     shuffled.extend(texts.iter().step_by(2).cloned());
     shuffled.extend(texts.iter().rev().skip(1).step_by(2).cloned());
     shuffled.extend(texts.iter().skip(1).step_by(2).cloned());
-    shuffled.sort_by(|a, b| collation::compare(a, b));
+    shuffled.sort_by(|a, b| collation::TextOrder::default().compare(a, b));
     shuffled.dedup();
     assert_eq!(shuffled, texts);
 }
@@ -315,15 +315,132 @@ fn hostile_text_keeps_a_total_order() {
         "ﬀ",
     ];
     for a in words {
-        assert_eq!(collation::compare(a, a), std::cmp::Ordering::Equal, "{a:?}");
+        assert_eq!(
+            collation::TextOrder::default().compare(a, a),
+            std::cmp::Ordering::Equal,
+            "{a:?}"
+        );
         for b in words {
             assert_eq!(
-                collation::compare(a, b),
-                collation::compare(b, a).reverse(),
+                collation::TextOrder::default().compare(a, b),
+                collation::TextOrder::default().compare(b, a).reverse(),
                 "{a:?} {b:?}"
             );
         }
     }
     let long = "é-'".repeat(10_000);
-    assert!(collation::sort_key(&long).len() < 200_000);
+    assert!(collation::TextOrder::default().sort_key(&long).len() < 200_000);
+}
+
+/// 29 February 2024 and −1,234,567.891 in the five cultures CLDR alone gives, as ICU 78.3
+/// (CLDR 48) writes them, in the engine's shapes (four-digit years, Desktop's own word patterns).
+#[test]
+fn the_cldr_only_cultures_write_cldrs_formats() {
+    use display::{Unit, percent, with_unit};
+    use vb::{Value, format};
+    let day = calendar::serial_from_civil(2024, 2, 29) as f64;
+    for (culture, number, currency, pct, short, long, million) in [
+        (
+            "eu-ES",
+            "-1.234.567,89",
+            "-1.234.567,89\u{a0}€",
+            "%\u{a0}25,6",
+            "2024/2/29",
+            "2024(e)ko otsailaren 29(a), osteguna",
+            // CLDR has no form for thousands in Basque and Galician: English units
+            "1,2M",
+        ),
+        (
+            "gl-ES",
+            "-1.234.567,89",
+            "-1.234.567,89\u{a0}€",
+            "25,6\u{a0}%",
+            "29/02/2024",
+            "xoves, 29 de febreiro de 2024",
+            "1,2M",
+        ),
+        (
+            "kk-KZ",
+            "-1\u{a0}234\u{a0}567,89",
+            "-1\u{a0}234\u{a0}567,89\u{a0}₸",
+            "25,6%",
+            "29.02.2024",
+            // `FORMAT` writes the stand-alone month names in the long date (ru-RU, uk-UA)
+            "2024\u{202f}ж. 29 Ақпан, бейсенбі",
+            "1,2\u{a0}млн",
+        ),
+        (
+            "sr-Cyrl-RS",
+            "-1.234.567,89",
+            "-1.234.567,89\u{a0}RSD",
+            "25,6%",
+            "29. 2. 2024.",
+            "четвртак, 29. фебруар 2024.",
+            "1,2\u{a0}мил.",
+        ),
+        (
+            "th-TH",
+            "-1,234,567.89",
+            "-฿1,234,567.89",
+            "25.6%",
+            "29/2/2567",
+            "วันพฤหัสบดีที่ 29 กุมภาพันธ์ พ.ศ. 2567",
+            "1.2M",
+        ),
+    ] {
+        let l = Locale::get(culture);
+        assert_eq!(l.name, culture);
+        let f = |v, s| format(v, s, l).unwrap_or_default();
+        assert_eq!(
+            [
+                f(Value::Number(-1_234_567.891), "#,0.00"),
+                f(Value::Number(-1_234_567.891), "Currency"),
+                percent(0.256, 1, 1, l),
+                f(Value::Date(day), "Short Date"),
+                f(Value::Date(day), "Long Date"),
+                with_unit(1_200_000.0, Unit::Millions, 1, l),
+            ],
+            [number, currency, pct, short, long, million],
+            "{culture}"
+        );
+    }
+}
+
+/// Thai writes the years of the Buddhist era, in every pattern but the sortable ones, and reads
+/// them back; a Gregorian year stays one.
+#[test]
+fn thai_years_are_of_the_buddhist_era() {
+    let th = Locale::get("th-TH");
+    let day = calendar::serial_from_civil(2024, 2, 29) as f64;
+    let vb = |f: &str| vb::format_date(day, f, th).unwrap_or_default();
+    assert_eq!(vb("yyyy-mm-dd"), "2567-02-29");
+    assert_eq!(vb("yy"), "67");
+    // the day of the year is not a year
+    assert_eq!(vb("y"), "60");
+    let p = datefmt::DateParts::from_serial(day).unwrap();
+    assert_eq!(datefmt::format(&p, "yyyy", th), "2567");
+    assert_eq!(datefmt::format(&p, "s", th), "2024-02-29T00:00:00");
+    assert_eq!(th.gregorian_year(2567), 2024);
+    assert_eq!(th.gregorian_year(2024), 2024);
+    assert_eq!(th.gregorian_year(9999), 9999);
+    assert_eq!(th.two_digit_year(67), 2024);
+    let us = Locale::en_us();
+    assert_eq!(us.gregorian_year(2567), 2567);
+    assert_eq!(us.two_digit_year(24), 2024);
+}
+
+/// The two scripts of Serbian are two cultures; a name without a script stays Latin, as before.
+#[test]
+fn serbian_is_found_by_its_script() {
+    for (name, want, lcid) in [
+        ("sr-Cyrl-RS", "sr-Cyrl-RS", 10266),
+        ("sr-Cyrl-ME", "sr-Cyrl-RS", 10266),
+        ("sr_cyrl", "sr-Cyrl-RS", 10266),
+        ("sr-Latn-ME", "sr-Latn-RS", 9242),
+        ("sr-RS", "sr-Latn-RS", 9242),
+        ("sr", "sr-Latn-RS", 9242),
+    ] {
+        assert_eq!(Locale::get(name).name, want, "{name}");
+        assert_eq!(lcid::lcid(name), Some(lcid), "{name}");
+    }
 }

@@ -18,9 +18,9 @@ bicraft-data.workspace = true
 bicraft-env.workspace = true
 # The CapabilityStatement, the search Bundles, their resources and OperationOutcome error bodies.
 serde_json.workspace = true
-# The same blocking HTTP(S) client as crates/deltasharing and crates/amazons3 (rustls with ring,
+# The same blocking HTTP(S) client as crates/deltasharing and crates/amazons3 (rustls with aws-lc-rs,
 # webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 bicraft-fhir = { path = ".", features = ["fake-server"] }

@@ -27,12 +27,14 @@ bicraft-lsp.workspace = true
 bicraft-auth.workspace = true
 bicraft-mem.workspace = true
 bicraft-view.workspace = true
+# The fonts `--font-dir` serves the browser app.
+bicraft-render.workspace = true
 # The UI control channel's token file (`bicraft-cli view --control`, owner-only).
 bicraft-http.workspace = true
 bicraft-controller.workspace = true
 # The client of `bicraft-cli serve --viewer-control` (`bicraft-cli ui --url https://…`): the blocking
 # HTTPS client crates/auth already uses (rustls, bundled roots), no new crate.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 serde_json.workspace = true
 # Masked console prompt for the Databricks token of `bicraft-cli refresh` when
 # BICRAFT_DATABRICKS_TOKEN is unset (Apache-2.0; its console calls are the crate's own).

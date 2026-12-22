@@ -16,6 +16,7 @@ name = "bicraft_web"
 path = "src/lib.rs"
 
 [dependencies]
+bicraft-render.workspace = true
 bicraft-ui.workspace = true
 serde_json.workspace = true
 

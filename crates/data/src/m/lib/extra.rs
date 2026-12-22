@@ -194,7 +194,7 @@ fn combine_by_positions(_: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 /// A text quoted the CSV way when it holds one of `delims` or a quote.
-fn quoted(t: &str, delims: &[&str]) -> String {
+pub(super) fn quoted(t: &str, delims: &[&str]) -> String {
     if t.contains('"') || delims.iter().any(|d| !d.is_empty() && t.contains(d)) {
         format!("\"{}\"", t.replace('"', "\"\""))
     } else {

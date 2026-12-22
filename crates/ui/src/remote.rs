@@ -150,6 +150,31 @@ mod tests {
     }
 }
 
+// --- an owner's embed tokens (docs/embedding.md, "The owner's screen") ------------------------
+
+/// Largest embed tokens answer read.
+pub const MAX_EMBED_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The route under `/w/<id>/view/` and the body of an owner's embed call (`None`: a `GET`,
+/// else a `POST` of that JSON). Sent with `?v=<view>` and the view's token.
+pub fn embed_request(call: &crate::source::EmbedCall) -> (&'static str, Option<String>) {
+    use crate::source::EmbedCall;
+    match call {
+        EmbedCall::List => ("embed-tokens", None),
+        EmbedCall::Issue(body) => ("embed-token", Some(body.to_string())),
+        EmbedCall::Revoke(id) => ("embed-revoke", Some(serde_json::json!({"id": id}).to_string())),
+    }
+}
+
+/// The answer of an embed call: the server's JSON, or its reason for refusing.
+pub fn embed_answer(status: u16, body: &[u8]) -> Result<Value, String> {
+    if (200..=299).contains(&status) {
+        serde_json::from_slice(body).map_err(|e| Failure::Protocol(e.to_string()).to_string())
+    } else {
+        Err(Failure::Status(status, message(body)).to_string())
+    }
+}
+
 // --- commands and files (the workspace's MCP endpoint and file routes) ------------------------
 
 /// The MCP revision the endpoint speaks (`crates/mcp/src/http.rs`, `HTTP_PROTOCOL_VERSION`).
@@ -300,6 +325,28 @@ mod command_tests {
         assert!(command_answer(401, b"").unwrap_err().contains("401"));
         assert!(command_answer(200, b"{not json").is_err());
         assert!(command_answer(200, b"{}").is_err());
+    }
+
+    #[test]
+    fn embed_calls_and_their_answers() {
+        use crate::source::EmbedCall;
+        assert_eq!(embed_request(&EmbedCall::List), ("embed-tokens", None));
+        let (route, body) = embed_request(&EmbedCall::Revoke("abc".into()));
+        assert_eq!(
+            (route, body.as_deref()),
+            ("embed-revoke", Some(r#"{"id":"abc"}"#))
+        );
+        assert_eq!(
+            embed_request(&EmbedCall::Issue(json!({"file": "f"}))).0,
+            "embed-token"
+        );
+        assert_eq!(embed_answer(200, br#"{"tokens": []}"#), Ok(json!({"tokens": []})));
+        assert!(
+            embed_answer(403, br#"{"error": "only an owner"}"#)
+                .unwrap_err()
+                .contains("only an owner")
+        );
+        assert!(embed_answer(200, b"<html>").is_err());
     }
 
     #[test]

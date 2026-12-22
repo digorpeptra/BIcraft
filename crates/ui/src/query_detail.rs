@@ -56,20 +56,16 @@ pub fn timeline_text(d: &Value, l: Lang) -> String {
     let storage = num(d, "storage_ms");
     let eval = num(d, "evaluation_ms");
     let (ps, pe) = (percent(storage, total), percent(eval, total));
-    match l {
-        Lang::En => format!(
-            "Column store {} ms ({ps:.0} %), rest of the evaluation {} ms ({pe:.0} %), total {} ms",
-            ms_text(storage, l),
-            ms_text(eval, l),
-            ms_text(total, l)
-        ),
-        Lang::Fr => format!(
-            "Stockage en colonnes {} ms ({ps:.0} %), reste de l'évaluation {} ms ({pe:.0} %), total {} ms",
-            ms_text(storage, l),
-            ms_text(eval, l),
-            ms_text(total, l)
-        ),
-    }
+    crate::tr!(
+        l,
+        "Column store {storage} ms ({ps} %), rest of the evaluation {eval} ms ({pe} %), total {total} ms",
+        "Stockage en colonnes {storage} ms ({ps} %), reste de l'évaluation {eval} ms ({pe} %), total {total} ms",
+        storage = ms_text(storage, l),
+        ps = format!("{:.0}", ps),
+        eval = ms_text(eval, l),
+        pe = format!("{:.0}", pe),
+        total = ms_text(total, l)
+    )
 }
 
 /// The counts under the bar.
@@ -78,14 +74,42 @@ pub fn summary_text(d: &Value, l: Lang) -> String {
     let hits = answer::count(int(d, "cache_hits"), l);
     let scanned = answer::count(int(d, "rows_scanned"), l);
     let made = answer::count(int(d, "rows_materialized"), l);
-    match l {
-        Lang::En => format!(
-            "{requests} column-store requests, {hits} answered from a cache, {scanned} rows scanned, {made} rows handed to the evaluation"
+    crate::tr!(
+        l,
+        "{requests} column-store requests, {hits} answered from a cache, {scanned} rows scanned, {made} rows handed to the evaluation",
+        "{requests} requêtes au stockage en colonnes, {hits} servies par un cache, {scanned} lignes parcourues, {made} lignes remises à l'évaluation",
+        requests,
+        hits,
+        scanned,
+        made
+    )
+}
+
+/// How a chart over a continuous axis chose the points it draws (G212): from the column store's
+/// codes, or from the evaluated rows and why; `None` for another visual.
+pub fn continuous_axis_text(d: &Value, l: Lang) -> Option<String> {
+    let a = d.get("continuous_axis")?;
+    let why = a.get("reason").and_then(Value::as_str);
+    Some(match (a.get("points_from").and_then(Value::as_str)?, why) {
+        ("codes", _) => l
+            .t(
+                "Points drawn chosen from the column store's codes",
+                "Points tracés choisis d'après les codes du stockage en colonnes",
+            )
+            .to_string(),
+        (_, Some(r)) => crate::tr!(
+            l,
+            "Points drawn chosen from the evaluated rows: {r}",
+            "Points tracés choisis d'après les lignes évaluées : {r}",
+            r
         ),
-        Lang::Fr => format!(
-            "{requests} requêtes au stockage en colonnes, {hits} servies par un cache, {scanned} lignes parcourues, {made} lignes remises à l'évaluation"
-        ),
-    }
+        _ => l
+            .t(
+                "Points drawn chosen from the evaluated rows",
+                "Points tracés choisis d'après les lignes évaluées",
+            )
+            .to_string(),
+    })
 }
 
 /// A request's kind in words.
@@ -94,9 +118,10 @@ pub fn kind_text(r: &Value, l: Lang) -> String {
     match kind {
         "aggregate" => {
             let f = r.get("function").and_then(Value::as_str).unwrap_or_default();
-            format!("{} {f}", l.t("Aggregate", "Agrégat"))
+            crate::tr!(l, "Aggregate {f}", "Agrégat {f}", f)
         }
         "sums" => l.t("Several sums", "Plusieurs sommes").to_string(),
+        "terms" => l.t("Sum of products", "Somme de produits").to_string(),
         "group" => l.t("Combinations", "Combinaisons").to_string(),
         "values" => l.t("Distinct values", "Valeurs distinctes").to_string(),
         "rows" => l.t("Visible rows", "Lignes visibles").to_string(),
@@ -171,19 +196,23 @@ fn bar(ui: &mut Ui, t: &Tokens, d: &Value, l: Lang) {
     legend(
         ui,
         t.accent,
-        format!(
-            "{} {} ms ({ps:.0} %)",
-            l.t("Column store:", "Stockage en colonnes :"),
-            ms_text(storage, l)
+        crate::tr!(
+            l,
+            "Column store: {storage} ms ({ps} %)",
+            "Stockage en colonnes : {storage} ms ({ps} %)",
+            storage = ms_text(storage, l),
+            ps = format!("{:.0}", ps)
         ),
     );
     legend(
         ui,
         t.warn,
-        format!(
-            "{} {} ms ({pe:.0} %)",
-            l.t("Rest of the evaluation:", "Reste de l'évaluation :"),
-            ms_text(num(d, "evaluation_ms"), l)
+        crate::tr!(
+            l,
+            "Rest of the evaluation: {evaluation_ms} ms ({pe} %)",
+            "Reste de l'évaluation : {evaluation_ms} ms ({pe} %)",
+            evaluation_ms = ms_text(num(d, "evaluation_ms"), l),
+            pe = format!("{:.0}", pe)
         ),
     );
 }
@@ -205,6 +234,9 @@ pub fn show(ui: &mut Ui, t: &Tokens, l: Lang, d: &Value, salt: impl Hash + std::
     );
     bar(ui, t, d, l);
     ui.label(RichText::new(summary_text(d, l)).color(t.text));
+    if let Some(a) = continuous_axis_text(d, l) {
+        ui.label(RichText::new(a).color(t.text));
+    }
     let requests: Vec<&Value> = d
         .get("requests")
         .and_then(Value::as_array)
@@ -253,7 +285,12 @@ pub fn show(ui: &mut Ui, t: &Tokens, l: Lang, d: &Value, salt: impl Hash + std::
                         cell(ui, t, &n);
                         let mut kind = kind_text(r, l);
                         if level > 0 {
-                            kind = format!("{kind} ({})", l.t("inside the one above", "dans la précédente"));
+                            kind = crate::tr!(
+                                l,
+                                "{kind} (inside the one above)",
+                                "{kind} (dans la précédente)",
+                                kind
+                            );
                         }
                         cell(ui, t, &kind);
                         cell(ui, t, r.get("table").and_then(Value::as_str).unwrap_or_default());
@@ -261,7 +298,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, l: Lang, d: &Value, salt: impl Hash + std::
                         let by = list(r, "group_by");
                         if !by.is_empty() {
                             let sep = if cols.is_empty() { "" } else { "; " };
-                            cols = format!("{cols}{sep}{} {by}", l.t("by", "par"));
+                            cols = crate::tr!(l, "{cols}{sep}by {by}", "{cols}{sep}par {by}", cols, sep, by);
                         }
                         cell(ui, t, &cols);
                         let filters = r
@@ -283,12 +320,14 @@ pub fn show(ui: &mut Ui, t: &Tokens, l: Lang, d: &Value, salt: impl Hash + std::
                 });
         });
     if more > 0 {
-        let n = answer::count(more, l);
         ui.label(
-            RichText::new(match l {
-                Lang::En => format!("{n} more requests not listed"),
-                Lang::Fr => format!("{n} autres requêtes non listées"),
-            })
+            RichText::new(crate::trn!(
+                l,
+                more,
+                ["{n} more request not listed", "{n} more requests not listed"],
+                ["{n} autre requête non listée", "{n} autres requêtes non listées"],
+                n = answer::count(more, l)
+            ))
             .color(t.text_dim),
         );
     }

@@ -91,7 +91,7 @@ impl Saved {
 
 /// The name a source's record is kept under: hex SHA-256 of `kind` and `source`.
 pub fn record_name(kind: &str, source: &str) -> String {
-    let d = ring::digest::digest(&ring::digest::SHA256, format!("{kind}\n{source}").as_bytes());
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, format!("{kind}\n{source}").as_bytes());
     b64::hex(d.as_ref())
 }
 

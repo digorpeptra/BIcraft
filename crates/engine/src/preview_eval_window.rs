@@ -50,14 +50,15 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use bicraft_dax::ast::Expr;
+use bicraft_locale::collation::TextOrder;
 use bicraft_vertipaq::system::TextStorage;
 
 use super::super::Fail;
 use super::super::store::Key;
 use super::tables::sort_cmp;
+use super::tuples::Tuples;
 use super::{
     Bind, ColId, Engine, Env, RowB, Scope, TCol, Tab, V, arg, dax_error, fiscal_year, keyword, month_end,
     month_index, month_start, need, num, quarter_index, subset, unsupported,
@@ -129,11 +130,11 @@ fn is_visual_keyword(k: &str) -> bool {
 }
 
 /// Order of two values of an `ORDERBY` key.
-fn order_cmp(a: &V, b: &V, desc: bool, blanks: Blanks) -> Ordering {
+fn order_cmp(lang: TextOrder, a: &V, b: &V, desc: bool, blanks: Blanks) -> Ordering {
     match (a.is_blank(), b.is_blank()) {
         (true, true) => Ordering::Equal,
         (false, false) => {
-            let o = sort_cmp(a, b);
+            let o = sort_cmp(lang, a, b);
             if desc { o.reverse() } else { o }
         }
         (blank_a, _) => {
@@ -198,6 +199,8 @@ struct Sorted {
     /// The rank keys (`ORDERBY` values only, without tie-breakers), column by column.
     order: Vec<Vec<V>>,
     dirs: Vec<(bool, Blanks)>,
+    /// The order of texts among them.
+    lang: TextOrder,
     /// The rows that are current rows.
     current: Vec<usize>,
 }
@@ -207,7 +210,7 @@ type RowKey = Vec<Option<Key>>;
 /// The outer value of a key column (as a key), or the values it may take when it is free.
 type Outer = Result<Option<Key>, HashSet<Option<Key>>>;
 /// A join side: its columns, its rows, and the columns its rows reach (with their values).
-type Side = (Vec<TCol>, Arc<Vec<Vec<V>>>, Vec<(ColId, Vec<V>)>);
+type Side = (Vec<TCol>, Tuples, Vec<(ColId, Vec<V>)>);
 
 /// Values of a clause column for each row, with the column's lineage when it is one.
 struct ClauseCol {
@@ -355,11 +358,7 @@ impl Engine<'_, '_> {
         {
             let outer = self.outer.child();
             let codes = self.values_codes(&outer, *c, true)?;
-            let rows = codes
-                .iter()
-                .map(|code| self.value_of_code(*c, *code).map(|v| vec![v]))
-                .collect::<Result<Vec<_>, _>>()?;
-            return Ok(Tab::tuples(vec![TCol::of(*c)], rows));
+            return Ok(Tab::of_codes(*c, self.col(*c)?, codes));
         }
         self.all_tuples(cols)
     }
@@ -623,12 +622,13 @@ impl Engine<'_, '_> {
             }
         }
         // sort each partition
+        let lang = self.lang;
         let cmp = |a: &usize, b: &usize| -> Ordering {
             for (o, (desc, bl)) in order.iter().zip(&dirs) {
                 let (Some(x), Some(y)) = (o.vals.get(*a), o.vals.get(*b)) else {
                     continue;
                 };
-                let r = order_cmp(x, y, *desc, *bl);
+                let r = order_cmp(lang, x, y, *desc, *bl);
                 if r != Ordering::Equal {
                     return r;
                 }
@@ -637,7 +637,7 @@ impl Engine<'_, '_> {
                 let (Some(x), Some(y)) = (t.get(*a), t.get(*b)) else {
                     continue;
                 };
-                let r = order_cmp(x, y, false, Blanks::Default);
+                let r = order_cmp(lang, x, y, false, Blanks::Default);
                 if r != Ordering::Equal {
                     return r;
                 }
@@ -747,6 +747,7 @@ impl Engine<'_, '_> {
             })
             .collect();
         Ok(Sorted {
+            lang,
             tab,
             parts,
             at,
@@ -949,7 +950,7 @@ impl Engine<'_, '_> {
                     match self.dates_in(c, &[(lo, hi)])? {
                         Tab::Tuples { cols, rows, .. } => Tab::Tuples {
                             cols,
-                            rows: Arc::new(rows.last().cloned().into_iter().collect()),
+                            rows: rows.last().cloned().into_iter().collect::<Vec<_>>().into(),
                             levels: None,
                         },
                         other => other,
@@ -1244,7 +1245,7 @@ fn rank_at(w: &Sorted, rows: &[usize], pos: usize, dense: bool) -> usize {
             .iter()
             .zip(&w.dirs)
             .all(|(o, (desc, bl))| match (o.get(a), o.get(b)) {
-                (Some(x), Some(y)) => order_cmp(x, y, *desc, *bl) == Ordering::Equal,
+                (Some(x), Some(y)) => order_cmp(w.lang, x, y, *desc, *bl) == Ordering::Equal,
                 _ => true,
             })
     };
@@ -1269,16 +1270,16 @@ mod tests {
     #[test]
     fn blanks_order_between_negatives_and_zero() {
         let mut v = vec![V::Num(1.0), V::Blank, V::Num(-2.0), V::Num(0.0)];
-        v.sort_by(|a, b| order_cmp(a, b, false, Blanks::Default));
+        v.sort_by(|a, b| order_cmp(TextOrder::default(), a, b, false, Blanks::Default));
         assert_eq!(v, vec![V::Num(-2.0), V::Blank, V::Num(0.0), V::Num(1.0)]);
-        v.sort_by(|a, b| order_cmp(a, b, true, Blanks::Default));
+        v.sort_by(|a, b| order_cmp(TextOrder::default(), a, b, true, Blanks::Default));
         assert_eq!(v, vec![V::Num(1.0), V::Num(0.0), V::Blank, V::Num(-2.0)]);
-        v.sort_by(|a, b| order_cmp(a, b, true, Blanks::First));
+        v.sort_by(|a, b| order_cmp(TextOrder::default(), a, b, true, Blanks::First));
         assert_eq!(v.first(), Some(&V::Blank));
-        v.sort_by(|a, b| order_cmp(a, b, false, Blanks::Last));
+        v.sort_by(|a, b| order_cmp(TextOrder::default(), a, b, false, Blanks::Last));
         assert_eq!(v.last(), Some(&V::Blank));
         let mut t = [V::Text("b".into()), V::Blank, V::Text(String::new())];
-        t.sort_by(|a, b| order_cmp(a, b, false, Blanks::Default));
+        t.sort_by(|a, b| order_cmp(TextOrder::default(), a, b, false, Blanks::Default));
         assert_eq!(t.first(), Some(&V::Blank));
     }
 

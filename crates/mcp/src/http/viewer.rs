@@ -11,6 +11,7 @@
 //! | `POST …/api/session` | bearer or proxy credentials only: a new private view for a native client, `{version, view, token, access}` |
 //! | `POST /w/<id>/view/embed-token` | an owner's: a new embed token, `{token, expires_at, expires_in, id}` (docs/embedding.md) |
 //! | `POST /w/<id>/view/embed-revoke` | an owner's: revokes an embed token by `{token}` or `{id}` and closes its views |
+//! | `GET /w/<id>/view/embed-tokens` | an owner's: the embed tokens this process issued and that are still valid, without the tokens ([`embed_list`]) |
 //! | `GET …/api/state?v=<view>` | the view's snapshot (JSON) |
 //! | `GET …/api/events?v=<view>` | SSE: an `event: snapshot` whenever the view should refetch |
 //! | `GET …/api/asset/<hash>?v=<view>` | an image of the view's snapshot, or its page drawn in high contrast |
@@ -31,11 +32,13 @@
 //! there is no open-in-Desktop route (the page offers a download of the saved file through the
 //! file route instead).
 //!
-//! **Exports.** A visual's Export data and the page's Export to PDF run `visual.export_data` and
-//! `report.export_pdf` under the view's own state (its slicers, selections and View as) on the
-//! session it reads, through `Session::export_view`: the file comes back to the server, never
-//! into the workspace, and is offered to that view only at `api/download/<id>` (10 minutes, a
-//! few files per workspace). A reader's export passes the commands' reader policy first
+//! **Exports.** A frame (an embed token's caller) exports only what its token allows: the PDF
+//! (and Print), a visual's data, never another export. A visual's Export data and the page's
+//! Export to PDF run `visual.export_data` and `report.export_pdf` under the view's own state (its
+//! slicers, selections and View as) on the session it reads, through `Session::export_view`: the
+//! file comes back to the server, never into the workspace, and is offered to that view only at
+//! `api/download/<id>` (10 minutes, a few files per workspace). A reader's export passes the
+//! commands' reader policy first
 //! (`Session::reader_check`: read-only without `out`), and the report's Export data setting
 //! holds for every role (docs/server-mode.md, "Exports from the viewer").
 //!
@@ -51,7 +54,9 @@
 //! ([`embed_caller`]): a reader of the token's one file, through its model roles; `api/session`
 //! opens that file's document view whatever the body asks. A token of the same scope handed to
 //! the frame later (renewal) takes over the frame's view; an owner revokes a token by its id at
-//! `POST /w/<id>/view/embed-revoke` ([`embed_revoke`]), which ends its views at once.
+//! `POST /w/<id>/view/embed-revoke` ([`embed_revoke`]), which ends its views at once. The
+//! owner's screen of the app sends these three from its view (`?v=<view>` and the view's
+//! token), which lets the login cookie sign them ([`embed_admin_route`]).
 //!
 //! **CSRF.** `POST` routes need the page's interaction token in `X-Bicraft-Token`, and, when the
 //! browser sends them, `Origin` equal to the public origin and `Sec-Fetch-Site: same-origin`.
@@ -64,6 +69,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use bicraft_auth::embed::Exports;
 use bicraft_auth::{Access, Authenticator, Denial, Identity};
 use bicraft_engine::watch::data_pending;
 use bicraft_engine::{Interactions, ServedRoles, Session, SnapshotStamp, Source};
@@ -127,15 +133,20 @@ struct Kept {
 
 /// What a view's snapshot was built from: the session's state, the view's own state (its
 /// interaction count) and how it reads the session.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct SnapKey {
     stamp: SnapshotStamp,
     seq: u64,
     served: &'static str,
     editor: bool,
+    /// The snapshot offers the owner's embed tokens screen.
+    embed_admin: bool,
+    /// The exports the snapshot says a frame's token allows.
+    embed_exports: Option<Exports>,
     doc: bool,
-    /// The caller's model roles and user ([`roles_key`]).
-    roles: u64,
+    /// The caller's model roles, user and custom data, whole: no two callers share a snapshot by
+    /// a hash.
+    roles: Option<ServedRoles>,
 }
 
 /// A kept snapshot found for a view.
@@ -372,23 +383,31 @@ pub(super) struct Caller {
     pub(super) embed_scope: Option<String>,
     /// The embed token's expiry (Unix seconds): its event streams end then.
     pub(super) embed_expires: Option<u64>,
+    /// What an embed token's reader may export (`None`: not an embed token's caller, whose
+    /// exports follow their role and the report).
+    pub(super) embed_exports: Option<Exports>,
 }
 
 /// The model roles `identity` reads workspace `id` through (`None`: none, the data as stored).
-pub(super) fn served_roles(auth: &Authenticator, identity: &Identity, id: &str) -> Option<ServedRoles> {
+/// Refused (403) when two of its grants give different `CUSTOMDATA()` texts; the answer and the
+/// log name neither.
+pub(super) fn served_roles(
+    auth: &Authenticator,
+    identity: &Identity,
+    id: &str,
+) -> Result<Option<ServedRoles>, Reject> {
     let roles = auth.model_roles(identity, id);
-    (!roles.is_empty()).then(|| ServedRoles {
+    let custom_data = auth.custom_data(identity, id).map_err(|_| {
+        err(
+            Status::Forbidden,
+            "two of your grants on this workspace give different custom data, so nothing is shown: ask the server's administrator",
+        )
+    })?;
+    Ok((!roles.is_empty()).then(|| ServedRoles {
         roles,
         user: identity.user_name().to_string(),
-    })
-}
-
-/// A short key of a caller's model roles, for the kept snapshots ([`SnapKey`]).
-fn roles_key(roles: Option<&ServedRoles>) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    roles.hash(&mut h);
-    h.finish()
+        custom_data,
+    }))
 }
 
 /// `/w/<id>/view` (rest `""`) or `/w/<id>/view/<rest>` (rest starting with `/`).
@@ -460,6 +479,7 @@ pub(super) fn authenticate(
             embed: None,
             embed_scope: None,
             embed_expires: None,
+            embed_exports: None,
         });
     };
     let base = public_base(state, auth, host);
@@ -530,7 +550,7 @@ pub(super) fn authenticate(
     let key = identity_key(&identity);
     state.admit_identity(&key).map_err(Reject::for_files)?;
     let access = state.served_access(auth.access(&identity, id).ok_or_else(not_found)?);
-    let roles = served_roles(auth, &identity, id);
+    let roles = served_roles(auth, &identity, id)?;
     Ok(Caller {
         key,
         access,
@@ -538,6 +558,7 @@ pub(super) fn authenticate(
         embed: None,
         embed_scope: None,
         embed_expires: None,
+        embed_exports: None,
     })
 }
 
@@ -550,6 +571,7 @@ fn embed_route(rest: &str) -> bool {
         || rest.starts_with(bicraft_view::CONTRAST_ROUTE)
         || rest.starts_with(bicraft_view::DRAWN_ROUTE)
         || rest.starts_with("/api/asset/")
+        || rest.starts_with(bicraft_view::FONT_ROUTE)
 }
 
 /// The caller of a request carrying an embed token (`Authorization: Bearer bce_…`) on a server
@@ -621,6 +643,7 @@ fn embed_caller(
         let roles = (!grant.roles.is_empty()).then(|| ServedRoles {
             roles: grant.roles.clone(),
             user: grant.user.clone().unwrap_or_default(),
+            custom_data: grant.custom_data.clone(),
         });
         Ok(Caller {
             key: caller_key,
@@ -629,6 +652,7 @@ fn embed_caller(
             embed: Some(grant.file),
             embed_scope: Some(scope),
             embed_expires: Some(grant.expires),
+            embed_exports: Some(grant.exports),
         })
     })())
 }
@@ -741,6 +765,11 @@ fn embed_revoke(
             ));
         }
     };
+    state
+        .embed_issued
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id, &token_id);
     let saved = {
         let mut list = state.embed_revoked.lock().unwrap_or_else(|e| e.into_inner());
         list.revoke(id, &token_id, until, now)
@@ -872,8 +901,9 @@ const EMBED_TOKEN_ROUTE: &str = "/embed-token";
 
 /// `POST /w/<id>/view/embed-token` (docs/embedding.md): an owner of the workspace, with a bearer
 /// credential or the proxy's headers (never the browser cookie), asks an embed token for one of
-/// its files: `{"file", "ttl_secs"?, "model_roles"?, "user"?}` answers `{"token", "expires_at",
-/// "expires_in"}`. 404 when the server has no embed secret, 403 for anyone but an owner.
+/// its files: `{"file", "ttl_secs"?, "model_roles"?, "user"?, "custom_data"?}` answers `{"token",
+/// "expires_at", "expires_in", "id", "page"}` (`page`: the frame's address). 404 when the
+/// server has no embed secret, 403 for anyone but an owner.
 fn embed_token(
     stream: &mut Conn,
     state: &State,
@@ -913,12 +943,15 @@ fn embed_token(
     let Ok(Value::Object(o)) = serde_json::from_slice::<Value>(&body) else {
         return Err(err(Status::BadRequest, "the body must be a JSON object"));
     };
-    if o.keys()
-        .any(|k| !matches!(k.as_str(), "file" | "ttl_secs" | "model_roles" | "user"))
-    {
+    if o.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "file" | "ttl_secs" | "model_roles" | "user" | "custom_data" | "export"
+        )
+    }) {
         return Err(err(
             Status::BadRequest,
-            "unknown field: the body takes `file`, `ttl_secs`, `model_roles` and `user`",
+            "unknown field: the body takes `file`, `ttl_secs`, `model_roles`, `user`, `custom_data` and `export`",
         ));
     }
     let Some(file) = o.get("file").and_then(Value::as_str) else {
@@ -944,6 +977,21 @@ fn embed_token(
         Some(Value::String(u)) => Some(u.clone()),
         Some(_) => return Err(err(Status::BadRequest, "`user` is a name")),
     };
+    let custom_data = match o.get("custom_data") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(d)) => Some(d.clone()),
+        Some(_) => return Err(err(Status::BadRequest, "`custom_data` is a text")),
+    };
+    let exports = match o.get("export") {
+        None | Some(Value::Null) => Some(Exports::default()),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()
+            .and_then(Exports::from_names),
+        Some(_) => None,
+    }
+    .ok_or_else(|| err(Status::BadRequest, "`export` is a list of \"pdf\" and \"data\""))?;
     let Some(dir) = state.workspace_dir(id) else {
         return Err(err(Status::NotFound, "no such workspace"));
     };
@@ -959,6 +1007,8 @@ fn embed_token(
         file: file.to_string(),
         roles,
         user,
+        custom_data,
+        exports,
         ttl_secs,
     };
     let issued = bicraft_auth::embed::issue(key, &request).map_err(|e| err(Status::BadRequest, &e))?;
@@ -970,8 +1020,82 @@ fn embed_token(
             request.roles.len()
         ),
     );
+    state.embed_issued.lock().unwrap_or_else(|e| e.into_inner()).add(
+        id,
+        bicraft_auth::embed::IssuedToken {
+            id: issued.id.clone(),
+            file: request.file.clone(),
+            roles: request.roles.clone(),
+            exports: request.exports,
+            expires: issued.expires_at,
+        },
+        bicraft_auth::embed::now_secs(),
+    );
     let answer = json!({"token": issued.token, "expires_at": issued.expires_at, "expires_in": ttl_secs,
-                        "id": issued.id});
+                        "id": issued.id, "page": embed_page_url(state, host, id)});
+    let _ = bicraft_http::write_response(
+        stream,
+        Status::Ok,
+        "application/json; charset=utf-8",
+        &[("Cache-Control", "no-store")],
+        answer.to_string().as_bytes(),
+    );
+    Ok(Done::Answered)
+}
+
+/// The route an owner lists the issued embed tokens at.
+const EMBED_LIST_ROUTE: &str = "/embed-tokens";
+
+/// The three routes of an owner's embed tokens.
+fn embed_admin_route(rest: &str) -> bool {
+    matches!(rest, EMBED_TOKEN_ROUTE | EMBED_REVOKE_ROUTE | EMBED_LIST_ROUTE)
+}
+
+/// The frame's address of workspace `id` (the token goes in its fragment).
+fn embed_page_url(state: &State, host: &str, id: &str) -> String {
+    format!("{}/w/{id}/view/embed/", expected_origin(state, host))
+}
+
+/// `GET /w/<id>/view/embed-tokens` (docs/embedding.md, "The owner's screen"): the tokens of the
+/// workspace this server process issued that are still valid, newest first, for an owner:
+/// `{"tokens": [{"id", "file", "model_roles", "expires_at"}], "complete", "now",
+/// "framed_by", "page"}`. Never a token, a user name or custom data; at most
+/// [`bicraft_auth::embed::MAX_ISSUED`] (`complete`: false when some are left out). A token
+/// issued with `bicraft-cli serve token embed` or before a restart is not listed. 404 when the
+/// server has no embed secret, 403 for anyone but an owner.
+fn embed_list(
+    stream: &mut Conn,
+    state: &State,
+    caller: &Caller,
+    host: &str,
+    id: &str,
+) -> Result<Done, Reject> {
+    let Some(auth) = state.config.auth.as_ref().filter(|a| a.embed_key().is_some()) else {
+        return Err(err(
+            Status::NotFound,
+            "embed tokens are not enabled on this server",
+        ));
+    };
+    if caller.access < Access::Owner {
+        return Err(err(
+            Status::Forbidden,
+            "only an owner of the workspace lists embed tokens",
+        ));
+    }
+    let now = bicraft_auth::embed::now_secs();
+    let answer = {
+        let issued = state.embed_issued.lock().unwrap_or_else(|e| e.into_inner());
+        let (tokens, complete) = issued.list(id, now);
+        let tokens: Vec<Value> = tokens
+            .into_iter()
+            .map(|t| {
+                json!({"id": t.id, "file": t.file, "model_roles": t.roles,
+                       "export": t.exports.names(), "expires_at": t.expires})
+            })
+            .collect();
+        json!({"tokens": tokens, "complete": complete, "now": now,
+               "framed_by": auth.embed_origins(), "page": embed_page_url(state, host, id)})
+    };
     let _ = bicraft_http::write_response(
         stream,
         Status::Ok,
@@ -1034,6 +1158,9 @@ pub(super) fn serve(
     }
     // a native client's view (`apps/bicraft-desktop`): bearer credentials or the proxy's headers
     // only, never the browser cookie, so a cross-site form cannot mint a view and its token
+    // the owner's screen names its view: then the login cookie may sign these, and the view's
+    // token says the request comes from its page
+    let from_view = embed_admin_route(rest) && head.query_param("v").is_some();
     let caller = match embed_caller(state, peer, head, id, rest) {
         Some(c) => c?,
         None => authenticate(
@@ -1042,10 +1169,7 @@ pub(super) fn serve(
             head,
             host,
             id,
-            rest != "/api/session"
-                && rest != CONTROL_ROUTE
-                && rest != EMBED_TOKEN_ROUTE
-                && rest != EMBED_REVOKE_ROUTE,
+            from_view || (rest != "/api/session" && rest != CONTROL_ROUTE && !embed_admin_route(rest)),
         )?,
     };
     // a reader's model roles hold for every snapshot, interaction and export of this request
@@ -1059,6 +1183,10 @@ pub(super) fn serve(
     };
     let views = state.views(id);
     purge_doc_views(state, id, &views);
+    if from_view {
+        let Found { token, .. } = view_of(&views, &caller, head, state.now_ms())?;
+        same_origin(state, head, host, &token).map_err(|why| err(Status::Forbidden, why))?;
+    }
     let only = |stream: &mut Conn, allowed: &str| -> Option<Result<Done, Reject>> {
         (method != allowed).then(|| {
             bicraft_http::respond_status(stream, Status::MethodNotAllowed, &[("Allow", allowed)]);
@@ -1179,6 +1307,13 @@ pub(super) fn serve(
             }
             embed_revoke(stream, state, &caller, head, body, host, id)
         }
+        EMBED_LIST_ROUTE => {
+            super::reqlog::view("embed-tokens");
+            if let Some(r) = only(stream, "GET") {
+                return r;
+            }
+            embed_list(stream, state, &caller, host, id)
+        }
         "/api/close" => {
             super::reqlog::view("close");
             if let Some(r) = only(stream, "POST") {
@@ -1247,6 +1382,17 @@ pub(super) fn serve(
             }
             let rest = r.trim_start_matches(bicraft_view::DRAWN_ROUTE);
             contrast(stream, state, &views, &caller, head, id, &dir, rest, false)
+        }
+        r if r.starts_with(bicraft_view::FONT_ROUTE) => {
+            super::reqlog::view("font");
+            if let Some(r) = only(stream, "GET") {
+                return r;
+            }
+            let rest = r.trim_start_matches(bicraft_view::FONT_ROUTE);
+            let (status, body) = bicraft_view::font_answer(Some(&state.config.faces), rest);
+            let (mime, headers) = (bicraft_view::FONT_MIME, &bicraft_view::FONT_HEADERS);
+            let _ = bicraft_http::write_response(stream, status, mime, headers, &body);
+            Ok(Done::Answered)
         }
         r if r.starts_with("/api/asset/") => {
             super::reqlog::view("asset");
@@ -1546,6 +1692,13 @@ fn state_route(
         None => caller.access >= Access::Editor,
     };
     let prefixes = super::paths::workspace_prefixes(dir, &state.root);
+    // an owner's app offers the embed tokens screen (the server checks each request again)
+    let embed_admin = caller.access >= Access::Owner
+        && state
+            .config
+            .auth
+            .as_ref()
+            .is_some_and(|a| a.embed_key().is_some());
     // the view's kept snapshot while nothing it shows changed, with the last command now; else
     // a new one
     let (answer, served) = on_view(state, views, caller, id, dir, &doc, |s, served| {
@@ -1554,8 +1707,10 @@ fn state_route(
             seq,
             served: served.name(),
             editor,
+            embed_admin,
+            embed_exports: caller.embed_exports,
             doc: doc.is_some(),
-            roles: roles_key(caller.roles.as_ref()),
+            roles: caller.roles.clone(),
         });
         let hit = key
             .as_ref()
@@ -1599,6 +1754,15 @@ fn state_route(
                 .metrics
                 .viewer_snapshots_built
                 .fetch_add(1, Ordering::Relaxed);
+            if embed_admin && let Some(view) = built.snap.get_mut("view").and_then(Value::as_object_mut) {
+                view.insert("embed_tokens".into(), Value::Bool(true));
+            }
+            // a frame's app shows the exports its token allows (the server checks each one again)
+            if let Some(x) = caller.embed_exports
+                && let Some(view) = built.snap.get_mut("view").and_then(Value::as_object_mut)
+            {
+                view.insert("embed_export".into(), json!({"pdf": x.pdf, "data": x.data}));
+            }
             // workspace-relative paths only, in messages too (paths.rs)
             super::paths::scrub(&mut built.snap, &prefixes);
             // a document view's own session has assets of its own (its unsaved images)
@@ -1969,6 +2133,16 @@ fn interact(
         }
     };
     if bicraft_engine::is_view_export(&action) {
+        // a frame exports only what its token allows, whatever the page shows
+        let name = action.get("action").and_then(Value::as_str).unwrap_or_default();
+        if caller.embed_exports.is_some_and(|x| !x.allows(name)) {
+            super::reqlog::error("forbidden");
+            return reply(
+                stream,
+                Status::Forbidden,
+                json!({"ok": false, "error": "this embed token does not allow this export"}),
+            );
+        }
         let reader = match &doc {
             Some(DocView::Edit(_)) => false,
             Some(DocView::Read(_)) => true,

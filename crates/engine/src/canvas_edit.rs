@@ -27,7 +27,7 @@ use bicraft_report::{FieldRef, Page, Position, Report, Visual};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
-use crate::params::{allow, opt_str, str_param};
+use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::refs::{check_field, field_text};
 use crate::report::{
     KNOWN_VISUAL_TYPES, MAX_FIELDS, MAX_SIZE, MAX_VISUAL_TYPE, check_coordinate, check_size, new_object_name,
@@ -878,8 +878,9 @@ fn check_no_nesting(page: &Page, idx: &[usize]) -> Result<(), String> {
 }
 
 pub(crate) fn visual_move(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["page", "visuals"])?;
+    allow(p, &["page", "visuals", "within_page"])?;
     let key = str_param(p, "page")?;
+    let within_page = opt_bool(p, "within_page")?.unwrap_or(false);
     let list = p
         .get("visuals")
         .and_then(Value::as_array)
@@ -935,6 +936,15 @@ pub(crate) fn visual_move(s: &mut Session, p: &Value) -> Result<Value, String> {
         moves.push(Move { index: i, to });
     }
     check_no_nesting(page, &idx)?;
+    // the Format pane's Size and position card: a rectangle off the page is refused, not warned
+    if within_page {
+        for m in &moves {
+            let name = page.visuals.get(m.index).map_or("", |v| v.name.as_str());
+            if let Some(w) = outside_page_warning(page, &m.to) {
+                return Err(format!("visual `{name}`: {w}"));
+            }
+        }
+    }
     let page_name = page.name.clone();
     let (rows, warnings) = apply_moves(page, moves);
     if !rows.is_empty() {

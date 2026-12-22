@@ -862,7 +862,14 @@ impl<'c> Ctx<'c> {
         out.into_iter().map(|(_, ps, rows)| (ps, rows)).collect()
     }
 
+    /// The `ColumnStorage.Locale` of the columns written: the model culture's, whose rules their
+    /// dictionaries and orders follow (the engine reads a text column by its locale's rules, and
+    /// refuses a dictionary holding two texts these take as equal); for a culture without a known
+    /// identifier, the one most of the base's columns have.
     fn locale(&self) -> i64 {
+        if let Some(l) = self.model.culture.as_deref().and_then(bicraft_locale::lcid) {
+            return i64::from(l);
+        }
         let mut counts: HashMap<i64, usize> = HashMap::new();
         for r in self.st.t.rows("ColumnStorage").iter().map(Row) {
             if let Some(l) = r.int("Locale").filter(|&l| l != 0) {

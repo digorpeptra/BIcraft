@@ -934,7 +934,7 @@ fn the_view_tab_speaks_french() {
     header(&mut h, "Affichage");
     click(&mut h, "Qualité de colonne");
     profiled(&mut h);
-    h.get_by_label("Qualité de Qty: Valide 100 %, Erreur 0 %, Vide 0 %");
+    h.get_by_label("Qualité de Qty : Valide 100 %, Erreur 0 %, Vide 0 %");
     h.get_by_label("Profiler l'ensemble du jeu de données");
     h.get_by_label("Profilage de colonne basé sur les 1000 premières lignes");
     h.get_by_label("Distribution de colonne");
@@ -1384,7 +1384,7 @@ fn the_column_profile_draws_a_histogram_whose_ranges_filter_the_step() {
     assert_eq!(hist["kind"], "number");
     h.get_by_label("Histogram");
     // Qty is 2, 1 and 9: a bar per range, each labelled with its range and count
-    let bar = h.get_by_label_contains("2 – 3: 1 rows");
+    let bar = h.get_by_label_contains("2 – 3: 1 row");
     assert_eq!(bar.accesskit_node().role(), Role::Button);
     bar.click();
     steps(&mut h, 3);

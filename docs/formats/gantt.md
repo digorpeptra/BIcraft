@@ -103,7 +103,7 @@ text naming the days.
 
 Source: Power BI Desktop 2.160.1151.0 (Store edition, French UI), 2026-12-04: the Gantt of
 BIcraft's portfolio template (invented data) opened as written and in variants that change one
-set of properties each, captured with `tools/render-oracle/capture.ps1` (the drawn page and the
+set of properties each, captured with `oracles/render-oracle/capture.ps1` (the drawn page and the
 text nodes of the canvas). A second session the same day (Desktop 2.160.1151.0) opened a
 synthetic model of five tasks over twelve months in two categories, with Gantts from 500 to
 1240 px wide, fixed and automatic units, label sizes from 9 to 20 pt and `Columns` fields

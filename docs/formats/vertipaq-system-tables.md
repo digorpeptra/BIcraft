@@ -175,6 +175,22 @@ the child count of every row; Power BI stores value + 1 and −1 child counts on
    ([`data-sources.md`](data-sources.md), *Stored text*). *Encoder note*: the structural save
    dedupes string dictionaries this way (`TextStorage`); its output matched Desktop's own
    refresh value for value in en-US and fr-FR.
+   **The rules are those of the column's `Locale`** (Power BI Desktop 2.161.851.0, Store, French
+   UI, 2026-12-22; PBIX files BIcraft wrote in fr-FR, tr-TR and de-DE, opened, queried, refreshed
+   and saved; `crates/engine/tests/desktop/text_languages.json`). With every column marked 1033,
+   as BIcraft wrote them until then, Desktop refused the tr-TR file: its dictionary holds `ILIK`
+   and `ilik`, one value in en-US, and Desktop reported a duplicate value in a dictionary that
+   must hold each once. The fr-FR and de-DE files opened, but a refresh in Desktop regrouped them
+   by en-US rules (`MÜLLER` apart from `Müller`, so its rows lost their key). With the model
+   culture's own identifier the three files open, and the groups, sums and unmatched keys are
+   those BIcraft shows, before and after a refresh in Desktop, which keeps the identifier. A
+   refresh of tr-TR and az-Latn-AZ models merged `I` with `ı` and `İ` with `i`, and sorted `ı`
+   before `i`; an lt-LT model merged `I` with `i` only.
+   Columns of 40 words refreshed the same day in Desktop confirm finding 2 and place the words in
+   the column's language: fr-FR and fr-CA gave `cote`, `côte`, `coté`, `côté` and `eleve`, `élève`,
+   `élevé`, `élevè`; es-ES, pl-PL and en-GB gave `cote`, `coté`, `côte`, `côté` and `eleve`,
+   `élevé`, `élevè`, `élève`; tr-TR gave `h`, `ı`, `i`, `j`. BIcraft's writer stores the French and Turkish orders,
+   and its own sorts follow them ([export-data.md](export-data.md), "The model's language").
 4. Values the engine considers equal but keeps apart (`æ`/`ae`, `ĳ`/`ij`, `é`/`e◌́`, `ß`/`ss`,
    soft-hyphen variants) come out in an order that is not even consistent across columns of
    one model, i.e. depends on the engine's sort algorithm, not on the strings.

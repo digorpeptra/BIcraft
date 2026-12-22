@@ -10,8 +10,8 @@ rust-version.workspace = true
 exclude.workspace = true
 
 [dependencies]
-# SHA-256 and HMAC-SHA256, from the ring rustls already uses (crates/azstorage, crates/cosmosdb).
-ring = "0.17"
+# SHA-256 and HMAC-SHA256, from the aws-lc-rs rustls already uses (crates/azstorage, crates/cosmosdb).
+aws-lc-rs.workspace = true
 
 [lints]
 workspace = true

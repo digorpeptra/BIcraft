@@ -118,6 +118,8 @@ pub(crate) struct ServeOptions {
     pub viewer_copies: Option<usize>,
     /// `--max-viewers N`: browser views kept per workspace (default 256).
     pub max_viewers: Option<usize>,
+    /// `--font-dir DIR`, repeatable: fonts for the characters the browser app lacks.
+    pub font_dirs: Vec<PathBuf>,
     /// `--max-concurrent-reads N`: read-only calls running at once on one workspace (default 4).
     pub max_concurrent_reads: Option<usize>,
     /// `--max-views-per-user N`: document views (browser tabs on their own file) one identity
@@ -183,6 +185,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
     let (mut max_connections, mut max_connections_per_address) = (None, None);
     let (mut no_viewer, mut viewer_copies, mut max_viewers) = (false, None, None);
     let mut max_concurrent_reads = None;
+    let mut font_dirs = Vec::new();
     let (mut max_views_per_user, mut max_views, mut view_idle_secs) = (None, None, None);
     let (mut recovery_dir, mut allow_autosave) = (None, false);
     let (mut viewer_control, mut viewer_control_file) = (false, None);
@@ -239,6 +242,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
             "--viewer-control" => viewer_control = true,
             "--viewer-control-file" => viewer_control_file = Some(PathBuf::from(value(&mut it, a)?)),
             "--viewer-copies" => viewer_copies = Some(number(a, value(&mut it, a)?)?),
+            "--font-dir" => font_dirs.push(PathBuf::from(value(&mut it, a)?)),
             "--max-viewers" => max_viewers = Some(number(a, value(&mut it, a)?)?),
             "--max-views-per-user" => max_views_per_user = Some(number(a, value(&mut it, a)?)?),
             "--max-views" => max_views = Some(number(a, value(&mut it, a)?)?),
@@ -409,6 +413,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
         no_viewer,
         viewer_copies,
         max_viewers,
+        font_dirs,
         max_concurrent_reads,
         max_views_per_user,
         max_views,
@@ -608,6 +613,13 @@ pub(crate) fn auth_config(
         if let Some(h) = &flags.proxy_cert_header {
             p.cert_header = Some(h.clone()).filter(|h| !h.is_empty());
         }
+    }
+    // set by the workspace controller on its pods (docs/kubernetes.md, "The gateway")
+    if let Some(h) = env("BICRAFT_GATEWAY_SCOPE_HEADER").filter(|h| !h.is_empty()) {
+        c.proxy
+            .as_mut()
+            .ok_or("BICRAFT_GATEWAY_SCOPE_HEADER needs --trusted-proxy (the gateway's address)")?
+            .scope_header = Some(h);
     }
     c.require_bound_tokens |= flags.require_bound_tokens;
     // editor grants, then reader grants (docs/auth.md "Roles": the highest matching access wins,
@@ -821,6 +833,7 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     config.metrics_workspace_label = o.metrics_workspace_label;
     config.metrics_tls = o.metrics_tls;
     config.viewer = !o.no_viewer;
+    config.faces = crate::view_cmd::faces(o.font_dirs);
     if let Some(n) = o.viewer_copies {
         config.viewer_copies = n;
     }
@@ -1165,10 +1178,13 @@ fn drain_summary(r: &DrainReport) -> String {
 }
 
 /// The arguments of `serve token embed --secret-file F --workspace W --file PATH [--ttl SECS]
-/// [--role R]... [--user U]`: the secret's file and the token's contents.
+/// [--role R]... [--user U] [--custom-data TEXT] [--allow-export pdf|data]...`: the secret's file
+/// and the token's contents.
 fn embed_request(args: &[String]) -> Result<(PathBuf, bicraft_auth::embed::EmbedRequest), Failure> {
     let (mut secret, mut workspace, mut file, mut ttl, mut user) = (None, None, None, None, None);
+    let mut custom_data = None;
     let mut roles = Vec::new();
+    let mut exports = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let flag = a.as_str();
@@ -1185,15 +1201,21 @@ fn embed_request(args: &[String]) -> Result<(PathBuf, bicraft_auth::embed::Embed
             }
             "--role" => roles.push(value(&mut it, flag)?.to_string()),
             "--user" => user = Some(value(&mut it, flag)?.to_string()),
+            "--custom-data" => custom_data = Some(value(&mut it, flag)?.to_string()),
+            "--allow-export" => exports.push(value(&mut it, flag)?),
             other => return Err(usage(format!("serve token embed: unexpected argument `{other}`"))),
         }
     }
     let need = |what: &str| usage(format!("serve token embed needs {what}"));
+    let exports = bicraft_auth::embed::Exports::from_names(exports)
+        .ok_or_else(|| usage("--allow-export takes `pdf` or `data`"))?;
     let request = bicraft_auth::embed::EmbedRequest {
         workspace: workspace.ok_or_else(|| need("--workspace ID"))?,
         file: file.ok_or_else(|| need("--file PATH (workspace-relative)"))?,
         roles,
         user,
+        custom_data,
+        exports,
         ttl_secs: ttl.unwrap_or(bicraft_auth::embed::DEFAULT_TTL_SECS),
     };
     let secret = secret
@@ -1603,7 +1625,10 @@ mod tests {
         let env = env_of(&[
             ("BICRAFT_OIDC_ISSUERS", "https://accounts.google.com"),
             ("BICRAFT_AUTH_GRANTS", "email:ana@example.com=sales;token:ci=*"),
-            ("BICRAFT_AUTH_READER_GRANTS", "token:dash=*"),
+            (
+                "BICRAFT_AUTH_READER_GRANTS",
+                "token:dash=*;group:west=sales:West,North%20West",
+            ),
             ("BICRAFT_TRUSTED_PROXIES", "192.168.0.0/16, ::1"),
         ]);
         let c = auth_config(&o.auth, &env).unwrap().unwrap();
@@ -1615,7 +1640,7 @@ mod tests {
         assert_eq!(p.user_header, "Remote-User");
         assert_eq!(p.cert_header.as_deref(), Some("X-Ssl-Client-S256"));
         assert!(c.require_bound_tokens);
-        assert_eq!(c.acl.grants.len(), 5);
+        assert_eq!(c.acl.grants.len(), 6);
         let readers: Vec<String> = c
             .acl
             .grants
@@ -1623,7 +1648,18 @@ mod tests {
             .filter(|g| g.access == Access::Reader)
             .map(|g| format!("{:?}", g.subject))
             .collect();
-        assert_eq!(readers, ["Token(\"dash\")", "Group(\"viewers\")"]);
+        assert_eq!(
+            readers,
+            ["Token(\"dash\")", "Group(\"west\")", "Group(\"viewers\")"]
+        );
+        let roles: Vec<&str> = c
+            .acl
+            .grants
+            .iter()
+            .flat_map(|g| &g.model_roles)
+            .map(String::as_str)
+            .collect();
+        assert_eq!(roles, ["West", "North West"]);
         assert_eq!(c.public_url.as_deref(), Some("https://bi.example.com"));
         Authenticator::new(c).unwrap();
         // errors: header without proxy, audience without issuer, bad grant, bad CIDR, URL alone
@@ -1632,6 +1668,8 @@ mod tests {
             (vec!["--oidc-audience", "a"], "--oidc-issuer"),
             (vec!["--grant", "nobody"], "SUBJECT=WORKSPACES"),
             (vec!["--reader-grant", "nobody"], "SUBJECT=WORKSPACES"),
+            (vec!["--reader-grant", "group:west=sales:"], "role name"),
+            (vec!["--grant", "group:west=sales:West"], "reader grant"),
             (vec!["--trusted-proxy", "10.0.0.0/99"], "CIDR"),
             (vec!["--public-url", "https://x.example"], "authentication mode"),
         ] {
@@ -1703,6 +1741,10 @@ mod tests {
             "East",
             "--user",
             "ana@example.com",
+            "--custom-data",
+            "tenant-7",
+            "--allow-export",
+            "data",
         ]))
         .unwrap();
         assert_eq!(file, good);
@@ -1711,6 +1753,19 @@ mod tests {
             ("sales", "reports/sales.pbip")
         );
         assert_eq!(r.ttl_secs, bicraft_auth::embed::DEFAULT_TTL_SECS);
+        assert_eq!(r.custom_data.as_deref(), Some("tenant-7"));
+        assert!(r.exports.data && !r.exports.pdf);
+        let all = [
+            "--secret-file",
+            secret,
+            "--workspace",
+            "w",
+            "--file",
+            "a.pbip",
+            "--allow-export",
+            "all",
+        ];
+        assert!(embed_request(&args(&all)).is_err(), "an unknown export");
         for bad in [
             vec!["--secret-file", secret, "--file", "a.pbip"],
             vec![

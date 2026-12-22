@@ -29,8 +29,8 @@ const GAP: f32 = 12.0;
 
 fn tlang(l: Lang) -> bicraft_templates::Lang {
     match l {
-        Lang::En => bicraft_templates::Lang::En,
         Lang::Fr => bicraft_templates::Lang::Fr,
+        _ => bicraft_templates::Lang::En,
     }
 }
 
@@ -71,7 +71,7 @@ pub fn section(app: &mut App, ui: &mut Ui, category: &mut Option<&'static str>) 
             *category = None;
         }
         for (id, en, fr) in bicraft_templates::CATEGORIES {
-            let name = if l == Lang::Fr { *fr } else { *en };
+            let name = l.t(en, fr);
             if ui.selectable_label(*category == Some(*id), name).clicked() {
                 *category = Some(id);
             }
@@ -80,7 +80,12 @@ pub fn section(app: &mut App, ui: &mut Ui, category: &mut Option<&'static str>) 
     let list = shown(l, *category);
     if *category != before {
         // the status bar is the polite live region
-        app.status = format!("{} {}", list.len(), l.t("templates", "modèles"));
+        app.status = crate::trn!(
+            l,
+            list.len(),
+            ["{n} template", "{n} templates"],
+            ["{n} modèle", "{n} modèles"]
+        );
     }
     ui.add_space(8.0);
     let cols = ((ui.available_width() + GAP) / (CARD_W + GAP)).floor().max(1.0) as usize;

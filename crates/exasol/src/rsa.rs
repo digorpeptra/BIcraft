@@ -7,10 +7,10 @@
 //!
 //! Role: authenticate connector
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use num_bigint::BigUint;
-use ring::rand::{SecureRandom, SystemRandom};
 
 /// Smallest and largest moduli accepted (bits).
 pub const MIN_BITS: u64 = 1024;

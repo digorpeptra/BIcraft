@@ -715,10 +715,12 @@ fn picked_image(app: &mut App, go: bool) {
         Some(Err(e)) => app.error = Some(format!("✕ {e}")),
         Some(Ok((name, bytes))) => {
             if bytes.len() > MAX_IMAGE_BYTES {
-                app.error = Some(format!(
-                    "✕ {name}: {} ({} MB)",
-                    l.t("the image is larger than the limit", "l'image dépasse la limite"),
-                    MAX_IMAGE_BYTES >> 20
+                app.error = Some(crate::tr!(
+                    l,
+                    "✕ {name}: the image is larger than the limit ({max} MB)",
+                    "✕ {name} : l'image dépasse la limite ({max} MB)",
+                    name,
+                    max = MAX_IMAGE_BYTES >> 20
                 ));
                 return;
             }

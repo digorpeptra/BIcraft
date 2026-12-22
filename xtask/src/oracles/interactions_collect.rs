@@ -1,6 +1,6 @@
 //! `oracle-gen interactions DIR collect [OUT.json]`: turns one recording of the interaction
 //! oracle (`DIR/raw/`: `instance.json`, `trace.jsonl`, `readings.json`, `results.json`, written by
-//! xtask/interaction-oracle/record.ps1) into the versioned corpus
+//! oracles/interaction-oracle/record.ps1) into the versioned corpus
 //! `testsupport/interaction_oracle/corpus.json` (format: docs/interaction-oracle.md), and copies
 //! the model next to it.
 //!

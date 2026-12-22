@@ -18,7 +18,10 @@ and v0.4.0 (2026-12-04) followed.
 1. Set the version in the workspace `Cargo.toml` (`[workspace.package] version`). Both programs
    take it from there; `bicraft-cli --version` prints it with the git commit the binary was built
    from, `bicraft --version` prints `bicraft <version>`.
-2. On Windows, from the repository:
+2. Before the release, on an idle machine, compare the window's speed with the previous release's:
+   `cargo xtask ui-speed --base <its commit or tag>` ([ui-perf.md](ui-perf.md#comparing-two-builds)),
+   and look into every measure marked `SLOWER` (`--runs 5` to confirm one).
+3. On Windows, from the repository:
 
    ```sh
    cargo xtask dist                       # both archives into ~/bicraft-dist

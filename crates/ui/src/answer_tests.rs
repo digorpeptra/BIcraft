@@ -115,3 +115,11 @@ fn counts_are_grouped() {
     assert_eq!(count(1_234_567, Lang::Fr), "1 234 567");
     assert_eq!(count(12, Lang::En), "12");
 }
+
+#[test]
+fn a_count_agrees_with_its_word() {
+    assert_eq!(rows_text(1, Lang::En), "1 row");
+    assert_eq!(columns_text(1, Lang::En), "1 column");
+    assert_eq!(rows_text(12_345, Lang::En), "12,345 rows");
+    assert_eq!(rows_text(1, Lang::Fr), "1 ligne");
+}

@@ -25,6 +25,9 @@
 //!                                                           # file.diff (any formats; docs/diff.md)
 //! bicraft-cli diff --git REV1 [REV2] PATH [options]        # a project between git revisions
 //! bicraft-cli diff --textconv FILE                         # git textconv (file.textconv)
+//! bicraft-cli merge BASE OURS THEIRS [-o OUT] [--report FILE] [--path NAME]
+//!                                                           # file.merge: a 3-way merge by object
+//! bicraft-cli merge-driver %O %A %B %P                     # git merge driver (docs/diff.md)
 //! bicraft-cli validate-dax EXPRESSION [--model PATH] [--table T]
 //! bicraft-cli validate-dax-query (QUERY | --file PATH) [--model PATH]
 //! bicraft-cli validate-m (EXPRESSION | --file PATH) [--model PATH]
@@ -57,7 +60,7 @@
 //!                                                           # graceful drain on SIGTERM / Ctrl+C
 //! bicraft-cli serve token create --name NAME [--role R]... [--group G]...  # a new API token (hash entry)
 //! bicraft-cli serve token hash                             # hash entry of a token read on stdin
-//! bicraft-cli serve token embed --secret-file F --workspace W --file PATH [--ttl SECS] [--role R]... [--user U]
+//! bicraft-cli serve token embed --secret-file F --workspace W --file PATH [--ttl SECS] [--role R]... [--user U] [--custom-data TEXT] [--allow-export pdf|data]...
 //!                                                           # an embed token (docs/embedding.md)
 //! bicraft-cli serve token embed-secret                     # a new embed secret
 //! bicraft-cli controller --config F [--listen ADDR] [--kube-api URL] [--namespace NS] [--admin SUBJECT]...
@@ -116,6 +119,7 @@ mod controller_cmd;
 mod diff_cmd;
 mod env_cmd;
 mod import_cmd;
+mod merge_cmd;
 mod refresh_cmd;
 mod render_cmd;
 mod serve_cmd;
@@ -150,6 +154,10 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
                         [--ignore-positions] [--ignore-whitespace] [--exit-code]
        bicraft-cli diff --git REV1 [REV2] PATH [diff options]   (REV2 omitted: the working tree)
        bicraft-cli diff --textconv FILE
+       bicraft-cli merge BASE OURS THEIRS [-o OUT] [--report FILE] [--path NAME]
+                         (3-way merge by object of a .tmdl file, model.bim or PBIR JSON file;
+                         exit 1 when conflicts are left: docs/diff.md, Merging branches)
+       bicraft-cli merge-driver %O %A %B %P   (git merge driver: the result goes into %A)
        bicraft-cli import SOURCE TARGET [--measure SEL]... [--table SEL]... [--column TABLE[COLUMN]]...
                           [--calculation-group SEL]... [--function SEL]... [--expression SEL]... [--role SEL]...
                           [--page SEL]... [--visual PAGE/VISUAL]... [--target-page PAGE] [--bookmark SEL]... [--theme]
@@ -194,12 +202,12 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
                          [--oidc-issuer URL]... [--oidc-audience AUD]... [--oidc-scope SCOPE]...
                          [--api-tokens FILE] [--trusted-proxy CIDR]... [--proxy-user-header H]
                          [--proxy-email-header H] [--proxy-groups-header H] [--proxy-cert-header H]
-                         [--require-bound-tokens] [--grant SUBJECT=WORKSPACES]... [--reader-grant SUBJECT=WORKSPACES]...
+                         [--require-bound-tokens] [--grant SUBJECT=WORKSPACES]... [--reader-grant SUBJECT=WORKSPACES[:ROLES]]...
                          [--embed-origin ORIGIN]... [--embed-secret-file FILE]
                          [--tls-cert FILE --tls-key FILE [--tls-client-ca FILE [--tls-client-crl FILE]... [--tls-client-ocsp off|prefer|require] [--tls-require-client-cert]] [--metrics-tls]]
                          [--max-upload-bytes N] [--shutdown-grace SECS] [--idle-timeout SECS]
                          [--ready-memory-percent P] [--drain-on-stdin-close]
-                         [--no-viewer] [--viewer-copies N] [--max-viewers N]
+                         [--no-viewer] [--viewer-copies N] [--max-viewers N] [--font-dir DIR]...
                          [--max-concurrent-reads N] [--max-views-per-user N] [--max-views N] [--view-idle SECS]
                          [--recovery-dir DIR] [--allow-autosave] [--read-only]
                          [--viewer-control [--viewer-control-file F]] [--local-offset ±HH:MM|MIN|UTC|machine]
@@ -213,7 +221,7 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
                          docs/web-deployment.md)
        bicraft-cli serve token create --name NAME [--role ROLE]... [--group GROUP]...
        bicraft-cli serve token hash   (reads a token on stdin, prints its tokens-file entry)
-       bicraft-cli serve token embed --secret-file FILE --workspace ID --file PATH [--ttl SECS] [--role ROLE]... [--user NAME]
+       bicraft-cli serve token embed --secret-file FILE --workspace ID --file PATH [--ttl SECS] [--role ROLE]... [--user NAME] [--custom-data TEXT] [--allow-export pdf|data]...
                          (a short-lived embed token for one report, reader access: docs/embedding.md)
        bicraft-cli serve token embed-secret   (a new random secret for --embed-secret-file)
        bicraft-cli controller --config FILE [--listen 127.0.0.1:7979] [--kube-api URL] [--namespace NS]
@@ -237,7 +245,7 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
                           GUID.VERSION.pbiviz; several names or --all write into a folder)
        bicraft-cli view PATH [--port N] [--open] [--data-root DIR] [--lang TAG] [--culture NAME]
                          [--as-of YYYY-MM-DD] [--cache-abf CACHE.abf] [--no-open-button] [--read-only]
-                         [--ui html|egui] [--control [--control-file F]]
+                         [--ui html|egui] [--control [--control-file F]] [--font-dir DIR]...
                          (egui: the desktop app's UI in the browser at /app/, docs/webui.md; --control:
                          the UI control channel relayed to that page, its token in an owner-only file)
        bicraft-cli ui [--control FILE | --view | --serve] [--url URL] [--workspace ID] [--view-id V]
@@ -286,6 +294,7 @@ fn usage(msg: impl Into<String>) -> Failure {
 }
 
 fn main() -> ExitCode {
+    bicraft_http::install_crypto_provider();
     let mut args = Vec::new();
     for a in std::env::args_os().skip(1) {
         match a.into_string() {
@@ -406,6 +415,8 @@ fn dispatch(args: &[String]) -> u8 {
         Some("rdl") => rdl(rest),
         Some("convert") => convert(rest),
         Some("diff") => diff_cmd::diff(rest),
+        Some("merge") => merge_cmd::merge(rest),
+        Some("merge-driver") => merge_cmd::merge_driver(rest),
         Some("import") => import_cmd::import(rest),
         Some("validate-dax") => validate_dax(rest),
         Some("validate-model") => validate_model(rest),

@@ -113,7 +113,7 @@ Observed in Desktop (test `save`):
 | Id | Content |
 |---|---|
 | save | one tree (`Total` by Region, Category, Channel, Segment, Product) expanded in Desktop's UI: Region, "High value" under South, a click on East, Segment under Store, "Low value" under Retail; saved after each step and read back |
-| D01–D23 | `cargo xtask oracle-gen decomp`: one tree per page with a written expansion state (see `xtask/src/oracles/decomp.rs` for each page's note), opened in Desktop and read (`xtask/decomposition-tree-oracle/read.mjs`); the corpus is `testsupport/decomp_oracle/corpus.json` |
+| D01–D23 | `cargo xtask oracle-gen decomp`: one tree per page with a written expansion state (see `xtask/src/oracles/decomp.rs` for each page's note), opened in Desktop and read (`oracles/decomposition-tree-oracle/read.mjs`); the corpus is `testsupport/decomp_oracle/corpus.json` |
 | X01–X14 | 2026-12-17, Desktop 2.161.732.0: trees of ours on the same model (negative values, `axisStart`/`axisEnd`, bar colours, a Tooltips field, long levels at heights from 300 to 960 px), read the same way, the scroll arrows clicked and a bar hovered; the values are in `crates/render/tests/desktop/decomp_tree.json` |
 | D01–D33 on 2.161 | 2026-12-17, Desktop 2.161.732.0: D01–D23 recorded again and D24–D33 added (negatives under parent and root scaling, an axis range around zero, a measure on `positiveBarColor`, column Tooltips fields, levels of 15 to 42 members, a 300 px tree), with the scroll arrows' places and D28's tooltip; `testsupport/decomp_oracle/corpus.json`, the 2.159.1231.0 recording kept as `corpus-2.159.json` |
 

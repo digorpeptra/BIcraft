@@ -33,7 +33,7 @@ pub struct DrillUi {
     /// The tooltip asked for: (visual, point).
     pub asked: Option<(String, Value)>,
     /// The tooltip page drawn: (snapshot seq, page index) and its texture.
-    tip_tex: Option<((u64, usize), TextureHandle, Vec2)>,
+    pub(crate) tip_tex: Option<((u64, usize), TextureHandle, Vec2)>,
     fonts: Option<bicraft_render::FontBook>,
     /// A cross-report step waiting for the other report to load: its file name and the action
     /// it then gets.
@@ -261,7 +261,7 @@ pub fn header(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
         let id = ui.scope_id().with(("bicraft-drill-role", &name));
         let resp = ui.interact(r, id, Sense::click());
         let shown = role_word(l, current);
-        let label = format!("{}: {shown}", l.t("Drill on", "Explorer sur"));
+        let label = crate::tr!(l, "Drill on: {shown}", "Explorer sur : {shown}", shown);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
         let bg = if resp.hovered() { t.hover } else { t.card };
         ui.painter().rect_filled(r, egui::CornerRadius::same(3), bg);
@@ -484,9 +484,9 @@ pub fn expand_buttons(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> boo
         }
         let words = path_words(&path);
         let label = if open {
-            format!("{} {words}", l.t("Collapse", "Réduire"))
+            crate::tr!(l, "Collapse {words}", "Réduire {words}", words)
         } else {
-            format!("{} {words}", l.t("Expand", "Développer"))
+            crate::tr!(l, "Expand {words}", "Développer {words}", words)
         };
         let id = ui.scope_id().with(("bicraft-matrix-pm", &visual, &words));
         let resp = ui.interact(screen, id, Sense::click());
@@ -819,7 +819,11 @@ pub fn tooltip(app: &mut App, ui: &Ui, resp: &Response, hit: Option<&bicraft_ren
         let w = dim("width", 320.0) as f32;
         let scale = (MAX_TIP_W / w).min(1.0);
         let ppp = ui.ctx().pixels_per_point();
-        let fonts = app.drill.fonts.get_or_insert_with(crate::pages::font_book);
+        let faces = app.faces.shared();
+        let fonts = app
+            .drill
+            .fonts
+            .get_or_insert_with(|| crate::pages::font_book_with(faces));
         let img = crate::pages::render(
             &loaded.snap,
             &loaded.assets,

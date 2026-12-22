@@ -8,7 +8,7 @@
 //! Input is hostile: every read is bounds-checked, composite glyphs are followed to a bounded
 //! depth, and sizes come from the file's own tables only.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Facts about a face that a PDF font descriptor needs.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,7 +86,7 @@ fn face_offset(data: &[u8], index: u32) -> Option<usize> {
 }
 
 /// The face's tables: (tag, bytes), in directory order.
-fn tables(data: &[u8], index: u32) -> Option<Vec<([u8; 4], &[u8])>> {
+pub(crate) fn tables(data: &[u8], index: u32) -> Option<Vec<([u8; 4], &[u8])>> {
     let off = face_offset(data, index)?;
     let n = usize::from(u16_at(data, off.checked_add(4)?)?);
     if n > 256 {
@@ -254,6 +254,33 @@ fn components(glyph: &[u8]) -> Vec<u16> {
         if flags & 0x0020 == 0 {
             break;
         }
+    }
+    out
+}
+
+/// A `cmap` table of these characters only (platform 3, encoding 10, format 12).
+pub(crate) fn cmap(glyphs: &BTreeMap<char, u16>) -> Vec<u8> {
+    let mut groups: Vec<[u32; 3]> = Vec::new();
+    for (c, g) in glyphs {
+        let (c, g) = (u32::from(*c), u32::from(*g));
+        match groups.last_mut() {
+            Some([start, end, first]) if *end + 1 == c && *first + (c - *start) == g => *end = c,
+            _ => groups.push([c, c, g]),
+        }
+    }
+    let count = u32::try_from(groups.len()).unwrap_or(0);
+    let mut out = Vec::new();
+    for x in [0u16, 1, 3, 10] {
+        out.extend_from_slice(&x.to_be_bytes());
+    }
+    out.extend_from_slice(&12u32.to_be_bytes());
+    out.extend_from_slice(&12u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    for x in [count.saturating_mul(12).saturating_add(16), 0, count] {
+        out.extend_from_slice(&x.to_be_bytes());
+    }
+    for x in groups.iter().flatten() {
+        out.extend_from_slice(&x.to_be_bytes());
     }
     out
 }

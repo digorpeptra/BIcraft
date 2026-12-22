@@ -1,5 +1,5 @@
 {
- "source": "Power BI Desktop 2.160.1233.0 (Store, French UI), 2026-12-13: the synthetic report of `cargo xtask oracle-gen settle`, opened and refreshed in Desktop; the cells each table or matrix showed, read from the page DOM with tools/render-oracle/cells.mjs, numbers parsed from their displayed text. A blank cell is null; `at` names the row (and matrix column) members, null at a total. The long tables keep their first five rows.",
+ "source": "Power BI Desktop 2.160.1233.0 (Store, French UI), 2026-12-13: the synthetic report of `cargo xtask oracle-gen settle`, opened and refreshed in Desktop; the cells each table or matrix showed, read from the page DOM with oracles/render-oracle/cells.mjs, numbers parsed from their displayed text. A blank cell is null; `at` names the row (and matrix column) members, null at a total. The long tables keep their first five rows.",
  "tables": {
   "Reg": "Group,Region,Category,Value\nG1,A,X,30\nG1,A,Y,5\nG1,B,X,10\nG1,B,Y,22\nG1,C,X,60\nG1,C,Y,15\nG2,D,X,20\nG2,D,Y,35\nG2,E,X,50\nG2,E,Y,45\nG2,F,X,40\nG2,F,Y,52\n",
   "Mon": "Month,MonthNo,Value\nJan,1,10\nFeb,2,20\nMar,3,30\nApr,4,40\nMay,5,50\nJun,6,60\n",

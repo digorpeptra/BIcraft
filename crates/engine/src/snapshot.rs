@@ -255,6 +255,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
             rows_per_visual: limits.data_rows_per_visual,
             top_rows: false,
             offset: 0,
+            reduce: false,
             table_rows: preview::STORAGE_TABLE_ROWS,
             fallback_rows: limits.data_table_rows,
             budget: Duration::from_millis(limits.data_budget_ms),

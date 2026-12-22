@@ -10,6 +10,264 @@ files.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-23
+
+### Security
+
+- An embed frame exports nothing unless its token allows it. Before, the frame showed no button
+  but its view answered every export a reader may ask for, and without model roles the frame's
+  token could Convert and download the whole report. A site that relied on those requests adds
+  `export` to the tokens it asks for.
+
+### Added
+
+- The interface speaks German, Spanish, Brazilian Portuguese, Japanese and Simplified Chinese
+  as well as English and French. These translations are automatic and wait for the review of
+  native speakers, the French too: the app says so and links to the file to correct. The
+  words BIcraft writes in a visual (titles, totals, slicers) exist in Simplified Chinese too (G257).
+- The interface's language is chosen in the app, on the start screen or in Options › Global ›
+  Regional settings, each language under its own name, and is kept in the settings; until then it
+  is the system's, and `--lang` names another for one window. A language is now one file,
+  `crates/ui/lang/<tag>.json`, that a translator edits without touching code; a phrase it lacks
+  shows in English, and one no native speaker has read says so, with a link to the file.
+  How to add a language is in `docs/translating.md` (G257).
+- `bicraft-cli merge`, and git's merge-driver form `bicraft-cli merge-driver %O %A %B %P`,
+  merge two branches of a PBIP project file by object: a `.tmdl` file, `model.bim`, or a PBIR
+  `report.json`, `pages.json`, `page.json`, `visual.json` or bookmark file. Two measures added to
+  one table on two branches, or a visual moved on one branch and retitled on the other, merge
+  clean. A save that only reorders objects is not a change, and a rename recognised by
+  `lineageTag` follows the object. A property changed on both sides is a conflict, reported by
+  object and property; in a `.tmdl` file, an expression or a description gets git's conflict
+  markers around that object's lines only. The engine command is `file.merge`; the git setup is
+  in `docs/diff.md`, "Merging branches".
+- The Format pane formats several selected visuals at once: the cards they share, a value that
+  differs among them shown as Mixed, each edit one command over all of them (one undo step).
+  `visual.format`, `visual.set_title`, `visual.axis` and `visual.tooltip_page` take `visuals`,
+  all or nothing. A selected group's Format pane offers Select its visuals.
+- The Data pane's search box: Enter or Down arrow takes the focus to the first match.
+- A slicer item whose label is cut with an ellipsis shows it whole in its tooltip.
+- The language server checks, completes and explains the M of a TMDL file's partitions and
+  shared expressions in place, as it does a `.m` file, and reads a TMDL file's DAX as the whole
+  expression the cursor is in, not only its line; it lists a file's outline (document symbols)
+  and the references to a table, column or measure across the project's DAX, and renames one
+  across the project's files as the engine's rename does, refused with its message where it refuses;
+  it offers the fixes of `model.analyze`'s findings as quick fixes in a TMDL file, and reads again
+  the files changed outside the editor when the client reports them (G214).
+- The language server formats a TMDL file (the model writer's indentation, blank lines and
+  spacing, its DAX and M laid out) keeping every entry, description, annotation and line ending,
+  and returns no edit when the result would not read back as the same entries. It reads a
+  `model.bim` project from the open `model.bim` buffer, with go to definition to the object's line
+  there, and a rename rewrites the bodies of a `.dax` query's `DEFINE FUNCTION`s (G214).
+- The Format pane's General cards start with Size and position: the X, Y, width and height of
+  one visual, several selected ones (Mixed where they differ) or a group, in report pixels, and
+  Lock aspect ratio. Each edit is one undo step; a value off the page is refused and the card
+  says why. `visual.move` takes `within_page`, which refuses such a rectangle instead of
+  warning.
+- In the browser, the viewer and the embed page give screen readers the report in words: the page's
+  name, each visual's title, alt text and values, and the window's messages (G162).
+- `CUSTOMDATA()` in role filters and measures: the text an embed token (`custom_data`,
+  `bicraft-cli serve token embed --custom-data`) or a reader grant of the configuration file
+  carries, blank without one; it was an unsupported function (G162).
+- `--reader-grant SUBJECT=WORKSPACES:ROLES` and `BICRAFT_AUTH_READER_GRANTS` name the model roles a
+  reader sees the data through, as the configuration file's `model_roles` does
+  (`group:west=sales:West,North%20West`) (G162).
+- Connected to a BIcraft server, an owner makes embed tokens in the app (desktop and browser):
+  an **Embed** button in the status bar opens a dialog that makes a token for the open report
+  (lifetime, model roles, user name, custom data), shows it once with the HTML that frames it,
+  lists the tokens this server process issued and revokes them. The server gains
+  `GET /w/<id>/view/embed-tokens`, owner only, without any token in it, and `embed-token` now
+  answers the address of the embed page (`docs/embedding.md`, "The owner's screen").
+- An embed token may allow its frame to export the page to PDF and print it (`export: ["pdf"]`),
+  to export a visual's data (`["data"]`), or both (`--allow-export` on the command line, two boxes
+  in the owner's screen); the frame then shows the controls, and the file holds only what the
+  token's roles let its reader see (`docs/embedding.md`, "Export and print").
+- The app draws Chinese, Japanese, Korean, Thai, Hindi, Arabic and Hebrew text, on its pages and in
+  its own panes, instead of boxes: on the desktop with the computer's fonts (`BICRAFT_FONT_DIRS`
+  first), in the browser with fonts its server makes for the characters needed, from
+  `--font-dir DIR` (new on `bicraft-cli view` and `serve`), `BICRAFT_FONT_DIRS` or its system's
+  fonts. Chinese characters follow the model's language, then the app's. Hebrew and Arabic
+  are not reordered yet: numbers beside them, and in the panes the words of a phrase, are in the
+  wrong order, and the app says so
+  ([render.md](docs/render.md#characters-the-bundled-faces-lack-in-the-app-2026-12-22)).
+- Five more cultures: Basque (eu-ES), Galician (gl-ES), Kazakh (kk-KZ), Serbian in Cyrillic
+  (sr-Cyrl-RS) and Thai (th-TH): numbers, currency, percentages, dates, display units and sort
+  order. Thai dates are written with the years of the Buddhist era, and read in either. Their data
+  is Unicode CLDR's and was not compared with Power BI Desktop
+  ([locales.md](docs/formats/locales.md#five-cultures-from-cldr-alone-2026-12-22)).
+
+### Changed
+
+- A line, area, column or combo chart over a continuous axis chooses the points it draws while
+  its result is evaluated instead of once every row is written: its whole range of 1,000,000
+  categories took 0.54 to 1.06 s instead of 3.6 to 5.3 s (BIcraft's own numbers, one Windows
+  machine shared with other builds), and the result kept for its next reads holds the points
+  drawn only. The points drawn are the same (G212).
+- The Power Query editor keeps each step's preview once read: showing a step again, renaming a
+  step or renaming a query evaluates nothing, an edit reads again only the steps from it down,
+  and steps clicked while a preview is read wait for it, only the last one being read next.
+  Home › Refresh preview reads the step shown again. The folding indicators of a query that
+  calls no connector are given without evaluating its steps. On a 30-step query over a
+  1,000,000-row CSV file, an edit of step 3 took 0.15 s instead of 61 s, renaming a step 0.04 s
+  instead of 102 s, opening the editor 41 s instead of 95 s (BIcraft's own numbers, one Windows
+  machine; G221).
+- A Power Query preview starts from the steps an earlier preview of the session evaluated in
+  full: an edit of a step below a group by no longer reads the source file and groups it again,
+  the group by's table being kept (at most 128 MiB of tables, a source file changed on disk read
+  again, Home › Refresh preview dropping them all). `query.preview` answers which steps it read
+  from kept tables (`kept_steps`) and which it evaluated (`evaluated_steps`), and takes
+  `refresh: true`. In the desktop app, showing another step while a preview is read stops that
+  preview, which answers "cancelled by the client" (G221).
+- A line of sums, minimums, maximums, counts or averages over a continuous axis takes the points
+  it draws straight from the column store's codes, without making a row per category: its
+  whole range of 1,000,000 categories is evaluated in 121 to 162 ms, and `visual.rows` answers
+  in about 0.21 s where the first step took 0.54 s (number axis) and 0.91 s (date axis) on the
+  same machine (BIcraft's own numbers, release build, a Windows laptop at 24 to 46 % load).
+  Other charts choose their points from their rows as before, and the Performance analyzer
+  records the `visual.rows` evaluation (`cause: "window"`) with which way was taken and why
+  (G212).
+- An iterator over a sum or difference of products, such as `SUMX(Sales, Sales[Amount] -
+  Sales[Quantity] * RELATED(Product[Price]))`, with parentheses, signs, constants and more terms,
+  and `AVERAGEX` of the same, is computed from one grouped scan per product when its columns hold
+  whole numbers or Currency, in visuals, `CALCULATE` and `dax.evaluate`: over 10,000,000 sales, by
+  month, 0.03 s instead of 15 to 18 s (BIcraft's own numbers, one Windows machine shared with
+  other builds). The results are the same. The Performance analyzer names such a request "Sum of
+  products" (G234).
+- In the condition of a `FILTER`, a value that does not depend on the row, such as
+  `MAX('Date'[Date])` in a running total, is computed once per cell instead of once per row, and
+  only when a row reaches it; over a whole table (`ALL('Date')`, `ALLSELECTED('Date')`)
+  comparisons with such values are read off the column's sorted values. A running total by date
+  over 10,000,000 sales took 0.20 to 0.23 s instead of 4.7 to 5.5 s with `ALL('Date'[Date])`.
+  With `ALL('Date')` or `ALLSELECTED('Date')`, all cells but the first 16 also share one read of
+  the sales: 0.12 to 0.18 s instead of 5.5 to 5.8 s without it (BIcraft's own numbers, one
+  Windows machine shared with other builds). The results are the same (G235).
+- Tables, matrices and slicers of many rows, `ORDER BY`, the Data view's sort and a filter's
+  value list sort sooner, in the same order: a row's sort keys are made at most twice instead of
+  at every comparison, on every core. A slicer of 2,000,000 shuffled names took 5.5 to 5.7 s
+  instead of 166 to 182 s, a table of 2,000,000 customers 11 to 14 s instead of 93 to 122 s
+  (BIcraft's own numbers, one Windows machine shared with other builds) (G233).
+- A `SUMMARIZE` over a model table that would build more than 2,000,000 rows is refused, with the
+  same message, before the table's rows are read as values: 3.6 to 4.2 s instead of 46 to 50 s and
+  0.8 GB at the peak instead of 4.4 GB over 10 M sales (BIcraft's own numbers, one Windows machine
+  shared with other builds) (G233).
+- A refresh or a save that writes a PBIX prepares each text column for the model's culture once,
+  instead of at each use, and a relationship's unique side is checked on the column's distinct
+  values: refreshing a table of 2,000,000 customers took 22 to 29 s instead of 47 to 54 s, the
+  whole model (10,000,000 sales) 26 to 35 s instead of 37 to 42 s, and adding a relationship to
+  its whole-number key 0.41 to 0.48 s instead of 1.5 to 1.6 s (BIcraft's own numbers, one Windows
+  machine shared with other builds). The stored data is the same byte for byte (G236).
+- A distinct count over a period (rolling days, year to date) of a column of many values counts
+  the period's values with a bitmap when they are many enough, instead of sorting them: over
+  2,000,000 customers and 10,000,000 sales, the customers of the last 28 days by day took 0.81
+  to 0.88 s instead of 5.6 to 6.3 s, year to date by month 0.57 to 0.59 s instead of 2.0 to
+  2.1 s (BIcraft's own numbers, one Windows machine shared with other builds). The counts are
+  the same (G237).
+- Model roles hold behind the Kubernetes controller: its gateway passes a reader's roles, user name
+  and custom data to the workspace's pod, computed for each request; 0.11.1
+  refused to start with such a grant. A pod too old to apply them serves no such reader (G162).
+- When an embed token is revoked or expires without renewal, or a reader's sign-in ends, the frame
+  or the viewer stops asking, takes the report off the screen and says "Your access to this report
+  has ended", announced to screen readers; a renewed token brings the report back (G162).
+- TLS and signatures use AWS-LC (`aws-lc-rs`) instead of `ring`, with rustls 0.23.49 and ureq 3.6.0.
+  Connections now offer the post-quantum hybrid key exchange X25519MLKEM768 first and prefer
+  secp384r1 to X25519; certificates signed with ECDSA P-521 or ML-DSA are now accepted. The first
+  TLS 1.3 message is about 1.2 kB larger: a proxy or an old server that cannot take a hello longer
+  than one packet now fails the handshake (docs/auth.md, "Cryptography and algorithms").
+- Renaming or moving an applied step no longer makes the next Power Query preview read the source
+  again: the tables kept follow what each step reads, not its name. On a 30-step query over a
+  1,000,000-row CSV file, the edit after a rename took 0.003 s instead of 29 s (BIcraft's own
+  numbers, one Windows machine). A preview replaced by a newer one is now also stopped on a BIcraft
+  server, from the desktop app and the browser, without touching anyone else's (G221). A step that
+  reads another query through `#shared` is no longer shown from a table kept before the query named
+  that other query.
+- Power Query steps run on columns, over blocks of rows on every core, instead of row by row:
+  filters, added and transformed columns, type changes, renamed, removed and reordered columns,
+  replaced and filled values, sorts, group bys, merges and their expand, with the same values,
+  types, errors and row order. A function BIcraft does not compile still runs row by row. On a
+  30-step query over a 1,000,000-row CSV file, opening the editor took 0.63 to 0.88 s instead of 29.9 to 42.5 s
+  and refreshing it into a PBIX 0.80 to 0.91 s instead of 30.8 to 39.1 s (BIcraft's own numbers, same build with
+  the change on and off, one Windows machine shared with other builds; G248).
+- A measure made of several values, such as `DIVIDE([Sales], [Units])` or this year's sales against
+  last year's, is computed over all the rows of a query or a visual at once instead of row by row.
+  Over 10 M sales, sales, last year's and their change by product and month took 0.28 to 0.65 s
+  instead of 3.3 to 8.9 s, the same by customer (2,000,000 of them) 1.1 to 3.1 s instead of more
+  than 40 s (BIcraft's own numbers, one Windows machine shared with other builds). Visuals whose
+  values can all be computed this way go up to 5,000,000 combinations of their grouping columns
+  instead of 20,000. The results are the same (G238).
+- A table, a multi-row card or a one-field slicer of more than 2,000,000 rows (dates, customers and
+  products of 10 M sales) shows its first rows and scrolls to row 1,000,000, in the order and with
+  the total of its export, instead of being refused; when its rows are not counted, the result says
+  how many there are more than (`total_rows_over`). It is still refused when something reads every
+  row, such as a filter on a measure or "Show value as" (G238).
+- Measures over sets of customers answer sooner: new customers (`EXCEPT` with the buyers before the
+  period, or a first purchase date), returning ones (`INTERSECT`), customers over an amount
+  (`FILTER`, `ADDCOLUMNS`) and `RANKX` over all of them. Over 10 M sales and 2,000,000 customers,
+  new customers by year took 1.0 to 5.8 s instead of 9.2 to 47 s, and by month 3.9 to 11 s where
+  there was no answer in 600 s; the rank of every customer 1.5 to 5.6 s instead of 12 to 34 s
+  (BIcraft's own numbers, one Windows machine shared with other builds). The results are the same
+  (G240).
+- `MIN` and `MAX` of a whole text column, `FIRSTNONBLANK`, `LASTNONBLANK` and a small `TOPN` by a
+  text no longer sort every value of the column first, and what needs the whole order sorts it on
+  every core. Over 2,000,000 shuffled names, `MIN` took 0.5 to 0.6 s instead of 13 to 18 s with
+  0.9 GB at the peak instead of 2.5 GB, `FIRSTNONBLANK` 1.1 to 2.3 s instead of 171 s or more, and
+  the first ten names 4.3 to 10.3 s instead of 30 to 41 s (BIcraft's own numbers, one Windows
+  machine shared with other builds). The results are the same (G233).
+- A refresh hands the columns Power Query made to the file as they are, encodes a table's columns
+  several at once, and sorts large text columns faster; the files are the same byte for byte.
+  Refreshing a merge of two large tables took 0.79 to 0.81 s instead of 2.44 to 2.55 s, a table of
+  23 columns 0.62 to 0.72 s instead of 1.39 to 1.51 s, 1,000,000 distinct names 6.3 to 6.4 s instead
+  of 14.2 s or more (BIcraft's own numbers, same build with the change on and off, one Windows machine
+  shared with other builds; G248).
+- The usual aggregations of a Power Query group by (sum, average, smallest, largest, counts, distinct
+  count) and the added columns and filters written with `let`, `try … otherwise`, `is`, `as`,
+  `List.Contains` or an optional field run on every core too. A query of these over 1,000,000 rows
+  and 200,000 groups took 0.35 to 0.42 s instead of 7.0 to 7.6 s (BIcraft's own numbers, same build
+  with the change on and off; G248).
+- Combining tables, unpivot, pivot, splitting and combining columns, expanding records, and every kind
+  of merge run on columns too. A query of these over 1,000,000 rows took 2.1 to 2.4 s instead of
+  19.6 to 20.9 s (BIcraft's own numbers, same build with the change on and off; G248).
+
+### Fixed
+
+- The Data pane no longer rebuilds every table's field tree at each frame: on a model of 10,000
+  columns and measures its trees are built once per model change and the search filters them
+  once per keystroke.
+- A partly selected "Select all" box of a list slicer is outlined as the other boxes, at 3:1
+  contrast at least in every built-in theme (the report without a theme keeps its look).
+- Line and area charts over text categories scroll once their categories are narrower than the
+  least category width, as column charts do and as Power BI Desktop draws them, instead of
+  squeezing up to 400 categories into the plot (#35).
+- Under the Fluent 2 look, column, bar and combo charts show every category that fits before
+  they scroll (one fewer before), as Power BI Desktop does (#35).
+- A line over a date or number axis with several value fields keeps as many points as one
+  (up to 3,500 categories), as Power BI Desktop draws it, instead of a third of them with three
+  value fields (#35).
+- A PBIX of a model in another language than English says so on its text columns, so Power BI
+  Desktop reads them by that language's rules: it refused a Turkish file whose texts differ only by
+  `I` and `ı` or `İ` and `i`, and regrouped French and German texts by English rules when it
+  refreshed the file. A file saved by an earlier version is corrected by refreshing and saving it.
+- The small trend lines and share bars of the Charity, Energy, People analytics, SaaS metrics and
+  Supply chain templates are large enough for Power BI Desktop to draw; it showed a grey chart icon
+  in their place.
+- Scrolling a visual no longer loses moves while its page is being drawn: every move of the
+  thumb, the track, the wheel, a touchpad or the keys counts from the position reached, the thumb
+  stays under the pointer before the rows are drawn, and turning the wheel after going back to the
+  top no longer jumps to the position seen before. Tables, matrices, cards, slicers and charts, in
+  the app and in the HTML viewer (#35).
+- Scrolling a table, a matrix or a chart of up to a million rows waits for the first rows read past
+  the first 1,000 only: later ones come in a fraction of a second, where each took as long as the
+  first (a matrix's last rows 0.1 s instead of 5 s). Rows still being read are drawn as pale lines
+  at their place, and past half a second the visual says "Reading the data…" (#35).
+- A measure iterated over the same table of values taken as two different columns
+  (`SUMX(TREATAS(t, Sales[Quantity]), [Amount])` beside `SUMX(TREATAS(t, Sales[ProductKey]),
+  [Amount])` in one query) gave the second the values of the first (G240).
+- Texts sort in the order of the model's language, as Power BI Desktop sorts them and as saved PBIX
+  files already stored them: `cote`, `côte`, `coté` in a French model, `ı` before `i` in a Turkish
+  one. It holds for DAX (`ORDER BY`, `<`, `MIN`, `MAX`, `TOPN`, ranks, window functions), visuals,
+  legends, matrix columns, slicers, visual calculations, the Data view and exports. Sums, groups,
+  `=` and relationships are unchanged, and so is a model in en-US or without a language.
+- A DAX expression built while a query runs never takes the column or the comparison rule found
+  for an earlier one (a column beside its date variation, or `[c]` of another table).
+
 ## [0.11.1] - 2026-12-22
 
 Fixes only: texts compared with a computed value were counted wrongly in some models, and three
@@ -1185,6 +1443,7 @@ Archives for Windows x64 and Linux x64 (glibc 2.35 or newer) with `SHA256SUMS`.
 - The binaries are not code-signed.
 
 [Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.11.1...HEAD
+[0.12.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.12.0
 [0.11.1]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.11.1
 [0.11.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.11.0
 [0.10.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.10.0

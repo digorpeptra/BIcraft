@@ -94,6 +94,8 @@ pub(crate) struct Rec {
     scratch: String,
     /// Number of fields of the record (only the first `keep` are stored).
     count: usize,
+    /// The M dialects: whether a line break ended the record (not the end of the input).
+    terminated: bool,
 }
 
 impl Rec {
@@ -105,11 +107,27 @@ impl Rec {
         self.fields.clear();
         self.scratch.clear();
         self.count = 0;
+        self.terminated = false;
     }
 
     /// Number of fields in the record.
     pub fn count(&self) -> usize {
         self.count
+    }
+
+    /// Whether a line break ended the record, for the M dialects.
+    pub fn terminated(&self) -> bool {
+        self.terminated
+    }
+
+    /// Where field `i` (when stored) is in the text, or the rewritten text it is.
+    pub fn place(&self, i: usize) -> Option<Result<Range<usize>, &str>> {
+        let f = self.fields.get(i)?;
+        Some(if f.owned {
+            Err(self.scratch.get(f.start..f.end).unwrap_or(""))
+        } else {
+            Ok(f.start..f.end)
+        })
     }
 
     /// Field `i` (when stored) and whether it was quoted.
@@ -394,6 +412,7 @@ fn scan_m(text: &str, pos: usize, eof: bool, d: &Dialect<'_>, keep: usize, rec: 
             i += d.delim.len();
             continue;
         }
+        rec.terminated = i < n;
         return match b.get(i) {
             None => Scan::Record(n),
             Some(b'\r') => {

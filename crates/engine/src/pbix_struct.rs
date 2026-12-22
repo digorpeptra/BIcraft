@@ -532,14 +532,13 @@ pub(crate) fn gather(
                             .and_then(|t| t.columns.iter().find(|c| c.name == column))
                             .map_or(DataType::Unknown, |c| c.data_type);
                         let result = ev.column(&table, &expression).and_then(|v| {
-                            coerce(v, data_type)
-                                .map(|(values, _)| crate::datasrc::stored_values(&m, false, &values))
+                            let (values, _) = coerce(v, data_type)?;
+                            stored_coded(&m, false, coded_column(values)?)
                         });
                         match result {
                             Ok(values) => {
                                 progressed = true;
-                                ev.provide_column(&table, &column, &values)?;
-                                let values = coded_column(values)?;
+                                ev.provide_column(&table, &column, values.to_vec())?;
                                 match tables.iter_mut().find(|t| t.name.eq_ignore_ascii_case(&table)) {
                                     Some(t) => t.cols.push((column, values)),
                                     None => added.push(NewColumnValues {
@@ -744,7 +743,7 @@ fn added_data_columns(
         out.push(NewColumnValues {
             table: table.to_string(),
             column: name.clone(),
-            values: coded_column(crate::datasrc::stored_values(m, true, &values))?,
+            values: stored_coded(m, true, coded_column(values)?)?,
         });
     }
     Ok(out)
@@ -771,19 +770,22 @@ fn evaluator<'e>(
 }
 
 /// Text values as the engine stores them (see `crate::datasrc::stored_values`), mapped over each
-/// column's distinct values (the same as over its rows: the first spelling seen is kept).
+/// column's distinct values (the same as over its rows: the first spelling seen is kept) and
+/// marked so, which the encoder reads instead of doing it again.
 fn stored_cols(m: &SemanticModel, imported: bool, cols: Cols) -> Result<Cols, String> {
     cols.into_iter()
-        .map(|(name, values)| {
-            if !values.distinct().iter().any(|v| matches!(v, CellValue::Text(_))) {
-                return Ok((name, values));
-            }
-            let values = values
-                .map_distinct(|d| crate::datasrc::stored_values(m, imported, d))
-                .map_err(|e| e.to_string())?;
-            Ok((name, values))
-        })
+        .map(|(name, values)| Ok((name, stored_coded(m, imported, values)?)))
         .collect()
+}
+
+/// [`stored_cols`] of one column.
+fn stored_coded(m: &SemanticModel, imported: bool, values: CodedColumn) -> Result<CodedColumn, String> {
+    if !values.distinct().iter().any(|v| matches!(v, CellValue::Text(_))) {
+        return Ok(values);
+    }
+    values
+        .canonicalize(&crate::datasrc::text_storage(m, imported))
+        .map_err(|e| e.to_string())
 }
 
 /// A table's loaded data: rows, data columns, rows per partition, origin.
@@ -1066,7 +1068,7 @@ fn load_m_coded(
             // evaluated whole: whatever chunks came first are void
             all.clear();
             rows = 0;
-            chunk_of(m, data.into(), &mut all, &mut rows).map_err(LoadError::Rows)?;
+            chunk_of(m, data, &mut all, &mut rows).map_err(LoadError::Rows)?;
         }
     }
     for (_, c) in &mut all {
@@ -1543,11 +1545,11 @@ fn import_source(
                 // The rows are only counted (the save loads them again): a CSV file on the fast
                 // path is read region by region and never held whole.
                 let mut ignore = |_: Chunk| -> Result<(), bicraft_data::Error> { Ok(()) };
-                bicraft_data::m::load_m_chunks(&m, &opts, &mut ignore).map(|r| match r {
-                    bicraft_data::m::Chunked::Streamed { columns, rows } => (columns, rows),
+                bicraft_data::m::load_m_chunks(&m, &opts, &mut ignore).and_then(|r| match r {
+                    bicraft_data::m::Chunked::Streamed { columns, rows } => Ok((columns, rows)),
                     bicraft_data::m::Chunked::Whole(data) => {
                         let rows = data.row_count();
-                        (data, rows)
+                        Ok((data.into_table()?, rows))
                     }
                 })
             } else {

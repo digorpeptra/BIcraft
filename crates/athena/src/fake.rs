@@ -22,7 +22,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ring::{digest, hmac};
+use aws_lc_rs::{digest, hmac};
 use serde_json::{Value, json};
 
 /// A column of a fake table: its name, its Hive type (table metadata) and its Trino type (query

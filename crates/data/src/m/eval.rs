@@ -16,8 +16,11 @@ use super::value::{
 };
 use crate::Error;
 
+pub(crate) mod blocks;
 mod prefix;
+pub(crate) mod reuse;
 mod shared;
+mod step_keys;
 mod stream;
 
 pub(crate) const MS_PER_DAY: i64 = 86_400_000;
@@ -27,6 +30,8 @@ enum Slot {
     Busy,
     /// The value, and what it carries for the privacy firewall (`super::firewall`).
     Done(Value, u64),
+    /// A step whose table an earlier evaluation kept (`reuse`): read from it when first used.
+    Kept(std::sync::Arc<reuse::Kept>),
 }
 
 /// One scope: a `let`, a record initializer, a function call or the shared queries.
@@ -86,6 +91,15 @@ pub(crate) struct Interp {
     pub peek_rows: bool,
     /// The data privacy firewall (`super::firewall`), when it runs.
     pub(crate) firewall: Option<Box<super::firewall::Firewall>>,
+    /// The step tables read and kept (`reuse`), when the caller asked for it.
+    reusing: Option<Box<reuse::Reusing>>,
+    /// What stops the evaluation where its deadline is checked (`reuse::Cancel`).
+    cancel: Option<reuse::Cancel>,
+    /// The initializer of the binding being read for its first rows (`prefix`), and its whole
+    /// value once evaluated in full there. Only compared by address, never read through.
+    whole_of: Option<(*const Expr, Option<Value>)>,
+    /// [`SourceOptions::by_rows`].
+    pub(crate) by_rows: bool,
     steps: u64,
     deadline: Option<Instant>,
     depth: usize,
@@ -182,7 +196,11 @@ impl Interp {
             connectors: opts.connectors.clone(),
             clock_utc_ms: opts.clock_utc_ms,
             clock_local_offset_minutes: opts.clock_local_offset_minutes,
-            trace: opts.trace.clone(),
+            // kept step tables need the stamps of the sources read
+            trace: opts
+                .trace
+                .clone()
+                .or_else(|| opts.reuse.as_ref().map(|_| crate::stamp::Trace::new())),
             probe: false,
             probe_hit: None,
             stored_text: opts.stored_text,
@@ -192,6 +210,10 @@ impl Interp {
             peek_rows: false,
             firewall: super::firewall::Firewall::new(&opts.privacy),
             requests: None,
+            reusing: None,
+            cancel: opts.cancel.clone(),
+            whole_of: None,
+            by_rows: opts.by_rows,
             steps: 0,
             deadline: (millis > 0).then(|| Instant::now() + std::time::Duration::from_millis(millis)),
             depth: 0,
@@ -229,14 +251,24 @@ impl Interp {
                 self.limits.max_steps
             )));
         }
-        if before >> 12 != self.steps >> 12
-            && let Some(d) = self.deadline
+        if before >> 12 != self.steps >> 12 {
+            self.check_stop()?;
+        }
+        Ok(())
+    }
+
+    /// Fails when the evaluation is past its deadline or cancelled.
+    pub(crate) fn check_stop(&self) -> Res<()> {
+        if let Some(d) = self.deadline
             && Instant::now() > d
         {
             return fatal(Error::LimitExceeded(format!(
                 "M evaluation took longer than {} ms",
                 self.limits.max_millis
             )));
+        }
+        if self.cancel.as_ref().is_some_and(reuse::Cancel::is_raised) {
+            return fatal(Error::LimitExceeded(reuse::CANCELLED.into()));
         }
         Ok(())
     }
@@ -289,6 +321,7 @@ impl Interp {
             self.compact_at = self.lazy_frames.len().saturating_mul(2).max(1024);
         }
         self.lazy_frames.push(Rc::downgrade(&frame));
+        self.seed_steps(bindings, &frame);
         frame
     }
 
@@ -300,7 +333,14 @@ impl Interp {
             let Ok(mut slot) = cell.try_borrow_mut() else {
                 return expr_err("A cyclic reference was encountered during evaluation.");
             };
+            if let Slot::Kept(k) = &*slot {
+                let k = std::sync::Arc::clone(k);
+                *slot = Slot::Busy;
+                drop(slot);
+                return self.unkeep(frame, i, &k);
+            }
             match &*slot {
+                Slot::Kept(_) => return expr_err("A cyclic reference was encountered during evaluation."),
                 Slot::Done(v, carried) => {
                     if *carried != 0
                         && let Some(f) = self.firewall.as_mut()
@@ -326,6 +366,7 @@ impl Interp {
             let shared = self.globals.as_ref().is_some_and(|g| Rc::ptr_eq(g, frame));
             f.enter(shared.then_some(name), name);
         }
+        self.note_step(frame, i);
         let (expr, env) = Self::initializer(frame, i, &expr);
         let r = self.eval(expr, &env);
         let carried = self.firewall.as_mut().map_or(0, |f| f.leave());
@@ -863,10 +904,7 @@ impl Interp {
                 Some(i) => {
                     self.tick(t.rows.len() as u64)?;
                     Ok(Value::list(
-                        t.rows
-                            .iter()
-                            .map(|r| r.get(i).cloned().unwrap_or(Value::Null))
-                            .collect(),
+                        (0..t.rows.len()).map(|r| t.rows.value(r, i)).collect(),
                     ))
                 }
                 None if opt => Ok(Value::Null),
@@ -939,8 +977,8 @@ impl Interp {
             }
             (Value::Table(t), Value::Number(n)) => {
                 let idx = index_of(n.f())?;
-                match idx.and_then(|k| t.rows.get(k)) {
-                    Some(r) => Ok(row_record(t, r)),
+                match idx.filter(|k| *k < t.rows.len()) {
+                    Some(k) => Ok(row_record(t, &t.rows.row(k))),
                     None if opt => Ok(Value::Null),
                     None => expr_err(
                         "There weren't enough elements in the enumeration to complete the operation.",
@@ -1394,13 +1432,17 @@ pub(crate) fn compare_values(a: &Value, b: &Value, ignore_case: bool) -> Orderin
 
 /// Whether a value is compatible with a type (`is`, `as`).
 pub(crate) fn conforms(v: &Value, t: &MType) -> bool {
-    if v.is_null() {
-        return t.nullable || matches!(t.kind, Kind::Any | Kind::Null);
+    kind_conforms(v.kind(), t.kind, t.nullable)
+}
+
+/// Whether a value of kind `kind` is compatible with the type of kind `of`.
+pub(crate) fn kind_conforms(kind: Kind, of: Kind, nullable: bool) -> bool {
+    if kind == Kind::Null {
+        return nullable || matches!(of, Kind::Any | Kind::Null);
     }
-    match t.kind {
-        Kind::Any => true,
-        Kind::AnyNonNull => true,
+    match of {
+        Kind::Any | Kind::AnyNonNull => true,
         Kind::None | Kind::Null => false,
-        k => v.kind() == k,
+        k => kind == k,
     }
 }

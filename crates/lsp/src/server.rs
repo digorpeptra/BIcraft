@@ -11,9 +11,14 @@ use std::path::{Path, PathBuf};
 use bicraft_engine::Session;
 use serde_json::{Value, json};
 
+use crate::actions;
+use crate::bim;
 use crate::features::{self, Doc, Functions, Lang};
+use crate::outline;
 use crate::position::{self, Pos, range};
 use crate::project::{self, Project};
+use crate::refs;
+use crate::rename;
 
 /// Error codes of the protocol.
 const PARSE_ERROR: i64 = -32700;
@@ -60,6 +65,10 @@ pub struct Server {
     /// The session of documents without a model (syntax checks, M and DAX services).
     blank: Session,
     funcs: Option<Functions>,
+    /// The client lets the server register for changes to files (`workspace/didChangeWatchedFiles`).
+    watch: bool,
+    /// Lines for the log, taken by [`Server::take_log`].
+    log: Vec<String>,
 }
 
 /// A `file:` URI's path (percent-decoded); `None` for any other URI.
@@ -147,7 +156,14 @@ impl Server {
             projects: HashMap::new(),
             blank: Session::new(),
             funcs: None,
+            watch: false,
+            log: Vec::new(),
         }
+    }
+
+    /// What the server has to say to the log since the last call.
+    pub fn take_log(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.log)
     }
 
     /// `Some(clean)` once `exit` came: `clean` when `shutdown` came before it.
@@ -219,6 +235,10 @@ impl Server {
             roots.push(root);
         }
         self.roots = roots;
+        self.watch = params
+            .pointer("/capabilities/workspace/didChangeWatchedFiles/dynamicRegistration")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         json!({
             "capabilities": {
                 "positionEncoding": "utf-16",
@@ -228,12 +248,34 @@ impl Server {
                 "signatureHelpProvider": {"triggerCharacters": ["(", ","], "retriggerCharacters": [","]},
                 "definitionProvider": true,
                 "documentFormattingProvider": true,
+                "documentSymbolProvider": true,
+                "referencesProvider": true,
+                "renameProvider": true,
+                "codeActionProvider": {"codeActionKinds": ["quickfix"]},
             },
             "serverInfo": {"name": "bicraft-lsp", "version": env!("CARGO_PKG_VERSION")},
         })
     }
 
     fn request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+        // a `model.bim` is only checked and read in place of the saved file
+        if doc_uri(params).is_some_and(|u| self.docs.get(u).is_some_and(|d| d.lang == Lang::Bim)) {
+            return match method {
+                "textDocument/completion" => Ok(json!({"isIncomplete": false, "items": []})),
+                "textDocument/hover"
+                | "textDocument/signatureHelp"
+                | "textDocument/definition"
+                | "textDocument/references" => Ok(Value::Null),
+                "textDocument/documentSymbol" | "textDocument/codeAction" | "textDocument/formatting" => {
+                    Ok(json!([]))
+                }
+                "textDocument/rename" => Err((
+                    REQUEST_FAILED,
+                    "nothing is renamed in a model.bim here; rename it in BIcraft".to_string(),
+                )),
+                _ => Err((METHOD_NOT_FOUND, format!("`{method}` is not supported"))),
+            };
+        }
         match method {
             "shutdown" => {
                 self.state = State::ShutDown;
@@ -268,9 +310,7 @@ impl Server {
                     .with_doc(&uri, |d, _, f, p, home| {
                         let p = p?;
                         let place = features::definition(d, p, f, pos, home(pos).as_deref())?;
-                        let path = p
-                            .definition()?
-                            .join(place.file.replace('/', std::path::MAIN_SEPARATOR_STR));
+                        let path = p.place_path(place)?;
                         let line = place.line.saturating_sub(1);
                         Some(json!({
                             "uri": path_uri(&path),
@@ -283,18 +323,96 @@ impl Server {
                     .flatten()
                     .unwrap_or(Value::Null))
             }
+            "textDocument/documentSymbol" => {
+                let uri = doc_uri(params)
+                    .ok_or((INVALID_PARAMS, "no textDocument.uri".to_string()))?
+                    .to_string();
+                Ok(self
+                    .with_doc(&uri, |d, _, _, _, _| json!(outline::symbols(d)))
+                    .unwrap_or(Value::Null))
+            }
+            "textDocument/references" => {
+                let (uri, pos) = self.at(params)?;
+                let declaration = params
+                    .pointer("/context/includeDeclaration")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let open = self.open_dax(&uri);
+                Ok(self
+                    .with_doc(&uri, |d, _, f, p, home| {
+                        let p = p?;
+                        let target = features::object_at(d, p, f, pos, home(pos).as_deref())?;
+                        let found = refs::references(p, &target, &open, declaration);
+                        Some(json!(found.iter().map(refs::Found::location).collect::<Vec<_>>()))
+                    })
+                    .flatten()
+                    .unwrap_or(Value::Null))
+            }
+            "textDocument/rename" => {
+                let (uri, pos) = self.at(params)?;
+                let new_name = params
+                    .get("newName")
+                    .and_then(Value::as_str)
+                    .ok_or((INVALID_PARAMS, "no newName".to_string()))?
+                    .to_string();
+                let open = self.open_dax(&uri);
+                let answer = self.with_doc(&uri, |d, _, f, p, home| {
+                    let p = p.ok_or("this file belongs to no model, so nothing in it can be renamed")?;
+                    let target = features::object_at(d, p, f, pos, home(pos).as_deref())
+                        .ok_or("no table, column or measure of the model here")?;
+                    rename::rename(p, &target, &new_name, &open)
+                });
+                match answer {
+                    Some(Ok(edit)) => Ok(edit),
+                    Some(Err(e)) => Err((REQUEST_FAILED, e)),
+                    None => Err((REQUEST_FAILED, "the document is not open".to_string())),
+                }
+            }
+            "textDocument/codeAction" => {
+                let uri = doc_uri(params)
+                    .ok_or((INVALID_PARAMS, "no textDocument.uri".to_string()))?
+                    .to_string();
+                let line = |k: &str| Pos::from_json(params.pointer(&format!("/range/{k}"))).map(|p| p.line);
+                let (Some(from), Some(to)) = (line("start"), line("end")) else {
+                    return Err((INVALID_PARAMS, "no range".to_string()));
+                };
+                Ok(self
+                    .with_doc(&uri, |d, _, _, p, _| {
+                        p.map(|p| json!(actions::code_actions(d, p, from, to, &uri)))
+                    })
+                    .flatten()
+                    .unwrap_or_else(|| json!([])))
+            }
             "textDocument/formatting" => {
                 let uri = doc_uri(params)
                     .ok_or((INVALID_PARAMS, "no textDocument.uri".to_string()))?
                     .to_string();
+                let tmdl = self.docs.get(&uri).is_some_and(|d| d.lang == Lang::Tmdl);
                 match self.with_doc(&uri, |d, s, _, _, _| features::formatting(d, s)) {
                     Some(Ok(edits)) => Ok(json!(edits)),
+                    // a TMDL file that cannot be formatted as it stands is left alone
+                    Some(Err(e)) if tmdl => {
+                        self.log.push(format!("{uri} not formatted: {e}"));
+                        Ok(json!([]))
+                    }
                     Some(Err(e)) => Err((REQUEST_FAILED, e)),
                     None => Ok(Value::Null),
                 }
             }
             _ => Err((METHOD_NOT_FOUND, format!("`{method}` is not supported"))),
         }
+    }
+
+    /// The open `.dax` documents (URI, text) of the project of the open document `uri`.
+    fn open_dax(&self, uri: &str) -> Vec<(String, String)> {
+        let Some(project) = self.docs.get(uri).and_then(|d| d.project.as_deref()) else {
+            return Vec::new();
+        };
+        self.docs
+            .iter()
+            .filter(|(_, d)| d.lang == Lang::Dax && d.project.as_deref() == Some(project))
+            .map(|(u, d)| (u.clone(), d.text.clone()))
+            .collect()
     }
 
     /// The document and position of a request.
@@ -349,6 +467,7 @@ impl Server {
                             Some("dax") => Some(Lang::Dax),
                             Some("powerquery" | "m") => Some(Lang::M),
                             Some("tmdl") => Some(Lang::Tmdl),
+                            Some("bim") => Some(Lang::Bim),
                             _ => None,
                         },
                     );
@@ -358,7 +477,10 @@ impl Server {
                 if self.docs.len() >= MAX_DOCS && !self.docs.contains_key(&uri) {
                     return;
                 }
-                let project = path.as_deref().and_then(|p| self.project_of(p));
+                let project = path.as_deref().and_then(|p| match lang {
+                    Lang::Bim => Some(self.project_of_bim(p)),
+                    _ => self.project_of(p),
+                });
                 let open = Open {
                     lang,
                     text: text.to_string(),
@@ -399,7 +521,46 @@ impl Server {
                 ));
                 self.changed(&uri, open.project.as_deref(), false, out);
             }
-            // `initialized`, `$/cancelRequest`, `$/setTrace`, settings: nothing to do
+            ("initialized", _) if self.watch => {
+                // ask to be told when the model's files change outside the editor
+                out.push(json!({
+                    "jsonrpc": "2.0",
+                    "id": "bicraft-watch",
+                    "method": "client/registerCapability",
+                    "params": {"registrations": [{
+                        "id": "bicraft-watch",
+                        "method": "workspace/didChangeWatchedFiles",
+                        "registerOptions": {"watchers": [
+                            {"globPattern": "**/*.tmdl"},
+                            {"globPattern": "**/*.bim"},
+                        ]},
+                    }]},
+                }));
+            }
+            ("workspace/didChangeWatchedFiles", _) => {
+                let paths: Vec<PathBuf> = params
+                    .get("changes")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c.get("uri").and_then(Value::as_str).and_then(uri_path))
+                    .collect();
+                let mut dirs: Vec<PathBuf> = self
+                    .projects
+                    .keys()
+                    .filter(|d| paths.iter().any(|p| p.starts_with(d)))
+                    .cloned()
+                    .collect();
+                dirs.sort();
+                for dir in dirs {
+                    // a `model.bim` is read again whole; a `definition/` folder with the open buffers
+                    if self.projects.get(&dir).is_some_and(|p| p.definition().is_none()) {
+                        self.projects.insert(dir.clone(), Project::load(&dir));
+                    }
+                    self.changed("", Some(&dir), true, out);
+                }
+            }
+            // `$/cancelRequest`, `$/setTrace`, settings: nothing to do
             _ => {}
         }
     }
@@ -421,8 +582,22 @@ impl Server {
         Some(dir)
     }
 
+    /// The project of an opened `model.bim`: the model it is the file of, else a model of its own.
+    fn project_of_bim(&mut self, path: &Path) -> PathBuf {
+        if let Some(dir) = self.project_of(path)
+            && self.projects.get(&dir).is_some_and(|p| p.is_bim(path))
+        {
+            return dir;
+        }
+        let dir = path.to_path_buf();
+        self.projects
+            .entry(dir.clone())
+            .or_insert_with(|| Project::load(&dir));
+        dir
+    }
+
     /// After a document of `project` changed (or was saved, `saved`): the model read again with
-    /// the open TMDL buffers in place, and the diagnostics of that project's open documents (and
+    /// the open TMDL or `model.bim` buffers in place, and the diagnostics of that project's open documents (and
     /// of `uri`) published.
     fn changed(&mut self, uri: &str, project: Option<&Path>, saved: bool, out: &mut Vec<Value>) {
         if let Some(dir) = project
@@ -431,8 +606,15 @@ impl Server {
             let overlays: Vec<(String, String)> = self
                 .docs
                 .values()
-                .filter(|d| d.lang == Lang::Tmdl && d.project.as_deref() == Some(dir))
-                .filter_map(|d| Some((p.relative(d.path.as_deref()?)?, d.text.clone())))
+                .filter(|d| d.project.as_deref() == Some(dir))
+                .filter_map(|d| {
+                    let file = match d.lang {
+                        Lang::Tmdl => p.relative(d.path.as_deref()?)?,
+                        Lang::Bim => p.bim().map(|_| bim::FILE.to_string())?,
+                        _ => return None,
+                    };
+                    Some((file, d.text.clone()))
+                })
                 .collect();
             if saved {
                 p.reload(&overlays);

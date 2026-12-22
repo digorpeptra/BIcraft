@@ -317,6 +317,57 @@ fn move_resizes_several_visuals_in_one_step_and_groups_follow() {
     assert!(s.revision >= rev);
 }
 
+/// The Format pane's Size and position card sends `within_page`: a rectangle off the page (a
+/// negative place, past an edge) is refused with the side it sticks out of, nothing changed;
+/// without the flag it is only a warning.
+#[test]
+fn within_page_refuses_a_rectangle_off_the_page() {
+    let mut s = session();
+    let a = chart(&mut s, [10.0, 20.0, 200.0, 100.0]);
+    let b = chart(&mut s, [300.0, 20.0, 200.0, 100.0]);
+    let p0 = page(&s, 0);
+    let width = report(&s).pages[0].width;
+    let e = fails(
+        &mut s,
+        "visual.move",
+        json!({"page": p0, "within_page": true, "visuals": [{"visual": a, "x": -5}]}),
+    );
+    assert!(e.contains("left edge"), "{e}");
+    // all or nothing: the first fits, the second does not
+    let e = fails(
+        &mut s,
+        "visual.move",
+        json!({"page": p0, "within_page": true,
+               "visuals": [{"visual": a, "width": 300}, {"visual": b, "width": width}]}),
+    );
+    assert!(e.contains(&b) && e.contains("right edge"), "{e}");
+    let e = fails(
+        &mut s,
+        "visual.move",
+        json!({"page": p0, "within_page": true, "visuals": [{"visual": a, "width": 1e300}]}),
+    );
+    assert!(e.contains("width"), "{e}");
+    fails(
+        &mut s,
+        "visual.move",
+        json!({"page": p0, "within_page": "yes", "visuals": [{"visual": a, "x": 0}]}),
+    );
+    // inside the page it moves; without the flag, off the page is a warning
+    run(
+        &mut s,
+        "visual.move",
+        json!({"page": p0, "within_page": true, "visuals": [{"visual": a, "x": 0, "width": 250}]}),
+    );
+    assert_eq!(pos(&s, 0, &a), (0.0, 20.0, 250.0, 100.0));
+    let out = run(
+        &mut s,
+        "visual.move",
+        json!({"page": p0, "visuals": [{"visual": a, "x": -5}]}),
+    );
+    assert_eq!(out["warnings"].as_array().unwrap().len(), 1);
+    assert_eq!(pos(&s, 0, &a).0, -5.0);
+}
+
 #[test]
 fn align_and_distribute() {
     let mut s = session();

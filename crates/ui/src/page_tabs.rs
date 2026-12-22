@@ -222,7 +222,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         };
                         let is_landing = landing.as_deref() == Some(p.name.as_str());
                         let mut a11y = if p.hidden {
-                            format!("{name} ({})", l.t("hidden", "masquée"))
+                            crate::tr!(l, "{name} (hidden)", "{name} (masquée)", name)
                         } else {
                             name.to_string()
                         };

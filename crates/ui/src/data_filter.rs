@@ -141,10 +141,7 @@ fn label(kind: Kind, op: &str, l: Lang) -> &'static str {
     kind.ops()
         .iter()
         .find(|(c, _, _)| *c == op)
-        .map_or("", |(_, en, fr)| match l {
-            Lang::En => en,
-            Lang::Fr => fr,
-        })
+        .map_or("", |(_, en, fr)| l.t(en, fr))
 }
 
 /// The menu's section of tests for column `col`; returns the window to open when one is clicked.
@@ -178,10 +175,7 @@ pub fn menu_section(ui: &mut Ui, col: &Col, current: Option<&ColFilter>, l: Lang
         .id_salt(("bicraft-data-tests", &col.name))
         .show(ui, |ui| {
             for (op, en, fr) in kind.ops() {
-                let text = match l {
-                    Lang::En => *en,
-                    Lang::Fr => *fr,
-                };
+                let text = l.t(en, fr);
                 if ui.button(format!("{text}…")).clicked() {
                     open = Some(start(op));
                 }
@@ -254,10 +248,7 @@ fn test_row(ui: &mut Ui, id: &str, kind: Kind, test: &mut (String, String), opti
                     test.0.clear();
                 }
                 for (op, en, fr) in kind.ops() {
-                    let text = match l {
-                        Lang::En => *en,
-                        Lang::Fr => *fr,
-                    };
+                    let text = l.t(en, fr);
                     if ui.selectable_label(test.0 == *op, text).clicked() {
                         test.0 = (*op).to_string();
                     }
@@ -270,7 +261,7 @@ fn test_row(ui: &mut Ui, id: &str, kind: Kind, test: &mut (String, String), opti
             Kind::Date => "2024-01-31",
             _ => "",
         };
-        let value_label = format!("{what}: {}", l.t("value", "valeur"));
+        let value_label = crate::tr!(l, "{what}: value", "{what} : valeur", what);
         let r = ui.add_enabled(
             needs_value,
             egui::TextEdit::singleline(&mut test.1)
@@ -300,10 +291,11 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.set_width(400.0);
             ui.label(
-                RichText::new(format!(
-                    "{} {}",
-                    l.t("Show rows where", "Afficher les lignes où"),
-                    clip(&d.column, 60)
+                RichText::new(crate::tr!(
+                    l,
+                    "Show rows where {column}",
+                    "Afficher les lignes où {column}",
+                    column = clip(&d.column, 60)
                 ))
                 .font(theme::bold(13.0))
                 .color(t.text),

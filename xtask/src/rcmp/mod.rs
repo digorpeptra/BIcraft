@@ -1,5 +1,5 @@
 //! `cargo xtask render-compare`: per-visual comparison of `bicraft-cli render` output with Power BI
-//! Desktop's own rendering (tools/render-oracle; method and limits in docs/render.md).
+//! Desktop's own rendering (oracles/render-oracle; method and limits in docs/render.md).
 
 pub(crate) mod img;
 mod metrics;

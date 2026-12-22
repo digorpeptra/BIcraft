@@ -175,8 +175,25 @@ impl Interp {
             let v = self.lookup(env, name, false)?;
             return self.cut(v, n, shape);
         };
-        let (v, all) = self.in_slot(&frame, i, |me, expr, env| me.eval_prefix(expr, env, n, shape))?;
+        let mut carried = 0;
+        let (v, all) = self.in_slot_carried(&frame, i, &mut carried, |me, expr, env| {
+            me.eval_prefix(expr, env, n, shape)
+        })?;
+        // its first rows are all its rows: the step's value, as if evaluated in full
+        if all && shape == Shape::Table && matches!(v, Value::Table(_)) {
+            Self::settle(&frame, i, &v, carried);
+        }
         Ok((v.check()?, all))
+    }
+
+    /// Binding `i` of `frame` holds `v`, its whole value, unless it was evaluated meanwhile.
+    fn settle(frame: &super::Frame, i: usize, v: &Value, carried: u64) {
+        if let Some(cell) = frame.slots.get(i)
+            && let Ok(mut slot) = cell.try_borrow_mut()
+            && matches!(&*slot, Slot::Pending(_) | Slot::Busy)
+        {
+            *slot = Slot::Done(v.clone(), carried);
+        }
     }
 
     /// The binding `name` visible from `env` when it is not evaluated yet: its frame and index.
@@ -215,6 +232,20 @@ impl Interp {
         i: usize,
         f: impl FnOnce(&mut Self, &Expr, &super::Env) -> Res<T>,
     ) -> Res<T> {
+        let mut carried = 0;
+        self.in_slot_carried(frame, i, &mut carried, f)
+    }
+
+    /// [`Self::in_slot`], setting `carried` to what the privacy firewall followed into the
+    /// binding. When `f` evaluated the binding's whole expression ([`Self::whole`]), the binding
+    /// keeps that value, as if referenced.
+    fn in_slot_carried<T>(
+        &mut self,
+        frame: &Rc<super::Frame>,
+        i: usize,
+        carried: &mut u64,
+        f: impl FnOnce(&mut Self, &Expr, &super::Env) -> Res<T>,
+    ) -> Res<T> {
         let cycle = || expr_err("A cyclic reference was encountered during evaluation.");
         let Some(cell) = frame.slots.get(i) else {
             return cycle();
@@ -242,15 +273,21 @@ impl Interp {
             }
             _ => false,
         };
+        self.note_step(frame, i);
         let (inner, env) = Self::initializer(frame, i, &expr);
+        let outer = self.whole_of.replace((inner as *const Expr, None));
         let r = f(self, inner, &env);
+        let whole = std::mem::replace(&mut self.whole_of, outer).and_then(|(_, v)| v);
         if step && let Some(fw) = self.firewall.as_mut() {
-            fw.leave();
+            *carried = fw.leave();
         }
         if let Ok(mut slot) = cell.try_borrow_mut()
             && matches!(&*slot, Slot::Busy)
         {
-            *slot = Slot::Pending(expr);
+            *slot = match whole {
+                Some(v) if r.is_ok() => Slot::Done(v, *carried),
+                _ => Slot::Pending(expr),
+            };
         }
         r
     }
@@ -258,6 +295,12 @@ impl Interp {
     /// `e` evaluated in full, then cut to its first `n` rows or items.
     fn whole(&mut self, e: &Expr, env: &super::Env, n: usize, shape: Shape) -> Res<(Value, bool)> {
         let v = self.eval(e, env)?;
+        // the whole value of the binding being read for its first rows (`in_slot_carried`)
+        if let Some((at, kept @ None)) = &mut self.whole_of
+            && std::ptr::eq(*at, e)
+        {
+            *kept = Some(v.clone());
+        }
         self.cut(v, n, shape)
     }
 

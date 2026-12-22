@@ -37,10 +37,13 @@ our synthetic models are read back. Each observation records the Desktop version
 with. During development, DAX results and engine-written files are also checked against
 Microsoft's Analysis Services engine on our own models.
 
-- The scripts that drive Desktop as installed (`tools/layout-oracle`, `tools/render-oracle`,
-  `tools/packaging-oracle`, the oracles under `xtask/`) drive it through UI Automation, input
-  events, posted window messages, and the WebView2 DevTools protocol (DOM queries and input
-  events), including the DOM of its dialogs.
+- The scripts that drive Desktop as installed (`layout-oracle`, `render-oracle`,
+  `packaging-oracle`, `interaction-oracle` and others under `oracles/`) drive it through UI
+  Automation, input events, posted window messages, and the WebView2 DevTools protocol (DOM
+  queries and input events), including the DOM of its dialogs.
+- The scripts under `oracles/`, wherever these docs, the code or a `SOURCE.txt` name one, are
+  kept by the maintainers in their private repository: the public repository leaves the folder
+  out. Nothing that builds, runs or tests BIcraft needs them; the data they recorded is here.
 - They observe what Desktop shows on its rendered page (text, DOM, styles, geometry and
   accessibility attributes, the drawn SVG, screenshots), what its engine answers (the queries
   Desktop sends to it, through a server trace with the public AMO client library, and the

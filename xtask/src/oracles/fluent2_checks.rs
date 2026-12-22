@@ -12,7 +12,7 @@
 //! bicraft-cli run --file DIR/cmds2.json          -> DIR/checks.pbix
 //! ```
 //! Pages Titles, Widths, Filters, Cross, PageF, Single, Radio. The queries run on the opened
-//! report's engine (`xtask/interaction-oracle/replay.ps1 -Queries DIR/queries.json`). What Desktop
+//! report's engine (`oracles/interaction-oracle/replay.ps1 -Queries DIR/queries.json`). What Desktop
 //! drew is in docs/render.md ("Line shapes, tables and slicers"), what its engine answered in
 //! docs/formats/export-data.md ("Text order").
 

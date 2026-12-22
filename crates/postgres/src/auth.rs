@@ -10,10 +10,10 @@
 
 use std::num::NonZeroU32;
 
+use aws_lc_rs::{digest, hmac, pbkdf2, rand::SecureRandom};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use bicraft_data::connect::{ConnectError, ConnectErrorKind};
-use ring::{digest, hmac, pbkdf2, rand::SecureRandom};
 
 use crate::proto::protocol;
 
@@ -98,7 +98,7 @@ impl Scram {
     /// A fresh client nonce (18 random bytes, base64).
     pub fn new() -> Result<Self, ConnectError> {
         let mut raw = [0u8; 18];
-        ring::rand::SystemRandom::new()
+        aws_lc_rs::rand::SystemRandom::new()
             .fill(&mut raw)
             .map_err(|_| protocol("no random numbers for the SCRAM nonce"))?;
         Ok(Self::with_nonce(&B64.encode(raw)))

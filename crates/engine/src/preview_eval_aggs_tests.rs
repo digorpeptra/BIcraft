@@ -959,8 +959,8 @@ fn files_in(d: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 /// Aggregations built by one session are read back by the next one over the same data and model
-/// (nothing built again, same answers); a damaged or truncated file, other data or another model
-/// make them be built again.
+/// (nothing built again, same answers); a damaged or truncated file, other data, another model or
+/// another language make them be built again.
 #[test]
 fn aggregations_are_kept_between_sessions() {
     use super::storage::aggs::disk::set_test_dir;
@@ -1073,6 +1073,13 @@ fn aggregations_are_kept_between_sessions() {
     .unwrap();
     let (built, reused) = report(&mut s7);
     assert!(built > 0 && reused == 0);
+    // a language that orders texts its own way is another structure too
+    let in_language = |culture: &str| {
+        let mut m = s7.model.clone().unwrap();
+        m.culture = Some(culture.to_string());
+        super::storage::aggs::structure_hash(&m)
+    };
+    assert_ne!(in_language("tr-TR"), in_language("en-US"));
     set_test_dir(None, None);
     set_test_aggregations(None, None, false);
     let _ = std::fs::remove_dir_all(&dir);

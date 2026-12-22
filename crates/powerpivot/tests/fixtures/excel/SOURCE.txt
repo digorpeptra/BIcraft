@@ -9,7 +9,8 @@ format, Customers with the General format). Every name and value is invented; no
 asset, no client data.
 
 Made with: Microsoft Excel 16.0, build 16.0.20625.20108 (Microsoft 365, Windows 11), on
-2026-11-23, by make-model.ps1 (this folder) through Excel's public COM object model
+2026-11-23, by the maintainers' script
+oracles/powerpivot-excel/make-model.ps1 through Excel's public COM object model
 (Workbook.Connections.Add2 with CreateModelConnection, Model.ModelRelationships.Add,
 Model.ModelMeasures.Add, Workbook.RemovePersonalInformation; Excel VBA reference on Microsoft
 Learn):
@@ -24,7 +25,7 @@ the backup's PARTITIONS file; it was replaced, at the same length, by
 
 which rewrites only that uncompressed file and its CRC end marker, rewrites the ZIP container
 (same parts, same content), and checks that the name is found nowhere else. Excel 16.0.20625
-opened the scrubbed file and loaded its model (check-model.ps1, this folder).
+opened the scrubbed file and loaded its model (oracles/powerpivot-excel/check-model.ps1).
 
 Excel's own results: check-model.ps1 prints the model as Excel's object model lists it and
 evaluates three DAX queries in Excel's engine:

@@ -71,6 +71,7 @@ impl CultureInfo {
             decimal_separator: self.decimal,
             date_order: self.order,
             currency_symbol: self.loc.pq.currency.symbol,
+            year_offset: self.loc.year_offset(),
         }
     }
 }
@@ -765,7 +766,10 @@ pub(crate) fn format_datetime(v: &Value, fmt: &str, c: &CultureInfo) -> Option<S
     let mut p = date_parts(day, ms);
     p.offset = offset;
     if matches!(fmt, "o" | "O") {
-        let mut s = datefmt::format_pattern(&p, "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffff", &c.loc.names());
+        // the round-trip format is ISO 8601: a Gregorian year in every culture
+        let mut names = c.loc.names();
+        names.year_offset = 0;
+        let mut s = datefmt::format_pattern(&p, "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffff", &names);
         if let Some(o) = offset {
             s.push_str(&offset_text(o));
         }
@@ -891,11 +895,11 @@ fn named_month_date(s: &str, c: &CultureInfo) -> Option<i64> {
         return None;
     };
     let (d, y) = if *la == 4 {
-        (*b, *a)
+        (*b, c.loc.gregorian_year(*a))
     } else if *lb == 4 {
-        (*a, *b)
+        (*a, c.loc.gregorian_year(*b))
     } else {
-        (*a, 2000 + *b)
+        (*a, c.loc.two_digit_year(*b))
     };
     cv::ole_date(y, m, d).ok()
 }

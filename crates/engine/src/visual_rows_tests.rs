@@ -704,10 +704,13 @@ fn scrolling_through_a_visual_evaluates_its_result_once() {
 
 #[test]
 fn the_results_kept_for_windows_stay_within_their_cap() {
-    use crate::visual_rows::{MAX_TOO_LARGE, MAX_WHOLE_BYTES, MAX_WHOLES, Wholes, bytes};
+    use crate::visual_rows::{Cut, Held, MAX_TOO_LARGE, MAX_WHOLE_BYTES, MAX_WHOLES, Wholes};
     // by count: the least recently used goes
     let mut w = Wholes::default();
-    let small = |n: usize| std::sync::Arc::new(json!({"status": "ok", "rows": vec![Value::Null; n]}));
+    let small = |n: usize| {
+        let d = json!({"status": "ok", "rows": [["x".repeat(n)]]});
+        std::sync::Arc::new(Held::of(d, Cut::Rows))
+    };
     for k in 0..(MAX_WHOLES as u64 + 3) {
         w.insert(k, small(10));
         assert!(w.len() <= MAX_WHOLES, "{}", w.len());
@@ -715,8 +718,8 @@ fn the_results_kept_for_windows_stay_within_their_cap() {
     assert!(w.get(0).is_none(), "the first went");
     assert!(w.get(MAX_WHOLES as u64 + 2).is_some(), "the last stays");
     // by bytes: results of a third of the cap each, at most the cap together
-    let third = small(MAX_WHOLE_BYTES / 3 / std::mem::size_of::<Value>() - 100);
-    assert!(bytes(&third) * 3 > MAX_WHOLE_BYTES * 9 / 10 && bytes(&third) * 3 <= MAX_WHOLE_BYTES);
+    let third = small(MAX_WHOLE_BYTES / 3 - 1000);
+    assert!(third.size() * 3 > MAX_WHOLE_BYTES * 9 / 10 && third.size() * 3 <= MAX_WHOLE_BYTES);
     let mut w = Wholes::default();
     for k in 0..4 {
         assert!(w.insert(k, std::sync::Arc::clone(&third)));
@@ -724,7 +727,7 @@ fn the_results_kept_for_windows_stay_within_their_cap() {
     }
     assert!(w.get(3).is_some() && w.get(0).is_none(), "the oldest went first");
     // one larger than the cap alone is not kept, and is remembered as too large
-    let over = small(MAX_WHOLE_BYTES / std::mem::size_of::<Value>() + 1);
+    let over = small(MAX_WHOLE_BYTES + 1);
     assert!(!w.insert(9, std::sync::Arc::clone(&over)));
     assert!(w.get(9).is_none() && w.too_large(9) && !w.too_large(3));
     assert!(w.bytes() <= MAX_WHOLE_BYTES);
@@ -1037,6 +1040,40 @@ fn a_slicers_search_reads_every_value() {
 }
 
 // --- results past 100,000 rows (G165) ------------------------------------------------------------
+
+/// G246: a table's and a matrix's result of a million rows is kept for its windows, with room for
+/// another: its first window past the snapshot evaluates it, the next ones only read their rows.
+#[test]
+fn a_million_rows_fit_what_is_kept_for_windows() {
+    let n = 20_000;
+    let fits = |s: &Session, what: &str| {
+        let (_, kept, size) = crate::preview::window_counters(s);
+        assert_eq!(kept, 1, "{what}");
+        let million = size / n * crate::visual_rows::MATRIX_SOURCE_ROWS;
+        assert!(
+            million * 2 <= crate::visual_rows::MAX_WHOLE_BYTES,
+            "{what}: {million} bytes for a million rows"
+        );
+    };
+    let mut m = matrix_session_of(n, 100);
+    matrix_window(&mut m, 5000);
+    fits(&m, "matrix");
+    let mut t = matrix_session_of(n, 100);
+    let made = run(
+        &mut t,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200,
+               "fields": [{"role": "Values", "field": "Big[R]"}, {"role": "Values", "field": "Big[N]"},
+                          {"role": "Values", "field": "Sum(Big[N])"}]}),
+    );
+    let w = run(
+        &mut t,
+        "visual.rows",
+        json!({"page": "Main", "visual": made["visual"], "offset": 5000}),
+    );
+    assert_eq!(w["data"]["total_rows"], n, "{}", w["data"]["status"]);
+    fits(&t, "table");
+}
 
 /// A memory limit roomy enough for the row-by-row evaluator to group these tests' tables past its
 /// own cap (50,000 groups in tests): under a limit it makes as many groups as the limit admits.
@@ -1428,4 +1465,324 @@ fn an_exported_table_keeps_the_readers_scroll_position_past_the_snapshot() {
             "{bad}"
         );
     }
+}
+
+/// Series(N, C, D, S, Y) of three rows a category: C = N div 3 for `cats` categories, D the date
+/// C days after 2000-01-01, S = "A", "B" or "C", Y blank every seventh row, 1,000,000 at N =
+/// 4,000, else N × 37 mod 101; on page `Main` a line `c` of Sum(Series[Y]) by `cat`, one line
+/// per S.
+fn series_session(cats: usize, cat: &str) -> Session {
+    let mut s = Session::new();
+    let n = cats.saturating_mul(3);
+    let m = format!(
+        r#"let
+            t = Table.FromColumns({{List.Numbers(0, {n})}}, {{"N"}}),
+            c = Table.AddColumn(t, "C", each Number.IntegerDivide([N], 3)),
+            d = Table.AddColumn(c, "D", each Date.AddDays(#date(2000, 1, 1), [C])),
+            s = Table.AddColumn(d, "S", each if Number.Mod([N], 3) = 0 then "A" else if Number.Mod([N], 3) = 1 then "B" else "C")
+        in Table.AddColumn(s, "Y", each if Number.Mod([N], 7) = 0 then null else if [N] = 4000 then 1000000 else Number.Mod([N] * 37, 101))"#
+    );
+    for (id, p) in [
+        ("model.new", json!({"name": "Series"})),
+        (
+            "table.add",
+            json!({"name": "Series", "partition": {"source_type": "m", "expression": m}}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Series", "name": "N", "data_type": "int64"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Series", "name": "C", "data_type": "int64"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Series", "name": "D", "data_type": "dateTime"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Series", "name": "S", "data_type": "string"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Series", "name": "Y", "data_type": "int64"}),
+        ),
+        ("report.new", json!({})),
+        ("page.add", json!({"display_name": "Main"})),
+    ] {
+        run(&mut s, id, p);
+    }
+    let r = run(
+        &mut s,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "lineChart", "x": 0, "y": 0, "width": 400, "height": 300,
+               "fields": [{"role": "Category", "field": cat}, {"role": "Series", "field": "Series[S]"},
+                          {"role": "Y", "field": "Sum(Series[Y])"}]}),
+    );
+    let made = r["visual"].as_str().unwrap_or_default().to_string();
+    if let Some(v) = s
+        .report
+        .as_mut()
+        .and_then(|r| r.pages.iter_mut().find(|p| p.display_name == "Main"))
+        .and_then(|p| p.visuals.iter_mut().find(|v| v.name == made))
+    {
+        v.name = "c".into();
+    }
+    s
+}
+
+#[test]
+fn a_continuous_axis_reduced_while_evaluated_draws_the_points_reduced_once_written() {
+    // G212: the points of a line over a continuous axis are chosen while its result is
+    // evaluated; they are those chosen from every row written, the old way: three series, blanks,
+    // a spike, over a date axis and a number axis
+    for cat in ["Series[D]", "Series[C]"] {
+        let mut s = series_session(3_000, cat);
+        let new = chart_window(&mut s, 0);
+        let (_, _, new_bytes) = crate::preview::window_counters(&s);
+        crate::preview::set_reduce_once_written(true);
+        let old = chart_window(&mut s, 0);
+        crate::preview::set_reduce_once_written(false);
+        let (_, _, both_bytes) = crate::preview::window_counters(&s);
+        let w = &new["categories"];
+        assert_eq!(w["sampled"], 3_000, "{cat}: {w}");
+        assert!(
+            w["count"].as_u64().is_some_and(|k| k > 100 && k < 3_000),
+            "{cat}: the axis is reduced: {w}"
+        );
+        let spike = new["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|r| r[2].as_f64() == Some(1_000_000.0));
+        assert!(spike, "{cat}: the spike is drawn");
+        assert_eq!(new, old, "{cat}: the same points as the old way");
+        // the result kept for the next windows holds the points drawn, not every row, either way:
+        // less than a table of the same fields, which keeps them all
+        let made = run(
+            &mut s,
+            "visual.add",
+            json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200,
+                   "fields": [{"role": "Values", "field": cat}, {"role": "Values", "field": "Series[S]"},
+                              {"role": "Values", "field": "Sum(Series[Y])"}]}),
+        );
+        let all = run(
+            &mut s,
+            "visual.rows",
+            json!({"page": "Main", "visual": made["visual"], "offset": 1000}),
+        );
+        // (a row whose Y is blank is not in it)
+        let rows = all["data"]["total_rows"].as_u64().unwrap_or(0);
+        assert!(rows > 7_000, "{cat}: {rows} {}", all["data"]["status"]);
+        let (_, kept, bytes) = crate::preview::window_counters(&s);
+        assert_eq!(kept, 3, "{cat}");
+        let every_row = bytes.saturating_sub(both_bytes);
+        for drawn in [new_bytes, both_bytes.saturating_sub(new_bytes)] {
+            assert!(drawn * 3 < every_row * 2, "{cat}: {drawn} {every_row}");
+        }
+    }
+}
+
+/// Dm(K, X, D) of `n` keys (X a number, D a date) and F(K, G, Y, Y2) of `3 n` rows related to
+/// it many-to-one, some of F's keys in no Dm row (the axis' blank); Y blank every 11th row, a
+/// spike down and few values (ties), Y2 small whole numbers; a measure `Rows` (`COUNTROWS(F)`).
+/// On page `Main` a line chart `c` of `fields`, filtered by `filter` when given.
+fn related_session(n: usize, fields: Value, filter: Option<Value>) -> Session {
+    let mut s = Session::new();
+    let rows = n.saturating_mul(3);
+    let dim = format!(
+        r#"let
+            t = Table.FromColumns({{List.Numbers(0, {n})}}, {{"K"}}),
+            x = Table.AddColumn(t, "X", each [K] * 1.5 - 700)
+        in Table.AddColumn(x, "D", each Date.AddDays(#date(1990, 3, 1), [K] * 2))"#
+    );
+    let fact = format!(
+        r#"let
+            t = Table.FromColumns({{List.Numbers(0, {rows})}}, {{"N"}}),
+            k = Table.AddColumn(t, "K", each Number.Mod([N] * 7919, {n} + 5)),
+            g = Table.AddColumn(k, "G", each if Number.Mod([N], 2) = 0 then "P" else "Q"),
+            y = Table.AddColumn(g, "Y", each if Number.Mod([N], 11) = 0 then null else if [N] = 1234 then -500000 else Number.Mod([N] * 13, 47))
+        in Table.AddColumn(y, "Y2", each Number.Mod([N], 5))"#
+    );
+    let mut steps = vec![
+        ("model.new", json!({"name": "Related"})),
+        (
+            "table.add",
+            json!({"name": "Dm", "partition": {"source_type": "m", "expression": dim}}),
+        ),
+        (
+            "table.add",
+            json!({"name": "F", "partition": {"source_type": "m", "expression": fact}}),
+        ),
+    ];
+    for (t, c, ty) in [
+        ("Dm", "K", "int64"),
+        ("Dm", "X", "double"),
+        ("Dm", "D", "dateTime"),
+        ("F", "N", "int64"),
+        ("F", "K", "int64"),
+        ("F", "G", "string"),
+        ("F", "Y", "int64"),
+        ("F", "Y2", "int64"),
+    ] {
+        steps.push(("column.add", json!({"table": t, "name": c, "data_type": ty})));
+    }
+    steps.extend([
+        (
+            "measure.add",
+            json!({"table": "F", "name": "Rows", "expression": "COUNTROWS(F)"}),
+        ),
+        ("relationship.add", json!({"from": "F[K]", "to": "Dm[K]"})),
+        ("report.new", json!({})),
+        ("page.add", json!({"display_name": "Main"})),
+    ]);
+    for (id, p) in steps {
+        run(&mut s, id, p);
+    }
+    let r = run(
+        &mut s,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "lineChart", "x": 0, "y": 0, "width": 400, "height": 300,
+               "fields": fields}),
+    );
+    let made = r["visual"].as_str().unwrap_or_default().to_string();
+    if let Some(mut f) = filter {
+        f["page"] = json!("Main");
+        f["visual"] = json!(made);
+        run(&mut s, "visual.filter", f);
+    }
+    if let Some(v) = s
+        .report
+        .as_mut()
+        .and_then(|r| r.pages.iter_mut().find(|p| p.display_name == "Main"))
+        .and_then(|p| p.visuals.iter_mut().find(|v| v.name == made))
+    {
+        v.name = "c".into();
+    }
+    s
+}
+
+/// Sorts chart `c` by its field of role `role`, descending or not (its `sortDefinition`).
+fn sort_chart_by(s: &mut Session, role: &str, desc: bool) {
+    let Some(v) = s
+        .report
+        .as_mut()
+        .and_then(|r| r.pages.iter_mut().find(|p| p.display_name == "Main"))
+        .and_then(|p| p.visuals.iter_mut().find(|v| v.name == "c"))
+    else {
+        panic!("no chart");
+    };
+    let Some(b) = v.fields.iter().find(|b| b.role == role) else {
+        panic!("no field of role {role}");
+    };
+    let field = bicraft_report::query::field_json(&b.field);
+    let direction = if desc { "Descending" } else { "Ascending" };
+    let query = v.visual_extra.entry("query").or_insert_with(|| json!({}));
+    query["sortDefinition"] = json!({"sort": [{"field": field, "direction": direction}]});
+}
+
+/// Chart `c`'s whole range (`visual.rows`) with its points chosen from the column store's
+/// codes when it can, how they were chosen (the Performance analyzer's detail), and the same
+/// range with its points chosen from the evaluated rows only (G212's first step).
+fn by_codes_and_by_rows(s: &mut Session) -> (Value, Value, Value) {
+    run(s, "perf.clear", json!({}));
+    run(s, "perf.start", json!({}));
+    let codes = chart_window(s, 0);
+    let events = run(s, "perf.results", json!({}))["events"].clone();
+    run(s, "perf.stop", json!({}));
+    let how = events
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rfind(|e| e["cause"] == "window")
+        .map_or(Value::Null, |e| e["detail"]["continuous_axis"].clone());
+    crate::preview::set_reduce_by_codes(false);
+    let rows = chart_window(s, 0);
+    crate::preview::set_reduce_by_codes(true);
+    (codes, how, rows)
+}
+
+#[test]
+fn a_continuous_axis_reduced_from_its_codes_draws_the_points_of_the_evaluated_rows() {
+    // G212: the points of a line over a continuous axis chosen straight from the column store's
+    // codes are those chosen from the evaluated rows: series of a legend and of several values,
+    // blanks, ties, a spike, over number and date axes, the axis on the chart's table or reached
+    // through a many-to-one relationship (with keys it does not hold: the axis' blank), filtered
+    let y = |f: &str| json!({"role": "Y", "field": f});
+    let cat = |f: &str| json!({"role": "Category", "field": f});
+    let legend = json!({"role": "Series", "field": "F[G]"});
+    let mut cases: Vec<(String, Session)> = Vec::new();
+    for c in ["Series[D]", "Series[C]"] {
+        cases.push((format!("one table, legend, {c}"), series_session(3_000, c)));
+    }
+    for (name, fields, filter) in [
+        (
+            "related dates, legend",
+            json!([cat("Dm[D]"), legend.clone(), y("Sum(F[Y])")]),
+            None,
+        ),
+        (
+            "related numbers, several values",
+            json!([
+                cat("Dm[X]"),
+                y("Sum(F[Y])"),
+                y("Min(F[Y])"),
+                y("Max(F[Y])"),
+                y("Avg(F[Y])"),
+                y("CountNonNull(F[Y])"),
+                y("F[Rows]")
+            ]),
+            None,
+        ),
+        (
+            "related numbers, legend, filtered",
+            json!([cat("Dm[X]"), legend.clone(), y("Max(F[Y])")]),
+            Some(json!({"field": "F[Y2]", "op": ">=", "value": 1})),
+        ),
+    ] {
+        cases.push((name.to_string(), related_session(5_000, fields, filter)));
+    }
+    // the axis sorted down: the first point met among equal ones is the last on the axis
+    let mut s = related_session(5_000, json!([cat("Dm[D]"), legend.clone(), y("Sum(F[Y])")]), None);
+    sort_chart_by(&mut s, "Category", true);
+    cases.push(("related dates, legend, sorted down".to_string(), s));
+    for (name, s) in &mut cases {
+        let (codes, how, rows) = by_codes_and_by_rows(s);
+        assert_eq!(how["points_from"], "codes", "{name}: {how}");
+        let w = &codes["categories"];
+        assert!(
+            w["count"]
+                .as_u64()
+                .zip(w["sampled"].as_u64())
+                .is_some_and(|(k, all)| k > 100 && k < all),
+            "{name}: the axis is reduced: {w}"
+        );
+        assert_eq!(codes, rows, "{name}: the same points as from the evaluated rows");
+    }
+    // the spikes are drawn
+    let drawn = |d: &Value, col: usize, y: f64| {
+        d["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|r| r[col].as_f64() == Some(y))
+    };
+    let (codes, _, _) = by_codes_and_by_rows(&mut cases[0].1);
+    assert!(drawn(&codes, 2, 1_000_000.0), "{codes}");
+    // what the codes do not answer exactly is chosen from the rows, the reason in the detail
+    let mut s = related_session(3_000, json!([cat("Dm[X]"), y("Median(F[Y])")]), None);
+    let (codes, how, rows) = by_codes_and_by_rows(&mut s);
+    assert_eq!(how["points_from"], "rows", "{how}");
+    assert!(
+        how["reason"].as_str().is_some_and(|r| r.contains("aggregation")),
+        "{how}"
+    );
+    assert_eq!(codes, rows);
+    // sorted by its values: the points kept among equal values follow that order
+    let mut s = related_session(3_000, json!([cat("Dm[X]"), y("Sum(F[Y])")]), None);
+    sort_chart_by(&mut s, "Y", true);
+    let (codes, how, rows) = by_codes_and_by_rows(&mut s);
+    assert_eq!(how["points_from"], "rows", "{how}");
+    assert_eq!(codes, rows);
 }

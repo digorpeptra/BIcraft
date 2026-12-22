@@ -30,7 +30,7 @@ github.com/jahlborn/jackcess, commit be0a2139b087a227d14cafd4ea231306a5a3a862), 
 `impl/LongValueColumnImpl.java`, `impl/NullMask.java` and `DataType.java`; no code was ported,
 the only values taken over are interoperability constants (offsets, flags, type codes, the
 header mask). Black-box observation: the fixtures of `crates/access/tests/data`, which
-`tools/access-fixtures/make-fixtures.ps1` created with the Access database engine of Microsoft
+`oracles/access-fixtures/make-fixtures.ps1` created with the Access database engine of Microsoft
 Access 16.0.20625.20206 (Microsoft 365) through DAO and the ACE OLE DB provider, on synthetic
 rows; the reader's results are compared with the rows the script inserted (`items.tsv`) and,
 for the saved queries, with the rows the engine gave the script through DAO (`queries.tsv`).

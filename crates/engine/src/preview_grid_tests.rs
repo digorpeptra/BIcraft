@@ -446,6 +446,80 @@ fn a_visual_over_a_table_larger_than_the_row_cap_draws_its_values() {
     assert_eq!(find(&free, &card)["rows"], d["rows"]);
 }
 
+/// A measure adding a difference of products (`Price * Qty - Price * 2`) on the canvas: a table,
+/// a matrix with subtotals under a filter and a card give the row-by-row evaluator's values, and
+/// the Performance analyzer names the path, scanned once for all the cells of a table.
+#[test]
+fn margins_of_visuals_come_from_grouped_sums_shared_by_their_cells() {
+    let build = || {
+        let mut s = model(500);
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Sales", "name": "Margin",
+                   "expression": "SUMX(Sales, Sales[Price] * Sales[Qty] - Sales[Price] * 2)"}),
+        );
+        let page = s
+            .report
+            .as_ref()
+            .map(|r| r.pages[0].name.clone())
+            .unwrap_or_default();
+        let table = add(
+            &mut s,
+            &page,
+            "tableEx",
+            json!([{"role": "Values", "field": "Product[Category]"}, {"role": "Values", "field": "[Margin]"}]),
+        );
+        let matrix = add(
+            &mut s,
+            &page,
+            "pivotTable",
+            json!([{"role": "Rows", "field": "Product[Category]"}, {"role": "Rows", "field": "Sales[Region]"},
+                   {"role": "Values", "field": "[Margin]"}]),
+        );
+        run(
+            &mut s,
+            "visual.filter",
+            json!({"page": page, "visual": matrix, "field": "Sales[Qty]", "in": [2, 3, 7]}),
+        );
+        let card = add(
+            &mut s,
+            &page,
+            "card",
+            json!([{"role": "Values", "field": "[Margin]"}]),
+        );
+        (s, [table, matrix, card])
+    };
+    let limits = crate::SnapshotLimits::default();
+    let (mut s, names) = build();
+    super::set_cells_off(true);
+    let got = settled(&s, &limits);
+    super::general::set_storage_engine(false);
+    let (reference, others) = build();
+    let want = settled(&reference, &limits);
+    super::general::set_storage_engine(true);
+    for (a, b) in names.iter().zip(&others) {
+        let (got, want) = (find(&got, a), find(&want, b));
+        assert_eq!(got["status"], "ok", "{got}");
+        assert_eq!(got["rows"], want["rows"]);
+        assert_eq!(got["totals"], want["totals"]);
+    }
+    run(&mut s, "perf.start", json!({}));
+    run(&mut s, "dax.clear_cache", json!({}));
+    let out = run(&mut s, "perf.refresh", json!({"visual": names[0]}));
+    super::set_cells_off(false);
+    let requests = out["visuals"][0]["detail"]["requests"].as_array().cloned();
+    let terms: Vec<Value> = requests
+        .into_iter()
+        .flatten()
+        .filter(|r| r["kind"] == "terms")
+        .collect();
+    assert!(terms.len() > 2, "one per cell: {out}");
+    assert!(terms.iter().all(|r| r["answered"] == true), "{terms:?}");
+    let scanned = terms.iter().filter(|r| r["cache"] == "miss").count();
+    assert!(scanned < terms.len() - 1, "the cells share a scan: {terms:?}");
+}
+
 /// The same session's report on a fresh session (nothing cached).
 fn model_again(s: &Session) -> Session {
     let mut t = model(500);
@@ -495,7 +569,9 @@ fn the_row_cap_applies_only_to_the_row_by_row_fallback() {
         data_table_rows: 10_000,
         ..crate::SnapshotLimits::default()
     };
+    super::set_cells_off(true);
     let d = find(&settled(&s, &capped), &v);
+    super::set_cells_off(false);
     assert_eq!(d["status"], "unsupported", "{d}");
     let reason = d["reason"].as_str().unwrap_or_default();
     assert!(reason.contains("combinations"), "{reason}");
@@ -507,7 +583,11 @@ fn the_row_cap_applies_only_to_the_row_by_row_fallback() {
 #[test]
 fn the_row_by_row_fallback_caps_its_groups() {
     let (s, v) = ids_of(60_000);
+    super::set_cells_off(true);
+    super::set_first_rows(Some(false));
     let d = find(&settled(&s, &crate::SnapshotLimits::default()), &v);
+    super::set_cells_off(false);
+    super::set_first_rows(None);
     assert_eq!(d["status"], "unsupported", "{d}");
     let reason = d["reason"].as_str().unwrap_or_default();
     assert!(reason.contains("combinations"), "{reason}");
@@ -565,11 +645,265 @@ fn under_a_memory_limit_the_fallback_makes_the_groups_it_admits() {
     tight.set_limit(Some(64 << 20));
     let (s, v) = ids_of(200_000);
     s.preview.set_memory_pool(tight);
+    super::set_cells_off(true);
+    super::set_first_rows(Some(false));
     let d = find(&settled(&s, &crate::SnapshotLimits::default()), &v);
+    super::set_cells_off(false);
+    super::set_first_rows(None);
     assert_ne!(d["status"], "ok", "{d}");
     let reason = d["reason"].as_str().unwrap_or_default();
     assert!(
         reason.contains("needs more memory than the limit admits"),
         "{reason}"
     );
+
+    // and its values computed over all its rows at once; its first rows alone are admitted
+    tight.set_limit(Some(8 << 20));
+    for first in [false, true] {
+        let (s, v) = ids_of(200_000);
+        s.preview.set_memory_pool(tight);
+        super::set_first_rows((!first).then_some(false));
+        let d = find(&settled(&s, &crate::SnapshotLimits::default()), &v);
+        super::set_first_rows(None);
+        assert_eq!(d["status"] == "ok", first, "{}", d["reason"]);
+        if first {
+            assert_eq!(d["total_rows_over"], 1000, "{}", d["total_rows"]);
+            assert_eq!(tight.stats().class(bicraft_mem::Class::Query), 0);
+        }
+    }
+}
+
+/// Rows `offset` to `offset + limit` of visual `v` of page `Main`, as `visual.rows` gives them.
+fn window(s: &mut Session, v: &str, offset: usize, limit: usize) -> Value {
+    let r = run(
+        s,
+        "visual.rows",
+        json!({"page": "Main", "visual": v, "offset": offset, "limit": limit}),
+    );
+    r["data"].clone()
+}
+
+/// `whole` and `first`, a visual's data from its whole result and from its first rows: the same,
+/// but that the second may only say how many rows the result has more than.
+fn first_of_the_same(whole: &Value, first: &Value) -> bool {
+    let mut f = first.clone();
+    if f["total_rows"].is_null() {
+        let (total, over) = (whole["total_rows"].as_u64(), f["total_rows_over"].as_u64());
+        if f["truncated"] != true || over.is_none() || over >= total {
+            return false;
+        }
+        f["total_rows"] = whole["total_rows"].clone();
+        if let Some(o) = f.as_object_mut() {
+            o.remove("total_rows_over");
+        }
+    }
+    same(whole, &f)
+}
+
+/// A table's first rows, made without its others, are those its whole result gives, whatever its
+/// fields, order and filters: same rows in the same order, same total row, same count (or a lower
+/// one it says it passes), in the snapshot and in each window.
+#[test]
+fn the_first_rows_of_a_table_are_those_of_its_whole_result() {
+    let tables: [&[&str]; 9] = [
+        &["Sales[Id]"],
+        &["Sales[Region]", "Sales[Day]", "Sales[Product]"],
+        &["Product[Category]", "Sales[Qty]", "Sales[Amount]"],
+        &["Sales[Amount]", "Product[Product]", "Sales[Region]"],
+        &["Sales[Day]", "Sales[Product]", "Sales[Region]", "[Total]"],
+        &["Sales[Id]", "Product[Category]", "[Average]", "[Lines]"],
+        &[
+            "Sales[Product]",
+            "Sales[Qty]",
+            "Sum(Sales[Price])",
+            "Max(Sales[Day])",
+        ],
+        &["[Units]", "Sales[Region]", "Sales[Amount]", "[Products]"],
+        &["Sales[Day]", "Sales[Region]", "[R1]"],
+    ];
+    let mut s = model(3_000);
+    let page = s
+        .report
+        .as_ref()
+        .map(|r| r.pages[0].name.clone())
+        .unwrap_or_default();
+    run(
+        &mut s,
+        "page.rename",
+        json!({"page": page, "display_name": "Main"}),
+    );
+    let mut visuals = Vec::new();
+    for (i, fields) in tables.into_iter().enumerate() {
+        let list: Vec<Value> = fields
+            .iter()
+            .map(|f| json!({"role": "Values", "field": f}))
+            .collect();
+        let kind = match (fields.len(), i % 3) {
+            (1, _) => "slicer",
+            (_, 0) => "multiRowCard",
+            _ => "tableEx",
+        };
+        // its fields' order, then sorted by each field, both ways, with and without a filter
+        for sort in 0..=fields.len() {
+            for (dir, filter) in [("asc", false), ("desc", true)] {
+                let v = add(&mut s, "Main", kind, json!(list));
+                if let Some(f) = sort.checked_sub(1).and_then(|k| fields.get(k)) {
+                    run(
+                        &mut s,
+                        "visual.set_sort",
+                        json!({"page": "Main", "visual": v, "field": f, "direction": dir}),
+                    );
+                }
+                if filter {
+                    run(
+                        &mut s,
+                        "visual.filter",
+                        json!({"page": "Main", "visual": v, "field": "Sales[Region]", "in": ["R1", "R3", null]}),
+                    );
+                }
+                visuals.push((v, format!("{fields:?} by {sort} {dir}")));
+            }
+        }
+    }
+    // what reads every row: a filter on a measure, a value shown as a part of the total
+    let rest = [("[Units]", "visual.filter"), ("[Lines]", "visual.show_value_as")];
+    for (value, how) in rest {
+        let v = add(
+            &mut s,
+            "Main",
+            "tableEx",
+            json!([{"role": "Values", "field": "Sales[Id]"}, {"role": "Values", "field": value}]),
+        );
+        let p = match how {
+            "visual.filter" => json!({"page": "Main", "visual": v, "field": value, "op": ">", "value": 7}),
+            _ => {
+                json!({"page": "Main", "visual": v, "role": "Values", "index": 1, "as": "percent_of_grand_total"})
+            }
+        };
+        run(&mut s, how, p);
+        visuals.push((v, format!("{value} {how}")));
+    }
+    // (few rows given: every table has more)
+    let limits = crate::SnapshotLimits {
+        data_rows_per_visual: 40,
+        ..crate::SnapshotLimits::default()
+    };
+    let snaps: Vec<Value> = [false, true]
+        .map(|always| {
+            super::set_first_rows(Some(always));
+            settled(&s, &limits)
+        })
+        .into();
+    let mut uncounted = 0;
+    for (i, (v, what)) in visuals.iter().enumerate() {
+        let mut pairs = vec![(find(&snaps[0], v), find(&snaps[1], v))];
+        for (offset, limit) in [(0, 7), (35, 11), (150, 100), (100_000, 5)] {
+            let [whole, first] = [false, true].map(|always| {
+                super::set_first_rows(Some(always));
+                // the windows of every other table are not cut from a result kept (a "Show value
+                // as" reads them from there only)
+                let alone = i % 2 == 1 && !what.ends_with("show_value_as");
+                crate::visual_rows::set_keep_none(always && alone);
+                window(&mut s, v, offset, limit)
+            });
+            pairs.push((whole, first));
+        }
+        crate::visual_rows::set_keep_none(false);
+        for (whole, first) in pairs {
+            assert_eq!(whole["status"], "ok", "{what}: {whole}");
+            assert!(first_of_the_same(&whole, &first), "{what}:\n{whole}\n{first}");
+            uncounted += usize::from(first["total_rows"].is_null());
+        }
+    }
+    super::set_first_rows(None);
+    assert!(uncounted > 0, "no table's rows were made without counting them");
+}
+
+/// A table of more rows than the evaluators hold draws its first rows on the canvas, those its
+/// export writes, in its order and with its total row, and scrolls through them.
+#[test]
+fn a_detail_table_past_the_caps_shows_its_first_rows() {
+    let mut s = model(60_000);
+    let page = s
+        .report
+        .as_ref()
+        .map(|r| r.pages[0].name.clone())
+        .unwrap_or_default();
+    run(
+        &mut s,
+        "page.rename",
+        json!({"page": page, "display_name": "Main"}),
+    );
+    let tables: [(&[&str], &str); 4] = [
+        (&["Sales[Id]", "Sales[Product]", "Sales[Day]"], "Sales[Id]"),
+        (&["Sales[Day]", "Sales[Id]", "[Units]"], "Sales[Day]"),
+        (
+            &["Sales[Id]", "Product[Category]", "[Units]", "[Total]"],
+            "[Total]",
+        ),
+        (&["Sales[Id]", "[Average]"], "Sales[Id]"),
+    ];
+    for (fields, sort) in tables {
+        let list: Vec<Value> = fields
+            .iter()
+            .map(|f| json!({"role": "Values", "field": f}))
+            .collect();
+        let v = add(&mut s, "Main", "tableEx", json!(list));
+        run(
+            &mut s,
+            "visual.set_sort",
+            json!({"page": "Main", "visual": v, "field": sort, "direction": "desc"}),
+        );
+        super::set_cells_off(true);
+        super::set_first_rows(Some(false));
+        let refused = find(&settled(&s, &crate::SnapshotLimits::default()), &v);
+        super::set_first_rows(None);
+        assert_eq!(refused["status"], "unsupported", "{fields:?}: {refused}");
+        let d = find(&settled(&s, &crate::SnapshotLimits::default()), &v);
+        assert_eq!(d["status"], "ok", "{fields:?}: {}", d["reason"]);
+        assert_eq!(d["truncated"], true, "{fields:?}");
+        let rows = d["rows"].as_array().cloned().unwrap_or_default();
+        assert_eq!(rows.len(), 1_000, "{fields:?}");
+        let over = d["total_rows"].as_u64().or(d["total_rows_over"].as_u64());
+        assert!(over.is_some_and(|n| n >= 1_000), "{fields:?}: {over:?}");
+        // the total row is the whole table's
+        let units = fields.iter().position(|f| *f == "[Units]");
+        if let Some(k) = units {
+            let all: u64 = (1..=60_000u64).map(|i| i % 9 + 1).sum();
+            assert_eq!(
+                d["totals"][k].as_f64(),
+                Some(all as f64),
+                "{fields:?}: {}",
+                d["totals"]
+            );
+        }
+        // the rows of the export, wherever they are read from
+        let dir = TempDir::new("first-rows");
+        let out = dir.path().join("t.csv");
+        let e = run(
+            &mut s,
+            "visual.export_data",
+            json!({"page": "Main", "visual": v, "out": out.to_string_lossy()}),
+        );
+        let export = std::fs::read_to_string(&out).unwrap();
+        let lines: Vec<&str> = export.lines().skip(1).collect();
+        assert!(lines.len() >= 5_000, "{e}");
+        for offset in [0, 990, 4_321] {
+            let w = window(&mut s, &v, offset, 20);
+            assert_eq!(w["status"], "ok", "{fields:?}: {}", w["reason"]);
+            let got = w["rows"].as_array().cloned().unwrap_or_default();
+            assert_eq!(got.len(), 20, "{fields:?} from {offset}");
+            assert!(same(&w["totals"], &d["totals"]), "{fields:?} from {offset}");
+            for (k, r) in got.iter().enumerate() {
+                if let Some(first) = rows.get(offset + k) {
+                    assert!(same(r, first), "{fields:?} row {}: {r} {first}", offset + k);
+                }
+                // (a whole number is written as it is)
+                let id = fields.iter().position(|f| *f == "Sales[Id]").unwrap();
+                let cell = lines[offset + k].split([',', ';']).nth(id).unwrap_or_default();
+                assert_eq!(cell, r[id].to_string(), "{fields:?} row {}", offset + k);
+            }
+        }
+        super::set_cells_off(false);
+    }
 }

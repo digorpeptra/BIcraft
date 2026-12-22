@@ -854,7 +854,13 @@ impl CfDialog {
         let mut out = Vec::new();
         for (i, c) in self.cases.iter().enumerate() {
             let bad = |what: (&'static str, &'static str)| {
-                format!("{} {}: {}", l.t("Rule", "Règle"), i + 1, l.t(what.0, what.1))
+                crate::tr!(
+                    l,
+                    "Rule {i}: {what}",
+                    "Règle {i} : {what}",
+                    i = i + 1,
+                    what = l.t(what.0, what.1)
+                )
             };
             let number = ("type a number.", "tapez un nombre.");
             let mut o = Map::new();
@@ -918,10 +924,11 @@ impl CfDialog {
                 match s {
                     None => Ok(None),
                     Some(t) => parse_num(t).map(Some).ok_or_else(|| {
-                        format!(
-                            "{}: {}",
-                            l.t(what.0, what.1),
-                            l.t("type a number.", "tapez un nombre.")
+                        crate::tr!(
+                            l,
+                            "{what}: type a number.",
+                            "{what} : tapez un nombre.",
+                            what = l.t(what.0, what.1)
                         )
                     }),
                 }
@@ -981,13 +988,11 @@ impl CfDialog {
                     let v = match number(&s.number, what)? {
                         Some(n) if s.percent => {
                             if !(0.0..=100.0).contains(&n) {
-                                return Err(format!(
-                                    "{}: {}",
-                                    l.t(what.0, what.1),
-                                    l.t(
-                                        "a percent is a number from 0 to 100.",
-                                        "un pourcentage est un nombre de 0 à 100."
-                                    )
+                                return Err(crate::tr!(
+                                    l,
+                                    "{what}: a percent is a number from 0 to 100.",
+                                    "{what} : un pourcentage est un nombre de 0 à 100.",
+                                    what = l.t(what.0, what.1)
                                 ));
                             }
                             at.push((n, true));
@@ -1371,7 +1376,7 @@ fn preview_ui(ui: &mut Ui, d: &CfDialog, l: Lang) {
                 (Kind::Color, _) => s.color.map_or(t.text, color32),
                 _ => t.text,
             };
-            let text = sample_text(s.value).replace('.', l.t(".", ","));
+            let text = sample_text(s.value).replace('.', &l.separators().1.to_string());
             let icon_w = if s.icon.is_some() { 18.0 } else { 0.0 };
             if let Some(name) = &s.icon {
                 let left = match d.layout {
@@ -1797,10 +1802,11 @@ fn body(
     }
     if let Err(why) = state {
         ui.label(
-            RichText::new(format!(
-                "{} {}",
-                l.t("Unavailable:", "Indisponible :"),
-                clip(why, 120)
+            RichText::new(crate::tr!(
+                l,
+                "Unavailable: {why}",
+                "Indisponible : {why}",
+                why = clip(why, 120)
             ))
             .small()
             .color(t.text_dim),
@@ -1976,21 +1982,21 @@ fn gradient_ui(ui: &mut Ui, d: &mut CfDialog, swatch: &mut Swatch<'_>, l: Lang) 
                     (Some(_), false) => "number",
                     (Some(_), true) => "percent",
                 };
-                let name = format!("{} {}", l.t(cap.0, cap.1), l.t("type", "type"));
+                let name = crate::tr!(l, "{what} type", "{what} type", what = l.t(cap.0, cap.1));
                 if let Some(k) = choice(ui, &format!("{key}-kind"), now, &list, 150.0, &name, l) {
                     stop.number = (k != "auto").then(|| stop.number.clone().unwrap_or_default());
                     stop.percent = k == "percent";
                 }
                 match &mut stop.number {
                     Some(n) => {
-                        let name = format!("{} {}", l.t(cap.0, cap.1), l.t("value", "valeur"));
+                        let name = crate::tr!(l, "{what} value", "{what} valeur", what = l.t(cap.0, cap.1));
                         number_box(ui, n, 70.0, &name);
                     }
                     None => {
                         ui.label("");
                     }
                 }
-                let name = format!("{} {}", l.t(auto.0, auto.1), l.t("colour", "couleur"));
+                let name = crate::tr!(l, "{what} colour", "{what} couleur", what = l.t(auto.0, auto.1));
                 if let Some(c) = swatch(ui, key, &stop.color.clone(), &name) {
                     stop.color = c;
                 }
@@ -2004,6 +2010,27 @@ fn gradient_ui(ui: &mut Ui, d: &mut CfDialog, swatch: &mut Swatch<'_>, l: Lang) 
 fn rows_ui(ui: &mut Ui, d: &mut CfDialog, icons: bool, swatch: &mut Swatch<'_>, l: Lang) {
     let mut remove = None;
     let rule = l.t("Rule", "Règle");
+    // the sentence around the lists and boxes; an icon stands before it, a colour inside it
+    let (if_value, and, then, end) = if icons {
+        let ([if_value, and], then) = crate::i18n::around!(
+            l,
+            "If value {condition} and {condition2}",
+            "Si la valeur {condition} et {condition2}",
+            condition,
+            condition2
+        );
+        (if_value, and, then, "")
+    } else {
+        let ([if_value, and, then], end) = crate::i18n::around!(
+            l,
+            "If value {condition} and {condition2} then {colour}",
+            "Si la valeur {condition} et {condition2} alors {colour}",
+            condition,
+            condition2,
+            colour
+        );
+        (if_value, and, then, end)
+    };
     // one grid, so that the rows' operators, numbers and buttons line up
     egui::Grid::new(("bicraft-cf-rules", icons))
         .num_columns(if icons { 9 } else { 10 })
@@ -2012,11 +2039,11 @@ fn rows_ui(ui: &mut Ui, d: &mut CfDialog, icons: bool, swatch: &mut Swatch<'_>, 
             for (i, c) in d.cases.iter_mut().enumerate() {
                 let n = i + 1;
                 if icons {
-                    let name = format!("{rule} {n} {}", l.t("icon", "icône"));
+                    let name = crate::tr!(l, "{rule} {n} icon", "{rule} {n} icône", rule, n);
                     icon_pick(ui, &format!("icon{i}"), &mut c.color, &name);
                 }
-                ui.label(l.t("If value", "Si la valeur"));
-                let name = format!("{rule} {n} {}", l.t("operator", "opérateur"));
+                ui.label(if_value);
+                let name = crate::tr!(l, "{rule} {n} operator", "{rule} {n} opérateur", rule, n);
                 if let Some(op) = choice(ui, &format!("op{i}"), c.op, OPS, 120.0, &name, l) {
                     c.op = op;
                     if op == "blank" {
@@ -2028,12 +2055,18 @@ fn rows_ui(ui: &mut Ui, d: &mut CfDialog, icons: bool, swatch: &mut Swatch<'_>, 
                         ui.label("");
                     }
                 } else {
-                    let name = format!("{rule} {n} {}", l.t("value", "valeur"));
+                    let name = crate::tr!(l, "{rule} {n} value", "{rule} {n} valeur", rule, n);
                     number_box(ui, &mut c.value, 50.0, &name);
-                    ui.label(l.t("and", "et"));
+                    ui.label(and);
                     let mut list: Vec<(&'static str, &'static str, &'static str)> = vec![("", "—", "—")];
                     list.extend_from_slice(OPS2);
-                    let name = format!("{rule} {n} {}", l.t("second operator", "second opérateur"));
+                    let name = crate::tr!(
+                        l,
+                        "{rule} {n} second operator",
+                        "{rule} {n} second opérateur",
+                        rule,
+                        n
+                    );
                     if let Some(op2) = choice(
                         ui,
                         &format!("opb{i}"),
@@ -2046,28 +2079,32 @@ fn rows_ui(ui: &mut Ui, d: &mut CfDialog, icons: bool, swatch: &mut Swatch<'_>, 
                         c.op2 = (!op2.is_empty()).then_some(op2);
                     }
                     if c.op2.is_some() {
-                        let name = format!("{rule} {n} {}", l.t("second value", "seconde valeur"));
+                        let name =
+                            crate::tr!(l, "{rule} {n} second value", "{rule} {n} seconde valeur", rule, n);
                         number_box(ui, &mut c.value2, 50.0, &name);
                     } else {
                         ui.label("");
                     }
                     // Number or Percent (of the range from the lowest to the highest value)
-                    let name = format!("{rule} {n} {}", l.t("type", "type"));
+                    let name = crate::tr!(l, "{rule} {n} type", "{rule} {n} type", rule, n);
                     let cur = if c.percent { "percent" } else { "number" };
                     if let Some(k) = choice(ui, &format!("pct{i}"), cur, BOUND_TYPES, 90.0, &name, l) {
                         c.percent = k == "percent";
                     }
                 }
-                if !icons {
+                if icons {
+                    widgets::words(ui, then);
+                } else {
                     ui.horizontal(|ui| {
-                        ui.label(l.t("then", "alors"));
-                        let name = format!("{rule} {n} {}", l.t("colour", "couleur"));
+                        widgets::words(ui, then);
+                        let name = crate::tr!(l, "{rule} {n} colour", "{rule} {n} couleur", rule, n);
                         if let Some(col) = swatch(ui, &format!("case{i}"), &c.color.clone(), &name) {
                             c.color = col;
                         }
+                        widgets::words(ui, end);
                     });
                 }
-                let name = format!("{} {n}", l.t("Delete rule", "Supprimer la règle"));
+                let name = crate::tr!(l, "Delete rule {n}", "Supprimer la règle {n}", n);
                 let r = ui.small_button("✕");
                 r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
                 if r.on_hover_text(&name).clicked() {
@@ -2256,13 +2293,13 @@ fn bars_ui(ui: &mut Ui, d: &mut CfDialog, swatch: &mut Swatch<'_>, l: Lang) {
                 let list: [(&'static str, &'static str, &'static str); 2] =
                     [("auto", auto.0, auto.1), ("number", "Number", "Nombre")];
                 let now = if slot.is_some() { "number" } else { "auto" };
-                let name = format!("{} {}", l.t(cap.0, cap.1), l.t("type", "type"));
+                let name = crate::tr!(l, "{what} type", "{what} type", what = l.t(cap.0, cap.1));
                 if let Some(k) = choice(ui, &format!("bar-{key}"), now, &list, 150.0, &name, l) {
                     *slot = (k == "number").then(|| slot.clone().unwrap_or_default());
                 }
                 match slot {
                     Some(n) => {
-                        let name = format!("{} {}", l.t(cap.0, cap.1), l.t("value", "valeur"));
+                        let name = crate::tr!(l, "{what} value", "{what} valeur", what = l.t(cap.0, cap.1));
                         number_box(ui, n, 70.0, &name);
                     }
                     None => {
@@ -2289,7 +2326,7 @@ fn bars_ui(ui: &mut Ui, d: &mut CfDialog, swatch: &mut Swatch<'_>, l: Lang) {
                     "negative" => d.bars.negative.clone(),
                     _ => d.bars.axis.clone(),
                 };
-                let name = format!("{} {}", l.t(en, fr), l.t("colour", "couleur"));
+                let name = crate::tr!(l, "{what} colour", "{what} couleur", what = l.t(en, fr));
                 if let Some(c) = swatch(ui, &format!("bar-{key}"), &cur, &name) {
                     match key {
                         "positive" => d.bars.positive = c,

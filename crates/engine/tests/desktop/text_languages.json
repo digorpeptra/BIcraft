@@ -1,0 +1,13 @@
+{"source": "Power BI Desktop 2.161.851.0 (Microsoft Store, French UI), 2026-12-22; per culture, a PBIX BIcraft wrote (table Facts of Name and Amount, table Keys of Key and Rank, Facts[Name] many to one Keys[Key]) opened with oracles/packaging-oracle/open-save.ps1 and queried on its engine (docs/formats/vertipaq-system-tables.md, 5)", 
+"note": 
+ "by_name and by_key are [value, sum of Amount, rows] in the order of ORDER BY; distinct_and_unmatched is [distinct names, sum of Amount without a key]. After a refresh by Desktop the groups were the same, up to which spelling of a value is shown. With 1033 written in ColumnStorage.Locale instead of lcid, Desktop refused the tr-TR file (a duplicate value in a dictionary) and, once refreshed, told MÜLLER from Müller and took ILIK for ilik.", 
+"cultures": [
+{"culture": "fr-FR", "lcid": 1036, "facts": [["cote", 1], ["Cote", 2], ["côte", 4], ["coté", 8], ["COTE", 16], ["École", 32], ["ecole", 64], ["œuvre", 128], ["Oeuvre", 256]], "keys": [["cote", 1], ["côte", 2], ["coté", 3], ["École", 4], ["ecole", 5], ["œuvre", 6]], 
+ "by_name": [["cote", 19, 3], ["côte", 4, 1], ["coté", 8, 1], ["ecole", 64, 1], ["École", 32, 1], ["Oeuvre", 256, 1], ["œuvre", 128, 1]], 
+ "by_key": [[null, 256, 1], ["cote", 19, 3], ["côte", 4, 1], ["coté", 8, 1], ["ecole", 64, 1], ["École", 32, 1], ["œuvre", 128, 1]], "distinct_and_unmatched": [7, 256]}, 
+{"culture": "tr-TR", "lcid": 1055, "facts": [["ILIK", 1], ["ılık", 2], ["ilik", 4], ["İLİK", 8], ["Çay", 16], ["çay", 32], ["cay", 64], ["ışık", 128], ["IŞIK", 256]], "keys": [["ILIK", 1], ["ilik", 2], ["Çay", 3], ["cay", 4], ["ışık", 5]], 
+ "by_name": [["cay", 64, 1], ["Çay", 48, 2], ["ILIK", 3, 2], ["ışık", 384, 2], ["ilik", 12, 2]], 
+ "by_key": [["cay", 64, 1], ["Çay", 48, 2], ["ILIK", 3, 2], ["ışık", 384, 2], ["ilik", 12, 2]], "distinct_and_unmatched": [5, null]}, 
+{"culture": "de-DE", "lcid": 1031, "facts": [["Straße", 1], ["STRASSE", 2], ["strasse", 4], ["Müller", 8], ["MÜLLER", 16], ["Muller", 32], ["Mueller", 64], ["müller", 128], ["Ärger", 256]], "keys": [["Straße", 1], ["Müller", 2], ["Muller", 3], ["Mueller", 4], ["Ärger", 5]], 
+ "by_name": [["Ärger", 256, 1], ["Mueller", 64, 1], ["Muller", 32, 1], ["Müller", 152, 3], ["STRASSE", 6, 2], ["Straße", 1, 1]], 
+ "by_key": [[null, 6, 2], ["Ärger", 256, 1], ["Mueller", 64, 1], ["Muller", 32, 1], ["Müller", 152, 3], ["Straße", 1, 1]], "distinct_and_unmatched": [6, 6]}]}

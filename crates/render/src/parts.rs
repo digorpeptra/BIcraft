@@ -175,7 +175,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
         // sort that lays them out
         let mut order: Vec<usize> = (0..cd.cats.len()).collect();
         order.sort_by(|a, b| match (cd.raw.get(*a), cd.raw.get(*b)) {
-            (Some(x), Some(y)) => crate::data::cmp_raw(x, y),
+            (Some(x), Some(y)) => crate::data::cmp_raw(ctx.order, x, y),
             _ => a.cmp(b),
         });
         let mut rank = vec![0usize; cd.cats.len()];

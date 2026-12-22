@@ -2114,6 +2114,20 @@ fn roles_shop(addr: SocketAddr, ed: &str) -> String {
     card
 }
 
+/// [`roles_shop`] with a role `Tenant` that keeps the region `CUSTOMDATA()` names.
+fn tenant_shop(addr: SocketAddr, ed: &str) -> String {
+    let card = roles_shop(addr, ed);
+    run(addr, ed, "role.add", json!({"name": "Tenant"}));
+    run(
+        addr,
+        ed,
+        "role.set_filter",
+        json!({"role": "Tenant", "table": "Sales", "filter_expression": "[Region] = CUSTOMDATA()"}),
+    );
+    run(addr, ed, "file.save", json!({}));
+    card
+}
+
 #[test]
 fn model_roles_hold_for_readers_and_view_as_only_narrows() {
     let t = tokens();
@@ -2190,6 +2204,127 @@ fn model_roles_hold_for_readers_and_view_as_only_narrows() {
     assert!(r.to_string().contains("Ghost"), "{r}");
 }
 
+/// Model roles named in a reader grant's text (`--reader-grant`, `BICRAFT_AUTH_READER_GRANTS`)
+/// hold as the configuration file's: over the viewer and MCP, whatever other grant matches the
+/// reader, and a role the model lacks shows nothing.
+#[test]
+fn model_roles_named_on_the_command_line_hold_for_their_readers() {
+    use bicraft_auth::acl::{Access, Grant};
+    let t = tokens();
+    let ghost = tokens::generate().unwrap();
+    let mut c = AuthConfig::default();
+    let entries: Vec<Value> = [
+        ("ed", &t.editor),
+        ("re", &t.reader),
+        ("rw", &t.reader2),
+        ("rg", &ghost),
+    ]
+    .iter()
+    .map(|(name, token)| entry_json(name, &tokens::hash_token(token).unwrap(), &[], &[]))
+    .collect();
+    c.add_tokens(tokens::parse(&Value::Array(entries)).unwrap())
+        .unwrap();
+    c.acl.grants.push(Grant::parse_text("token:ed=a").unwrap());
+    for g in [
+        "*=a",
+        "token:re=a:east",
+        "token:rw=a:East,West",
+        "token:rg=a:East,Ghost",
+    ] {
+        c.acl
+            .grants
+            .push(Grant::parse_text_as(g, Access::Reader).unwrap());
+    }
+    let dir = workspace("viewer-text-roles");
+    let server = start(
+        &dir,
+        HttpConfig {
+            auth: Some(Arc::new(Authenticator::new(c).unwrap())),
+            ..HttpConfig::default()
+        },
+    );
+    let a = server.addr();
+    let card_name = roles_shop(a, &t.editor);
+    for (token, total) in [(&t.reader, 150.0), (&t.reader2, 162.0)] {
+        let auth = bearer(token);
+        assert_eq!(card(a, &auth, &page(a, &auth), &card_name).as_f64(), Some(total));
+        assert_eq!(measure(a, token, "Total"), total);
+        // what holds every row is refused
+        assert_eq!(request(a, "GET", "/w/a/files/", &auth, b"").status, 403);
+    }
+    let auth = bearer(&ghost);
+    let data = visual_data(a, &auth, &page(a, &auth), &card_name);
+    assert!(data["rows"].is_null(), "{data}");
+    let r = call(
+        a,
+        &ghost,
+        "evaluate_dax_query",
+        json!({"query": "EVALUATE ROW(\"v\", [Total])"}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+}
+
+/// `CUSTOMDATA()` from the configuration file's grants: two readers that differ by it alone see
+/// their own rows, one without any sees none, and a reader two grants give different texts to is
+/// refused, over the viewer and MCP, without either text in the answer.
+#[test]
+fn custom_data_of_a_grant_filters_its_readers() {
+    let t = tokens();
+    let both = tokens::generate().unwrap();
+    let mut c = AuthConfig::default();
+    let entries: Vec<Value> = [
+        ("ed", &t.editor),
+        ("re", &t.reader),
+        ("rw", &t.reader2),
+        ("rb", &both),
+    ]
+    .iter()
+    .map(|(name, token)| entry_json(name, &tokens::hash_token(token).unwrap(), &[], &[]))
+    .collect();
+    c.add_tokens(tokens::parse(&Value::Array(entries)).unwrap())
+        .unwrap();
+    for g in [
+        json!({"subject": "token:ed", "workspaces": "*", "access": "editor"}),
+        json!({"subject": "token:re", "workspaces": "*", "access": "reader", "model_roles": ["Tenant"], "custom_data": "East"}),
+        json!({"subject": "token:rw", "workspaces": "*", "access": "reader", "model_roles": ["Tenant"], "custom_data": "West"}),
+        json!({"subject": "token:rb", "workspaces": "*", "access": "reader", "model_roles": ["Tenant"], "custom_data": "East"}),
+        json!({"subject": "token:rb", "workspaces": ["a"], "access": "reader", "model_roles": ["Tenant"], "custom_data": "West"}),
+    ] {
+        c.acl
+            .grants
+            .push(bicraft_auth::acl::Grant::parse_json(&g).unwrap());
+    }
+    let dir = workspace("viewer-custom-data");
+    let server = start(
+        &dir,
+        HttpConfig {
+            auth: Some(Arc::new(Authenticator::new(c).unwrap())),
+            ..HttpConfig::default()
+        },
+    );
+    let a = server.addr();
+    let card_name = tenant_shop(a, &t.editor);
+    let (re, rw) = (bearer(&t.reader), bearer(&t.reader2));
+    let (pe, pw) = (page(a, &re), page(a, &rw));
+    for _ in 0..2 {
+        assert_eq!(card(a, &re, &pe, &card_name).as_f64(), Some(150.0));
+        assert_eq!(card(a, &rw, &pw, &card_name).as_f64(), Some(12.0));
+        assert_eq!(measure(a, &t.reader, "Total"), 150.0);
+        assert_eq!(measure(a, &t.reader2, "Total"), 12.0);
+    }
+    let rb = bearer(&both);
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+    let json_type = format!("{rb}Content-Type: application/json\r\n");
+    for r in [
+        request(a, "GET", "/w/a/view/", &rb, b""),
+        session(a, &rb),
+        request(a, "POST", "/w/a/mcp", &json_type, init.as_bytes()),
+    ] {
+        assert_eq!(r.status, 403, "{}", r.text());
+        assert!(!r.text().contains("East") && !r.text().contains("West"));
+    }
+}
+
 /// The value of the unlabelled series `name` in a scrape (`None` when it is missing).
 fn metric(text: &str, name: &str) -> Option<f64> {
     text.lines()
@@ -2245,41 +2380,129 @@ fn kept_snapshots_key_by_the_callers_model_roles() {
     assert_eq!(card(a, east, &p, &card_name), json!(150));
 }
 
-/// A document view opened as an editor is that editor's session, unsaved edits and all: once its
-/// caller is a reader, the view is refused.
-#[test]
-fn a_document_view_opened_as_an_editor_closes_to_a_reader() {
-    let t = tokens();
-    let dir = workspace("viewer-downgrade");
-    let mut c = auth(&t, false);
+/// A server as the workspace controller runs it: readers named by its gateway, which says their
+/// model roles, user and custom data in a header of its own (docs/kubernetes.md, "The gateway").
+fn gateway_pod(dir: &TempDir, t: &Tokens, trusted: &str) -> HttpServer {
+    let mut c = auth(t, false);
     c.merge_json(
-        &json!({"proxy": {"trusted": ["127.0.0.1"]}}),
+        &json!({"proxy": {"trusted": [trusted]}}),
         std::path::Path::new("."),
     )
     .unwrap();
+    c.proxy.as_mut().unwrap().scope_header = Some("X-Scope".into());
     for (g, access) in [
         ("group:gw-editor=a", Access::Editor),
         ("group:gw-reader=a", Access::Reader),
     ] {
         c.acl.grants.push(Grant::parse_text_as(g, access).unwrap());
     }
-    let server = start(
-        &dir,
+    start(
+        dir,
         HttpConfig {
             auth: Some(Arc::new(Authenticator::new(c).unwrap())),
             ..HttpConfig::default()
         },
+    )
+}
+
+/// The gateway's headers for bob in `group`, with `scope` (workspace, role, user, custom data).
+fn from_gateway(group: &str, scope: Option<(&str, &str, &str, Option<&str>)>) -> String {
+    let scope = scope
+        .map(|(ws, role, user, custom_data)| {
+            let s = bicraft_auth::GatewayScope {
+                workspace: ws.into(),
+                roles: (!role.is_empty()).then(|| role.to_string()).into_iter().collect(),
+                user: user.into(),
+                custom_data: custom_data.map(str::to_string),
+            };
+            format!("X-Scope: {}\r\n", s.encode().unwrap())
+        })
+        .unwrap_or_default();
+    format!("X-Forwarded-User: token:bob\r\nX-Forwarded-Groups: {group}\r\n{scope}")
+}
+
+#[test]
+fn a_gateways_scope_holds_a_reader_and_an_open_view_follows_it() {
+    let t = tokens();
+    let dir = workspace("viewer-gateway-scope");
+    let server = gateway_pod(&dir, &t, "127.0.0.1");
+    let a = server.addr();
+    let card_name = tenant_shop(a, &t.editor);
+    let ready = request(a, "GET", "/readyz", "", b"");
+    assert_eq!(
+        ready.header(bicraft_auth::scope::ENFORCES_HEADER).as_deref(),
+        Some(bicraft_auth::scope::ENFORCES_SCOPE)
     );
+
+    // the same view as its reader's roles, user or custom data change: each its own data, twice
+    let scoped = |role, user, data| from_gateway("sales-team", Some(("a", role, user, data)));
+    let east = scoped("Tenant", "u", Some("East"));
+    let p = page(a, &east);
+    for _ in 0..2 {
+        for (who, total) in [
+            (&east, 150.0),
+            (&scoped("Tenant", "u", Some("West")), 12.0),
+            (&scoped("West", "u", None), 12.0),
+            (&scoped("Mine", "rme", None), 107.0),
+            (&scoped("Mine", "ana@example.com", None), 50.0),
+            (&from_gateway("gw-reader", Some(("a", "", "", None))), 162.0),
+        ] {
+            assert_eq!(card(a, who, &p, &card_name).as_f64(), Some(total), "{who}");
+        }
+    }
+    assert_eq!(request(a, "GET", "/w/a/files/", &east, b"").status, 403);
+
+    // never unrestricted: what is missing or at odds closes the workspace, the rest is a 400
+    let path = format!("/w/a/view/api/state?v={}", p.vid);
+    let user = "X-Forwarded-User: token:bob\r\nX-Forwarded-Groups: gw-reader\r\n";
+    let value = east.split("X-Scope: ").nth(1).unwrap().trim();
+    for (headers, status) in [
+        (from_gateway("gw-reader", None), 404),
+        (from_gateway("gw-reader", Some(("b", "West", "u", None))), 404),
+        (from_gateway("gw-editor", Some(("a", "West", "u", None))), 404),
+        (format!("{user}X-Scope: \r\n"), 400),
+        (format!("{user}X-Scope: West\r\n"), 400),
+        (format!("{user}X-Scope: {}\r\n", "A".repeat(9000)), 400),
+        (format!("{east}X-Scope: {value}\r\n"), 400),
+        (format!("X-Scope: {value}\r\n"), 400),
+        (format!("{}X-Scope: {value}\r\n", bearer(&t.reader)), 400),
+    ] {
+        for path in [path.as_str(), "/w/a/view/", "/w/a/files/model.bim"] {
+            let r = request(a, "GET", path, &headers, b"");
+            assert_eq!(r.status, status, "{path} {headers}: {}", r.text());
+        }
+        let r = request(a, "POST", "/w/a/mcp", &headers, b"{}");
+        assert_eq!(r.status, status, "mcp {headers}: {}", r.text());
+    }
+
+    // from any address but the gateway's, the headers are refused; no scope read, none advertised
+    let other = workspace("viewer-gateway-scope-peer");
+    let far = gateway_pod(&other, &t, "10.0.0.7");
+    assert_eq!(request(far.addr(), "GET", "/w/a/view/", &east, b"").status, 400);
+    let plain = workspace("viewer-gateway-scope-plain");
+    let plain = start(&plain, config(&t));
+    let ready = request(plain.addr(), "GET", "/readyz", "", b"");
+    assert_eq!(ready.status, 200);
+    assert!(ready.header(bicraft_auth::scope::ENFORCES_HEADER).is_none());
+}
+
+/// A document view opened as an editor is that editor's session, unsaved edits and all: once its
+/// caller is a reader held by roles, the view is refused, over its MCP endpoint and the viewer.
+#[test]
+fn a_document_view_opened_as_an_editor_closes_to_a_reader() {
+    let t = tokens();
+    let dir = workspace("viewer-gateway-downgrade");
+    let server = gateway_pod(&dir, &t, "127.0.0.1");
     let a = server.addr();
     roles_shop(a, &t.editor);
-    let bob = |group: &str| format!("X-Forwarded-User: token:bob\r\nX-Forwarded-Groups: {group}\r\n");
-    let (editor, reader) = (bob("gw-editor"), bob("gw-reader"));
+    let editor = from_gateway("gw-editor", None);
     let body = json!({"file": "roles.pbip"}).to_string();
+    let json_type = "Content-Type: application/json\r\n";
     let r = request(
         a,
         "POST",
         "/w/a/view/api/session",
-        &format!("{editor}Content-Type: application/json\r\n"),
+        &format!("{editor}{json_type}"),
         body.as_bytes(),
     );
     assert_eq!(r.status, 200, "{}", r.text());
@@ -2288,15 +2511,10 @@ fn a_document_view_opened_as_an_editor_closes_to_a_reader() {
         token: r.json()["token"].as_str().unwrap().to_string(),
     };
     assert_eq!(state(a, &editor, &p)["view"]["role"], "editor");
-    let r = request(
-        a,
-        "GET",
-        &format!("/w/a/view/api/state?v={}", p.vid),
-        &reader,
-        b"",
-    );
+    let west = from_gateway("sales-team", Some(("a", "West", "u", None)));
+    let r = request(a, "GET", &format!("/w/a/view/api/state?v={}", p.vid), &west, b"");
     assert_eq!(r.status, 403, "{}", r.text());
-    let r = interact(a, &reader, &p, &json!({"action": "reset"}));
+    let r = interact(a, &west, &p, &json!({"action": "reset"}));
     assert_eq!(r.status, 403, "{}", r.text());
     assert_eq!(state(a, &editor, &p)["view"]["role"], "editor");
 }

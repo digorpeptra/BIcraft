@@ -139,6 +139,7 @@ the ones Desktop generates for local data.
 | `clock_local_offset_minutes` | `None` | Local time minus UTC (minutes) for `DateTime.LocalNow()`, `DateTimeZone.LocalNow()` and their `Fixed` forms, with `clock_utc_ms`; `None`: unsupported. The engine passes the process's local clock at the evaluation's instant (below, "Clock"). |
 | `strict_errors` | `false` | When set, a cell holding an M error is `Error::Value { row, column }`. By default it loads as a blank, as Desktop does whether or not the model sets `returnErrorValuesAsNull`. |
 | `privacy` | off | The data privacy firewall (the engine always turns it on unless the user confirmed a file's option to ignore the levels): `enforce`, the levels set (`SourceLevel {kind, source, level}`) and the query name its errors show (*Privacy levels and the firewall*). |
+| `by_rows` | `false` | Every table step evaluated row by row, none by blocks (*Steps by blocks*): the same tables, slower. For the tests and benchmarks that compare the two; no command sets it. |
 
 `load_partition_opts(&Partition, &[Column], &SourceOptions)` is `load_partition` with options.
 `load_partition` and `load_partition_with` keep their signatures and allow no file access.
@@ -450,7 +451,7 @@ compared with Desktop.
 | Parquet metadata, SQL expressions (eighth lot, 2026-12-12) | `Parquet.Metadata(binary)`: Microsoft Learn has no page for it and Desktop's library gives only its arity, so the record follows the Apache Parquet specification's `FileMetaData`: `version`, `schema`, `num_rows`, `row_groups` (each with its column chunks), `key_value_metadata`, `created_by`, enumerations by the specification's names, read from the footer only (a nested file gives its metadata too); fields and shapes in [parquet.md](parquet.md) *Metadata*. `SqlExpression.SchemaFrom(schema)` and `SqlExpression.ToExpression(sql, environment)`: the reference marks both for internal use; the first describes no behaviour, the second converts SQL to M code without naming the SQL dialect read or the M written, so both are refused with that reason (their arguments checked against the catalogue first). None was compared with Desktop |
 | PDF pages (ninth lot, 2026-12-12) | `Pdf.Tables(pdf, options)`: a row per page of an unencrypted PDF file, `Id` and `Name` `Page001`…, `Kind` "Page", `Data` the page's text in rows by baseline and columns by horizontal gaps (text columns `Column1`…, BIcraft's own rules), from fonts with a `ToUnicode` map or a standard encoding; `StartPage` and `EndPage` select pages; a page whose text cannot be known (a CID font without `ToUnicode`, a built-in encoding, an unknown glyph name) or that holds only images gives an error in its `Data`; encrypted files are refused. Since the second lot (2026-12-12), rows `Table001`…, `Kind` "Table", follow the pages: ruled grids and blocks of aligned text (BIcraft's own rules), joined across pages unless `MultiPageTables` is false; `EnforceBorderLines = true` is accepted, `Implementation` and other options are refused with their reason. The reader, its sources and caps: [pdf.md](pdf.md). Not compared with Desktop |
 | Relationships, internal filter (seventh lot, 2026-12-11) | `Tables.GetRelationships(tables, dataColumn)` follows its reference page: the relationships among the tables in the column `dataColumn` (`Data` when null) of a table shaped like a navigation table. The page gives no result shape; BIcraft answers a table of columns `FromTable` (text), `FromColumns` (list), `ToTable` (text), `ToColumns` (list), our own. A table built in M carries no relationship. A connector's tables as navigated carry their source's foreign keys (2026-12-12): a row per key whose two tables are both in the column, `FromColumns` and `ToColumns` in key order, a table named by its row's `Name`, read in one catalog query per source (per database for `Sql.Databases`): SQL Server's `sys.foreign_keys` and `sys.foreign_key_columns`, PostgreSQL's `pg_constraint` (a partition's copy of its parent's key left out), MySQL's `information_schema.KEY_COLUMN_USAGE` (the databases the navigation lists). Another connector's table, a table a step changed and a native query's table are refused with that reason rather than answered as unrelated. The catalog queries were tried on each connector's fake server only; a missing column or a cell that is neither a table nor null is an `Expression.Error`. `Table.FilterWithDataTable(table, dataTableIdentifier)`: the reference marks it for internal use and describes no behaviour, so it is refused with that reason. Neither was compared with Desktop |
-| Access databases (tenth lot, 2026-12-13) | `Access.Database(database, options)` reads Jet 4 (`.mdb`) and ACE (`.accdb`) files with `bicraft-access` ([access.md](access.md)): a navigation table `Name`, `Data`, `Schema` (empty), `Item` (the name), `Kind`, the user tables first (`Kind` "Table"), then the saved queries (`Kind` "View"), each sorted by name; a table's `Data` its rows typed from the column types (text, memo, yes/no, byte, integer, long, large number, single, double, currency, date/time, GUID as `Guid.From` writes it, decimal, binary), deleted rows left out; OLE, attachment, multi-value and extended-date cells, a linked table's `Data` and a saved query's `Data` are errors saying why (BIcraft runs no Access query). `CreateNavigationProperties` is accepted and adds nothing; other options, encrypted and password-protected files, and Jet 3 files are refused. The shape is BIcraft's reading (the Learn page describes no result) and nothing was compared with Desktop; the tests read databases BIcraft's script created with the Access database engine (`tools/access-fixtures`) |
+| Access databases (tenth lot, 2026-12-13) | `Access.Database(database, options)` reads Jet 4 (`.mdb`) and ACE (`.accdb`) files with `bicraft-access` ([access.md](access.md)): a navigation table `Name`, `Data`, `Schema` (empty), `Item` (the name), `Kind`, the user tables first (`Kind` "Table"), then the saved queries (`Kind` "View"), each sorted by name; a table's `Data` its rows typed from the column types (text, memo, yes/no, byte, integer, long, large number, single, double, currency, date/time, GUID as `Guid.From` writes it, decimal, binary), deleted rows left out; OLE, attachment, multi-value and extended-date cells, a linked table's `Data` and a saved query's `Data` are errors saying why (BIcraft runs no Access query). `CreateNavigationProperties` is accepted and adds nothing; other options, encrypted and password-protected files, and Jet 3 files are refused. The shape is BIcraft's reading (the Learn page describes no result) and nothing was compared with Desktop; the tests read databases BIcraft's script created with the Access database engine (`oracles/access-fixtures`) |
 | Access databases, second lot (2026-12-13) | Each table of `Access.Database`'s navigation table is read the first time its `Data` is used (field and item access, library calls, `try`, comparisons read it), once; a table that does not read is an error there, never when the database is listed. Get data's *Access database* entry and `source.navigate {kind: access}` list the tables and saved queries (*Navigator* below); load and refresh run their queries. Saved queries' SQL is still not rebuilt ([access.md](access.md), *Left*) |
 | Access databases, third lot (2026-12-13) | A saved query's SQL is rebuilt from its rows in `MSysQueries`, and the simple select queries run over the reader: one table or saved query, or two joined once on equal columns (inner, left, right), a list of columns (aliases kept, typed as the columns they read), `WHERE` with comparisons, `IS NULL`, `LIKE` (Access's wildcards), `BETWEEN`, `AND`, `OR`, `NOT`, `ORDER BY` (nulls first when ascending), `DISTINCT`, `TOP n` (ties kept). Any other query's `Data` is an error saying why, with its rebuilt SQL. The rows are compared with those the Access database engine gave the fixture script for the same queries ([access.md](access.md), *Saved queries*); nothing was compared with Desktop |
 | SQLite database files (2026-12-14, issue #22) | `Odbc.DataSource(connectionString, options)` and `Odbc.Query(connectionString, query, options)` run when the connection string (text, or a record of text fields) names a SQLite ODBC driver (`driver=` one of `SQLite3 ODBC Driver`, `SQLite ODBC Driver`, `SQLite ODBC (UTF-8) Driver`, `Devart ODBC Driver for SQLite`, compared without regard to case, braces allowed) and a `database=` file: BIcraft reads the file itself with `bicraft-sqlite`, no driver needed, as `File.Contents` reads a file (under the file roots, a relative path from the first root, the byte cap, the refresh stamps, the privacy firewall as a `file` source). `Odbc.DataSource` gives a navigation table `Name`, `Data`, `Schema` (null), `Item`, `Kind` ("Table", then "View"; SQLite's own `sqlite_` tables left out), each `Data` read when first used; options `HierarchicalNavigation` and `CreateNavigationProperties` are accepted, others refused. Views and `Odbc.Query` run with BIcraft's SQL subset ([local-sql.md](local-sql.md), 2026-12-17: joins, filters, grouping, ordering, `UNION ALL`, SQLite's affinity rules); a statement outside it is refused as unsupported, naming the construct. Any other driver, or a `dsn=`, stays an external source, never run. Types and the reader's limits: [sqlite.md](sqlite.md), *As a data source*. Not compared with Desktop |
@@ -892,6 +893,142 @@ detection) evaluates its table for its first rows only (`crates/data/src/m/eval/
 - **Privacy firewall.** Each `let` binding read for its first rows is a step of the firewall, as
   when it is evaluated whole: the same requests are allowed and refused, with the same message
   (`tests_firewall.rs` compares both). Never used for folding probes and query diagnostics.
+
+### Steps by blocks
+
+Since 2026-12-22 (G248) the evaluator holds a table's rows as columns where a step made them so,
+and runs the common steps over blocks of 16,384 rows on the scan pool's threads
+(`crates/data/src/m/cols.rs`, `m/eval/blocks.rs`, `m/lib/columns.rs`). The row evaluator is the
+reference: the values, their types and number forms (double or exact decimal), nulls, error
+values, the error that stops a step and its row, the row order, and the steps counted against
+`max_steps` are its own.
+
+- **Columns.** A cell is one tag byte and 64 bits: a double, a decimal's mantissa (its scale in
+  the tag), a day, a time, or where its text is in the column's one text buffer. A value without
+  such a form (an error, a list, a record, a date with a time zone, a decimal kept as read from
+  text) stays an M value beside the column. Steps share columns: renaming, removing, reordering
+  and duplicating columns copy nothing, adding one copies nothing of the others. A function that
+  asks for rows gets them, made once from the columns.
+- **Steps with a columnar form.** `Csv.Document` (over rows read whole), `PromoteHeaders`,
+  `SelectRows`, `AddColumn`, `TransformColumns`, `TransformColumnTypes`, `RenameColumns`,
+  `RemoveColumns`, `SelectColumns`, `ReorderColumns`, `DuplicateColumn`, `AddIndexColumn`,
+  `ReplaceValue` (with a library replacer), `FillDown`, `FillUp`, `SelectRowsWithErrors`,
+  `RemoveRowsWithErrors`, `FirstN`, `LastN`, `Skip`, `RemoveLastN` and `Range`, `Sort` by columns,
+  `Distinct` and `Group` by columns (not local, no comparer that ignores case), `NestedJoin` and
+  `Join` of every kind, `ExpandTableColumn` of the column a join made, and, in
+  `m/lib/reshape.rs`, `Combine`, `Unpivot` and `UnpivotOtherColumns`, `Pivot`, `SplitColumn` by
+  delimiters, positions or lengths, `CombineColumns` by a delimiter, and `ExpandRecordColumn`. A
+  step whose result would pass the row limit takes the row form, which says so. A table of fewer than 256 rows held as values
+  keeps the row form.
+- **Row functions.** `each` (or a function of one untyped parameter) is compiled once when it is
+  made of field reads (`[A]?` too), literals, names whose value is a scalar already evaluated,
+  operators, `if`, `let`, `try … otherwise`, `is` and `as` of a primitive type,
+  `List.Contains` of a list of literals or of a name whose list is already evaluated, and the
+  library functions of a list that only read their arguments and the culture (text, number, date
+  and duration functions, `blocks::PURE`). A name of a `let` is evaluated where a row first
+  reads it, once; `try` catches what the row evaluator would raise. Anything else (another
+  function, a list or a record as a value, `try … catch`, a function of the query) takes the row
+  evaluator for every row, in row order: a step with a side effect or an unknown function is
+  never split.
+- **Aggregations of `Group`** (`m/lib/grouped.rs`). `Table.RowCount`, `each Table.RowCount(_)`,
+  and `each F([c])` where `F` is `List.Sum`, `List.Average`, `List.Min`, `List.Max`, `List.Count`,
+  `List.NonNullCount` or `List.Count(List.Distinct(…))` are read off the groups' cells by the
+  workers. Any other aggregation, and a group with a value these do not take (a text to add, an
+  error value), is the evaluator's, called on the group's table in the evaluator's order.
+- **Rows given up.** A row whose compiled form meets anything but a plain result (a value of the
+  wrong type, an error value, a function that raises) is evaluated again by the row evaluator, in
+  row order, which gives the error or the value. When half the rows of a run do, the rest takes
+  the row evaluator alone.
+- **Laziness.** A name not evaluated yet is not evaluated for the function: the first row goes to
+  the row evaluator, which evaluates it if it reads it, and the function is compiled again. A
+  name only some rows read is evaluated when one does. *First rows only* applies as before: a
+  preview's filter runs on the first rows, not the file.
+- **Several columns at once.** `TransformColumns` and `TransformColumnTypes` make one column
+  after the other where the row evaluator goes row by row. An error that stops the step may then
+  be another row's: the step is done again row by row to give the first one. Several functions
+  of which one does not compile take the rows.
+- **Privacy firewall.** A value the firewall follows (one that carries a protected source's
+  data) is not taken into a compiled function: the row evaluator reads it and passes it on.
+- **Limits.** The time budget and the cancel flag are checked between blocks, `max_steps` and
+  `max_rows` as by the row evaluator, with the same messages.
+- **Checked by** `crates/data/src/m/tests_columns.rs`: generated tables (every kind of cell, NaN,
+  infinities, both zeros, error values, long and short decimals) and generated queries of these
+  steps in seven cultures, evaluated both ways (`SourceOptions::by_rows`) and compared by value,
+  kind of number, error text and steps counted; every operator on every pair of values; every type,
+  list and aggregation on every kind of value; keys of every kind; files of every encoding and quoting.
+
+### From the columns to the file
+
+Since 2026-12-22 (G248), a refresh hands the encoder the columns of M's result as coded columns
+(the distinct values in the order they first appear, and a code a row), without a value per cell:
+
+- **Coding** (`crates/data/src/m/coded.rs`). The type of a column that declares none, the
+  conversion to its type and its distinct values are worked out by blocks on the scan pool, then
+  the blocks are put together in row order (`CodedColumn::append_block`), so the values, their
+  order and the codes are those of a row by row pass. A column holding a value that does not load
+  into its type (an error value, a list, a text among numbers) takes that pass. Texts are made
+  canonical once, on the distinct ones (G236).
+- **Encoding** (`crates/pbix/src/structural.rs`). A table of 4,096 rows or more has its columns
+  encoded several at once, as many as take about 512 MiB; the files are written in the same order
+  as before.
+- **Sorting** (`crates/vertipaq/src/system/attribute.rs`, `Collation::sort_bytes`). The members of a
+  hierarchy are sorted on keys made once per text instead of at each comparison.
+
+The files are the same byte for byte (checked on four refreshes of 40,000 to 1,000,000 rows).
+
+### Step tables kept between previews
+
+Since 2026-12-21 (G221, `crates/data/src/m/eval/reuse.rs`), `query.preview` and `query.profile`
+keep, for the next previews of the session, the table of each step their evaluation held
+whole, so a preview after an edit of step k starts from step k−1's table instead of the source
+(an edit below a group by no longer reads the file and groups it again):
+
+- **What is kept.** Once an evaluation succeeds, each step of the query's `let` (the steps of
+  `query.steps`) whose value was evaluated in full, or read for its first rows when those were
+  all its rows (*First rows only*: a group by's few rows, a sort of fewer rows than asked). Only
+  plain tables are kept: not a lazy, connector or cube table, nor a table holding nested tables,
+  records, lists, functions or binary values, nor columns whose type has facets or fields. A
+  step read for its first rows only, or streamed (*First rows only*, a sort over a CSV file), is
+  not kept: nothing holds its whole table. Nothing is kept of an evaluation that read something
+  without a stamp (a connector, the clock, `List.Random`), that failed, or that was cancelled.
+- **Key.** A table is found again under a key of everything its value depends on: the step's
+  expression and those of every step it reads, directly or not; the other queries' M (the
+  editor's drafts included); the culture, the folders file functions may read, the connectors
+  allowed, the privacy settings and the limits. A step that reads a name of the preview's
+  wrapper is never kept.
+- **By structure** (since 2026-12-22, `crates/data/src/m/eval/step_keys.rs`). In a step's
+  expression, each reference to another step counts as that step's own key, not its name, and the
+  step's own name does not count: a step renamed with its readers, or moved without a change to
+  what any step reads, keeps its table and those of the steps below it. A name that is no step's
+  (another query, a library function) and the names bound inside the expression (inner `let`
+  variables, record fields, parameters) count as written.
+- **Where the names stay in the key.** The key is made of the names and the M of the step and of
+  every step it reads when the step names itself, names a step with `@`, uses a name it also
+  binds inside that is a step's, or is on a cycle of steps; and when it, a step it reads or any
+  other query may see more than values: `#shared`, `#sections`, `Expression.Evaluate`,
+  `Value.Metadata`, `Value.Expression`, `RowExpression.From`, `ItemExpression.From`. Those last
+  keys also say which queries the whole query names, since `#shared` gives the others as null
+  (*The shared environment*).
+- **Sources.** With each table go the stamps (size and modification time; a folder's entries) of
+  the local files and folders its evaluation read (`crate::stamp`). Before a kept table is used,
+  every stamp is taken again: a file changed on disk drops the table, and the step is evaluated
+  from its sources. Home › Refresh preview (`query.preview {refresh: true}`) drops every table
+  kept.
+- **Privacy firewall.** A kept table carries the protected sources whose data the firewall
+  followed into it: the step that reads it inherits them, so a request carrying that data is
+  refused as when the step is evaluated (`tests_reuse.rs`).
+- **Memory.** The session keeps at most 128 MiB of tables (estimated), one table at most a
+  quarter of that, the least recently used dropped first; the steps over a large file before a
+  group by are therefore not kept, the group by's result is.
+- **Report.** The answer of `query.preview` lists the steps read from kept tables
+  (`kept_steps`) and those evaluated (`evaluated_steps`).
+
+**Cancellation.** An evaluation given a cancel flag (`SourceOptions::cancel`) checks it where it
+checks its time budget and stops with "the M evaluation was cancelled"; `query.preview` then
+answers "cancelled by the client", with no rows, and keeps nothing. Each `query.preview` has its
+own flag: the Power Query editor raises it when another step is shown while that preview is read,
+in the desktop app on a local file and, since 2026-12-22, on a BIcraft server and in the browser
+(docs/desktop.md).
 
 ### External sources
 
@@ -1417,6 +1554,12 @@ and the `columns` metadata may be read):
 | `partial` | needs the rows of a source's query: the source runs the folded part, BIcraft the rest | greyed out |
 | `not_folded` | reads no source that folds (local data, `Web.Contents`) | greyed out |
 | `unknown` | could not be evaluated (connector not allowed, credentials, an error) | greyed out |
+
+Only a connector's tables fold: a query that calls no connector, itself or through the model's
+queries, with none allowed, is `not_folded` at every step without being evaluated (G221, since
+2026-12-21: a probe evaluated each step's sources whole, which the editor waited for after each
+edit of a query over a large local file); an error such a query raises shows in its preview,
+not as `unknown`.
 
 The indicator is that of the whole query up to the step, so a navigation step after a listing
 can be `folded` again (Learn's indicator is per step and may differ; not compared with Desktop).

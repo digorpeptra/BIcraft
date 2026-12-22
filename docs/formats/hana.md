@@ -92,7 +92,7 @@ All integers are little-endian (the client asks for that byte order).
    a big-endian int2 length; `F8` to `FE` are refused (*node-hdb*: it writes `F6` for longer
    fields, as BIcraft does, and reads all three long forms). BIcraft sends the user name, then
    `SCRAMPBKDF2SHA256` and `SCRAMSHA256`, each followed by the same 64 random bytes (the client
-   challenge, from `ring`'s system generator). The server answers the method it picked and its
+   challenge, from `aws-lc-rs`'s system generator). The server answers the method it picked and its
    data, a field list: the salt (16 bytes) and the server challenge (48 bytes), plus for
    `SCRAMPBKDF2SHA256` the iteration count (4 bytes, big-endian).
    - **Key**: `SCRAMSHA256`: `SHA256(HMAC(password, salt))`; `SCRAMPBKDF2SHA256`:

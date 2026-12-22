@@ -185,6 +185,7 @@ fn day_text(x: f64, fmt: &str, loc: &Locale, short: bool) -> String {
 /// included ("1 mars 00:00"), as Power BI Desktop 2.159.1231.0 labels them (2026-11-24).
 fn label(u: Unit, x: f64, fmt: &str, loc: &Locale, short: bool, timed: bool) -> String {
     let (y, m, _) = civil_from_serial(x.floor() as i64);
+    let y = y.saturating_add(loc.culture.year_offset());
     match u {
         Unit::Year => y.to_string(),
         // as a categorical axis of first-of-month dates reads ("Jan 2025")
@@ -578,6 +579,15 @@ mod tests {
         // short day ticks, in the culture's order
         assert_eq!(label(Unit::Week, x, "General Date", &en, true, false), "Jan 5");
         assert_eq!(label(Unit::Day, x, "Short Date", &fr, true, false), "5 janv.");
+        // Thai axes count the Buddhist era's years, on every kind of tick
+        let th = Locale::new("th-TH");
+        let year = label(Unit::Year, x, "", &th, false, false);
+        assert_eq!(
+            year.parse::<i64>().ok(),
+            Some(civil_from_serial(x as i64).0 + 543)
+        );
+        assert!(label(Unit::Month, x, "", &th, false, false).ends_with(&year));
+        assert!(label(Unit::Day, x, "Short Date", &th, false, false).ends_with(&year));
         // an axis whose dates carry times writes the day and the time on every tick
         assert_eq!(
             label(Unit::Hour, x + 0.5, "General Date", &fr, false, true),

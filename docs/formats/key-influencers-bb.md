@@ -4,7 +4,7 @@ Sources: Microsoft's public report theme schema (`reportThemeSchema-2.157.json`,
 `visualStyles.keyDriversVisual.keyDrivers` names the options), and one black-box run on
 2026-11-04: Power BI Desktop 2.159.883.0 (Store edition, French UI) opened a PBIX that BIcraft
 wrote from a synthetic table (1 200 generated rows). Its report canvas was captured with
-`tools/render-oracle/capture.ps1`. Only the visual's appearance and the reading of the saved
+`oracles/render-oracle/capture.ps1`. Only the visual's appearance and the reading of the saved
 options were taken from it. Desktop's results were not compared with BIcraft's estimate, and
 nothing about its algorithm was inferred. Desktop showed its French texts; the English names
 quoted below (tabs, question, goals, "When...", the check box) are those of Microsoft Learn's page

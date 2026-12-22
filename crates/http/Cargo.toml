@@ -10,13 +10,13 @@ rust-version.workspace = true
 exclude.workspace = true
 
 [dependencies]
-# The server's own TLS (`tls.rs`, `bicraft-cli serve --tls-cert`): rustls with ring, the
+# The server's own TLS (`tls.rs`, `bicraft-cli serve --tls-cert`): rustls with aws-lc-rs, the
 # configuration the connectors already use, without an async runtime or OpenSSL. Licences:
-# Apache-2.0/ISC/MIT (rustls), Apache-2.0 AND ISC (ring); THIRD_PARTY_NOTICES.md.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Apache-2.0/ISC/MIT (rustls), ISC AND Apache-2.0 (aws-lc-rs); THIRD_PARTY_NOTICES.md.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 # The SHA-256 of the certificate files, to see when they change (`TlsAcceptor::reload`): the
-# ring rustls already uses.
-ring = "0.17"
+# aws-lc-rs rustls already uses.
+aws-lc-rs.workspace = true
 # the dates of certificates and OCSP answers (`x509.rs`), as Unix seconds: MIT/Unlicense
 jiff.workspace = true
 

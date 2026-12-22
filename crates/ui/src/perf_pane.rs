@@ -310,10 +310,7 @@ fn collect_refreshed(app: &mut App) {
 /// Milliseconds as the pane shows them: one decimal, a comma in French.
 pub fn ms_text(ms: f64, l: Lang) -> String {
     let s = format!("{ms:.1}");
-    match l {
-        Lang::En => s,
-        Lang::Fr => s.replace('.', ","),
-    }
+    s.replace('.', l.separators().1.encode_utf8(&mut [0; 4]))
 }
 
 /// The name a row shows: the visual's title in the snapshot, else its type and name.
@@ -455,7 +452,7 @@ fn pane(app: &mut App, ui: &mut Ui) {
         ui.label(RichText::new(format!("✕ {e}")).color(t.err_text));
     }
     if let Some(Ok(p)) = &app.cmd.perf.exported {
-        ui.label(RichText::new(format!("✓ {} {p}", l.t("Exported to", "Exporté vers"))).color(t.ok));
+        ui.label(RichText::new(crate::tr!(l, "✓ Exported to {p}", "✓ Exporté vers {p}", p)).color(t.ok));
     }
     ui.add_space(4.0);
     ui.label(
@@ -595,6 +592,10 @@ fn row(app: &mut App, ui: &mut Ui, e: &Value, t: &Tokens) {
             }
             let cause = match e.get("cause").and_then(Value::as_str) {
                 Some("refresh") => l.t("Refresh visuals", "Actualiser les visuels"),
+                Some("window") => l.t(
+                    "Rows read past the first ones",
+                    "Lignes lues au-delà des premières",
+                ),
                 _ => l.t("Report view", "Vue Rapport"),
             };
             line(ui, l.t("Cause", "Origine"), cause.into());

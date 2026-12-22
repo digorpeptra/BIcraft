@@ -1146,3 +1146,26 @@ fn packed_chunks_map_onto_the_columns_as_their_cells() {
         by_cells(&mut m, &chunks).unwrap_err()
     );
 }
+
+/// G236: a loaded text column comes out marked canonical for how the model stores it, its values
+/// those a mapping of every row gives.
+#[test]
+fn stored_text_columns_are_marked_canonical() {
+    let t = |s: &str| CellValue::Text(s.into());
+    for culture in ["en-US", "fr-FR", "tr-TR"] {
+        let m = SemanticModel {
+            culture: Some(culture.into()),
+            ..Default::default()
+        };
+        for imported in [true, false] {
+            let raw = vec![t("a "), t("A"), t("É"), t("é"), CellValue::Null, t("b"), t("a ")];
+            let numbers = vec![CellValue::Int(1); raw.len()];
+            let want = crate::datasrc::stored_values(&m, imported, &raw);
+            let cols = coded(vec![("T".into(), raw), ("N".into(), numbers.clone())]).unwrap();
+            let got = stored_cols(&m, imported, cols).unwrap();
+            assert!(got[0].1.is_canonical(&crate::datasrc::text_storage(&m, imported)));
+            assert_eq!(got[0].1, want);
+            assert_eq!(got[1].1, numbers);
+        }
+    }
+}

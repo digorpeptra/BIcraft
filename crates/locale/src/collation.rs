@@ -5,6 +5,4 @@
 //! The implementation is `bicraft_collation::desktop` (a foundation crate, shared with the
 //! VertiPaq writer); this module keeps the functions where the DAX evaluator reads them.
 
-pub use bicraft_collation::desktop::{
-    ascii_weight, compare, compare_without_case, is_plain_ascii, sort_key, sort_key_without_case,
-};
+pub use bicraft_collation::desktop::{ListedKey, TextOrder, equal, equality_key};

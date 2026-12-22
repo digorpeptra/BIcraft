@@ -26,6 +26,8 @@ pub mod chart_pack;
 mod charts;
 mod data;
 pub mod decomp;
+pub mod face_server;
+pub mod fallback;
 mod fmt;
 mod fonts;
 pub mod further;
@@ -53,12 +55,14 @@ pub mod states;
 mod tables;
 mod timeaxis;
 mod ttf_subset;
+pub mod words;
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use bicraft_locale::collation::TextOrder;
 use serde_json::Value;
 
 pub use crate::canvas::TextRun;
@@ -80,7 +84,7 @@ pub use crate::fonts::{
 };
 /// The points a chart over a continuous axis draws, from which the engine cuts its rows
 /// (`visual.rows`, #35).
-pub use crate::sampling::{MAX_POINTS, continuous_keep};
+pub use crate::sampling::{Kept, MAX_POINTS, continuous_keep, keep_points, most_bins, point_columns};
 pub use crate::state::{DataKind, DataState, data_state, data_state_of};
 /// A matrix's body rows, from which the engine cuts a window of them (`visual.rows`, #35).
 pub use crate::tables::{RowKind, matrix_outline};
@@ -1855,7 +1859,10 @@ const SM_MAX_PANELS: usize = 36;
 /// rank among the distinct values (`key_of`), in their values' order (`cmp_raw`, then their
 /// keys), and how many distinct values there are. The engine numbers the multiples of its
 /// windows (`visual.rows`, #35) with it too, so a window's multiples take their place in the grid.
-pub fn multiple_ranks<'a>(values: impl IntoIterator<Item = &'a Value>) -> (Vec<usize>, usize) {
+pub fn multiple_ranks<'a>(
+    lang: TextOrder,
+    values: impl IntoIterator<Item = &'a Value>,
+) -> (Vec<usize>, usize) {
     let mut at: HashMap<String, usize> = HashMap::new();
     let mut firsts: Vec<(&Value, String)> = Vec::new();
     let of: Vec<usize> = values
@@ -1871,7 +1878,7 @@ pub fn multiple_ranks<'a>(values: impl IntoIterator<Item = &'a Value>) -> (Vec<u
         .collect();
     let mut order: Vec<usize> = (0..firsts.len()).collect();
     order.sort_by(|a, b| match (firsts.get(*a), firsts.get(*b)) {
-        (Some(x), Some(y)) => cmp_raw(x.0, y.0).then_with(|| x.1.cmp(&y.1)),
+        (Some(x), Some(y)) => cmp_raw(lang, x.0, y.0).then_with(|| x.1.cmp(&y.1)),
         _ => std::cmp::Ordering::Equal,
     });
     let mut rank = vec![0usize; firsts.len()];
@@ -1894,7 +1901,10 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
     }
     // the multiples held, in the grid's order; a window of them (`data.multiples`, #35) lies
     // from multiple `base` of the `all` the whole result has
-    let (ranks, held) = multiple_ranks(ds.rows.iter().map(|r| r.get(ci).unwrap_or(&Value::Null)));
+    let (ranks, held) = multiple_ranks(
+        ctx.order,
+        ds.rows.iter().map(|r| r.get(ci).unwrap_or(&Value::Null)),
+    );
     let mut groups: Vec<(Value, Vec<Vec<Value>>, Vec<usize>)> =
         vec![(Value::Null, Vec::new(), Vec::new()); held];
     for (ri, (r, g)) in ds.rows.iter().zip(&ranks).enumerate() {
@@ -1966,6 +1976,7 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
             per: cols,
             bar: (gw, 0.0, axes::SCROLL, track),
             thumb: (at, len),
+            track: (0.0, track),
         };
         hits::scroll_view(cv, ctx, (0.0, 0.0, b.w, b.h), v);
     }
@@ -2160,6 +2171,9 @@ mod maps_tests;
 mod numaxis_tests;
 #[cfg(test)]
 mod pdf_tests;
+#[cfg(test)]
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

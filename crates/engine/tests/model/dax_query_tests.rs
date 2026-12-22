@@ -1066,3 +1066,71 @@ fn rls_several_roles_keep_a_blank_row_only_for_a_blank_key() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A saved PBIX tells the texts of a French, a Turkish and a German model apart, and matches
+/// relationship keys, as Power BI Desktop did on the same tables (`desktop/text_languages.json`),
+/// and sorts them in the language's own order (G250).
+#[test]
+fn a_models_language_groups_texts_as_desktop() {
+    let seen: Value = serde_json::from_str(include_str!("../desktop/text_languages.json")).unwrap();
+    let dir = TempDir::new("text-languages");
+    for c in seen["cultures"].as_array().unwrap() {
+        let culture = c["culture"].as_str().unwrap();
+        let mut s = Session::new();
+        let mut run = |id: &str, params: Value| {
+            s.execute(id, &params)
+                .unwrap_or_else(|e| panic!("{culture} {id}: {e}"))
+        };
+        run("model.new", json!({"name": "Text", "culture": culture}));
+        for (table, text, number, rows) in [
+            ("Facts", "Name", "Amount", "facts"),
+            ("Keys", "Key", "Rank", "keys"),
+        ] {
+            let rows: Vec<String> = c[rows]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| format!("{{{}, {}}}", r[0], r[1]))
+                .collect();
+            let m = format!(
+                "#table(type table [{text} = text, {number} = Int64.Type], {{{}}})",
+                rows.join(", ")
+            );
+            run("table.import", json!({"name": table, "m": m}));
+        }
+        run(
+            "relationship.add",
+            json!({"from": "Facts[Name]", "to": "Keys[Key]"}),
+        );
+        let pbix = dir.path().join(format!("{culture}.pbix"));
+        run("file.save_as", json!({"path": pbix}));
+        let mut s = Session::new();
+        s.execute("file.open", &json!({"path": pbix})).unwrap();
+        let mut rows = |query: String| -> Vec<String> {
+            let v = eval(&mut s, &query);
+            v["results"][0]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| Value::from_iter(r.as_object().unwrap().values().cloned()).to_string())
+                .collect()
+        };
+        let recorded =
+            |key: &str| -> Vec<String> { c[key].as_array().unwrap().iter().map(Value::to_string).collect() };
+        let values = "\"T\", CALCULATE(SUM(Facts[Amount])), \"R\", CALCULATE(COUNTROWS(Facts))";
+        assert_eq!(
+            rows(format!(
+                "EVALUATE ADDCOLUMNS(VALUES(Facts[Name]), {values}) ORDER BY Facts[Name]"
+            )),
+            recorded("by_name"),
+            "{culture}"
+        );
+        assert_eq!(
+            rows(format!(
+                "EVALUATE ADDCOLUMNS(VALUES('Keys'[Key]), {values}) ORDER BY 'Keys'[Key]"
+            )),
+            recorded("by_key"),
+            "{culture}"
+        );
+    }
+}

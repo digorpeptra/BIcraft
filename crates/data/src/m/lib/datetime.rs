@@ -537,9 +537,11 @@ fn parse_with_format(s: &str, fmt: &str, c: &CultureInfo) -> Option<i64> {
         match ch {
             'y' => {
                 y = digits(&mut j, n.min(4), if n <= 2 { 2 } else { 4 })?;
-                if n <= 2 {
-                    y += 2000;
-                }
+                y = if n <= 2 {
+                    c.loc.two_digit_year(y)
+                } else {
+                    c.loc.gregorian_year(y)
+                };
             }
             'M' if n >= 3 => {
                 let rest: String = t.get(j..)?.iter().collect();

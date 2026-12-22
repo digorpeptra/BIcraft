@@ -22,6 +22,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bicraft_locale::collation::{ListedKey, TextOrder};
 use bicraft_vertipaq::CellValue;
 use serde_json::{Map, Value, json};
 
@@ -346,13 +347,26 @@ fn num(v: &CellValue) -> Option<f64> {
     }
 }
 
-/// The Data view's order: blank first, then by value (text without regard to case, then by
-/// case).
-fn compare(a: &CellValue, b: &CellValue) -> Ordering {
+/// The Data view's order: blank first, then by value (texts by [`TextOrder::listed_key`]).
+fn compare(lang: TextOrder, a: &CellValue, b: &CellValue) -> Ordering {
+    compare_keyed(&(a, text_key(lang, a)), &(b, text_key(lang, b)))
+}
+
+/// A text's key (nothing for another value).
+fn text_key(lang: TextOrder, v: &CellValue) -> Option<ListedKey> {
+    match v {
+        CellValue::Text(s) => Some(lang.listed_key(s)),
+        _ => None,
+    }
+}
+
+/// A value with its [`text_key`].
+type Keyed<'a> = (&'a CellValue, Option<ListedKey>);
+
+/// [`compare`] of values given with their keys.
+fn compare_keyed((a, la): &Keyed<'_>, (b, lb): &Keyed<'_>) -> Ordering {
     type_rank(a).cmp(&type_rank(b)).then_with(|| match (a, b) {
-        (CellValue::Text(x), CellValue::Text(y)) => {
-            x.to_lowercase().cmp(&y.to_lowercase()).then_with(|| x.cmp(y))
-        }
+        (CellValue::Text(x), CellValue::Text(y)) => la.cmp(lb).then_with(|| x.cmp(y)),
         (CellValue::Int(x), CellValue::Int(y)) => x.cmp(y),
         (CellValue::Decimal(x), CellValue::Decimal(y)) => x.cmp(y),
         _ => num(a).unwrap_or(0.0).total_cmp(&num(b).unwrap_or(0.0)),
@@ -369,7 +383,7 @@ fn text_of(v: &CellValue) -> String {
 }
 
 /// How a cell compares with an operand (`None`: not comparable, a blank against a value).
-fn cmp_operand(v: &CellValue, x: &Value) -> Option<Ordering> {
+fn cmp_operand(lang: TextOrder, v: &CellValue, x: &Value) -> Option<Ordering> {
     match (v, x) {
         (CellValue::Null, Value::Null) => Some(Ordering::Equal),
         (CellValue::Null, _) | (_, Value::Null) => None,
@@ -378,7 +392,12 @@ fn cmp_operand(v: &CellValue, x: &Value) -> Option<Ordering> {
                 Value::String(t) => t.clone(),
                 other => other.to_string(),
             };
-            Some(s.to_lowercase().cmp(&t.to_lowercase()))
+            let (s, t) = (s.to_lowercase(), t.to_lowercase());
+            Some(if s == t {
+                Ordering::Equal
+            } else {
+                lang.compare_listed(&s, &t)
+            })
         }
         (CellValue::Bool(b), Value::Bool(c)) => Some(b.cmp(c)),
         (CellValue::Bool(b), Value::String(s)) => match s.to_ascii_lowercase().as_str() {
@@ -400,11 +419,11 @@ fn cmp_operand(v: &CellValue, x: &Value) -> Option<Ordering> {
 }
 
 /// Whether a value passes one of a condition's tests.
-fn matches(v: &CellValue, c: &Cond) -> bool {
-    c.alts.iter().any(|a| passes(v, a))
+fn matches(lang: TextOrder, v: &CellValue, c: &Cond) -> bool {
+    c.alts.iter().any(|a| passes(lang, v, a))
 }
 
-fn passes(v: &CellValue, c: &Alt) -> bool {
+fn passes(lang: TextOrder, v: &CellValue, c: &Alt) -> bool {
     let first = c.values.first();
     let lower = || {
         first.map(|x| match x {
@@ -412,8 +431,8 @@ fn passes(v: &CellValue, c: &Alt) -> bool {
             other => other.to_string().to_lowercase(),
         })
     };
-    let eq = |x: &Value| cmp_operand(v, x) == Some(Ordering::Equal);
-    let ord = || first.and_then(|x| cmp_operand(v, x));
+    let eq = |x: &Value| cmp_operand(lang, v, x) == Some(Ordering::Equal);
+    let ord = || first.and_then(|x| cmp_operand(lang, v, x));
     let blank = matches!(v, CellValue::Null) || matches!(v, CellValue::Text(s) if s.is_empty());
     match c.op {
         Op::Blank => blank,
@@ -470,26 +489,31 @@ fn value_at(c: &ColData, row: u32) -> &CellValue {
 }
 
 /// Per dictionary code, whether the value passes every condition of `conds` (one column's).
-fn mask(c: &ColData, conds: &[&Cond]) -> Vec<bool> {
+fn mask(lang: TextOrder, c: &ColData, conds: &[&Cond]) -> Vec<bool> {
     c.values
         .iter()
-        .map(|v| conds.iter().all(|k| matches(v, k)))
+        .map(|v| conds.iter().all(|k| matches(lang, v, k)))
         .collect()
 }
 
 /// Per dictionary code, its rank in the Data view's order (equal values share a rank) and the
 /// number of ranks.
-fn ranks(c: &ColData) -> (Vec<u32>, usize) {
+fn ranks(lang: TextOrder, c: &ColData) -> (Vec<u32>, usize) {
     let mut idx: Vec<u32> = (0..u32::try_from(c.values.len()).unwrap_or(u32::MAX)).collect();
     let get = |i: &u32| c.values.get(*i as usize).unwrap_or(&CellValue::Null);
-    idx.sort_by(|a, b| compare(get(a), get(b)));
+    super::sort::sort_by_keys(
+        &mut idx,
+        |i| Some((get(i), text_key(lang, get(i)))),
+        compare_keyed,
+        |a, b| compare(lang, get(a), get(b)),
+    );
     let mut out = vec![0u32; c.values.len()];
     let mut rank = 0u32;
     let mut prev: Option<&CellValue> = None;
     for i in &idx {
         let v = get(i);
         if let Some(p) = prev
-            && compare(p, v) != Ordering::Equal
+            && compare(lang, p, v) != Ordering::Equal
         {
             rank = rank.saturating_add(1);
         }
@@ -636,6 +660,7 @@ fn scan(
 /// The rows of the table in the asked order, the filter applied (`total` rows in the table): a
 /// counting sort over the sort column's ranks (stable), or the rows kept in table order.
 fn order(
+    lang: TextOrder,
     sort: Option<(&ColData, bool)>,
     filters: &[(Arc<ColData>, Vec<bool>)],
     total: usize,
@@ -646,7 +671,7 @@ fn order(
         scan(None, filters, total, started, |row, _| kept.push(row))?;
         return Ok(kept);
     };
-    let (rank, card) = ranks(col);
+    let (rank, card) = ranks(lang, col);
     let key = |code: u32| -> usize {
         let r = rank.get(code as usize).copied().unwrap_or(0) as usize;
         if desc {
@@ -768,6 +793,7 @@ pub(crate) fn table_rows(s: &Session, p: &Value) -> Result<Value, String> {
         rows_per_visual: 0,
         top_rows: false,
         offset: 0,
+        reduce: false,
         table_rows: MAX_TABLE_ROWS,
         fallback_rows: MAX_TABLE_ROWS,
         budget: BUDGET,
@@ -834,7 +860,7 @@ pub(crate) fn table_rows(s: &Session, p: &Value) -> Result<Value, String> {
                     .filter(|c| c.column.eq_ignore_ascii_case(&col.name))
                     .collect();
                 let data = full_data(&mut ctx, t, col, total, &stamp)?;
-                let m = mask(&data, &here);
+                let m = mask(ctx.text_order(), &data, &here);
                 masks.push((data, m));
                 done.push(lower);
             }
@@ -843,7 +869,12 @@ pub(crate) fn table_rows(s: &Session, p: &Value) -> Result<Value, String> {
                 .saturating_mul(4)
                 .saturating_add(CHUNK.saturating_mul(4).saturating_mul(masks.len() + 1));
             let work = reserve(&ctx, need, "ordering the rows")?;
-            let o = order(sort_data.as_ref().map(|(c, d)| (c.as_ref(), *d)), &masks, total)?;
+            let o = order(
+                ctx.text_order(),
+                sort_data.as_ref().map(|(c, d)| (c.as_ref(), *d)),
+                &masks,
+                total,
+            )?;
             drop(work);
             let keep = reserve(&ctx, o.len().saturating_mul(4), "keeping the row order")?;
             let o = Arc::new(o);

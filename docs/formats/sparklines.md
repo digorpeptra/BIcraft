@@ -162,7 +162,7 @@ which the renderer draws as the visual's error state in BIcraft's own words (`ui
 
 `cargo xtask oracle-gen charts` (pages Spark, CalcGroup and Checks) opened in Power BI Desktop
 2.160.1233.0 (Store, French UI); the drawn shapes (each sparkline an SVG, its line a path, its
-columns rectangles) read from the report page's DOM with `tools/render-oracle/geometry.mjs`.
+columns rectangles) read from the report page's DOM with `oracles/render-oracle/geometry.mjs`.
 
 - **Past 52 points.** A table whose Long row has 60 days and Short row days 21 to 30: Desktop
   draws 53 points in Long, its first and last day included, leaving out the 5th, 14th, 22nd,

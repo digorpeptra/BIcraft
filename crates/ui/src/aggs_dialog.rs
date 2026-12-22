@@ -166,10 +166,12 @@ pub fn answer(app: &mut App, r: Result<Value, String>) {
                 .get("aggregations")
                 .and_then(Value::as_object)
                 .map_or(0, serde_json::Map::len);
-            app.status = format!(
-                "{} {}: {n}",
-                l.t("Aggregations of", "Agrégations de"),
-                s(&v, "table")
+            app.status = crate::tr!(
+                l,
+                "Aggregations of {table}: {n}",
+                "Agrégations de {table} : {n}",
+                table = s(&v, "table"),
+                n
             );
             app.cmd.aggs = None;
         }

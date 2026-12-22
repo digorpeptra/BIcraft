@@ -604,9 +604,11 @@ pub(crate) struct ScrollView {
     /// item drawn is then a multiple of it.
     pub per: usize,
     /// The scroll bar's strip (x, y, w, h), in the pixels of the canvas the visual's items are
-    /// drawn on, and its thumb's start and length along that strip.
+    /// drawn on, its thumb's start and length along that strip, and the start and length of the
+    /// track that thumb runs in.
     pub bar: (f32, f32, f32, f32),
     pub thumb: (f32, f32),
+    pub track: (f32, f32),
 }
 
 impl ScrollView {
@@ -653,7 +655,7 @@ pub(crate) fn scroll_view(
         "unit": v.unit, "across": v.across, "key": key, "first": v.first, "shown": v.shown,
         "count": v.count, "all": v.all, "step": v.step, "per": v.per.max(1), "area_x": area.0 - x,
         "area_y": area.1 - y, "area_w": area.2, "area_h": area.3, "thumb_at": v.thumb.0,
-        "thumb_len": v.thumb.1,
+        "thumb_len": v.thumb.1, "track_at": v.track.0, "track_len": v.track.1,
     });
     cv.hit(ctx.ix.hit(shape, ctx.ix.menu("scroll_view", info), Vec::new()));
 }

@@ -300,10 +300,11 @@ pub fn format_date(x: f64, f: &str, loc: &Locale) -> Option<String> {
             }
             'y' => {
                 let n = run(i, 'y');
+                let year = p.year.saturating_add(loc.year_offset());
                 match n {
                     1 => out.push_str(&p.day_of_year().to_string()),
-                    2 | 3 => out.push_str(&format!("{:02}", p.year.rem_euclid(100))),
-                    _ => out.push_str(&format!("{:04}", p.year)),
+                    2 | 3 => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+                    _ => out.push_str(&format!("{year:04}")),
                 }
                 // `yyyyy`: four digits, then the rest again.
                 let used = if n >= 4 { 4 } else { n };

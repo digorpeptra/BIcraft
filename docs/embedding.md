@@ -1,6 +1,7 @@
 # Embedding a report in another site
 
-Status: implemented 2026-12-16, revocation and renewal in the frame 2026-12-17 (G162; code
+Status: implemented 2026-12-16, revocation and renewal in the frame 2026-12-17, the ended-access
+message 2026-12-21 (G162; code
 `crates/auth/src/embed.rs`, `crates/mcp/src/http/viewer.rs`, `crates/ui/src/reading.rs`,
 `apps/bicraft-web/src/protocol.rs`, `apps/bicraft-web/src/web.rs`). Sources: BIcraft's own design;
 the framing rule is the `frame-ancestors` directive of Content Security Policy Level 2, the token is
@@ -74,6 +75,7 @@ An embed token names one workspace, one file in it, the reader access, its expir
 optionally the model roles and the user name the report is filtered with. It is issued by the
 site's back end, never in the browser of the person who looks at the report.
 
+From the app connected to the server ("The owner's screen"), over HTTP, or from the command line.
 Over HTTP, by an owner of the workspace (an editor or a reader gets 403; without embed tokens on,
 404):
 
@@ -86,8 +88,11 @@ Content-Type: application/json
 ```
 
 ```json
-{"token": "bce_…", "expires_at": 1797400000, "expires_in": 900, "id": "3f9c…"}
+{"token": "bce_…", "expires_at": 1797400000, "expires_in": 900, "id": "3f9c…",
+ "page": "https://bi.example.com/w/sales/view/embed/"}
 ```
+
+`page` is the address of the embed page to frame, with the token in its fragment (`page#token=bce_…`).
 
 `id` is the token's id (128 random bits in hex), by which an owner revokes it; it is not a
 credential.
@@ -96,7 +101,7 @@ Or from the command line, with the secret file (no server needed):
 
 ```sh
 bicraft-cli serve token embed --secret-file embed.secret --workspace sales \
-  --file reports/sales.pbip --ttl 900 --role East --user ana@example.com
+  --file reports/sales.pbip --ttl 900 --role East --user ana@example.com --allow-export pdf
 ```
 
 | Field | Meaning |
@@ -105,6 +110,13 @@ bicraft-cli serve token embed --secret-file embed.secret --workspace sales \
 | `ttl_secs` | lifetime, 60 s to 24 h; default 1 h |
 | `model_roles` | the model roles applied to everything the report reads (docs/auth.md, "Model roles"); none: the report unfiltered |
 | `user` | what `USERPRINCIPALNAME()` and `USERNAME()` return, for row filters written on them; needs at least one role |
+| `export` | what the frame's reader may export, a list of `"pdf"` (the page to PDF, and Print) and `"data"` (a visual's Export data); `--allow-export pdf` and `--allow-export data` on the command line; none by default ("Export and print") |
+| `custom_data` | what `CUSTOMDATA()` returns, for row filters and measures written on it (`--custom-data TEXT` on the command line): 1 to 1024 characters, no control character; needs at least one role; blank when not given |
+
+`custom_data` suits a site whose readers are not people the model knows: the site puts its tenant or
+customer number there and one role filters on it (`[Tenant] = CUSTOMDATA()`). It is signed with the
+rest of the token but not encrypted: whoever holds the token can read it, so it must not be a
+secret. A token too long to be accepted (8 KiB, many long role names) is not issued.
 
 The server logs that a token was issued for the workspace, its lifetime and how many roles it
 carries; never the token. The command line prints the token on stdout and its id and expiry on
@@ -127,7 +139,7 @@ or `{"id": "3f9c…"}` with the id the token was issued with. The answer is
 `{"revoked": true, "id": "3f9c…", "until": 1797400000}`, or `{"revoked": false, "reason":
 "expired"}` for a token that has expired already (nothing to do). From then on the token is refused
 with 401 and `embed token revoked` (with `WWW-Authenticate: Bearer error="invalid_token"`), and
-the views it opened close at once: an open frame shows that its view is gone.
+the views it opened close at once: an open frame says that access has ended ("When access ends").
 
 The server keeps the revoked ids until each token's own expiry (a token named by its id alone: for
 the longest life of a token, 24 h), then forgets them; it keeps 4096 at most, and refuses a
@@ -144,7 +156,7 @@ another token, with its own id.
 ## Renewal in the frame
 
 The site does not need to reload the frame when its token nears its expiry: it asks its back end
-for a new token for the same file (the same model roles and user, so the frame keeps its view,
+for a new token for the same file (the same model roles, user and custom data, so the frame keeps its view,
 its page, slicers and selections) and posts it to the frame:
 
 ```js
@@ -167,9 +179,9 @@ answers the parent page, at that origin only:
 
 A message from any other origin is refused without an answer; messages of other types are
 ignored. The server checks every token as before: the app only makes sure a new token opens the
-same report, and the server lets a token of the same scope (workspace, file, roles, user) take over
-the frame's view, which only that frame knows the id of. A token with other roles or another user
-opens a view of its own: reload the frame with it.
+same report, and the server lets a token of the same scope (workspace, file, roles, user, custom data) take
+over the frame's view, which only that frame knows the id of. A token with other roles, another user
+or other custom data opens a view of its own: reload the frame with it.
 
 A complete page that renews its frame five minutes before each expiry, its back end answering
 `GET /embed-token` with the JSON of `POST /w/<id>/view/embed-token`:
@@ -205,6 +217,26 @@ fresh().then((t) => {
 </script>
 ```
 
+## When access ends
+
+When the token is revoked, or expires without a renewal, the frame stops asking the server, drops
+the report it held (its data, its drawing, its images) and shows only this, announced to screen
+readers through a live region:
+
+> **Your access to this report has ended**
+> Reload the page, or ask the owner of the report for access.
+
+(in French for a French browser). The server ends a frame's event stream when its token expires,
+so an idle frame says so too, within the second or so its reconnection takes. A token the
+embedding page posts afterwards ("Renewal in the frame") brings the report back: on the frame's own
+view when only the token had expired, on a new one after a revocation, which closed it, opened on
+the page shown before. A server that cannot be reached, is restarting or is busy is another matter:
+the frame keeps its last drawing under an error line and tries again.
+
+A signed-in reader's viewer (the browser app and the HTML page) says the same when their sign-in
+ends or the workspace is closed to them. An editor's window stays, with its unsaved input, under
+an error that asks to sign in again.
+
 ## The frame
 
 ```html
@@ -230,6 +262,45 @@ report-only view for a person signed in to BIcraft; that page is never framed):
 
 A `page` the report does not have opens the active page and says so in the status line.
 
+Give the `<iframe>` a `title`: a screen reader names the frame by it, then reads the report in words
+inside (docs/webui.md, "Screen readers").
+
+## The owner's screen
+
+An owner connected to the server, from the desktop app or the browser, has an **Embed** button in
+the status bar while a saved report is open and embed tokens are on. It opens **Embed tokens**:
+
+- **Make a token** for the report open: a lifetime (15 minutes, 1 hour, 8 hours or 24 hours), the
+  model roles checked in the model's list, with a role a user name and custom data, and the
+  exports the frame allows (both unchecked). The token
+  is shown once, with **Copy token** and **Copy HTML** (the `<iframe>` that frames the report with
+  it). It is kept by the open dialog alone: closing it forgets it.
+- **The tokens this server process issued** that still hold, newest first: file, roles, time
+  left, exports and id, never the token, with **Revoke**.
+
+An editor or a reader is not offered the button, and the server refuses them whatever a page
+shows. The screen uses `GET /w/<id>/view/embed-tokens`, `POST …/view/embed-token` and
+`POST …/view/embed-revoke`. From the screen these are signed like any other request of the view:
+the session cookie, the view's id (`?v=`), its `X-Bicraft-Token` and the same origin. An owner's
+API token or OIDC access token works on them too, without a view.
+
+```http
+GET /w/sales/view/embed-tokens
+Authorization: Bearer <an owner's API token or OIDC access token>
+```
+
+```json
+{"tokens": [{"id": "3f9c…", "file": "reports/sales.pbip", "model_roles": ["East"],
+             "export": ["pdf"], "expires_at": 1797400000}],
+ "complete": true, "now": 1797399100, "framed_by": ["https://intranet.example.com"],
+ "page": "https://bi.example.com/w/sales/view/embed/"}
+```
+
+The list is in memory, per server process: it starts empty after a restart, and it does not hold
+tokens made by `bicraft-cli serve token embed` or by another replica. It keeps 256 tokens and
+256 KiB of names per workspace; past that the ones that expire first are left out and `complete`
+is `false` until they expire (they stay valid and can be revoked by token or id).
+
 ## What a person looking at an embedded report can do
 
 Everything a reader does with a report: slicers, the filters a visual's header offers when the
@@ -239,10 +310,29 @@ are shown. Each frame is a view of its own on the server (selections, slicers an
 shared with anyone).
 
 They cannot edit anything, open another file, list the workspace's files, download the file, run
-an engine command, open the MCP endpoint or sign in further. The embed page shows no export or
-print button; the token's view still answers the viewer exports a reader may ask for
-(docs/server-mode.md, "Exports from the viewer"), under the same roles. The model roles and the
-user of the token hold for everything drawn and exported; View as can only narrow them.
+an engine command, open the MCP endpoint or sign in further, and they export nothing unless the
+token allows it (below). The model roles and the user of the token hold for everything drawn and
+exported; View as can only narrow them.
+
+## Export and print
+
+A frame exports nothing by default. The token may allow two things, each on its own:
+
+| `export` | The frame offers | The server answers |
+|---|---|---|
+| `pdf` | **Export to PDF** and **Print** above the report, for the page shown | `export_pdf`, `print` |
+| `data` | a visual's **Export data** (More options and the right-click menu), as the report's Export data setting allows | `export_data` |
+
+The file holds only what the frame's reader sees: it is made under the token's model roles, user
+and custom data and the view's own slicers, selections and View as. Without the permission the
+server refuses the request (403, `this embed token does not allow this export`) whatever the page
+shows. A frame never gets the other viewer exports (a PNG of a page, the model's documentation,
+Convert, Redact a copy). The permissions are signed in the token and are part of its scope: a
+token with others opens a view of its own. A permission holds until the token expires or is
+revoked.
+
+The permissions gate the files the server makes. What a frame shows, a visual's records
+included, can still be copied from the screen.
 
 ## Security model
 
@@ -251,8 +341,8 @@ user of the token hold for everything drawn and exported; View as can only narro
   unsigned payload is read.
 - **Scope.** A token opens one file of one workspace as a reader. It is refused (401, with
   `WWW-Authenticate: Bearer error="invalid_token"`) when it is malformed, tampered with, signed with
-  another secret or expired (60 s of clock leeway), and refused with 403 when it is for another
-  workspace, not reader-scoped, or used to ask for another file. The answers say which class of
+  another secret, expired or issued more than 60 s in the future, and refused with 403 when it is
+  for another workspace, not reader-scoped, or used to ask for another file. The answers say which class of
   refusal it is, never the token, the secret or the payload.
 - **Reach.** An embed token is accepted on the embed view's API only (`api/session`, `api/state`,
   `api/events`, `api/interact`, `api/close`, its images and its viewer exports): never on the MCP
@@ -290,9 +380,10 @@ Report only** (Esc leaves it). These are view settings of the window, not engine
   after it, are others, with their own ids.
 - Without `--viewer-logins-dir`, a restart forgets the revoked ids (rotate the secret for a lasting
   cancel).
-- The embed page has no export or print buttons (its view answers a reader's viewer exports).
+- A frame's Export to PDF and Print take the page shown, not a range of pages. Neither they nor
+  the owner's screen has been tried in a browser.
 - Checked in a browser on 2026-12-21 (release 0.10.0, Chromium): framing, drawing, cross-highlight,
-  renewal, refusal of another report's token and revocation behave as described. After a
-  revocation or an expiry the frame keeps its last drawing under a technical error line and does
-  not yet say plainly that access has ended; the frame gives screen readers no accessibility tree
-  (G162).
+  renewal, refusal of another report's token and revocation behave as described. The ended-access
+  message is newer than that check: its parts are tested, not the whole in a browser.
+- Screen readers read the report's page, visuals and values from a hidden copy in words
+  (docs/webui.md, "Screen readers"); they do not operate it. Not tried with one.

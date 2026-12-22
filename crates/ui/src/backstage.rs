@@ -24,6 +24,7 @@ use crate::actions::{self, CONVERT_FORMATS};
 use crate::app::{Then, clip};
 use crate::i18n::Lang;
 use crate::icons::{self, Icon};
+use crate::language;
 use crate::prefs::Recent;
 use crate::theme::{self, Tokens};
 use crate::widgets;
@@ -749,10 +750,11 @@ fn recent_list(app: &mut App, ui: &mut Ui, query: &str, limit: usize) {
     if list.is_empty() {
         dim(
             ui,
-            &format!(
-                "{} “{}”.",
-                l.t("No recent file matches", "Aucun fichier récent ne correspond à"),
-                clip(query.trim(), 60)
+            &crate::tr!(
+                l,
+                "No recent file matches “{query}”.",
+                "Aucun fichier récent ne correspond à “{query}”.",
+                query = clip(query.trim(), 60)
             ),
         );
         return;
@@ -835,10 +837,11 @@ fn recent_list(app: &mut App, ui: &mut Ui, query: &str, limit: usize) {
     if total > limit && limit >= MAX_LIST_ROWS {
         dim(
             ui,
-            &format!(
-                "{} {}",
-                total - limit,
-                l.t("more: refine the search", "de plus : affinez la recherche")
+            &crate::tr!(
+                l,
+                "{count} more: refine the search",
+                "{count} de plus : affinez la recherche",
+                count = total - limit
             ),
         );
     }
@@ -1002,20 +1005,18 @@ fn new_tile(ui: &mut Ui, label: &str, template: bool) -> egui::Response {
 pub(crate) fn placement_line(p: &bicraft_env::Placement, l: Lang) -> Option<String> {
     match p {
         bicraft_env::Placement::PerUser => None,
-        bicraft_env::Placement::Portable { root } => Some(
-            l.t(
-                "Portable mode: settings, state and cache are kept in {}.",
-                "Mode portable : paramètres, état et cache sont conservés dans {}.",
-            )
-            .replace("{}", &root.display().to_string()),
-        ),
-        bicraft_env::Placement::PortableUnwritable { root } => Some(
-            l.t(
-                "Portable mode is off: {} cannot be written, so settings are kept in this user's folders.",
-                "Mode portable désactivé : {} n'est pas accessible en écriture, les paramètres sont donc conservés dans les dossiers de cet utilisateur.",
-            )
-            .replace("{}", &root.display().to_string()),
-        ),
+        bicraft_env::Placement::Portable { root } => Some(crate::tr!(
+            l,
+            "Portable mode: settings, state and cache are kept in {folder}.",
+            "Mode portable : paramètres, état et cache sont conservés dans {folder}.",
+            folder = root.display()
+        )),
+        bicraft_env::Placement::PortableUnwritable { root } => Some(crate::tr!(
+            l,
+            "Portable mode is off: {folder} cannot be written, so settings are kept in this user's folders.",
+            "Mode portable désactivé : {folder} n'est pas accessible en écriture, les paramètres sont donc conservés dans les dossiers de cet utilisateur.",
+            folder = root.display()
+        )),
     }
 }
 
@@ -1030,7 +1031,22 @@ fn home(app: &mut App, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcome) {
         theme::paint_logo(ui.painter(), r);
         ui.add_space(6.0);
         ui.label(RichText::new("BIcraft").font(theme::bold(26.0)).color(t.text));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (system, kept) = (Lang::from_tag(&app.system_tag), app.prefs.language.clone());
+            // laid out from the right: the list, then its name on its left
+            let r = ui.scope(|ui| {
+                ui.horizontal(|ui| {
+                    let name = ui.label(RichText::new(l.t("Language", "Langue")).color(t.text));
+                    language::picker(ui, "bicraft-start-language", &name, l, &kept, system)
+                })
+                .inner
+            });
+            if let (_, Some(tag)) = r.inner {
+                app.set_language(&tag);
+            }
+        });
     });
+    language::notice(ui, app.lang);
     ui.add_space(4.0);
     dim(
         ui,
@@ -1296,10 +1312,11 @@ fn browse(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
     if total > MAX_LIST_ROWS {
         dim(
             ui,
-            &format!(
-                "{} {}",
-                total - MAX_LIST_ROWS,
-                l.t("more: refine the search", "de plus : affinez la recherche")
+            &crate::tr!(
+                l,
+                "{count} more: refine the search",
+                "{count} de plus : affinez la recherche",
+                count = total - MAX_LIST_ROWS
             ),
         );
     }
@@ -1350,6 +1367,29 @@ fn package_size(inspect: &Value) -> Option<u64> {
             .filter_map(|p| p.get("bytes").and_then(Value::as_u64))
             .fold(0u64, u64::saturating_add),
     )
+}
+
+/// What a command of the Info page does, in the interface's language.
+fn info_detail(id: &str, l: Lang) -> Option<&'static str> {
+    Some(match id {
+        "model.new" => l.t(
+            "Start with an empty model",
+            "Commencer avec un modèle vide",
+        ),
+        "objects.import" => l.t(
+            "Copy measures, tables, pages or the theme of another file into this one",
+            "Copier dans ce fichier des mesures, des tables, des pages ou le thème d'un autre fichier",
+        ),
+        "about.licenses" => l.t(
+            "The licence of BIcraft and of the software it contains",
+            "La licence de BIcraft et des logiciels qu'il contient",
+        ),
+        DIAGNOSTICS => l.t(
+            "The version, the system and what is open, to paste in a bug report; no path or name",
+            "La version, le système et ce qui est ouvert, à coller dans un rapport de bogue ; ni chemin ni nom",
+        ),
+        _ => return None,
+    })
 }
 
 /// Info: the format, size, revision, counts, validation summary and unsaved state of the open
@@ -1427,12 +1467,30 @@ fn info(app: &mut App, ui: &mut Ui) {
                 Icon::Validate,
                 l.t("Check the file", "Vérifier le fichier"),
                 &format!("{mark} {text}"),
-                &format!(
-                    "{bad} {} · {e} {} · {w} {}",
-                    l.t("invalid model objects", "objets du modèle non valides"),
-                    l.t("report errors", "erreurs du rapport"),
-                    l.t("warnings", "avertissements")
-                ),
+                &[
+                    crate::trn!(
+                        l,
+                        bad,
+                        ["{n} invalid model object", "{n} invalid model objects"],
+                        [
+                            "{n} objet du modèle non valide",
+                            "{n} objets du modèle non valides"
+                        ]
+                    ),
+                    crate::trn!(
+                        l,
+                        e,
+                        ["{n} report error", "{n} report errors"],
+                        ["{n} erreur du rapport", "{n} erreurs du rapport"]
+                    ),
+                    crate::trn!(
+                        l,
+                        w,
+                        ["{n} warning", "{n} warnings"],
+                        ["{n} avertissement", "{n} avertissements"]
+                    ),
+                ]
+                .join(" · "),
                 true,
             ) {
                 app.show_tab(crate::app::Tab::Validation);
@@ -1472,8 +1530,8 @@ fn info(app: &mut App, ui: &mut Ui) {
                 };
                 let st = crate::ribbon::state(app, id);
                 let detail = match &st {
-                    Ok(()) => c.label.to_string(),
-                    Err(why) => format!("{} {why}", l.t("Unavailable:", "Indisponible :")),
+                    Ok(()) => info_detail(id, l).unwrap_or(c.label).to_string(),
+                    Err(why) => crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why),
                 };
                 if task_row(
                     ui,
@@ -1548,6 +1606,7 @@ pub fn app_lines(app: &App) -> String {
     let lang = match app.lang {
         Lang::En => "English",
         Lang::Fr => "French",
+        l => l.tag(),
     };
     format!(
         "App: {shell} · UI language: {lang} · Theme: {}",
@@ -1716,7 +1775,7 @@ fn export(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
                     match page {
                         None => dim(ui, l.t("This file has no report page.", "Ce fichier n'a pas de page de rapport.")),
                         Some((name, label, _)) => {
-                            dim(ui, &format!("{} “{}”.", l.t("Draws the page shown:", "Dessine la page affichée :"), clip(&label, 80)));
+                            dim(ui, &crate::tr!(l, "Draws the page shown: “{label}”.", "Dessine la page affichée : “{label}”.", label = clip(&label, 80)));
                             ui.add_space(8.0);
                             if app.shell.view_exports {
                                 // the browser on a server: the page as this view shows it, downloaded
@@ -2104,10 +2163,11 @@ fn pdf_pages(app: &App, ui: &mut Ui, bs: &mut Backstage, what: &str) -> Option<V
     ui.radio_value(
         &mut bs.pdf_pages,
         "current",
-        format!(
-            "{} “{}”",
-            l.t("Current page only:", "Page actuelle seulement :"),
-            clip(&current, 60)
+        crate::tr!(
+            l,
+            "Current page only: “{current}”",
+            "Page actuelle seulement : “{current}”",
+            current = clip(&current, 60)
         ),
     );
     ui.horizontal(|ui| {
@@ -2121,15 +2181,20 @@ fn pdf_pages(app: &App, ui: &mut Ui, bs: &mut Backstage, what: &str) -> Option<V
         if r.changed() {
             bs.pdf_pages = "range";
         }
-        dim(ui, &format!("{} {}", l.t("of", "sur"), names.len()));
+        dim(
+            ui,
+            &crate::tr!(l, "of {count}", "sur {count}", count = names.len()),
+        );
     });
     let hidden = names.iter().filter(|p| p.2).count();
     if hidden > 0 {
         ui.checkbox(
             &mut bs.pdf_hidden,
-            format!(
-                "{} ({hidden})",
-                l.t("Include hidden pages", "Inclure les pages masquées")
+            crate::tr!(
+                l,
+                "Include hidden pages ({hidden})",
+                "Inclure les pages masquées ({hidden})",
+                hidden
             ),
         );
     }
@@ -2195,7 +2260,10 @@ fn data_setting(app: &mut App, ui: &mut Ui) {
         }
     }
     if let Err(why) = &can {
-        dim(ui, &format!("{} {why}", l.t("Unavailable:", "Indisponible :")));
+        dim(
+            ui,
+            &crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why),
+        );
     }
     if let Some(m) = pick {
         app.run(actions::report_export_setting(m), Then::Output(Task::Data.id()));
@@ -2263,19 +2331,19 @@ fn output(app: &App, ui: &mut Ui, task: Task) {
                         RichText::new(match (downloaded, &written) {
                             // a view's Print: the browser opened its print dialog on the file
                             (Some(n), _) if v.get("printed").and_then(Value::as_bool) == Some(true) => {
-                                format!(
-                                    "✓ {} {}",
-                                    l.t(
-                                        "Sent to your browser's print dialog:",
-                                        "Envoyé à la boîte d'impression de votre navigateur :"
-                                    ),
-                                    clip(n, 300)
+                                crate::tr!(
+                                    l,
+                                    "✓ Sent to your browser's print dialog: {n}",
+                                    "✓ Envoyé à la boîte d'impression de votre navigateur : {n}",
+                                    n = clip(n, 300)
                                 )
                             }
                             (Some(n), _) => {
-                                format!("✓ {} {}", l.t("Downloaded:", "Téléchargé :"), clip(n, 300))
+                                crate::tr!(l, "✓ Downloaded: {n}", "✓ Téléchargé : {n}", n = clip(n, 300))
                             }
-                            (None, Some(p)) => format!("✓ {} {}", l.t("Written:", "Écrit :"), clip(p, 300)),
+                            (None, Some(p)) => {
+                                crate::tr!(l, "✓ Written: {p}", "✓ Écrit : {p}", p = clip(p, 300))
+                            }
                             (None, None) => l.t("✓ Done.", "✓ Terminé.").to_string(),
                         })
                         .color(t.ok),
@@ -2289,25 +2357,53 @@ fn output(app: &App, ui: &mut Ui, task: Task) {
                     // Document the model: what the document holds
                     if let Some(c) = v.get("counts").filter(|c| c.get("measures").is_some()) {
                         let n = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
-                        ui.label(format!(
-                            "{} {} · {} {} · {} {} · {} {}",
-                            n("tables"),
-                            l.t("tables", "tables"),
-                            n("columns"),
-                            l.t("columns", "colonnes"),
-                            n("measures"),
-                            l.t("measures", "mesures"),
-                            n("relationships"),
-                            l.t("relationships", "relations"),
-                        ));
+                        ui.label(
+                            [
+                                crate::trn!(
+                                    l,
+                                    n("tables"),
+                                    ["{n} table", "{n} tables"],
+                                    ["{n} table", "{n} tables"]
+                                ),
+                                crate::trn!(
+                                    l,
+                                    n("columns"),
+                                    ["{n} column", "{n} columns"],
+                                    ["{n} colonne", "{n} colonnes"]
+                                ),
+                                crate::trn!(
+                                    l,
+                                    n("measures"),
+                                    ["{n} measure", "{n} measures"],
+                                    ["{n} mesure", "{n} mesures"]
+                                ),
+                                crate::trn!(
+                                    l,
+                                    n("relationships"),
+                                    ["{n} relationship", "{n} relationships"],
+                                    ["{n} relation", "{n} relations"]
+                                ),
+                            ]
+                            .join(" · "),
+                        );
                     }
                     // Redact a copy: what was replaced, and the check of the written bytes
                     if let Some(n) = v.get("redacted").and_then(Value::as_u64) {
                         let data = v.get("data_values").and_then(Value::as_u64).unwrap_or(0);
                         ui.label(format!(
-                            "{n} {} · {data} {} · {}",
-                            l.t("values replaced", "valeurs remplacées"),
-                            l.t("data values", "valeurs de données"),
+                            "{} · {} · {}",
+                            crate::trn!(
+                                l,
+                                n,
+                                ["{n} value replaced", "{n} values replaced"],
+                                ["{n} valeur remplacée", "{n} valeurs remplacées"]
+                            ),
+                            crate::trn!(
+                                l,
+                                data,
+                                ["{n} data value", "{n} data values"],
+                                ["{n} valeur de données", "{n} valeurs de données"]
+                            ),
                             l.t(
                                 "no original value left in the copy",
                                 "aucune valeur d'origine dans la copie"

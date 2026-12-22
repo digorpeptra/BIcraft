@@ -1,16 +1,16 @@
 {
-  "source": "Power BI Desktop 2.160.1233.0 (Store), 2026-12-15: a report we generated (cargo xtask oracle-gen fluentparts) on the Fluent 2 base theme, opened and read through the report page's DOM (tools/render-oracle/geometry.mjs). Lengths in report-page pixels.",
+  "source": "Power BI Desktop 2.160.1233.0 (Store), 2026-12-15: a report we generated (cargo xtask oracle-gen fluentparts) on the Fluent 2 base theme, opened and read through the report page's DOM (oracles/render-oracle/geometry.mjs). Lengths in report-page pixels.",
   "lines": {
     "note": "One line chart per lineStyles.lineChartType over the same six points; the d attribute of the line's path, in the plot's coordinates.",
     "smooth": "M23.655172413793107,155.6666660308838C43.367816091954026,124.73333282470703,63.080459770114956,93.79999961853028,82.79310344827587,93.79999961853028C102.50574712643679,93.79999961853028,122.21839080459772,124.73333282470703,141.93103448275863,124.73333282470703C161.64367816091956,124.73333282470703,181.35632183908046,31.93333320617675,201.0689655172414,31.93333320617675C220.7816091954023,31.93333320617675,240.49425287356323,62.86666641235352,260.2068965517241,62.86666641235352C279.91954022988506,62.86666641235352,299.632183908046,31.93333320617676,319.3448275862069,1",
     "default": "smooth",
-    "width_note": "Power BI Desktop 2.161.732.0 (Store), 2026-12-15 (cargo xtask oracle-gen fluentchecks, page Widths, tools/render-oracle/checks.mjs): the line path's stroke-width in page pixels, the same at page zooms 0.31, 1.03 and 1.56, on one series, two series and a linear line; a strokeWidth set in the format pane (4, 1) is drawn as set.",
+    "width_note": "Power BI Desktop 2.161.732.0 (Store), 2026-12-15 (cargo xtask oracle-gen fluentchecks, page Widths, oracles/render-oracle/checks.mjs): the line path's stroke-width in page pixels, the same at page zooms 0.31, 1.03 and 1.56, on one series, two series and a linear line; a strokeWidth set in the format pane (4, 1) is drawn as set.",
     "width_px": 3,
     "linear": "M23.655172413793107,155.6666660308838L82.79310344827587,93.79999961853028L141.93103448275863,124.73333282470703L201.0689655172414,31.93333320617675L260.2068965517241,62.86666641235352L319.3448275862069,1",
     "step": "M23.655172413793107,155.6666660308838L53.22413793103449,155.6666660308838L53.22413793103449,93.79999961853028L112.36206896551725,93.79999961853028L112.36206896551725,124.73333282470703L171.5,124.73333282470703L171.5,31.93333320617675L230.63793103448276,31.93333320617675L230.63793103448276,62.86666641235352L289.7758620689655,62.86666641235352L289.7758620689655,1L319.3448275862069,1"
   },
   "title_off": {
-    "note": "Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-15 (cargo xtask oracle-gen fluentchecks, page Titles, tools/render-oracle/checks.mjs): visuals with title.show false, subTitle.show true (with a text, or automatic) and divider.show true. Desktop marked their containers noVisualTitle and drew no title area: no subtitle, no divider. With the title on, the same settings drew the title, the subtitle and a divider (a card, which has no automatic title, drew its subtitle and divider under an empty title).",
+    "note": "Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-15 (cargo xtask oracle-gen fluentchecks, page Titles, oracles/render-oracle/checks.mjs): visuals with title.show false, subTitle.show true (with a text, or automatic) and divider.show true. Desktop marked their containers noVisualTitle and drew no title area: no subtitle, no divider. With the title on, the same settings drew the title, the subtitle and a divider (a card, which has no automatic title, drew its subtitle and divider under an empty title).",
     "cases": [
       {"type": "lineChart", "width": 400, "height": 200, "subtitle": "Sub line"},
       {"type": "lineChart", "width": 400, "height": 200, "subtitle": ""},
@@ -22,7 +22,7 @@
     "divider_drawn": false
   },
   "action_buttons": {
-    "note": "Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-15 (cargo xtask oracle-gen fluentchecks, pages Filters, Cross, PageF, read with tools/render-oracle/checks.mjs in editing view; Desktop has no reading view). Buttons at the band's right, right to left; a count in brackets after each label.",
+    "note": "Power BI Desktop 2.161.732.0 (Store, French UI), 2026-12-15 (cargo xtask oracle-gen fluentchecks, pages Filters, Cross, PageF, read with oracles/render-oracle/checks.mjs in editing view; Desktop has no reading view). Buttons at the band's right, right to left; a count in brackets after each label.",
     "table": ["filter", "sort"],
     "matrix": ["filter"],
     "gap_px": 8,

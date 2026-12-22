@@ -35,7 +35,7 @@
 
 use std::sync::Arc;
 
-use ring::{digest, hmac};
+use aws_lc_rs::{digest, hmac};
 
 /// The signing algorithm's name, first line of the string to sign.
 pub const ALGORITHM: &str = "AWS4-HMAC-SHA256";

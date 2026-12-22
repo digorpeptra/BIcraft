@@ -102,6 +102,10 @@ pub struct DocUi {
     pub value_styles: Option<crate::value_styles_dialog::Dialog>,
     /// The View as dialog, while it is open ([`crate::view_as`]).
     pub view_as: Option<crate::view_as::Dialog>,
+    /// The owner's embed tokens dialog, while it is open ([`crate::embed_tokens`]).
+    pub embed: Option<crate::embed_tokens::Dialog>,
+    /// A frame's Export to PDF or Print is waiting for the server.
+    pub frame_export: bool,
     /// The Autodetect relationships dialog, while it is open ([`crate::autodetect`]).
     pub autodetect: Option<crate::autodetect::Dialog>,
     /// The Edit parameters dialog, while it is open ([`crate::param_edit`]).
@@ -201,6 +205,9 @@ pub fn tab_of(view: View) -> Tab {
 /// Whether command `id` can run now on the active document (`Ok`), or why not in the window's
 /// language. The one answer the ribbon, the menus, the palette and the form all use.
 pub fn state(app: &App, id: &str) -> Result<(), String> {
+    if let Some(why) = crate::reading::frame_refusal(app, id) {
+        return Err(why.to_string());
+    }
     registry::enabled(
         id,
         Context {
@@ -621,9 +628,12 @@ pub fn prefill(app: &App, c: &Cmd, page: Option<&str>) -> Value {
             out.insert(p.name.to_string(), json!(v));
         }
     }
-    // the commands that take `visual` and `visuals` get the whole selection
+    // the commands that take `visual` and `visuals` get the whole selection (the formatting
+    // commands only when several visuals are selected: one is their `visual`)
     let sel = crate::canvas::selection(app);
+    let one_format = sel.len() == 1 && crate::format_pane::MANY.contains(&c.id);
     if !sel.is_empty()
+        && !one_format
         && c.form.iter().any(|p| p.name == "visuals" && p.kind == Kind::List)
         && c.form.iter().any(|p| p.kind == Kind::Name(Obj::Visual))
     {
@@ -673,12 +683,18 @@ pub fn opens_form(c: &Cmd, params: &Value) -> bool {
     let has_required = c.form.iter().any(|p| p.required);
     let left = c.form.iter().any(|p| params.get(p.name).is_none());
     // Group names its group itself (Group 1, Group 2…), as Desktop's button; Group data names
-    // its group from its values; Include and Exclude act on the points right-clicked or selected
+    // its group from its values; Include and Exclude act on the points right-clicked or selected;
+    // the canvas's moves give their visuals and leave `within_page` out
     has_required
         && left
         && !matches!(
             c.id,
-            "page.add" | "visual.group" | "visual.group_points" | "visual.include" | "visual.exclude"
+            "page.add"
+                | "visual.group"
+                | "visual.group_points"
+                | "visual.include"
+                | "visual.exclude"
+                | "visual.move"
         )
 }
 
@@ -1076,28 +1092,33 @@ pub fn refresh_summary(v: &Value, l: Lang) -> String {
     let n = v.get("tables").and_then(Value::as_array).map_or(0, Vec::len);
     let kept = v.get("kept").and_then(Value::as_u64).unwrap_or(0);
     let ms = v.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0);
-    let secs = format!("{:.1}", ms as f64 / 1000.0);
+    let secs = format!("{:.1}", ms as f64 / 1000.0).replace('.', l.separators().1.encode_utf8(&mut [0; 4]));
     let skipped = v.get("skipped").and_then(Value::as_array).map_or(0, Vec::len);
-    let mut s = match l {
-        Lang::En => format!("✓ {n} tables refreshed, {kept} kept, in {secs} s"),
-        Lang::Fr => format!(
-            "✓ {n} tables actualisées, {kept} conservées, en {} s",
-            secs.replace('.', ",")
-        ),
-    };
+    let mut s = crate::tr!(
+        l,
+        "✓ {n} tables refreshed, {kept} kept, in {secs} s",
+        "✓ {n} tables actualisées, {kept} conservées, en {secs} s",
+        n,
+        kept,
+        secs
+    );
     if skipped > 0 {
-        s.push_str(&match l {
-            Lang::En => format!(" ({skipped} skipped)"),
-            Lang::Fr => format!(" ({skipped} ignorées)"),
-        });
+        s.push_str(&crate::tr!(
+            l,
+            " ({skipped} skipped)",
+            " ({skipped} ignorées)",
+            skipped
+        ));
     }
     // the tables whose sources did not change since the last refresh (model.refresh's `reused`)
     let reused = v.get("reused").and_then(Value::as_array).map_or(0, Vec::len);
     if reused > 0 {
-        s.push_str(&match l {
-            Lang::En => format!(" ({reused} reused, sources unchanged)"),
-            Lang::Fr => format!(" ({reused} réutilisées, sources inchangées)"),
-        });
+        s.push_str(&crate::tr!(
+            l,
+            " ({reused} reused, sources unchanged)",
+            " ({reused} réutilisées, sources inchangées)",
+            reused
+        ));
     }
     s
 }

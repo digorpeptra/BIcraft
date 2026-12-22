@@ -299,7 +299,7 @@ pub(crate) fn replace_type(interp: &mut Interp, a: &[Value]) -> Res<Value> {
                 })
                 .collect();
             let ext = t.ext();
-            match make(interp, cols, tb.rows.clone())? {
+            match super::table::make_rows(interp, cols, tb.rows.clone())? {
                 Value::Table(nt) if !ext.keys.is_empty() || ext.partition.is_some() => {
                     let mut nt = Rc::unwrap_or_clone(nt);
                     nt.keys = ext.keys;
@@ -937,43 +937,71 @@ pub(crate) fn call_native(interp: &mut Interp, n: &Native, args: Vec<Value>) -> 
                     other => conv_err(&other, "Text"),
                 };
             };
-            let parts: Vec<String> = match n {
-                Native::SplitByDelimiter(d, csv, always) => split_text(t, &[d], *csv, *always),
-                Native::SplitByAnyDelimiter(ds, csv) => {
-                    let ds: Vec<&str> = ds.iter().map(|d| &**d).collect();
-                    split_text(t, &ds, *csv, false)
-                }
-                Native::SplitByPositions(ps) => {
-                    let c: Vec<char> = t.chars().collect();
-                    let mut out = Vec::new();
-                    for (i, &p) in ps.iter().enumerate() {
-                        let end = ps.get(i + 1).copied().unwrap_or(c.len()).min(c.len());
-                        let start = p.min(end);
-                        out.push(c.get(start..end).unwrap_or(&[]).iter().collect());
-                    }
-                    out
-                }
-                Native::SplitByLengths(ls) => {
-                    let c: Vec<char> = t.chars().collect();
-                    let mut out = Vec::new();
-                    let mut p = 0usize;
-                    for &l in ls.iter() {
-                        let end = p.saturating_add(l).min(c.len());
-                        out.push(c.get(p.min(end)..end).unwrap_or(&[]).iter().collect());
-                        p = end;
-                    }
-                    out
-                }
-                Native::SplitByEachDelimiter(..)
-                | Native::SplitByRanges(..)
-                | Native::SplitByRepeatedLengths(..)
-                | Native::SplitByWhitespace(_)
-                | Native::SplitByTransition(_) => super::misc_more::call_splitter(interp, n, t)?,
+            let parts: Vec<String> = match (Split::of(n), n) {
+                (Some(by), _) => by.parts(t),
+                (
+                    _,
+                    Native::SplitByEachDelimiter(..)
+                    | Native::SplitByRanges(..)
+                    | Native::SplitByRepeatedLengths(..)
+                    | Native::SplitByWhitespace(_)
+                    | Native::SplitByTransition(_),
+                ) => super::misc_more::call_splitter(interp, n, t)?,
                 _ => vec![t.to_string()],
             };
             interp.check_rows(parts.len())?;
             interp.tick(parts.len() as u64)?;
             Ok(Value::list(parts.into_iter().map(Value::text).collect()))
+        }
+    }
+}
+
+/// A splitter of texts that any thread may run.
+pub(super) enum Split<'n> {
+    /// The delimiters, and whether quotes are read and open a part anywhere ([`split_text`]).
+    Delimiters(Vec<&'n str>, bool, bool),
+    Positions(&'n [usize]),
+    Lengths(&'n [usize]),
+}
+
+impl<'n> Split<'n> {
+    pub fn of(n: &'n Native) -> Option<Self> {
+        Some(match n {
+            Native::SplitByDelimiter(d, csv, always) => Split::Delimiters(vec![d], *csv, *always),
+            Native::SplitByAnyDelimiter(ds, csv) => {
+                Split::Delimiters(ds.iter().map(|d| &**d).collect(), *csv, false)
+            }
+            Native::SplitByPositions(ps) => Split::Positions(ps),
+            Native::SplitByLengths(ls) => Split::Lengths(ls),
+            _ => return None,
+        })
+    }
+
+    pub fn parts(&self, t: &str) -> Vec<String> {
+        let chars = || t.chars().collect::<Vec<char>>();
+        match self {
+            Split::Delimiters(ds, csv, always) => split_text(t, ds, *csv, *always),
+            Split::Positions(ps) => {
+                let c = chars();
+                let mut out = Vec::new();
+                for (i, &p) in ps.iter().enumerate() {
+                    let end = ps.get(i + 1).copied().unwrap_or(c.len()).min(c.len());
+                    let start = p.min(end);
+                    out.push(c.get(start..end).unwrap_or(&[]).iter().collect());
+                }
+                out
+            }
+            Split::Lengths(ls) => {
+                let c = chars();
+                let mut out = Vec::new();
+                let mut p = 0usize;
+                for &l in ls.iter() {
+                    let end = p.saturating_add(l).min(c.len());
+                    out.push(c.get(p.min(end)..end).unwrap_or(&[]).iter().collect());
+                    p = end;
+                }
+                out
+            }
         }
     }
 }

@@ -104,6 +104,112 @@ impl Collation {
             } => linguistic_key(s, *french_accents, *tailoring),
         }
     }
+
+    /// Appends to `out` the bytes that order as [`Collation::sort_key`] does: comparing the bytes
+    /// of two texts, then their UTF-16 code units, is [`Collation::compare`], and equal bytes mean
+    /// equal keys. For sorting many texts: each one's key is made once.
+    pub fn sort_bytes(&self, s: &str, out: &mut Vec<u8>) {
+        match self {
+            Collation::Ordinal => {
+                for u in s.encode_utf16() {
+                    out.extend_from_slice(&u.to_be_bytes());
+                }
+            }
+            Collation::Linguistic {
+                tailoring: Tailoring::None,
+                ..
+            } if s.is_ascii() => ascii_bytes(s, out),
+            Collation::Linguistic { .. } => self.sort_key(s).bytes(out),
+        }
+    }
+}
+
+/// Ends a level of the bytes of a key: below every weight, which are written plus one.
+const LEVEL_END: u8 = 0;
+
+/// Appends `v` so that the bytes of two numbers order as the numbers, none being a prefix of the
+/// other's.
+fn push_ordered(v: u32, out: &mut Vec<u8>) {
+    if v < 0xF0 {
+        out.push(v as u8);
+        return;
+    }
+    let bytes = v.to_be_bytes();
+    let zeros = (v.leading_zeros() / 8) as usize;
+    out.push(0xF0 + (bytes.len() - zeros) as u8);
+    out.extend_from_slice(bytes.get(zeros..).unwrap_or_default());
+}
+
+/// Appends a primary weight: its group, then its value.
+fn push_primary(p: u64, out: &mut Vec<u8>) {
+    push_ordered(((p >> 32) as u32).saturating_add(1), out);
+    push_ordered(p as u32, out);
+}
+
+/// Appends the word-sort characters of a key ([`SortKey::special`]).
+fn push_special(no_primary: bool, special: &[(u32, u8)], out: &mut Vec<u8>) {
+    if no_primary {
+        // texts made only of word-sort characters: shorter first
+        push_ordered(index_u32(special.len()).saturating_add(1), out);
+    }
+    for &(position, w) in special {
+        push_ordered(position.saturating_add(1), out);
+        push_ordered(u32::from(w) + 1, out);
+    }
+    out.push(LEVEL_END);
+}
+
+/// What an ASCII character weighs without tailoring: never an accent nor a variant.
+#[derive(Clone, Copy)]
+enum Ascii {
+    Ignorable,
+    WordSort(u8),
+    /// The bytes of its primary weight, and how many.
+    Letter([u8; 8], u8),
+}
+
+/// [`Collation::sort_bytes`] of an ASCII text in a culture without letters of its own: the bytes
+/// its [`SortKey`] has, whose accents and variants are all 0.
+fn ascii_bytes(s: &str, out: &mut Vec<u8>) {
+    static WEIGHTS: std::sync::OnceLock<Vec<Ascii>> = std::sync::OnceLock::new();
+    let weights = WEIGHTS.get_or_init(|| {
+        (0u8..128)
+            .map(|c| match weights_of(char::from(c)) {
+                Weights::WordSort(w) => Ascii::WordSort(w),
+                Weights::Elements([Some(e), ..]) => {
+                    let mut bytes = Vec::with_capacity(8);
+                    push_primary(e.primary, &mut bytes);
+                    let mut held = [0; 8];
+                    for (h, b) in held.iter_mut().zip(&bytes) {
+                        *h = *b;
+                    }
+                    Ascii::Letter(held, bytes.len() as u8)
+                }
+                _ => Ascii::Ignorable,
+            })
+            .collect()
+    });
+    let mut letters = 0usize;
+    let mut special: Vec<(u32, u8)> = Vec::new();
+    for b in s.bytes() {
+        match weights.get(usize::from(b)) {
+            Some(Ascii::Letter(bytes, n)) => {
+                out.extend_from_slice(bytes.get(..usize::from(*n)).unwrap_or_default());
+                letters += 1;
+            }
+            Some(Ascii::WordSort(w)) => special.push((index_u32(letters), *w)),
+            _ => {}
+        }
+    }
+    out.push(LEVEL_END);
+    // no accent, no variant: a weight of 0 for each letter
+    for _ in 0..2 {
+        out.resize(out.len() + letters, 1);
+        out.push(LEVEL_END);
+    }
+    push_special(letters == 0, &special, out);
+    out.resize(out.len() + letters, 1);
+    out.push(LEVEL_END);
 }
 
 /// Hashable equality key, see [`Collation::equivalence_key`].
@@ -153,6 +259,27 @@ impl SortKey {
                 }
             })
             .then_with(|| self.special.cmp(&other.special))
+    }
+
+    /// Appends the bytes that order as the key ([`Collation::sort_bytes`]).
+    fn bytes(&self, out: &mut Vec<u8>) {
+        for &p in &self.primary {
+            push_primary(p, out);
+        }
+        out.push(LEVEL_END);
+        for &s in &self.secondary {
+            push_ordered(u32::from(s) + 1, out);
+        }
+        out.push(LEVEL_END);
+        for &t in &self.tertiary {
+            push_ordered(u32::from(without_expansion(t)) + 1, out);
+        }
+        out.push(LEVEL_END);
+        push_special(self.primary.is_empty(), &self.special, out);
+        for &t in &self.tertiary {
+            push_ordered(u32::from(t) + 1, out);
+        }
+        out.push(LEVEL_END);
     }
 }
 
@@ -300,6 +427,9 @@ const T_HALF_WIDTH: u8 = 0;
 const T_KATAKANA: u8 = 5;
 const T_HIRAGANA: u8 = 6;
 
+/// A Thai leading vowel with no consonant after it (`กเ`), so it never equals the vowel of `เก`.
+const T_LONE_VOWEL: u8 = 7;
+
 /// One collation element.
 #[derive(Clone, Copy)]
 struct Element {
@@ -360,6 +490,9 @@ fn expansion(letters: &str, tertiary: u8) -> Weights {
 fn linguistic_key(s: &str, french_accents: bool, tailoring: Tailoring) -> SortKey {
     let mut key = SortKey::default();
     let chars: Vec<char> = s.chars().collect();
+    if tailoring == Tailoring::Thai {
+        return thai_key(&chars, french_accents);
+    }
     let mut i = 0;
     // whether a combining mark now marks the element before it
     let mut on_letter = false;
@@ -414,6 +547,93 @@ fn linguistic_key(s: &str, french_accents: bool, tailoring: Tailoring) -> SortKe
     if french_accents {
         key.secondary.reverse();
     }
+    key
+}
+
+/// The first Cyrillic letters' places in an alphabet of its own ([`Tailoring::Kazakh`]…): below
+/// every weight of [`cyrillic_base`], so the letters an alphabet does not name follow it.
+pub(crate) fn cyrillic_slot(rank: usize) -> Option<u64> {
+    let rank = u32::try_from(rank).ok().filter(|r| *r < 0x400)?;
+    Some(weight(G_CYRILLIC, 0x400 + rank))
+}
+
+/// The Cyrillic letter a primary weight stands for.
+pub(crate) fn cyrillic_letter(primary: u64) -> Option<char> {
+    if primary >> 32 != G_CYRILLIC {
+        return None;
+    }
+    let value = u32::try_from(primary & 0xFFFF_FFFF).ok()?;
+    ['ґ', 'і']
+        .into_iter()
+        .find(|c| cyrillic_base(*c) == value)
+        .or_else(|| char::from_u32(value / 2))
+}
+
+/// The key of a Thai text (CLDR's order): a leading vowel (`เ แ โ ใ ไ`) sorts after the consonant
+/// it is written before, and the tone marks and signs U+0E47–U+0E4E weigh as accents of the letter
+/// before them, in the order written (from the sixth mark on, as letters). Everything else is the
+/// default collation's.
+fn thai_key(chars: &[char], french_accents: bool) -> SortKey {
+    let leading = |c: char| ('\u{E40}'..='\u{E44}').contains(&c);
+    let consonant = |c: char| ('\u{E01}'..='\u{E2E}').contains(&c);
+    // a mark's weight added to those its letter has
+    let marked = |last: u16, c: char| -> Option<u16> {
+        let rank = ('\u{E47}'..='\u{E4E}').position(|m| m == c)? + 1;
+        let rank = u16::try_from(rank).ok()?;
+        match last.checked_sub(MARK_FIRST) {
+            Some(marks) => marks.checked_mul(9)?.checked_add(rank)?.checked_add(MARK_FIRST),
+            None if last == 0 => MARK_FIRST.checked_add(rank),
+            None => None,
+        }
+    };
+    let single = |key: &mut SortKey, c: char, tertiary: u8| {
+        key.primary.push(weight(G_SOUTHEAST_ASIAN, u32::from(c)));
+        key.secondary.push(0);
+        key.tertiary.push(tertiary);
+    };
+    let mut key = SortKey::default();
+    let mut i = 0;
+    // the texts between Thai letters go through the default collation in one piece
+    let mut plain = String::new();
+    let flush = |plain: &mut String, key: &mut SortKey| {
+        if plain.is_empty() {
+            return;
+        }
+        let k = linguistic_key(plain, french_accents, Tailoring::None);
+        let base = u32::try_from(key.primary.len()).unwrap_or(u32::MAX);
+        key.primary.extend(k.primary);
+        key.secondary.extend(k.secondary);
+        key.tertiary.extend(k.tertiary);
+        key.special
+            .extend(k.special.into_iter().map(|(at, w)| (at.saturating_add(base), w)));
+        plain.clear();
+    };
+    while let Some(&c) = chars.get(i) {
+        i += 1;
+        let next = chars.get(i).copied();
+        if leading(c) {
+            flush(&mut plain, &mut key);
+            if let Some(next) = next.filter(|n| consonant(*n)) {
+                single(&mut key, next, 0);
+                single(&mut key, c, 0);
+                i += 1;
+            } else {
+                single(&mut key, c, T_LONE_VOWEL);
+            }
+            continue;
+        }
+        if ('\u{E47}'..='\u{E4E}').contains(&c) {
+            flush(&mut plain, &mut key);
+            if let Some(last) = key.secondary.last_mut()
+                && let Some(w) = marked(*last, c)
+            {
+                *last = w;
+                continue;
+            }
+        }
+        plain.push(c);
+    }
+    flush(&mut plain, &mut key);
     key
 }
 
@@ -867,6 +1087,42 @@ mod tests {
         );
         let digits = ["2", "10", "1", "01", "½", "¾", "3", "4"];
         assert_eq!(sorted(c, &digits), ["01", "½", "1", "10", "2", "3", "¾", "4"]);
+    }
+
+    #[test]
+    fn sort_bytes_order_as_the_keys() {
+        let mut texts: Vec<String> = (0u8..128).map(|c| char::from(c).to_string()).collect();
+        let words = [
+            "", "a", "b", "A", "ab", "a-b", "a'b", "-", "--", "'-", "-'", "z-", "ß", "ss", "é", "e\u{301}",
+            "è", "œ", "ａ", "ij", "ñ", "aa", "å", "ı", "I", "ω", "д", "中", "½", "\u{301}", "-\u{301}", "𠀀",
+            "\u{1}",
+        ];
+        for a in words {
+            for b in words {
+                texts.push(format!("{a}{b}"));
+                texts.push(format!("x{a}9{b}-"));
+            }
+        }
+        // positions past one byte
+        texts.push(format!("{}-", "a".repeat(300)));
+        texts.push(format!("{}-a", "a".repeat(299)));
+        texts.push("-".repeat(300));
+        for culture in ["en-US", "fr-FR", "da-DK", "tr-TR", "et-EE", "cs-CZ"] {
+            for c in [Collation::for_culture(culture), Collation::Ordinal] {
+                let bytes = |s: &str| {
+                    let mut out = Vec::new();
+                    c.sort_bytes(s, &mut out);
+                    out
+                };
+                let keys: Vec<_> = texts.iter().map(|t| (c.sort_key(t), bytes(t))).collect();
+                for (ka, a) in &keys {
+                    for (kb, b) in &keys {
+                        assert_eq!(a.cmp(b), ka.cmp(kb), "{culture}: {ka:?} {kb:?}");
+                        assert_eq!(a == b, ka == kb, "{culture}: {ka:?} {kb:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

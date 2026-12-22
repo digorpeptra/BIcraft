@@ -25,6 +25,7 @@ mod fake_serve;
 mod font_subset;
 mod geo_bundle;
 mod heavy;
+mod lang;
 mod layers;
 mod load;
 mod oracles;
@@ -36,6 +37,7 @@ mod rcmp;
 mod sbom;
 mod schema_watch;
 mod templates;
+mod ui_speed;
 mod uilang;
 mod webcheck;
 mod webui;
@@ -50,7 +52,7 @@ usage: cargo xtask <command>
 commands:
   ci [lint] [test] [webui] [--no-nextest]
                   the gate (docs/ci.md): lint = fmt --check, conflicts, layers, docs,
-                  module-docs, assets, profiles, clippy -D warnings, fuzz-target check; test = the tests
+                  module-docs, assets, lang, profiles, clippy -D warnings, fuzz-target check; test = the tests
                   without the heavy ones
                   (cargo-nextest when installed, else cargo test) and the doctests; webui =
                   wasm32 check.
@@ -58,7 +60,7 @@ commands:
   heavy [--list|--filter-out]
                   the heavy tests only, with their long loops (nightly; docs/ci.md)
   assets          every file under assets/, the bundled fonts and the UI's icons have a row in
-                  ATTRIBUTION.md (part of ci lint)
+                  ATTRIBUTION.md, and no script is outside its places (part of ci lint)
   deny [ARGS]     cargo deny check (licences, sources, advisories, bans; deny.toml) when
                   cargo-deny is installed, else a note; ARGS go to `cargo deny check`
   corpus verify|fetch [--dir DIR] [--url BASE] | stage --out DIR [--dir DIR]
@@ -72,6 +74,10 @@ commands:
                   fan-in/fan-out and hubs, longest and deepest functions, to target/code-map.md
                   and .json (derived, not committed); --dupes adds near-duplicates, same-purpose
                   pairs and unused items, ranked with git churn (docs/architecture.md)
+  lang [--check | --prune | --new TAG NAME]
+                  the interface's phrases in the catalogue files of crates/ui/lang/: the template,
+                  the French, the missing phrases of each language and what it lacks; --check
+                  writes nothing (part of ci lint; docs/translating.md)
   module-docs [--list]
                   every non-test module has a `//!` first line and a `//! Role:` line in the words
                   of xtask/vocabulary.toml, except xtask/map-undocumented.txt (part of ci lint);
@@ -93,6 +99,11 @@ commands:
                   the built-in report templates (assets/templates/; docs/templates.md): import
                   the design batches, render the thumbnails or every English page for the docs
                   gallery, replay and validate every template
+  ui-speed --base REV [--runs 3] [--clean]
+                  the UI speed tests of REV and of the working tree, built in release under
+                  <target>/ui-speed and run in turns: medians, ranges and ratios, marked when
+                  the ranges part and the medians are 10 % apart (docs/ui-perf.md); --clean
+                  removes those builds
   test            cargo test --workspace
   webui [--out DIR] [--wasm-opt]
                   the browser app bundle (apps/bicraft-web for wasm32 + wasm-bindgen; docs/webui.md)
@@ -127,7 +138,7 @@ commands:
   render-compare DESKTOP_DIR OURS_DIR LAYOUT.json [--json] [--diff DIR]
                   [--min-sim X] [--floors FILE]
                   per-visual scores of `bicraft-cli render` against Power BI Desktop
-                  captures (tools/render-oracle; docs/render.md)
+                  captures (tools/render-oracle/README.md; docs/render.md)
   oracle-gen synth|grids|parts|slicers|expand|kpis|states|interactions ARGS
                   synthetic reports of the render oracle (tools/render-oracle/README.md)
   font-subset IN.ttf OUT.ttf CHARS
@@ -148,10 +159,10 @@ commands:
                   (auto titles, aggregation names, (Blank), Total, empty visuals, formats)
   layout-oracle gen|install DIR
                   synthetic legacy reports for the legacy -> PBIR oracle (G13;
-                  docs/formats/legacy-layout-bb.md, tools/layout-oracle)
+                  docs/formats/legacy-layout-bb.md, oracles/layout-oracle)
   pkg-oracle observe PATH [--json] | mutate BASE.pbit BASE.pbix PROJECT_DIR OUT_DIR
                   structure of a PBIX/PBIT/PBIP (never content), or one variant per
-                  packaging fact for Desktop (tools/packaging-oracle;
+                  packaging fact for Desktop (oracles/packaging-oracle;
                   docs/formats/packaging-verification.md)
   schema-watch [--json] [--no-diff]
                   compare the $schema versions bicraft writes and vendors with the ones
@@ -194,6 +205,7 @@ fn main() -> ExitCode {
         Some("fake-serve") => fake_serve::cmd(args.get(1..).unwrap_or(&[])),
         Some("font-subset") => font_subset::cmd(args.get(1..).unwrap_or(&[])),
         Some("geo-bundle") => geo_bundle::cmd(args.get(1..).unwrap_or(&[])),
+        Some("lang") => lang::cmd(args.get(1..).unwrap_or(&[])),
         Some("layers") => cmd_layers(),
         Some("load") => load::cmd(args.get(1..).unwrap_or(&[])),
         Some("map") => codemap::cmd(args.get(1..).unwrap_or(&[])),
@@ -218,6 +230,7 @@ fn main() -> ExitCode {
         Some("storage-compare") => oracles::cmd_storage_compare(args.get(1..).unwrap_or(&[])),
         Some("templates") => templates::cmd(args.get(1..).unwrap_or(&[])),
         Some("test") => cmd_test(),
+        Some("ui-speed") => ui_speed::cmd(args.get(1..).unwrap_or(&[])),
         Some("tmdl-model") => oracles::cmd_tmdl_model(args.get(1..).unwrap_or(&[])),
         Some("webcheck") => webcheck::cmd(args.get(1..).unwrap_or(&[])),
         Some("webui") => webui::cmd(args.get(1..).unwrap_or(&[])),

@@ -262,7 +262,7 @@ writers use. `cargo xtask schema-watch` compares that table with the schemas Mic
 
 Power BI Desktop 2.160.1233.0 (Store, French UI), 2026-12-13: Desktop started without a file
 offers a blank report; saved as a PBIX through Save As (the Save button by UI Automation, the
-file dialog by window messages: `tools/packaging-oracle/save-as.ps1`), its
+file dialog by window messages: `oracles/packaging-oracle/save-as.ps1`), its
 `Report/definition/report.json` (PBIR inside the PBIX) holds `themeCollection.baseTheme` = `{name:
 "Fluent2-CY26SU11", reportVersionAtImport: {visual: "2.15.0", report: "3.4.0", page: "2.3.1"},
 type: "SharedResources"}`, a `resourcePackages` entry `SharedResources` whose one item is that
@@ -270,7 +270,7 @@ theme's file (`BaseThemes/Fluent2-CY26SU11.json`, type `BaseTheme`), the same `s
 BIcraft's, and one page of 1920 × 1080 named `Page 1`.
 
 Then a BIcraft project (a column chart and a table) opened in Desktop four ways, the drawn
-titles read from the page DOM (`tools/render-oracle/cells.mjs`):
+titles read from the page DOM (`oracles/render-oracle/cells.mjs`):
 
 | `report.json` | Desktop draws |
 |---|---|

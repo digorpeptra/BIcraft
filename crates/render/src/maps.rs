@@ -125,7 +125,7 @@ fn legend(ds: &Dataset, li: Option<usize>, ctx: &Ctx<'_>) -> (Vec<(String, Rgb)>
             vals.push(v);
         }
     }
-    vals.sort_by(crate::data::cmp_raw);
+    vals.sort_by(|a, b| crate::data::cmp_raw(ctx.order, a, b));
     vals.truncate(12);
     let at: std::collections::HashMap<String, usize> =
         vals.iter().enumerate().map(|(i, v)| (key_of(v), i)).collect();

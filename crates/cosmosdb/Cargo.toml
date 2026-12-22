@@ -23,11 +23,11 @@ jiff.workspace = true
 # The account key arrives in base64 and the signature leaves in base64 (already in the build:
 # crates/azstorage, crates/bigquery).
 base64 = "0.22"
-# The master-key token's HMAC-SHA256, from the ring rustls already uses (crates/azstorage).
-ring = "0.17"
-# The same blocking HTTP(S) client as crates/azstorage and crates/kusto (rustls with ring,
+# The master-key token's HMAC-SHA256, from the aws-lc-rs rustls already uses (crates/azstorage).
+aws-lc-rs.workspace = true
+# The same blocking HTTP(S) client as crates/azstorage and crates/kusto (rustls with aws-lc-rs,
 # webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 bicraft-cosmosdb = { path = ".", features = ["fake-server"] }

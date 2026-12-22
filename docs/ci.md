@@ -23,7 +23,7 @@ cargo check --workspace --all-targets --all-features --target aarch64-apple-darw
 cargo clippy --workspace --all-targets --all-features --target aarch64-apple-darwin -- -D warnings
 ```
 
-Crates with C sources (`ring`, the bundled SQLite of the tests) need a C compiler for the target,
+Crates with C sources (`aws-lc-sys`, the bundled SQLite of the tests) need a C compiler for the target,
 which Windows and Linux do not have for macOS; `cargo check` links nothing, so pointing
 `CC_aarch64_apple_darwin`, `CXX_aarch64_apple_darwin` and `AR_aarch64_apple_darwin` at a stub that
 writes empty outputs is enough for the check. On 2026-12-02 both macOS targets checked and
@@ -89,7 +89,7 @@ cargo xtask ci [lint] [test] [webui] [--no-nextest]
 
 | Group | Steps |
 |---|---|
-| `lint` | `cargo fmt --check`, `conflicts`, `layers`, `docs`, `module-docs`, `assets`, `profiles`, `cargo clippy --workspace --all-targets --all-features -D warnings`, `fuzz` (`cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked`) |
+| `lint` | `cargo fmt --check`, `conflicts`, `layers`, `docs`, `module-docs`, `assets`, `lang`, `profiles`, `cargo clippy --workspace --all-targets --all-features -D warnings`, `fuzz` (`cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked`) |
 | `test` | the workspace tests except the heavy ones, then the doctests |
 | `webui` | `cargo check` of the browser app for wasm32 (skipped with a note without the target) |
 
@@ -101,7 +101,11 @@ line or no valid `//! Role: <verb> <noun> […] [(<qualifier>)]` line (words fro
 `xtask/vocabulary.toml`, synonyms allowed), unless `xtask/map-undocumented.txt` lists it (the
 modules without one when the step came, 2026-12-03); it also fails on an entry that no longer
 applies, and on an item's `/// Role:` line with a word outside the vocabulary (it names the
-closest allowed word). It reads the source text only (no build). `profiles` fails when a profile the tests use turns off overflow checks or
+closest allowed word). It reads the source text only (no build). `lang` fails
+when a file of `crates/ui/lang/` does not read, lost or invented a parameter, holds a phrase that is
+no longer in the code, a plural form its language has not or a control character, or when the
+template and the French no longer match the code (`cargo xtask lang` writes them again); a missing
+translation never fails it ([translating.md](translating.md)). `profiles` fails when a profile the tests use turns off overflow checks or
 debug assertions (below). `fuzz` checks the cargo-fuzz targets on stable: `fuzz/` is a workspace of
 its own that clippy does not reach, so a change to a reader's API or a version bump without its
 `fuzz/Cargo.lock` once broke it unnoticed (2026-12-02). Measured on Windows with 3 build jobs: 1 s
@@ -254,7 +258,8 @@ its own (below), so a planning-docs failure shows as its own check, apart from t
   latest-stable job shows what a bump brings).
 - **Caches** (`Swatinem/rust-cache`, compiled dependencies). One entry per job and OS, keyed on
   the toolchain, `Cargo.lock`, the member manifests, the `CARGO_*` environment and a hash of the
-  root `Cargo.toml`'s `[profile.*]` sections. Only pushes to main save; pull requests restore
+  root `Cargo.toml`'s `[profile.*]` sections, those of BIcraft's own crates left out (the cache
+  holds none of them). Only pushes to main save; pull requests restore
   main's entries and never write, so the cache budget keeps main's. `CACHE_VERSION` starts
   every entry afresh.
 - **Concurrency.** A new push to a pull request cancels its running checks; runs on main always
@@ -302,7 +307,10 @@ and the `plan-check` workflow runs it on pull requests and pushes. It checks tha
   (`crates/render/fonts/`), a glob (`dir/*.png`, `dir/**`), or a bare file name in a row that
   names its folder. A folder or glob wider than the checked folder (`docs/` cited as a source)
   covers nothing in it. It fails listing the files without a row, and the rows naming a
-  checked file that is gone.
+  checked file that is gone. It also fails on a tracked script or page source (`ps1`, `mjs`,
+  `js`, `py`, `sh`, `c`, `h`, `cs`, `ts`, `html`, `css`) outside the places that hold them
+  (`SCRIPT_PLACES` in `xtask/src/assets.rs`): the visuals, the viewer's pages, the installers and
+  the maintainers' `oracles/`, which the public repository leaves out.
 - **`cargo xtask deny`** runs `cargo deny --all-features check` when cargo-deny is installed
   (`cargo install cargo-deny --version 0.20.2 --locked`), else prints a note and succeeds; the
   `deny` job runs it on every push. `deny.toml`: permissive licences only, each used today;

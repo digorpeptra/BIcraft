@@ -1192,7 +1192,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
                     match result {
                         Ok(col) => {
                             progressed = true;
-                            ev.provide_column(&t.name, &c.name, &col.values)?;
+                            ev.provide_column(&t.name, &c.name, col.values.clone())?;
                             let mut cols = std::mem::take(&mut owner.data).into_columns();
                             cols.retain(|x| !x.name.eq_ignore_ascii_case(&c.name));
                             cols.push(col);

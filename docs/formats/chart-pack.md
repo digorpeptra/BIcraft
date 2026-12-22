@@ -855,7 +855,7 @@ in Desktop on 2026-12-01 (below).
 Power BI Desktop 2.160.1151.0 (Store edition, French UI), from a PBIX `bicraft` wrote with the
 packages of this tree (dumbbell 1.3.6.0, Sankey 1.3.8.0, Scatter+ 1.0.4.0, Line / Area+ 1.0.5.0,
 Waterfall+ 1.0.4.0, Spec 1.5.1.0), one page per visual, the golden cases' data in synthetic
-tables; each page captured with `tools/render-oracle/capture.ps1` and compared by eye with
+tables; each page captured with `oracles/render-oracle/capture.ps1` and compared by eye with
 `bicraft-cli render --lang fr-FR` of the same file. High contrast was not checked (it is a
 Windows setting; switching it would disturb the machine's user).
 
@@ -886,7 +886,7 @@ Windows setting; switching it would disturb the machine's user).
 
 ### Venn 1.3.6.0 and calendar 1.3.5.0 in Desktop (2026-12-01)
 
-Power BI Desktop 2.160.1151.0 (Store edition, French UI, 2026-12-01), from a PBIX `bicraft` wrote (synthetic `#table` data, a page per kind), each page captured with `tools/render-oracle/capture.ps1` and compared with `bicraft-cli render --lang fr-FR` of the same file by eye and with `cargo xtask render-compare` (similarity 0.99 or more for each visual):
+Power BI Desktop 2.160.1151.0 (Store edition, French UI, 2026-12-01), from a PBIX `bicraft` wrote (synthetic `#table` data, a page per kind), each page captured with `oracles/render-oracle/capture.ps1` and compared with `bicraft-cli render --lang fr-FR` of the same file by eye and with `cargo xtask render-compare` (similarity 0.99 or more for each visual):
 
 - **Venn, four sets.** Four channels with items in each of the fifteen regions: the four tilted
   ellipses, the fifteen counts each inside its region and the legend, in Desktop as in

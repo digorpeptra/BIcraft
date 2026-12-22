@@ -186,17 +186,23 @@ pub fn answer(app: &mut App, r: Result<Value, String>) {
     let l = app.lang;
     match r {
         Ok(v) => {
-            app.status = format!(
-                "{} {}",
-                l.t("Icon inserted:", "Icône insérée :"),
-                v.get("icon").and_then(Value::as_str).unwrap_or_default()
+            app.status = crate::tr!(
+                l,
+                "Icon inserted: {icon}",
+                "Icône insérée : {icon}",
+                icon = v.get("icon").and_then(Value::as_str).unwrap_or_default()
             );
             crate::rich::answer(app, crate::rich::Step::Inserted { edit: false }, Ok(v));
             app.cmd.icons = None;
         }
         Err(e) => {
             let e = crate::app::clip(&e, 600);
-            app.status = format!("{} {e}", l.t("Icon not inserted:", "Icône non insérée :"));
+            app.status = crate::tr!(
+                l,
+                "Icon not inserted: {error}",
+                "Icône non insérée : {error}",
+                error = e
+            );
             match app.cmd.icons.as_mut() {
                 Some(g) => g.problem = Some(e),
                 None => app.error = Some(e),
@@ -336,19 +342,30 @@ fn body(app: &mut App, ui: &mut Ui, g: &mut Gallery, l: Lang, close: &mut bool) 
     let hits = bicraft_lucide::search(&g.query);
     // the match count through the status bar, the live region, once per query
     if g.said.as_deref() != Some(g.query.as_str()) {
-        app.status = format!("{} {}", hits.len(), l.t("icons found", "icônes trouvées"));
+        app.status = crate::trn!(
+            l,
+            hits.len(),
+            ["{n} icon found", "{n} icons found"],
+            ["{n} icône trouvée", "{n} icônes trouvées"]
+        );
         g.said = Some(g.query.clone());
     }
     let shown = hits.len().min(MAX_SHOWN);
     let note = if hits.len() > shown {
-        format!(
-            "{} {shown} / {}; {}",
-            l.t("Showing", "Affichage de"),
-            hits.len(),
-            l.t("type to narrow the list.", "tapez pour affiner la liste.")
+        crate::tr!(
+            l,
+            "Showing {shown} / {count}; type to narrow the list.",
+            "Affichage de {shown} / {count} ; tapez pour affiner la liste.",
+            shown,
+            count = hits.len()
         )
     } else {
-        format!("{} {}", hits.len(), l.t("icons found", "icônes trouvées"))
+        crate::trn!(
+            l,
+            hits.len(),
+            ["{n} icon found", "{n} icons found"],
+            ["{n} icône trouvée", "{n} icônes trouvées"]
+        )
     };
     ui.label(RichText::new(note).color(t.text_dim));
     let sw = swatches(app);
@@ -387,19 +404,26 @@ fn body(app: &mut App, ui: &mut Ui, g: &mut Gallery, l: Lang, close: &mut bool) 
         .picked
         .clone()
         .unwrap_or_else(|| l.t("none", "aucune").to_string());
-    ui.label(format!("{} {picked}", l.t("Icon:", "Icône :")));
+    ui.label(crate::tr!(l, "Icon: {picked}", "Icône : {picked}", picked));
     // colour
     ui.add_space(4.0);
     ui.label(RichText::new(l.t("Colour", "Couleur")).font(crate::theme::bold(13.0)));
     ui.horizontal_wrapped(|ui| {
         for (id, hex) in &sw {
             let name = if *id == 1 {
-                format!("{} {hex}", l.t("Theme text colour", "Couleur du texte du thème"))
+                crate::tr!(
+                    l,
+                    "Theme text colour {hex}",
+                    "Couleur du texte du thème {hex}",
+                    hex
+                )
             } else {
-                format!(
-                    "{} {} {hex}",
-                    l.t("Theme data colour", "Couleur de données du thème"),
-                    id - 1
+                crate::tr!(
+                    l,
+                    "Theme data colour {count} {hex}",
+                    "Couleur de données du thème {count} {hex}",
+                    count = id - 1,
+                    hex
                 )
             };
             let c = hex_color(hex).unwrap_or(t.text);

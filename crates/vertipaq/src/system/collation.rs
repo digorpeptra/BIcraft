@@ -128,6 +128,47 @@ impl TextStorage {
         self.equivalence_key(a) == self.equivalence_key(b)
     }
 
+    /// Whether values canonical for `self` are canonical for `other` too: the same identity, and
+    /// import trimming already done when `other` asks for it.
+    pub(crate) fn covers(&self, other: &TextStorage) -> bool {
+        self.identity == other.identity && (self.imported || !other.imported)
+    }
+
+    /// [`TextStorage::canonicalize`] of a column's distinct values, `None` when it would return
+    /// them as they are: no text is copied before one is known to change.
+    pub(crate) fn changed(&self, distinct: &[crate::CellValue]) -> Option<Vec<crate::CellValue>> {
+        use crate::CellValue;
+        use std::collections::hash_map::{Entry, HashMap};
+        // The first value of each key; for each value, the first one it equals.
+        let mut first: HashMap<EquivalenceKey, usize> = HashMap::new();
+        let mut same_as: Vec<usize> = Vec::with_capacity(distinct.len());
+        let mut changed = false;
+        for (i, v) in distinct.iter().enumerate() {
+            let CellValue::Text(s) = v else {
+                same_as.push(i);
+                continue;
+            };
+            changed |= self.stored(s).len() != s.len();
+            same_as.push(match first.entry(self.equivalence_key(s)) {
+                Entry::Vacant(e) => *e.insert(i),
+                Entry::Occupied(e) => {
+                    changed = true;
+                    *e.get()
+                }
+            });
+        }
+        changed.then(|| {
+            same_as
+                .iter()
+                .map(|&i| match distinct.get(i) {
+                    Some(CellValue::Text(s)) => CellValue::Text(self.stored(s).into_owned()),
+                    Some(v) => v.clone(),
+                    None => CellValue::Null,
+                })
+                .collect()
+        })
+    }
+
     /// The values as the engine stores them: every text replaced by the stored form of the first
     /// equivalent text of the column. Other values are unchanged.
     pub fn canonicalize(&self, values: &[crate::CellValue]) -> Vec<crate::CellValue> {

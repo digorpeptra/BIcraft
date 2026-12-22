@@ -908,6 +908,14 @@ fn a_relative_date_card_filters_the_page() {
     );
     assert_eq!(categories(&h, &chart), vec!["Wheels"]);
     h.get_by_label("Day is in the last 2 hours");
+    // a language that ends the sentence after the period, where English has no word, shows its end
+    let pseudo = crate::i18n::Lang::Pseudo;
+    let sentence = pseudo.t("is in the last {n} {unit}", "est dans les derniers {n} {unit}");
+    let lang = std::mem::replace(&mut h.state_mut().lang, pseudo);
+    steps(&mut h, 2);
+    h.get_by_label(sentence.split_once("{unit}").unwrap().1);
+    h.state_mut().lang = lang;
+    steps(&mut h, 2);
     // undo goes back one Apply at a time
     h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
     steps(&mut h, 4);

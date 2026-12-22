@@ -8,7 +8,7 @@ use std::path::Path;
 use bicraft_engine::Session;
 use egui::{Key, Modifiers};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT as _, Queryable};
 use serde_json::json;
 
 use super::backstage_tests::{engine_shell, steps, wait};
@@ -166,6 +166,73 @@ fn a_reader_gets_the_viewer_with_no_editing_control_and_the_report_works() {
     assert_eq!(edits, Vec::<&str>::new());
 }
 
+/// An embed token revoked, or a reader's session ended (`Update::Ended`): nothing of the report
+/// stays on screen or in the window's state, the words say so in a live region, and a source
+/// that connects again (a renewed token) brings the report back.
+#[test]
+fn ended_access_takes_the_report_away_and_says_so_until_it_comes_back() {
+    for (lang, title) in [
+        ("en-US", "Your access to this report has ended"),
+        ("fr-FR", "Votre accès à ce rapport a pris fin"),
+    ] {
+        let links: std::rc::Rc<std::cell::RefCell<Option<crate::source::Link>>> = Default::default();
+        let keep = std::rc::Rc::clone(&links);
+        let mut shell = engine_shell(Caps::BROWSER, reading_session);
+        shell.start_source = Box::new(move |_, link| {
+            *keep.borrow_mut() = Some(link);
+            struct Idle;
+            impl crate::source::Driver for Idle {
+                fn request(&self, _: crate::source::Request) {}
+            }
+            Running::Driven(Box::new(Idle))
+        });
+        let send = |u| links.borrow().as_ref().unwrap().send(u);
+        let snapshot = || {
+            send(Update::Connected {
+                access: "reader".into(),
+            });
+            send(Update::Snapshot(crate::source::Loaded {
+                snap: std::sync::Arc::new(reading_session().snapshot()),
+                assets: Default::default(),
+                seq: 1,
+            }));
+        };
+        let mut app = App::new(lang, shell).with_sync_render();
+        app.chrome = Chrome::Report {
+            tabs: true,
+            fixed: true,
+        };
+        app.open_path(Path::new("reading.pbip"));
+        let mut h = harness(app, (900.0, 600.0));
+        wait(&mut h, "the source started", |_| links.borrow().is_some());
+        snapshot();
+        wait(&mut h, "the page drawn", |h| h.state().shown.is_some());
+        let tab = pages(&h)[1].1.clone();
+        h.get_by_label(&tab);
+
+        // a network failure is an error over the last drawing
+        send(Update::Error("cannot reach the server".into()));
+        steps(&mut h, 3);
+        assert!(h.state().loaded.is_some() && h.query_by_label_contains(title).is_none());
+
+        send(Update::Ended);
+        steps(&mut h, 3);
+        assert!(h.query_by_label(&tab).is_none(), "a page tab stays");
+        assert!(h.query_by_label_contains("cannot reach").is_none());
+        let s = h.state();
+        assert!(s.loaded.is_none() && s.shown.is_none() && s.placed.is_none());
+        let said = h
+            .get_all_by_label_contains(title)
+            .find(|n| n.accesskit_node().live() == egui::accesskit::Live::Polite);
+        assert!(said.is_some(), "not in a live region");
+
+        snapshot();
+        wait(&mut h, "the report back", |h| h.state().shown.is_some());
+        h.get_by_label(&tab);
+        assert!(h.query_by_label_contains(title).is_none());
+    }
+}
+
 #[test]
 fn an_editor_switches_to_the_viewer_and_back() {
     let mut h = open(|_| {});
@@ -248,4 +315,77 @@ fn the_report_only_view_without_tabs_and_its_way_out_on_the_desktop() {
     key(&mut h, Key::Escape, Modifiers::NONE);
     assert_eq!(h.state().chrome, Chrome::Full);
     h.get_by_label("Home");
+}
+
+/// What the browser's hidden copy says to a screen reader (`crate::outline`): the page, its
+/// visuals named as the keyboard visits them, the values drawn, formatted; given again only when
+/// the window changes; nothing of the report once the access has ended, and nothing in the
+/// editing app.
+#[test]
+fn the_outline_says_what_the_page_draws() {
+    let mut h = open_as_reader();
+    let fonts = crate::pages::font_book();
+    let o = crate::outline::outline(h.state(), &fonts);
+    assert_eq!(o.title, crate::visual_focus::page_label(h.state()));
+    let (_, stops) = crate::visual_focus::order(h.state()).unwrap();
+    let labels: Vec<&String> = o.visuals.iter().map(|v| &v.label).collect();
+    assert_eq!(labels, stops.iter().map(|s| &s.label).collect::<Vec<_>>());
+    let snap = h.state().loaded.as_ref().unwrap().snap.clone();
+    let drawn = |ty: &str| {
+        let visuals = snap["report"]["pages"][0]["visuals"].as_array().unwrap();
+        let v = visuals.iter().find(|v| v["type"] == ty).unwrap();
+        let i = stops.iter().position(|s| v["name"] == s.name.as_str()).unwrap();
+        (v["data"].clone(), o.visuals[i].values.clone().unwrap())
+    };
+    let (data, items) = drawn("slicer");
+    let names: Vec<_> = items.rows.iter().map(|r| r[0].as_str()).collect();
+    let raw = data["rows"].as_array().unwrap();
+    assert!(names.len() > 1);
+    assert_eq!(
+        names,
+        raw.iter().map(|r| r[0].as_str().unwrap()).collect::<Vec<_>>()
+    );
+    let (data, card) = drawn("card");
+    assert_eq!(card.columns.len(), data["columns"].as_array().unwrap().len());
+    assert!(card.rows[0].iter().all(|c| !c.is_empty()), "{card:?}");
+
+    let mut f = crate::outline::Follower::default();
+    assert_eq!(f.changed(h.state()), Some(o));
+    assert_eq!(f.changed(h.state()), None);
+    h.state_mut().error = Some("cannot reach the server".into());
+    let said = f.changed(h.state()).unwrap();
+    assert!(said.message.contains("cannot reach") && !said.visuals.is_empty());
+    h.state_mut().ended = true;
+    let ended = f.changed(h.state()).unwrap();
+    assert!(ended.visuals.is_empty() && ended.message.contains("has ended"));
+    h.state_mut().ended = false;
+    h.state_mut().chrome = Chrome::Full;
+    let editing = f.changed(h.state()).unwrap();
+    assert!(editing.title.is_empty() && editing.visuals.is_empty());
+}
+
+/// Values cut short say of how many rows they are the first, unless the result only says that it
+/// has more rows than it counted.
+#[test]
+fn the_outline_counts_no_row_the_result_did_not_count() {
+    let mut h = open_as_reader();
+    let fonts = crate::pages::font_book();
+    let mut cut = |counts: serde_json::Value| {
+        let loaded = h.state_mut().loaded.as_mut().unwrap();
+        let mut snap = (*loaded.snap).clone();
+        let visuals = snap["report"]["pages"][0]["visuals"].as_array_mut().unwrap();
+        let data = &mut visuals.iter_mut().find(|v| v["type"] == "slicer").unwrap()["data"];
+        for (k, n) in counts.as_object().unwrap() {
+            data[k.as_str()] = n.clone();
+        }
+        loaded.snap = std::sync::Arc::new(snap);
+        let cuts = crate::outline::outline(h.state(), &fonts).visuals;
+        let mut cuts = cuts.into_iter().filter_map(|v| v.cut);
+        (cuts.next(), cuts.next())
+    };
+    let (said, other) = cut(json!({"total_rows": 7000, "total_rows_over": null}));
+    assert!(said.unwrap().contains("7000") && other.is_none());
+    let (said, _) = cut(json!({"total_rows": null, "total_rows_over": 7000}));
+    let said = said.unwrap();
+    assert!(said.starts_with("The first ") && !said.contains("700"), "{said}");
 }

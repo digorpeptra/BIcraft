@@ -18,8 +18,9 @@
 //! cannot be evaluated fails every read under View as (never the data unfiltered).
 //!
 //! The same state serves a server's model roles (`docs/auth.md`, "Model roles"): the roles and
-//! user a call runs under ([`Session::security_now`]: the served roles, narrowed by View as) key
-//! it, so callers with other roles or another user never read each other's rows.
+//! user a call runs under, and the text `CUSTOMDATA()` returns for it
+//! ([`Session::security_now`]: the served roles, narrowed by View as) key it, so callers with other
+//! roles, another user or another text never read each other's rows.
 //!
 //! A session keeps one secured state per set of roles and user ([`SecuredStates`]), so readers
 //! with different roles evaluate side by side instead of rebuilding each other's state: at most
@@ -568,6 +569,7 @@ impl PreviewCache {
                 activity: Arc::clone(&main.activity),
                 security: Some(Arc::new(security)),
                 user: Some(user_of(v)),
+                custom_data: v.as_ref().ok().and_then(|v| v.custom_data.clone()),
                 memory: mem,
                 ..State::default()
             };
@@ -665,14 +667,17 @@ fn compute(s: &Session, main: &mut State, v: &Result<ViewAs, String>) -> Securit
         rows_per_visual: 0,
         top_rows: false,
         offset: 0,
+        reduce: false,
         table_rows: RLS_TABLE_ROWS,
         fallback_rows: RLS_TABLE_ROWS,
         budget: general::rls::MAX_TOTAL,
         now: super::filters::clock(s),
         utc_offset: super::filters::utc_offset(s),
     };
-    // the user the filters see (`USERPRINCIPALNAME()`), on the main state for this computation
+    // the user and the text the filters see (`USERPRINCIPALNAME()`, `CUSTOMDATA()`), on the main
+    // state for this computation
     let before = main.user.replace(v.user.clone().unwrap_or_default());
+    let data_before = std::mem::replace(&mut main.custom_data, v.custom_data.clone());
     let out = {
         let mut ctx = Ctx {
             s,
@@ -686,6 +691,7 @@ fn compute(s: &Session, main: &mut State, v: &Result<ViewAs, String>) -> Securit
         general::rls::secured_rows(&mut ctx, &roles)
     };
     main.user = before;
+    main.custom_data = data_before;
     let (hidden_tables, hidden_columns) = match object_security(&roles) {
         Ok(h) => h,
         Err(e) => {

@@ -19,6 +19,7 @@
 //! Without structural changes, [`DataModelEditor::write`] is the metadata-only writer.
 //! See `docs/formats/pbix-package.md`, "Structural saves".
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use bicraft_metadata as md;
@@ -1015,11 +1016,11 @@ struct Encoded {
 }
 
 /// Keys (from data ids or values) of one relationship end.
-struct End {
+struct End<'e> {
     /// Distinct (data id, value) of the column.
     entries: Vec<(u32, CellValue)>,
     /// Value of each row.
-    rows: CodedColumn,
+    rows: Cow<'e, CodedColumn>,
 }
 
 struct Encoder<'e> {
@@ -1034,6 +1035,17 @@ struct Encoder<'e> {
     cache: HashMap<(String, String), Encoded>,
     /// Rows per segment.
     segment_rows: u64,
+}
+
+/// Fewest rows of a table whose columns are encoded several at once.
+const ENCODE_AHEAD_ROWS: usize = 1 << 12;
+
+/// Most bytes the columns encoded at once hold beside the result, about.
+const ENCODE_AHEAD_BYTES: usize = 512 << 20;
+
+/// The key of a column in [`Encoder::cache`].
+fn cache_key(table: &str, c: &Column) -> (String, String) {
+    (table.to_lowercase(), c.name.to_lowercase())
 }
 
 fn logical_type(t: DataType) -> Option<LogicalType> {
@@ -1175,6 +1187,7 @@ impl<'e> Encoder<'e> {
 
     /// `values` as the engine stores them: text canonicalized per [`Self::text_storage`] (one
     /// spelling per equivalent value, the first one seen; imported values lose trailing blanks).
+    /// `None`: `values` are already so.
     fn stored_text(
         &self,
         table: &str,
@@ -1185,6 +1198,9 @@ impl<'e> Encoder<'e> {
             return Ok(None);
         }
         let storage = self.text_storage(table, c);
+        if values.is_canonical(&storage) {
+            return Ok(None);
+        }
         values.map_distinct(|d| storage.canonicalize(d)).map(Some)
     }
 
@@ -1283,10 +1299,50 @@ impl<'e> Encoder<'e> {
         values: &CodedColumn,
         store: &Store<'_>,
     ) -> Result<Encoded, Error> {
-        let key = (table.to_lowercase(), c.name.to_lowercase());
+        let key = cache_key(table, c);
         if let Some(e) = self.cache.get(&key) {
             return Ok(e.clone());
         }
+        let out = self.encoded(table, c, values, store)?;
+        self.cache.insert(key, out.clone());
+        Ok(out)
+    }
+
+    /// Encodes the columns of `t` not encoded yet, several at once on the scan pool, as many as
+    /// [`ENCODE_AHEAD_BYTES`] lets: [`Self::encode`] then finds them. One that fails is left to it.
+    fn encode_ahead(&mut self, t: &Table, v: &TableValues, store: &Store<'_>) {
+        let todo: Vec<(&Column, &CodedColumn)> = t
+            .columns
+            .iter()
+            .filter(|c| !is_row_number(c) && !self.cache.contains_key(&cache_key(&t.name, c)))
+            .filter_map(|c| Some((c, &find(&v.columns, &c.name, |x| &x.name)?.values)))
+            .collect();
+        let rows = todo.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
+        if rows < ENCODE_AHEAD_ROWS {
+            return;
+        }
+        // encoding holds each row's data id, its copy read back and the packed segments
+        let at_once = (ENCODE_AHEAD_BYTES / rows.saturating_mul(16).max(1)).max(1);
+        for some in todo.chunks(at_once) {
+            let this = &*self;
+            let one = |i: usize| {
+                let (c, values) = some.get(i)?;
+                let e = this.encoded(&t.name, c, values, store).ok()?;
+                Some((cache_key(&t.name, c), e))
+            };
+            let done = bicraft_scan::pool::map(some.len(), one).unwrap_or_default();
+            self.cache.extend(done.into_iter().flatten());
+        }
+    }
+
+    /// The column encoded: [`Self::encode`] without the cache.
+    fn encoded(
+        &self,
+        table: &str,
+        c: &Column,
+        values: &CodedColumn,
+        store: &Store<'_>,
+    ) -> Result<Encoded, Error> {
         let object = format!("column '{table}'[{}]", c.name);
         let fail = |e: &dyn std::fmt::Display| structural(format!("{object}: {e}"));
         let logical = logical_type(c.data_type).ok_or_else(|| fail(&"data type cannot be stored"))?;
@@ -1389,14 +1445,12 @@ impl<'e> Encoder<'e> {
             statistics: statistics(s),
             hierarchy,
         };
-        let out = Encoded {
+        Ok(Encoded {
             storage,
             entries,
             ids,
             members,
-        };
-        self.cache.insert(key, out.clone());
-        Ok(out)
+        })
     }
 
     /// Sort key of each data id: the sort-by column's value on the first row carrying it.
@@ -1437,17 +1491,17 @@ impl<'e> Encoder<'e> {
 
     /// The keys of a relationship end, as stored: new values when the column is being written
     /// (text deduplicated and trimmed as the engine stores it), else decoded from the backup.
-    fn end(&mut self, table: &str, column: &str, store: &Store<'_>) -> Result<End, Error> {
+    fn end(&mut self, table: &str, column: &str, store: &Store<'_>) -> Result<End<'e>, Error> {
         if let Some(values) = self.values_of(table, column) {
             let c = self
                 .model_table(table)
                 .and_then(|t| find(&t.columns, column, |x| &x.name))
                 .ok_or_else(|| structural(format!("column '{table}'[{column}] not found")))?;
             let e = self.encode(table, c, values, store)?;
-            let storage = self.text_storage(table, c);
-            let rows = values
-                .map_distinct(|d| storage.canonicalize(d))
-                .map_err(|e| structural(format!("'{table}'[{column}]: {e}")))?;
+            let rows = self
+                .stored_text(table, c, values)
+                .map_err(|e| structural(format!("'{table}'[{column}]: {e}")))?
+                .map_or(Cow::Borrowed(values), Cow::Owned);
             return Ok(End {
                 entries: e.entries,
                 rows,
@@ -1455,9 +1509,7 @@ impl<'e> Encoder<'e> {
         }
         let s = store.column(table, column).map_err(structural)?;
         let fail = |e: bicraft_vertipaq::Error| structural(format!("'{table}'[{column}]: {e}"));
-        let rows =
-            CodedColumn::from_values(ids_to_values(&s.ids, s.dictionary.as_ref(), s.encoding).map_err(fail)?)
-                .map_err(fail)?;
+        let rows = coded_rows(&s.ids, s.dictionary.as_ref(), s.encoding).map_err(fail)?;
         let entries = match (&s.dictionary, s.encoding.kind) {
             (Some(d), EncodingKind::Hash) => {
                 let n = u32::try_from(d.len()).map_err(|_| structural("dictionary too large"))?;
@@ -1470,7 +1522,10 @@ impl<'e> Encoder<'e> {
             }
             _ => distinct_entries(&s.ids, s.dictionary.as_ref(), s.encoding).map_err(fail)?,
         };
-        Ok(End { entries, rows })
+        Ok(End {
+            entries,
+            rows: Cow::Owned(rows),
+        })
     }
 
     /// Options of a table's row-number column.
@@ -1541,6 +1596,7 @@ impl<'e> Encoder<'e> {
                 row_number.segment_count = to_i64(segments);
                 row_number.statistics.rle_runs = to_i64(rle);
             }
+            self.encode_ahead(t, v, store);
             let mut columns = Vec::new();
             for c in t.columns.iter().filter(|c| !is_row_number(c)) {
                 let values = find(&v.columns, &c.name, |x| &x.name)
@@ -1712,27 +1768,34 @@ impl<'e> Encoder<'e> {
         };
         let from = self.end(&r.from_table, &r.from_column, store)?;
         let to = self.end(&r.to_table, &r.to_column, store)?;
-        let unique = |end: &End, t: &str, c: &str, side: &str| {
-            check_unique(&end.rows.to_vec(), &self.keys)
+        let unique = |rows, t: &str, c: &str, side: &str| {
+            unique_rows(rows, &self.keys)
                 .map_err(|e| structural(format!("{object}: the {side} side '{t}'[{c}] {e}")))
         };
-        unique(&to, &r.to_table, &r.to_column, "\"one\"")?;
-        if one_to_one {
-            unique(&from, &r.from_table, &r.from_column, "from (one-to-one)")?;
-        }
-        let index = |a: &End, b: &End, keys: &TextStorage| -> Result<(md::SystemTableData, bool), Error> {
-            let index = build_relationship_index(&a.entries, &b.rows.to_vec(), keys)
+        let to_rows = unique(&to.rows, &r.to_table, &r.to_column, "\"one\"")?;
+        let index = |a: &End<'_>, b: &[CellValue], keys: &TextStorage| {
+            let index = build_relationship_index(&a.entries, b, keys)
                 .map_err(|e| structural(format!("{object}: {e}")))?;
             let table = system_table(&index.table).map_err(|e| structural(format!("{object}: {e}")))?;
             // A blank from value has no match either: Desktop then shows the blank row too.
             let unmatched =
                 index.unmatched > 0 || a.entries.iter().any(|(_, v)| matches!(v, CellValue::Null));
-            Ok((table, unmatched))
+            Ok::<_, Error>((table, unmatched))
         };
-        let (forward, unmatched) = index(&from, &to, &self.keys)?;
+        let from_rows = if one_to_one {
+            Some(unique(
+                &from.rows,
+                &r.from_table,
+                &r.from_column,
+                "from (one-to-one)",
+            )?)
+        } else {
+            None
+        };
+        let (forward, unmatched) = index(&from, to_rows, &self.keys)?;
         let mut out = md::EncodedRelationship::new(r.name.clone(), forward, unmatched);
-        if one_to_one {
-            out.reverse = Some(index(&to, &from, &self.keys)?);
+        if let Some(from_rows) = from_rows {
+            out.reverse = Some(index(&to, from_rows, &self.keys)?);
         }
         Ok(Some(out))
     }
@@ -1752,6 +1815,30 @@ fn distinct_entries(
     let distinct: Vec<u32> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
     let values = ids_to_values(&distinct, dictionary, encoding)?;
     Ok(distinct.into_iter().zip(values).collect())
+}
+
+/// The values of the data ids `ids` (one per row): each id's value is read from the dictionary
+/// once, not once per row.
+fn coded_rows(
+    ids: &[u32],
+    dictionary: Option<&Dictionary>,
+    encoding: ColumnEncoding,
+) -> Result<CodedColumn, bicraft_vertipaq::Error> {
+    let mut index: HashMap<u32, u32> = HashMap::new();
+    let mut distinct: Vec<u32> = Vec::new();
+    let mut codes: Vec<Option<u32>> = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let next = u32::try_from(distinct.len())
+            .map_err(|_| bicraft_vertipaq::Error::LimitExceeded("too many distinct values".into()))?;
+        let code = *index.entry(id).or_insert(next);
+        if code == next {
+            distinct.push(id);
+        }
+        codes.push(Some(code));
+    }
+    let mut rows = CodedColumn::with_capacity(ids.len());
+    rows.extend_dictionary(ids_to_values(&distinct, dictionary, encoding)?, codes)?;
+    Ok(rows)
 }
 
 /// Whether the data ids `ids` (one per row) decode to `values`: one id per distinct value, and
@@ -1824,10 +1911,32 @@ fn key_of(v: &CellValue, keys: &TextStorage) -> Option<KeyOf> {
     })
 }
 
-/// The "one" side of a relationship (stored values): no blank, no duplicate under `keys`.
-fn check_unique(rows: &[CellValue], keys: &TextStorage) -> Result<(), String> {
-    let mut seen = HashSet::with_capacity(rows.len());
-    for (i, v) in rows.iter().enumerate() {
+/// The values of the "one" side of a relationship, one per row, or why it cannot be that side
+/// ([`check_unique`]). Its distinct values answer: as many as the rows, they are the rows, and
+/// texts canonical for `keys` are not compared again. Else some row is blank or repeats a value,
+/// and the rows say which.
+fn unique_rows<'c>(rows: &'c CodedColumn, keys: &TextStorage) -> Result<&'c [CellValue], String> {
+    let distinct = rows.distinct().get(1..).unwrap_or_default();
+    if distinct.len() != rows.len() {
+        check_unique(rows.iter(), keys, false)?;
+        return Err("has duplicate values; the \"one\" side must be unique".into());
+    }
+    check_unique(distinct.iter(), keys, rows.is_canonical(keys))?;
+    Ok(distinct)
+}
+
+/// The "one" side of a relationship (stored values, one per row): no blank, no duplicate under
+/// `keys`. `texts_differ`: the texts are known to be apart under `keys`.
+fn check_unique<'v>(
+    rows: impl Iterator<Item = &'v CellValue>,
+    keys: &TextStorage,
+    texts_differ: bool,
+) -> Result<(), String> {
+    let mut seen = HashSet::with_capacity(if texts_differ { 0 } else { rows.size_hint().0 });
+    for (i, v) in rows.enumerate() {
+        if texts_differ && matches!(v, CellValue::Text(_)) {
+            continue;
+        }
         let Some(k) = key_of(v, keys) else {
             return Err(format!("has a blank value (row {})", i.saturating_add(1)));
         };
@@ -2036,15 +2145,76 @@ mod tests {
     fn one_side_must_be_unique() {
         let c = TextStorage::for_culture("en-US", false);
         let t = |s: &str| CellValue::Text(s.into());
-        assert!(check_unique(&[t("a"), t("b")], &c).is_ok());
-        assert!(check_unique(&[t("a"), t("A")], &c).is_err());
-        assert!(check_unique(&[CellValue::Int(1), CellValue::Null], &c).is_err());
-        assert!(check_unique(&[CellValue::Int(1), CellValue::Real(1.0)], &c).is_err());
+        let unique = |rows: &[CellValue], keys| {
+            unique_rows(&CodedColumn::from_slice(rows).unwrap(), keys).map(<[CellValue]>::len)
+        };
+        assert!(unique(&[t("a"), t("b")], &c).is_ok());
+        assert!(unique(&[t("a"), t("A")], &c).is_err());
+        assert!(unique(&[CellValue::Int(1), CellValue::Null], &c).is_err());
+        assert!(unique(&[CellValue::Int(1), CellValue::Real(1.0)], &c).is_err());
         // en-US keeps non-ASCII case variants apart; fr-FR merges them.
-        assert!(check_unique(&[t("À"), t("à"), t("Ω"), t("ω")], &c).is_ok());
+        assert!(unique(&[t("À"), t("à"), t("Ω"), t("ω")], &c).is_ok());
         let fr = TextStorage::for_culture("fr-FR", false);
-        assert!(check_unique(&[t("À"), t("à")], &fr).is_err());
-        assert!(check_unique(&[t("a"), t("à")], &fr).is_ok());
+        assert!(unique(&[t("À"), t("à")], &fr).is_err());
+        assert!(unique(&[t("a"), t("à")], &fr).is_ok());
+    }
+
+    /// G236: the "one" side answered from the distinct values is the one its rows give, with the
+    /// same row named; canonical texts, whose keys are not compared again, included.
+    #[test]
+    fn the_one_side_answers_from_its_distinct_values() {
+        let t = |s: &str| CellValue::Text(s.into());
+        let pool = [
+            CellValue::Null,
+            CellValue::Int(1),
+            CellValue::Real(1.0),
+            CellValue::Decimal(10_000),
+            CellValue::Int(9_007_199_254_740_992),
+            CellValue::Int(9_007_199_254_740_993),
+            CellValue::Real(0.0),
+            CellValue::Real(-0.0),
+            CellValue::Real(f64::NAN),
+            CellValue::Real(f64::INFINITY),
+            CellValue::Bool(true),
+            t("a"),
+            t("A"),
+            t("à"),
+            t("À"),
+            t("b"),
+            t("c"),
+            t("Ω"),
+            t("ω"),
+            t(""),
+        ];
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut unique, mut refused) = (0, 0);
+        for round in 0..3_000 {
+            let keys = TextStorage::for_culture(["en-US", "fr-FR", "sv-SE"][round % 3], false);
+            let rows: Vec<CellValue> = (0..next(7)).map(|_| pool[next(pool.len())].clone()).collect();
+            let coded = CodedColumn::from_values(rows).unwrap();
+            for coded in [coded.clone(), coded.canonicalize(&keys).unwrap()] {
+                let want = check_unique(coded.iter(), &keys, false);
+                let got = unique_rows(&coded, &keys);
+                assert_eq!(got.clone().map(|_| ()), want, "{coded:?}");
+                match got {
+                    Ok(r) => {
+                        assert_eq!(format!("{r:?}"), format!("{:?}", coded.to_vec()));
+                        unique += 1;
+                    }
+                    Err(_) => refused += 1,
+                }
+            }
+        }
+        assert!(
+            unique > 500 && refused > 500,
+            "{unique} unique, {refused} refused"
+        );
     }
 
     #[test]

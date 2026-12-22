@@ -459,7 +459,7 @@ hid it, and the renderer now follows that.
 
 Its tick strokes (Power BI Desktop 2.160.1151.0, French UI, 2026-12-04; four combos BIcraft
 generated, column `[Total]` and line `[Margin %]` by region, captured with
-`tools/render-oracle/capture.ps1`): short strokes inside the plot mark the secondary axis'
+`oracles/render-oracle/capture.ps1`): short strokes inside the plot mark the secondary axis'
 ticks while the value axis gridlines show, also when `secLabelColor` is the page's white;
 with `valueAxis.gridlineShow` false neither the gridlines nor those strokes are drawn. The
 renderer follows that: the strokes go with the gridlines, not with the labels' colour.
@@ -522,7 +522,7 @@ M11.20).
 
 Power BI Desktop 2.160.1151.0 (Store edition, 2026-12-01) drew the 23 tile shapes of a PBIX
 `bicraft` wrote (`shape.add`, 180 × 140 each, no adjustment, fill or outline written), captured
-with `tools/render-oracle/capture.ps1` and measured on the capture. Without adjustments Desktop's
+with `oracles/render-oracle/capture.ps1` and measured on the capture. Without adjustments Desktop's
 rounded and cut corners are a quarter of the shorter side (`rectangleRounded`, `tabCutCorner`,
 `tabCutTopCorners`, `tabRoundCorner`, `tabRoundTopCorners`: about 35 px), the by-pixel tiles
 about 27 px (`rectangleRoundedByPixel`) and 25 px (`tabCutTopCornersByPixel`), and the arrow's
@@ -1063,7 +1063,7 @@ Power BI Desktop 2.158.1304.0 (Store), 2026-10-15: black-box observations of our
 (`oracle-gen grids`): Desktop opened it, its matrices were expanded through the report view
 (visual header "Expand all down one level", context menu "Expand > Selection") and formatted in
 the format pane, then saved; the saved `visual.json` files were read. The same shapes, written by
-`oracle-gen expand`, were then opened and captured (`tools/render-oracle`).
+`oracle-gen expand`, were then opened and captured (`oracles/render-oracle`).
 
 | Action in Desktop | What it saves |
 |---|---|

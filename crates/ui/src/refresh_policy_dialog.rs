@@ -60,18 +60,111 @@ fn table_snap<'a>(app: &'a App, table: &str) -> Option<&'a Value> {
         .find(|t| s(t, "name") == table)
 }
 
-/// A unit's word for `n` periods.
-pub fn unit_text(unit: &str, n: u64, l: Lang) -> &'static str {
-    let one = n == 1;
-    match (unit, one) {
-        ("year", true) => l.t("year", "année"),
-        ("year", false) => l.t("years", "années"),
-        ("quarter", true) => l.t("quarter", "trimestre"),
-        ("quarter", false) => l.t("quarters", "trimestres"),
-        ("month", true) => l.t("month", "mois"),
-        ("month", false) => l.t("months", "mois"),
-        (_, true) => l.t("day", "jour"),
-        (_, false) => l.t("days", "jours"),
+/// The review sentence of the archive period, `n` times `unit`.
+fn archive_text(unit: &str, n: u64, l: Lang) -> String {
+    match unit {
+        "year" => crate::trn!(
+            l,
+            n,
+            [
+                "Archive data starting {n} year before refresh date",
+                "Archive data starting {n} years before refresh date"
+            ],
+            [
+                "Archiver les données à partir de {n} année avant la date d'actualisation",
+                "Archiver les données à partir de {n} années avant la date d'actualisation"
+            ]
+        ),
+        "quarter" => crate::trn!(
+            l,
+            n,
+            [
+                "Archive data starting {n} quarter before refresh date",
+                "Archive data starting {n} quarters before refresh date"
+            ],
+            [
+                "Archiver les données à partir de {n} trimestre avant la date d'actualisation",
+                "Archiver les données à partir de {n} trimestres avant la date d'actualisation"
+            ]
+        ),
+        "month" => crate::trn!(
+            l,
+            n,
+            [
+                "Archive data starting {n} month before refresh date",
+                "Archive data starting {n} months before refresh date"
+            ],
+            [
+                "Archiver les données à partir de {n} mois avant la date d'actualisation",
+                "Archiver les données à partir de {n} mois avant la date d'actualisation"
+            ]
+        ),
+        _ => crate::trn!(
+            l,
+            n,
+            [
+                "Archive data starting {n} day before refresh date",
+                "Archive data starting {n} days before refresh date"
+            ],
+            [
+                "Archiver les données à partir de {n} jour avant la date d'actualisation",
+                "Archiver les données à partir de {n} jours avant la date d'actualisation"
+            ]
+        ),
+    }
+}
+
+/// The review sentence of the refresh period.
+fn refresh_text(unit: &str, n: u64, l: Lang) -> String {
+    match unit {
+        "year" => crate::trn!(
+            l,
+            n,
+            [
+                "Incrementally refresh data starting {n} year before refresh date",
+                "Incrementally refresh data starting {n} years before refresh date"
+            ],
+            [
+                "Actualiser les données de manière incrémentielle à partir de {n} année avant la date d'actualisation",
+                "Actualiser les données de manière incrémentielle à partir de {n} années avant la date d'actualisation"
+            ]
+        ),
+        "quarter" => crate::trn!(
+            l,
+            n,
+            [
+                "Incrementally refresh data starting {n} quarter before refresh date",
+                "Incrementally refresh data starting {n} quarters before refresh date"
+            ],
+            [
+                "Actualiser les données de manière incrémentielle à partir de {n} trimestre avant la date d'actualisation",
+                "Actualiser les données de manière incrémentielle à partir de {n} trimestres avant la date d'actualisation"
+            ]
+        ),
+        "month" => crate::trn!(
+            l,
+            n,
+            [
+                "Incrementally refresh data starting {n} month before refresh date",
+                "Incrementally refresh data starting {n} months before refresh date"
+            ],
+            [
+                "Actualiser les données de manière incrémentielle à partir de {n} mois avant la date d'actualisation",
+                "Actualiser les données de manière incrémentielle à partir de {n} mois avant la date d'actualisation"
+            ]
+        ),
+        _ => crate::trn!(
+            l,
+            n,
+            [
+                "Incrementally refresh data starting {n} day before refresh date",
+                "Incrementally refresh data starting {n} days before refresh date"
+            ],
+            [
+                "Actualiser les données de manière incrémentielle à partir de {n} jour avant la date d'actualisation",
+                "Actualiser les données de manière incrémentielle à partir de {n} jours avant la date d'actualisation"
+            ]
+        ),
     }
 }
 
@@ -90,23 +183,10 @@ pub fn summary(d: &Dialog, l: Lang) -> Vec<String> {
     let n = |t: &str| t.trim().parse::<u64>().ok().filter(|n| *n >= 1);
     let mut out = Vec::new();
     if let Some(sn) = n(&d.store_n) {
-        out.push(format!(
-            "{} {sn} {} {}",
-            l.t("Archive data starting", "Archiver les données à partir de"),
-            unit_text(d.store_unit, sn, l),
-            l.t("before refresh date", "avant la date d'actualisation"),
-        ));
+        out.push(archive_text(d.store_unit, sn, l));
     }
     if let Some(rn) = n(&d.refresh_n) {
-        out.push(format!(
-            "{} {rn} {} {}",
-            l.t(
-                "Incrementally refresh data starting",
-                "Actualiser les données de manière incrémentielle à partir de"
-            ),
-            unit_text(d.refresh_unit, rn, l),
-            l.t("before refresh date", "avant la date d'actualisation"),
-        ));
+        out.push(refresh_text(d.refresh_unit, rn, l));
     }
     if d.realtime {
         out.push(
@@ -376,38 +456,53 @@ fn body(
         });
     }
     let on = d.on && can;
-    for (key, text, n, unit) in [
+    for (key, ([text, between], after), n, unit) in [
         (
             "store",
-            l.t("Archive data starting", "Archiver les données à partir de"),
+            crate::i18n::around!(
+                l,
+                "Archive data starting {n} {unit} before refresh date",
+                "Archiver les données à partir de {n} {unit} avant la date d'actualisation",
+                n,
+                unit
+            ),
             &mut d.store_n,
             &mut d.store_unit,
         ),
         (
             "refresh",
-            l.t(
-                "Incrementally refresh data starting",
-                "Actualiser les données de manière incrémentielle à partir de",
+            crate::i18n::around!(
+                l,
+                "Incrementally refresh data starting {n} {unit} before refresh date",
+                "Actualiser les données de manière incrémentielle à partir de {n} {unit} avant la date d'actualisation",
+                n,
+                unit
             ),
             &mut d.refresh_n,
             &mut d.refresh_unit,
         ),
     ] {
         ui.horizontal(|ui| {
-            ui.add_enabled(on, egui::Label::new(text));
-            number(ui, n, &format!("{text} ({})", l.t("number", "nombre")), on);
+            let words = |ui: &mut Ui, text: &str| {
+                ui.add_enabled_ui(on, |ui| widgets::words(ui, text));
+            };
+            words(ui, text);
+            number(
+                ui,
+                n,
+                &crate::tr!(l, "{text} (number)", "{text} (nombre)", text),
+                on,
+            );
+            words(ui, between);
             units(
                 ui,
                 key,
-                &format!("{text} ({})", l.t("unit", "unité")),
+                &crate::tr!(l, "{text} (unit)", "{text} (unité)", text),
                 unit,
                 on,
                 l,
             );
-            ui.add_enabled(
-                on,
-                egui::Label::new(l.t("before refresh date", "avant la date d'actualisation")),
-            );
+            words(ui, after);
         });
     }
     heading(

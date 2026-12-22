@@ -81,7 +81,12 @@ pub fn answer(app: &mut App, r: Result<Value, String>) {
     };
     if v.get("applied") == Some(&Value::Bool(true)) {
         let n = v.get("added").and_then(Value::as_array).map_or(0, Vec::len);
-        app.status = format!("{n} {}", l.t("relationships added", "relations ajoutées"));
+        app.status = crate::trn!(
+            l,
+            n,
+            ["{n} relationship added", "{n} relationships added"],
+            ["{n} relation ajoutée", "{n} relations ajoutées"]
+        );
         app.cmd.autodetect = None;
         return;
     }
@@ -237,7 +242,7 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, close: &mut bool) -> Option<Call> 
         let c = call(d);
         let n = d.found.iter().flatten().filter(|f| f.on).count();
         let why = l.t("Tick a relationship first", "Cochez d'abord une relation");
-        let label = format!("{} ({n})", l.t("Add", "Ajouter"));
+        let label = crate::tr!(l, "Add ({n})", "Ajouter ({n})", n);
         if widgets::primary(ui, &label, c.is_some(), why).clicked() && c.is_some() {
             d.error = None;
             go = c;

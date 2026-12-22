@@ -381,7 +381,7 @@ fn body(app: &mut App, ui: &mut Ui, e: &mut Editor, l: Lang, close: &mut bool) {
                         let hidden = f.get("hidden") == Some(&Value::Bool(true));
                         ui.horizontal(|ui| {
                             let mut shown = !hidden;
-                            let tip = format!("{} {name}", l.t("Show on the visual:", "Afficher sur le visuel :"));
+                            let tip = crate::tr!(l, "Show on the visual: {name}", "Afficher sur le visuel : {name}", name);
                             let r = ui.checkbox(&mut shown, "").on_hover_text(&tip);
                             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, shown, &tip));
                             if r.clicked() {
@@ -413,7 +413,7 @@ fn body(app: &mut App, ui: &mut Ui, e: &mut Editor, l: Lang, close: &mut bool) {
                                     e.live = settled(e);
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let label = format!("{} {name}", l.t("Delete", "Supprimer"));
+                                    let label = crate::tr!(l, "Delete {name}", "Supprimer {name}", name);
                                     let b = ui.small_button("🗑").on_hover_text(&label);
                                     b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
                                     if b.clicked() {
@@ -430,7 +430,7 @@ fn body(app: &mut App, ui: &mut Ui, e: &mut Editor, l: Lang, close: &mut bool) {
                                 });
                             } else {
                                 // clicked (or Enter): inserted at the formula's cursor
-                                let tip = format!("{} {name}", l.t("Insert into the formula:", "Insérer dans la formule :"));
+                                let tip = crate::tr!(l, "Insert into the formula: {name}", "Insérer dans la formule : {name}", name);
                                 let r = ui
                                     .add(egui::Label::new(text).sense(egui::Sense::click_and_drag()))
                                     .on_hover_text(format!("{tip}. {drag_tip}"));
@@ -465,11 +465,7 @@ fn body(app: &mut App, ui: &mut Ui, e: &mut Editor, l: Lang, close: &mut bool) {
             // the live preview: its error under the bar (nothing applied), announced politely
             let note = match &e.live.result {
                 Some(Err(why)) => Some((
-                    format!(
-                        "✕ {}: {}",
-                        l.t("Not applied", "Non appliqué"),
-                        clip(why, 400)
-                    ),
+                    crate::tr!(l, "✕ Not applied: {why}", "✕ Non appliqué : {why}", why = clip(why, 400)),
                     t.err_text,
                 )),
                 Some(Ok(_)) => Some((
@@ -608,7 +604,7 @@ fn formula_bar(ui: &mut Ui, e: &mut Editor, fs: &[Value], l: Lang, t: &Tokens, a
             e.live = settled(e);
         }
         let state = match &e.editing {
-            Some(n) => format!("{} [{n}]", l.t("Editing", "Modification de")),
+            Some(n) => crate::tr!(l, "Editing [{n}]", "Modification de [{n}]", n),
             None => l.t("New calculation", "Nouveau calcul").to_string(),
         };
         ui.label(RichText::new(state).color(t.text_dim));
@@ -627,11 +623,7 @@ fn cell_text(v: &Value, l: Lang) -> String {
                 let t = format!("{x:.4}");
                 t.trim_end_matches('0').trim_end_matches('.').to_string()
             };
-            if l == Lang::Fr {
-                text.replace('.', ",")
-            } else {
-                text
-            }
+            text.replace('.', l.separators().1.encode_utf8(&mut [0; 4]))
         }
         Value::String(t) => clip(t, 40),
         Value::Bool(b) => if *b {
@@ -674,11 +666,12 @@ fn matrix(ui: &mut Ui, v: Option<&Value>, l: Lang, t: &Tokens) {
     for c in &cols {
         if let Some(r) = c.get("reason").and_then(Value::as_str) {
             ui.label(
-                RichText::new(format!(
-                    "⚠ [{}] {}: {}",
-                    s(c, "name"),
-                    l.t("has no value", "n'a pas de valeur"),
-                    clip(r, 200)
+                RichText::new(crate::tr!(
+                    l,
+                    "⚠ [{name}] has no value: {r}",
+                    "⚠ [{name}] n'a pas de valeur : {r}",
+                    name = s(c, "name"),
+                    r = clip(r, 200)
                 ))
                 .color(t.warn),
             );
@@ -697,7 +690,7 @@ fn matrix(ui: &mut Ui, v: Option<&Value>, l: Lang, t: &Tokens) {
                         let hidden = c.get("hidden") == Some(&Value::Bool(true));
                         let mut text = clip(s(c, "name"), 30);
                         if hidden {
-                            text = format!("{text} ({})", l.t("hidden", "masqué"));
+                            text = crate::tr!(l, "{text} (hidden)", "{text} (masqué)", text);
                         }
                         let mut rt = RichText::new(text).font(theme::bold(12.0));
                         if hidden {
@@ -729,10 +722,11 @@ fn matrix(ui: &mut Ui, v: Option<&Value>, l: Lang, t: &Tokens) {
         });
     if rows.len() > MAX_ROWS {
         ui.label(
-            RichText::new(format!(
-                "{} {}",
+            RichText::new(crate::trn!(
+                l,
                 rows.len().saturating_sub(MAX_ROWS),
-                l.t("more rows", "lignes de plus")
+                ["{n} more row", "{n} more rows"],
+                ["{n} ligne de plus", "{n} lignes de plus"]
             ))
             .color(t.text_dim),
         );

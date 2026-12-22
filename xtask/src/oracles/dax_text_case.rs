@@ -347,7 +347,7 @@ fn pairs_of(entry: &Value) -> Result<Vec<(u64, u64)>, String> {
 /// the words in groups (ascending under `<`, equal under `=` within a group), `ORDER BY` both
 /// ways, the tie sets and the rows of the small queries.
 fn collect(dir: &Path, out: &Path) -> Result<(), String> {
-    let source = "Power BI Desktop 2.161.732.0 (Store), 2026-12-17: DAX queries we wrote (cargo xtask oracle-gen daxcase, queries.json) run on the engine of a model we generated (table Words: Word, N; the words below, stored), through the public ADOMD.NET client (xtask/interaction-oracle/replay.ps1). Values are our own record of the answers.";
+    let source = "Power BI Desktop 2.161.732.0 (Store), 2026-12-17: DAX queries we wrote (cargo xtask oracle-gen daxcase, queries.json) run on the engine of a model we generated (table Words: Word, N; the words below, stored), through the public ADOMD.NET client (oracles/interaction-oracle/replay.ps1). Values are our own record of the answers.";
     let doc = collect_record(
         dir,
         source,

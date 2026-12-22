@@ -22,6 +22,7 @@ use crate::actions::Call;
 use crate::app::Then;
 use crate::i18n::Lang;
 use crate::icons::{self, Icon};
+use crate::language;
 use crate::prefs::{AUTOSAVE_EVERY_SECS, AUTOSAVE_IDLE_SECS, AUTOSAVE_MAX_SECS, AUTOSAVE_MIN_SECS, Autosave};
 use crate::theme::{self, Tokens};
 use crate::widgets;
@@ -184,10 +185,15 @@ impl Page {
     /// What a screen reader says when the page shows ("Report settings, current file page"),
     /// worded apart from the list row that has the page's name.
     fn announced(self, l: Lang) -> String {
-        match (l, self.scope()) {
-            (Lang::En, s) => format!("{}, {} page", self.label(l), s.name(l)),
-            (Lang::Fr, Scope::Global) => format!("{}, page globale", self.label(l)),
-            (Lang::Fr, Scope::File) => format!("{}, page du fichier actuel", self.label(l)),
+        let page = self.label(l);
+        match self.scope() {
+            Scope::Global => crate::tr!(l, "{page}, global page", "{page}, page globale", page),
+            Scope::File => crate::tr!(
+                l,
+                "{page}, current file page",
+                "{page}, page du fichier actuel",
+                page
+            ),
         }
     }
 }
@@ -253,6 +259,8 @@ pub enum Control {
     Culture { target: Target, empty: Option<EnFr> },
     /// The most tables loaded at once, when Parallel loading is Custom.
     ParallelCount,
+    /// The interface's language (a window preference).
+    Language,
     /// Save automatically (a window preference).
     Autosave,
     /// What the auto-recovery journal holds for this file.
@@ -321,6 +329,7 @@ const OTHER_LOAD: EnFr = ("Other data load options", "Autres options de chargeme
 const RELATIONSHIPS: EnFr = ("Relationships", "Relations");
 const TIME_INTEL: EnFr = ("Time intelligence", "Intelligence temporelle");
 const PARALLEL: EnFr = ("Parallel loading of tables", "Chargement parallèle des tables");
+const LANGUAGE: EnFr = ("Application language", "Langue de l'application");
 const NOT_HERE: EnFr = (
     "Options BIcraft does not apply",
     "Options que BIcraft n'applique pas",
@@ -490,14 +499,15 @@ pub const ITEMS: &[Item] = &[
             "BIcraft suit le choix de chaque fichier (Fichier actuel › Confidentialité) ; le niveau donné à une source dans Paramètres de source de données vaut pour tous les fichiers.",
         ),
     ),
-    note(
+    it(
         P::GlobalRegional,
-        NOT_HERE,
-        ("Application language", "Langue de l'application"),
-        (
-            "BIcraft speaks the system's language, or the one its --lang option names when it starts.",
-            "BIcraft parle la langue du système, ou celle que nomme son option --lang au démarrage.",
-        ),
+        LANGUAGE,
+        LANGUAGE,
+        Some((
+            "The menus, panes and dialogs, and the text Power BI generates in visuals. Saved in BIcraft's settings; the --lang option names another one for a single window.",
+            "Les menus, les volets et les boîtes de dialogue, et le texte que Power BI génère dans les visuels. Enregistré dans les paramètres de BIcraft ; l'option --lang en nomme une autre pour une seule fenêtre.",
+        )),
+        Control::Language,
     ),
     note(
         P::GlobalRegional,
@@ -1185,6 +1195,8 @@ pub struct Dialog {
     pub pending: BTreeMap<Target, Value>,
     /// Save automatically, when changed.
     pub autosave: Option<Autosave>,
+    /// The interface's language, when changed: its tag, empty for the system's.
+    pub language: Option<String>,
     /// The search box's words.
     pub query: String,
     /// The setting to scroll to and focus at the next frame (an index of [`ITEMS`]).
@@ -1204,7 +1216,7 @@ pub struct Dialog {
 impl Dialog {
     /// How many changes OK applies.
     pub fn changes(&self) -> usize {
-        self.pending.len() + usize::from(self.autosave.is_some())
+        self.pending.len() + usize::from(self.autosave.is_some()) + usize::from(self.language.is_some())
     }
 }
 
@@ -1333,6 +1345,9 @@ fn apply(app: &mut App, d: &Dialog) {
     if prefs {
         app.save_prefs();
     }
+    if let Some(tag) = &d.language {
+        app.set_language(tag);
+    }
     for c in calls(d) {
         app.run(c, Then::Nothing);
     }
@@ -1416,13 +1431,20 @@ pub fn search(l: Lang, query: &str) -> Vec<usize> {
 
 /// "3 settings match", or the empty state with the words.
 fn count_text(l: Lang, n: usize, query: &str) -> String {
-    match (l, n) {
-        (Lang::En, 0) => format!("No setting matches “{}”", query.trim()),
-        (Lang::En, 1) => "1 setting matches".into(),
-        (Lang::En, n) => format!("{n} settings match"),
-        (Lang::Fr, 0) => format!("Aucun paramètre ne correspond à « {} »", query.trim()),
-        (Lang::Fr, 1) => "1 paramètre correspond".into(),
-        (Lang::Fr, n) => format!("{n} paramètres correspondent"),
+    if n == 0 {
+        crate::tr!(
+            l,
+            "No setting matches “{query}”",
+            "Aucun paramètre ne correspond à « {query} »",
+            query = query.trim()
+        )
+    } else {
+        crate::trn!(
+            l,
+            n,
+            ["{n} setting matches", "{n} settings match"],
+            ["{n} paramètre correspond", "{n} paramètres correspondent"]
+        )
     }
 }
 
@@ -1526,12 +1548,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.set_height(FOOT_H - 14.0);
                 let n = d.changes();
                 if n > 0 {
-                    let words = match (l, n) {
-                        (Lang::En, 1) => "1 change, applied by OK".to_string(),
-                        (Lang::En, n) => format!("{n} changes, applied by OK"),
-                        (Lang::Fr, 1) => "1 modification, appliquée par OK".to_string(),
-                        (Lang::Fr, n) => format!("{n} modifications, appliquées par OK"),
-                    };
+                    let words = crate::trn!(
+                        l,
+                        n,
+                        ["{n} change, applied by OK", "{n} changes, applied by OK"],
+                        [
+                            "{n} modification, appliquée par OK",
+                            "{n} modifications, appliquées par OK"
+                        ]
+                    );
                     ui.label(RichText::new(words).font(theme::font(SMALL_PT)).color(t.text_dim));
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -1752,7 +1777,11 @@ fn page(
                 return;
             }
             for e in &why {
-                dim(ui, t, &format!("{} {e}", l.t("Unavailable:", "Indisponible :")));
+                dim(
+                    ui,
+                    t,
+                    &crate::tr!(l, "Unavailable: {error}", "Indisponible : {error}", error = e),
+                );
             }
             let mut section: Option<EnFr> = None;
             for (i, item) in items {
@@ -1931,6 +1960,18 @@ fn item_ui(
             }
             Some(r)
         }
+        Control::Language => {
+            let kept = app.prefs.language.as_str();
+            let chosen = d.language.as_deref().unwrap_or(kept);
+            let system = Lang::from_tag(&app.system_tag);
+            let name = ui.label(RichText::new(label).color(t.text));
+            let (r, picked) = language::picker(ui, "bicraft-options-language", &name, l, chosen, system);
+            language::notice(ui, Lang::find(chosen).unwrap_or(system));
+            if let Some(tag) = picked {
+                d.language = (tag != kept).then_some(tag);
+            }
+            Some(r)
+        }
         Control::Autosave => Some(autosave(app, ui, d, l, t, label)),
         Control::RecoveryStatus => {
             let r = ui.label(RichText::new(label).color(t.text));
@@ -1974,9 +2015,10 @@ fn item_ui(
 fn not_applied(ui: &mut Ui, item: &Item, l: Lang, t: &Tokens) -> Response {
     let label = l.t(item.label.0, item.label.1);
     let why = item.help.map(|(en, fr)| l.t(en, fr)).unwrap_or_default();
-    let said = format!(
-        "{} {}",
-        l.t("Not applied by BIcraft:", "Non appliqué par BIcraft :"),
+    let said = crate::tr!(
+        l,
+        "Not applied by BIcraft: {why}",
+        "Non appliqué par BIcraft : {why}",
         why
     );
     let inner = ui.horizontal_top(|ui| {
@@ -2019,6 +2061,7 @@ fn painted(ui: &mut Ui, text: &str, font: egui::FontId, color: egui::Color32) {
 fn autosave(app: &App, ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, label: &str) -> Response {
     let mut mode = d.autosave.unwrap_or(app.prefs.autosave);
     let (mut every, mut idle) = (AUTOSAVE_EVERY_SECS / 60, AUTOSAVE_IDLE_SECS);
+    let [(every_word, min), (after_word, idle_words)] = crate::recovery::autosave_words(l);
     match mode {
         Autosave::Every(s) => every = (s / 60).max(1),
         Autosave::Idle(s) => idle = s,
@@ -2031,31 +2074,25 @@ fn autosave(app: &App, ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, label: 
             if off.clicked() {
                 mode = Autosave::Off;
             }
-            if ui
-                .radio(matches!(mode, Autosave::Every(_)), l.t("Every", "Toutes les"))
-                .clicked()
-            {
+            if ui.radio(matches!(mode, Autosave::Every(_)), every_word).clicked() {
                 mode = Autosave::Every(every.saturating_mul(60));
             }
             let max_min = AUTOSAVE_MAX_SECS / 60;
             if ui
-                .add(egui::DragValue::new(&mut every).range(1..=max_min).suffix(" min"))
+                .add(egui::DragValue::new(&mut every).range(1..=max_min).suffix(min))
                 .changed()
                 && matches!(mode, Autosave::Every(_))
             {
                 mode = Autosave::Every(every.saturating_mul(60));
             }
-            if ui
-                .radio(matches!(mode, Autosave::Idle(_)), l.t("After", "Après"))
-                .clicked()
-            {
+            if ui.radio(matches!(mode, Autosave::Idle(_)), after_word).clicked() {
                 mode = Autosave::Idle(idle);
             }
             if ui
                 .add(
                     egui::DragValue::new(&mut idle)
                         .range(AUTOSAVE_MIN_SECS..=AUTOSAVE_MAX_SECS)
-                        .suffix(l.t(" s without an edit", " s sans modification")),
+                        .suffix(idle_words),
                 )
                 .changed()
                 && matches!(mode, Autosave::Idle(_))

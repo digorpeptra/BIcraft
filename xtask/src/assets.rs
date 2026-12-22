@@ -20,6 +20,10 @@
 //! `docs/images/`.
 //!
 //! It fails listing the files without a row, and the rows naming a checked file that is gone.
+//!
+//! It also fails on a tracked script or page source (`SCRIPT_EXTS`) outside `SCRIPT_PLACES`: the
+//! tooling is Rust, and the maintainers' scripts go under `oracles/`, which `.gitattributes`
+//! leaves out of the public tree.
 
 use std::path::Path;
 
@@ -37,26 +41,81 @@ const FONT_EXTS: &[&str] = &["ttf", "otf", "ttc", "woff", "woff2"];
 /// Single files that bundle drawn assets (the UI's icons, drawn in code).
 const FILES: &[&str] = &["crates/ui/src/icons.rs", "crates/visuals/src/icons.rs"];
 
+/// Extensions of scripts, C and C# sources, and page sources.
+const SCRIPT_EXTS: &[&str] = &[
+    "ps1", "mjs", "js", "py", "sh", "c", "h", "cs", "ts", "html", "css",
+];
+/// Where such files belong: a folder (ending with `/`) or one file, and the extensions it holds
+/// (none listed: all of them).
+const SCRIPT_PLACES: &[(&str, &[&str])] = &[
+    ("oracles/", &[]),
+    ("packaging/", &["ps1", "sh"]),
+    ("crates/engine/src/bvis/", &["ts", "css"]),
+    ("crates/engine/src/chart_pack/", &["ts", "css"]),
+    ("crates/engine/src/spec_visual/", &["ts", "css"]),
+    ("crates/engine/src/visual_runtime/", &["ts", "css"]),
+    ("crates/view/src/page.html", &[]),
+    ("crates/view/src/webui/", &["html", "js", "css"]),
+    ("crates/scripts/src/wrapper.py", &[]),
+];
+
 pub fn cmd() -> Result<(), String> {
     let root = crate::root();
     let attribution = std::fs::read_to_string(root.join("ATTRIBUTION.md"))
         .map_err(|e| format!("assets: cannot read ATTRIBUTION.md: {e}"))?;
     let files = checked_files(&root)?;
     let problems = check(&attribution, &files);
-    if problems.is_empty() {
+    let stray = stray_scripts(&crate::conflicts::tracked(&root)?);
+    if problems.is_empty() && stray.is_empty() {
         println!(
-            "assets: {} files under assets/ and docs/images/, the vendored icons, the map data, the bundled fonts and the UI's icons, each with an ATTRIBUTION.md row",
+            "assets: no stray script; {} files under assets/ and docs/images/, the vendored icons, the map data, the bundled fonts and the UI's icons, each with an ATTRIBUTION.md row",
             files.len()
         );
         return Ok(());
     }
-    for p in &problems {
+    for p in problems.iter().chain(&stray) {
         eprintln!("  - {p}");
     }
-    Err(format!(
-        "assets: {} problem(s) with ATTRIBUTION.md (add a row naming each file: author, source, licence, use)",
-        problems.len()
-    ))
+    let mut said = Vec::new();
+    if !problems.is_empty() {
+        said.push(format!(
+            "{} problem(s) with ATTRIBUTION.md (add a row naming each file: author, source, licence, use)",
+            problems.len()
+        ));
+    }
+    if !stray.is_empty() {
+        said.push(format!(
+            "{} script(s) outside the places that hold them",
+            stray.len()
+        ));
+    }
+    Err(format!("assets: {}", said.join("; ")))
+}
+
+/// The tracked scripts and page sources outside `SCRIPT_PLACES`, each with where it should go.
+fn stray_scripts(tracked: &[String]) -> Vec<String> {
+    tracked
+        .iter()
+        .filter_map(|f| {
+            let ext = Path::new(f).extension()?.to_str()?.to_ascii_lowercase();
+            let placed = SCRIPT_PLACES.iter().any(|(place, exts)| {
+                let here = if place.ends_with('/') {
+                    f.starts_with(place)
+                } else {
+                    f == place
+                };
+                here && (exts.is_empty() || exts.contains(&ext.as_str()))
+            });
+            (SCRIPT_EXTS.contains(&ext.as_str()) && !placed).then(|| {
+                format!(
+                    "{f}: a script or page source does not go here: write tooling in Rust (`xtask/`), \
+                     move a maintainers' development script under `oracles/` (left out of the public \
+                     repository), or, for a file the product ships, add its place to `SCRIPT_PLACES` \
+                     (xtask/src/assets.rs)"
+                )
+            })
+        })
+        .collect()
 }
 
 /// The repository-relative paths (with `/`) of the files to check, sorted.
@@ -370,6 +429,42 @@ Prose mentioning `assets/prose.svg` is not a row.
             p,
             vec!["docs/images/stray.png: no row in ATTRIBUTION.md".to_string()]
         );
+    }
+
+    #[test]
+    fn a_script_outside_its_places_is_listed_with_where_it_goes() {
+        let stray = [
+            "marketing.py",
+            "tools/new-oracle/run.PS1",
+            "crates/xpress9/oracle/driver.c",
+            "crates/view/src/other.html", // only page.html itself
+            "packaging/linux/build.py",   // the installers are ps1 and sh
+        ];
+        let p = stray_scripts(&files(&stray));
+        assert_eq!(p.len(), stray.len(), "{p:?}");
+        for (f, said) in stray.iter().zip(&p) {
+            assert!(said.starts_with(&format!("{f}: ")), "{said}");
+            assert!(said.contains("`oracles/`"), "{said}");
+        }
+        let placed = files(&[
+            "oracles/render-oracle/capture.mjs",
+            "packaging/linux/install.sh",
+            "crates/engine/src/bvis/common.ts",
+            "crates/view/src/page.html",
+            "crates/view/src/webui/boot.js",
+            "crates/scripts/src/wrapper.py",
+            "xtask/src/main.rs",
+            "docs/ci.md",
+        ]);
+        assert_eq!(stray_scripts(&placed), Vec::<String>::new());
+    }
+
+    /// The repository's own scripts are all in their places.
+    #[test]
+    fn the_repository_has_no_stray_script() {
+        let tracked = crate::conflicts::tracked(&crate::root()).unwrap();
+        assert!(!tracked.is_empty());
+        assert_eq!(stray_scripts(&tracked), Vec::<String>::new());
     }
 
     /// The repository itself passes (what `cargo xtask ci` checks).

@@ -1,15 +1,15 @@
 //! The sign-in of SAP HANA's protocol (SAP HANA SQL Command Network Protocol Reference,
 //! "Authentication"): the client challenge, the server's data (salt, server challenge and, for
 //! `SCRAMPBKDF2SHA256`, an iteration count), the client proof, and the check of the server's
-//! proof in the connect reply (`SCRAMPBKDF2SHA256`), computed with `ring`'s SHA-256, HMAC and
+//! proof in the connect reply (`SCRAMPBKDF2SHA256`), computed with `aws-lc-rs`'s SHA-256, HMAC and
 //! PBKDF2. See docs/formats/hana.md, *Connection*.
 //!
 //! Role: authenticate connector
 
 use std::num::NonZeroU32;
 
-use ring::rand::SecureRandom;
-use ring::{digest, hmac, pbkdf2};
+use aws_lc_rs::rand::SecureRandom;
+use aws_lc_rs::{digest, hmac, pbkdf2};
 
 use crate::cesu;
 use crate::proto;
@@ -25,7 +25,7 @@ pub const MAX_ITERATIONS: u32 = 10_000_000;
 /// A random client challenge.
 pub fn client_challenge() -> Result<[u8; CHALLENGE_LEN], String> {
     let mut c = [0u8; CHALLENGE_LEN];
-    ring::rand::SystemRandom::new()
+    aws_lc_rs::rand::SystemRandom::new()
         .fill(&mut c)
         .map_err(|_| "no random numbers for the sign-in".to_string())?;
     Ok(c)

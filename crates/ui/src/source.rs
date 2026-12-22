@@ -92,6 +92,21 @@ pub enum Origin {
 }
 
 impl Origin {
+    /// Puts a session of the window's own (not a server's) in UI language `tag`; false for a
+    /// server's.
+    pub fn set_lang(&mut self, tag: &str) -> bool {
+        match self {
+            Origin::Local { lang, .. }
+            | Origin::New { lang, .. }
+            | Origin::Recovered { lang, .. }
+            | Origin::Template { lang, .. } => {
+                *lang = tag.to_string();
+                true
+            }
+            Origin::Remote(_) | Origin::Workspace { .. } => false,
+        }
+    }
+
     /// The name shown in the title bar.
     pub fn label(&self) -> String {
         match self {
@@ -145,11 +160,29 @@ pub enum Request {
     /// List the files of the source's server workspace (`GET /w/<id>/files/`): [`Update::Files`].
     /// Local files have no workspace (the shell's Open dialog browses the disk).
     ListFiles,
+    /// An owner's request about the embed tokens of the server workspace (docs/embedding.md,
+    /// "The owner's screen"), sent with this view's token; the answer is [`Update::Ran`] with the
+    /// same `tag` (the server's JSON). A local file has no embed tokens.
+    EmbedTokens {
+        tag: u64,
+        call: EmbedCall,
+    },
     /// Read the source again.
     Reload,
     /// The remote change feed saw a change (internal).
     Changed,
     Stop,
+}
+
+/// What an owner asks about embed tokens ([`Request::EmbedTokens`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum EmbedCall {
+    /// The tokens this server process issued.
+    List,
+    /// A new token; the body of `POST …/view/embed-token`.
+    Issue(Value),
+    /// Revoke the token with this id.
+    Revoke(String),
 }
 
 /// From the worker to the window.
@@ -179,6 +212,10 @@ pub enum Update {
     Limits {
         views_per_user: usize,
     },
+    /// The caller's access to the report has ended (its embed token or its sign-in is refused):
+    /// the window stops showing the report and says so ([`crate::reading::ended_view`]) until the
+    /// source connects again ([`Update::Connected`]).
+    Ended,
     /// The source could not start (the server refused the view: a cap, its memory, a busy
     /// workspace): the tab closes and the tab strip says why.
     Refused(String),
@@ -203,6 +240,64 @@ impl std::fmt::Debug for Loaded {
 /// Wakes the window up (egui's `request_repaint`).
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
+/// The commands one may stop while they run: each gets its own cancel flag when sent.
+const STOPPABLE: &[&str] = &["query.preview"];
+/// Flags kept at most (a source that never runs its commands, the oldest dropped).
+const MAX_CALL_FLAGS: usize = 64;
+
+/// The cancel flags of the [`STOPPABLE`] commands sent, by tag (G221): the window raises one to
+/// stop that command only ([`Worker::cancel_call`]), a preview a newer one replaces; a worker that
+/// runs the engine on its thread hands it to the session for that command
+/// (`Session::execute_with_cancel`), one that asks a server closes that command's connection, which
+/// stops it there (docs/web-deployment.md); both forget it after ([`CallFlags::done`]).
+#[derive(Clone, Default)]
+pub struct CallFlags(Arc<std::sync::Mutex<Vec<CallFlag>>>);
+
+/// A sent command's tag and its cancel flag.
+type CallFlag = (u64, Arc<AtomicBool>);
+
+impl CallFlags {
+    fn with<R>(&self, f: impl FnOnce(&mut Vec<CallFlag>) -> R) -> R {
+        let mut g = match self.0.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        f(&mut g)
+    }
+
+    fn open(&self, tag: u64) {
+        self.with(|v| {
+            if v.len() >= MAX_CALL_FLAGS {
+                v.remove(0);
+            }
+            v.push((tag, Arc::new(AtomicBool::new(false))));
+        });
+    }
+
+    fn raise(&self, tag: u64) {
+        self.with(|v| {
+            if let Some((_, f)) = v.iter().find(|(t, _)| *t == tag) {
+                f.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+
+    /// Command `tag`'s own cancel flag, when it has one.
+    pub fn flag(&self, tag: u64) -> Option<Arc<AtomicBool>> {
+        self.with(|v| v.iter().find(|(t, _)| *t == tag).map(|(_, f)| Arc::clone(f)))
+    }
+
+    /// The commands that may still be stopped.
+    fn tags(&self) -> Vec<u64> {
+        self.with(|v| v.iter().map(|(t, _)| *t).collect())
+    }
+
+    /// Command `tag` has answered: its flag is forgotten.
+    pub fn done(&self, tag: u64) {
+        self.with(|v| v.retain(|(t, _)| *t != tag));
+    }
+}
+
 /// The worker's side of the channels.
 pub struct Link {
     pub requests: Receiver<Request>,
@@ -212,6 +307,8 @@ pub struct Link {
     /// engine on its thread hands it to the session (`Session::set_cancel`) so the running query
     /// stops before the command's turn comes, and lowers it after each command.
     pub cancel: Arc<AtomicBool>,
+    /// The cancel flags of the commands that may be stopped one by one ([`CallFlags`]).
+    pub calls: CallFlags,
     updates: Sender<Update>,
     notify: Notify,
 }
@@ -229,6 +326,10 @@ impl Link {
 /// receiver it does not need).
 pub trait Driver {
     fn request(&self, r: Request);
+
+    /// The window raised the cancel flag of command `tag` ([`Worker::cancel_call`]): a source that
+    /// can stop it does, and answers that it was cancelled.
+    fn cancel(&self, _tag: u64) {}
 }
 
 /// A started source.
@@ -270,6 +371,7 @@ pub fn spawn(link: Link, run: impl FnOnce(&Link) + Send + 'static) -> Running {
 pub struct Worker {
     tx: Sender<Request>,
     cancel: Arc<AtomicBool>,
+    calls: CallFlags,
     rx: Receiver<Update>,
     running: Running,
 }
@@ -280,10 +382,12 @@ impl Worker {
         let (tx, requests) = channel();
         let (updates, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let calls = CallFlags::default();
         let link = Link {
             requests,
             requests_tx: tx.clone(),
             cancel: Arc::clone(&cancel),
+            calls: calls.clone(),
             updates,
             notify,
         };
@@ -291,22 +395,35 @@ impl Worker {
         Worker {
             tx,
             cancel,
+            calls,
             rx,
             running,
         }
     }
 
     pub fn send(&self, r: Request) {
-        if let Request::Command { id, .. } = &r
-            && id == CANCEL
-        {
-            self.cancel.store(true, Ordering::SeqCst);
+        if let Request::Command { id, tag, .. } = &r {
+            if id == CANCEL {
+                self.cancel.store(true, Ordering::SeqCst);
+            }
+            if STOPPABLE.contains(&id.as_str()) {
+                self.calls.open(*tag);
+            }
         }
         match &self.running {
             Running::Driven(d) => d.request(r),
             _ => {
                 let _ = self.tx.send(r);
             }
+        }
+    }
+
+    /// Stops command `tag` (one of [`STOPPABLE`]) if it is still waiting or running: it answers
+    /// that it was cancelled. A source that cannot stop it runs it to its end.
+    pub fn cancel_call(&self, tag: u64) {
+        self.calls.raise(tag);
+        if let Running::Driven(d) = &self.running {
+            d.cancel(tag);
         }
     }
 
@@ -318,6 +435,10 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        // nobody waits for them any more
+        for tag in self.calls.tags() {
+            self.cancel_call(tag);
+        }
         if let Running::Driven(d) = &self.running {
             d.request(Request::Stop);
         }
@@ -328,6 +449,43 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A driven source that never answers: the commands it was told to stop.
+    struct Asked(Arc<std::sync::Mutex<Vec<u64>>>);
+
+    impl Driver for Asked {
+        fn request(&self, _: Request) {}
+
+        fn cancel(&self, tag: u64) {
+            self.0.lock().unwrap().push(tag);
+        }
+    }
+
+    /// The browser's source has no thread to see a flag raised: it is told, for the command
+    /// stopped only, and for those still running when the tab closes.
+    #[test]
+    fn a_driven_source_is_told_which_command_to_stop() {
+        let stopped = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = Arc::clone(&stopped);
+        let start: StartSource = Box::new(move |_, _| Running::Driven(Box::new(Asked(Arc::clone(&s)))));
+        let origin = Origin::Workspace {
+            ws: "a".into(),
+            file: "f".into(),
+        };
+        let w = Worker::start(origin, Arc::new(|| {}), &start);
+        for (tag, id) in [(1, "query.preview"), (2, "query.preview"), (3, "model.summary")] {
+            w.send(Request::Command {
+                tag,
+                id: id.into(),
+                params: Value::Null,
+            });
+        }
+        w.cancel_call(1);
+        assert_eq!(*stopped.lock().unwrap(), vec![1]);
+        w.calls.done(1);
+        drop(w);
+        assert_eq!(*stopped.lock().unwrap(), vec![1, 2]);
+    }
 
     #[test]
     fn labels_and_secrets() {

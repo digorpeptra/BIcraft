@@ -1,11 +1,15 @@
 //! End-to-end tests of the viewer's HTTP server over raw TCP.
 
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use bicraft_view::ViewHandle;
 use serde_json::{Value, json};
+use tempdir::TempDir;
 
 fn start() -> ViewHandle {
     bicraft_view::start("127.0.0.1:0".parse().unwrap()).unwrap()
@@ -454,6 +458,59 @@ fn assets_are_served_with_safe_headers() {
     );
 }
 
+/// `GET /api/font/…` answers fonts made for the characters asked, 404 without fonts to answer
+/// from, and takes nothing but languages and characters: no file is reachable.
+#[test]
+fn fonts_are_answered_for_characters_only() {
+    use bicraft_render::{face_server, fallback};
+    let guard = TempDir::new("view-fonts");
+    let dir = guard.path().to_path_buf();
+    let font = fallback::stand_in("Yu Gothic UI", &['\u{4e2d}'], 'W').unwrap();
+    std::fs::write(dir.join("yu.ttf"), &font).unwrap();
+    std::fs::write(dir.join("secret.txt"), "secret").unwrap();
+    let view = bicraft_view::start_with(
+        "127.0.0.1:0".parse().unwrap(),
+        bicraft_view::ViewOptions {
+            faces: Some(std::sync::Arc::new(face_server::FaceServer::new(
+                vec![dir.clone()],
+                false,
+            ))),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let r = get(view.addr(), "/api/font/ja-JP/4e2d");
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.header("content-type").as_deref(),
+        Some("application/octet-stream")
+    );
+    let answer = face_server::decode(&r.body).unwrap();
+    assert_eq!(answer.len(), 1);
+    assert_eq!(answer[0].1, ['\u{4e2d}']);
+    assert!(r.body.len() < font.len(), "the font is cut down");
+    for bad in [
+        "/api/font/",
+        "/api/font/-",
+        "/api/font/-/yu.ttf",
+        "/api/font/-/../secret.txt",
+        "/api/font/../secret.txt",
+        "/api/font/%2e%2e/secret.txt",
+        "/api/font/-/%2e%2e%2fsecret.txt",
+    ] {
+        let r = get(view.addr(), bad);
+        assert_eq!(r.status, 400, "{bad}");
+        assert!(!r.text().contains("secret"), "{bad}");
+    }
+    let r = send(
+        view.addr(),
+        b"GET /api/font/-/4e2d HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+    );
+    assert_eq!(r.status, 403);
+    // a viewer without fonts to answer from
+    assert_eq!(get(start().addr(), "/api/font/ja-JP/4e2d").status, 404);
+}
+
 #[test]
 fn asset_ids_methods_and_hosts_are_checked() {
     let view = with_assets();
@@ -863,6 +920,7 @@ fn serves_the_browser_app() {
             opener: None,
             interactions: true,
             control: false,
+            faces: None,
         },
     )
     .unwrap();

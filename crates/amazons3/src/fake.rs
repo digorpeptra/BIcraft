@@ -21,7 +21,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ring::{digest, hmac};
+use aws_lc_rs::{digest, hmac};
 
 /// An object of a fake bucket.
 #[derive(Debug, Clone)]

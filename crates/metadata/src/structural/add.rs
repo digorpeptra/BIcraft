@@ -135,7 +135,7 @@ pub(crate) struct ColumnHome {
     pub partitions: Vec<(i64, i64)>,
     /// `SystemFlags` of the table's columns: 2 in a calculated table, else 0.
     pub system_flags: i64,
-    /// `ColumnStorage.Locale` (copied from the model's existing columns).
+    /// `ColumnStorage.Locale` (`Ctx::locale`).
     pub locale: i64,
 }
 

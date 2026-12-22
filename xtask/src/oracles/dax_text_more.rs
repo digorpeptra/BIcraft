@@ -326,7 +326,7 @@ fn generate(dir: &str) -> Result<(), String> {
 }
 
 fn collect(dir: &Path, out: &Path) -> Result<(), String> {
-    let source = "Power BI Desktop 2.161.732.0 (Store), 2026-12-17: DAX queries we wrote (cargo xtask oracle-gen daxmore, queries.json) run on the engine of a model we generated (tables Words: Word, N, the words below stored; Pairs: A, B, N), through the public ADOMD.NET client (xtask/interaction-oracle/replay.ps1). Values are our own record of the answers.";
+    let source = "Power BI Desktop 2.161.732.0 (Store), 2026-12-17: DAX queries we wrote (cargo xtask oracle-gen daxmore, queries.json) run on the engine of a model we generated (tables Words: Word, N, the words below stored; Pairs: A, B, N), through the public ADOMD.NET client (oracles/interaction-oracle/replay.ps1). Values are our own record of the answers.";
     let mut doc = collect_record(
         dir,
         source,

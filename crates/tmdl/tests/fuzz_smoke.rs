@@ -58,6 +58,57 @@ fn tmdl_read() {
     });
 }
 
+/// The three-way merge (`bicraft_tmdl::merge`, `file.merge`) on three mutated versions of one
+/// document: `Err` or a merge, never a panic; a merge of three readable versions without
+/// conflicts must parse.
+#[test]
+fn tmdl_merge() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/contoso/tables");
+    let mut seeds = Vec::new();
+    for (_, data) in smoke::read_tree(&dir) {
+        let text = String::from_utf8_lossy(&data).into_owned();
+        // ours edits an expression, theirs drops the format strings
+        let ours = text.replacen(" = ", " = 1 + ", 1);
+        let theirs: String = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("formatString"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        seeds.push(smoke::frame(&[&data, ours.as_bytes(), theirs.as_bytes()]));
+    }
+    let dict: &[&[u8]] = &[
+        b"\t",
+        b"\r\n",
+        b"\n\t\t",
+        b" = ",
+        b": ",
+        b"```",
+        b"'",
+        b"measure ",
+        b"column ",
+        b"lineageTag: ",
+        b"///",
+        b"ref ",
+    ];
+    smoke::run("tmdl_merge", &seeds, dict, 3000, |data| {
+        let parts = smoke::frames(data, 3);
+        let text: Vec<String> = (0..3)
+            .map(|i| String::from_utf8_lossy(parts.get(i).copied().unwrap_or_default()).into_owned())
+            .collect();
+        let [b, o, t] = text.as_slice() else {
+            return;
+        };
+        let readable = text.iter().all(|t| bicraft_tmdl::parse("x.tmdl", t).is_ok());
+        if let Ok(m) = bicraft_tmdl::merge("x.tmdl", b, o, t)
+            && readable
+            && m.conflicts.is_empty()
+            && let Err(e) = bicraft_tmdl::parse("x.tmdl", &m.text)
+        {
+            panic!("a clean merge must parse: {e}");
+        }
+    });
+}
+
 // ------------------------------------------------------------------------------------------------
 // Deterministic mutation engine. The same block is copied into every crate's `tests/fuzz_smoke.rs`
 // (crates cannot share test code without a new crate); keep the copies identical. See

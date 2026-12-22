@@ -219,7 +219,7 @@ Desktop 2.160.1233.0 as a black box (2026-12-10, below).
 | On | every column the rules pick gets its table; while the option stays on, any later model edit or `table.import` that makes a column one the rules pick (a table loaded, a column added or retyped) adds its table in the same edit, as Desktop does when data loads |
 | Off | every auto date table and the template, their relationships and the variations that point to one are removed (Learn: turning the option off removes them); refused while DAX uses one unless `force`, and visuals bound to them are reported as broken |
 
-Seen in Desktop 2.160.1233.0 (2026-12-10, `tools/packaging-oracle`): a PBIX and a PBIP (TMDL,
+Seen in Desktop 2.160.1233.0 (2026-12-10, `oracles/packaging-oracle`): a PBIX and a PBIP (TMDL,
 with BIcraft's data snapshot) that BIcraft wrote from an Enter data table of three dates in 2023
 and 2024, auto date/time turned on with `model.set`, opened, and a card over the measure
 `MAX('Sales'[Order Date].[Day]) * 10 + MAX('Sales'[Order Date].[QuarterNo]) +
@@ -658,8 +658,13 @@ arguments, date arithmetic result types, `ROUND`/`TRUNC` of integers stay intege
 blank is blank, `IF` and other conditions accept the texts `"TRUE"`, `"FALSE"` and `""`.
 
 Still refused (deliberately or not yet): `RAND`, `RANDBETWEEN` (not deterministic), `USERNAME`,
-`USERPRINCIPALNAME`, `USEROBJECTID`, `USERCULTURE`, `CUSTOMDATA` (no user), and the rest of the catalog not listed here or in the evaluator's module
+`USERPRINCIPALNAME` (outside View as and a server's model roles), `USEROBJECTID`, `USERCULTURE` (no user), and the rest of the catalog not listed here or in the evaluator's module
 headers.
+
+`CUSTOMDATA()` (2026-12-22, G162) returns the text a server gives its reader (a grant's or an embed
+token's `custom_data`, [auth.md](../auth.md), "Model roles"), else blank, as Microsoft Learn's page of
+the function says of a connection without the property
+(<https://learn.microsoft.com/en-us/dax/customdata-function-dax>, read 2026-12-21).
 
 `FORMAT` scaling commas (2026-11-25, branch `fix/g30-format-calendar`): one or more commas right
 before the decimal point or the end of the number's placeholders divide by 1000 each, also when
@@ -945,7 +950,7 @@ Observed 2026-12-20 in Power BI Desktop 2.161.851.0 (Store, locale 1033), on the
 BIcraft wrote from `crates/engine/tests/dax_related_active/model.bim` (a `Sales` fact related to
 `Dim` on `A`, active, and on `B`, inactive; `Dim` to `Reg` on `RK`, active, and `RK2`, inactive;
 `Ship` to `Dim` on an inactive relationship only), 161 queries run through
-`xtask/interaction-oracle/replay.ps1`. Answers in `expected.json` of that folder.
+`oracles/interaction-oracle/replay.ps1`. Answers in `expected.json` of that folder.
 
 | Case | What the engine does |
 |---|---|

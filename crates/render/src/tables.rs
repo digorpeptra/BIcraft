@@ -1108,6 +1108,7 @@ pub fn grid_table(
             per: 1,
             bar: (view_w, 0.0, full_w - view_w, grid_h),
             thumb,
+            track: (1.5, (grid_h - 4.0).max(THUMB_W)),
         };
         crate::hits::scroll_view(cv, ctx, (0.0, 0.0, full_w, grid_h), v);
     }
@@ -1219,6 +1220,7 @@ pub fn grid_table(
             per: 1,
             bar: (0.0, grid_h, b.w, b.h - grid_h),
             thumb,
+            track: (1.5, (b.w - 4.0).max(THUMB_W)),
         };
         crate::hits::scroll_view(cv, ctx, (0.0, 0.0, b.w, b.h), v);
     }
@@ -1536,7 +1538,22 @@ pub fn grid_table(
             None
         };
         let mut ry = if clip.is_some() { 0.0 } else { y };
-        // rows of the whole grid above the window, not given yet (#35): left blank
+        // rows of the whole grid above the window and below it, not given yet (#35)
+        if lay.further {
+            let target: &mut Canvas = match clip.as_mut() {
+                Some(c) => c,
+                None => &mut *g,
+            };
+            let after = gap.saturating_add(rows.len());
+            for k in (0..gap).chain(after..shown_n.min(n_rows.saturating_sub(first_all))) {
+                let middle = ry + (k as f32 + 0.5) * row_h;
+                for i in &drawn {
+                    if let (Some(x), Some(w)) = (col_x.get(*i), col_w.get(*i)) {
+                        crate::bodies::unread(target, ctx, x + pad, middle, (w - 2.0 * pad) * 0.6);
+                    }
+                }
+            }
+        }
         ry += gap as f32 * row_h;
         // the row headers open above the first row shown (rows scrolled out above it)
         for (k, r) in body.iter().enumerate().take(first) {
@@ -2209,6 +2226,8 @@ fn outline(
     cap: usize,
 ) -> Vec<(Vec<Value>, RowKind)> {
     let mut items: Vec<(Vec<Value>, RowKind)> = Vec::new();
+    // each level's members by the member above them, numbered once the level is first opened
+    let mut under: HashMap<usize, HashMap<String, Vec<&Vec<Value>>>> = HashMap::new();
     let mut stack: Vec<(Vec<Value>, bool)> = levels
         .first()
         .into_iter()
@@ -2231,14 +2250,15 @@ fn outline(
         if closing(p.len()) {
             stack.push((p.clone(), true));
         }
-        let kids: Vec<&Vec<Value>> = levels
-            .get(p.len())
-            .into_iter()
-            .flatten()
-            .filter(|c| c.starts_with(&p))
-            .collect();
-        for k in kids.into_iter().rev() {
-            stack.push((k.clone(), false));
+        let kids = under.entry(p.len()).or_insert_with(|| {
+            let mut by: HashMap<String, Vec<&Vec<Value>>> = HashMap::new();
+            for c in levels.get(p.len()).into_iter().flatten() {
+                by.entry(path_key(c.iter().take(p.len()))).or_default().push(c);
+            }
+            by
+        });
+        for k in kids.get(&path_key(p.iter())).into_iter().flatten().rev() {
+            stack.push(((*k).clone(), false));
         }
         items.push((p, RowKind::Open));
     }
@@ -2481,7 +2501,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
             a.iter()
                 .zip(b.iter())
                 .enumerate()
-                .map(|(l, (x, y))| cmp_col(c_i.get(l).and_then(|i| cols.get(*i)), x, y))
+                .map(|(l, (x, y))| cmp_col(ctx.order, c_i.get(l).and_then(|i| cols.get(*i)), x, y))
                 .find(|o| o.is_ne())
                 .unwrap_or(std::cmp::Ordering::Equal)
         });

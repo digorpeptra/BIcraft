@@ -279,52 +279,24 @@ impl ErrorContext {
     fn fix(&self, l: Lang) -> String {
         let what = self.what.as_deref().unwrap_or("");
         let closest = self.closest.as_deref().map(|n| {
-            format!(
-                " {} “{n}”.",
-                l.t("The closest column is", "La colonne la plus proche est")
+            crate::tr!(
+                l,
+                " The closest column is “{n}”.",
+                " La colonne la plus proche est “{n}”.",
+                n
             )
         });
         match self.kind.as_str() {
-            "type_change" => format!(
-                "{} {}. {}",
-                l.t(
-                    "The step changes the type of a column, but this value is not of type",
-                    "L'étape change le type d'une colonne, mais cette valeur n'est pas de type"
-                ),
-                if what.is_empty() { "?" } else { what },
-                l.t(
-                    "Correct it in the source, keep the column as text, or replace or remove the errors of this column after the step.",
-                    "Corrigez-la dans la source, gardez la colonne en texte, ou remplacez ou supprimez les erreurs de cette colonne après l'étape."
-                )
-            ),
-            "missing_column" => format!(
-                "{} “{what}” {}{}",
-                l.t("No column", "Aucune colonne"),
-                l.t(
-                    "reaches this step: an earlier step or the source renamed or removed it.",
-                    "n'arrive à cette étape : une étape précédente ou la source l'a renommée ou supprimée."
-                ),
-                closest.unwrap_or_default()
-            ),
-            "key_not_found" if !what.is_empty() => format!(
-                "{} “{what}”.{}",
-                l.t("The record has no field", "L'enregistrement n'a pas de champ"),
-                closest.unwrap_or_default()
-            ),
+            "type_change" => crate::tr!(l, "The step changes the type of a column, but this value is not of type {what}. Correct it in the source, keep the column as text, or replace or remove the errors of this column after the step.", "L'étape change le type d'une colonne, mais cette valeur n'est pas de type {what}. Corrigez-la dans la source, gardez la colonne en texte, ou remplacez ou supprimez les erreurs de cette colonne après l'étape.", what = if what.is_empty() { "?" } else { what }),
+            "missing_column" => crate::tr!(l, "No column “{what}” reaches this step: an earlier step or the source renamed or removed it.{closest}", "Aucune colonne “{what}” n'arrive à cette étape : une étape précédente ou la source l'a renommée ou supprimée.{closest}", what, closest = closest.unwrap_or_default()),
+            "key_not_found" if !what.is_empty() => crate::tr!(l, "The record has no field “{what}”.{closest}", "L'enregistrement n'a pas de champ “{what}”.{closest}", what, closest = closest.unwrap_or_default()),
             "key_not_found" => l
                 .t(
                     "No row matches the key this step looks up (a sheet, table or item name): check that it still exists in the source.",
                     "Aucune ligne ne correspond à la clé que cherche cette étape (un nom de feuille, de table ou d'élément) : vérifiez qu'elle existe encore dans la source."
                 )
                 .to_string(),
-            "missing_file" => format!(
-                "{} “{what}” {}",
-                l.t("The file or folder", "Le fichier ou dossier"),
-                l.t(
-                    "cannot be read: check that it exists and that the path is right, or change the source.",
-                    "est illisible : vérifiez qu'il existe et que le chemin est juste, ou changez la source."
-                )
-            ),
+            "missing_file" => crate::tr!(l, "The file or folder “{what}” cannot be read: check that it exists and that the path is right, or change the source.", "Le fichier ou dossier “{what}” est illisible : vérifiez qu'il existe et que le chemin est juste, ou changez la source.", what),
             _ => String::new(),
         }
     }
@@ -691,6 +663,23 @@ pub struct Editor {
     pub paste_read: Option<crate::canvas::ClipSlot>,
     /// Whether the shell reads the system clipboard (the menu's Paste works; else Ctrl+V).
     pub clipboard: bool,
+    /// The steps' previews already read (G221): a step shown again, or renamed, is not evaluated
+    /// again.
+    pub previews: crate::pq_cache::Previews,
+    /// A step's preview is being read: the next one waits until it answers ([`Editor::queued`]),
+    /// so a run of clicks or edits evaluates the step shown last, not each one in turn.
+    pub reading: bool,
+    /// The preview being read: its command's tag, its query and step. A newer step shown stops
+    /// it (G221): it answers "cancelled", and the step shown last is read next.
+    pub reading_call: Option<(u64, usize, String)>,
+    /// The step shown changed while a preview was read: read it once that one answers.
+    pub queued: bool,
+    /// Home › Refresh preview was clicked: the next preview drops the step tables the session
+    /// kept (`query.preview {refresh: true}`).
+    pub refresh_kept: bool,
+    /// The generation of the step edit that changes no evaluation (a step renamed): its answer
+    /// carries the previews and folding indicators over to the new names.
+    pub carry: Option<u64>,
 }
 
 /// A query's Properties: its name, description, Enable load and Include in report refresh, sent
@@ -756,7 +745,8 @@ pub enum GroupEdit {
 pub enum Step {
     List(u64),
     Steps(u64, usize),
-    Preview(u64, usize, String),
+    /// The preview of (query, step), kept under its key (`preview_key`).
+    Preview(u64, usize, String, Option<u64>),
     Edit(u64, usize),
     Apply(u64),
     /// The Advanced editor's text checked for query `n`.
@@ -916,6 +906,12 @@ pub fn open(app: &mut App, new: Vec<(String, String)>, data_root: Option<String>
         step_props: None,
         paste_read: None,
         clipboard: false,
+        previews: crate::pq_cache::Previews::default(),
+        reading: false,
+        reading_call: None,
+        queued: false,
+        refresh_kept: false,
+        carry: None,
     });
     app.run(
         Call {
@@ -1095,7 +1091,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
         Step::Steps(g, qi) if g == e.generation => {
             e.busy = false;
             match r {
-                Ok(v) => took_steps(app, qi, &v, None),
+                Ok(v) => took_steps(app, qi, &v, None, true),
                 Err(err) => {
                     e.problem = Some(clip(&err, 600));
                     e.preview = Some(Err(clip(&err, 600)));
@@ -1106,14 +1102,39 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
         }
         Step::Edit(g, qi) | Step::Extract(g, qi) if g == e.generation => {
             e.busy = false;
+            // a renamed step: nothing to evaluate again (`rename_step`)
+            let carried = e.carry.take() == Some(g);
             match r {
                 Ok(v) => {
+                    let before = carried.then(|| all_preview_keys(e));
+                    let old: Vec<String> = e
+                        .queries
+                        .get(qi)
+                        .and_then(|q| q.steps.as_ref())
+                        .map(|rows| rows.iter().map(|r| r.name.clone()).collect())
+                        .unwrap_or_default();
                     if let Some(q) = e.queries.get_mut(qi) {
                         q.draft = s(&v, "expression");
                         // Convert to parameter and back
                         if let Some(p) = v.get("parameter").and_then(Value::as_bool) {
                             q.parameter = p;
                         }
+                        if carried {
+                            let rows = step_rows(&v);
+                            // the folding indicators follow the steps' new names, by place
+                            if let Some(Ok(folds)) = q.folding.as_mut() {
+                                for f in folds.iter_mut() {
+                                    let at = old.iter().position(|n| *n == f.name);
+                                    if let Some(r) = at.and_then(|i| rows.get(i)) {
+                                        f.name.clone_from(&r.name);
+                                    }
+                                }
+                            }
+                            q.steps = Some(rows);
+                        }
+                    }
+                    if let Some(b) = before {
+                        carry_previews(e, &b);
                     }
                     // Extract previous: the new query, not loaded, after the others
                     if let Some(x) = v.get("extracted") {
@@ -1131,18 +1152,30 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         .and_then(Value::as_str)
                         .or_else(|| v.get("result_step").and_then(Value::as_str))
                         .map(str::to_string);
-                    took_steps(app, qi, &v, step);
+                    took_steps(app, qi, &v, step, !carried);
                 }
                 Err(err) => e.problem = Some(clip(&err, 600)),
             }
         }
-        Step::Preview(g, qi, name) if g == e.generation => {
-            if e.selected == Some(qi) && e.step.as_deref() == Some(name.as_str()) {
-                e.date_kinds = r.as_ref().map(date_kinds).unwrap_or_default();
-                let (preview, context, counts) = explained_preview(r);
-                e.preview = Some(preview);
-                e.error_context = context;
-                e.error_counts = counts;
+        Step::Preview(g, qi, name, key) => {
+            e.reading = false;
+            e.reading_call = None;
+            // stopped for a newer step: nothing to show, the newer one is read next
+            let stopped = matches!(&r, Err(err) if err == crate::dax_query::CANCELLED);
+            if g == e.generation && !stopped {
+                // kept when it holds the step's rows (an error is read again: a file may be fixed)
+                if let (Some(k), Ok(v)) = (key, &r)
+                    && v.get("error").is_none()
+                {
+                    e.previews.put(qi, k, v.clone());
+                }
+                if e.selected == Some(qi) && e.step.as_deref() == Some(name.as_str()) {
+                    show_preview(e, r);
+                }
+            }
+            // the step shown changed meanwhile
+            if std::mem::take(&mut e.queued) {
+                read_preview(app);
             }
         }
         Step::Apply(g) if g == e.generation => {
@@ -1163,7 +1196,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                     e.problem = None;
                     e.filter = None;
                     e.columns.clear();
-                    took_steps(app, qi, &v, None);
+                    took_steps(app, qi, &v, None, true);
                 }
                 // the text stays in the Advanced editor, the draft as it was
                 Err(err) => e.problem = Some(clip(&err, 800)),
@@ -1307,6 +1340,8 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
             e.busy = false;
             match r {
                 Ok(v) => {
+                    // a rename changes no evaluation: the previews read follow the new names
+                    let before = all_preview_keys(e);
                     if let Some(q) = e.queries.get_mut(qi) {
                         q.name.clone_from(&new_name);
                     }
@@ -1319,6 +1354,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                             reread |= e.selected == Some(i);
                         }
                     }
+                    carry_previews(e, &before);
                     e.renaming = None;
                     e.problem = None;
                     if reread && let Some(i) = e.selected {
@@ -1641,6 +1677,7 @@ pub fn move_query(app: &mut App, qi: usize, up: bool) {
         return;
     };
     e.queries.swap(qi, j);
+    e.previews.swap(qi, j);
     e.reordered = true;
     // the window's questions and fields name queries by their place
     e.confirm = None;
@@ -1757,7 +1794,12 @@ pub fn step_props_ok(app: &mut App) {
     if params.get("new_name").is_none() && params.get("description").is_none() {
         return;
     }
-    edit(app, EDIT_STEP, params);
+    // a name and a comment change no evaluation (`rename_step`)
+    if edit_sent(app, EDIT_STEP, params)
+        && let Some(e) = app.cmd.pq.as_mut()
+    {
+        e.carry = Some(e.generation);
+    }
 }
 
 /// Paste in the queries list: a new query whose M is the text pasted (a query's Copy), named
@@ -1845,12 +1887,11 @@ pub fn group_done(app: &mut App) {
     if text.is_empty() {
         return;
     }
-    let taken = format!(
-        "{} `{text}`",
-        l.t(
-            "A query group already has the name",
-            "Un groupe de requêtes porte déjà le nom"
-        )
+    let taken = crate::tr!(
+        l,
+        "A query group already has the name `{text}`",
+        "Un groupe de requêtes porte déjà le nom `{text}`",
+        text
     );
     match what {
         GroupEdit::New => {
@@ -1867,12 +1908,11 @@ pub fn group_done(app: &mut App) {
                 return;
             }
             if moved_path(&text, &folder, None).is_some() && !folder.eq_ignore_ascii_case(&text) {
-                e.problem = Some(format!(
-                    "{} `{folder}`",
-                    l.t(
-                        "A group cannot move under itself:",
-                        "Un groupe ne peut pas aller sous lui-même :"
-                    )
+                e.problem = Some(crate::tr!(
+                    l,
+                    "A group cannot move under itself: `{folder}`",
+                    "Un groupe ne peut pas aller sous lui-même : `{folder}`",
+                    folder
                 ));
                 return;
             }
@@ -2474,6 +2514,7 @@ pub fn delete_query(app: &mut App, qi: usize) {
         return;
     }
     let q = e.queries.remove(qi);
+    e.previews.removed(qi);
     if let Some(m) = q.model_name {
         e.removed.push(m);
     }
@@ -2528,8 +2569,9 @@ pub fn advanced_done(app: &mut App) {
     );
 }
 
-/// Steps read for query `qi`: show `step` (default the last one).
-fn took_steps(app: &mut App, qi: usize, v: &Value, step: Option<String>) {
+/// Steps read for query `qi`: show `step` (default the last one); its folding indicators read
+/// again when `folding` (not after a rename, which keeps them).
+fn took_steps(app: &mut App, qi: usize, v: &Value, step: Option<String>, folding: bool) {
     let Some(e) = app.cmd.pq.as_mut() else { return };
     let rows = step_rows(v);
     let step = step
@@ -2546,12 +2588,163 @@ fn took_steps(app: &mut App, qi: usize, v: &Value, step: Option<String>) {
             .filter_map(|x| x.as_str().map(str::to_string))
             .collect();
     }
+    // the previews of the steps above a change stay; those of the steps it changed go
+    let keys = preview_keys(e, qi);
+    e.previews.keep_only(qi, &keys);
     if e.selected == Some(qi)
         && let Some(st) = step
     {
         select_step(app, &st);
     }
-    read_folding(app, qi);
+    if folding {
+        read_folding(app, qi);
+    }
+}
+
+/// The keys of query `qi`'s steps' previews, in step order (none before its steps are read): a
+/// hash of what the step's evaluation reads, the steps up to it (names and M), the folder file
+/// functions may read, the connectors and the drafts of the window's other queries. A step whose
+/// key is the same gives the same rows.
+fn preview_keys(e: &Editor, qi: usize) -> Vec<u64> {
+    use std::hash::{Hash, Hasher};
+    let Some(q) = e.queries.get(qi) else {
+        return Vec::new();
+    };
+    let Some(rows) = &q.steps else {
+        return Vec::new();
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    e.data_root.hash(&mut h);
+    q.connectors.hash(&mut h);
+    // the drafts a preview sends (`with_drafts`), in name order: moving a query changes nothing
+    let mut drafts: Vec<(&str, &str)> = e
+        .queries
+        .iter()
+        .enumerate()
+        .filter(|(i, x)| *i != qi && (x.changed() || x.renamed()))
+        .map(|(_, x)| (x.name.as_str(), x.draft.as_str()))
+        .collect();
+    drafts.sort_unstable();
+    drafts.hash(&mut h);
+    rows.iter()
+        .map(|r| {
+            r.name.hash(&mut h);
+            r.expression.hash(&mut h);
+            h.finish()
+        })
+        .collect()
+}
+
+/// The key of query `qi`'s preview at step `name` ([`preview_keys`]).
+fn preview_key(e: &Editor, qi: usize, name: &str) -> Option<u64> {
+    let at = e
+        .queries
+        .get(qi)?
+        .steps
+        .as_ref()?
+        .iter()
+        .position(|r| r.name == name)?;
+    preview_keys(e, qi).get(at).copied()
+}
+
+/// Every query's preview keys ([`preview_keys`]), by query.
+fn all_preview_keys(e: &Editor) -> Vec<Vec<u64>> {
+    (0..e.queries.len()).map(|i| preview_keys(e, i)).collect()
+}
+
+/// An edit that changes no evaluation (a step or a query renamed) was taken: the previews kept
+/// under the keys of `before` (every query's, [`all_preview_keys`], before the edit) move to the
+/// keys of the same steps now.
+fn carry_previews(e: &mut Editor, before: &[Vec<u64>]) {
+    let after = all_preview_keys(e);
+    let moves: Vec<(u64, u64)> = before
+        .iter()
+        .zip(&after)
+        .filter(|(b, a)| b.len() == a.len())
+        .flat_map(|(b, a)| b.iter().copied().zip(a.iter().copied()))
+        .filter(|(b, a)| b != a)
+        .collect();
+    e.previews.rekey(&moves);
+}
+
+/// Shows a `query.preview` answer of the step shown.
+fn show_preview(e: &mut Editor, r: Result<Value, String>) {
+    e.date_kinds = r.as_ref().map(date_kinds).unwrap_or_default();
+    let (preview, context, counts) = explained_preview(r);
+    e.preview = Some(preview);
+    e.error_context = context;
+    e.error_counts = counts;
+}
+
+/// Shows the preview of the step shown: the one already read when its key is kept, else read,
+/// once the preview being read answers ([`Editor::queued`]).
+fn read_preview(app: &mut App) {
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    let (Some(qi), Some(name)) = (e.selected, e.step.clone()) else {
+        return;
+    };
+    let key = preview_key(e, qi, &name);
+    if let Some(v) = key.and_then(|k| e.previews.get(k)) {
+        e.queued = false;
+        show_preview(e, Ok(v));
+        return;
+    }
+    if e.reading {
+        e.queued = true;
+        // the preview being read is of another step: stopped, so the one shown is read sooner
+        if let Some((tag, at, step)) = &e.reading_call
+            && (*at != qi || *step != name)
+        {
+            let tag = *tag;
+            app.cancel_call(tag);
+        }
+        return;
+    }
+    let Some(q) = e.queries.get(qi) else { return };
+    let mut asked =
+        json!({"expression": q.draft, "step": name, "limit": PREVIEW_ROWS, "scalar": true, "explain": true});
+    if std::mem::take(&mut e.refresh_kept) {
+        asked["refresh"] = json!(true);
+    }
+    let Some(q) = e.queries.get(qi) else { return };
+    let p = with_drafts(e, qi, eval_params(e, q, asked));
+    let g = e.generation;
+    let sent = app.run(
+        Call {
+            id: PREVIEW,
+            params: p,
+        },
+        Then::Pq(Step::Preview(g, qi, name.clone(), key)),
+    );
+    let tag = app.last_tag();
+    if let Some(e) = app.cmd.pq.as_mut() {
+        e.reading = sent;
+        e.reading_call = sent.then_some((tag, qi, name));
+    }
+}
+
+/// Home › Refresh preview: the previews kept are forgotten and the step shown read again from
+/// its sources (a file changed since).
+pub fn refresh_preview(app: &mut App) {
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    e.previews.clear();
+    // and the step tables the session kept: every step is read again from its sources
+    e.refresh_kept = true;
+    if let Some(name) = e.step.clone() {
+        select_step(app, &name);
+    }
+}
+
+/// Renames the step shown to `new_name` (`query.edit_step {new_name}`): no step is evaluated
+/// again, its preview and folding indicators follow the new name.
+pub fn rename_step(app: &mut App, new_name: &str) {
+    let Some(step) = app.cmd.pq.as_ref().and_then(|e| e.step.clone()) else {
+        return;
+    };
+    let sent = edit_sent(app, EDIT_STEP, json!({"step": step, "new_name": new_name}));
+    if sent && let Some(e) = app.cmd.pq.as_mut() {
+        e.carry = Some(e.generation);
+    }
 }
 
 /// Shows query `i`: its steps (read once), then its last step.
@@ -2603,7 +2796,6 @@ pub fn select_step(app: &mut App, name: &str) {
         .and_then(|rows| rows.iter().find(|r| r.name == name))
         .map(|r| r.expression.clone())
         .unwrap_or_default();
-    let draft = q.draft.clone();
     e.step = Some(name.to_string());
     e.formula = formula;
     e.preview = None;
@@ -2611,24 +2803,7 @@ pub fn select_step(app: &mut App, name: &str) {
     e.error_counts.clear();
     e.rename = None;
     e.filter = None;
-    let g = e.generation;
-    let Some(q) = e.queries.get(qi) else { return };
-    let p = with_drafts(
-        e,
-        qi,
-        eval_params(
-            e,
-            q,
-            json!({"expression": draft, "step": name, "limit": PREVIEW_ROWS, "scalar": true, "explain": true}),
-        ),
-    );
-    app.run(
-        Call {
-            id: PREVIEW,
-            params: p,
-        },
-        Then::Pq(Step::Preview(g, qi, name.to_string())),
-    );
+    read_preview(app);
     refresh_profile(app);
     refresh_step_diff(app);
 }
@@ -2706,16 +2881,25 @@ fn read_choose(app: &mut App, at: Option<String>) {
 }
 
 /// Runs one of the step commands on the selected query's draft.
-fn edit(app: &mut App, id: &'static str, mut params: Value) {
-    let Some(e) = app.cmd.pq.as_mut() else { return };
-    let Some(qi) = e.selected else { return };
-    let Some(q) = e.queries.get(qi) else { return };
+pub(crate) fn edit(app: &mut App, id: &'static str, params: Value) {
+    edit_sent(app, id, params);
+}
+
+/// [`edit`]; whether the command was sent.
+fn edit_sent(app: &mut App, id: &'static str, mut params: Value) -> bool {
+    let Some(e) = app.cmd.pq.as_mut() else {
+        return false;
+    };
+    let Some(qi) = e.selected else { return false };
+    let Some(q) = e.queries.get(qi) else {
+        return false;
+    };
     params["expression"] = json!(q.draft);
     e.generation = e.generation.wrapping_add(1);
     e.busy = true;
     e.problem = None;
     let g = e.generation;
-    app.run(Call { id, params }, Then::Pq(Step::Edit(g, qi)));
+    app.run(Call { id, params }, Then::Pq(Step::Edit(g, qi)))
 }
 
 /// Adds the step of transform `step` (`{kind, …}`) after the step shown.
@@ -2959,6 +3143,8 @@ enum Act {
     Paste(String),
     /// The queries menu's Paste: the shell reads the clipboard.
     PasteMenu,
+    /// Home › Refresh preview: the step shown read again, the previews kept forgotten.
+    RefreshPreview,
 }
 
 impl Act {
@@ -3201,11 +3387,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     let rows = v.get("rows").and_then(Value::as_u64).unwrap_or(0);
                     let path = v.get("path").and_then(Value::as_str).unwrap_or("");
                     ui.label(
-                        RichText::new(format!(
-                            "✓ {} {} ({rows} {})",
-                            l.t("Written:", "Écrit :"),
-                            clip(path, 200),
-                            l.t("rows", "lignes")
+                        RichText::new(crate::tr!(
+                            l,
+                            "✓ Written: {path} ({rows} rows)",
+                            "✓ Écrit : {path} ({rows} lignes)",
+                            path = clip(path, 200),
+                            rows
                         ))
                         .color(t.ok),
                     );
@@ -3286,9 +3473,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     Some(Ok(step)) => transform(app, step),
                     Some(Err(why)) => {
                         if let Some(e) = app.cmd.pq.as_mut() {
-                            e.problem = Some(format!(
-                                "{} `{why}`",
-                                l.t("Check the value of", "Vérifiez la valeur de")
+                            e.problem = Some(crate::tr!(
+                                l,
+                                "Check the value of `{why}`",
+                                "Vérifiez la valeur de `{why}`",
+                                why
                             ));
                         }
                     }
@@ -3308,12 +3497,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let formula = e.formula.clone();
                 edit(app, EDIT_STEP, json!({"step": step, "formula": formula}));
             }
-            Act::Rename(new_name) => {
-                let Some(step) = app.cmd.pq.as_ref().and_then(|e| e.step.clone()) else {
-                    continue;
-                };
-                edit(app, EDIT_STEP, json!({"step": step, "new_name": new_name}));
-            }
+            Act::Rename(new_name) => rename_step(app, &new_name),
             Act::Remove(step) => edit(app, REMOVE_STEP, json!({"step": step})),
             Act::RemoveUntilEnd(step) => {
                 edit(app, REMOVE_STEP, json!({"step": step, "until_end": true}));
@@ -3444,6 +3628,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     refresh_profile(app);
                 }
             }
+            Act::RefreshPreview => refresh_preview(app),
         }
     }
     export_results(app, export);
@@ -3465,15 +3650,7 @@ fn confirm_ui(ui: &mut Ui, e: &mut Editor, c: &Confirm, l: Lang, t: &Tokens, act
                 Confirm::Delete(i) => {
                     let name = e.queries.get(*i).map(|q| q.name.clone()).unwrap_or_default();
                     ui.label(
-                        RichText::new(format!(
-                            "⚠ {} « {} » ? {}",
-                            l.t("Delete query", "Supprimer la requête"),
-                            clip(&name, 60),
-                            l.t(
-                                "Close & Apply deletes it from the model; queries that read it stop working.",
-                                "Fermer et appliquer la supprime du modèle ; les requêtes qui la lisent ne fonctionnent plus."
-                            )
-                        ))
+                        RichText::new(crate::tr!(l, "⚠ Delete query « {name} » ? Close & Apply deletes it from the model; queries that read it stop working.", "⚠ Supprimer la requête « {name} » ? Fermer et appliquer la supprime du modèle ; les requêtes qui la lisent ne fonctionnent plus.", name = clip(&name, 60)))
                         .color(t.text),
                     );
                     if ui.button(l.t("Delete", "Supprimer")).clicked() {
@@ -3759,7 +3936,7 @@ fn filter_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<Ac
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(format!("{} {}", l.t("Filter", "Filtrer"), clip(&column, 60)))
+                    RichText::new(crate::tr!(l, "Filter {column}", "Filtrer {column}", column = clip(&column, 60)))
                         .font(theme::bold(13.0)),
                 );
                 if ui
@@ -3971,6 +4148,19 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                     l.t("Pick a query.", "Choisissez une requête."),
                 ) {
                     acts.push(Act::Advanced);
+                }
+                if tbutton(
+                    ui,
+                    (Icon::Reload, SMALL),
+                    l.t("Refresh preview", "Actualiser l'aperçu"),
+                    l.t(
+                        "Read the step shown again from its sources (the previews already read are kept until then)",
+                        "Relit l'étape affichée depuis ses sources (les aperçus déjà lus sont gardés jusque-là)",
+                    ),
+                    ready,
+                    l.t("Pick a step.", "Choisissez une étape."),
+                ) {
+                    acts.push(Act::RefreshPreview);
                 }
                 if tbutton(
                     ui,
@@ -4712,7 +4902,7 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                         );
                         ui.label(picked.clone());
                         let types: Vec<&str> = TYPES.iter().map(|x| pick(l, *x)).collect();
-                        combo(ui, "pq-type", l.t("Type", "Type"), &types, ty);
+                        combo(ui, "pq-type", l.t("Type", "Type##data type"), &types, ty);
                     }
                     Form::Replace { find, replace } => {
                         ui.label(
@@ -5006,8 +5196,13 @@ fn queries_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, h: f32, acts: 
         ui.set_width(200.0);
         ui.set_height(h);
         ui.label(
-            RichText::new(format!("{} [{}]", l.t("Queries", "Requêtes"), e.queries.len()))
-                .font(theme::bold(13.0)),
+            RichText::new(crate::tr!(
+                l,
+                "Queries [{count}]",
+                "Requêtes [{count}]",
+                count = e.queries.len()
+            ))
+            .font(theme::bold(13.0)),
         );
         ui.horizontal_wrapped(|ui| {
             query_tools(ui, e, e.selected, l, acts, false);
@@ -5099,10 +5294,11 @@ fn queries_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, h: f32, acts: 
                 } else {
                     let r = ui.add(
                         egui::Label::new(
-                            RichText::new(format!(
-                                "{} [{}]",
-                                l.t("Other queries", "Autres requêtes"),
-                                others.len()
+                            RichText::new(crate::tr!(
+                                l,
+                                "Other queries [{count}]",
+                                "Autres requêtes [{count}]",
+                                count = others.len()
                             ))
                             .font(theme::bold(12.0)),
                         )
@@ -5174,9 +5370,11 @@ fn group_header(
                 false,
                 RichText::new(format!("{} [{count}]", clip(name, 40))).font(theme::bold(12.0)),
             )
-            .on_hover_text(format!(
-                "{} {folder}",
-                l.t("Query group:", "Groupe de requêtes :")
+            .on_hover_text(crate::tr!(
+                l,
+                "Query group: {folder}",
+                "Groupe de requêtes : {folder}",
+                folder
             ));
         let free = !e.busy;
         // its place among its sibling groups: Move up / Move down, Alt+Shift+↑ / ↓, or a drag
@@ -5711,10 +5909,11 @@ fn steps_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
             });
         if let Some(Err(err)) = &folding {
             ui.label(
-                RichText::new(format!(
-                    "{} {}",
-                    l.t("Folding indicators:", "Indicateurs de pliage :"),
-                    clip(err, 200)
+                RichText::new(crate::tr!(
+                    l,
+                    "Folding indicators: {error}",
+                    "Indicateurs de pliage : {error}",
+                    error = clip(err, 200)
                 ))
                 .color(t.text_dim),
             );
@@ -6082,10 +6281,11 @@ fn step_menu(ui: &mut Ui, step: &str, fold: Option<&Fold>, l: Lang, t: &Tokens, 
 fn native_ui(ui: &mut Ui, n: &NativeView, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     widgets::card(t).show(ui, |ui| {
         ui.label(
-            RichText::new(format!(
-                "{} — {}",
-                l.t("Native query", "Requête native"),
-                clip(&n.step, 60)
+            RichText::new(crate::tr!(
+                l,
+                "Native query — {step}",
+                "Requête native — {step}",
+                step = clip(&n.step, 60)
             ))
             .font(theme::bold(13.0)),
         );
@@ -6137,10 +6337,11 @@ fn native_ui(ui: &mut Ui, n: &NativeView, l: Lang, t: &Tokens, acts: &mut Vec<Ac
 fn diagnosis_ui(ui: &mut Ui, d: &DiagView, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     widgets::card(t).show(ui, |ui| {
         ui.label(
-            RichText::new(format!(
-                "{} — {}",
-                l.t("Diagnostics", "Diagnostics"),
-                clip(&d.step, 60)
+            RichText::new(crate::tr!(
+                l,
+                "Diagnostics — {step}",
+                "Diagnostics — {step}",
+                step = clip(&d.step, 60)
             ))
             .font(theme::bold(13.0)),
         );
@@ -6155,13 +6356,13 @@ fn diagnosis_ui(ui: &mut Ui, d: &DiagView, l: Lang, t: &Tokens, acts: &mut Vec<A
             }
             Some(Ok(x)) => {
                 let rows = x.rows.map_or_else(|| "—".to_string(), |r| r.to_string());
-                ui.label(format!(
-                    "{} {} ms · {} {rows} · {} {}",
-                    l.t("BIcraft's time:", "Temps de BIcraft :"),
-                    x.elapsed_ms,
-                    l.t("rows:", "lignes :"),
-                    l.t("source requests:", "requêtes à la source :"),
-                    x.requests.len()
+                ui.label(crate::tr!(
+                    l,
+                    "BIcraft's time: {ms} ms · rows: {rows} · source requests: {requests}",
+                    "Temps de BIcraft : {ms} ms · lignes : {rows} · requêtes à la source : {requests}",
+                    ms = x.elapsed_ms,
+                    rows,
+                    requests = x.requests.len()
                 ));
                 if let Some(err) = &x.error {
                     ui.label(RichText::new(format!("⚠ {}", clip(err, 400))).color(t.warn));
@@ -6178,8 +6379,13 @@ fn diagnosis_ui(ui: &mut Ui, d: &DiagView, l: Lang, t: &Tokens, acts: &mut Vec<A
                             };
                             ui.label(
                                 RichText::new(format!(
-                                    "{connector} · {what} · {rows} {} · {ms} ms — {}",
-                                    l.t("rows", "lignes"),
+                                    "{connector} · {what} · {} · {ms} ms — {}",
+                                    crate::trn!(
+                                        l,
+                                        rows,
+                                        ["{n} row", "{n} rows"],
+                                        ["{n} ligne", "{n} lignes"]
+                                    ),
                                     clip(text, 300)
                                 ))
                                 .monospace(),
@@ -6205,9 +6411,19 @@ fn error_context_ui(ui: &mut Ui, c: &ErrorContext, shown: &str, l: Lang, t: &Tok
             RichText::new(l.t("Where the error starts", "Où l'erreur commence")).font(theme::bold(13.0)),
         );
         ui.horizontal(|ui| {
-            ui.label(format!("{} {}", l.t("Step:", "Étape :"), clip(&c.step, 60)));
+            ui.label(crate::tr!(
+                l,
+                "Step: {step}",
+                "Étape : {step}",
+                step = clip(&c.step, 60)
+            ));
             if c.step != shown {
-                let label = format!("{} {}", l.t("Show step", "Afficher l'étape"), clip(&c.step, 60));
+                let label = crate::tr!(
+                    l,
+                    "Show step {step}",
+                    "Afficher l'étape {step}",
+                    step = clip(&c.step, 60)
+                );
                 let r = ui.button(&label);
                 r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
                 if r.clicked() {
@@ -6216,22 +6432,23 @@ fn error_context_ui(ui: &mut Ui, c: &ErrorContext, shown: &str, l: Lang, t: &Tok
             }
         });
         if let Some(row) = c.row {
-            let mut at = format!("{} {}", l.t("Row", "Ligne"), row.saturating_add(1));
+            let mut at = crate::tr!(l, "Row {row}", "Ligne {row}", row = row.saturating_add(1));
             if let Some(col) = &c.column {
-                at.push_str(&format!(", {} “{}”", l.t("column", "colonne"), clip(col, 60)));
+                at.push_str(&crate::tr!(
+                    l,
+                    ", column “{col}”",
+                    ", colonne “{col}”",
+                    col = clip(col, 60)
+                ));
             }
             if let Some(v) = &c.value {
-                at.push_str(&format!(", {} {v}", l.t("value read:", "valeur lue :")));
+                at.push_str(&crate::tr!(l, ", value read: {v}", ", valeur lue : {v}", v));
             }
             ui.label(at);
         }
         if !c.expression.is_empty() {
             let head = match c.line {
-                Some(n) => format!(
-                    "{} {n}){}",
-                    l.t("The step's M (line", "Le M de l'étape (ligne"),
-                    l.t(":", " :")
-                ),
+                Some(n) => crate::tr!(l, "The step's M (line {n}):", "Le M de l'étape (ligne {n}) :", n),
                 None => l.t("The step's M:", "Le M de l'étape :").to_string(),
             };
             ui.label(RichText::new(head).color(t.text_dim));
@@ -6521,7 +6738,13 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
             let r = ui.label(RichText::new(&text).color(t.warn));
             // read out wherever the focus is: the error and the step where it starts
             let said = match &e.error_context {
-                Some(c) => format!("{text} {} {}", l.t("Step:", "Étape :"), c.step),
+                Some(c) => crate::tr!(
+                    l,
+                    "{text} Step: {step}",
+                    "{text} Étape : {step}",
+                    text,
+                    step = c.step
+                ),
                 None => text.clone(),
             };
             crate::keyboard::live_region(ui.ctx(), r.id, &said);
@@ -6538,10 +6761,11 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
                     .take(5)
                     .map(|(c, n)| format!("“{}” ({n})", clip(c, 40)))
                     .collect();
-                let text = format!(
-                    "⚠ {} {}",
-                    l.t("Error values in column", "Valeurs d'erreur dans la colonne"),
-                    cols.join(", ")
+                let text = crate::tr!(
+                    l,
+                    "⚠ Error values in column {cols}",
+                    "⚠ Valeurs d'erreur dans la colonne {cols}",
+                    cols = cols.join(", ")
                 );
                 let r = ui.label(RichText::new(&text).color(t.warn));
                 crate::keyboard::live_region(ui.ctx(), r.id, &text);
@@ -6573,7 +6797,7 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.0;
                                     let label =
-                                        format!("{} {n}", l.t("Change type of", "Modifier le type de"));
+                                        crate::tr!(l, "Change type of {n}", "Modifier le type de {n}", n);
                                     let r = ui.add_enabled_ui(!busy, |ui| {
                                         ui.menu_button(RichText::new(type_badge(ty)).small(), |ui| {
                                             for x in TYPES {
@@ -6619,7 +6843,7 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
                                     if menu.is_some() && !on {
                                         toggle = Some((n.clone(), false));
                                     }
-                                    let label = format!("{} {n}", l.t("Filter", "Filtrer"));
+                                    let label = crate::tr!(l, "Filter {n}", "Filtrer {n}", n);
                                     let open = filtering.as_deref() == Some(n.as_str());
                                     let r = widgets::small_button(ui, Icon::ChevronDown, "", !busy, open)
                                         .on_hover_text(&label);
@@ -6670,10 +6894,11 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
                 });
             if p.truncated {
                 ui.label(
-                    RichText::new(format!(
-                        "{} {PREVIEW_ROWS} {}",
-                        l.t("The first", "Les"),
-                        l.t("rows.", "premières lignes.")
+                    RichText::new(crate::tr!(
+                        l,
+                        "The first {max} rows.",
+                        "Les {max} premières lignes.",
+                        max = PREVIEW_ROWS
                     ))
                     .color(t.text_dim),
                 );
@@ -6725,10 +6950,7 @@ fn pct(x: f64, l: Lang) -> String {
     } else {
         format!("{n:.0}")
     };
-    match l {
-        Lang::Fr => format!("{n} %"),
-        Lang::En => format!("{n}%"),
-    }
+    crate::tr!(l, "{n}%", "{n} %", n)
 }
 
 /// Column quality under a column header: a bar of the valid, error and empty shares and the
@@ -6777,10 +6999,12 @@ fn quality_cell(ui: &mut Ui, name: &str, c: Option<&ColumnProfile>, l: Lang, t: 
                 );
             });
         }
-        let label = format!(
-            "{} {name}: {}",
-            l.t("Quality of", "Qualité de"),
-            summary.join(", ")
+        let label = crate::tr!(
+            l,
+            "Quality of {name}: {summary}",
+            "Qualité de {name} : {summary}",
+            name,
+            summary = summary.join(", ")
         );
         ui.allocate_response(egui::vec2(0.0, 0.0), egui::Sense::hover())
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
@@ -6814,14 +7038,20 @@ fn distribution_cell(ui: &mut Ui, name: &str, c: Option<&ColumnProfile>, l: Lang
                 t.accent,
             );
         }
-        let text = format!(
-            "{} {}, {} {}",
-            c.distinct,
-            l.t("distinct", "distinctes"),
-            c.unique,
-            l.t("unique", "uniques")
+        let text = crate::tr!(
+            l,
+            "{distinct} distinct, {unique} unique",
+            "{distinct} distinctes, {unique} uniques",
+            distinct = c.distinct,
+            unique = c.unique
         );
-        let label = format!("{} {name}: {text}", l.t("Distribution of", "Distribution de"));
+        let label = crate::tr!(
+            l,
+            "Distribution of {name}: {text}",
+            "Distribution de {name} : {text}",
+            name,
+            text
+        );
         ui.label(RichText::new(&text).small().color(t.text_dim))
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
     });
@@ -6860,9 +7090,13 @@ fn profiling_status(ui: &mut Ui, e: &Editor, l: Lang, t: &Tokens, acts: &mut Vec
             Some(Ok(p)) => {
                 ui.label(
                     RichText::new(format!(
-                        "· {} {}",
-                        p.rows,
-                        l.t("rows profiled", "lignes profilées")
+                        "· {}",
+                        crate::trn!(
+                            l,
+                            p.rows,
+                            ["{n} row profiled", "{n} rows profiled"],
+                            ["{n} ligne profilée", "{n} lignes profilées"]
+                        )
                     ))
                     .small()
                     .color(t.text_dim),
@@ -7042,19 +7276,19 @@ fn step_diff_pane(ui: &mut Ui, e: &Editor, l: Lang, t: &Tokens) {
     let added = rows.get("added").cloned().unwrap_or(Value::Null);
     let changed = rows.get("changed").filter(|c| c.is_object()).cloned();
     let mut summary = match &changed {
-        Some(c) => format!(
-            "{} {} {} {}",
-            n(c, "cells"),
-            l.t("values changed in place, in", "valeurs modifiées sur place, dans"),
-            n(c, "rows"),
-            l.t("rows", "lignes")
+        Some(c) => crate::tr!(
+            l,
+            "{cells} values changed in place, in {rows} rows",
+            "{cells} valeurs modifiées sur place, dans {rows} lignes",
+            cells = n(c, "cells"),
+            rows = n(c, "rows")
         ),
-        None => format!(
-            "{} {}, {} {}",
-            n(&removed, "count"),
-            l.t("rows removed", "lignes supprimées"),
-            n(&added, "count"),
-            l.t("rows added", "lignes ajoutées")
+        None => crate::tr!(
+            l,
+            "{count} rows removed, {count2} rows added",
+            "{count} lignes supprimées, {count2} lignes ajoutées",
+            count = n(&removed, "count"),
+            count2 = n(&added, "count")
         ),
     };
     if rows.get("order_kept") == Some(&Value::Bool(false)) {
@@ -7064,29 +7298,40 @@ fn step_diff_pane(ui: &mut Ui, e: &Editor, l: Lang, t: &Tokens) {
         items.iter().take(8).map(f).collect::<Vec<_>>().join(", ")
     };
     let mut parts = Vec::new();
-    for (key, en, fr) in [
-        ("added", "Columns added", "Colonnes ajoutées"),
-        ("removed", "Columns removed", "Colonnes supprimées"),
-    ] {
-        let items = list(&cols, key);
-        if !items.is_empty() {
-            parts.push(format!("{}: {}", l.t(en, fr), names(items, &|c| s(c, "column"))));
-        }
+    let items = list(&cols, "added");
+    if !items.is_empty() {
+        parts.push(crate::tr!(
+            l,
+            "Columns added: {names}",
+            "Colonnes ajoutées : {names}",
+            names = names(items, &|c| s(c, "column"))
+        ));
+    }
+    let items = list(&cols, "removed");
+    if !items.is_empty() {
+        parts.push(crate::tr!(
+            l,
+            "Columns removed: {names}",
+            "Colonnes supprimées : {names}",
+            names = names(items, &|c| s(c, "column"))
+        ));
     }
     let items = list(&cols, "renamed");
     if !items.is_empty() {
-        parts.push(format!(
-            "{}: {}",
-            l.t("Renamed", "Renommées"),
-            names(items, &|c| format!("{} → {}", s(c, "before"), s(c, "after")))
+        parts.push(crate::tr!(
+            l,
+            "Renamed: {names}",
+            "Renommées : {names}",
+            names = names(items, &|c| format!("{} → {}", s(c, "before"), s(c, "after")))
         ));
     }
     let items = list(&cols, "retyped");
     if !items.is_empty() {
-        parts.push(format!(
-            "{}: {}",
-            l.t("Type changed", "Type modifié"),
-            names(items, &|c| format!(
+        parts.push(crate::tr!(
+            l,
+            "Type changed: {names}",
+            "Type modifié : {names}",
+            names = names(items, &|c| format!(
                 "{} ({} → {})",
                 s(c, "column"),
                 s(c, "before"),
@@ -7110,12 +7355,12 @@ fn step_diff_pane(ui: &mut Ui, e: &Editor, l: Lang, t: &Tokens) {
     ui.allocate_ui(egui::vec2(ui.available_width(), DIFF_H), |ui| {
         ui.set_min_height(DIFF_H);
         ui.label(
-            RichText::new(format!(
-                "{} · {} {} {}",
-                l.t("Step changes", "Changements de l'étape"),
-                clip(&s(v, "step"), 40),
-                l.t("against", "par rapport à"),
-                clip(&s(v, "previous"), 40)
+            RichText::new(crate::tr!(
+                l,
+                "Step changes · {step} against {previous}",
+                "Changements de l'étape · {step} par rapport à {previous}",
+                step = clip(&s(v, "step"), 40),
+                previous = clip(&s(v, "previous"), 40)
             ))
             .font(theme::bold(13.0)),
         );
@@ -7132,13 +7377,14 @@ fn step_diff_pane(ui: &mut Ui, e: &Editor, l: Lang, t: &Tokens) {
                 Some(c) => {
                     for x in list(c, "first") {
                         ui.label(
-                            RichText::new(format!(
-                                "{} {}, {}: {} → {}",
-                                l.t("Row", "Ligne"),
-                                n(&x, "row").saturating_add(1),
-                                s(&x, "column"),
-                                clip(&cell(x.get("before").unwrap_or(&Value::Null), l), 40),
-                                clip(&cell(x.get("after").unwrap_or(&Value::Null), l), 40)
+                            RichText::new(crate::tr!(
+                                l,
+                                "Row {row}, {column}: {before} → {after}",
+                                "Ligne {row}, {column} : {before} → {after}",
+                                row = n(&x, "row").saturating_add(1),
+                                column = s(&x, "column"),
+                                before = clip(&cell(x.get("before").unwrap_or(&Value::Null), l), 40),
+                                after = clip(&cell(x.get("after").unwrap_or(&Value::Null), l), 40)
                             ))
                             .small()
                             .color(t.text_dim),
@@ -7203,10 +7449,18 @@ fn histogram_ui(ui: &mut Ui, column: &str, h: &Value, busy: bool, l: Lang, t: &T
         ui.spacing_mut().item_spacing.x = 2.0;
         for (from, to, k) in &bins {
             let range = format!("{} – {}", cell(from, l), cell(to, l));
-            let label = format!(
-                "{range}: {k} {}. {}",
-                l.t("rows", "lignes"),
-                l.t("Filter to this range", "Filtrer sur cette plage")
+            let label = crate::trn!(
+                l,
+                k,
+                [
+                    "{range}: {n} row. Filter to this range",
+                    "{range}: {n} rows. Filter to this range"
+                ],
+                [
+                    "{range} : {n} ligne. Filtrer sur cette plage",
+                    "{range} : {n} lignes. Filtrer sur cette plage"
+                ],
+                range
             );
             let (rect, r) = ui.allocate_exact_size(egui::vec2(bw - 2.0, height), egui::Sense::click());
             let fill = if r.hovered() || r.has_focus() {
@@ -7236,14 +7490,13 @@ fn histogram_ui(ui: &mut Ui, column: &str, h: &Value, busy: bool, l: Lang, t: &T
     };
     ui.label(RichText::new(format!("{lo} – {hi}")).small().color(t.text_dim));
     ui.label(
-        RichText::new(format!(
-            "{} {} · {} {} · {} {}",
-            l.t("Binned", "Répartis"),
-            n("binned"),
-            l.t("Null", "Null"),
-            n("nulls"),
-            l.t("Error", "Erreur"),
-            n("errors"),
+        RichText::new(crate::tr!(
+            l,
+            "Binned {binned} · Null {nulls} · Error {errors}",
+            "Répartis {binned} · Null {nulls} · Erreur {errors}",
+            binned = n("binned"),
+            nulls = n("nulls"),
+            errors = n("errors")
         ))
         .small()
         .color(t.text_dim),

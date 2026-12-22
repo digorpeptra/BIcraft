@@ -628,6 +628,25 @@ lock). Every run reopens its output with BIcraft's reader before replacing the f
   Desktop-refreshed files point at CSV files outside the scratch folder, and
   `sources.rebase` refuses a PBIX with stored rows).
 
+### Text columns made canonical once (2026-12-22)
+
+G236, on the engine bench's `bigdim` file (10 M sales in three files, 2 M customers whose name is
+unique), release builds without and with the change, three alternating pairs of fresh processes
+(five sessions for the relationship checks), other builds running on the machine. The 220 storage
+files written are the same byte for byte in both; the metadata differs in its times only.
+
+| Run | Before | After | Processor load at the start |
+|---|---:|---:|---|
+| Refresh `Client` only | 46.6 to 54.4 s | 22.3 to 29.0 s | 26 to 76 % |
+| Refresh every table (`--full`) | 37.2 to 41.6 s | 26.1 to 35.0 s | 27 to 85 % |
+| `relationship.add` to the whole-number key of `Client` | 1.50 to 1.58 s | 0.41 to 0.48 s | 3 to 42 % |
+| `relationship.add` to the text name of `Client` | 2.32 to 2.40 s | 1.72 to 1.85 s | 3 to 42 % |
+
+The relationship checks gain mostly from the keys compared without being formatted as text.
+Reading the distinct values instead of the rows was timed apart, both builds with the new keys (ten
+alternating pairs): the text name took 1.80 to 1.91 s instead of 1.94 to 2.11 s, the whole-number
+key 0.40 to 0.63 s instead of 0.44 to 0.51 s, within the noise.
+
 ## Tables over 16.7 M rows (2026-12-01)
 
 G50: a structural save or a PBIX refresh wrote at most 16,777,216 rows a table, and held one
@@ -1169,6 +1188,203 @@ The fact's read itself, as the visual's note gives it, went from 5.01 s to 2.77 
 of `dq.pg.rows` is mostly decoding the rows the server sends (about 2.5–2.9 s); its runs vary by
 about 1.5 s.
 
+### After G212, a continuous axis reduced from its codes (2026-12-21)
+
+A line over a continuous axis of 1,000,000 categories draws its whole range reduced to at most
+3,500 points ([render.md](render.md#continuous-axes-past-their-points-2026-12-20-35)). The
+second step of G212 takes those points straight from the column store's codes, without a group,
+a row or a JSON value per category. Case: a PBIX of one 1,000,000-row table built by BIcraft
+(`X` whole numbers 0–999,999, `D` the dates from 1900-01-01, `Y` a sum with a spike), saved and
+reopened by `bicraft-cli run`, a line of Sum(Y) by X and one by D. Release builds of this
+branch and of the first step (commit 7cb632f5), run in turn on one Windows laptop at 24–46 % CPU
+load from other sessions (indicative).
+
+| Case | First step | Codes |
+|---|---:|---:|
+| `visual.rows`, number axis (wall time less the open, median of 9; range) | 538 ms (480–562 ms) | 203–221 ms (187–251 ms) |
+| `visual.rows`, date axis (same) | 911 ms (878–953 ms) | 207–214 ms (200–245 ms) |
+| Evaluation of the whole range (`evaluation_ms`, 12 runs), number axis | — | 125–152 ms |
+| Same, date axis | — | 121–162 ms |
+| Same pinned to one core (5 runs each), number / date | — | 115–120 ms / 119–139 ms |
+
+The two "Codes" medians are two series of 9 runs. The rest of `visual.rows` beyond the
+evaluation is writing the 3,499 rows kept as JSON. Before G212 the same range took 3.6–5.3 s.
+
+### After G233, rows sorted by keys made once (2026-12-22)
+
+Sorting many rows by text built both texts' collation keys at every comparison, on one thread.
+Each row's keys are now made at most twice and the rows sorted by blocks on the scan pool
+([storage-engine.md](storage-engine.md), "Sorting many rows"). Case: a PBIX built by BIcraft of
+10 M sales and 2,000,000 customers, whose names are stored in order ("in order"), and the same
+customers under shuffled, accented names ("shuffled"). One release build with the change switched
+off and on, run in turn, a new process and an emptied cache each time, aggregations off, on one
+Windows laptop at 48–100 % CPU load from other sessions (indicative). Ranges of 3 runs; every
+answer is the same off and on.
+
+| Case | Before | After |
+|---|---:|---:|
+| Slicer of 2,000,000 customers, shuffled | 166–182 s | 5.5–5.7 s |
+| Same, in order | 6.6–7.7 s | 3.4–3.5 s |
+| Table of 2,000,000 customers and their sales, in order | 93–122 s | 10.9–13.8 s |
+| Table of 200,000 rows, store × product | 10.0–12.3 s | 1.7–2.1 s |
+| Table of 60,000 rows, product × month | 3.2–3.7 s | 1.4–1.7 s |
+| `ORDER BY` a stored text of 2,000,000 values, shuffled | 85–94 s | 5.2–5.4 s |
+| Same, in order | 3.2–3.5 s | 3.3–3.9 s |
+| `ORDER BY` a computed text, shuffled | 97–107 s | 11.5–12.1 s |
+| `TOPNSKIP` over 2,000,000 customers, shuffled | 93–96 s | 10.3–11.2 s |
+| Data view sorted by name, shuffled | 13.6–15.5 s | 2.9–3.4 s |
+| A filter's value list (`column.values`), shuffled | 13.5–14.1 s | 2.5–2.7 s |
+
+An `ORDER BY` whose rows already come in order gains nothing: the old sort compared each row once.
+Peak memory is the same within 2 % but for `ORDER BY` and `TOPNSKIP`, 3 to 6 % more (1,487 →
+1,571 MiB at most for the shuffled `ORDER BY`).
+
+A `SUMMARIZE` of the 10 M sales by customer and year makes more than the 2,000,000 rows a table
+may hold. Its groups are now counted from the columns' codes before a row is read as values, same
+machine and method, 3 runs: refused in 3.6–4.2 s instead of 46–50 s, 825 MiB at the peak instead of
+4,427. A grouping counted this way and then kept (60,000 groups of the same sales, 2 runs) shows
+no cost above the noise: 62–64 s before, 62–74 s after.
+
+The same day, the ends of a text column stopped ranking all of it
+([storage-engine.md](storage-engine.md), "Ranks and ends of a large column"). Same model, shuffled
+names, two release builds run in turn on the same laptop shared with other sessions, a new process
+and an emptied cache for each case but the two `TOPN`, which share one (indicative). Ranges of 3 runs, 5 for
+`FIRSTNONBLANK` before, run apart from the 3 after; every answer is the same.
+
+| Query over 2,000,000 names | Before | After | Peak before | Peak after |
+|---|---:|---:|---:|---:|
+| `MIN` | 13.3–17.7 s | 0.5–0.6 s | 2,538 MiB | 951 MiB |
+| `MAX` | 13.9–15.6 s | 0.5–0.8 s | 2,537 MiB | 936 MiB |
+| `FIRSTNONBLANK(…, 1)` | 171–505 s | 1.1–2.3 s | 1,005 MiB | 936 MiB |
+| `TOPN` of 10 names, first | 30.3–41.4 s | 4.3–10.3 s | 1,677 MiB | 1,663 MiB |
+| `TOPN` of 10 names, last | 28.1–51.1 s | 1.6–3.0 s | 1,677 MiB | 1,663 MiB |
+
+Before and after alike, the next `MIN` or `MAX` of the column is immediate.
+
+### After G240, sets of customers kept as codes (2026-12-22)
+
+New, returning and best customers were sets of values: each customer was looked up by key, and its
+first purchase date or its rank evaluated on its own. The sets now stay codes of the column, and one
+value per customer is one grouped scan ([storage-engine.md](storage-engine.md), "Sets of
+customers", "One value per customer"). Same model of 10 M sales and 2,000,000 customers, five years
+of dates, a release build without G233's ranks and G240 and one with both, run in turn on the same
+laptop shared with other sessions, an emptied cache for each query (indicative). Ranges of 4 runs; every
+answer is the same, and three of the 60 months, asked one by one, agree where the old build gives no answer
+for all.
+
+| Measure | Before | After |
+|---|---:|---:|
+| New customers by year, `EXCEPT` with the earlier buyers | 9.2–47.1 s | 1.0–5.8 s |
+| Same by month (60 months) | no answer in 600 s (1 run) | 3.9–10.9 s |
+| New customers by year, `FILTER` on the first purchase date | 32.3–118.9 s | 0.8–3.5 s |
+| Customers whose first purchase is after a date, `ADDCOLUMNS` then `FILTER` | 11.6–36.2 s | 1.8–5.3 s |
+| Returning customers by year, `INTERSECT` | 9.4–28.9 s | 0.6–1.4 s |
+| Customers over an amount, `ADDCOLUMNS` then `FILTER` | 2.7–19.9 s | 0.5–1.6 s |
+| Sales of those customers, by segment | 5.5–16.3 s | 1.6–3.8 s |
+| Customers over an amount, `FILTER` alone | 0.7–2.3 s | 0.5–1.2 s |
+| `RANKX(ALL(customers), …)` for every customer, `SUMMARIZECOLUMNS` | 11.7–33.5 s | 1.5–5.6 s |
+| Same, `ADDCOLUMNS` | no answer in 600 s (1 run) | 1.7–4.3 s |
+
+`FILTER` alone was already one grouped scan: its two ranges overlap, no gain is claimed. Peak memory
+over the whole series, the two queries without an answer left out: 3,578 MiB before, 2,190 MiB after.
+
+## Power Query steps by blocks (2026-12-22)
+
+G248: the M evaluator's steps on columns, over blocks, instead of row by row
+([formats/data-sources.md](formats/data-sources.md), *Steps by blocks*). The same release build
+(without LTO) evaluates each query row by row (`SourceOptions::by_rows`), then on columns. Ranges
+of 3 runs on one Windows laptop (the one of [Machine](#machine), 20 threads) while other sessions
+compiled (10 to 14 compiler processes), so indicative; the load is the processor's when the runs
+start. The first bench checks that both ways give the same table.
+
+The queries of `crates/data/examples/m_steps_bench.rs` over generated CSV files of 1,000,000 rows
+(`wide`: 250,000 rows of 24 columns): `steps`, the 30 applied steps of the editor's speed test, a
+merge with a small table and a group by included; `wide`, a type change on every column, a filter
+and a computed column; `merge`, 1,000,000 orders joined to 200,000 clients, two columns expanded, a
+group by of 40,000 names. *Preview* reads the first 200 rows of the last step, *whole* all of them.
+
+| Query | Row by row | By blocks |
+|---|---:|---:|
+| `steps`, preview | 43.0–45.8 s | 0.74–0.81 s |
+| `steps`, whole | 42.5–46.4 s | 0.79–1.03 s |
+| `wide`, preview | 0.43–0.46 s | 0.22–0.25 s |
+| `wide`, whole | 9.0–10.2 s | 0.47–0.53 s |
+| `merge`, preview | 14.1–16.4 s | 0.89–1.00 s |
+| `merge`, whole | 16.0–18.7 s | 0.89–0.91 s |
+
+Load at the start of each query: 93 to 96 %.
+
+The editor and a refresh, through the engine's commands (the editor's speed test of
+`crates/ui/src/tests/pq_speed_tests.rs`; `model.refresh` of a PBIX holding the one table, every
+query run again):
+
+| Action | Row by row | By blocks | Load |
+|---|---:|---:|---|
+| Open the editor on `steps`, last step shown (window) | 29.9–42.5 s | 0.63–0.88 s | 66–100 % |
+| Click five steps in a row (two previews read) | 1.2–1.5 s | 0.42–0.58 s | same |
+| Refresh `steps` (24 rows stored) | 30.8–39.1 s | 0.80–0.91 s | 77–100 % |
+| Refresh the first 19 steps, before the group by (884,444 rows, 11 columns stored) | 33.6–40.2 s | 3.8–4.0 s | same |
+| Refresh `wide` (249,973 rows, 23 columns stored) | 12.1–14.6 s | 1.9–2.1 s | same |
+| Refresh `merge` (40,000 rows stored) | 19.7–23.9 s | 2.9–3.7 s | same |
+
+What a refresh does after M, encoding the rows and writing the file, did not change, so it is now
+a large part of it (from the command's `phases_ms`, medians of the 3 runs):
+
+| Refresh | M, row by row | M, by blocks | Encoding (by blocks) | Encoding's share, before → after |
+|---|---:|---:|---:|---:|
+| `steps` | 34.0 s | 0.80 s | 0.04 s | under 1 % → 5 % |
+| Its first 19 steps | 38.0 s | 1.96 s | 1.85 s | 3 % → 46 % |
+| `wide` | 11.1 s | 0.77 s | 1.12 s | 10 % → 56 % |
+| `merge` | 17.8 s | 1.06 s | 2.53 s | 13 % → 70 % |
+
+### From the columns to the file (2026-12-22)
+
+G248, second lot: a refresh codes M's columns without a value per cell, encodes a table's columns
+several at once and sorts texts on keys made once ([formats/data-sources.md](formats/data-sources.md),
+*From the columns to the file*). The same release build (without LTO), the change off then on, 3 runs
+each, same laptop beside other sessions' builds; `crates/engine/examples/refresh_bench.rs`, CSV
+files of 1,000,000 rows (`wide`: 250,000). `names` stores 1,000,000 distinct texts. *M* includes
+making the coded columns.
+
+| Refresh | M, off | M, on | Encoding, off | Encoding, on | Total, off | Total, on | Load, off / on |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `steps` (24 rows) | 0.51–0.62 s | 0.52–0.55 s | 0.03 s | 0.03 s | 0.58–0.68 s | 0.57–0.61 s | 99 / 100 % |
+| Its first 19 steps (884,444 rows, 11 columns) | 0.99–1.13 s | 0.57–0.59 s | 0.90–0.99 s | 0.64–0.68 s | 1.98–2.22 s | 1.30–1.36 s | 71 / 32 % |
+| `wide` (249,973 rows, 23 columns) | 0.53–0.60 s | 0.28–0.31 s | 0.74–0.89 s | 0.27–0.32 s | 1.39–1.51 s | 0.62–0.72 s | 34 / 38 % |
+| `merge` (40,000 rows) | 0.63–0.74 s | 0.61–0.65 s | 1.66–1.79 s | 0.12–0.16 s | 2.44–2.55 s | 0.79–0.81 s | 39 / 42 % |
+| `names` (1,000,000 rows) | 2.1–2.3 s | 2.0–2.1 s | 11.9–57.1 s | 4.0–4.2 s | 14.2–59.5 s | 6.3–6.4 s | 13 / 54 % |
+
+One run of `names` without the change took 59.5 s, the two others 14.2 and 16.7 s; the machine was
+shared and the cause was not looked for. The table files written with the change off and on are the
+same byte for byte (`rows`, `wide`, `merge` and `names`, 272 files).
+
+### Aggregations and row functions (2026-12-22)
+
+G248, third lot: the usual aggregations of `Table.Group`, and row functions with `let`, `try`, `is`,
+`List.Contains` and an optional field, run by blocks. The query `group` of `m_steps_bench`: over
+1,000,000 orders of 200,000 clients, two added columns and a filter made of these, then a group by
+client with eight aggregations. Same release build (without LTO), the change off then on, 3 runs each,
+same laptop beside other sessions' builds; M alone, no file written.
+
+| Query | Row by row | By blocks, change off | By blocks, change on | Load, off / on |
+|---|---:|---:|---:|---:|
+| `group`, preview | 13.0–15.6 s | 7.4–7.6 s | 0.31–0.33 s | 29 / 12 % |
+| `group`, whole | 13.6–15.9 s | 7.0–7.6 s | 0.35–0.42 s | same |
+| `merge`, preview | 10.3–11.0 s | 0.53–0.57 s | 0.39–0.59 s | 15 / 25 % |
+
+### Steps that reshape tables (2026-12-22)
+
+G248, fourth lot: `Table.Combine`, unpivot, pivot, split and combined columns, records expanded and
+every kind of join on columns. The query `shape` of `m_steps_bench`: 1,000,000 orders combined with
+100,000 of them, one column split in two then put together, a full join with 200,000 clients, four
+columns unpivoted, then pivoted back. Same release build (without LTO), the change off then on, 3 runs
+each, same laptop beside other sessions' builds; M alone, no file written.
+
+| Query | Row by row | Change off | Change on | Load, off / on |
+|---|---:|---:|---:|---:|
+| `shape`, preview | 20.0–22.4 s | 15.9–16.5 s | 1.69–1.73 s | 23 / 18 % |
+| `shape`, whole | 21.6–28.6 s | 19.6–20.9 s | 2.1–2.4 s | same |
+
 ## The DAX engine bench
 
 `cargo xtask engine-bench` runs 22 DAX queries, shaped like report visuals, through BIcraft's
@@ -1216,7 +1432,7 @@ and the memory budget and limit in [beyond RAM](beyond-ram.md).
 
 ### Data and reference results
 
-`xtask/engine-bench/run.ps1` builds one tier end to end in `<data-dir>\r<N>` (Windows only):
+`oracles/engine-bench/run.ps1` builds one tier end to end in `<data-dir>\r<N>` (Windows only):
 
 | Step | What it does |
 |---|---|
@@ -1263,7 +1479,7 @@ times are not counted. The bench times BIcraft only.
 $env:CARGO_TARGET_DIR = '<target-dir>'
 cargo build --release -p bicraft-cli -p xtask
 # one tier end to end: seed, refresh in Desktop + ImageSave, reference results, BIcraft, compare
-powershell -ExecutionPolicy Bypass -File xtask\engine-bench\run.ps1 -Rows 1000000 -Data <data-dir> -Target <target-dir>
+powershell -ExecutionPolicy Bypass -File oracles\engine-bench\run.ps1 -Rows 1000000 -Data <data-dir> -Target <target-dir>
 #   -Steps desktop,bicraft,compare reuses the tier's bench.pbix; -Only Q01,Q05 runs a subset
 #   -Variant bigdim|skew: the variants (r<N>-<variant>)
 #   -Steps own,bicraft: data encoded by BIcraft, no Desktop
@@ -1275,7 +1491,7 @@ powershell -ExecutionPolicy Bypass -File xtask\engine-bench\run.ps1 -Rows 100000
 their data with BIcraft only:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File xtask\engine-bench\run.ps1 -Rows 10000000 -Variant bigdim -Steps own,bicraft -Data <data-dir> -Target <target-dir>
+powershell -ExecutionPolicy Bypass -File oracles\engine-bench\run.ps1 -Rows 10000000 -Variant bigdim -Steps own,bicraft -Data <data-dir> -Target <target-dir>
 ```
 
 The fact of a variant is written in one file and one partition per 4 M lines (BIcraft's M read
@@ -1585,6 +1801,114 @@ after the release build, 2026-10-29; a debug build took 260-440 s per test).
 In process (`variant_micro`, 4 M sales) and on a large model (`query_overhead_micro`: 200 extra
 tables, 2,000 measures; a card query 4.27 → 0.56 ms, a constant 1.33 → 0.22 ms), see
 [storage engine](storage-engine.md), "Big dimensions, skewed data and per-query costs".
+
+### Margins and running totals (2026-12-22)
+
+The `bigdim` data (10 M sales, 2 M customers), release client, a build without and with each
+change run in turn, 3 rounds, `dax.clear_cache` before every query, ranges over the rounds. A
+Windows laptop shared with other builds (processor load 47–99 % at the start of the rounds). The
+results were identical in every round. BIcraft's own numbers.
+
+**Sums of products** (G234, [storage engine](storage-engine.md#sums-of-products-preview_eval_linearrs-2026-12-22-g234)):
+`SUMX(Ventes, Ventes[Montant] - Ventes[Quantite] * RELATED(Produit[PrixCatalogue]))`.
+
+| Query | Before | After |
+|---|---:|---:|
+| the margin alone (`ROW`) | 15.5–17.8 s | 47–54 ms |
+| by month (`SUMMARIZECOLUMNS`) | 15.2–18.0 s | 29–35 ms |
+| by month, one cell at a time (`ADDCOLUMNS`, `CALCULATE`) | 15.2–16.2 s | 20–23 ms |
+| one product by category, already a grouped scan | 3–13 ms | 3–4 ms |
+
+**Running totals by date** (G235, [storage engine](storage-engine.md#conditions-of-a-filter-preview_eval_oncers-2026-12-22-g235)):
+`SUMMARIZECOLUMNS(Calendrier[Date], "c", CALCULATE([CA], …))` with each filter below, one cell per
+date; processor load 13–55 % at the start of the rounds.
+
+| Filter | Before | After |
+|---|---:|---:|
+| `FILTER(ALL(Calendrier[Date]), Calendrier[Date] <= MAX(Calendrier[Date]))` | 4.7–5.5 s | 203–230 ms |
+| the same with `VAR d = MAX(Calendrier[Date])` outside the `FILTER` | 129–157 ms | 139–178 ms |
+| `FILTER(ALL(Calendrier), Calendrier[Date] <= MAX(Calendrier[Date]))` | 11.0–11.7 s | 8.3–10.0 s |
+| `FILTER(ALLSELECTED(Calendrier), Calendrier[Date] <= MAX(Calendrier[Date]))` | 11.2–11.5 s | 8.2–9.5 s |
+
+**Running totals over the whole date table** (G235, [storage engine](storage-engine.md),
+"Aggregations"): the filter on the date table's rows is now read as codes of its key, a grouping
+column of a scan the cells share after the first 16, as a filter on one column is. The same
+release client with the change off and on, 3 interleaved rounds, `dax.clear_cache` before every
+query; processor load 25–45 % at the start of the runs. The results were identical in every round.
+
+| Query | Before | After |
+|---|---:|---:|
+| sales by date, `FILTER(ALL(Calendrier), Calendrier[Date] <= MAX(Calendrier[Date]))` | 5.7–5.8 s | 144–184 ms |
+| the same with `ALLSELECTED(Calendrier)` | 5.5–5.6 s | 119–164 ms |
+| margin (sum of products, G234) by date, `ALL(Calendrier)` | 14.7–15.3 s | 367–418 ms |
+| `DISTINCTCOUNT` of 2 M clients by month, `ALL(Calendrier)`: still one scan per cell | 442–583 ms | 484–533 ms |
+| sales by product, `FILTER(ALL(Calendrier), Calendrier[Annee] = 2023)`: unchanged path | 57–65 ms | 58–67 ms |
+| six such constant filters in one table: unchanged path | 194–200 ms | 198–216 ms |
+
+### Distinct counts over periods (2026-12-22)
+
+G237, on the `bigdim` file (10 M sales, 2 M customers), without aggregations: `[Nb clients]`
+(`DISTINCTCOUNT` of the customer key) over a period for every row of a table. Release builds
+without and with the change, three alternating rounds, results cleared before each run, other
+builds running (processor load 40 to 91 % when a query's rounds started). The answers are the
+same in every round. A run at higher load (48 to 99 %) gave 2.2 to 20.3 s before and 0.88 to
+1.20 s after.
+
+| Query | Before | After |
+|---|---:|---:|
+| Rolling 28 days, by day | 5.59 to 6.28 s | 0.81 to 0.88 s |
+| Rolling 7 days, by day | 1.52 to 1.57 s | 0.61 to 0.66 s |
+| Year to date, by month | 2.04 to 2.08 s | 0.57 to 0.59 s |
+
+The union of a period's days counts with a bitmap of the column's codes from one id per 128
+codes, and sorts the ids below. The threshold comes from one union timed alone, in and out of
+that range (2 and 30 sorted lists, best of 9 runs), how many times as fast the bitmap is:
+
+| Codes in the column | 1 id per code | 1 per 32 | 1 per 128 | 1 per 256 | 1 per 512 | 1 per 2,048 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 200,000 | 17 to 36 | 12 | 4.3 to 5.4 | 2.7 to 2.9 | 1.5 to 1.6 | 0.5 to 0.6 |
+| 2 M | 19 to 30 | 7.8 to 7.9 | 2.3 to 3.0 | 1.4 to 1.5 | 0.9 | 0.2 to 0.3 |
+| 20 M | 20 to 39 | 7.8 to 10 | 1.9 to 3.0 | 1.3 to 1.5 | 0.7 to 0.8 | 0.1 to 0.2 |
+| 100 M | 20 to 37 | 4.1 to 13 | 2.2 to 3.6 | 1.2 to 1.8 | 0.4 to 0.8 | 0.2 to 0.3 |
+
+Keeping the bitmap from one period to the next gained little where the ids are many (the marking
+is the cost there), so each union makes its own.
+
+### Composite measures and detail tables (2026-12-22)
+
+G238, on the `bigdim` file (10 M sales, 2 M customers whose name is unique), one release client with
+the change off and on, three alternating rounds of fresh processes. A Windows laptop shared with
+other builds (processor load 2 to 39 % when a run started; the client ran at a low priority). Where
+both give an answer it is the same. "Refused" is the message the visual showed. BIcraft's own
+numbers.
+
+**Measures made of several values, in a query** ([storage
+engine](storage-engine.md#composite-measures-preview_eval_cellsrs-2026-12-22-g238)): evaluation time;
+`PM` is `DIVIDE([CA], [Qte])`, `Evolution` this year's sales against last year's.
+
+| Query | Before | After |
+|---|---:|---:|
+| by customer (2 M): sales, `PM`, a share, the 501 best | 19.8 s to over the 40 s allowed | 4.2–5.9 s |
+| by customer: sales, last year's, `Evolution`, the 501 best | over the 40 s allowed | 1.1–3.1 s |
+| by store and product (200,000 rows): sales, `PM` | 1.4–3.8 s | 0.5–1.6 s |
+| by product and month (60,000 rows): sales, last year's, `Evolution` | 3.3–8.9 s | 0.28–0.65 s |
+
+**On the canvas** (the first 1,000 rows of a table, a whole matrix), through `perf.refresh`:
+
+| Visual | Before | After |
+|---|---:|---:|
+| table by customer: sales, `PM`, a share | refused | 3.8–12.0 s |
+| table by customer: sales, `Evolution` | refused | 3.5–8.7 s |
+| matrix by product and month: sales, `Evolution` | refused | 0.10–0.17 s |
+| matrix by store and product: sales, `PM` (the row-by-row evaluator's in both) | 1.7–7.6 s | 1.8–3.4 s |
+| date, customer, product ([first rows](storage-engine.md#first-rows-of-a-large-table-2026-12-22-g238)) | refused after 2.0–3.3 s | 6.1–10.8 s, then 3.1–7.1 s |
+| date, customer, product, sales, quantity | refused after 2.2–5.1 s | 5.4–10.8 s, then 5.2–9.2 s |
+
+A detail table's first window past those rows takes 3.5 to 10.3 s and holds 100,000 rows: the next
+ones among them take 10 ms or less, one past them 4.2 to 16.2 s. The table by customer holds more
+than the memory kept for windows, so each of its windows is evaluated again (3.6 to 13.1 s). The
+same detail table sorted by its sales is refused as before, and as its export is: it has more than
+8,000,000 groups.
 
 ### Engine changes, before and after (2026-10-24 to 2026-10-25)
 

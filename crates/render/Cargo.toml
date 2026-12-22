@@ -20,6 +20,9 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "si
 # pulls in (epaint), so the tree carries one font stack.
 skrifa = { version = "0.49", default-features = false, features = ["std"] }
 harfrust = { version = "0.15", default-features = false, features = ["std"] }
+# The fonts a server sends the browser app hold the glyphs asked only (src/face_server.rs; MIT OR
+# Apache-2.0; TrueType and CFF outlines, without its CFF2 feature: one dependency, rustc-hash).
+subsetter = { version = "0.2.6", default-features = false }
 resvg = { version = "0.48", default-features = false }
 zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
 gif = { version = "0.14", default-features = false, features = ["std"] }
@@ -33,6 +36,8 @@ web-time = "1.1"
 
 [dev-dependencies]
 bicraft-env.workspace = true
+# the built-in report themes (the slicer boxes' contrast in each)
+bicraft-visuals.workspace = true
 
 [lints]
 workspace = true

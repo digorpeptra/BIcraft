@@ -368,12 +368,39 @@ pub fn mark_dates(cards: &mut [Card], snap: &Value) {
     }
 }
 
-/// The relative ranges, as `relative.range` names them, with their words (EN, FR).
-pub const REL_RANGES: &[(&str, &str, &str)] = &[
-    ("last", "is in the last", "est dans les derniers"),
-    ("this", "is in this", "est dans la période en cours"),
-    ("next", "is in the next", "est dans les prochains"),
-];
+/// The relative ranges, as `relative.range` names them.
+pub const REL_RANGES: [&str; 3] = ["last", "this", "next"];
+
+/// The words of a relative range around its number and its period: the range's own (the list
+/// shows them), those between the two, those after the period.
+fn range_words(range: &str, l: Lang) -> [&'static str; 3] {
+    let ([range, between], after) = match range {
+        "this" => {
+            let ([this], after) = crate::i18n::around!(
+                l,
+                "is in this {unit}",
+                "est dans la période en cours {unit}",
+                unit
+            );
+            ([this, ""], after)
+        }
+        "next" => crate::i18n::around!(
+            l,
+            "is in the next {n} {unit}",
+            "est dans les prochains {n} {unit}",
+            n,
+            unit
+        ),
+        _ => crate::i18n::around!(
+            l,
+            "is in the last {n} {unit}",
+            "est dans les derniers {n} {unit}",
+            n,
+            unit
+        ),
+    };
+    [range, between, after]
+}
 
 /// The relative date periods, as `relative.unit` names them, with their words (EN, FR).
 pub const REL_DATE_UNITS: &[(&str, &str, &str)] = &[
@@ -390,12 +417,6 @@ pub const REL_DATE_UNITS: &[(&str, &str, &str)] = &[
 pub const REL_TIME_UNITS: &[(&str, &str, &str)] =
     &[("minutes", "Minutes", "Minutes"), ("hours", "Hours", "Heures")];
 
-fn rel_words(list: &[(&str, &'static str, &'static str)], code: &str, l: Lang) -> String {
-    list.iter()
-        .find(|x| x.0 == code)
-        .map_or_else(|| code.to_string(), |x| l.t(x.1, x.2).to_string())
-}
-
 /// A relative condition in words: `is in the last 3 days`, `is in this month`, `est dans les 2
 /// dernières semaines calendaires`.
 pub fn relative_words(rel: &Value, l: Lang) -> String {
@@ -405,62 +426,191 @@ pub fn relative_words(rel: &Value, l: Lang) -> String {
     let today = rel.get("include_today").and_then(Value::as_bool).unwrap_or(true);
     let calendar = unit.starts_with("calendar_");
     let base = unit.trim_start_matches("calendar_");
-    // (EN singular, EN plural, FR singular, FR plural, FR feminine)
-    let (en1, en, fr1, fr, fem) = match base {
-        "weeks" => ("week", "weeks", "semaine", "semaines", true),
-        "months" => ("month", "months", "mois", "mois", false),
-        "years" => ("year", "years", "année", "années", true),
-        "minutes" => ("minute", "minutes", "minute", "minutes", true),
-        "hours" => ("hour", "hours", "heure", "heures", true),
-        _ => ("day", "days", "jour", "jours", false),
-    };
-    let mut t = match l {
-        Lang::En => {
-            let cal = if calendar { "calendar " } else { "" };
-            match range {
-                "this" => format!("is in this {en1}"),
-                r => format!(
-                    "is in the {} {n} {cal}{}",
-                    if r == "next" { "next" } else { "last" },
-                    if n == 1 { en1 } else { en }
-                ),
-            }
+    // whole phrases: the words around the unit agree with it in many languages
+    let next = range == "next";
+    let mut t = if range == "this" {
+        match base {
+            "minutes" => l.t("is in this minute", "est dans cette minute"),
+            "hours" => l.t("is in this hour", "est dans cette heure"),
+            "weeks" => l.t("is in this week", "est dans cette semaine"),
+            "months" => l.t("is in this month", "est dans ce mois"),
+            "years" => l.t("is in this year", "est dans cette année"),
+            _ => l.t("is in this day", "est dans ce jour"),
         }
-        _ => {
-            let cal = match (calendar, n == 1) {
-                (false, _) => "",
-                (true, true) => " calendaire",
-                (true, false) => " calendaires",
-            };
-            let next = range == "next";
-            match (range, n == 1) {
-                ("this", _) => {
-                    let det = if fem { "cette" } else { "ce" };
-                    format!("est dans {det} {fr1}")
-                }
-                (_, true) => {
-                    let (det, adj) = match (fem, next) {
-                        (true, true) => ("la", "prochaine"),
-                        (true, false) => ("la", "dernière"),
-                        (false, true) => ("le", "prochain"),
-                        (false, false) => ("le", "dernier"),
-                    };
-                    format!("est dans {det} {adj} {fr1}{cal}")
-                }
-                (_, false) => {
-                    let adj = match (fem, next) {
-                        (true, true) => "prochaines",
-                        (true, false) => "dernières",
-                        (false, true) => "prochains",
-                        (false, false) => "derniers",
-                    };
-                    format!("est dans les {n} {adj} {fr}{cal}")
-                }
-            }
+        .to_string()
+    } else {
+        match (base, calendar, next) {
+            ("minutes", _, true) => crate::trn!(
+                l,
+                n,
+                ["is in the next {n} minute", "is in the next {n} minutes"],
+                [
+                    "est dans la prochaine minute",
+                    "est dans les {n} prochaines minutes"
+                ]
+            ),
+            ("minutes", _, false) => crate::trn!(
+                l,
+                n,
+                ["is in the last {n} minute", "is in the last {n} minutes"],
+                [
+                    "est dans la dernière minute",
+                    "est dans les {n} dernières minutes"
+                ]
+            ),
+            ("hours", _, true) => crate::trn!(
+                l,
+                n,
+                ["is in the next {n} hour", "is in the next {n} hours"],
+                [
+                    "est dans la prochaine heure",
+                    "est dans les {n} prochaines heures"
+                ]
+            ),
+            ("hours", _, false) => crate::trn!(
+                l,
+                n,
+                ["is in the last {n} hour", "is in the last {n} hours"],
+                ["est dans la dernière heure", "est dans les {n} dernières heures"]
+            ),
+            ("weeks", true, true) => crate::trn!(
+                l,
+                n,
+                [
+                    "is in the next {n} calendar week",
+                    "is in the next {n} calendar weeks"
+                ],
+                [
+                    "est dans la prochaine semaine calendaire",
+                    "est dans les {n} prochaines semaines calendaires"
+                ]
+            ),
+            ("weeks", true, false) => crate::trn!(
+                l,
+                n,
+                [
+                    "is in the last {n} calendar week",
+                    "is in the last {n} calendar weeks"
+                ],
+                [
+                    "est dans la dernière semaine calendaire",
+                    "est dans les {n} dernières semaines calendaires"
+                ]
+            ),
+            ("weeks", false, true) => crate::trn!(
+                l,
+                n,
+                ["is in the next {n} week", "is in the next {n} weeks"],
+                [
+                    "est dans la prochaine semaine",
+                    "est dans les {n} prochaines semaines"
+                ]
+            ),
+            ("weeks", false, false) => crate::trn!(
+                l,
+                n,
+                ["is in the last {n} week", "is in the last {n} weeks"],
+                [
+                    "est dans la dernière semaine",
+                    "est dans les {n} dernières semaines"
+                ]
+            ),
+            ("months", true, true) => crate::trn!(
+                l,
+                n,
+                [
+                    "is in the next {n} calendar month",
+                    "is in the next {n} calendar months"
+                ],
+                [
+                    "est dans le prochain mois calendaire",
+                    "est dans les {n} prochains mois calendaires"
+                ]
+            ),
+            ("months", true, false) => crate::trn!(
+                l,
+                n,
+                [
+                    "is in the last {n} calendar month",
+                    "is in the last {n} calendar months"
+                ],
+                [
+                    "est dans le dernier mois calendaire",
+                    "est dans les {n} derniers mois calendaires"
+                ]
+            ),
+            ("months", false, true) => crate::trn!(
+                l,
+                n,
+                ["is in the next {n} month", "is in the next {n} months"],
+                ["est dans le prochain mois", "est dans les {n} prochains mois"]
+            ),
+            ("months", false, false) => crate::trn!(
+                l,
+                n,
+                ["is in the last {n} month", "is in the last {n} months"],
+                ["est dans le dernier mois", "est dans les {n} derniers mois"]
+            ),
+            ("years", true, true) => crate::trn!(
+                l,
+                n,
+                [
+                    "is in the next {n} calendar year",
+                    "is in the next {n} calendar years"
+                ],
+                [
+                    "est dans la prochaine année calendaire",
+                    "est dans les {n} prochaines années calendaires"
+                ]
+            ),
+            ("years", true, false) => crate::trn!(
+                l,
+                n,
+                [
+                    "is in the last {n} calendar year",
+                    "is in the last {n} calendar years"
+                ],
+                [
+                    "est dans la dernière année calendaire",
+                    "est dans les {n} dernières années calendaires"
+                ]
+            ),
+            ("years", false, true) => crate::trn!(
+                l,
+                n,
+                ["is in the next {n} year", "is in the next {n} years"],
+                [
+                    "est dans la prochaine année",
+                    "est dans les {n} prochaines années"
+                ]
+            ),
+            ("years", false, false) => crate::trn!(
+                l,
+                n,
+                ["is in the last {n} year", "is in the last {n} years"],
+                ["est dans la dernière année", "est dans les {n} dernières années"]
+            ),
+            (_, _, true) => crate::trn!(
+                l,
+                n,
+                ["is in the next {n} day", "is in the next {n} days"],
+                ["est dans le prochain jour", "est dans les {n} prochains jours"]
+            ),
+            (_, _, false) => crate::trn!(
+                l,
+                n,
+                ["is in the last {n} day", "is in the last {n} days"],
+                ["est dans le dernier jour", "est dans les {n} derniers jours"]
+            ),
         }
     };
     if !today && range != "this" && !matches!(base, "minutes" | "hours") {
-        t.push_str(l.t(" (not including today)", " (sans aujourd'hui)"));
+        t = crate::tr!(
+            l,
+            "{range} (not including today)",
+            "{range} (sans aujourd'hui)",
+            range = t
+        );
     }
     t
 }
@@ -481,15 +631,14 @@ pub fn card_label(c: &Card, l: Lang) -> String {
     if c.kind == "aggregation"
         && let Some(f) = c.field.split('(').next().filter(|f| !f.is_empty())
     {
-        let what = match f.to_ascii_lowercase().as_str() {
-            "sum" => l.t("Sum of", "Somme de"),
-            "avg" => l.t("Average of", "Moyenne de"),
-            "min" => l.t("Min of", "Min de"),
-            "max" => l.t("Max of", "Max de"),
-            "count" => l.t("Count of", "Nombre de"),
-            _ => return format!("{f} {name}"),
+        return match f.to_ascii_lowercase().as_str() {
+            "sum" => crate::tr!(l, "Sum of {name}", "Somme de {name}", name),
+            "avg" => crate::tr!(l, "Average of {name}", "Moyenne de {name}", name),
+            "min" => crate::tr!(l, "Min of {name}", "Min de {name}", name),
+            "max" => crate::tr!(l, "Max of {name}", "Max de {name}", name),
+            "count" => crate::tr!(l, "Count of {name}", "Nombre de {name}", name),
+            _ => format!("{f} {name}"),
         };
-        return format!("{what} {name}");
     }
     name
 }
@@ -568,7 +717,40 @@ fn condition_words(op: &str, value: &Value, l: Lang) -> String {
     match (op, value) {
         ("=", Value::Null) => op_words("blank", l),
         ("<>", Value::Null) => op_words("not_blank", l),
-        _ => format!("{} {}", op_words(op, l), value_text(value, l)),
+        _ => {
+            let value = value_text(value, l);
+            match op.to_ascii_lowercase().as_str() {
+                "<" => crate::tr!(l, "is less than {value}", "est inférieur à {value}", value),
+                "<=" => crate::tr!(
+                    l,
+                    "is less than or equal to {value}",
+                    "est inférieur ou égal à {value}",
+                    value
+                ),
+                ">" => crate::tr!(l, "is greater than {value}", "est supérieur à {value}", value),
+                ">=" => crate::tr!(
+                    l,
+                    "is greater than or equal to {value}",
+                    "est supérieur ou égal à {value}",
+                    value
+                ),
+                "=" => crate::tr!(l, "is {list}", "est {list}", list = value),
+                "<>" => crate::tr!(l, "is not {list}", "n'est pas {list}", list = value),
+                "contains" => crate::tr!(l, "contains {value}", "contient {value}", value),
+                "not_contains" => {
+                    crate::tr!(l, "does not contain {value}", "ne contient pas {value}", value)
+                }
+                "starts_with" => crate::tr!(l, "starts with {value}", "commence par {value}", value),
+                "not_starts_with" => crate::tr!(
+                    l,
+                    "does not start with {value}",
+                    "ne commence pas par {value}",
+                    value
+                ),
+                // `blank` and `not_blank` take no value; an operator BIcraft does not know
+                _ => format!("{} {value}", op_words(op, l)),
+            }
+        }
     }
 }
 
@@ -577,13 +759,10 @@ fn condition_words(op: &str, value: &Value, l: Lang) -> String {
 pub fn summary(c: &Card, l: Lang) -> String {
     let all = || l.t("is (All)", "est (Tout)").to_string();
     let list = |key: &str| -> Vec<String> {
-        arr(c.condition.get(key))
-            .iter()
-            .take(6)
-            .map(|v| value_text(v, l))
-            .collect()
+        let all = arr(c.condition.get(key));
+        let more = (all.len() > 6).then(|| "…".to_string());
+        all.iter().take(6).map(|v| value_text(v, l)).chain(more).collect()
     };
-    let more = |key: &str| arr(c.condition.get(key)).len() > 6;
     match c.ty.as_str() {
         "include" | "exclude" if c.kind == "points" => {
             let mut t = point_texts(c, l, 20).join(", ");
@@ -593,19 +772,14 @@ pub fn summary(c: &Card, l: Lang) -> String {
             t
         }
         "basic" if c.condition.get("not_in").is_some() => {
-            let mut t = format!("{} {}", l.t("is not", "n'est pas"), list("not_in").join(", "));
-            if more("not_in") {
-                t.push_str(", …");
-            }
-            t
+            crate::tr!(
+                l,
+                "is not {list}",
+                "n'est pas {list}",
+                list = list("not_in").join(", ")
+            )
         }
-        "basic" => {
-            let mut t = format!("{} {}", l.t("is", "est"), list("in").join(", "));
-            if more("in") {
-                t.push_str(", …");
-            }
-            t
-        }
+        "basic" => crate::tr!(l, "is {list}", "est {list}", list = list("in").join(", ")),
         "advanced" => {
             if let Some(op) = c.condition.get("op").and_then(Value::as_str) {
                 return condition_words(op, c.condition.get("value").unwrap_or(&Value::Null), l);
@@ -622,11 +796,11 @@ pub fn summary(c: &Card, l: Lang) -> String {
                     )
                 })
                 .collect();
-            parts.join(if or {
-                l.t(" or ", " ou ")
-            } else {
-                l.t(" and ", " et ")
-            })
+            match (parts.as_slice(), or) {
+                ([a, b], true) => crate::tr!(l, "{a} or {b}", "{a} ou {b}", a, b),
+                ([a, b], false) => crate::tr!(l, "{a} and {b}", "{a} et {b}", a, b),
+                _ => parts.concat(),
+            }
         }
         "topn" => {
             let n = c.condition.get("top").and_then(Value::as_u64).unwrap_or(0);
@@ -637,15 +811,11 @@ pub fn summary(c: &Card, l: Lang) -> String {
                 .and_then(Value::as_str)
                 .map(|b| b.trim_start_matches('[').trim_end_matches(']').to_string())
                 .unwrap_or_default();
-            format!(
-                "{} {n} {} {by}",
-                if bottom {
-                    l.t("Bottom", "Bas")
-                } else {
-                    l.t("Top", "Haut")
-                },
-                l.t("by", "par")
-            )
+            if bottom {
+                crate::tr!(l, "Bottom {n} by {by}", "Bas {n} par {by}", n, by)
+            } else {
+                crate::tr!(l, "Top {n} by {by}", "Haut {n} par {by}", n, by)
+            }
         }
         "relative" => relative_words(c.condition.get("relative").unwrap_or(&Value::Null), l),
         "other" => l
@@ -951,7 +1121,7 @@ enum Act {
 /// Runs command `id` as the pane's action (refused with the reason in the status bar).
 fn exec(app: &mut App, id: &'static str, params: Value) {
     if let Err(why) = ribbon::state(app, id) {
-        app.status = format!("{} {why}", app.lang.t("Unavailable:", "Indisponible :"));
+        app.status = crate::tr!(app.lang, "Unavailable: {why}", "Indisponible : {why}", why);
         return;
     }
     app.run(Call { id, params }, Then::Nothing);
@@ -1194,7 +1364,12 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
                     l.t("1 change not applied", "1 changement non appliqué")
                         .to_string()
                 } else {
-                    format!("{n} {}", l.t("changes not applied", "changements non appliqués"))
+                    crate::trn!(
+                        l,
+                        n,
+                        ["{n} change not applied", "{n} changes not applied"],
+                        ["{n} changement non appliqué", "{n} changements non appliqués"]
+                    )
                 })
                 .color(pane_fg),
             );
@@ -1329,7 +1504,7 @@ fn section(
             "custom" => l.t("Custom", "Personnalisé"),
             _ => l.t("A to Z", "De A à Z"),
         };
-        let name = format!("{title} {}", l.t("sort order", "ordre de tri"));
+        let name = crate::tr!(l, "{title} sort order", "{title} ordre de tri", title);
         let mut picked = None;
         // right of the title, never over it (a long French title leaves a narrower list)
         let width = (r.max.x - title_rect.max.x - 8.0).clamp(56.0, 104.0);
@@ -1420,7 +1595,7 @@ fn section(
         st.open.insert(cx.target.key(&f.text));
     }
     if let Err(why) = cx.edit {
-        let _ = sr.on_hover_text(format!("{} {why}", l.t("Read-only:", "Lecture seule :")));
+        let _ = sr.on_hover_text(crate::tr!(l, "Read-only: {why}", "Lecture seule : {why}", why));
     }
 }
 
@@ -1599,7 +1774,12 @@ fn card_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, st: &mut FiltersUi, acts: 
             if c.kind != "points" {
                 let has_cond = c.ty != "none";
                 let er = Rect::from_center_size(pos2(head.max.x - 34.0, head.min.y + 10.0), vec2(18.0, 18.0));
-                let clear_tip = format!("{} {label}", l.t("Clear filter on", "Effacer le filtre sur"));
+                let clear_tip = crate::tr!(
+                    l,
+                    "Clear filter on {label}",
+                    "Effacer le filtre sur {label}",
+                    label
+                );
                 let can_clear = cx.clear.is_ok() && has_cond;
                 let err = ui.interact(
                     er,
@@ -1622,7 +1802,12 @@ fn card_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, st: &mut FiltersUi, acts: 
             // ×: remove a card added by hand
             if !c.auto && !cx.reader && cx.clear.is_ok() {
                 let xr = Rect::from_center_size(pos2(head.max.x - 12.0, head.min.y + 10.0), vec2(18.0, 18.0));
-                let tip = format!("{} {label}", l.t("Remove filter on", "Supprimer le filtre sur"));
+                let tip = crate::tr!(
+                    l,
+                    "Remove filter on {label}",
+                    "Supprimer le filtre sur {label}",
+                    label
+                );
                 let x = ui.interact(xr, ui.scope_id().with(("remove", &key)), Sense::click());
                 if x.hovered() {
                     ui.painter().rect_filled(xr, CornerRadius::same(4), t.pressed);
@@ -1674,7 +1859,7 @@ fn lock_and_eye(
                 card_fg.unwrap_or(t.text_dim),
                 false,
             );
-            let tip = format!("{} {label}", l.t("Locked filter:", "Filtre verrouillé :"));
+            let tip = crate::tr!(l, "Locked filter: {label}", "Filtre verrouillé : {label}", label);
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &tip));
             let _ = r.on_hover_text(&tip);
         }
@@ -1688,12 +1873,19 @@ fn lock_and_eye(
             c.locked,
             Icon::Lock,
             if c.locked {
-                format!(
-                    "{} {label}",
-                    l.t("Unlock filter on", "Déverrouiller le filtre sur")
+                crate::tr!(
+                    l,
+                    "Unlock filter on {label}",
+                    "Déverrouiller le filtre sur {label}",
+                    label
                 )
             } else {
-                format!("{} {label}", l.t("Lock filter on", "Verrouiller le filtre sur"))
+                crate::tr!(
+                    l,
+                    "Lock filter on {label}",
+                    "Verrouiller le filtre sur {label}",
+                    label
+                )
             },
             "locked",
         ),
@@ -1703,16 +1895,18 @@ fn lock_and_eye(
             c.hidden,
             if c.hidden { Icon::EyeOff } else { Icon::Eye },
             if c.hidden {
-                format!(
-                    "{} {label} {}",
-                    l.t("Show filter on", "Afficher le filtre sur"),
-                    l.t("to readers", "aux lecteurs")
+                crate::tr!(
+                    l,
+                    "Show filter on {label} to readers",
+                    "Afficher le filtre sur {label} aux lecteurs",
+                    label
                 )
             } else {
-                format!(
-                    "{} {label} {}",
-                    l.t("Hide filter on", "Masquer le filtre sur"),
-                    l.t("from readers", "aux lecteurs")
+                crate::tr!(
+                    l,
+                    "Hide filter on {label} from readers",
+                    "Masquer le filtre sur {label} aux lecteurs",
+                    label
                 )
             },
             "hidden",
@@ -1740,7 +1934,7 @@ fn lock_and_eye(
         icons::paint(ui.painter(), rect.shrink(3.0), icon, color, !enabled);
         r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, &tip));
         let r = match cx.edit {
-            Err(why) => r.on_hover_text(format!("{} {why}", l.t("Read-only:", "Lecture seule :"))),
+            Err(why) => r.on_hover_text(crate::tr!(l, "Read-only: {why}", "Lecture seule : {why}", why)),
             Ok(()) => r.on_hover_text(&tip),
         };
         if r.clicked() && enabled {
@@ -1809,10 +2003,11 @@ fn card_body(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut Filt
                     }
                 }
             });
-        let name = format!(
-            "{} {}",
-            l.t("Filter type of", "Type de filtre de"),
-            card_label(c, l)
+        let name = crate::tr!(
+            l,
+            "Filter type of {c}",
+            "Type de filtre de {c}",
+            c = card_label(c, l)
         );
         r.response
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, &name));
@@ -1931,10 +2126,11 @@ fn basic_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut Filte
         edit = edit.background_color(bg);
     }
     let r = ui.add(edit);
-    let name = format!(
-        "{} {}",
-        l.t("Search the values of", "Rechercher les valeurs de"),
-        card_label(c, l)
+    let name = crate::tr!(
+        l,
+        "Search the values of {c}",
+        "Rechercher les valeurs de {c}",
+        c = card_label(c, l)
     );
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &name));
     let q = search.trim().to_lowercase();
@@ -2101,11 +2297,11 @@ fn advanced_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &
             &mut d.op1,
             l,
             numeric && c.kind != "column",
-            &format!("{} 1 {name}", l.t("Condition", "Condition")),
+            &crate::tr!(l, "Condition 1 {name}", "Condition 1 {name}", name),
         );
         if needs_value(&d.op1) {
             let r = ui.add(egui::TextEdit::singleline(&mut d.value1).desired_width(ui.available_width()));
-            let lbl = format!("{} 1 {name}", l.t("Value", "Valeur"));
+            let lbl = crate::tr!(l, "Value 1 {name}", "Valeur 1 {name}", name);
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &lbl));
         }
         ui.horizontal(|ui| {
@@ -2118,11 +2314,11 @@ fn advanced_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &
             &mut d.op2,
             l,
             numeric && c.kind != "column",
-            &format!("{} 2 {name}", l.t("Condition", "Condition")),
+            &crate::tr!(l, "Condition 2 {name}", "Condition 2 {name}", name),
         );
         if needs_value(&d.op2) {
             let r = ui.add(egui::TextEdit::singleline(&mut d.value2).desired_width(ui.available_width()));
-            let lbl = format!("{} 2 {name}", l.t("Value", "Valeur"));
+            let lbl = crate::tr!(l, "Value 2 {name}", "Valeur 2 {name}", name);
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &lbl));
         }
         apply_row(ui, cx, c, d, numeric, acts);
@@ -2144,7 +2340,12 @@ fn top_n_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &mut
             ui.radio_value(&mut d.bottom, false, l.t("Top", "Haut"));
             ui.radio_value(&mut d.bottom, true, l.t("Bottom", "Bas"));
             let r = ui.add(egui::TextEdit::singleline(&mut d.count).desired_width(48.0));
-            let lbl = format!("{} {name}", l.t("Number of items of", "Nombre d'éléments de"));
+            let lbl = crate::tr!(
+                l,
+                "Number of items of {name}",
+                "Nombre d'éléments de {name}",
+                name
+            );
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &lbl));
         });
         ui.label(
@@ -2157,7 +2358,7 @@ fn top_n_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &mut
                 .hint_text(l.t("Add data fields here", "Ajoutez des champs ici"))
                 .desired_width(ui.available_width()),
         );
-        let lbl = format!("{} {name}", l.t("By value of", "Par valeur de"));
+        let lbl = crate::tr!(l, "By value of {name}", "Par valeur de {name}", name);
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &lbl));
         // a measure or a number column dragged here
         if let Some(Drag::Field(f)) = cx.payload {
@@ -2183,21 +2384,15 @@ fn top_n_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &mut
     });
 }
 
-/// A combo box over `(code, en, fr)` choices, labelled `label` for the accessibility tree.
-fn choice_combo(
-    ui: &mut Ui,
-    id: (&str, &str),
-    list: &[(&str, &'static str, &'static str)],
-    value: &mut String,
-    l: Lang,
-    label: &str,
-) {
+/// A combo box over `(code, text)` choices, labelled `label` for the accessibility tree.
+fn choice_combo(ui: &mut Ui, id: (&str, &str), list: &[(&str, &str)], value: &mut String, label: &str) {
+    let shown = list.iter().find(|x| x.0 == value).map_or(value.as_str(), |x| x.1);
     let r = egui::ComboBox::from_id_salt(id)
-        .selected_text(rel_words(list, value, l))
+        .selected_text(shown)
         .width((ui.available_width() - 4.0).max(60.0))
         .show_ui(ui, |ui| {
-            for (code, en, fr) in list {
-                if ui.selectable_label(value == code, l.t(en, fr)).clicked() {
+            for (code, text) in list {
+                if ui.selectable_label(value == code, *text).clicked() {
                     *value = (*code).to_string();
                 }
             }
@@ -2218,7 +2413,7 @@ fn relative_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &
     if !units.iter().any(|u| u.0 == d.rel_unit) {
         d.rel_unit = units.first().map_or("days", |u| u.0).to_string();
     }
-    if !REL_RANGES.iter().any(|r| r.0 == d.rel_range) {
+    if !REL_RANGES.contains(&d.rel_range.as_str()) {
         d.rel_range = "last".into();
     }
     ui.add_enabled_ui(enabled, |ui| {
@@ -2234,29 +2429,37 @@ fn relative_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &mut Draft, acts: &
         choice_combo(
             ui,
             ("bicraft-rel-range", key),
-            REL_RANGES,
+            &REL_RANGES.map(|r| (r, range_words(r, l)[0])),
             &mut d.rel_range,
-            l,
-            &format!("{} {name}", l.t("Range of", "Plage de")),
+            &crate::tr!(l, "Range of {name}", "Plage de {name}", name),
         );
+        let [_, between, after] = range_words(&d.rel_range, l);
         ui.horizontal(|ui| {
             if d.rel_range != "this" {
                 let r = ui.add(egui::TextEdit::singleline(&mut d.rel_count).desired_width(48.0));
-                let lbl = format!("{} {name}", l.t("Number of periods of", "Nombre de périodes de"));
+                let lbl = crate::tr!(
+                    l,
+                    "Number of periods of {name}",
+                    "Nombre de périodes de {name}",
+                    name
+                );
                 r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &lbl));
+                widgets::words(ui, between);
             }
+            let units: Vec<(&str, &str)> = units.iter().map(|u| (u.0, l.t(u.1, u.2))).collect();
             choice_combo(
                 ui,
                 ("bicraft-rel-unit", key),
-                units,
+                &units,
                 &mut d.rel_unit,
-                l,
-                &format!("{} {name}", l.t("Period of", "Période de")),
+                &crate::tr!(l, "Period of {name}", "Période de {name}", name),
             );
         });
+        // the list of periods takes the row's width
+        widgets::words(ui, after);
         if !time && d.rel_range != "this" {
             let r = ui.checkbox(&mut d.rel_today, l.t("Include today", "Inclure aujourd'hui"));
-            let lbl = format!("{} ({name})", l.t("Include today", "Inclure aujourd'hui"));
+            let lbl = crate::tr!(l, "Include today ({name})", "Inclure aujourd'hui ({name})", name);
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, d.rel_today, &lbl));
         }
         apply_row(ui, cx, c, d, false, acts);
@@ -2278,10 +2481,11 @@ pub fn by_text(f: &Field) -> String {
 fn apply_row(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, d: &Draft, numeric: bool, acts: &mut Vec<Act>) {
     let l = cx.lang;
     let ready = draft_params(d, numeric, l);
-    let label = format!(
-        "{} {}",
-        l.t("Apply filter on", "Appliquer le filtre sur"),
-        card_label(c, l)
+    let label = crate::tr!(
+        l,
+        "Apply filter on {c}",
+        "Appliquer le filtre sur {c}",
+        c = card_label(c, l)
     );
     // the pane's checkbox and Apply colour (page.format_filter_pane), its text in the more
     // legible of black and white
@@ -2334,6 +2538,29 @@ mod tests {
             date: false,
             own: true,
         }
+    }
+
+    #[test]
+    fn a_language_puts_the_value_where_it_wants() {
+        let ja = Lang::of_file("ja");
+        let between = card(
+            "advanced",
+            json!({"logic": "and", "conditions": [{"op": ">", "value": 10}, {"op": "<", "value": 20}]}),
+        );
+        assert_eq!(
+            summary(&between, Lang::En),
+            "is greater than 10 and is less than 20"
+        );
+        assert!(summary(&between, ja).starts_with("10"));
+        let mut sum = card("basic", Value::Null);
+        sum.kind = "aggregation".into();
+        sum.field = "Sum(Sales[Amount])".into();
+        sum.name = Some("Amount".into());
+        assert_eq!(card_label(&sum, Lang::En), "Sum of Amount");
+        assert!(card_label(&sum, ja).starts_with("Amount"));
+        // the ellipsis of a long list stays in the list, not after the verb
+        let long = card("basic", json!({"in": [1, 2, 3, 4, 5, 6, 7]}));
+        assert_eq!(summary(&long, Lang::En), "is 1, 2, 3, 4, 5, 6, …");
     }
 
     #[test]

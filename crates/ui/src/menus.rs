@@ -542,7 +542,7 @@ pub fn item(ui: &mut Ui, text: &str, st: &Result<(), String>, l: Lang) -> bool {
     match st {
         Ok(()) => r.clicked(),
         Err(why) => {
-            r.on_disabled_hover_text(format!("{} {why}", l.t("Unavailable:", "Indisponible :")));
+            r.on_disabled_hover_text(crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why));
             false
         }
     }

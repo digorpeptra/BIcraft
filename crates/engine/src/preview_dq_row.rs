@@ -63,6 +63,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use bicraft_dax::ast::Expr;
+use bicraft_locale::collation::TextOrder;
 use bicraft_model::{Column, DataType, SemanticModel, Table};
 use bicraft_vertipaq::system::{EquivalenceKey, TextStorage};
 
@@ -362,12 +363,12 @@ fn constant(e: &Expr) -> Option<f64> {
 /// each class): the number of classes below it by the evaluator's `<`, consecutive ranks held by
 /// one column alone merged into the lowest (they compare alike with every rank of the other
 /// column). `None` when the evaluator cannot order two of them.
-fn ordered_ranks(reps: &[V], sides: &[[bool; 2]]) -> Option<Vec<usize>> {
+fn ordered_ranks(lang: TextOrder, reps: &[V], sides: &[[bool; 2]]) -> Option<Vec<usize>> {
     let mut rank = Vec::with_capacity(reps.len());
     for x in reps {
         let mut below = 0usize;
         for y in reps {
-            if compares("<", y, x)? {
+            if compares(lang, "<", y, x)? {
                 below += 1;
             }
         }
@@ -1051,11 +1052,12 @@ impl<'m> Binder<'_, 'm> {
                     (None, None) => return None,
                 };
                 let k = V::Text(constant);
+                let lang = self.text_order();
                 self.texts_kept(c, &|v| {
                     if left {
-                        compares(op, v, &k)
+                        compares(lang, op, v, &k)
                     } else {
-                        compares(op, &k, v)
+                        compares(lang, op, &k, v)
                     }
                 })
             }
@@ -1080,10 +1082,11 @@ impl<'m> Binder<'_, 'm> {
                         .iter()
                         .map(|r| text_constant(r).map(V::Text))
                         .collect::<Option<_>>()?;
+                    let lang = self.text_order();
                     return self.texts_kept(c, &|v| {
                         let mut kept = false;
                         for x in &listed {
-                            kept |= compares("==", v, x)?;
+                            kept |= compares(lang, "==", v, x)?;
                         }
                         Some(kept)
                     });
@@ -1198,6 +1201,11 @@ impl<'m> Binder<'_, 'm> {
         Some(m)
     }
 
+    /// The order of texts in the model's language.
+    fn text_order(&self) -> TextOrder {
+        TextOrder::for_culture(self.model.culture.as_deref())
+    }
+
     /// The text column `c` (of the fact, or of a table `RELATED` reads) as the grouped query
     /// names it (the fact's source column, or `related`'s joined column), and the distinct values
     /// its source holds (`texts`); `None` when the source does not compare them exactly. A column
@@ -1244,6 +1252,7 @@ impl<'m> Binder<'_, 'm> {
         }
         let culture = self.model.culture.as_deref().unwrap_or("en-US");
         let storage = TextStorage::for_culture(culture, true);
+        let lang = self.text_order();
         let equal = if op == "==" { "==" } else { "=" };
         // each class's representative (the blank's first) and the columns holding it
         let mut reps = vec![V::Blank];
@@ -1257,7 +1266,7 @@ impl<'m> Binder<'_, 'm> {
                 let x = V::Text(stored.to_string());
                 let mut class = None;
                 for (i, r) in reps.iter().enumerate() {
-                    if compares(equal, &x, r)? {
+                    if compares(lang, equal, &x, r)? {
                         class = Some(i);
                         break;
                     }
@@ -1291,7 +1300,7 @@ impl<'m> Binder<'_, 'm> {
             }
             rank
         } else {
-            ordered_ranks(&reps, &sides)?
+            ordered_ranks(lang, &reps, &sides)?
         };
         let blank = *rank.first()?;
         let holds = |x: usize, y: usize| match op {
@@ -1306,7 +1315,7 @@ impl<'m> Binder<'_, 'm> {
         let none = V::Blank;
         for (x, i) in left.iter().map(|(_, x, i)| (x, *i)).chain([(&none, 0)]) {
             for (y, j) in right.iter().map(|(_, y, j)| (y, *j)).chain([(&none, 0)]) {
-                if compares(op, x, y)? != holds(*rank.get(i)?, *rank.get(j)?) {
+                if compares(lang, op, x, y)? != holds(*rank.get(i)?, *rank.get(j)?) {
                     return None;
                 }
             }

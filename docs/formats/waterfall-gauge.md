@@ -392,7 +392,7 @@ tooltip writes `1 080`), and in the horizontal layout a small fall's label (`-5`
 category name. Fixed in 1.0.1.0 in both drawers ("Value axis" and "Labels" above), checked by
 the golden cases, not yet opened in Desktop. High contrast was not checked.
 
-The Gauge / KPI+ 1.0.5.0 (threshold ticks, needle, trend axis) in Power BI Desktop 2.160.1151.0 (Store edition, French UI, 2026-12-01), from a PBIX `bicraft` wrote (synthetic `#table` data, a page per kind), each page captured with `tools/render-oracle/capture.ps1` and compared with `bicraft-cli render --lang fr-FR` of the same file by eye and with `cargo xtask render-compare` (similarity 0.99 or more for each visual): an arc
+The Gauge / KPI+ 1.0.5.0 (threshold ticks, needle, trend axis) in Power BI Desktop 2.160.1151.0 (Store edition, French UI, 2026-12-01), from a PBIX `bicraft` wrote (synthetic `#table` data, a page per kind), each page captured with `oracles/render-oracle/capture.ps1` and compared with `bicraft-cli render --lang fr-FR` of the same file by eye and with `cargo xtask render-compare` (similarity 0.99 or more for each visual): an arc
 with three thresholds, `gauge.ticks`, `gauge.needle` and `gauge.trendAxis` on and a range of 0
 to 100; a KPI card against the previous value with the trend axis; a lower-is-better arc with the
 needle. Each drew the same shapes and texts in Desktop as in `bicraft-cli render`: the ticks

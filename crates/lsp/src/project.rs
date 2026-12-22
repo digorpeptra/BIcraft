@@ -1,19 +1,21 @@
 //! The model behind an opened file: the `*.SemanticModel` folder around it (or the one
-//! `--model` names), read from its `definition/` TMDL files with the editor's open buffers in
-//! place of the saved files (or from its `model.bim`), held in an engine session for the
-//! checks, with the line of every table, column and measure for go to definition. Only that
-//! folder is read; a file the client opens is never read from disk.
+//! `--model` names), read from its `definition/` TMDL files or its `model.bim`, the editor's
+//! open buffers in place of the saved files, held in an engine session for the checks, with the
+//! line of every table, column and measure for go to definition. Only that folder is read; a
+//! file the client opens is never read from disk.
 //! Role: load model pbip (cli)
 
 use std::path::{Path, PathBuf};
 
 use bicraft_engine::Session;
 
+use crate::bim;
+
 /// Most folders walked up from an opened file to find its project.
 const MAX_UP: usize = 8;
 
-/// Where an object is declared: its file (relative to `definition/`, `/` separators) and the
-/// 1-based line of its declaration.
+/// Where an object is declared: its file (relative to `definition/`, `/` separators; a
+/// `model.bim`'s own name) and the 1-based line of its declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
     pub kind: Kind,
@@ -41,8 +43,8 @@ enum Store {
         definition: PathBuf,
         disk: Vec<(String, String)>,
     },
-    /// A `model.bim` (no buffers are put in place).
-    Bim,
+    /// A `model.bim`: its path and its saved text.
+    Bim { file: PathBuf, disk: Option<String> },
     /// Nothing readable: why.
     Missing(String),
 }
@@ -53,6 +55,9 @@ pub struct Project {
     /// The model with the open buffers in place, or the last error reading it.
     pub session: Session,
     pub error: Option<String>,
+    /// The TMDL texts the model was read from (relative path, text): the saved files with the
+    /// open buffers in place. None for a `model.bim`.
+    pub docs: Vec<(String, String)>,
     /// The tables, columns and measures with their lines, from the texts the model was read from.
     pub places: Vec<Place>,
 }
@@ -105,35 +110,36 @@ impl Project {
     /// Reads the model at `dir` (a `*.SemanticModel` folder or a `model.bim`) from disk.
     pub fn load(dir: &Path) -> Project {
         let definition = dir.join("definition");
+        let mut unread = None;
         let store = if definition.is_dir() {
             match bicraft_tmdl::read_folder_documents(&definition) {
                 Ok(disk) => Store::Tmdl { definition, disk },
                 Err(e) => Store::Missing(e.to_string()),
             }
         } else {
-            Store::Bim
+            let file = if dir.is_file() || dir.extension().is_some_and(|e| e.eq_ignore_ascii_case("bim")) {
+                dir.to_path_buf()
+            } else {
+                dir.join("model.bim")
+            };
+            let file = std::path::absolute(&file).unwrap_or(file);
+            let disk = bicraft_pbip::read_bim_text(&file)
+                .map_err(|e| unread = Some(e.to_string()))
+                .ok();
+            Store::Bim { file, disk }
         };
         let mut p = Project {
             store,
             session: Session::new(),
             error: None,
+            docs: Vec::new(),
             places: Vec::new(),
         };
         match &p.store {
-            Store::Bim => {
-                let bim = if dir.is_file() {
-                    dir.to_path_buf()
-                } else {
-                    dir.join("model.bim")
-                };
-                match bicraft_pbip::read_bim(&bim) {
-                    Ok(m) => p.session.model = Some(m),
-                    Err(e) => p.error = Some(e.to_string()),
-                }
-            }
             Store::Missing(e) => p.error = Some(e.clone()),
-            Store::Tmdl { .. } => p.rebuild(&[]),
+            Store::Tmdl { .. } | Store::Bim { .. } => p.rebuild(&[]),
         }
+        p.error = p.error.or(unread);
         p
     }
 
@@ -155,23 +161,75 @@ impl Project {
         (!parts.is_empty()).then(|| parts.join("/"))
     }
 
+    /// The `model.bim`, for a TMSL model.
+    pub fn bim(&self) -> Option<&Path> {
+        match &self.store {
+            Store::Bim { file, .. } => Some(file),
+            _ => None,
+        }
+    }
+
+    /// Whether `path` is this model's `model.bim`.
+    pub fn is_bim(&self, path: &Path) -> bool {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        self.bim().is_some_and(|f| {
+            f == path
+                || (cfg!(windows)
+                    && f.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase())
+        })
+    }
+
+    /// The file a [`Place`] of this model is in.
+    pub fn place_path(&self, place: &Place) -> Option<PathBuf> {
+        match &self.store {
+            Store::Tmdl { definition, .. } => {
+                Some(definition.join(place.file.replace('/', std::path::MAIN_SEPARATOR_STR)))
+            }
+            Store::Bim { file, .. } => Some(file.clone()),
+            Store::Missing(_) => None,
+        }
+    }
+
     /// Reads the saved files again (after a save).
     pub fn reload(&mut self, overlays: &[(String, String)]) {
-        if let Store::Tmdl { definition, disk } = &mut self.store {
-            match bicraft_tmdl::read_folder_documents(definition) {
+        let mut unread = None;
+        match &mut self.store {
+            Store::Tmdl { definition, disk } => match bicraft_tmdl::read_folder_documents(definition) {
                 Ok(d) => *disk = d,
-                Err(e) => self.error = Some(e.to_string()),
-            }
+                Err(e) => unread = Some(e.to_string()),
+            },
+            Store::Bim { file, disk } => match bicraft_pbip::read_bim_text(file) {
+                Ok(d) => *disk = Some(d),
+                Err(e) => unread = Some(e.to_string()),
+            },
+            Store::Missing(_) => {}
         }
         self.rebuild(overlays);
+        self.error = self.error.take().or(unread);
     }
 
     /// Reads the model from the saved files with `overlays` (open buffers: relative path, text)
-    /// in place. When the buffers make it unreadable, the saved files alone are read and the
-    /// error kept; the places come from the buffers either way.
+    /// in place. When the TMDL buffers make it unreadable, the saved files alone are read and the
+    /// error kept; the places come from the buffers either way. A `model.bim` buffer that does not
+    /// read keeps the model and the places last read, and the error.
     pub fn rebuild(&mut self, overlays: &[(String, String)]) {
-        let Store::Tmdl { disk, .. } = &self.store else {
-            return;
+        let disk = match &self.store {
+            Store::Tmdl { disk, .. } => disk,
+            Store::Bim { disk, .. } => {
+                let Some(text) = overlays.first().map(|o| o.1.as_str()).or(disk.as_deref()) else {
+                    return;
+                };
+                match bicraft_tmsl::read(text) {
+                    Ok(m) => {
+                        self.places = bim::places(text);
+                        self.session.model = Some(m);
+                        self.error = None;
+                    }
+                    Err(e) => self.error = Some(e.to_string()),
+                }
+                return;
+            }
+            Store::Missing(_) => return,
         };
         let mut docs = disk.clone();
         for (file, text) in overlays {
@@ -196,6 +254,7 @@ impl Project {
                 }
             }
         }
+        self.docs = docs;
     }
 
     /// Where the table, column or measure of that kind and name (in `table`, when given) is

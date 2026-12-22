@@ -503,7 +503,7 @@ fn roles_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
     if let Some(role) = cx.d.role.clone() {
         match cx.d.renaming.as_mut() {
             Some(name) => {
-                let text = format!("{} {role}", l.t("New name of", "Nouveau nom de"));
+                let text = crate::tr!(l, "New name of {role}", "Nouveau nom de {role}", role);
                 let r = ui.add(
                     egui::TextEdit::singleline(name)
                         .char_limit(256)
@@ -607,7 +607,7 @@ fn tables_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
                         .as_ref()
                         .is_some_and(|x| x.eq_ignore_ascii_case(&row.table));
                 let r = ui.selectable_label(on, crate::app::clip(&row.table, 28));
-                let a11y = format!("{} {}", l.t("Table", "Table"), row.table);
+                let a11y = crate::tr!(l, "Table {table}", "Table {table}", table = row.table);
                 r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &a11y));
                 if r.clicked() && !on {
                     cx.d.table = Some(row.table.clone());
@@ -672,7 +672,12 @@ fn editor_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let mut hidden = row.hidden;
-            let text = format!("{} {}", l.t("Hide table", "Masquer la table"), row.table);
+            let text = crate::tr!(
+                l,
+                "Hide table {table}",
+                "Masquer la table {table}",
+                table = row.table
+            );
             let r = ui.checkbox(&mut hidden, l.t("Hide table", "Masquer la table"));
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, hidden, &text));
             if r.changed() {
@@ -772,7 +777,12 @@ fn editor_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
                 Some(v) if v.text == current => &v.diags,
                 _ => &[],
             };
-            let label = format!("{} {}", l.t("DAX filter of", "Filtre DAX de"), row.table);
+            let label = crate::tr!(
+                l,
+                "DAX filter of {table}",
+                "Filtre DAX de {table}",
+                table = row.table
+            );
             let diags = diags.to_vec();
             dax_box::show(
                 ui,
@@ -836,7 +846,12 @@ fn editor_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
             };
         }
         ui.add_space(8.0);
-        let save_label = format!("{} {}", l.t("Save filter", "Enregistrer le filtre"), row.table);
+        let save_label = crate::tr!(
+            l,
+            "Save filter {table}",
+            "Enregistrer le filtre {table}",
+            table = row.table
+        );
         let b = widgets::primary(ui, l.t("Save", "Enregistrer"), dirty && !e.saving, "");
         b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, dirty, &save_label));
         if b.clicked() {
@@ -902,15 +917,13 @@ fn conditions_ui(ui: &mut Ui, e: &mut Editor, columns: &[String], row: &TableRow
                             Join::And => &joins[0],
                             Join::Or => &joins[1],
                         };
-                        let label = format!(
-                            "{} {n}",
-                            l.t("And or Or of condition", "Et ou Ou de la condition")
-                        );
+                        let label =
+                            crate::tr!(l, "And or Or of condition {n}", "Et ou Ou de la condition {n}", n);
                         if let Some(k) = combo(ui, base.with("join"), &label, cur, &joins, 56.0) {
                             c.join = if k == 0 { Join::And } else { Join::Or };
                         }
                     }
-                    let label = format!("{} {n}", l.t("Column of condition", "Colonne de la condition"));
+                    let label = crate::tr!(l, "Column of condition {n}", "Colonne de la condition {n}", n);
                     let cur = if c.column.is_empty() {
                         l.t("Column", "Colonne").to_string()
                     } else {
@@ -921,14 +934,14 @@ fn conditions_ui(ui: &mut Ui, e: &mut Editor, columns: &[String], row: &TableRow
                     {
                         c.column = name.clone();
                     }
-                    let label = format!("{} {n}", l.t("Condition", "Condition"));
+                    let label = crate::tr!(l, "Condition {n}", "Condition {n}", n);
                     if let Some(k) = combo(ui, base.with("op"), &label, c.op.label(l), &ops, 150.0)
                         && let Some(op) = Op::ALL.get(k)
                     {
                         c.op = *op;
                     }
                     if c.op.has_value() {
-                        let label = format!("{} {n}", l.t("Value of condition", "Valeur de la condition"));
+                        let label = crate::tr!(l, "Value of condition {n}", "Valeur de la condition {n}", n);
                         let r = ui.add(
                             egui::TextEdit::singleline(&mut c.value)
                                 .char_limit(4096)
@@ -937,7 +950,7 @@ fn conditions_ui(ui: &mut Ui, e: &mut Editor, columns: &[String], row: &TableRow
                         );
                         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &label));
                     }
-                    let label = format!("{} {n}", l.t("Delete condition", "Supprimer la condition"));
+                    let label = crate::tr!(l, "Delete condition {n}", "Supprimer la condition {n}", n);
                     if widgets::icon_toggle(ui, Icon::Delete, &label, true, false).clicked() {
                         remove = Some(i);
                     }
@@ -969,7 +982,12 @@ fn conditions_ui(ui: &mut Ui, e: &mut Editor, columns: &[String], row: &TableRow
                     .font(crate::formula::mono())
                     .color(t.text_dim),
             );
-            let label = format!("{} {dax}", l.t("DAX of the conditions:", "DAX des conditions :"));
+            let label = crate::tr!(
+                l,
+                "DAX of the conditions: {dax}",
+                "DAX des conditions : {dax}",
+                dax
+            );
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
         });
     }
@@ -1035,13 +1053,13 @@ fn verdict_ui(ui: &mut Ui, e: &Editor, draft: &str, l: Lang, t: &Tokens) {
                     };
                     icon_word(ui, Icon::Warning, word, colour);
                     ui.label(
-                        RichText::new(format!(
-                            "{} ({} {}, {} {})",
-                            crate::app::clip(&d.message, 300),
-                            l.t("line", "ligne"),
-                            d.line,
-                            l.t("column", "colonne"),
-                            d.column
+                        RichText::new(crate::tr!(
+                            l,
+                            "{message} (line {line}, column {column})",
+                            "{message} (ligne {line}, colonne {column})",
+                            message = crate::app::clip(&d.message, 300),
+                            line = d.line,
+                            column = d.column
                         ))
                         .size(12.0)
                         .color(colour),
@@ -1055,12 +1073,8 @@ fn columns_ui(ui: &mut Ui, cx: &mut Cx<'_>, role: &str, row: &TableRow) {
     let l = cx.l;
     let open = cx.d.columns_open;
     let n = row.columns.iter().filter(|c| c.1).count();
-    let text = format!(
-        "{} ({n} {})",
-        l.t("Columns", "Colonnes"),
-        l.t("hidden", "masquées")
-    );
-    let a11y = format!("{} {}", l.t("Columns of", "Colonnes de"), row.table);
+    let text = crate::tr!(l, "Columns ({n} hidden)", "Colonnes ({n} masquées)", n);
+    let a11y = crate::tr!(l, "Columns of {table}", "Colonnes de {table}", table = row.table);
     let r = ui.selectable_label(open, text.as_str());
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, &a11y));
     if r.clicked() {
@@ -1075,8 +1089,14 @@ fn columns_ui(ui: &mut Ui, cx: &mut Cx<'_>, role: &str, row: &TableRow) {
                     ui.set_width(EDITOR_W - 12.0);
                     for (c, hidden) in &row.columns {
                         let mut h = *hidden;
-                        let label = format!("{} {}[{c}]", l.t("Hide", "Masquer"), row.table);
-                        let r = ui.checkbox(&mut h, format!("{} {c}", l.t("Hide", "Masquer")));
+                        let label = crate::tr!(
+                            l,
+                            "Hide {table}[{c}]",
+                            "Masquer {table}[{c}]",
+                            table = row.table,
+                            c
+                        );
+                        let r = ui.checkbox(&mut h, crate::tr!(l, "Hide {c}", "Masquer {c}", c));
                         r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, h, &label));
                         if r.changed() {
                             cx.calls

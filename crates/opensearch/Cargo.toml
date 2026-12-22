@@ -23,9 +23,9 @@ serde_json.workspace = true
 base64 = "0.22"
 # x-amz-date (ISO 8601 basic), as crates/amazons3 writes it
 jiff.workspace = true
-# The same blocking HTTP(S) client as crates/trino and crates/amazons3 (rustls with ring,
+# The same blocking HTTP(S) client as crates/trino and crates/amazons3 (rustls with aws-lc-rs,
 # webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 bicraft-opensearch = { path = ".", features = ["fake-server"] }

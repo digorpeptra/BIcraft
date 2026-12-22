@@ -146,7 +146,7 @@ server. Through `kubectl port-forward`, send one of those names as `Host`, or ad
 | `auth.publicUrl` | `""` | `BICRAFT_PUBLIC_URL` |
 | `auth.allowedHosts` | `[]` | added to `BICRAFT_ALLOWED_HOSTS` |
 | `auth.grants` | `[]` | `BICRAFT_AUTH_GRANTS` (`SUBJECT=WORKSPACES`): editors |
-| `auth.readerGrants` | `[]` | `BICRAFT_AUTH_READER_GRANTS` (same form): readers, read-only commands and file downloads (docs/auth.md "Roles"); an identity matching both is an editor |
+| `auth.readerGrants` | `[]` | `BICRAFT_AUTH_READER_GRANTS` (same form, or `SUBJECT=WORKSPACES:ROLES` to hold them to model roles): readers, read-only commands and file downloads (docs/auth.md "Roles", "Model roles"); an identity matching both is an editor |
 | `auth.ownerGrants` | `[]` | `BICRAFT_AUTH_OWNER_GRANTS` (same form): editors who may also end every browser login of the workspace |
 | `auth.apiTokens.existingSecret` / `.key` / `.tokensJson` | | the tokens file (`BICRAFT_API_TOKENS_FILE`) from a Secret, or inline (hashes only) |
 | `auth.oidc.issuers`, `.audiences`, `.scopes` | `[]` | `BICRAFT_OIDC_ISSUERS`, `_AUDIENCES`, `_SCOPES` |
@@ -501,7 +501,30 @@ The controller's Service is the only entry point: route `/w/`, `/api/` and
    downloads; nothing is buffered), with `Host` set to the workspace Service, the credentials removed
    (`Authorization`, any identity header) and the checked identity in `X-Bicraft-Gateway-User`,
    `-Email`, `-Groups`; the groups end with `bicraft-gateway-editor` or `bicraft-gateway-reader`, the
-   access the gateway granted (identity groups with the `bicraft-gateway-` prefix are dropped).
+   access the gateway granted (identity groups with the `bicraft-gateway-` prefix are dropped). A
+   reader's model roles go in `X-Bicraft-Gateway-Scope` ("Model roles" below).
+
+**Model roles** ([auth.md](auth.md#model-roles); code `crates/auth/src/scope.rs`,
+`crates/controller/src/gateway.rs`). A controller-wide reader grant may name model roles
+(`auth.readerGrants: ["group:west=sales:West"]`, or `auth.config` with `custom_data`), so a group sees
+its part of the model behind the controller as on `bicraft-cli serve`:
+
+- For each request the gateway computes the reader's roles, user name and custom data from the grants
+  that match it (the controller's and the workspace's) and sends them in `X-Bicraft-Gateway-Scope`,
+  base64url JSON naming the workspace, after removing every copy the client sent. A change of grant
+  or of the workspace's `spec` holds from the next request, for views already open too.
+- The pod reads that header from the gateway's address only, as the identity
+  (`BICRAFT_GATEWAY_SCOPE_HEADER`, set by the controller on every pod). Every reader carries it, a
+  reader without roles with an empty list. A missing one, one for another workspace, or one given to
+  an editor closes the workspace (404); a malformed, repeated or oversized one is a 400.
+- A reader held by roles is in no `bicraft-gateway-` group: the scope alone opens the workspace. The
+  gateway sends such a reader only to a pod whose `/readyz` answers `X-Bicraft-Enforces:
+  gateway-scope-1`, asked before each request. During a rollout, or with an `image` older than the
+  controller's, they get 503 with the reason and `Retry-After`; editors and readers without roles are
+  served. If the pod is replaced by an older one just after it was asked, that pod has no grant for
+  the reader and answers 404.
+- Grants that give one reader two custom data texts, or roles too long for the header (8 KiB encoded),
+  are a 403 that wakes nothing.
 
 **Idle stop.** The gateway sees every request, so a workspace with no open connection and no request
 for `idleTimeoutSeconds` is scaled back to zero by the next reconciliation (every
@@ -511,8 +534,8 @@ implicitly**, an agent must save before it goes idle.
 **Workspace pods trust only the gateway.** They run `bicraft-cli serve` in trusted-header mode only
 (`--proxy-user-header X-Bicraft-Gateway-User`, `BICRAFT_TRUSTED_PROXIES` = the controller pod's
 address from `POD_IP`, or `workspaces.gatewayTrustedCidrs`) with the grants
-`group:bicraft-gateway-editor=<id>` (editor) and `group:bicraft-gateway-reader=<id>` (reader), so the
-pod applies the reader rules of `docs/auth.md` to readers; their NetworkPolicy admits the controller's
+`group:bicraft-gateway-editor=<id>` (editor) and `group:bicraft-gateway-reader=<id>` (reader without
+model roles), so the pod applies the reader rules of `docs/auth.md` to readers; their NetworkPolicy admits the controller's
 pods only. A pod elsewhere in the cluster cannot reach a
 workspace (refused by the policy) and, if it could, its identity headers would be refused (400,
 untrusted address). The gateway enforces the workspace's grants; the pod enforces that the request
@@ -561,7 +584,7 @@ with the first and set `crd.install=false` on the others, all with the same `crd
 | `controller.admins` | `[]` | subjects allowed to create and delete workspaces (`--admin`, also `BICRAFT_CONTROLLER_ADMINS`) |
 | `controller.port`, `intervalSeconds`, `shutdownGraceSeconds` | 7878, 5, 30 | the gateway port, the reconciliation period, the drain |
 | `controller.resources`, `extraArgs`, `extraEnv` | 100m/64Mi requests, 1 CPU/256Mi limits | |
-| `auth.*` | | as in the `bicraft` chart: tokens, OIDC, trusted proxy (with `certHeader`), `requireBoundTokens` (needs `oidc.issuers` and `trustedProxy.cidrs`: the gateway has no TLS of its own), configuration file, public URL, allowed hosts, controller-wide grants (`grants`, `readerGrants`) |
+| `auth.*` | | as in the `bicraft` chart: tokens, OIDC, trusted proxy (with `certHeader`), `requireBoundTokens` (needs `oidc.issuers` and `trustedProxy.cidrs`: the gateway has no TLS of its own), configuration file, public URL, allowed hosts, controller-wide grants (`grants`, `readerGrants`; a grant naming model roles stops the controller, which cannot pass them to the pods) |
 | `workspaces.classes`, `defaultClass` | small (448 MiB, 1 CPU), medium (1984 MiB, 2), large (8128 MiB, 8) | the size classes: `memoryLimitMiB`, `memoryBudgetMiB`, `memoryRequestMiB`, `cpu`, `cpuRequest`, `aggregations`, `spillSize`, `volumeSize`, `maxVolumeSize` |
 | `workspaces.defaultIdleTimeoutSeconds` | 900 | 0 = never stop |
 | `workspaces.defaultReclaimPolicy`, `storageClass` | `Retain`, cluster default | |
@@ -624,6 +647,7 @@ agent (`auth.readerGrants` for read-only people).
 | `GET …/api/state?v=` | the view's snapshot (`docs/view-snapshot.md`), with `source.path` relative to the workspace, `source.download` (the saved file's path for the download link) and `view: {role, session}` (`editor`, `copy` or `empty`) |
 | `GET …/api/events?v=` | SSE: an `event: snapshot` each time the view should refetch (an editor's change, a save, an upload, its own interaction; every 250 ms while visuals still compute); keepalives every 15 s; ends at the drain |
 | `GET …/api/asset/<hash>?v=` | the report images of the view's snapshot (content-addressed, immutable, sandboxed) |
+| `GET …/api/font/<languages>/<characters>` | fonts made for the characters the browser app lacks, from `--font-dir`, `BICRAFT_FONT_DIRS` and the system's fonts ([webui.md](webui.md#characters-the-bundled-faces-lack-2026-12-22-g43)); for any caller of the viewer, an embed token's page included |
 | `POST …/api/session` | a native client's view (`bicraft`, docs/desktop.md): bearer credentials or the proxy's headers only, never the cookie; `{version: 1, view, token, access}` |
 | `POST …/api/interact?v=` | a slicer click, a data-point selection, a page change, a slicer button: on **this view only** |
 | `POST /w/<id>/view/login`, `GET /w/<id>/view/login/<code>` | the one-time browser login (bearer credential → URL → cookie) |

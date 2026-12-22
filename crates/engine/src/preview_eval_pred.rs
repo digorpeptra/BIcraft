@@ -14,7 +14,9 @@
 //! - **Compiled**: the column itself; a measure that is one aggregation, computed for every value
 //!   at once by one grouped scan ([`Engine::each_direct`], what the reference's context
 //!   transition gives each row); constants (an expression that reads no column and is pure,
-//!   [`Engine::row_deps`], evaluated once); `=`, `==`, `<>`, `<`, `<=`, `>`, `>=`; `&&`, `||`
+//!   [`Engine::row_deps`], evaluated once); values that read no row, such as `MAX(Date[Date])`
+//!   (`preview_eval_once.rs`, evaluated when a row first reaches them); `=`, `==`, `<>`, `<`,
+//!   `<=`, `>`, `>=`; `&&`, `||`
 //!   (short-circuit, as the evaluator); `AND`, `OR`, `NOT`; `x IN { constants }`. The column
 //!   against a text constant (`=`, `==`, `<>`, `IN`) matches texts as the column stores them,
 //!   as the evaluator does ([`super::same_value`]); against a value computed from data, also held
@@ -24,16 +26,20 @@
 //!   stops earlier) exactly as before.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering as Atomic};
+use std::sync::{Arc, OnceLock};
 
 use bicraft_dax::ast::Expr;
+use bicraft_locale::collation::TextOrder;
 use bicraft_vertipaq::CellValue;
 
 use bicraft_vertipaq::system::TextStorage;
 
 use super::{
-    ColId, Engine, Fail, Scope, Tab, TabId, V, compare_vals, reads_data, same_value, strictly_equal, subset,
-    truth,
+    ColId, Engine, Fail, Scope, Tab, TabId, V, compare_vals, equal_vals, internal, reads_data, same_value,
+    strictly_equal, subset, truth,
 };
 
 /// The blank value a measure gives a row it has no value for.
@@ -50,9 +56,11 @@ const MIN_ROWS: usize = 64;
 pub(super) enum P {
     Col,
     Const(V),
+    /// A value that reads no row, once a row reached it.
+    Part(Arc<Part>),
     /// A measure's value for each row (by position).
-    Each(Vec<V>),
-    Cmp(Cmp, Box<P>, Box<P>),
+    Each(Arc<Vec<V>>),
+    Cmp(Cmp, Box<P>, Box<P>, TextOrder),
     /// `&&` / `||`: the right side only when the left side does not decide.
     AndThen(Box<P>, Box<P>),
     OrElse(Box<P>, Box<P>),
@@ -66,6 +74,13 @@ pub(super) enum P {
     /// The column against a text constant by `=`, `==` or `<>`: two texts are equal when the
     /// column stores them as one value ([`same_value`]; Desktop 2.161.732.0).
     Stored(Cmp, Box<P>, V, TextStorage),
+}
+
+/// A value of the predicate that reads no row, computed after a row reached it.
+#[derive(Debug, Default)]
+pub(super) struct Part {
+    value: OnceLock<V>,
+    reached: AtomicBool,
 }
 
 /// Two compiled operands.
@@ -82,6 +97,33 @@ pub(super) enum Cmp {
     Ge,
 }
 
+impl Cmp {
+    /// The comparison operator `op`.
+    pub(super) fn of(op: &str) -> Option<Cmp> {
+        Some(match op {
+            "=" => Cmp::Eq,
+            "==" => Cmp::StrictEq,
+            "<>" => Cmp::Ne,
+            "<" => Cmp::Lt,
+            "<=" => Cmp::Le,
+            ">" => Cmp::Gt,
+            ">=" => Cmp::Ge,
+            _ => return None,
+        })
+    }
+
+    /// The operator that gives `b op a` the value of `a op b`.
+    pub(super) fn flipped(self) -> Cmp {
+        match self {
+            Cmp::Lt => Cmp::Gt,
+            Cmp::Le => Cmp::Ge,
+            Cmp::Gt => Cmp::Lt,
+            Cmp::Ge => Cmp::Le,
+            Cmp::Eq | Cmp::StrictEq | Cmp::Ne => self,
+        }
+    }
+}
+
 impl P {
     /// An operand's value for row `i`, whose column value is `x`, borrowed when it is the
     /// column, a constant or a measure's value (a comparison's result is `TRUE` / `FALSE`, as
@@ -90,6 +132,14 @@ impl P {
         Ok(match self {
             P::Col => Cow::Borrowed(x),
             P::Const(v) => Cow::Borrowed(v),
+            P::Part(p) => match p.value.get() {
+                Some(v) => Cow::Borrowed(v),
+                // (computed, then the rows are looked at again: `Engine::pick_rows`)
+                None => {
+                    p.reached.store(true, Atomic::Relaxed);
+                    return internal();
+                }
+            },
             P::Each(v) => Cow::Borrowed(v.get(i).unwrap_or(&BLANK)),
             other => Cow::Owned(V::Bool(other.holds(i, x)?)),
         })
@@ -100,10 +150,10 @@ impl P {
     /// and `OR` evaluate both sides.
     pub(super) fn holds(&self, i: usize, x: &V) -> Result<bool, Fail> {
         match self {
-            P::Col | P::Const(_) | P::Each(_) => truth(self.operand(i, x)?.as_ref()),
-            P::Cmp(op, a, b) => {
+            P::Col | P::Const(_) | P::Part(_) | P::Each(_) => truth(self.operand(i, x)?.as_ref()),
+            P::Cmp(op, a, b, lang) => {
                 let (a, b) = (a.operand(i, x)?, b.operand(i, x)?);
-                cmp(*op, &a, &b)
+                cmp(*lang, *op, &a, &b)
             }
             P::AndThen(a, b) => Ok(a.holds(i, x)? && b.holds(i, x)?),
             P::OrElse(a, b) => Ok(a.holds(i, x)? || b.holds(i, x)?),
@@ -135,8 +185,21 @@ impl P {
                     let same = same_value(&a, v, keys, true)?;
                     return Ok(same != matches!(op, Cmp::Ne));
                 }
-                cmp(*op, &a, v)
+                // (an equality: no order)
+                cmp(TextOrder::default(), *op, &a, v)
             }
+        }
+    }
+
+    /// Whether the column's own value is read.
+    fn reads_value(&self) -> bool {
+        match self {
+            P::Col => true,
+            P::Const(_) | P::Part(_) | P::Each(_) => false,
+            P::Cmp(_, a, b, _) | P::AndThen(a, b) | P::OrElse(a, b) | P::And(a, b) | P::Or(a, b) => {
+                a.reads_value() || b.reads_value()
+            }
+            P::Not(a) | P::In(a, _, _) | P::Stored(_, a, _, _) => a.reads_value(),
         }
     }
 
@@ -144,8 +207,8 @@ impl P {
     fn reads_row(&self) -> bool {
         match self {
             P::Col | P::Each(_) => true,
-            P::Const(_) => false,
-            P::Cmp(_, a, b) | P::AndThen(a, b) | P::OrElse(a, b) | P::And(a, b) | P::Or(a, b) => {
+            P::Const(_) | P::Part(_) => false,
+            P::Cmp(_, a, b, _) | P::AndThen(a, b) | P::OrElse(a, b) | P::And(a, b) | P::Or(a, b) => {
                 a.reads_row() || b.reads_row()
             }
             P::Not(a) | P::In(a, _, _) | P::Stored(_, a, _, _) => a.reads_row(),
@@ -154,11 +217,13 @@ impl P {
 }
 
 /// `a op b` as the evaluator's binary operators compute it.
-fn cmp(op: Cmp, a: &V, b: &V) -> Result<bool, Fail> {
-    if let Cmp::StrictEq = op {
-        return strictly_equal(a, b);
-    }
-    let o = compare_vals(a, b)?;
+pub(super) fn cmp(lang: TextOrder, op: Cmp, a: &V, b: &V) -> Result<bool, Fail> {
+    let o = match op {
+        Cmp::StrictEq => return strictly_equal(a, b),
+        Cmp::Eq => return equal_vals(a, b),
+        Cmp::Ne => return equal_vals(a, b).map(|x| !x),
+        _ => compare_vals(lang, a, b)?,
+    };
     Ok(match op {
         Cmp::Eq | Cmp::StrictEq => o == Ordering::Equal,
         Cmp::Ne => o != Ordering::Equal,
@@ -199,23 +264,27 @@ fn picks(n: usize, holds: impl Fn(usize) -> Option<bool> + Sync) -> Option<Vec<u
 }
 
 /// What a predicate is compiled against.
-struct On<'t> {
+struct On<'t, 'e> {
     /// The table filtered (`None`: the column's codes, without a table of values).
     tab: Option<&'t Tab>,
     /// Its one column's lineage, and that column's table.
     c: ColId,
     t: TabId,
+    /// The values of the predicate that read no row, with their expressions.
+    parts: RefCell<Vec<(&'e Expr, Arc<Part>)>>,
 }
 
 impl Engine<'_, '_> {
-    /// `FILTER` over a one-column table of values (`VALUES(c)`, `ALL(c)`, the values a boolean
-    /// `CALCULATE` filter ranges over) whose predicate compiles: the rows where it holds, as the
-    /// reference picks them. `None`: the reference path.
+    /// `FILTER` over a table of one model column's values (`VALUES(c)`, `ALL(c)`, the values a
+    /// boolean `CALCULATE` filter ranges over), with the columns `ADDCOLUMNS` gave it, whose
+    /// predicate compiles: the rows where it holds, as the reference picks them. `None`: the
+    /// reference path.
     pub(super) fn filter_values(&mut self, tab: &Tab, pred: &Expr, s: &Scope) -> Result<Option<Tab>, Fail> {
         let Tab::Tuples { cols, rows, .. } = tab else {
             return Ok(None);
         };
-        let [col] = cols.as_slice() else {
+        let mut from_model = cols.iter().enumerate().filter(|(_, c)| c.lin.is_some());
+        let (Some((at, col)), None) = (from_model.next(), from_model.next()) else {
             return Ok(None);
         };
         let (Some(c), None) = (col.lin, &col.name) else {
@@ -228,30 +297,68 @@ impl Engine<'_, '_> {
             tab: Some(tab),
             c,
             t: self.col_table(c)?,
+            parts: RefCell::default(),
         };
         let Some(p) = self.compile(pred, &on, s, 0)?.filter(P::reads_row) else {
             return Ok(None);
         };
         self.tick(rows.len())?;
         // an error is left to the reference (its own message, or none when it stops earlier)
-        let picked = picks(rows.len(), |i| p.holds(i, rows.get(i)?.first()?).ok());
-        let Some(picked) = picked else {
-            return Ok(None);
-        };
-        let out = subset(tab, &picked);
-        if let Some(codes) = self.tuple_codes(tab, c) {
-            let kept: Vec<u32> = picked.iter().filter_map(|i| codes.get(*i).copied()).collect();
-            self.note_tuple_codes(&out, c, kept)?;
-        }
-        Ok(Some(out))
+        let reads_value = p.reads_value();
+        let picked = self.pick_rows(&on, s, rows.len(), |i| {
+            let x = if reads_value {
+                rows.cell(i, at)?
+            } else {
+                Cow::Borrowed(&BLANK)
+            };
+            p.holds(i, &x).ok()
+        });
+        Ok(picked.map(|picked| subset(tab, &picked)))
     }
 
-    fn compile(&mut self, e: &Expr, on: &On<'_>, s: &Scope, depth: usize) -> Result<Option<P>, Fail> {
+    /// [`picks`], each value that reads no row computed when a row reaches it: the rows are then
+    /// looked at again. `None`: an evaluation error.
+    fn pick_rows(
+        &mut self,
+        on: &On<'_, '_>,
+        s: &Scope,
+        n: usize,
+        holds: impl Fn(usize) -> Option<bool> + Sync,
+    ) -> Option<Vec<usize>> {
+        loop {
+            if let Some(picked) = picks(n, &holds) {
+                return Some(picked);
+            }
+            let mut computed = false;
+            for (e, part) in on.parts.borrow().iter() {
+                if part.value.get().is_none() && part.reached.load(Atomic::Relaxed) {
+                    let v = self.scalar(e, s).ok()?;
+                    computed |= part.value.set(v).is_ok();
+                }
+            }
+            if !computed {
+                return None;
+            }
+        }
+    }
+
+    fn compile<'e>(
+        &mut self,
+        e: &'e Expr,
+        on: &On<'_, 'e>,
+        s: &Scope,
+        depth: usize,
+    ) -> Result<Option<P>, Fail> {
         if depth > MAX_DEPTH {
             return Ok(None);
         }
+        if self.is_part(e, s.fc, s.env) && reads_data(e, s.env, 0) {
+            let part = Arc::new(Part::default());
+            on.parts.borrow_mut().push((e, Arc::clone(&part)));
+            return Ok(Some(P::Part(part)));
+        }
         let d = depth.saturating_add(1);
-        let two = |eng: &mut Self, a: &Expr, b: &Expr| -> Result<Option<Pair>, Fail> {
+        let two = |eng: &mut Self, a: &'e Expr, b: &'e Expr| -> Result<Option<Pair>, Fail> {
             let Some(a) = eng.compile(a, on, s, d)? else {
                 return Ok(None);
             };
@@ -267,13 +374,17 @@ impl Engine<'_, '_> {
                 variation: None,
                 ..
             } => {
+                if let Some(v) = on.tab.and_then(|tab| self.added_values(tab, e)) {
+                    return Ok(Some(P::Each(v)));
+                }
                 if self.measure_def(table.as_deref(), name).is_some() {
                     // the measure for every row at once, as each row's context transition
                     // (a failure is left to the reference, which may not evaluate it at all)
                     let Some(tab) = on.tab else {
                         return Ok(None);
                     };
-                    return Ok(self.each_direct(tab, e, s).ok().flatten().map(P::Each));
+                    let v = self.each_direct(tab, e, s).ok().flatten();
+                    return Ok(v.map(|v| P::Each(Arc::new(v))));
                 }
                 let Some(table) = table else {
                     return Ok(None);
@@ -282,17 +393,7 @@ impl Engine<'_, '_> {
             }
             Expr::Binary { op, lhs, rhs, .. } => {
                 let op = op.to_ascii_uppercase();
-                let cmp = match op.as_str() {
-                    "=" => Some(Cmp::Eq),
-                    "==" => Some(Cmp::StrictEq),
-                    "<>" => Some(Cmp::Ne),
-                    "<" => Some(Cmp::Lt),
-                    "<=" => Some(Cmp::Le),
-                    ">" => Some(Cmp::Gt),
-                    ">=" => Some(Cmp::Ge),
-                    _ => None,
-                };
-                if let Some(k) = cmp {
+                if let Some(k) = Cmp::of(&op) {
                     let Some((a, b)) = two(self, lhs, rhs)? else {
                         return Ok(None);
                     };
@@ -306,10 +407,10 @@ impl Engine<'_, '_> {
                             (P::Col, P::Const(v @ V::Text(_))) | (P::Const(v @ V::Text(_)), P::Col) => {
                                 return Ok(Some(P::Stored(k, Box::new(P::Col), v, self.text_keys())));
                             }
-                            (a, b) => return Ok(Some(P::Cmp(k, Box::new(a), Box::new(b)))),
+                            (a, b) => return Ok(Some(P::Cmp(k, Box::new(a), Box::new(b), self.lang))),
                         }
                     }
-                    return Ok(Some(P::Cmp(k, a, b)));
+                    return Ok(Some(P::Cmp(k, a, b, self.lang)));
                 }
                 match op.as_str() {
                     "&&" => return Ok(two(self, lhs, rhs)?.map(|(a, b)| P::AndThen(a, b))),
@@ -358,6 +459,13 @@ impl Engine<'_, '_> {
                         };
                         return Ok(two(self, a, b)?
                             .map(|(a, b)| if up == "AND" { P::And(a, b) } else { P::Or(a, b) }));
+                    }
+                    ("CALCULATE" | "RANKX", _) => {
+                        let Some(tab) = on.tab else {
+                            return Ok(None);
+                        };
+                        let v = self.each_direct(tab, e, s).ok().flatten();
+                        return Ok(v.map(|v| P::Each(Arc::new(v))));
                     }
                     _ => {}
                 }
@@ -448,6 +556,21 @@ impl Engine<'_, '_> {
                 };
                 (*c, None, true, e)
             };
+        self.with_parts(pred, s, |eng| {
+            eng.codes_where_holds(c, domain_fc, blank_row, pred, s)
+        })
+    }
+
+    /// [`Engine::filter_codes_arg`] of the predicate `pred` over the values of `c` visible in
+    /// `domain_fc` (all of them without it).
+    fn codes_where_holds(
+        &mut self,
+        c: ColId,
+        domain_fc: Option<&super::FCtx>,
+        blank_row: bool,
+        pred: &Expr,
+        s: &Scope,
+    ) -> Result<Option<super::Filter>, Fail> {
         let d = self.col(c)?;
         if d.values.len() < MIN_ROWS {
             return Ok(None);
@@ -456,6 +579,7 @@ impl Engine<'_, '_> {
             tab: None,
             c,
             t: self.col_table(c)?,
+            parts: RefCell::default(),
         };
         let Some(p) = self.compile(pred, &on, s, 0)?.filter(P::reads_row) else {
             return Ok(None);
@@ -474,7 +598,7 @@ impl Engine<'_, '_> {
         let none = super::FCtx::default();
         let domain = self.values_codes(domain_fc.unwrap_or(&none), c, blank_row)?;
         self.tick(domain.len())?;
-        let kept = picks(domain.len(), |i| {
+        let kept = self.pick_rows(&on, s, domain.len(), |i| {
             let code = domain.get(i).copied().unwrap_or(0);
             let x = d.values.get(code as usize).map_or(V::Blank, V::of_cell);
             p.holds(0, &x).ok()
@@ -497,6 +621,9 @@ impl Engine<'_, '_> {
         else {
             return None;
         };
+        if let Some(c) = self.known_ref(Some(table), name, None) {
+            return Some(c);
+        }
         if self.measure_def(Some(table), name).is_some() {
             return None;
         }
@@ -509,37 +636,27 @@ impl Engine<'_, '_> {
     /// gives back its code.
     pub(super) fn own_keys(&mut self, c: ColId) -> Result<bool, Fail> {
         let d = self.col(c)?;
-        let index = self.index(c)?;
-        let keyed = d
-            .values
+        // (a blank kept under another code than 0 has no key: such a column does not qualify)
+        Ok(self.index(c)?.len().saturating_add(1) == d.values.len())
+    }
+
+    /// The code of each row's value in the first column of `t` that comes from `c`, when that
+    /// column is held as codes ([`super::tuples::Tuples`]) and every value of `c` has its own
+    /// key: what a lookup of each value by its key would give.
+    pub(super) fn tuple_codes(&mut self, t: &Tab, c: ColId) -> Result<Option<Arc<Vec<u32>>>, Fail> {
+        let Tab::Tuples { cols, rows, .. } = t else {
+            return Ok(None);
+        };
+        let Some(codes) = cols
             .iter()
-            .skip(1)
-            .filter(|v| !matches!(v, CellValue::Null))
-            .count();
-        Ok(index.len() == keyed)
-    }
-
-    /// Records the codes of a one-column table of values of `c` built from them (for this
-    /// evaluation), when every value of `c` has its own key: later lookups of its values by key
-    /// read them instead.
-    pub(super) fn note_tuple_codes(&mut self, t: &Tab, c: ColId, codes: Vec<u32>) -> Result<(), Fail> {
-        let Tab::Tuples { rows, .. } = t else {
-            return Ok(());
+            .position(|x| x.lin == Some(c))
+            .and_then(|at| rows.codes_of(at, c))
+        else {
+            return Ok(None);
         };
-        if self.store.is_none() || codes.len() != rows.len() || rows.len() < MIN_ROWS || !self.own_keys(c)? {
-            return Ok(());
+        if self.store.is_none() || rows.len() < MIN_ROWS || !self.own_keys(c)? {
+            return Ok(None);
         }
-        if let Some(s) = self.store.as_mut() {
-            s.note_tuple_codes(rows, c, codes);
-        }
-        Ok(())
-    }
-
-    /// The codes recorded for a one-column table of values of `c` ([`Engine::note_tuple_codes`]).
-    pub(super) fn tuple_codes(&self, t: &Tab, c: ColId) -> Option<std::sync::Arc<Vec<u32>>> {
-        let Tab::Tuples { rows, .. } = t else {
-            return None;
-        };
-        self.store.as_ref()?.tuple_codes_of(rows, c)
+        Ok(Some(Arc::clone(codes)))
     }
 }

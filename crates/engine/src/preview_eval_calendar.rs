@@ -596,10 +596,11 @@ impl Engine<'_, '_> {
                     .collect()
             })
             .collect();
+        let lang = self.lang;
         let cmp = |a: &Vec<V>, b: &Vec<V>| {
             a.iter()
                 .zip(b)
-                .map(|(x, y)| sort_cmp(x, y))
+                .map(|(x, y)| sort_cmp(lang, x, y))
                 .find(|o| o.is_ne())
                 .unwrap_or(std::cmp::Ordering::Equal)
         };

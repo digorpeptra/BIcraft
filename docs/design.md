@@ -156,15 +156,18 @@ superscripts, then Noto Sans Symbols 2, Noto Sans Math and Noto Sans Symbols for
 and operators. The report pages embed them anyway, so the chrome gets them for no extra bytes,
 and a measure named `CA Δ N-1` looks the same in an answer grid and on the page. Other glyphs
 come from egui's embedded faces (Ubuntu Light, Noto Emoji…; already in the chain); a character
-none has is drawn by egui as its replacement box, never dropped.
+none has takes the face found for the report pages (below), and until then is drawn by egui as its
+replacement box, never dropped.
 
 **Pages: no character is dropped.** The page renderer draws a character no bundled face has
 (CJK, which is not bundled: docs/gaps.md G43) as an outlined box and lists it in
-`report.render`'s `missing_glyphs`.
+`report.render`'s `missing_glyphs`. The app then looks for a face, on the desktop among the
+computer's fonts and in the browser on its server, and draws the page and its own text with it
+([render.md](render.md#characters-the-bundled-faces-lack-in-the-app-2026-12-22)).
 
 **Report pages use the bundled faces too** (decision of 2026-11-04): the app's renderer
-(`bicraft_ui::pages::font_book`) reads no system font, on the desktop as in the browser, so a
-page is the same pixels in both. `bicraft-cli render` keeps the system's fonts (Segoe UI on
+(`bicraft_ui::pages::font_book`) reads no system font for the characters they have, on the desktop
+as in the browser, so such a page is the same pixels in both. `bicraft-cli render` keeps the system's fonts (Segoe UI on
 Windows), for comparisons with Power BI Desktop. Chevrons and arrows in chrome are **painted** (DeckCraft's `chevron()`),
 never typed, so no glyph is missing anywhere. API: `theme::font(size)`, `theme::bold(size)`
 (= `fonts::semibold_px`), same names as DeckCraft.

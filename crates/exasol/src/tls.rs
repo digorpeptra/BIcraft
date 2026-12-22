@@ -38,7 +38,7 @@ pub fn config(extra_roots: &[Vec<u8>], trust_any: bool) -> Result<Arc<ClientConf
 
 /// The upper-case hexadecimal SHA-256 of a certificate's DER bytes.
 pub fn fingerprint_of(der: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, der)
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der)
         .as_ref()
         .iter()
         .map(|b| format!("{b:02X}"))
@@ -96,7 +96,7 @@ impl ServerCertVerifier for Fingerprint {
 /// The client configuration that accepts only the certificate of `fingerprint` (upper-case
 /// hexadecimal SHA-256).
 pub fn pinned(fingerprint: &str) -> Result<Arc<ClientConfig>, ConnectError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let algorithms = provider.signature_verification_algorithms;
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

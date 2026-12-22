@@ -1,7 +1,7 @@
 //! Ribbon chart (`ribbonChart`): per category a column whose segments are stacked by rank (the
 //! largest value on top), and between adjacent columns a translucent band (ribbon) per series
 //! joining its two segments with horizontal-tangent curves. Layout measured on Desktop 2.158
-//! (`tools/render-oracle`): no value axis or gridlines by default (under a Fluent 2 base theme,
+//! (`oracles/render-oracle`): no value axis or gridlines by default (under a Fluent 2 base theme,
 //! Desktop 2.161.732.0 draws both), the vertical layout and value scale of the stacked column
 //! chart, columns about 35 % of the category step with 40 % of a step before the first and after
 //! the last column, ribbons at 70 % opacity under the columns.

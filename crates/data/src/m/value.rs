@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use super::ast::{Expr, Param};
+use super::cols::Rows;
 use super::decimal::Dec;
 use super::eval::Env;
 
@@ -324,7 +325,7 @@ pub(crate) struct Column {
 #[derive(Debug, Clone)]
 pub(crate) struct Table {
     pub columns: Vec<Column>,
-    pub rows: Vec<Vec<Value>>,
+    pub rows: Rows,
     /// The table's keys (`Table.AddKey`): column names, and whether the key is primary.
     pub keys: Vec<(Vec<Rc<str>>, bool)>,
     /// The table's partition key columns (`Table.ReplacePartitionKey`, `Table.FromPartitions`).

@@ -184,7 +184,7 @@ pub fn diagnose_chunks(
                         Ok(super::Chunked::Streamed { columns, rows })
                     }
                     Ok(super::fastremote::Outcome::Whole(t)) => {
-                        super::to_table_data(&t, !opts.strict_errors).map(super::Chunked::Whole)
+                        super::to_chunk(&t, !opts.strict_errors, !opts.by_rows).map(super::Chunked::Whole)
                     }
                     Err(e) => Err(e),
                 };

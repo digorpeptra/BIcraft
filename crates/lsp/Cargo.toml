@@ -1,6 +1,6 @@
 [package]
 name = "bicraft-lsp"
-description = "Language server over stdio for the DAX, M and TMDL files of a Power BI project: diagnostics, completion, hover, signature help, go to definition and formatting from BIcraft's checks"
+description = "Language server over stdio for the DAX, M and TMDL files of a Power BI project: diagnostics, completion, hover, signature help, go to definition, references, rename, document symbols, quick fixes and formatting from BIcraft's checks"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,14 +12,21 @@ keywords = ["lsp", "power-bi", "dax", "tmdl", "power-query"]
 categories = ["development-tools"]
 
 [dependencies]
+# the references to an object in DAX text, resolved as `model.usage` and the renames resolve them;
+# the `DEFINE` items of a `.dax` query
+bicraft-dax.workspace = true
 bicraft-engine.workspace = true
 # DAX completion and signature help: the formula bar's text services
 bicraft-daxlang.workspace = true
 bicraft-model.workspace = true
+# the queries and steps a `.m` file defines, for its outline
+bicraft-mlang.workspace = true
 # the project around an opened file (`.pbip`, `*.SemanticModel`) and its `model.bim`
 bicraft-pbip.workspace = true
 # the `definition/` folder's files, read with the editor's unsaved buffers in place
 bicraft-tmdl.workspace = true
+# an open `model.bim` buffer, read in place of the saved file
+bicraft-tmsl.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

@@ -144,7 +144,7 @@ Desktop 2.160.1233.0 (Store, French UI), 2026-12-13: the synthetic project of `c
 oracle-gen settle` (tables `Reg` of six regions in two groups and two categories, `Mon` of six
 months sorted by their number, `Keys` of 1,200 keys; pages Sorted, SortBy, RowLimit and Lookup),
 opened and refreshed in Desktop, each table's and matrix's cells read from the page DOM with
-`tools/render-oracle/cells.mjs`. The cells are recorded in
+`oracles/render-oracle/cells.mjs`. The cells are recorded in
 `crates/engine/tests/visual_calculations/desktop_shown.json` and checked by
 `calculations_match_what_desktop_shows` (every recorded cell agrees).
 
@@ -192,7 +192,7 @@ opened and refreshed in Desktop, each table's and matrix's cells read from the p
 Sources: Learn's overview (Axis, Reset) and function pages; Power BI Desktop 2.160.1233.0 (Store)
 as a black box on 2026-12-13: a synthetic report (`cargo xtask oracle-gen viscalc`, the model
 `tests/visual_calculations/resets.bim`) opened in Desktop, each calculation's query run on its
-engine (`xtask/interaction-oracle/replay.ps1 -Queries`), and the matrices Desktop drew.
+engine (`oracles/interaction-oracle/replay.ps1 -Queries`), and the matrices Desktop drew.
 
 The engine accepts every reset without `ORDERBY` or `PARTITIONBY`: absolute 1 and 2, -1, -2,
 `HIGHESTPARENT`, `LOWESTPARENT`, a field, `NONE`, on `ROWS`, `COLUMNS`, `ROWS COLUMNS`, `COLUMNS
@@ -244,7 +244,7 @@ the base value shows the calculation. BIcraft does the same since 2026-12-13 (be
 
 `cargo xtask oracle-gen charts` (page Calcs: a table Region, Calc Total and one calculation VC,
 four regions; column charts of the same) opened in Power BI Desktop 2.160.1233.0 (Store, French
-UI), captured with `tools/render-oracle/capture.mjs`, the error details read from Desktop's
+UI), captured with `oracles/render-oracle/capture.mjs`, the error details read from Desktop's
 dialog page (its DOM text). Only the kind of each message is recorded here, not its wording.
 
 | Visual | Calculation | Desktop |

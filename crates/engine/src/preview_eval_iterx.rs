@@ -14,15 +14,9 @@
 //! own codes when it has fewer codes than their product, so the key stays as small as the fact's
 //! foreign keys and every part's code is a lookup from it, with no per-row hashing.
 //!
-//! - **Exact products** ([`Engine::grouped_products`]): `SUMX`, `AVERAGEX` and `COUNTX` of a
-//!   product of columns of the table and `RELATED` columns holding whole numbers or Currency (at
-//!   most one Currency factor, since Currency × Currency is a double), when every product and
-//!   every partial sum stays below 2^52 units: one factor of the table is summed by the grouped
-//!   sum kernel (the rows are counted when there is none), the others are read per group, and
-//!   each cell adds its groups' sums times their factors, in exact integers. The reference
-//!   multiplies and adds the same integers in doubles or Currency units, exactly, so the results
-//!   are the same values (Currency stays Currency, a blank factor makes the product blank and the
-//!   row is skipped, no row makes the cell blank).
+//! - **Sums of exact products** (`preview_eval_linear.rs`): `SUMX`, `AVERAGEX` and `COUNTX` of
+//!   products of columns of the table and `RELATED` columns holding whole numbers or Currency,
+//!   added or subtracted: one grouped scan per product.
 //! - **Any other row expression** ([`Engine::grouped_weighted`]): a tally of the rows and the
 //!   first row of each (cell, body combination); the body evaluated once per combination met; each
 //!   cell aggregates its combinations, weighted by their rows, in the order of their first rows,
@@ -40,34 +34,32 @@ use bicraft_dax::ast::Expr;
 use bicraft_scan as scan;
 
 use super::super::super::store::ColData;
+use super::linear::{column_of, terms_agg};
 use super::{
-    Acc, Agg, ColId, Combos, Engine, Env, FCtx, Fail, Filter, Lut, PredSet, Scope, Tab, TabId, V, currency,
-    internal, overflow, rel_key,
+    Agg, ColId, Combos, Engine, Env, FCtx, FKind, Fail, Filter, Lut, PredSet, Scope, Tab, TabId, V, internal,
+    rel_key,
 };
 
 /// Most groups of the fused key of the tally ([`Engine::grouped_weighted`]).
 const MAX_TALLY_GROUPS: usize = 1 << 22;
 
 /// Most cells of a grouping computed at once (dense accumulators).
-const MAX_CELLS: usize = 1 << 22;
-
-/// Every product and partial sum of [`Engine::grouped_products`] stays below this (in units).
-const EXACT: u128 = 1 << 52;
+pub(super) const MAX_CELLS: usize = 1 << 22;
 
 /// A grouping part: the column it stands for (the scan cache's key) and the lookup table from a
 /// column of the scanned table to its codes.
-type KPart = (ColId, Arc<Lut>);
+pub(super) type KPart = (ColId, Arc<Lut>);
 
 /// The fused key of some parts: the key's parts, and for each input part the key part it reads
 /// and the lookup from that part's codes to its own (`None`: the same codes).
-struct Fused {
-    keys: Vec<KPart>,
+pub(super) struct Fused {
+    pub(super) keys: Vec<KPart>,
     of: Vec<(usize, Option<Arc<Lut>>)>,
 }
 
 impl Fused {
     /// The code of input part `i` in the key group whose part codes are `kc`.
-    fn code(&self, i: usize, kc: &[u32]) -> u32 {
+    pub(super) fn code(&self, i: usize, kc: &[u32]) -> u32 {
         let Some((k, l)) = self.of.get(i) else {
             return 0;
         };
@@ -77,10 +69,17 @@ impl Fused {
             None => c,
         }
     }
+
+    /// The groups of its key.
+    pub(super) fn groups(&self) -> Option<usize> {
+        self.keys
+            .iter()
+            .try_fold(1usize, |a, (_, l)| a.checked_mul(l.card.max(1)))
+    }
 }
 
 /// The part codes of group `g` of a key of `cards` codes per part, the first part slowest.
-fn decode(cards: &[usize], mut g: usize, out: &mut [u32]) {
+pub(super) fn decode(cards: &[usize], mut g: usize, out: &mut [u32]) {
     for (o, card) in out.iter_mut().zip(cards).rev() {
         let card = (*card).max(1);
         *o = u32::try_from(g % card).unwrap_or(u32::MAX);
@@ -88,23 +87,11 @@ fn decode(cards: &[usize], mut g: usize, out: &mut [u32]) {
     }
 }
 
-/// A factor of an exact product: its values per code, its lookup from a column of the scanned
-/// table, and whether it is the summed column (a column of the table).
-struct Factor {
-    col: ColId,
-    vals: Arc<Vec<Option<i64>>>,
-    cur: bool,
-    part: KPart,
-    card: usize,
-    own: bool,
-}
-
 /// How the cells of a grouping map to dense numbers: the grouping columns that reach the table,
 /// their position among the grouping's columns, and their codes.
 struct Cells {
     pos: Vec<usize>,
     cards: Vec<usize>,
-    count: usize,
 }
 
 impl Cells {
@@ -135,16 +122,45 @@ impl Cells {
     }
 }
 
-/// What both paths share: the iterated table, its rows, the cells, the base filters and the
-/// rows the iterator keeps.
+/// The rows an iterator adds: those of table `t` (of `n` rows) that the filters `base` show, and
+/// whose code of a column passes the `FILTER` predicate.
+pub(super) struct Kept {
+    pub(super) t: TabId,
+    pub(super) n: usize,
+    pub(super) base: Vec<Filter>,
+    pub(super) keep: Option<(ColId, Arc<Vec<bool>>)>,
+}
+
+impl Kept {
+    /// Its filters, the predicate's codes as one of them.
+    pub(super) fn filters(&self) -> Vec<Filter> {
+        let mut out = self.base.clone();
+        if let Some((c, codes)) = &self.keep {
+            out.push(Filter {
+                table: self.t,
+                cols: Arc::new(vec![*c]),
+                kind: FKind::Codes(Arc::clone(codes)),
+            });
+        }
+        out
+    }
+
+    /// The filter context they are the visible rows of, in the relationship state of `fc`.
+    pub(super) fn context(&self, fc: &FCtx) -> FCtx {
+        FCtx {
+            filters: self.filters(),
+            rels: fc.rels.clone(),
+            applied: fc.applied,
+            memo: Default::default(),
+        }
+    }
+}
+
+/// What both paths share: the iterated table's rows and the cells.
 struct Setup {
-    t: TabId,
-    n: usize,
     cells: Cells,
     cell_parts: Vec<KPart>,
-    base: Vec<Filter>,
-    /// The base's rows with the `FILTER` predicate's codes (`None`: no `FILTER`, the base alone).
-    filtered: Option<PredSet>,
+    rows: Kept,
 }
 
 impl Engine<'_, '_> {
@@ -170,9 +186,6 @@ impl Engine<'_, '_> {
                 variation: None,
                 ..
             } => {
-                if self.refs.contains_key(&(e as *const Expr as usize)) {
-                    return Ok(None);
-                }
                 let Some(def) = self.measure_def(table.as_deref(), name) else {
                     return Ok(None);
                 };
@@ -208,6 +221,9 @@ impl Engine<'_, '_> {
             }
             Expr::Call { name, args, .. } => {
                 let f = name.to_ascii_uppercase();
+                if f == "RANKX" {
+                    return self.vector_rank(args, s, fc, groups, combos);
+                }
                 if !matches!(
                     f.as_str(),
                     "SUMX" | "AVERAGEX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX"
@@ -220,8 +236,8 @@ impl Engine<'_, '_> {
                 let Some(setup) = self.iter_setup(src, body, s, fc, groups)? else {
                     return Ok(None);
                 };
-                if matches!(f.as_str(), "SUMX" | "AVERAGEX" | "COUNTX" | "COUNTAX")
-                    && let Some(v) = self.grouped_products(&f, body, s, fc, &setup, combos)?
+                if let Some(agg) = terms_agg(&f)
+                    && let Some(v) = self.grouped_terms(agg, body, s, fc, &setup, combos)?
                 {
                     return Ok(Some(v));
                 }
@@ -322,16 +338,16 @@ impl Engine<'_, '_> {
             pos.push(gi);
         }
         let count = cards.iter().try_fold(1usize, |a, c| a.checked_mul((*c).max(1)));
-        let Some(count) = count.filter(|c| *c <= MAX_CELLS) else {
+        if count.is_none_or(|c| c > MAX_CELLS) {
             return Ok(None);
-        };
+        }
         let base: Vec<Filter> = fc
             .filters
             .iter()
             .filter(|f| reach.get(f.table).copied().unwrap_or(true))
             .cloned()
             .collect();
-        let filtered = match pred {
+        let keep = match pred {
             None => None,
             Some(pe) => {
                 let mut pdeps = Vec::new();
@@ -344,31 +360,20 @@ impl Engine<'_, '_> {
                 let Some(keep) = self.keep_codes(pe, t, *pc, s, fc)? else {
                     return Ok(None);
                 };
-                let base_fc = FCtx {
-                    filters: base.clone(),
-                    rels: fc.rels.clone(),
-                    applied: fc.applied,
-                    memo: Default::default(),
-                };
-                let mut p = self.pred(&base_fc, t)?.unwrap_or_else(|| PredSet::all(n));
-                p.codes.push((self.col(*pc)?, Arc::new(keep)));
-                Some(p)
+                Some((*pc, Arc::new(keep)))
             }
         };
         Ok(Some(Setup {
-            t,
-            n,
-            cells: Cells { pos, cards, count },
+            cells: Cells { pos, cards },
             cell_parts,
-            base,
-            filtered,
+            rows: Kept { t, n, base, keep },
         }))
     }
 
     /// The codes of column `c` of `t` whose value passes the row predicate `pe`, judged on the
     /// first row of each code (the predicate reads only that column): what the per-cell path
     /// keeps. `None` on any error (the cells then report it, or not, as before).
-    fn keep_codes(
+    pub(super) fn keep_codes(
         &mut self,
         pe: &Expr,
         t: TabId,
@@ -404,7 +409,7 @@ impl Engine<'_, '_> {
 
     /// Fuses parts that read the same column of the scanned table `t` into that column's own
     /// codes when it has fewer codes than their product (see the module's notes).
-    fn fuse(&mut self, fc: &FCtx, t: TabId, parts: &[KPart]) -> Result<Option<Fused>, Fail> {
+    pub(super) fn fuse(&mut self, fc: &FCtx, t: TabId, parts: &[KPart]) -> Result<Option<Fused>, Fail> {
         let mut keys: Vec<KPart> = Vec::new();
         let mut of: Vec<(usize, Option<Arc<Lut>>)> = vec![(0, None); parts.len()];
         let mut done = vec![false; parts.len()];
@@ -480,247 +485,33 @@ impl Engine<'_, '_> {
         Ok(Some(Fused { keys, of }))
     }
 
-    /// The factors of `e` when it is a product of columns of `t` and `RELATED` columns (see
-    /// [`Engine::grouped_products`]); `false`: another expression.
-    fn product_factors(
+    /// `SUMX` / `AVERAGEX` / `COUNTX` of a sum of exact products for every cell
+    /// (`preview_eval_linear.rs`); `None`: another path.
+    fn grouped_terms(
         &mut self,
-        e: &Expr,
-        t: TabId,
-        s: &Scope,
-        fc: &FCtx,
-        out: &mut Vec<Factor>,
-        depth: usize,
-    ) -> Result<bool, Fail> {
-        if depth > 16 || out.len() > 8 {
-            return Ok(false);
-        }
-        if let Expr::Binary { op, lhs, rhs, .. } = e {
-            return Ok(op == "*"
-                && self.product_factors(lhs, t, s, fc, out, depth.saturating_add(1))?
-                && self.product_factors(rhs, t, s, fc, out, depth.saturating_add(1))?);
-        }
-        let (col, part, own) = if let Some(c) = self.own_column(e, t) {
-            let Some(l) = self.group_lut(fc, t, c)? else {
-                return Ok(false);
-            };
-            (c, (c, l), true)
-        } else {
-            let Expr::Call { name, args, .. } = e else {
-                return Ok(false);
-            };
-            if !name.eq_ignore_ascii_case("RELATED") {
-                return Ok(false);
-            }
-            let [
-                Some(Expr::Column {
-                    table: Some(tn),
-                    name: cn,
-                    variation: None,
-                    ..
-                }),
-            ] = args.as_slice()
-            else {
-                return Ok(false);
-            };
-            let Some(b) = self.col_id(tn, cn) else {
-                return Ok(false);
-            };
-            if self.col_table(b)? == t {
-                return Ok(false);
-            }
-            // the foreign key `RELATED` follows, and the lookup from it to the column's codes
-            let mut fk = Vec::new();
-            if !self.row_deps(s.fc, e, t, s.env, &mut fk, 0)? {
-                return Ok(false);
-            }
-            let [fk] = fk.as_slice() else {
-                return Ok(false);
-            };
-            match self.group_lut(fc, t, b)? {
-                Some(l) if l.col == *fk && l.map.is_some() => (b, (b, l), false),
-                _ => return Ok(false),
-            }
-        };
-        let d = self.col(col)?;
-        let (_, all_cur, all_int) = d.kinds();
-        let (vals, cur) = if all_cur && !all_int {
-            (self.cur_codes(&d), true)
-        } else if all_int {
-            (self.int_codes(col, &d)?, false)
-        } else {
-            (None, false)
-        };
-        let Some(vals) = vals else {
-            return Ok(false);
-        };
-        out.push(Factor {
-            col,
-            vals,
-            cur,
-            card: d.values.len(),
-            part,
-            own,
-        });
-        Ok(true)
-    }
-
-    /// `SUMX` / `AVERAGEX` / `COUNTX` of an exact product for every cell (see the module's
-    /// notes); `None`: another path.
-    fn grouped_products(
-        &mut self,
-        f: &str,
+        agg: Agg,
         body: &Expr,
         s: &Scope,
         fc: &FCtx,
         st: &Setup,
         combos: &Combos,
     ) -> Result<Option<Vec<V>>, Fail> {
-        let t = st.t;
-        let mut factors = Vec::new();
-        if !self.product_factors(body, t, s, fc, &mut factors, 0)? {
+        let Some(terms) = self.linear_terms(body, st.rows.t, s, fc, 0)? else {
             return Ok(None);
-        }
-        let curs = factors.iter().filter(|x| x.cur).count();
-        if curs > 1 || factors.is_empty() {
-            return Ok(None);
-        }
-        // every product and partial sum exact
-        let bound = factors.iter().fold(st.n as u128, |b, x| {
-            let m = x
-                .vals
-                .iter()
-                .flatten()
-                .map(|v| v.unsigned_abs())
-                .max()
-                .unwrap_or(0);
-            b.saturating_mul(u128::from(m.max(1)))
-        });
-        if bound >= EXACT {
-            return Ok(None);
-        }
-        // the summed factor: the column of the table with the most codes (else the rows)
-        let summed = factors
-            .iter()
-            .enumerate()
-            .filter(|(_, x)| x.own)
-            .max_by_key(|(_, x)| x.card)
-            .map(|(i, _)| i);
-        let (agg, c) = match summed.and_then(|i| factors.get(i)) {
-            Some(x) if f == "COUNTX" || f == "COUNTAX" => (Agg::Count, x.col),
-            Some(x) => (Agg::Sum, x.col),
-            None => match self.value_cols(t).first() {
-                Some(c) => (Agg::CountRows, *c),
-                None => return Ok(None),
-            },
         };
-        let keyed: Vec<&Factor> = factors
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| Some(*i) != summed)
-            .map(|(_, x)| x)
-            .collect();
-        let mut parts: Vec<KPart> = st.cell_parts.clone();
-        parts.extend(keyed.iter().map(|x| (x.part.0, Arc::clone(&x.part.1))));
-        let Some(fused) = self.fuse(fc, t, &parts)? else {
+        let Some(c) = column_of(&terms) else {
+            return Ok(None);
+        };
+        let Some(e) = self.terms_entry(agg, &terms, &st.rows, fc, &st.cell_parts)? else {
             return Ok(None);
         };
         let d = self.col(c)?;
-        let groups = fused
-            .keys
-            .iter()
-            .try_fold(1usize, |a, (_, l)| a.checked_mul(l.card.max(1)));
-        match groups {
-            Some(g)
-                if g <= scan::MAX_GROUPS
-                    && g.saturating_mul(Self::group_bytes(agg, d.values.len())) <= super::MAX_ENTRY_BYTES => {
-            }
-            _ => return Ok(None),
-        }
-        let entry = match &st.filtered {
-            Some(p) => self
-                .compute_with(agg, c, &d, st.n, Some(p.clone()), &fused.keys)?
-                .map(Arc::new),
-            None => self.entry(agg, c, &d, t, st.n, fc, st.base.clone(), &fused.keys)?,
-        };
-        let Some(entry) = entry else {
-            return Ok(None);
-        };
-        let (sums, counts): (Option<&Vec<i128>>, &[u64]) = match &entry.acc {
-            Acc::Cur { sums, counts } | Acc::Int { sums, counts } => (Some(sums), counts.as_slice()),
-            Acc::Rows(v) => (None, v.as_slice()),
-            Acc::Blanks(b) => (None, b.nonblank.as_slice()),
-            _ => return Ok(None),
-        };
-        if agg == Agg::Sum && sums.is_none() {
-            return Ok(None);
-        }
-        self.tick(counts.len())?;
-        let ncells = st.cells.count;
-        let mut totals = vec![0i128; ncells];
-        let mut rows = vec![0u64; ncells];
-        let ncell_parts = st.cell_parts.len();
-        let mut kc = vec![0u32; entry.cards.len()];
-        for (g, cnt) in counts.iter().enumerate() {
-            if *cnt == 0 {
-                continue;
-            }
-            decode(&entry.cards, g, &mut kc);
-            // the keyed factors' product (blank: no product)
-            let mut prod = 1i128;
-            let mut blank = false;
-            for (i, x) in keyed.iter().enumerate() {
-                let code = fused.code(ncell_parts.saturating_add(i), &kc);
-                match x.vals.get(code as usize).copied().flatten() {
-                    Some(v) => prod = prod.saturating_mul(i128::from(v)),
-                    None => {
-                        blank = true;
-                        break;
-                    }
-                }
-            }
-            if blank {
-                continue;
-            }
-            let Some(cell) = st.cells.of_codes((0..ncell_parts).map(|i| fused.code(i, &kc))) else {
-                continue;
-            };
-            let base = match sums {
-                Some(v) if agg == Agg::Sum => v.get(g).copied().unwrap_or(0),
-                _ => i128::from(*cnt),
-            };
-            if let (Some(tot), Some(r)) = (totals.get_mut(cell), rows.get_mut(cell)) {
-                *tot = tot.saturating_add(base.saturating_mul(prod));
-                *r = r.saturating_add(*cnt);
-            }
-        }
-        let cur = curs == 1;
-        let mut out = Vec::with_capacity(combos.len());
         self.tick(combos.len())?;
+        let mut out = Vec::with_capacity(combos.len());
         for combo in combos.iter() {
-            let Some(cell) = st.cells.of_combo(combo) else {
-                out.push(V::Blank);
-                continue;
-            };
-            let (total, k) = (
-                totals.get(cell).copied().unwrap_or(0),
-                rows.get(cell).copied().unwrap_or(0),
-            );
-            out.push(if k == 0 {
-                V::Blank
-            } else {
-                match f {
-                    "COUNTX" | "COUNTAX" => V::Num(k as f64),
-                    "AVERAGEX" if cur => match currency::div_round(total, i128::from(k)) {
-                        Some(x) => V::Cur(x),
-                        None => return overflow(),
-                    },
-                    "AVERAGEX" => V::Num(total as f64 / k as f64),
-                    _ if cur => match i64::try_from(total) {
-                        Ok(x) => V::Cur(x),
-                        Err(_) => return overflow(),
-                    },
-                    _ => V::Num(total as f64),
-                }
+            out.push(match st.cells.of_combo(combo) {
+                Some(cell) => self.value_of(agg, c, &d, &e, cell)?,
+                None => V::Blank,
             });
         }
         hit(0);
@@ -739,7 +530,7 @@ impl Engine<'_, '_> {
         st: &Setup,
         combos: &Combos,
     ) -> Result<Option<Vec<V>>, Fail> {
-        let t = st.t;
+        let t = st.rows.t;
         let mut deps = Vec::new();
         if !self.row_deps(s.fc, body, t, s.env, &mut deps, 0)? {
             return Ok(None);
@@ -764,19 +555,11 @@ impl Engine<'_, '_> {
             datas.push(self.col(l.col)?);
         }
         let cards: Vec<usize> = fused.keys.iter().map(|(_, l)| l.card).collect();
-        let p = match &st.filtered {
-            Some(p) => p.clone(),
-            None => {
-                let base_fc = FCtx {
-                    filters: st.base.clone(),
-                    rels: fc.rels.clone(),
-                    applied: fc.applied,
-                    memo: Default::default(),
-                };
-                self.pred(&base_fc, t)?.unwrap_or_else(|| PredSet::all(st.n))
-            }
-        };
-        self.tick(st.n)?;
+        let n = st.rows.n;
+        let p = self
+            .pred(&st.rows.context(fc), t)?
+            .unwrap_or_else(|| PredSet::all(n));
+        self.tick(n)?;
         let tally = {
             let key_parts: Vec<scan::KeyPart<'_>> = fused
                 .keys
@@ -898,25 +681,32 @@ impl Engine<'_, '_> {
 
 #[cfg(test)]
 thread_local! {
-    /// Results given by (exact products, weighted combinations), for the tests.
-    static HITS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// Results given by (sums of exact products, weighted combinations, sums of exact products
+    /// for one cell), for the tests.
+    static HITS: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
-/// One more result of the exact products (`0`) or weighted (`1`) path.
+/// One more result of the sums of products (`0`), weighted (`1`) or one cell's sums of products
+/// (`2`) path.
 #[cfg(test)]
-fn hit(path: usize) {
+pub(super) fn hit(path: usize) {
     HITS.with(|h| {
-        let (a, b) = h.get();
-        h.set(if path == 0 { (a + 1, b) } else { (a, b + 1) });
+        let (a, b, c) = h.get();
+        h.set(match path {
+            0 => (a + 1, b, c),
+            1 => (a, b + 1, c),
+            _ => (a, b, c + 1),
+        });
     });
 }
 
 #[cfg(not(test))]
-fn hit(_path: usize) {}
+pub(super) fn hit(_path: usize) {}
 
-/// Results given so far on this thread by (exact products, weighted combinations).
+/// Results given so far on this thread by (sums of exact products, weighted combinations, sums
+/// of exact products for one cell).
 #[cfg(test)]
-pub(in crate::preview::general) fn iterx_hits() -> (usize, usize) {
+pub(in crate::preview::general) fn iterx_hits() -> (usize, usize, usize) {
     HITS.with(|h| h.get())
 }
 
@@ -933,11 +723,11 @@ pub(in crate::preview::general) fn set_iterx_off(off: bool) {
 }
 
 #[cfg(test)]
-fn off() -> bool {
+pub(super) fn off() -> bool {
     OFF.with(|o| o.get())
 }
 
 #[cfg(not(test))]
-fn off() -> bool {
+pub(super) fn off() -> bool {
     false
 }
