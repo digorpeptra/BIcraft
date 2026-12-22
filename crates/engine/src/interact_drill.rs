@@ -35,6 +35,7 @@ use std::collections::HashMap;
 
 use bicraft_model::{DataType, SemanticModel};
 use bicraft_report::{FieldRef, Page, Report, Visual};
+use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Map, Value, json};
 
 use super::{Interactions, Pv, data_type, in_filter, interaction_type, literal_text, unquote, value_literal};
@@ -1106,19 +1107,25 @@ pub(crate) fn current_exp(d: &Drill, shown: &Visual) -> MExp {
 }
 
 /// Whether the member at `path` (relative depth `path.len()`) is expanded under `e`.
-fn is_open(e: &MExp, path: &[Value]) -> bool {
+fn is_open(e: &MExp, path: &[Value], keys: &TextStorage) -> bool {
     let d = path.len();
     let base = d >= 1 && e.open.get(d - 1).copied().unwrap_or(false);
-    base ^ e.toggled.iter().any(|p| same_path(p, path))
+    base ^ e.toggled.iter().any(|p| same_path(p, path, keys))
 }
 
-fn same_path(a: &[Value], b: &[Value]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| super::same_value(x, y))
+fn same_path(a: &[Value], b: &[Value], keys: &TextStorage) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| super::same_value(x, y, keys))
 }
 
 /// A matrix's expand / collapse: a member (`path`, top displayed level first), an entire level
 /// (`level`, 0 = the top displayed one) or everything (`all`).
-pub(crate) fn matrix(d: &mut Drill, shown: &Visual, expand: bool, p: &Value) -> Result<(), String> {
+pub(crate) fn matrix(
+    d: &mut Drill,
+    shown: &Visual,
+    expand: bool,
+    p: &Value,
+    keys: &TextStorage,
+) -> Result<(), String> {
     if !d.hier.matrix {
         return Err("expand and collapse apply to matrices; use drill_expand on other visuals".into());
     }
@@ -1154,9 +1161,9 @@ pub(crate) fn matrix(d: &mut Drill, shown: &Visual, expand: bool, p: &Value) -> 
         // a path from the rows shown starts with the parent rows' values
         if !above.is_empty() {
             let k = above.len();
-            if path.len() > k && path.get(..k).is_some_and(|h| same_path(h, &above)) {
+            if path.len() > k && path.get(..k).is_some_and(|h| same_path(h, &above, keys)) {
                 path.drain(..k);
-            } else if above.get(..path.len()).is_some_and(|h| same_path(&path, h)) {
+            } else if above.get(..path.len()).is_some_and(|h| same_path(&path, h, keys)) {
                 return Err("the member is a level drilled into: drill up to collapse it".into());
             }
         }
@@ -1166,8 +1173,8 @@ pub(crate) fn matrix(d: &mut Drill, shown: &Visual, expand: bool, p: &Value) -> 
         if expand && path.len() == shown_n(d) && !grow(d, &mut e) {
             return Err("the member is at the lowest level of the hierarchy".into());
         }
-        if is_open(&e, &path) != expand {
-            match e.toggled.iter().position(|q| same_path(q, &path)) {
+        if is_open(&e, &path, keys) != expand {
+            match e.toggled.iter().position(|q| same_path(q, &path, keys)) {
                 Some(i) => {
                     e.toggled.remove(i);
                 }

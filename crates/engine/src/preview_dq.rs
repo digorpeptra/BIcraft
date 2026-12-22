@@ -811,7 +811,7 @@ fn text_condition(
     cond: &Cond,
 ) -> Option<Pushed> {
     use super::general::{CCond, V};
-    let cc = CCond::compile(cond, &|_| Some(0))?;
+    let cc = CCond::compile(cond, &|_| Some(0), &|_| None)?;
     let blank = cc.holds(&[V::Blank]);
     let values = texts(s, model, t, source)?;
     let culture = model.culture.as_deref().unwrap_or("en-US");

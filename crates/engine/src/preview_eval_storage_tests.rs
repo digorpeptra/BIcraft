@@ -593,3 +593,49 @@ fn storage_engine_keeps_no_result_across_redefined_measures() {
         assert!(same(&got, &want), "{body}: {got} / {want}");
     }
 }
+
+/// A column holding NaN among many numbers has an order (the sort of its values failed): `MAX`
+/// is its largest number, with the storage engine and without it.
+#[test]
+fn a_column_holding_nan_has_a_largest_number() {
+    let mut s = Session::new();
+    for (id, p) in [
+        ("model.new", json!({"name": "Nan"})),
+        (
+            "table.add",
+            json!({"name": "T", "partition": {"source_type": "m", "expression": "#table({}, {})"}}),
+        ),
+        (
+            "column.add",
+            json!({"table": "T", "name": "X", "data_type": "double"}),
+        ),
+    ] {
+        s.execute(id, &p).unwrap();
+    }
+    // (a few dozen values: more of them happened to sort without failing)
+    let values: Vec<CellValue> = (0..40u32)
+        .map(|k| match k % 9 {
+            4 => CellValue::Real(f64::NAN),
+            _ => CellValue::Real(f64::from(k * 151 % 397)),
+        })
+        .collect();
+    let largest = values
+        .iter()
+        .filter_map(|v| match v {
+            CellValue::Real(x) => Some(*x),
+            _ => None,
+        })
+        .fold(0.0, f64::max);
+    super::super::inject_table(
+        &s,
+        "T",
+        values.len(),
+        vec![("X".into(), ColData::from_stored(values).unwrap())],
+    );
+    for storage in [false, true] {
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        let q = "EVALUATE ROW(\"max\", MAX(T[X]), \"min\", MIN(T[X]))";
+        let r = evaluate(&mut s, q, storage).unwrap();
+        assert_eq!(r["results"][0]["rows"][0]["[max]"], json!(largest), "{r}");
+    }
+}

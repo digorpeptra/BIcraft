@@ -2245,6 +2245,62 @@ fn kept_snapshots_key_by_the_callers_model_roles() {
     assert_eq!(card(a, east, &p, &card_name), json!(150));
 }
 
+/// A document view opened as an editor is that editor's session, unsaved edits and all: once its
+/// caller is a reader, the view is refused.
+#[test]
+fn a_document_view_opened_as_an_editor_closes_to_a_reader() {
+    let t = tokens();
+    let dir = workspace("viewer-downgrade");
+    let mut c = auth(&t, false);
+    c.merge_json(
+        &json!({"proxy": {"trusted": ["127.0.0.1"]}}),
+        std::path::Path::new("."),
+    )
+    .unwrap();
+    for (g, access) in [
+        ("group:gw-editor=a", Access::Editor),
+        ("group:gw-reader=a", Access::Reader),
+    ] {
+        c.acl.grants.push(Grant::parse_text_as(g, access).unwrap());
+    }
+    let server = start(
+        &dir,
+        HttpConfig {
+            auth: Some(Arc::new(Authenticator::new(c).unwrap())),
+            ..HttpConfig::default()
+        },
+    );
+    let a = server.addr();
+    roles_shop(a, &t.editor);
+    let bob = |group: &str| format!("X-Forwarded-User: token:bob\r\nX-Forwarded-Groups: {group}\r\n");
+    let (editor, reader) = (bob("gw-editor"), bob("gw-reader"));
+    let body = json!({"file": "roles.pbip"}).to_string();
+    let r = request(
+        a,
+        "POST",
+        "/w/a/view/api/session",
+        &format!("{editor}Content-Type: application/json\r\n"),
+        body.as_bytes(),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let p = Page {
+        vid: r.json()["view"].as_str().unwrap().to_string(),
+        token: r.json()["token"].as_str().unwrap().to_string(),
+    };
+    assert_eq!(state(a, &editor, &p)["view"]["role"], "editor");
+    let r = request(
+        a,
+        "GET",
+        &format!("/w/a/view/api/state?v={}", p.vid),
+        &reader,
+        b"",
+    );
+    assert_eq!(r.status, 403, "{}", r.text());
+    let r = interact(a, &reader, &p, &json!({"action": "reset"}));
+    assert_eq!(r.status, 403, "{}", r.text());
+    assert_eq!(state(a, &editor, &p)["view"]["role"], "editor");
+}
+
 /// Adds to `roles.pbip` (`roles_shop`) a table `Secret`, measures over Sales[Email] (`Emails`,
 /// and `Emails Twice` through it) and a role `Ols` that hides `Secret` and Sales[Email]
 /// (object-level security, no row filter); returns the card of [Emails].

@@ -110,7 +110,8 @@ use crate::refs::same_field;
 use crate::{Session, Source};
 use currency::Kind;
 use filters::{Applied, CmpOp, Cond, Item, Operand, Val};
-use store::{ColData, Key, LiteralTable, Miss, VertipaqStore, literal_key, load_literal, model_table};
+pub(crate) use store::Key;
+use store::{ColData, LiteralTable, Miss, VertipaqStore, literal_key, load_literal, model_table};
 
 /// Most relationship hops between an aggregated table and a grouping column's table.
 pub(crate) const MAX_HOPS: usize = 4;
@@ -4699,8 +4700,15 @@ type SortKey = (u8, f64, Vec<u32>);
 
 fn compare_keys(ra: &SortKey, rb: &SortKey) -> std::cmp::Ordering {
     ra.0.cmp(&rb.0)
-        .then_with(|| ra.1.partial_cmp(&rb.1).unwrap_or(std::cmp::Ordering::Equal))
+        .then_with(|| number_order(ra.1, rb.1))
         .then_with(|| ra.2.cmp(&rb.2))
+}
+
+/// The order a sort gives numbers: NaN before them all. Taken as equal to each of them, as DAX's
+/// `=` and `<` take it here, it leaves no order: a sort may then panic, or give one that depends
+/// on where the rows were.
+fn number_order(a: f64, b: f64) -> std::cmp::Ordering {
+    a.partial_cmp(&b).unwrap_or_else(|| b.is_nan().cmp(&a.is_nan()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4896,11 +4904,8 @@ fn add_value(acc: &mut Acc, agg: Agg, value: Option<f64>, kind: Kind) {
             let better = match best {
                 None => true,
                 Some(b) => {
-                    if agg == Agg::Min {
-                        x < *b
-                    } else {
-                        x > *b
-                    }
+                    let o = number_order(x, *b);
+                    if agg == Agg::Min { o.is_lt() } else { o.is_gt() }
                 }
             };
             if better {
@@ -4963,7 +4968,7 @@ fn finish(acc: Acc, agg: Agg, view: Option<&ColView>, kind: Kind) -> Out {
             let n = xs.len() as f64;
             match agg {
                 Agg::Median => {
-                    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    xs.sort_by(|a, b| number_order(*a, *b));
                     let mid = xs.len() / 2;
                     let hi = xs.get(mid).copied().unwrap_or(0.0);
                     if xs.len() % 2 == 1 {
@@ -5632,7 +5637,11 @@ impl Eval<'_, '_> {
             let Some(view) = views.get(at) else {
                 continue;
             };
-            let Some(cc) = general::CCond::compile(&cond, &|_o: &Operand| Some(0)) else {
+            let texts = |o: &Operand| match o {
+                Operand::Col { table, .. } => general::column_texts(self.ctx.model, table),
+                _ => None,
+            };
+            let Some(cc) = general::CCond::compile(&cond, &|_o: &Operand| Some(0), &texts) else {
                 return unsupported("a filter bicraft does not compile");
             };
             let card = view.values().len().max(1);
@@ -7028,12 +7037,22 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
     })
 }
 
-/// A sortable key of a cell (blank: `None`).
+/// The key [`sort_by_map`] finds a cell by (blank: `None`).
 fn out_key(o: &Out) -> Option<Key> {
     match o {
         Out::Blank => None,
         Out::Num(x) => Key::of(&CellValue::Real(*x)),
-        Out::Cell(c) => Key::of(c),
+        Out::Cell(c) => cell_key(c),
+    }
+}
+
+/// The key of a stored value among its column's: ASCII case ignored, which no culture tells
+/// apart in a column, but not another script's (en-US stores `Ωmega` beside `ωmega`, each with
+/// its sort-by value).
+fn cell_key(c: &CellValue) -> Option<Key> {
+    match c {
+        CellValue::Text(s) => Some(Key::Text(s.to_ascii_lowercase())),
+        other => Key::of(other),
     }
 }
 
@@ -7103,7 +7122,7 @@ fn sort_by_map(ctx: &mut Ctx<'_>, t: &str, c: &str) -> Option<HashMap<Key, Out>>
     };
     let mut map: HashMap<Key, Out> = HashMap::new();
     for (code, scode) in cd.codes.iter().zip(sd.codes.iter()) {
-        let Some(k) = cd.values.get(*code as usize).and_then(Key::of) else {
+        let Some(k) = cd.values.get(*code as usize).and_then(cell_key) else {
             continue;
         };
         map.entry(k)
@@ -7173,7 +7192,7 @@ fn finish_data(
     let mut applied = plan.items.len().saturating_sub(grid.ignored.len());
     for c in &plan.values {
         let at = |o: &Operand| pos(&operand_field(o));
-        match general::CCond::compile(c, &at) {
+        match general::CCond::compile(c, &at, &|_| None) {
             Some(cc) => {
                 grid.rows
                     .retain(|r| cc.holds(&r.iter().map(general::out_v).collect::<Vec<_>>()));

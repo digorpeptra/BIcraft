@@ -234,7 +234,16 @@ filter look up in a column, and a model column against a constant (`=`, `==`, `<
 `CONTAINS`, `CONTAINSROW`, `LOOKUPVALUE`) go by that same storage identity
 (`TextStorage::equivalence_key`); every other comparison by `=`. A tuple on the left of `IN`
 decides item by item, and a variable counts as a constant only when its expression reads no
-column, measure, table or such variable. The collation weighs combining marks as above, several
+column, measure, table or such variable, whichever path evaluates the comparison (the storage
+engine's paths over a column of 64 values or more matched such a variable as a constant until
+G243). The rows window functions, `NATURALINNERJOIN`, `NATURALLEFTOUTERJOIN`, `TOPNSKIP`,
+`SUBSTITUTEWITHINDEX` and `ADDMISSINGITEMS` tell apart go by the storage identity too, and so
+does whatever names a value of a column outside DAX: the values a visual's filters, slicers and
+selections list and the texts they compare with by "is" (constants in the query of a visual), the
+items a click selects, highlights or expands, the members of a visual calculation's axis, each
+value's sort-by value, the values of a list group, and the checks of keys, sort-by columns and
+relationships. A visual calculation orders and compares texts as DAX's `<` and `=`. The collation
+weighs combining marks as above, several
 on one letter adding up, and the DAX validator refuses `VALUES`, `ALL` and `ALLNOBLANKROW` of a
 table expression. The weights are those the `daxcol` run fits (the hook above, double grave,
 inverted breve, horn and the marks below weigh from one base, which any value from 139 to 149

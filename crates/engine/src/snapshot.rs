@@ -295,7 +295,8 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
                 },
             );
             parts.retain(|k, _| e.highlight_targets.contains(k));
-            crate::interact::merge_highlights(&mut data, &parts);
+            let keys = crate::datasrc::member_keys(s.model.as_ref());
+            crate::interact::merge_highlights(&mut data, &parts, &keys);
         }
         // key influencers: BIcraft's estimate only when the viewer or the render asks for it
         let ki_estimate = crate::call_scope::key_influencers_now().unwrap_or(view.key_influencers_estimate());
@@ -367,7 +368,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
         captions.apply_snapshot(&mut snap);
     }
     if let Some(r) = s.report.as_ref() {
-        view.annotate(r, &mut snap);
+        view.annotate(r, &mut snap, &crate::datasrc::member_keys(s.model.as_ref()));
         let cross = crate::interact::cross::targets(s);
         view.annotate_drill(shown_model, r, &cross, &mut snap);
         // under a server's model roles, no drill or interaction detail of a concealed visual

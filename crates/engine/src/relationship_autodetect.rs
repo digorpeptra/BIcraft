@@ -32,7 +32,8 @@ use crate::Session;
 use crate::commands::model;
 use crate::edit::{Edit, apply, dax_column, new_guid};
 use crate::params::{allow, opt_bool};
-use crate::relationship_set::{ambiguous_pairs, value_key};
+use crate::preview::Key;
+use crate::relationship_set::ambiguous_pairs;
 
 /// Rows read per column for the uniqueness test.
 const MAX_ROWS: usize = 5_000_000;
@@ -85,9 +86,9 @@ impl Candidate {
 }
 
 /// A column's values: whether they are unique and non-blank, and their distinct keys
-/// (`relationship_set::value_key`); `None` when the session has no data for it or it has no rows
+/// ([`Key::related`]); `None` when the session has no data for it or it has no rows
 /// (nothing to infer from).
-type Values = Result<Option<std::rc::Rc<(bool, HashSet<String>)>>, String>;
+type Values = Result<Option<std::rc::Rc<(bool, HashSet<Key>)>>, String>;
 
 /// Whether two column names match: the same ignoring case and any digits that end them (`Pos2`
 /// and `Pos`, `Omega7` and `Omega`, `Sx3` and `Sx2`), as Power BI Desktop 2.160.1233.0 matched
@@ -115,6 +116,7 @@ fn related(m: &SemanticModel, a: &str, b: &str) -> bool {
 /// no filter path ambiguous (one per pair of tables: its first match that is kept).
 fn detect(s: &Session, tables_of: Option<&[String]>) -> Result<(Vec<Candidate>, Vec<Value>), String> {
     let m = model(s)?;
+    let text = crate::datasrc::relationship_keys(m);
     let mut cache: HashMap<(String, String), Values> = HashMap::new();
     let mut values = |table: &str, column: &str| -> Values {
         let key = (table.to_lowercase(), column.to_lowercase());
@@ -124,7 +126,7 @@ fn detect(s: &Session, tables_of: Option<&[String]>) -> Result<(Vec<Candidate>, 
         let u = match crate::preview::column_values(s, table, column, MAX_ROWS) {
             Ok(Some(v)) if v.is_empty() => Ok(None),
             Ok(Some(v)) => {
-                let keys: HashSet<String> = v.iter().filter_map(value_key).collect();
+                let keys: HashSet<Key> = v.iter().filter_map(|x| Key::related(x, &text)).collect();
                 Ok(Some(std::rc::Rc::new((keys.len() == v.len(), keys))))
             }
             Ok(None) => Ok(None),

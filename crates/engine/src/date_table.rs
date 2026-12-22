@@ -157,7 +157,10 @@ pub(crate) fn plan(s: &Session, p: &Value, table: &str) -> Result<Plan, String> 
             let column = dax_column(&t.name, k);
             match crate::preview::column_values(s, &t.name, k, MAX_CHECK_ROWS) {
                 Ok(Some(values)) => {
-                    let conflicts = crate::model_props::key_conflicts(&values);
+                    let conflicts = crate::model_props::key_conflicts(
+                        &values,
+                        &crate::datasrc::member_keys(s.model.as_ref()),
+                    );
                     if !conflicts.is_empty() {
                         return Err(format!(
                             "{column} cannot be the key column of `{}`: its values must be unique and \

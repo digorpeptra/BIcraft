@@ -287,10 +287,11 @@ fn parse_groups(p: &Value) -> Result<Vec<Group>, String> {
     Ok(out)
 }
 
-/// The key that tells two listed values apart (texts without case, as the engine compares).
+/// The key that tells two listed values apart (texts without their ASCII case, which every
+/// culture ignores in a column; en-US stores `Ωmega` beside `ωmega`).
 fn value_key(v: &Value) -> String {
     match v {
-        Value::String(s) => format!("s:{}", s.to_lowercase()),
+        Value::String(s) => format!("s:{}", s.to_ascii_lowercase()),
         other => other.to_string(),
     }
 }
@@ -677,7 +678,7 @@ fn joined_name(values: &[Value], dt: DataType) -> String {
 /// and its midnight alike).
 fn member_key(v: &Value, dt: DataType) -> String {
     match literal(v, dt) {
-        Ok(Some(l)) => l.to_lowercase(),
+        Ok(Some(l)) => l.to_ascii_lowercase(),
         Ok(None) => "\u{0}blank".to_string(),
         Err(_) => value_key(v),
     }

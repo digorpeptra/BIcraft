@@ -53,6 +53,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bicraft_dax::ast::Expr;
+use bicraft_vertipaq::system::TextStorage;
 
 use super::super::Fail;
 use super::super::store::Key;
@@ -157,10 +158,6 @@ fn order_cmp(a: &V, b: &V, desc: bool, blanks: Blanks) -> Ordering {
             }
         }
     }
-}
-
-fn key_of(v: &V) -> Option<Key> {
-    v.key()
 }
 
 /// One `ORDERBY` expression.
@@ -442,10 +439,10 @@ impl Engine<'_, '_> {
 
     /// The outer value of column `c`: the innermost row context's, else its one value in the
     /// filter context; `Err(values)`: free, with the values the filter context leaves.
-    fn outer_value(&mut self, c: ColId, s: &Scope) -> Result<Result<V, HashSet<Option<Key>>>, Fail> {
+    fn outer_value(&mut self, c: ColId, keys: &TextStorage, s: &Scope) -> Result<Outer, Fail> {
         for b in s.rc.iter().rev() {
             if let Some(v) = outer_in(self, b, c) {
-                return Ok(Ok(v));
+                return Ok(Ok(v.stored_key(keys)));
             }
         }
         let codes = self.values_codes(s.fc, c, true)?;
@@ -454,8 +451,8 @@ impl Engine<'_, '_> {
             vals.push(self.value_of_code(c, *code)?);
         }
         match vals.as_slice() {
-            [one] => Ok(Ok(one.clone())),
-            _ => Ok(Err(vals.iter().map(key_of).collect())),
+            [one] => Ok(Ok(one.stored_key(keys))),
+            _ => Ok(Err(vals.iter().map(|v| v.stored_key(keys)).collect())),
         }
     }
 
@@ -505,6 +502,9 @@ impl Engine<'_, '_> {
         let vals = self.tab_values(&tab)?;
         let n = vals.len();
         self.tick(n)?;
+        // rows are told apart as the engine identifies stored values, as `DISTINCT` does
+        let text_keys = self.text_keys();
+        let key_of = |v: &V| v.stored_key(&text_keys);
         // clause values
         let mut part = Vec::with_capacity(c.partition.len());
         for e in &c.partition {
@@ -732,11 +732,7 @@ impl Engine<'_, '_> {
         }
         let mut bound: Vec<(Vec<V>, Outer)> = Vec::with_capacity(keys.len());
         for (c, v) in keys {
-            let o = match self.outer_value(c, s)? {
-                Ok(x) => Ok(key_of(&x)),
-                Err(set) => Err(set),
-            };
-            bound.push((v, o));
+            bound.push((v, self.outer_value(c, &text_keys, s)?));
         }
         self.tick(n.saturating_mul(bound.len().max(1)))?;
         let current: Vec<usize> = (0..n)
@@ -1111,10 +1107,11 @@ impl Engine<'_, '_> {
                     .unwrap_or(V::Blank),
             }
         };
+        let text_keys = self.text_keys();
         let key = |cols: &[TCol], vals: &[Vec<V>], reach: &[(ColId, Vec<V>)], r: usize| -> Vec<Option<Key>> {
             common
                 .iter()
-                .map(|c| key_of(&value(cols, vals, reach, *c, r)))
+                .map(|c| value(cols, vals, reach, *c, r).stored_key(&text_keys))
                 .collect()
         };
         let mut index: HashMap<Vec<Option<Key>>, Vec<usize>> = HashMap::new();

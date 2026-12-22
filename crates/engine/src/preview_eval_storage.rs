@@ -4201,7 +4201,7 @@ impl Engine<'_, '_> {
                     let better = match &best {
                         None => true,
                         Some(b) => {
-                            let o = super::compare_vals(&v, b)?;
+                            let o = super::order_vals(&v, b)?;
                             if f == "MINX" {
                                 o == std::cmp::Ordering::Less
                             } else {

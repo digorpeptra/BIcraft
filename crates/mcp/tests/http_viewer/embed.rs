@@ -369,6 +369,69 @@ fn an_owner_revokes_an_embed_token_and_its_views_close() {
     assert_eq!(session(a, &bearer(&second)).status, 200);
 }
 
+/// An open frame hears that its token expired: its event stream ends then, and what it asks next
+/// is refused, while a token that still holds keeps its stream.
+#[test]
+fn an_embed_views_event_stream_ends_when_its_token_expires() {
+    use std::io::{Read as _, Write as _};
+    let t = tokens();
+    let ow = tokens::generate().unwrap();
+    let dir = workspace("embed-expiry");
+    let server = start(&dir, embed_config(&t, &ow, true));
+    let a = server.addr();
+    roles_shop(a, &t.editor);
+    let now = embed::now_secs();
+    let token = |life: u64| {
+        embed::sign_payload(
+            &key(),
+            &json!({"v": 1, "ws": "a", "file": "roles.pbip", "access": "reader", "iat": now,
+                    "exp": now + life, "roles": [], "user": null, "jti": format!("life{life}")}),
+        )
+    };
+    let open = |token: &str| {
+        let p = embed_view(a, token);
+        let mut s = std::net::TcpStream::connect(a).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .unwrap();
+        write!(
+            s,
+            "GET /w/a/view/api/events?v={} HTTP/1.1\r\nHost: {a}\r\n{}\r\n",
+            p.vid,
+            bearer(token)
+        )
+        .unwrap();
+        (s, p)
+    };
+    let (short, long) = (token(8), token(600));
+    let (mut ends, p) = open(&short);
+    let (mut lasts, _) = open(&long);
+    // whether the stream has ended by now
+    let ended = |s: &mut std::net::TcpStream| {
+        let mut buf = [0u8; 4096];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    };
+    assert!(!ended(&mut ends), "ended before its token's expiry");
+    let start = std::time::Instant::now();
+    while !ended(&mut ends) {
+        assert!(start.elapsed().as_secs() < 40, "the stream outlives its token");
+    }
+    assert!(!ended(&mut lasts), "a valid token's stream ended");
+    let r = request(
+        a,
+        "GET",
+        &format!("/w/a/view/api/state?v={}", p.vid),
+        &bearer(&short),
+        b"",
+    );
+    assert_eq!(r.status, 401, "{}", r.text());
+}
+
 #[test]
 fn a_renewed_token_takes_over_its_frames_view() {
     let t = tokens();

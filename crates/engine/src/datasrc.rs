@@ -244,6 +244,12 @@ pub(crate) fn relationship_keys(model: &SemanticModel) -> TextStorage {
     TextStorage::for_culture(model.culture.as_deref().unwrap_or("en-US"), false)
 }
 
+/// How values a view names (a selected point, a slicer's items) match the ones it shows: as the
+/// model stores texts (en-US: ASCII case only, so `Ωmega` and `ωmega` are two items).
+pub(crate) fn member_keys(model: Option<&SemanticModel>) -> TextStorage {
+    model.map_or_else(|| TextStorage::for_culture("en-US", false), relationship_keys)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

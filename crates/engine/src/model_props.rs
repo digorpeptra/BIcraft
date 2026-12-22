@@ -26,6 +26,7 @@ use bicraft_dax::types::{ScalarType, ValueType};
 use bicraft_dax::{Context, ExprKind, validate_as};
 use bicraft_model::{Annotation, Column, SemanticModel, Table};
 use bicraft_vertipaq::CellValue;
+use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Map, Value, json};
 
 use crate::Session;
@@ -35,6 +36,7 @@ use crate::edit::{
     table_index,
 };
 use crate::params::{allow, change_str, force, opt_bool, opt_str, str_param};
+use crate::preview::Key;
 
 const MEASURE_KEYS: &[&str] = &["format_string_definition", "data_category"];
 /// A measure's data category in TMSL.
@@ -551,18 +553,6 @@ pub(crate) fn column_set(s: &mut Session, p: &Value) -> Result<Value, String> {
     })
 }
 
-/// One row key for the data checks: texts compare case-insensitively, as the engine does.
-fn key(v: &CellValue) -> String {
-    match v {
-        CellValue::Null => "\u{0}blank".into(),
-        CellValue::Text(t) => format!("t:{}", t.to_lowercase()),
-        CellValue::Int(n) => format!("n:{}", *n as f64),
-        CellValue::Real(x) | CellValue::DateTime(x) => format!("n:{x}"),
-        CellValue::Decimal(n) => format!("n:{}", *n as f64 / 10_000.0),
-        CellValue::Bool(b) => format!("b:{b}"),
-    }
-}
-
 fn shown(v: &CellValue) -> String {
     match v {
         CellValue::Null => "(blank)".into(),
@@ -583,11 +573,14 @@ fn values(s: &Session, table: &str, column: &str) -> Result<Vec<CellValue>, Stri
     }
 }
 
-/// Values of `column` that have more than one value of `sort_by` (at most [`MAX_LISTED`]).
-pub(crate) fn sort_conflicts(a: &[CellValue], b: &[CellValue]) -> Vec<String> {
-    let mut seen: std::collections::HashMap<String, (usize, &CellValue)> = std::collections::HashMap::new();
+/// Values of `column` that have more than one value of `sort_by` (at most [`MAX_LISTED`]), told
+/// apart as the model stores them (`keys`).
+pub(crate) fn sort_conflicts(a: &[CellValue], b: &[CellValue], keys: &TextStorage) -> Vec<String> {
+    let key = |v: &CellValue| Key::related(v, keys);
+    let mut seen: std::collections::HashMap<Option<Key>, (usize, &CellValue)> =
+        std::collections::HashMap::new();
     let mut out: Vec<String> = Vec::new();
-    let mut reported: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut reported: std::collections::HashSet<Option<Key>> = std::collections::HashSet::new();
     for (i, (x, y)) in a.iter().zip(b).enumerate() {
         let kx = key(x);
         match seen.get(&kx) {
@@ -612,14 +605,15 @@ pub(crate) fn sort_conflicts(a: &[CellValue], b: &[CellValue]) -> Vec<String> {
     out
 }
 
-/// Duplicate (or blank) values of a key column (at most [`MAX_LISTED`]).
-pub(crate) fn key_conflicts(a: &[CellValue]) -> Vec<String> {
+/// Duplicate (or blank) values of a key column (at most [`MAX_LISTED`]), told apart as the model
+/// stores them (`keys`).
+pub(crate) fn key_conflicts(a: &[CellValue], keys: &TextStorage) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for v in a {
         let problem = if matches!(v, CellValue::Null) {
             Some("(blank)".to_string())
-        } else if !seen.insert(key(v)) {
+        } else if !seen.insert(Key::related(v, keys)) {
             Some(format!("{} (duplicate)", shown(v)))
         } else {
             None
@@ -655,6 +649,7 @@ fn data_checks(
         return Ok(());
     };
     let (tn, cn) = (t.name.clone(), c.name.clone());
+    let keys = crate::datasrc::relationship_keys(m);
     let mut problems = Vec::new();
     if let Some(Some(target)) = &props.sort_by
         && let Some(b) = t.column(target)
@@ -662,7 +657,7 @@ fn data_checks(
         let bn = b.name.clone();
         match values(s, &tn, &cn).and_then(|a| Ok((a, values(s, &tn, &bn)?))) {
             Ok((a, b)) if a.len() == b.len() => {
-                let conflicts = sort_conflicts(&a, &b);
+                let conflicts = sort_conflicts(&a, &b, &keys);
                 if !conflicts.is_empty() {
                     problems.push(format!(
                         "{} cannot be sorted by {}: it has more than one {} value for the same {} value, \
@@ -689,7 +684,7 @@ fn data_checks(
     if props.is_key == Some(true) {
         match values(s, &tn, &cn) {
             Ok(a) => {
-                let conflicts = key_conflicts(&a);
+                let conflicts = key_conflicts(&a, &keys);
                 if !conflicts.is_empty() {
                     problems.push(format!(
                         "{} cannot be a key column: its values must be unique and not blank: {}",

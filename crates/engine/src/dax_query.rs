@@ -41,7 +41,7 @@ use serde_json::{Map, Value, json};
 use super::super::store::{ColData, Miss};
 use super::super::{Fail, PreviewLimits, State, cache_abf};
 use super::{
-    Bind, ColInfo, Engine, Env, FCtx, RowB, Scope, TCol, Tab, V, compare_vals, currency, push_row, ymd,
+    Bind, ColInfo, Engine, Env, FCtx, RowB, Scope, TCol, Tab, V, currency, order_vals, push_row, ymd,
 };
 use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::{Session, Source};
@@ -138,7 +138,8 @@ fn data_source(s: &Session, allow_abf: bool) -> &'static str {
     }
 }
 
-/// DAX sort order: blank first, then numbers (and dates), text (without case), booleans.
+/// DAX sort order: blank first, then numbers (and dates; NaN before the others), text (without
+/// case), booleans.
 fn sort_cmp(a: &V, b: &V) -> Ordering {
     let rank = |v: &V| match v {
         V::Blank => 0,
@@ -147,7 +148,7 @@ fn sort_cmp(a: &V, b: &V) -> Ordering {
         V::Bool(_) => 3,
     };
     match rank(a).cmp(&rank(b)) {
-        Ordering::Equal => compare_vals(a, b).unwrap_or(Ordering::Equal),
+        Ordering::Equal => order_vals(a, b).unwrap_or(Ordering::Equal),
         o => o,
     }
 }
