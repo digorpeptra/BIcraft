@@ -30,6 +30,9 @@ resvg = { version = "0.48", default-features = false }
 # would turn on flate2's zlib-rs backend for every crate built with xtask and change the deflate
 # bytes they write (crates/opc/tests/golden_bytes.rs).
 backhand = { version = "0.25", default-features = false, features = ["any-gzip"] }
+# The Ubuntu packages the AppImage's libraries come from (dist/libs.rs): zstd, already in the tree
+# through the Parquet reader (MIT).
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 # Rust source parsing of `cargo xtask map` (the code map and its `--dupes` report): already in
 # the tree through the workspace's proc macros; MIT OR Apache-2.0.
 # `span-locations` gives the line numbers of functions and statements.

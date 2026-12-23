@@ -94,7 +94,7 @@ fn octal(field: &mut [u8], value: u64) -> Result<(), String> {
 }
 
 /// A ustar header block. Paths over 100 bytes are split into `prefix` and `name` at a `/`.
-fn header(path: &str, size: u64, mode: u32, kind: u8) -> Result<[u8; 512], String> {
+pub(super) fn header(path: &str, size: u64, mode: u32, kind: u8) -> Result<[u8; 512], String> {
     let mut h = [0u8; 512];
     let bytes = path.as_bytes();
     let (prefix, name) = if bytes.len() <= 100 {

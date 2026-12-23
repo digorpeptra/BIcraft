@@ -314,6 +314,12 @@ fn main() -> ExitCode {
     bicraft_engine::set_local_clock(bicraft_engine::LocalClock::Zone(std::sync::Arc::new(
         bicraft_locale::calendar::machine_offset_minutes,
     )));
+    #[cfg(target_os = "linux")]
+    if let Err(e) = bicraft_desktop::window_libs::check(renderer == Renderer::Gl) {
+        bicraft_desktop::window_libs::exec_bundled();
+        eprintln!("bicraft: {e}");
+        return ExitCode::FAILURE;
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("BIcraft")
         .with_app_id(if cfg!(windows) {
@@ -371,6 +377,10 @@ fn main() -> ExitCode {
                 return restart_with_gl(&e);
             }
             eprintln!("bicraft: {e}");
+            #[cfg(target_os = "linux")]
+            if matches!(e, eframe::Error::Glutin(_) | eframe::Error::NoGlutinConfigs(..)) {
+                eprintln!("bicraft: {}", bicraft_desktop::window_libs::GRAPHICS_HINT);
+            }
             ExitCode::FAILURE
         }
     }
@@ -439,7 +449,8 @@ fn restart_with_gl(wgpu: &eframe::Error) -> ExitCode {
 
 /// Windows: DirectX 12 only, with the FXC shader compiler that ships with Windows, unless
 /// `WGPU_BACKEND` / `WGPU_DX12_COMPILER` say otherwise (GL drivers and a stray dxcompiler.dll can
-/// fail before the first frame; DeckCraft hit both).
+/// fail before the first frame; DeckCraft hit both). Linux: Vulkan only in a Wayland session
+/// without libwayland-egl, which wgpu's OpenGL panics without.
 fn graphics(options: &mut eframe::NativeOptions) {
     #[cfg(windows)]
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
@@ -448,7 +459,13 @@ fn graphics(options: &mut eframe::NativeOptions) {
         create.instance_descriptor.backend_options.dx12.shader_compiler =
             Dx12Compiler::from_env().unwrap_or(Dx12Compiler::Fxc);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    if !bicraft_desktop::window_libs::opengl_loads()
+        && let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
+    {
+        create.instance_descriptor.backends = eframe::wgpu::Backends::VULKAN;
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = options;
 }
 

@@ -2,7 +2,7 @@
 
 Goal: an open-source, pure-Rust tool, with a CLI and an MCP server, that reads, writes, validates and compiles Power BI files (PBIX, PBIT, PBIP, PBIR) and validates DAX on Windows, Linux and macOS.
 
-**Stage: pre-1.0**, v0.12.0 released on 2026-12-23 ([CHANGELOG.md](CHANGELOG.md)) · next: the next
+**Stage: pre-1.0**, v0.12.1 released on 2026-12-23 ([CHANGELOG.md](CHANGELOG.md)) · next: the next
 release, which closes every open P1 gap, about 160–460 agent hours of planned lots away
 (**estimated**, [docs/roadmap.md](docs/roadmap.md#plan-to-the-next-release)).
 
@@ -114,10 +114,10 @@ the section below, not among them), above all:
   synthetic report; drill mode, header icons, matrix expansion, Keep all filters and the saved
   drill state agree with Desktop 2.161.851.0 (2026-12-17); cross-report drillthrough is BIcraft's
   own reading.
-- **Distribution**: v0.1.0 (2026-11-28), v0.2.0 and v0.3.0 (2026-12-02), v0.4.0 (2026-12-04), v0.5.0 (2026-12-09), v0.6.0 (2026-12-12), v0.7.0 (2026-12-14), v0.8.0 (2026-12-15), v0.9.0 (2026-12-16), v0.10.0 (2026-12-18), v0.11.0 (2026-12-21), v0.11.1 (2026-12-22), v0.12.0 (2026-12-23) published on
+- **Distribution**: v0.1.0 (2026-11-28), v0.2.0 and v0.3.0 (2026-12-02), v0.4.0 (2026-12-04), v0.5.0 (2026-12-09), v0.6.0 (2026-12-12), v0.7.0 (2026-12-14), v0.8.0 (2026-12-15), v0.9.0 (2026-12-16), v0.10.0 (2026-12-18), v0.11.0 (2026-12-21), v0.11.1 (2026-12-22), v0.12.0 and v0.12.1 (2026-12-23) published on
   github.com/digorpeptra/BIcraft with Windows, Linux and (since v0.3.0) macOS archives built by `release.yml`
   ([CHANGELOG.md](CHANGELOG.md)); `bicraft-cli` and its library crates packaged for crates.io
-  at 0.12.0 (`bicraft-templates` not yet, it reads `assets/`), not yet published; the binaries are not code-signed.
+  at 0.12.1 (`bicraft-templates` not yet, it reads `assets/`), not yet published; the binaries are not code-signed.
 - **Server and sign-in**: `bicraft-cli serve`'s OIDC is tested only against a local test provider
   with generated keys, never against a real identity provider (the Entra ID, Google, Keycloak and
   Okta setups in docs/auth.md are documentation, not tested); token introspection is tested only

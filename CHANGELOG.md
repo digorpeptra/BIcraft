@@ -10,6 +10,17 @@ files.
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-23
+
+### Fixed
+
+- The Linux AppImage opens its window on a minimal system: it carries libxkbcommon,
+  libxkbcommon-x11, libXcursor, libXi and the libraries they need, and uses them where the system
+  lacks one. Before, the app ended with "Library libxkbcommon-x11.so could not be loaded" (G260).
+- On Linux, when a library of the window is missing, the app names it and the package to install on
+  Debian, Ubuntu, Fedora and Arch, and does the same when there is no graphics driver, instead of
+  panicking.
+
 ## [0.12.0] - 2026-12-23
 
 ### Security
@@ -1442,7 +1453,8 @@ Archives for Windows x64 and Linux x64 (glibc 2.35 or newer) with `SHA256SUMS`.
 - Many details still to be compared with Power BI Desktop ([docs/gaps.md](docs/gaps.md)).
 - The binaries are not code-signed.
 
-[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.12.1
 [0.12.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.12.0
 [0.11.1]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.11.1
 [0.11.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.11.0

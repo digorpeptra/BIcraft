@@ -2,8 +2,8 @@
 //! and validated, the desktop app's offscreen render of it, an MCP `initialize` + `tools/list`
 //! over stdio, the install script into a scratch folder, the `.pbiviz` visuals, and on macOS
 //! (with `BICRAFT_SMOKE_WINDOW=1`) the desktop app in a real window, driven through its control
-//! channel; on Linux, the AppImage next to the archive (both programs through it, see
-//! `appimage_checks`).
+//! channel; on Linux, the AppImage next to the archive (both programs through it, the libraries it
+//! carries, and its window when `Xvfb` is installed, see `appimage_checks`).
 //!
 //! The archive is extracted with the operating system's own `tar` (Windows' bsdtar reads zip),
 //! as a user would, not with the library that wrote it.
@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use super::Target;
+use super::{Target, libs};
 
 /// How long the MCP server may take to answer one request.
 const MCP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -196,18 +196,19 @@ fn checks(t: Target, archive: &Path, scratch: &Path, top: &str, version: &str) -
 
     // 7. macOS: the desktop app in a real window, driven through its control channel
     if !matches!(t, Target::MacArm64 | Target::MacX64) {
-        eprintln!("smoke: window check skipped (macOS only)");
+        eprintln!("smoke: window check of the archive skipped (macOS only)");
     } else if std::env::var_os(WINDOW_VAR).is_none_or(|v| v != "1") {
         eprintln!("smoke: window check skipped ({WINDOW_VAR}=1 runs it where a window can be shown)");
     } else {
-        window(&app, &cli, scratch)?;
+        window(Command::new(&app), &cli, &scratch.join("window"))?;
     }
     Ok(proj)
 }
 
 /// The Linux AppImage, run with `--appimage-extract-and-run` (no FUSE on CI runners): the desktop
 /// app's `--version` and offscreen render of `proj`, the CLI's `--version` through `cli`, and
-/// `validate-model` through a link named `bicraft-cli`.
+/// `validate-model` through a link named `bicraft-cli`. Then, extracted, the bundled libraries and
+/// the window ([`bundled_libraries`], [`appimage_windows`]).
 fn appimage_checks(image: &Path, scratch: &Path, proj: &Path, version: &str) -> Result<(), String> {
     const EXTRACT: &str = "--appimage-extract-and-run";
     let app_line = stdout_of(
@@ -258,7 +259,145 @@ fn appimage_checks(image: &Path, scratch: &Path, proj: &Path, version: &str) -> 
         return Err(format!("smoke: {} is not a PNG", shot.display()));
     }
     eprintln!("smoke: AppImage --render ok");
+    let mut c = Command::new(image);
+    c.arg("--appimage-extract").current_dir(scratch);
+    expect_ok(c, "AppImage --appimage-extract")?;
+    let root = scratch.join("squashfs-root");
+    bundled_libraries(&root)?;
+    appimage_windows(&root, scratch)
+}
+
+/// Every library of [`libs::LIBRARIES`] is loaded from the AppImage by the app's copy that uses
+/// them: the dynamic loader's own trace (`LD_DEBUG=libs`) of a start in an X11 session, then a
+/// Wayland one, whose servers do not exist, so no window opens.
+fn bundled_libraries(root: &Path) -> Result<(), String> {
+    let mut trace = String::new();
+    for (var, value, renderer) in [
+        ("DISPLAY", ":bicraft-smoke", "wgpu"),
+        ("WAYLAND_DISPLAY", "bicraft-smoke", "gl"),
+    ] {
+        let o = Command::new(root.join(libs::APP))
+            .args(["--renderer", renderer])
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env(var, value)
+            .env("LD_DEBUG", "libs")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("smoke: {}: {e}", libs::APP))?;
+        trace.push_str(&String::from_utf8_lossy(&o.stderr));
+    }
+    let missing = not_loaded(&trace);
+    if !missing.is_empty() {
+        let said: Vec<&str> = trace.lines().filter(|l| !is_trace(l)).collect();
+        return Err(format!(
+            "smoke: AppImage: not loaded from {}: {}\n{}",
+            libs::DIR,
+            missing.join(", "),
+            said.join("\n")
+        ));
+    }
+    eprintln!("smoke: AppImage: its {} libraries load", libs::LIBRARIES.len());
     Ok(())
+}
+
+/// The bundled libraries that `trace` does not show starting from the AppImage's folder.
+fn not_loaded(trace: &str) -> Vec<&'static str> {
+    let folder = libs::DIR.rsplit('/').next().unwrap_or_default();
+    libs::LIBRARIES
+        .iter()
+        .map(|l| l.soname)
+        .filter(|soname| {
+            let end = format!("/{folder}/{soname}");
+            !trace
+                .lines()
+                .any(|l| l.contains("calling init: ") && l.trim_end().ends_with(&end))
+        })
+        .collect()
+}
+
+/// A line of the loader's trace: the process id, a colon and a tab.
+fn is_trace(line: &str) -> bool {
+    line.trim_start()
+        .split_once(":\t")
+        .is_some_and(|(pid, _)| pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The AppImage's app in a real window under `Xvfb`, when it is on `PATH`: through `AppRun`, then
+/// the copy that uses the bundled libraries, which `AppRun` reaches only where the system lacks one.
+fn appimage_windows(root: &Path, scratch: &Path) -> Result<(), String> {
+    let Some(server) = Xvfb::start()? else {
+        eprintln!("smoke: AppImage window check skipped (Xvfb is not on PATH)");
+        return Ok(());
+    };
+    for (program, name) in [("AppRun", "window-apprun"), (libs::APP, "window-bundled")] {
+        let dir = scratch.join(name);
+        let mut app = Command::new(root.join(program));
+        app.env("DISPLAY", &server.display)
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET");
+        // not this user's settings, recent files and recovery journals
+        for var in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] {
+            app.env(var, dir.join("home"));
+        }
+        window(app, &root.join("usr/bin/bicraft-cli"), &dir)
+            .map_err(|e| format!("{e}\n(the AppImage's {program} under Xvfb)"))?;
+    }
+    Ok(())
+}
+
+/// An X server without a screen, stopped when dropped.
+struct Xvfb {
+    child: std::process::Child,
+    /// Its `DISPLAY`.
+    display: String,
+}
+
+impl Xvfb {
+    /// `None` when there is no `Xvfb` on `PATH`.
+    fn start() -> Result<Option<Xvfb>, String> {
+        let spawned = Command::new("Xvfb")
+            .args([
+                "-displayfd",
+                "1",
+                "-screen",
+                "0",
+                "1400x900x24",
+                "-nolisten",
+                "tcp",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let child = match spawned {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("smoke: Xvfb: {e}")),
+        };
+        let mut server = Xvfb {
+            child,
+            display: String::new(),
+        };
+        // it writes its display's number once it is ready, or ends
+        let mut number = String::new();
+        if let Some(out) = server.child.stdout.take() {
+            let _ = BufReader::new(out).read_line(&mut number);
+        }
+        if number.trim().is_empty() {
+            return Err("smoke: Xvfb did not start".into());
+        }
+        server.display = format!(":{}", number.trim());
+        Ok(Some(server))
+    }
+}
+
+impl Drop for Xvfb {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// Set to `1` where a window can be shown (the macOS release jobs): the smoke test then starts
@@ -269,14 +408,13 @@ const WINDOW_START: Duration = Duration::from_secs(60);
 /// How long one control request may take (the client waits 75 s for a reply, `ui.wait` 55 s).
 const WINDOW_REQUEST: Duration = Duration::from_secs(120);
 
-/// The desktop app in a real window (`--control 0`): the synthetic Retail template saved as a
+/// The desktop app `app` in a real window (`--control 0`), its files in `dir`: the synthetic Retail template saved as a
 /// project, then through `bicraft-cli ui`: inspect, open it, wait, a screenshot, the Model and
 /// Report views, inspect again. Every request must be answered in time and the app must still
 /// run at the end; it is then stopped, and must end from that stop, not from a signal of its
-/// own. Its stderr stays in `window/bicraft-stderr.txt` of the scratch folder on failure.
-fn window(app: &Path, cli: &Path, scratch: &Path) -> Result<(), String> {
-    let dir = scratch.join("window");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("smoke: {}: {e}", dir.display()))?;
+/// own. Its stderr stays in `bicraft-stderr.txt` of `dir` on failure.
+fn window(mut app: Command, cli: &Path, dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("smoke: {}: {e}", dir.display()))?;
     let retail = dir.join("Retail.pbip");
     stdout_of(
         Command::new(cli)
@@ -293,7 +431,7 @@ fn window(app: &Path, cli: &Path, scratch: &Path) -> Result<(), String> {
     let control = dir.join("control.json");
     let log = dir.join("bicraft-stderr.txt");
     let stderr = std::fs::File::create(&log).map_err(|e| format!("smoke: {}: {e}", log.display()))?;
-    let mut child = Command::new(app)
+    let mut child = app
         .arg("--control")
         .arg("0")
         .arg("--control-file")
@@ -303,7 +441,7 @@ fn window(app: &Path, cli: &Path, scratch: &Path) -> Result<(), String> {
         .stderr(stderr)
         .spawn()
         .map_err(|e| format!("smoke: window: {e}"))?;
-    let driven = drive(&mut child, cli, &control, &retail, &dir);
+    let driven = drive(&mut child, cli, &control, &retail, dir);
     // our stop: on Unix SIGKILL, which an app that aborted on its own (SIGABRT) never reports
     let state = child.try_wait();
     let _ = child.kill();
@@ -589,4 +727,23 @@ fn mcp_session(child: &mut std::process::Child, version: &str) -> Result<(), Str
     // Closing stdin ends the server.
     drop(stdin);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_library_the_loader_did_not_take_from_the_image_is_named() {
+        let line = |dir: &str, soname: &str| format!("     12:\tcalling init: {dir}/{soname}\n");
+        let image = "/tmp/x/usr/lib/bicraft/bin/../window-libs";
+        let all: String = libs::LIBRARIES.iter().map(|l| line(image, l.soname)).collect();
+        assert!(not_loaded(&all).is_empty());
+        // absent, or the system's copy
+        let soname = "libxkbcommon-x11.so.0";
+        let without = all.replace(&line(image, soname), "");
+        assert_eq!(not_loaded(&without), [soname]);
+        let system = without + &line("/usr/lib/x86_64-linux-gnu", soname);
+        assert_eq!(not_loaded(&system), [soname]);
+    }
 }

@@ -11,7 +11,8 @@
 //! checksum `Cargo.lock` records; the workspace crates are components of their own (applications
 //! for the two binaries, libraries for the rest) with no purl and no hash, as they are built from
 //! this tree. The AppImage runtime the Linux AppImage starts with (`dist::appimage`) is one more
-//! component, with its release, file hash and download address. The output is the same bytes on
+//! component, with its release, file hash and download address, and so is each library it carries
+//! (`dist::libs`), with its Ubuntu package's. The output is the same bytes on
 //! every run and every host: components and edges are sorted, there is no serial number, and the
 //! timestamp is written only when `SOURCE_DATE_EPOCH` is set. Without `--out` the document goes
 //! to stdout. See docs/ci.md, "Assets and dependencies".
@@ -161,6 +162,7 @@ pub fn build(meta: &Value, lock: &str, targets: &[&str], epoch: Option<i64>) -> 
     components.sort_by(|a, b| a.0.cmp(&b.0));
     let (runtime_ref, runtime) = appimage_runtime();
     components.push(((String::new(), String::new()), runtime));
+    let libraries = appimage_libraries();
 
     let product = format!("bicraft@{version}");
     let mut product_deps: Vec<String> = BINARIES
@@ -168,6 +170,10 @@ pub fn build(meta: &Value, lock: &str, targets: &[&str], epoch: Option<i64>) -> 
         .map(|b| format!("workspace:{b}@{version}"))
         .collect();
     product_deps.push(runtime_ref);
+    for (bom_ref, c) in libraries {
+        components.push(((String::new(), String::new()), c));
+        product_deps.push(bom_ref);
+    }
     let mut dependencies = vec![json!({
         "ref": product,
         "dependsOn": product_deps,
@@ -241,6 +247,35 @@ fn appimage_runtime() -> (String, Value) {
         }],
     });
     (bom_ref, c)
+}
+
+/// The libraries the Linux AppImage carries (dist/libs.rs), each with its bom-ref: the Ubuntu
+/// package it comes from, that file's hash and its addresses.
+fn appimage_libraries() -> Vec<(String, Value)> {
+    crate::dist::libs::LIBRARIES
+        .iter()
+        .map(|l| {
+            let purl = format!(
+                "pkg:deb/ubuntu/{}@{}?arch=amd64&distro=jammy",
+                l.package,
+                l.version.replace(':', "%3A")
+            );
+            let c = json!({
+                "type": "library",
+                "bom-ref": purl,
+                "name": l.package,
+                "version": l.version,
+                "purl": purl,
+                "licenses": [{"license": {
+                    "name": format!("MIT/X11 style (licenses/appimage-libraries/{})", l.license),
+                }}],
+                "hashes": [{"alg": "SHA-256", "content": l.sha256}],
+                "externalReferences": l.urls()
+                    .map(|url| json!({"type": "distribution", "url": url})),
+            });
+            (purl, c)
+        })
+        .collect()
 }
 
 /// A package's licences: its manifest's SPDX expression (the old `/` separator read as `OR`),
@@ -409,6 +444,18 @@ mod tests {
                 .iter()
                 .any(|d| *d == rt["bom-ref"])
         );
+        // and the libraries it carries, each with its package's hash
+        for l in &crate::dist::libs::LIBRARIES {
+            let c = component(&doc, l.package).unwrap();
+            assert_eq!(c["hashes"][0]["content"], l.sha256);
+            assert!(
+                product["dependsOn"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| *d == c["bom-ref"])
+            );
+        }
     }
 
     #[test]

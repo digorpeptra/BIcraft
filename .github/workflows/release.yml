@@ -12,7 +12,8 @@
 # visuals, the licences and the notices. bicraft-<version>-windows-x64-portable.zip is the Windows
 # archive plus an empty `portable` file next to the programs (portable mode, docs/desktop.md).
 # bicraft-<version>-x86_64.AppImage, from the Linux job, is the Linux archive's files as an AppImage
-# (docs/desktop.md, "The AppImage"), smoke-tested by `dist` with --appimage-extract-and-run.
+# (docs/desktop.md, "The AppImage"), smoke-tested by `dist` with --appimage-extract-and-run and in a
+# window under Xvfb.
 # bicraft-<version>.cdx.json is the CycloneDX bill of materials of the two programs (`cargo xtask
 # sbom`). SHA256SUMS lists every archive and the bill of materials.
 name: Release
@@ -46,7 +47,8 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
           # The oldest supported Ubuntu runner, so the binaries need a glibc that old distros have
-          # (2.35). Nothing to apt-get: the window and graphics libraries are loaded at run time.
+          # (2.35). The build needs nothing from apt-get: the window and graphics libraries are loaded
+          # at run time (the smoke test's are installed below).
           - only: linux
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
@@ -78,6 +80,14 @@ jobs:
           v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
           cargo install wasm-bindgen-cli --version "$v" --locked --root "$RUNNER_TEMP/webui-tools"
           echo "BICRAFT_WEBUI_TOOLS=$RUNNER_TEMP/webui-tools" >> "$GITHUB_ENV"
+
+      # The AppImage's window check (xtask/src/dist/smoke.rs) runs where Xvfb is on PATH: an X
+      # server without a screen, libX11 and Mesa's software drivers.
+      - name: Xvfb and Mesa
+        if: matrix.only == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb libx11-xcb1 libegl1 libgl1-mesa-dri
 
       # Builds both programs, packages them and smoke-tests the archive from its extracted copy
       # (both --version lines against the workspace version, the desktop app's offscreen render,

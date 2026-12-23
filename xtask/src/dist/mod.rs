@@ -9,6 +9,7 @@
 
 pub(crate) mod appimage;
 mod archive;
+pub(crate) mod libs;
 pub mod notices;
 mod sha256;
 mod smoke;
@@ -316,6 +317,10 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
             // which a fresh Windows does not have. Applies to the target artifacts only.
             c.env(WINDOWS_RUSTFLAGS.0, WINDOWS_RUSTFLAGS.1);
         }
+        if t == Target::Linux {
+            // the AppImage's own libraries are found next to the programs (dist/libs.rs)
+            c.env(LINUX_RUSTFLAGS.0, LINUX_RUSTFLAGS.1);
+        }
         super::run(c, &format!("cargo {}", args.join(" ")))?;
     }
     let built = target_dir.join(t.triple()).join("dist");
@@ -370,8 +375,10 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
             format!(
                 "Linux x64 with {libc}; musl-based distributions (Alpine) are not supported. \
                  `bicraft-cli` needs nothing else. The desktop app `bicraft` also needs a graphical \
-                 session (Wayland or X11, with libxkbcommon) and a Vulkan or OpenGL (EGL) driver, \
-                 which it loads at start."
+                 session (Wayland with libxkbcommon, or X11 with libxkbcommon-x11, libXcursor, libXi \
+                 and libX11-xcb) and a Vulkan or OpenGL (EGL) driver, which it loads at start; it \
+                 names the packages to install when one of these libraries is missing. The AppImage \
+                 carries most of them."
             )
         }
         Target::MacArm64 | Target::MacX64 => {
@@ -623,6 +630,15 @@ fn visuals_readme(rows: &[(String, String, String)]) -> String {
 const WINDOWS_RUSTFLAGS: (&str, &str) = (
     "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS",
     "-C target-feature=+crt-static",
+);
+
+/// Per-target rustflags of the Linux build: a program looks for libraries in `../window-libs`
+/// before the system's folders. Only the AppImage's second copy of the app has that folder
+/// ([`libs`]); everywhere else the system's are used. The old tag (`DT_RPATH`, not `DT_RUNPATH`)
+/// also covers what those libraries need themselves.
+const LINUX_RUSTFLAGS: (&str, &str) = (
+    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+    "-C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$ORIGIN/../window-libs",
 );
 
 /// License files of the data bundled in the binary: `(repository path, archive path)`.

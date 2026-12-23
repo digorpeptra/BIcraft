@@ -271,8 +271,8 @@ its own (below), so a planning-docs failure shows as its own check, apart from t
 `.github/workflows/release.yml`, on a `v*` tag, builds the release assets with `cargo xtask dist`
 ([releasing.md](releasing.md#github-release-workflow)). Its Linux job (`ubuntu-22.04`) uploads the
 AppImage, `bicraft-<version>-x86_64.AppImage`, next to the Linux archive: `dist` downloads the pinned
-AppImage runtime with `curl` and smoke-tests the AppImage with `--appimage-extract-and-run`, since
-the runners have no FUSE. The release job lists it in `SHA256SUMS` and attaches it to the draft
+AppImage runtime and libraries with `curl` and smoke-tests the AppImage with
+`--appimage-extract-and-run`, since the runners have no FUSE, then opens its window under Xvfb. The release job lists it in `SHA256SUMS` and attaches it to the draft
 release with the other assets.
 
 ## Planning documents
